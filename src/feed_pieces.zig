@@ -337,7 +337,7 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
     const file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
     defer file.close(io);
     const line: [1009]u8 = (@as([1008]u8, @splat('x')) ++ "\n").*;
-    const output: View.Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = .output };
+    const output: View.Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
     inline for (.{ true, false }) |tool| {
         var pieces: Pieces(TestRow) = .{};
         const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .wcwidth, .tiles = false };

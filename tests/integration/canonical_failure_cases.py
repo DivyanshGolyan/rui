@@ -624,7 +624,8 @@ def permission_read_cases(state):
             human.read_terminal(master, "saved fold ready")
             before_fold = len(proxy.exchanges)
             armed.set()
-            os.write(master, b"\x0f")
+            # Shift+Tab puts the keys on the newest feed row, the answer; Up moves to the tool row and Enter opens it.
+            os.write(master, b"\x1b[Z\x1b[A\r")
             human.read_terminal(master, "host_busy", timeout=10)
             output = human.current_screen(master)
             from terminal_screen import footer_text
