@@ -152,8 +152,6 @@ shell-decision client.CaptureRouting.read
 shell-decision client.connectUntil
 shell-decision client.discoverUpgradeHosts
 shell-decision client.observeHostForUpgradeAtSocket
-shell-decision client.readCapturedBinding
-shell-decision client.readCapturedIdentity
 shell-decision client.readFirstLine
 shell-decision client.readHostInfo
 shell-decision client.readPublicContentResponse
