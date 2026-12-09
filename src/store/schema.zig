@@ -1005,10 +1005,11 @@ const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, 
 fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (!table.engines.on(.sqlite)) @compileError("schema: " ++ table.name ++ " is not on SQLite");
     var lines: []const []const u8 = &.{};
-    var stamps: []const u8 = "";
+    // The stamps and every column a step added after them, in the order ADD COLUMN wrote them.
+    var appended: []const u8 = "";
     for (table.columns) |column| {
-        if (column.stamp) {
-            stamps = stamps ++ "," ++ columnDefinition(table, column, form);
+        if (column.stamp or column.after_stamps) {
+            appended = appended ++ "," ++ columnDefinition(table, column, form);
         } else if (column.sqlite_added) {
             if (lines.len == 0) @compileError("schema: an added column must follow an existing column");
             lines = lines[0 .. lines.len - 1] ++ .{lines[lines.len - 1] ++ "," ++ columnDefinition(table, column, form)};
@@ -1026,22 +1027,23 @@ fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     }
     // SQLite's ADD COLUMN writes ", <column>" before the table's first constraint, or before its ")" when it has none.
     var close: []const u8 = "\n)";
-    if (stamps.len != 0) {
+    if (appended.len != 0) {
         const columns = columnLines(table);
         if (lines.len > columns) {
-            lines = lines[0 .. columns - 1] ++ .{lines[columns - 1] ++ stamps} ++ lines[columns..];
-        } else close = "\n" ++ stamps ++ ")";
+            lines = lines[0 .. columns - 1] ++ .{lines[columns - 1] ++ appended} ++ lines[columns..];
+        } else close = "\n" ++ appended ++ ")";
     }
     const body = joinLines(lines);
     checkIdentifier(table.name);
     return "CREATE TABLE " ++ table.name ++ "(\n" ++ body ++ close ++ " STRICT" ++ (if (table.without_rowid) ", WITHOUT ROWID" else "");
 }
 
-/// How many of createTable's lines are columns: one per column, less those SQLite's ADD COLUMN wrote onto the line before.
+/// How many of createTable's lines are columns: one per column, less the stamps and those SQLite's ADD COLUMN wrote
+/// onto the line before.
 fn columnLines(comptime table: Table) usize {
     var count: usize = 0;
     for (table.columns) |column| {
-        if (!column.stamp and !column.sqlite_added) count += 1;
+        if (!column.stamp and !column.after_stamps and !column.sqlite_added) count += 1;
     }
     return count;
 }
@@ -1228,9 +1230,10 @@ fn inForm(statement: [:0]const u8, comptime form: Form) [:0]const u8 {
         @setEvalBranchQuota(4 * objects_quota);
         const other: Form = if (form == .strict) .plain else .strict;
         var result: []const Pair = &.{};
-        // Every step that creates a table comes before the stamp step, so it matches the catalog without the stamps.
-        for (unstampedObjects(.sqlite, form)) |object| if (object.kind == .table) {
-            for (unstampedObjects(.sqlite, other)) |found| if (std.mem.eql(u8, found.name, object.name)) {
+        // Every step that creates a table comes before the steps that add a column to it, so it matches the
+        // catalog without those columns.
+        for (objectsAsCreated(.sqlite, form)) |object| if (object.kind == .table) {
+            for (objectsAsCreated(.sqlite, other)) |found| if (std.mem.eql(u8, found.name, object.name)) {
                 result = result ++ .{Pair{ .other = found.sql, .sql = std.fmt.comptimePrint("{s}", .{object.sql}) }};
             };
         };
@@ -2536,9 +2539,9 @@ test "open admits a Store of either form and refuses a Store with another object
 
 test "a step from format 106 on creates each catalog table exactly as a fresh Store does" {
     @setEvalBranchQuota(4 * objects_quota);
-    const plain_mysql = comptime unstampedObjects(.mysql, .plain);
-    const plain_sqlite = comptime unstampedObjects(.sqlite, .plain);
-    const strict_sqlite = comptime unstampedObjects(.sqlite, .strict);
+    const plain_mysql = comptime objectsAsCreated(.mysql, .plain);
+    const plain_sqlite = comptime objectsAsCreated(.sqlite, .plain);
+    const strict_sqlite = comptime objectsAsCreated(.sqlite, .strict);
     const steps = migrations[106 - migration_baseline ..];
     for (steps, 0..) |step, index| {
         for (step.mysql) |statement| for (plain_mysql) |object| {
@@ -2569,14 +2572,15 @@ fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name
     return false;
 }
 
-/// The catalog as it stood before the stamp step: what any earlier step's CREATE TABLE must match.
-fn unstampedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
+/// The catalog without the columns a step added by ADD COLUMN after the last step that creates their table (the
+/// stamps, and `model_call.import_ordinal`): what a step's CREATE TABLE must match.
+fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
     comptime {
         @setEvalBranchQuota(objects_quota);
-        var unstamped = tables;
-        for (&unstamped) |*table| {
+        var created = tables;
+        for (&created) |*table| {
             var columns: []const Column = &.{};
-            for (table.columns) |column| if (!column.stamp) {
+            for (table.columns) |column| if (!column.stamp and !column.after_stamps) {
                 columns = columns ++ .{column};
             };
             table.columns = columns;
@@ -2585,12 +2589,12 @@ fn unstampedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const
         for (indexes) |index| if (!isStampIndex(index)) {
             kept = kept ++ .{index};
         };
-        if (dialect == .mysql) return switch (mysqlObjects(&unstamped, kept, form)) {
+        if (dialect == .mysql) return switch (mysqlObjects(&created, kept, form)) {
             .refused => |message| @compileError(message),
             .objects => |result| result,
         };
         var result: []const Object = &.{};
-        for (onEngine(&unstamped, .sqlite)) |table| result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = createTable(table, form) }};
+        for (onEngine(&created, .sqlite)) |table| result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = createTable(table, form) }};
         return result;
     }
 }
@@ -2601,6 +2605,9 @@ fn isStampIndex(comptime index: Index) bool {
     }
     return false;
 }
+
+/// Takes the import-ordinal step back out of a fresh SQLite Store, so a test can recreate a format from before it.
+pub const drop_import_ordinal_for_testing: []const u8 = "ALTER TABLE model_call DROP COLUMN import_ordinal;";
 
 /// Takes the stamp step back out of a fresh SQLite Store, so a test can recreate a format from before it.
 pub const unstamp_for_testing = blk: {
@@ -2748,7 +2755,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2771,7 +2778,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2780,6 +2787,35 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         const unknown_owner = sqlite.exec(database, "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(9,'deploy','','elsewhere','','',0,0,1,1)");
         if (form == .strict) try std.testing.expectError(error.SqliteExecFailed, unknown_owner) else try unknown_owner;
     }
+}
+
+test "the import-ordinal step adds one nullable column and leaves every saved model call's ordinal null" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    const step = migrations[migrations.len - 1];
+    // The step holds one statement per engine: a nullable column with no CHECK, key or foreign key, so MySQL adds it
+    // in place (docs/contracts/store.md, Schema-change rules, rule 4).
+    try std.testing.expectEqual(@as(u32, 124), step.from);
+    try std.testing.expectEqual(@as(usize, 1), step.sqlite.len);
+    try std.testing.expectEqual(@as(usize, 1), step.mysql.len);
+    try std.testing.expectEqualStrings("ALTER TABLE model_call ADD COLUMN import_ordinal INTEGER", step.sqlite[0]);
+    try std.testing.expectEqualStrings("ALTER TABLE model_call ADD COLUMN import_ordinal BIGINT AFTER updated_at", step.mysql[0]);
+    for (migrations) |earlier| {
+        if (earlier.from == step.from) break;
+        try applySqliteStep(database, earlier);
+    }
+    const saved = try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call");
+    try std.testing.expect(saved > 0);
+    try applySqliteStep(database, step);
+    try std.testing.expectEqual(saved, try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal IS NULL"));
+    // The column takes an import's ordinal, zero included; `compaction_writer` reads the writer out of it.
+    try sqlite.exec(database, "UPDATE model_call SET import_ordinal=0 WHERE operation_id=(SELECT min(operation_id) FROM model_call)");
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal=0"));
 }
 
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
@@ -2798,7 +2834,7 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
         .{ .name = "session_link", .step = 122 },
         .{ .name = "store", .step = 122 },
     };
-    const canonical = comptime unstampedObjects(.sqlite, .strict);
+    const canonical = comptime objectsAsCreated(.sqlite, .strict);
     for (rebuilt) |table| {
         const object = for (canonical) |object| {
             if (std.mem.eql(u8, object.name, table.name)) break object;
