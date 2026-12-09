@@ -169,7 +169,7 @@ const Waiter = struct {
                 };
             },
             .read_host => |ticket| return .{ .host_read = hostRead(self.io, self.paths, ticket, self.until) },
-            .start_host => return null,
+            .start_host => unreachable,
         }
     }
 
@@ -241,4 +241,19 @@ fn nowNs(io: std.Io) i128 {
 
 fn nowMs(io: std.Io) u64 {
     return @intCast(@divTrunc(nowNs(io), std.time.ns_per_ms));
+}
+
+test "a watch set the line cannot send closes the line and reports its ticket" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "line", .data = "" });
+    const file = try tmp.dir.openFile(io, "line", .{ .mode = .read_only });
+    const ticket: host_link.Ticket = .{ .slot = .line, .epoch = 7 };
+    var waiter: Waiter = .{ .io = io, .paths = undefined, .key = "", .requests = .{ .io = io }, .until = 0 };
+    waiter.line = .{ .socket = file.handle };
+    waiter.line_ticket = ticket;
+    const event = try waiter.run(.{ .send_watch = .all });
+    try std.testing.expect(waiter.line == null);
+    try std.testing.expectEqual(ticket, event.?.closed);
 }

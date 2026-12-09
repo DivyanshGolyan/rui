@@ -131,7 +131,7 @@ fn stopTo(self: *Self, writer: *std.Io.Writer) !void {
 pub fn deinit(self: *Self) void {
     std.debug.assert(self.task.thread == null);
     self.closeForm();
-    self.receipts.reset(self.init);
+    self.receipts.reset();
     self.run = .{};
 }
 
@@ -152,7 +152,7 @@ noinline fn finishReceipts(self: *Self, presentation: Presentation) !void {
     var bytes: [max_receipt_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     const current_failure = try self.writeOutcome(&writer);
-    const failure = try self.receipts.finish(self.init, presentation, writer.buffered(), current_failure);
+    const failure = try self.receipts.finish(presentation, writer.buffered(), current_failure);
     self.run.outcome = null;
     if (failure) |err| return err;
 }

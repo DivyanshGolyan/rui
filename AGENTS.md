@@ -43,6 +43,7 @@ This section owns only how Codex reports what it finds:
   Safe path: the correction Review leads with, one owner that every reader calls.
 - **Design before cases.** Report a departure from Review (duplicated authority, policy mixed with I/O in a shell, public surface that exposes representation) ahead of any single edge case it causes.
 - **Domain tests.** For an edge case in a combination of states, report once the missing test over the owner's whole domain and name the cases it must include.
+- **Added constraint notes.** `tests/ci/comments.py` prints each constraint note a change adds ([Comments](CODING_STANDARDS.md#comments)). When a note's fact is about Rui's own code rather than something outside Rui, report it as a finding: rename, extract or retype the code, or pin it with a test.
 
 ## Checks that still need judgment
 

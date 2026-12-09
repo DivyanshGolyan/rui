@@ -63,10 +63,11 @@ pub fn calculate(
     os_tag: std.Target.Os.Tag,
 ) !Requirement {
     const store_lease: usize = 2;
-    const sqlite: usize = 5;
+    const sqlite_own: usize = 4;
+    const syncer_wal: usize = 1;
     const listener: usize = 1;
     const bash_ready_set: usize = 1;
-    var fixed_host = try add(store_lease, sqlite);
+    var fixed_host = try add(store_lease, try add(sqlite_own, syncer_wal));
     fixed_host = try add(fixed_host, listener);
     fixed_host = try add(fixed_host, bash_ready_set);
     const transport_wake: usize = if (transport == .none)
@@ -120,7 +121,10 @@ pub fn calculate(
 fn executionPopulation(calls: usize) !ExecutionPopulation {
     std.debug.assert(calls != 0);
     const model_slot = try add(1, try add(2, 1));
-    const bash_slot = try add(3, 3);
+    const output_pipes: usize = 2;
+    const capture_files: usize = 3;
+    const exit_watch: usize = 1;
+    const bash_slot = try add(output_pipes, try add(capture_files, exit_watch));
     const occupied_slot = @max(model_slot, bash_slot);
     const other_slots = try multiply(calls - 1, occupied_slot);
     const model_full = try multiply(calls, model_slot);

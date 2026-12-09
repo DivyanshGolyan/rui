@@ -151,17 +151,66 @@ def render(found):
     return "\n".join(lines) + "\n"
 
 
-def settle(found, allowed, paths):
-    problems = []
-    for path, entry_key in sorted(set(found) | set(allowed)):
-        if paths is not None and path not in paths:
+class Unlisted(NamedTuple):
+    path: str
+    comment: lex.Comment
+    verdict: Verdict
+
+
+class Moved(NamedTuple):
+    path: str
+    comment: lex.Comment
+    listed: str
+
+
+class Stale(NamedTuple):
+    path: str
+    key: str
+
+
+class Judgment(NamedTuple):
+    unlisted: list
+    moved: list
+    stale: list
+
+
+def tally(found):
+    return Counter((path, key(comment)) for path, comment, _ in found)
+
+
+def constraints(path, language, source):
+    return [comment for comment in lex.comments(language, source)
+            if verdict(path, language, comment).reason == "constraint"]
+
+
+def judge(found, allowed, paths):
+    def scoped(path):
+        return paths is None or path in paths
+
+    seen = Counter()
+    overflow = []
+    for path, comment, result in found:
+        if not scoped(path):
             continue
-        excess = found[path, entry_key] - allowed[path, entry_key]
-        if excess > 0:
-            problems.extend([f"{path} {entry_key} is unlisted"] * excess)
-        elif excess < 0:
-            problems.extend([f"{path} {entry_key} is stale"] * -excess)
-    return problems
+        entry = (path, key(comment))
+        seen[entry] += 1
+        if seen[entry] > allowed[entry]:
+            overflow.append((path, comment, result, entry[1]))
+    spare = Counter()
+    for entry in set(allowed) | set(seen):
+        if scoped(entry[0]) and allowed[entry] > seen[entry]:
+            spare[entry] = allowed[entry] - seen[entry]
+    unlisted, moved = [], []
+    for path, comment, result, entry_key in overflow:
+        source = next((entry for entry in sorted(spare)
+                       if entry[1] == entry_key and entry[0] != path and spare[entry] > 0), None)
+        if source is None:
+            unlisted.append(Unlisted(path, comment, result))
+        else:
+            spare[source] -= 1
+            moved.append(Moved(path, comment, source[0]))
+    stale = [Stale(path, entry_key) for (path, entry_key) in sorted(spare) for _ in range(spare[path, entry_key])]
+    return Judgment(unlisted, moved, stale)
 
 
 def _by_key(found):

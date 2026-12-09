@@ -108,3 +108,9 @@ esac
                         else:
                             self.assertEqual(result.stderr, '')
                         self.assertEqual((prefix / 'include/nghttp2/nghttp2ver.h').is_file(), not failed)
+
+    def test_diagnostic_failure_keeps_the_stage_status(self):
+        command = ['/bin/sh', '-c', '(. "$1"; transport_report_failure 7 /nonexistent)', 'sh',
+                   str(ROOT / 'src' / 'build_transport_common.sh')]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 7, result.stderr)
