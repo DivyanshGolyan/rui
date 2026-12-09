@@ -472,9 +472,12 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     var tiles: std.ArrayList(vxfw.SubSurface) = .empty;
     for (rows, 0..) |first, r| {
         const at = first orelse continue;
-        const band = self.window.document.tileBand(at.offset, self.layout().width) orelse continue;
+        // A step's output tiles sit where its text does, inset under the step's words.
+        const inset = self.window.lineInset(at.offset, self.layout(), self.presentation());
+        const band = self.window.document.tileBand(at.offset, self.layout().width -| inset) orelse continue;
         if (at.row != band.top or !bandOnScreen(rows[r..], at.offset, band.top)) continue;
-        const text = band.text;
+        var text = band.text;
+        text.x += inset;
         const images = self.imagesAt(at.offset) orelse resident.Images{};
         const held = images.slice();
         const slots: usize = if (held.len > 0) held.len else @min(@max(images.total, 1), resident.max_row_images);

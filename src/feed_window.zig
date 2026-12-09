@@ -713,6 +713,19 @@ pub const Window = struct {
         return rows;
     }
 
+    /// How far a step's later lines sit in: under its words when its step row draws, at the edge when its heading is
+    /// too long for one and draws as its own.
+    fn stepInset(step: ?FoldLine) u16 {
+        return if (step == null) 0 else marker_cells;
+    }
+
+    /// Cells the line at `offset` is drawn in from the view's edge: a step's later lines sit under its words.
+    pub fn lineInset(self: *const Window, offset: usize, layout: viewport.Layout, presentation: Presentation) u16 {
+        const point = self.pointAt(offset) orelse return 0;
+        if (point.offset == 0) return 0;
+        return self.foldFor(self.indexOf(point.key).?, layout, presentation).inset;
+    }
+
     /// Carries each row's ground under the cells a line was inset by, so a band or well still spans the view.
     fn insetGround(window: vaxis.Window, top: i17, rows: u16, inset: u16) void {
         var row: i32 = @max(top, 0);
@@ -808,13 +821,19 @@ pub const Window = struct {
         return switch (role) {
             .plain => .{ .shown_end = end, .gap = gap },
             .hidden => .{ .shown_end = entry.offset },
-            .member => .{ .shown_end = end, .gap = gap, .first = self.stepDoc(index, layout, presentation), .inset = marker_cells },
-            .first => |head| if (head.open) .{
-                .shown_end = end,
-                .gap = gap,
-                .prefix = self.headerDoc(layout, presentation, head.group, true),
-                .first = self.stepDoc(index, layout, presentation),
-                .inset = marker_cells,
+            .member => member: {
+                const step = self.stepDoc(index, layout, presentation);
+                break :member .{ .shown_end = end, .gap = gap, .first = step, .inset = stepInset(step) };
+            },
+            .first => |head| if (head.open) open: {
+                const step = self.stepDoc(index, layout, presentation);
+                break :open .{
+                    .shown_end = end,
+                    .gap = gap,
+                    .prefix = self.headerDoc(layout, presentation, head.group, true),
+                    .first = step,
+                    .inset = stepInset(step),
+                };
             } else .{
                 .shown_end = @min(self.document.lineEnd(entry.offset) + 1, end),
                 .gap = gap,
@@ -2589,4 +2608,27 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
         // A part no longer drawn counts as its item.
         .{ .from = .{ .key = at(50), .part = .input }, .step = .next, .to = .{ .key = at(50), .part = .output } },
     }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
+}
+
+test "feed_window a step's later lines sit under its words only when its step row draws" {
+    const fold = @import("tool_fold.zig");
+    var short: viewport.Sized(512, true) = .{};
+    try short.append(fold.heading_marker ++ "Edit b.zig\n" ++ fold.output_marker ++ "  edited\n");
+    try short.prepare();
+    var long: viewport.Sized(512, true) = .{};
+    try long.append(fold.heading_marker ++ "Edit " ++ @as([step_heading_limit]u8, @splat('b')) ++ "\n" ++ fold.output_marker ++ "  edited\n");
+    try long.prepare();
+    var window: Window = .{};
+    try window.append(&.{
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&short), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&long), .tight = true, .at = 115, .joins_group = true },
+        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&short), .tight = true, .at = 120 },
+    });
+    try window.toggleGroup(.{ .position = 20 });
+    const layout: viewport.Layout = .{ .width = 60, .method = .unicode };
+    for ([_]struct { key: u64, inset: u16 }{ .{ .key = 20, .inset = marker_cells }, .{ .key = 30, .inset = 0 }, .{ .key = 40, .inset = 0 } }) |case| {
+        const entry = window.entries[window.indexOf(.{ .position = case.key }).?];
+        try testing.expectEqual(@as(u16, 0), window.lineInset(entry.offset, layout, .{}));
+        try testing.expectEqual(case.inset, window.lineInset(window.document.lineEnd(entry.offset) + 1, layout, .{}));
+    }
 }
