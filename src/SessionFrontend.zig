@@ -5129,9 +5129,9 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
 
 test "SUI-144 SessionFrontend cancels copy selection when its feed context is covered" {
     // Which facts leave the feed's selection live is screen_view's table; this runs each way the shell cancels it once:
-    // a release over a covered feed, a focus move and a resize.
+    // a release over a covered feed, a paste, a focus move and a resize.
     const Pointer = @import("testing/app_events.zig");
-    const Context = enum { consent, focus, resize };
+    const Context = enum { consent, paste, focus, resize };
     const Gesture = enum { press, drag };
     const contexts = std.enums.values(Context);
     const gestures = std.enums.values(Gesture);
@@ -5154,6 +5154,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
                 held.self.app_consent.apply(.{ .adopt = 41 });
                 held.self.app_input.permission = &held.self.app_card;
             },
+            .paste => held.root.input.pasting = true,
             .focus => {
                 try std.testing.expect(try held.root.focusList(&ctx));
                 try std.testing.expect(!held.self.app_content.selectionHeld());
@@ -5177,6 +5178,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
         held.self.app_consent.apply(.withdraw);
         held.self.app_input.permission = null;
         held.root.input.area = .main;
+        held.root.input.pasting = false;
         held.size = .{ .width = 46, .height = 30 };
         try held.frame();
         try std.testing.expect(!held.self.app_content.dragging());
