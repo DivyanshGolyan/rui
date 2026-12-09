@@ -176,7 +176,7 @@ class RunSelectedTest(unittest.TestCase):
         self.assertEqual(self.verdict("off", self.FLAKY), (1, 1))
 
     def test_runtime_and_build_runner_apply_the_same_promotion_quarantine(self):
-        picker = "tests/integration/model_picker_integration.py"
+        picker = "tests/integration/read_image_integration.py"
         today = date.fromisoformat(quarantine.today())
         entry = dict(FLAKE, path=picker, signature=f"{picker}: assert ready raised AssertionError")
         entry.update(added=(today - timedelta(days=1)).isoformat(), expires=(today + timedelta(days=1)).isoformat())
@@ -187,9 +187,9 @@ class RunSelectedTest(unittest.TestCase):
                     f'  File "{ROOT / path}", line 2, in <module>\n'
                     "    assert ready\nAssertionError\n")
 
-        listed_failure = failure("model-picker", picker)
+        listed_failure = failure("read-image", picker)
         unlisted_failure = failure("terminal-restoration", "tests/integration/terminal_restoration_integration.py")
-        for log, attempts in (("model-picker passed: exit=0\n", 1), (listed_failure, 2),
+        for log, attempts in (("read-image passed: exit=0\n", 1), (listed_failure, 2),
                               (unlisted_failure, 1), (listed_failure + unlisted_failure, 1)):
             status = int("failed: exit=" in log)
             for label in ("build", "runtime"):
