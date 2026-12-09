@@ -3219,7 +3219,7 @@ fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
     var first: ?usize = null;
     var last: usize = 0;
     var line = span.first;
-    while (line < span.end and line < Lines.count(state)) : (line += 1) {
+    while (line < span.end and line - span.first < max_view_rows and line < Lines.count(state)) : (line += 1) {
         const entry = Lines.kind(state, line) orelse break;
         if (entry != .row) continue;
         first = first orelse entry.row;
@@ -3281,6 +3281,9 @@ pub const max_rows = 1024;
 /// The most screen rows the overview reads around the person by: a taller terminal shows
 /// "more" lines past them rather than holding more chats.
 const max_screen_rows = 256;
+/// The most rows of a view the overview pages by; a terminal taller than this pages by its top
+/// rows only.
+const max_view_rows = 1024;
 
 fn screenRows(state: *const State) usize {
     return std.math.clamp(@as(usize, state.size.height), 1, max_screen_rows);
@@ -9169,18 +9172,25 @@ test "archived window stays bounded on a terminal taller than the rows it reads 
     }
     var state = try opened(&.{});
     defer state.deinit();
-    state.size = .{ .width = 80, .height = 4 * max_screen_rows };
+    // Taller than the view the overview pages by, and scrolled with views that fill it.
+    const height = 2 * max_view_rows;
+    state.size = .{ .width = 80, .height = height };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     try serveWindowRounds(window_test_page, 64, &state, host, effects);
-    const bound = 7 * max_screen_rows + 2 * window_test_page;
+    const bound = max_view_rows + 6 * max_screen_rows + 2 * window_test_page;
     var most: usize = 0;
+    var top: Reference = state.rows.items[state.order.items[0]].reference;
     for (0..total / 64 + 8) |_| {
-        const at = selectedAt(&state);
-        state.cursor.selected = .{ .session = state.rows.items[state.order.items[@min(at + 64, state.order.items.len - 1)]].reference };
-        try serveWindowRounds(window_test_page, 64, &state, host, try step(&state, .{ .tick = state.now_ms }));
+        const at = position(&state, top) orelse return error.TestExpectedEqual;
+        const next = @min(at + 64, state.order.items.len -| 1);
+        top = state.rows.items[state.order.items[next]].reference;
+        const line = Lines.lineOf(&state, next);
+        const asked = try step(&state, .{ .viewport = .{ .first = line, .end = line + height } });
+        try serveWindowRounds(window_test_page, 64, &state, host, asked);
         most = @max(most, heldArchived(&state));
     }
+    try std.testing.expect(!state.archived.more_below);
     try std.testing.expect(most <= bound);
 }
 
