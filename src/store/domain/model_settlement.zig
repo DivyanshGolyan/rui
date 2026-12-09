@@ -1287,7 +1287,7 @@ fn validateCandidate(io: std.Io, output: *const ValidatedOutput, candidate: turn
         },
         else => {},
     };
-    switch (turn_policy.judge(candidate, shape)) {
+    switch (candidate.judge(shape)) {
         .accepted => {},
         .contradictory => return error.InvalidProviderEnvelope,
         .ask_again => return error.SummaryCalledTool,
