@@ -27,8 +27,10 @@
 (*                                                                         *)
 (* A group that outlives the drain that opened it holds Accesses whose     *)
 (* callers have returned, so the queue can no longer replay them: the      *)
-(* Store disarms rerun (`armRerun` with `group_outlived`), and a lost      *)
-(* group COMMIT with nothing saved fences instead of running again. A      *)
+(* Store disarms rerun (`armRerun` with `group_outlived`). A group lost    *)
+(* with nothing saved is given up instead (`rewind`): the Host reconnects, *)
+(* checks the owner row still reads what it last saw, and redoes the       *)
+(* group's work from the Store, so its Accesses are written again. A       *)
 (* server session outlives its client's connection until the server ends   *)
 (* it (KILL, wait_timeout, a reset), and it may still run a message it     *)
 (* received; that is the race this model exists for.                       *)
@@ -51,7 +53,8 @@ CONSTANTS
     BreakFenceEpoch,    \* the fence compares commit_seq only
     BreakLockWait,      \* reclaim reads commit_seq without waiting for GET_LOCK
     BreakSettleEpoch,   \* settleLostCommit ignores a changed epoch
-    BreakGroupArm       \* a group stays armed after it outlives its drain
+    BreakGroupArm,      \* a group stays armed after it outlives its drain
+    BreakRedoCheck      \* a lost group COMMIT is redone without settling it
 
 None == 0
 Hosts == {"A", "B"}
@@ -66,7 +69,8 @@ VARIABLES
     nextSid,    \* next unused session id
     owner,      \* [epoch -> Host that opened it]
     pc,         \* each Host's phase
-    mode,       \* "settle" (lost COMMIT) or "recover" (lost before COMMIT)
+    mode,       \* "settle" (lost COMMIT), "recover" (lost before COMMIT, armed)
+                \* or "rewind" (lost before COMMIT, not armed)
     epoch,      \* State.epoch
     seq,        \* State.commit_seq
     conn,       \* the session this Host's connection reaches, or None
@@ -323,7 +327,8 @@ HostFenceFailed(h) ==
 
 (* `lost`: the connection drops. The session lives on until the server      *)
 (* ends it. Lost while committing is CommitOutcomeUnknown and settles;      *)
-(* lost before COMMIT is StoreConnectionLost, rerun only while armed.       *)
+(* lost before COMMIT is StoreConnectionLost, rerun while armed and         *)
+(* otherwise given up and redone (`Store.fence` with `rewinds`).            *)
 HostLosesConnection(h) ==
     /\ losses < MaxLosses
     /\ \/ /\ pc[h] = "committing"
@@ -333,13 +338,9 @@ HostLosesConnection(h) ==
        \/ /\ pc[h] \in {"ready", "writing"}
           /\ \/ gfrom[h] # None
              \/ batch[h] <= Work[h]
-          /\ IF ~Armed(h)
-             THEN /\ pc' = [pc EXCEPT ![h] = "fenced"]
-                  /\ TellGroup(h, "notSaved")
-                  /\ UNCHANGED mode
-             ELSE /\ pc' = [pc EXCEPT ![h] = "reconnect"]
-                  /\ mode' = [mode EXCEPT ![h] = "recover"]
-                  /\ UNCHANGED outcome
+          /\ pc' = [pc EXCEPT ![h] = "reconnect"]
+          /\ mode' = [mode EXCEPT ![h] = IF Armed(h) THEN "recover" ELSE "rewind"]
+          /\ UNCHANGED outcome
     /\ conn' = [conn EXCEPT ![h] = None]
     /\ losses' = losses + 1
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, sess, nextSid, owner, epoch, seq,
@@ -359,9 +360,23 @@ HostReclaimReads(h) ==
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, owner, mode, epoch, seq, held,
                    batch, gfrom, gto, outlived, rerun, losses>>
 
+(* `rewindLost` and the loop's redo: nothing of the group landed, so the    *)
+(* Host gives it up and writes its Accesses again, from the first one the   *)
+(* lost transaction held. Their callers were never told they were saved.    *)
+Redo(h) ==
+    /\ batch' = [batch EXCEPT ![h] = IF gfrom[h] = None THEN batch[h] ELSE gfrom[h]]
+    /\ gfrom' = [gfrom EXCEPT ![h] = None]
+    /\ gto' = [gto EXCEPT ![h] = None]
+    /\ outlived' = [outlived EXCEPT ![h] = FALSE]
+    /\ rerun' = [rerun EXCEPT ![h] = FALSE]
+    /\ pc' = [pc EXCEPT ![h] = "ready"]
+    /\ UNCHANGED <<outcome, seq, conn>>
+
 Decide(h, readEpoch, readSeq) ==
     IF mode[h] = "settle"
-    THEN IF readEpoch # epoch[h] /\ ~BreakSettleEpoch
+    THEN IF BreakRedoCheck /\ ~Armed(h) /\ readEpoch = epoch[h]
+         THEN Redo(h)
+         ELSE IF readEpoch # epoch[h] /\ ~BreakSettleEpoch
          THEN /\ FenceWith(h, "unknown")
               /\ UNCHANGED <<seq, batch, gfrom, gto, outlived, rerun>>
          ELSE IF readSeq = seq[h] + 1
@@ -377,13 +392,17 @@ Decide(h, readEpoch, readSeq) ==
          ELSE IF readSeq = seq[h]
          THEN \* Not landed: `replaced`; recoverRerun replays the drain if armed.
               IF ~Armed(h)
-              THEN /\ FenceWith(h, "notSaved")
-                   /\ UNCHANGED <<seq, batch, gfrom, gto, outlived, rerun>>
+              THEN Redo(h)
               ELSE /\ rerun' = [rerun EXCEPT ![h] = TRUE]
                    /\ gfrom' = [gfrom EXCEPT ![h] = Drain(h)]
                    /\ outlived' = [outlived EXCEPT ![h] = FALSE]
                    /\ pc' = [pc EXCEPT ![h] = "ready"]
                    /\ UNCHANGED <<outcome, seq, batch, gto, conn>>
+         ELSE /\ FenceWith(h, "unknown")
+              /\ UNCHANGED <<seq, batch, gfrom, gto, outlived, rerun>>
+    ELSE IF mode[h] = "rewind"
+    THEN IF readEpoch = epoch[h] /\ readSeq = seq[h]
+         THEN Redo(h)
          ELSE /\ FenceWith(h, "unknown")
               /\ UNCHANGED <<seq, batch, gfrom, gto, outlived, rerun>>
     ELSE IF readEpoch = epoch[h] /\ readSeq = seq[h]

@@ -58,6 +58,7 @@ MUTATIONS = (
     (OWNERSHIP, "BreakLockWait", "ExactLock.cfg", "RerunOnlyUnsaved"),
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
     (OWNERSHIP, "BreakGroupArm", "ExactLock.cfg", "NoGapInSavedWork"),
+    (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "SavedOnce"),
     (BACKGROUND, "BreakStoppedCheck", "OwedStopChecked.cfg", "StopWins"),
     (BACKGROUND, "BreakResolvedGuard", "OwedStopChecked.cfg", "ResolvedOnce"),
     (BACKGROUND, "BreakClaimOnce", "AppCalls.cfg", "ClaimedOnce"),
