@@ -466,10 +466,11 @@ def checks(paths, available, base, mode="default", mysql=False):
         yield "client locality", [sys.executable, "-B", "tests/ci/client_locality.py"]
     if any(matches(path, DEEP_MODULES_ALLOWANCE_INPUTS) for path in paths):
         yield "deep-modules allowance", [sys.executable, "-B", "tests/ci/deep_modules_allowance.py"]
-    if any(comment_rule.in_scope(path) or path == comment_rule.ALLOWANCE or matches(path, COMMENT_LINT_INPUTS)
-           for path in paths):
+    if any(matches(path, COMMENT_LINT_INPUTS) for path in paths):
+        yield "comments", [sys.executable, "-B", "tests/ci/comments.py", "--base", base]
+    elif any(comment_rule.in_scope(path) for path in paths):
         yield "comments", [sys.executable, "-B", "tests/ci/comments.py", "--base", base,
-                           *[path for path in existing if comment_rule.in_scope(path) or path == comment_rule.ALLOWANCE]]
+                           *[path for path in paths if comment_rule.in_scope(path)]]
     if any(source in paths for source in SCHEMA_SOURCES):
         yield "schema rules", [sys.executable, "-B", "tests/ci/schema_rules.py", "check"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}

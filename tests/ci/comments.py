@@ -9,7 +9,6 @@ HEAD and origin/main. --update-allow rewrites tests/ci/comments.allow from the w
 import argparse
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 
 import comment_lex as lex
@@ -62,15 +61,6 @@ def refusals(root, paths, failures):
     return found
 
 
-def tally(found):
-    return Counter((path, rule.key(comment)) for path, comment, _ in found)
-
-
-def constraint_notes(path, language, source):
-    return [comment for comment in lex.comments(language, source)
-            if rule.verdict(path, language, comment).reason == "constraint"]
-
-
 def added(root, base, paths):
     modified = changed(root, base)
     before, after = {}, {}
@@ -79,11 +69,11 @@ def added(root, base, paths):
             continue
         now = read(root, path)
         if now is not None:
-            after[path] = constraint_notes(path, *now)
+            after[path] = rule.constraints(path, *now)
         old = blob(root, base, path)
         prior = None if old is None or not rule.in_scope(path) else scanned(path, old)
         if prior is not None:
-            before[path] = constraint_notes(path, *prior)
+            before[path] = rule.constraints(path, *prior)
     return rule.added_notes(before, after)
 
 
@@ -93,20 +83,17 @@ def check(root, args, failures):
     allowed = rule.parse((root / rule.ALLOWANCE).read_text(encoding="utf-8"))
     trusted = None if trusted_bytes is None else rule.parse(trusted_bytes.decode("utf-8"))
     checked = args.paths or tracked(root)
-    found = refusals(root, checked, failures)
     scope = set(args.paths) if args.paths else None
-    budget = Counter(allowed)
-    for path, comment, result in found:
-        entry = (path, rule.key(comment))
-        if budget[entry] > 0:
-            budget[entry] -= 1
-        else:
-            failures.append(f"{path}:{comment.line}: comment refused ({result.reason}). Delete it and let the code "
-                            "say it. If it states a fact about something outside Rui, start it with the subject, "
-                            f"for example `Linux: ...` ({DOC}).")
-    for problem in rule.settle(tally(found), allowed, scope):
-        if problem.endswith(" is stale"):
-            failures.append(f"{rule.ALLOWANCE}: {problem}; run tests/ci/comments.py --update-allow.")
+    judgment = rule.judge(refusals(root, checked, failures), allowed, scope)
+    for path, comment, result in judgment.unlisted:
+        failures.append(f"{path}:{comment.line}: comment refused ({result.reason}). Delete it and let the code "
+                        "say it. If it states a fact about something outside Rui, start it with the subject, "
+                        f"for example `Linux: ...` ({DOC}).")
+    for path, comment, listed in judgment.moved:
+        failures.append(f"{path}:{comment.line}: comment listed under {listed}; run tests/ci/comments.py "
+                        "--update-allow.")
+    for path, entry_key in judgment.stale:
+        failures.append(f"{rule.ALLOWANCE}: {path} {entry_key} is stale; run tests/ci/comments.py --update-allow.")
     for message in rule.growth(trusted, allowed):
         failures.append(f"{rule.ALLOWANCE}: {message}; fix the comment instead of allowing it ({DOC}).")
     return base, trusted is None, added(root, base, checked)
@@ -123,7 +110,7 @@ def run(root, args):
         found = refusals(root, tracked(root), failures)
         if failures:
             return report(failures)
-        entries = tally(found)
+        entries = rule.tally(found)
         (root / rule.ALLOWANCE).write_text(rule.render(entries), encoding="utf-8")
         print(f"comments: wrote {sum(entries.values())} entries to {rule.ALLOWANCE}")
         return 0
