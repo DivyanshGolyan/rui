@@ -4117,7 +4117,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
         } else |_| {}
         const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (trim.drop_front == 0 and trim.drop_back == 0) {
-            self.notice.update(.{ .show = .{ .say = Say.attention("Tool output does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
+            self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
             break;
         }
         window.trim(trim.drop_front, trim.drop_back);
