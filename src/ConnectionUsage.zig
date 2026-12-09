@@ -50,65 +50,65 @@ fn windowOf(window: provider.AllowanceWindow) ?Window {
 }
 
 pub fn begin(self: *Self, name: connection.Name, epoch: u64) void {
-    const held = self.state.lock(self.io);
-    defer held.unlock(self.io);
-    if (held.value.latest.find(name)) |kept| if (kept.epoch == epoch) return;
-    held.value.latest.set(name, .{ .epoch = epoch }) catch {};
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    if (state.latest.find(name)) |kept| if (kept.epoch == epoch) return;
+    state.latest.set(name, .{ .epoch = epoch }) catch {};
 }
 
 pub fn nameAccount(self: *Self, name: connection.Name, epoch: u64, account: []const u8) void {
     const email = provider.AccountEmail.of(account);
     if (email.slice() == null) return;
-    const held = self.state.lock(self.io);
-    defer held.unlock(self.io);
-    var kept: Kept = held.value.latest.get(name) orelse .{ .epoch = epoch };
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    var kept: Kept = state.latest.get(name) orelse .{ .epoch = epoch };
     if (kept.epoch != epoch) return;
     kept.account = email;
-    held.value.latest.set(name, kept) catch {};
+    state.latest.set(name, kept) catch {};
 }
 
 pub fn record(self: *Self, observation: provider.AllowanceObservation) void {
     const reading = readingOf(observation);
-    const held = self.state.lock(self.io);
-    defer held.unlock(self.io);
-    var kept: Kept = held.value.latest.get(observation.provider) orelse if (any(reading)) Kept{ .epoch = observation.epoch } else return;
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    var kept: Kept = state.latest.get(observation.provider) orelse if (any(reading)) Kept{ .epoch = observation.epoch } else return;
     if (kept.epoch != observation.epoch) return;
     kept.observed = true;
     if (any(reading) and (kept.reading == null or kept.seen <= observation.seen)) {
         kept.reading = reading;
         kept.seen = observation.seen;
     }
-    held.value.latest.set(observation.provider, kept) catch {};
+    state.latest.set(observation.provider, kept) catch {};
 }
 
 pub fn fact(self: *Self, name: connection.Name) Fact {
-    const held = self.state.lock(self.io);
-    defer held.unlock(self.io);
-    const kept = held.value.latest.get(name) orelse return .{};
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    const kept = state.latest.get(name) orelse return .{};
     return .{ .reading = kept.reading, .account = if (kept.observed) kept.account.email else .{} };
 }
 
 pub fn refuseModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
-    const held = self.state.lock(self.io);
-    defer held.unlock(self.io);
-    const kept = held.value.latest.find(name) orelse return;
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    const kept = state.latest.find(name) orelse return;
     if (kept.epoch != epoch) return;
-    held.value.refusals.observe(name, model, epoch);
+    state.refusals.observe(name, model, epoch);
 }
 
 pub fn succeedModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
-    const held = self.state.lock(self.io);
-    defer held.unlock(self.io);
-    const kept = held.value.latest.find(name) orelse return;
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    const kept = state.latest.find(name) orelse return;
     if (kept.epoch != epoch) return;
-    held.value.refusals.succeed(name, model, epoch);
+    state.refusals.succeed(name, model, epoch);
 }
 
 pub fn modelRefused(self: *Self, name: connection.Name, model: []const u8) bool {
-    const held = self.state.lock(self.io);
-    defer held.unlock(self.io);
-    const kept = held.value.latest.get(name) orelse return false;
-    return held.value.refusals.refused(name, model, kept.epoch);
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    const kept = state.latest.get(name) orelse return false;
+    return state.refusals.refused(name, model, kept.epoch);
 }
 
 fn observed(name: []const u8, at: i64, seen: i64, primary: provider.AllowanceWindow, secondary: provider.AllowanceWindow) provider.AllowanceObservation {
