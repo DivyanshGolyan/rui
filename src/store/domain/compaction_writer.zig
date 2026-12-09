@@ -1,7 +1,10 @@
-//! Who writes a Session's compactions (#1650): the Host, when the Operation's settings revision had compaction
-//! instructions, else the provider. A Host summary is a plain message, so it replays on any binding.
-//! Every reader of that rule asks here, the settlement that accepts one output included, so a Session whose
-//! compactions the Host writes is one fact and not two.
+//! Who writes a Session's compactions (#1650), as two questions with one owner each:
+//! `hostCompactsSql` asks whether the Host writes the compactions of a Session at a settings revision, which is
+//! whether that revision had compaction instructions; `hostWroteSql` asks who wrote the compaction an Operation
+//! row already holds, which is the Host when an import wrote that Operation (#2081) or when its own settings
+//! revision had instructions. A Host summary is a plain message, so it replays on any binding.
+//! Every reader asks here, the settlement that accepts one output included, so who writes a Session's
+//! compactions is one fact and not two.
 const std = @import("std");
 const replay_wire = @import("replay_wire.zig");
 
@@ -10,33 +13,34 @@ pub fn instructionsSql(comptime session: []const u8, comptime revision: []const 
     return "(SELECT ci.compaction_instructions_content_id FROM session_revision ci WHERE ci.session_ref=" ++ session ++ " AND ci.revision=" ++ revision ++ ")";
 }
 
-/// Whether the Host writes the compaction of an Operation whose Session is `session` and settings revision
-/// `revision`: that revision had compaction instructions. The rule itself, for a reader that names its own columns.
-pub fn hostWritesSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
+/// Whether the Host writes the compactions of the Session `session` at settings revision `revision`: that revision
+/// had compaction instructions. The question a reader asks with no compaction Operation in hand.
+pub fn hostCompactsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
     return instructionsSql(session, revision) ++ " IS NOT NULL";
 }
 
-/// Whether the compaction Operation `base` was written by the Host: its settings revision had compaction instructions.
-pub fn hostWrittenSql(comptime base: []const u8) []const u8 {
-    return "(" ++ hostWritesSql(base ++ ".session_ref", base ++ ".settings_revision") ++ ")";
+/// Whether the Host wrote the compaction the Operation row `base` holds: an import wrote that Operation, so its
+/// summary is the imported plain text, or its settings revision had compaction instructions.
+pub fn hostWroteSql(comptime base: []const u8) []const u8 {
+    return "(" ++ base ++ ".import_ordinal IS NOT NULL OR " ++ hostCompactsSql(base ++ ".session_ref", base ++ ".settings_revision") ++ ")";
 }
 
 /// Whether the base Operation `base`, whose binding is `producer`, replays into `request`: a Host summary replays on any binding.
 pub fn replaysSql(comptime base: []const u8, comptime producer: replay_wire.Side, comptime request: replay_wire.Side) []const u8 {
-    return "(" ++ hostWrittenSql(base) ++ " OR " ++ replay_wire.sameBindingSql(producer, request) ++ ")";
+    return "(" ++ hostWroteSql(base) ++ " OR " ++ replay_wire.sameBindingSql(producer, request) ++ ")";
 }
 
 /// The item kind that carries the base `base`: a Host summary is a message (2), a provider's compaction its own item (4).
 pub fn itemKindSql(comptime base: []const u8) []const u8 {
-    return "CASE WHEN " ++ hostWrittenSql(base) ++ " THEN 2 ELSE 4 END";
+    return "CASE WHEN " ++ hostWroteSql(base) ++ " THEN 2 ELSE 4 END";
 }
 
-test "one rule says the Host writes a Session's compactions, for the Operation settling and the base replaying" {
-    // The Operation being settled names its own columns; the base is read under its join alias.
-    const settling = comptime hostWritesSql("o.session_ref", "o.settings_revision");
-    try std.testing.expectEqualStrings(comptime instructionsSql("o.session_ref", "o.settings_revision") ++ " IS NOT NULL", settling);
-    const base = comptime hostWritesSql("base.session_ref", "base.settings_revision");
-    try std.testing.expectEqualStrings("(" ++ base ++ ")", comptime hostWrittenSql("base"));
+test "one rule says the Host writes a Session's compactions, and an import wrote the Operations it opened" {
+    // A Session's own question names its columns; the Operation's question is read under its join alias.
+    const session = comptime hostCompactsSql("s.session_ref", "s.revision");
+    try std.testing.expectEqualStrings(comptime instructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL", session);
+    const instructions = comptime hostCompactsSql("base.session_ref", "base.settings_revision");
+    try std.testing.expectEqualStrings("(base.import_ordinal IS NOT NULL OR " ++ instructions ++ ")", comptime hostWroteSql("base"));
     // What the rule decides: the item kind the base's summary is stored and replayed as.
-    try std.testing.expectEqualStrings("CASE WHEN (" ++ base ++ ") THEN 2 ELSE 4 END", comptime itemKindSql("base"));
+    try std.testing.expectEqualStrings("CASE WHEN (base.import_ordinal IS NOT NULL OR " ++ instructions ++ ") THEN 2 ELSE 4 END", comptime itemKindSql("base"));
 }

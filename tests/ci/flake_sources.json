@@ -215,9 +215,6 @@
     "screen_wait": 1,
     "unfenced_keys": 1
   },
-  "tests/integration/composer_first_send_cases.py": {
-    "unfenced_keys": 7
-  },
   "tests/integration/control_integration.py": {
     "fixed_sleep": {
       "prove_retry_wait_control": [
@@ -335,14 +332,11 @@
     "screen_wait": 6
   },
   "tests/integration/session_chrome_cases.py": {
-    "screen_wait": 4,
-    "unfenced_keys": 6
+    "screen_wait": 1,
+    "unfenced_keys": 4
   },
   "tests/integration/session_list_release_proof.py": {
     "test_double": 2
-  },
-  "tests/integration/session_retry_cases.py": {
-    "unfenced_keys": 1
   },
   "tests/integration/settings_first_send_fixture.py": {
     "screen_wait": 1,

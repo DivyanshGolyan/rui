@@ -11,6 +11,7 @@ fn module(comptime codec: Codec) type {
         .@"openai-responses/1" => Responses(.one),
         .@"openai-responses/2" => Responses(.two),
         .@"openai-responses/3" => Responses(.three),
+        .@"open-responses/1" => Responses(.open),
         .@"anthropic-messages/1" => Messages,
     };
 }
@@ -60,7 +61,7 @@ fn Responses(comptime version: responses.Version) type {
         pub const nextHostedTarget = responses.nextHostedTarget;
         pub const finish = responses.finish;
         pub const frameImport = responses.frameImport;
-        pub const compacts = true;
+        pub const compacts = version.compacts();
 
         pub fn initial(starting_effort: ?codec_abi.Effort) responses.Carry {
             return responses.initial(version, starting_effort);

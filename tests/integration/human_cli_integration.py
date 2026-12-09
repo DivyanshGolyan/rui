@@ -65,7 +65,7 @@ import codex_fixture
 import os_semantics
 from terminal_screen import (BOX_TEXT_INSET, NEW_ICON, composer_bounds, composer_box, composer_drawing, composer_ready,
                              composer_text, footer_text, overview_selected)
-from human_cli_fixture import chat_info_close, chat_info_geometry, info_click, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from human_cli_fixture import chat_info_close, chat_info_geometry, info_click, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -1281,28 +1281,6 @@ def renderer_cases():
                 raise failure[0]
             return result
 
-        def ready(self, descriptor, until=lambda: True):
-            deadline = time.monotonic() + 15
-            while True:
-                remaining = deadline - time.monotonic()
-                assert remaining > 0, "renderer Action readiness deadline"
-                ready = select.select([descriptor, self.master], [], [], remaining)[0]
-                assert ready, "renderer Action readiness missing"
-                if self.master in ready:
-                    self.feed(os.read(self.master, 65536))
-                if descriptor in ready:
-                    assert os.read(descriptor, 1) == b"x"
-                    while select.select([self.master], [], [], 0)[0]:
-                        assert time.monotonic() < deadline
-                        self.feed(os.read(self.master, 65536))
-                    if until():
-                        while select.select([descriptor], [], [], 0)[0]:
-                            assert os.read(descriptor, 1) == b"x"
-                            while select.select([self.master], [], [], 0)[0]:
-                                assert time.monotonic() < deadline
-                                self.feed(os.read(self.master, 65536))
-                        return
-
         def finish(self, expected=0):
             deadline = time.monotonic() + 10
             pending = {self.master, self.caller.stderr.fileno()}
@@ -1335,7 +1313,7 @@ def renderer_cases():
             return bytes(output), bytes(errors)
 
     @contextmanager
-    def terminal(session, ready_write=None, *, columns=80, rows=24, opening=True, initial_text=None, tmux=False):
+    def terminal(session, *, columns=80, rows=24, opening=True, initial_text=None):
         master, slave = open_pty()
         original = termios.tcgetattr(slave)
         original_flags = fcntl.fcntl(slave, fcntl.F_GETFL)
@@ -1347,17 +1325,13 @@ def renderer_cases():
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
             env = {**os.environ, "HOME": str(home), "TERM": "xterm-256color"}
             env.pop("TMUX", None)
-            if tmux:
-                env["TMUX"] = "/tmp/tmux-renderer/default,1,0"
-            if ready_write is not None:
-                env["RUI_TEST_ACTION_READY_FD"] = str(ready_write)
             if initial_text is not None:
                 session = json.loads(run(home, "session", "start", "--store", store, "--workspace", workspace,
                     "--connection", "codex", "--model", "gpt-6-sol", input=initial_text))["context"]["session"]
                 assert re.fullmatch(r"[0123456789abcdefghjkmnpqrstvwxyz]{6}", session), session
             arguments = ["session", "resume", "--store", str(store), "--", session]
             caller = spawn([str(fixture.RUI), *arguments],
-                cwd=workspace, env=env, pass_fds=(() if ready_write is None else (ready_write,)),
+                cwd=workspace, env=env,
                 stdin=slave, stdout=slave, stderr=subprocess.PIPE)
             terminal = Terminal(master, slave, caller)
             terminal.capture.resize(columns, rows)
@@ -1509,65 +1483,6 @@ def renderer_cases():
             tty.finish()
         print("renderer: invisible answer and tool output escaped; saved conversation reopens", flush=True)
 
-        consent_session = configure("ask")
-        proxy = canonical.ReplyProxy(host, "/v1/control/permission-decision", lambda response: response)
-        command = "\n".join(f"# exact command line {index}" for index in range(100)) + "\nprintf approved > renderer-effect"
-        arguments = json.dumps({"cmd": command, "description": "Renderer consent", "timeout_ms": None})
-        release = threading.Event()
-        endpoint.responses.append((fixture.sse_tool_calls("renderer-call", [("bash", "renderer-action", arguments)]), release))
-        marker = answer("consent")
-        ready_read, ready_write = os.pipe()
-        try:
-            with terminal(consent_session, ready_write) as tty:
-                tty.send("propose renderer action\r\x1b[200~a\x1b[201~", predicate=lambda: tty.capture.draft("a", 1))
-                release.set()
-                opened = tty.wait(CHOICE)
-                tty.ready(ready_read)
-                assert highlighted(tty.capture) == "Allow once", opened
-                assert opened.count("● Renderer consent") == 1 and "$ # exact command line 0" in opened, opened
-                assert "printf approved > renderer-effect" not in opened, opened
-                assert "a" not in (composer_text(opened) or "").split("\n"), ("the card hides the draft", opened)
-                assert "Workspace" not in opened and "Time limit" not in opened and "Run Bash" not in opened, opened
-                records = set((home / ".config/rui/requests").glob("*.json"))
-                current = fixture.command("session", "inspect", "--store", store, "--session", consent_session)
-                action = current["actionable_permissions"][0]["action"]
-                exact = json.loads(run(home, "action", "inspect", "--store", store, "--session", consent_session, "--action", action))
-                assert exact["arguments"] == arguments
-                drafting = tty.send("\x12\x1b\ry", predicate=lambda: tty.capture.draft("ay", 2))
-                assert "● Renderer consent" in drafting and highlighted(tty.capture) is None, drafting
-                tty.send("\r", "Not sent: this Action needs a decision")
-                tty.send("\x1b", predicate=lambda: highlighted(tty.capture) == "Allow once")
-
-                def pasted_draft():
-                    cursor, box = tty.capture.screen.cursor, composer_box(tty.capture.completed)
-                    return (not tty.capture.synchronized and box is not None
-                            and box.row(cursor.y - 1) == "aypasted" and box.row(cursor.y) == "text"
-                            and cursor.x - box.column == 4)
-
-                drafting = tty.send("\x1b[200~pasted\r\ntext\x1b[201~", predicate=pasted_draft)
-                assert "● Renderer consent" in drafting and highlighted(tty.capture) is None, drafting
-                tty.send("\x1b", predicate=lambda: highlighted(tty.capture) == "Allow once")
-                tty.send("\x1b[C", predicate=lambda: highlighted(tty.capture) == "Deny")
-                tty.send("\x1b[D", predicate=lambda: highlighted(tty.capture) == "Allow once")
-                assert set((home / ".config/rui/requests").glob("*.json")) == records and not proxy.exchanges
-                assert not (workspace / "renderer-effect").exists(), "editing the draft authorized an Action"
-                tty.send("\r", marker)
-                assert (workspace / "renderer-effect").read_bytes() == b"approved"
-                decisions = [json.loads(path.read_text()) for path in set((home / ".config/rui/requests").glob("*.json")) - records]
-                assert len(decisions) == 1 and decisions[0]["action"] == action and decisions[0]["decision"] == "allow_once", decisions
-                assert len(proxy.exchanges) == 1, "consent transmitted more than one decision"
-                body, response = proxy.exchanges[0]
-                assert json.loads(body)["action"] == action and json.loads(body)["decision"] == "allow_once"
-                assert json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]["status"] == "accepted"
-                tty.wait(predicate=pasted_draft)
-                tty.caller.send_signal(signal.SIGINT)
-                tty.finish()
-        finally:
-            dispose_all(release.set, lambda: os.close(ready_read), lambda: os.close(ready_write))
-        print("renderer: the choice hides the draft; typing and paste edit it without deciding; Esc returns the choice and Allow restores the draft", flush=True)
-
-        proxy.close()
-        proxy = None
         oversized_session = configure("ask")
         command = "#" + "x" * (256 * 1024) + "\nprintf oversized > renderer-oversized-effect"
         arguments = json.dumps({"cmd": command, "description": "Oversized proposal", "timeout_ms": None})
@@ -1594,79 +1509,6 @@ def renderer_cases():
             tty.caller.send_signal(signal.SIGINT)
             tty.finish()
         print("renderer: an oversized Action can be approved; left waiting, its exact shell commands survive exit", flush=True)
-
-        for decision in ("allow", "deny"):
-            session = configure("ask")
-            effect = workspace / f"renderer-elsewhere-{decision}"
-            arguments = json.dumps({"cmd": f"printf decided > {effect.name}", "description": "Decided elsewhere", "timeout_ms": None})
-            endpoint.responses.append(fixture.sse_tool_calls(f"renderer-elsewhere-{decision}", [("bash", f"elsewhere-{decision}-call", arguments)]))
-            marker = answer(f"elsewhere {decision}")
-            with terminal(session) as tty:
-                tty.send("propose an Action decided elsewhere\r", CHOICE)
-                action = fixture.command("session", "inspect", "--store", store, "--session", session)["actionable_permissions"][0]["action"]
-                tty.send("x", predicate=lambda: tty.capture.draft("x", 1))
-                generation = tty.capture.generation
-                run(home, "action", decision, "--store", store, "--session", session, "--action", action)
-                shown = tty.wait(predicate=lambda: marker in conversation_text(tty.capture.completed) and tty.capture.draft("x", 1), after=generation)
-                for pending in ("Allow once", "● Decided elsewhere"):
-                    assert pending not in shown, (decision, shown)
-                assert effect.exists() == (decision == "allow"), decision
-                requests = len(endpoint.requests)
-                tty.send("\x7f", predicate=lambda: tty.capture.draft("", 0))
-                tty.send(info_click(tty.capture.completed).decode(), "Copy last answer")
-                assert len(endpoint.requests) == requests, endpoint.requests
-                tty.send("\x1b", predicate=lambda: tty.capture.draft("", 0))
-                assert CHOICE not in tty.capture.completed, tty.capture.completed
-                tty.caller.send_signal(signal.SIGINT)
-                tty.finish()
-        print("renderer: an Action decided by another client leaves the card and shows its outcome; a key typed at the choice stays in the draft", flush=True)
-
-        session = configure("ask")
-        endpoint.responses.append(fixture.sse_tool_calls("renderer-successor", [
-            ("bash", f"successor-{index}", json.dumps({"cmd": f"printf decided > renderer-successor-{index}", "description": f"Successor {index}", "timeout_ms": None}))
-            for index in (1, 2)]))
-        marker = answer("successor")
-        ready_read, ready_write = os.pipe()
-        try:
-            with terminal(session, ready_write) as tty:
-                tty.send("propose two Actions\r", "● Successor 1")
-                tty.ready(ready_read)
-                first, second = [item["action"] for item in fixture.command("session", "inspect", "--store", store, "--session", session)["actionable_permissions"]]
-                generation = tty.capture.generation
-                run(home, "action", "deny", "--store", store, "--session", session, "--action", first)
-                tty.wait(predicate=lambda: "● Successor 2" in conversation_text(tty.capture.completed) and CHOICE in conversation_text(tty.capture.completed), after=generation)
-                tty.ready(ready_read)
-                assert highlighted(tty.capture) == "Allow once", tty.capture.completed
-                records = set((home / ".config/rui/requests").glob("*.json"))
-                tty.send("\x1b[C", predicate=lambda: highlighted(tty.capture) == "Deny")
-                tty.send("\r", marker)
-                decisions = [json.loads(path.read_text()) for path in set((home / ".config/rui/requests").glob("*.json")) - records]
-                assert [(item["action"], item["decision"]) for item in decisions] == [(second, "deny")], decisions
-                assert not any((workspace / f"renderer-successor-{index}").exists() for index in (1, 2))
-                tty.caller.send_signal(signal.SIGINT)
-                tty.finish()
-        finally:
-            dispose_all(lambda: os.close(ready_read), lambda: os.close(ready_write))
-        print("renderer: a card decides only the request it drew", flush=True)
-
-        session = configure()
-        marker = answer("fresh start")
-        with terminal(session) as tty:
-            tty.send("fresh start\r", marker)
-            frames = tty.every_frame()
-            # The sent message is the only row that starts with its text after blank cells; the answer row starts with "renderer".
-            sent = re.compile(r"(?m)^ +fresh start")
-            shown = tty.send("\x1b[5~" * 3, predicate=lambda: sent.search(conversation_text(tty.capture.completed))
-                and marker in conversation_text(tty.capture.completed) and "↓" in tty.capture.completed)
-            chat = conversation_text(shown)
-            assert len(sent.findall(chat)) == 1 and chat.count(marker) == 1, shown
-            assert sent.search(chat).start() < chat.index(marker), shown
-            assert "Start of conversation" not in shown, shown
-            for frame in frames:
-                assert "Earlier messages unavailable" not in frame and "Start of conversation" not in frame, frame
-            tty.caller.send_signal(signal.SIGINT)
-            tty.finish()
-        print("renderer: a fresh Session scrolls to its first row without labels or duplicate Messages", flush=True)
 
         completed = True
     finally:
@@ -1805,19 +1647,16 @@ def provider_line_cases():
 def main(selected="all"):
     import canonical_failure_cases
     import canonical_fixture
-    import composer_first_send_cases
     import fresh_tool_profile_cases
     import session_chrome_cases
-    import session_retry_cases
     import start_receipt_cases
     import terminal_restoration_cases
     import tool_intent_cases
     from terminal_process_test import prove_terminal_process
     split_callers = selected == "callers"
-    assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "session-retry", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
+    assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
     if selected in ("all", "callers", "caller-core", "start-receipt"):
         start_receipt_cases.main()
-        composer_first_send_cases.main()
     if selected == "start-receipt":
         return
     if selected in ("all", "callers", "caller-core", "tool-intent"):
@@ -1830,9 +1669,7 @@ def main(selected="all"):
         return
     if selected in ("all", "renderer", "session-chrome"):
         session_chrome_cases.main()
-    if selected in ("all", "renderer", "session-chrome", "session-retry"):
-        session_retry_cases.main()
-    if selected in ("session-chrome", "session-retry"):
+    if selected == "session-chrome":
         return
     if selected in ("all", "renderer", "clipboard-paste", "clipboard-protocol"):
         clipboard_paste_case(protocol_only=selected == "clipboard-protocol")

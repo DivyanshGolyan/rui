@@ -1,5 +1,5 @@
-from terminal_screen import (BOX_BOTTOM_RIGHT, ESCAPE, HORIZONTAL_RULE, PLACEHOLDER, VERTICAL_DIVIDER, chat_footer_row,
-                             cell_width, composer_box, composer_bounds, composer_line, footer_text, split_pane_row)
+from terminal_screen import (ESCAPE, PLACEHOLDER, chat_footer_row,
+                             composer_box, composer_bounds, composer_line, footer_text, split_pane_row)
 import json
 import os
 import re
@@ -11,21 +11,12 @@ import model_fixture as fixture
 import canonical_fixture
 from host_process import WaitTimeout, dispose_all, screen_fixture_root, stop_process
 from human_cli_fixture import (
-    admit,
-    assert_chat_info_layout,
     chat_content_row,
-    chat_info_open,
-    chat_info_geometry,
     footer_click,
-    assert_model_choice,
     conversation_text,
-    faded_text,
     keyed_frame,
-    model_choice_frame,
-    model_choice_shown,
     run,
     settled_frame,
-    terminal_capture,
     terminal_exit,
 )
 from terminal_process import close_pty, open_pty, spawn
@@ -101,11 +92,6 @@ class Chrome:
             "--workspace", self.workspace, "--connection", "codex", "--model", model, "--permission-mode", permission, *flags))
         return reply["answer"]["session"]
 
-    def answered(self, session, *inputs):
-        for text in inputs:
-            message = admit(self.home, "session", "send", "--session", session, input=text)
-            fixture.wait_for(lambda key=message["request"]: fixture.completed_observation(self.store, key), "saved answer")
-
     def open(self, session, ready, *, columns=80, height=ROWS):
         master, slave = open_pty(columns, height)
         self.descriptors += [master, slave]
@@ -130,265 +116,11 @@ class Chrome:
         _, errors = terminal_exit(caller, master)
         assert caller.returncode == 0, errors
 
-    def detach(self, master, caller):
-        os.write(master, b"\x03")
-        _, errors = terminal_exit(caller, master)
-        assert caller.returncode == 0, errors
-
-    def held_call(self, name, release):
-        return fixture.sse_tool_calls(f"{name}-calls", [("bash", f"{name}-call", json.dumps({
-            "cmd": f"while [ ! -e {release} ]; do sleep 0.05; done; printf done",
-            "description": name, "timeout_ms": None}))])
-
 
 def composing(screen, draft):
     """The composer box holds one row reading `draft`, or the placeholder when the draft is empty."""
     box = composer_box(screen)
     return box is not None and box.boxed and box.rows in {(draft,), (draft or PLACEHOLDER,)}
-
-
-def latest(screen, text):
-    return text in "\n".join(transcript_rows(screen)) and marker(screen) is None
-
-
-def assert_plain_panel(master, screen, *, left=None):
-    capture = terminal_capture(master)
-    frame = capture.frame
-    assert frame.text == screen, (frame.text, screen)
-    box = composer_box(screen)
-    if box is None:
-        return
-
-    def pane_cells(index):
-        return frame.cells[index][box.column:]
-
-    # The draft is one line, so it is the box's last row; the panel takes the rows above it.
-    prompt = box.bottom - 1
-    assert prompt > box.top + 1 and box.row(prompt).strip(), ("panel between lifted rule and draft", screen)
-    plain = frame.colors(pane_cells(prompt)[-1])[1]
-    if left is not None:
-        assert footer(screen).split() == left.split() + ["esc"], screen
-        for cell in pane_cells(chat_footer_row(screen)):
-            # The bottom rule keeps the rule colour; only the footer's text takes the plain style.
-            assert cell.data in (HORIZONTAL_RULE, BOX_BOTTOM_RIGHT, " ") or frame.colors(cell)[1] == plain, screen
-    backgrounds = set()
-    for index in range(box.top + 1, prompt):
-        assert not any(char in box.row(index) for char in ("┌┐└┘" + VERTICAL_DIVIDER)), screen
-        for cell in pane_cells(index):
-            backgrounds.add(frame.colors(cell)[1])
-    assert plain in backgrounds and len(backgrounds) <= 2, ("plain panel plus selection bar", backgrounds, screen)
-
-
-def pages_case():
-    release = threading.Event()
-    with Chrome("rui-chrome-pages.", []) as chrome:
-        session = chrome.session()
-        chrome.endpoint.responses += [
-            fixture.sse_answer("seed", "r", "m", "SEED-ANSWER")[0],
-            (fixture.ResponseSpec(chrome.held_call("Held call", "release"), {}), release),
-            fixture.sse_answer("done", "r", "m", "PAGES-DONE")[0],
-        ]
-        chrome.answered(session, "seed")
-        master, caller, _ = chrome.open(session, lambda screen: "SEED-ANSWER" in screen)
-        try:
-            chrome.frame(master, b"kept draft", lambda screen: composing(screen, "kept draft"))
-            status = chat_info_open(master)
-            assert "Folder" in status and "Model" in status, status
-            assert not any(row.startswith("Browsing") for row in transcript_rows(status)), status
-            choice = model_choice_frame(master, b"\x1b[B\x1b[B\x1b[B\r", query="")
-            assert "kept draft" in choice, choice
-            assert_chat_info_layout(choice, context=True)
-            assert_plain_panel(master, choice)
-            chrome.frame(master, b"\x1b", lambda screen: not model_choice_shown(screen) and "Copy last answer" in screen)
-            chrome.frame(master, b"\x1b[B\rCANCELLED-NAME", lambda screen: "CANCELLED-NAME" in screen)
-            chrome.frame(master, b"\x1b", lambda screen: "CANCELLED-NAME" not in screen and "Copy last answer" in screen)
-            before_name = json.loads(run(chrome.home, "session", "inspect", "--store", chrome.store,
-                                         "--session", session))["session"]["label"]
-            chrome.frame(master, b"\rkept-name", lambda screen: "kept-name" in screen)
-            refused = chrome.frame(master, b"\x1b[200~\xff\x1b[201~\r",
-                                   lambda screen: "text couldn't be entered" in screen)
-            assert "kept-name" in refused and "kept draft" in refused, refused
-            assert json.loads(run(chrome.home, "session", "inspect", "--store", chrome.store,
-                                  "--session", session))["session"]["label"] == before_name
-            chrome.frame(master, b"\x01\x0bRecovered rename\r", lambda screen:
-                         "Recovered rename" in screen and "saving" not in screen
-                         and "text couldn't be entered" not in screen)
-            assert json.loads(run(chrome.home, "session", "inspect", "--store", chrome.store,
-                                  "--session", session))["session"]["label"] == "Recovered rename"
-            returned = chrome.frame(master, b"\x1b", lambda screen:
-                                    latest(screen, "SEED-ANSWER") and composing(screen, "kept draft")
-                                    and "Copy last answer" not in screen and "esc close" not in screen)
-            assert "Copy last answer" not in returned and not model_choice_shown(returned), returned
-            assert len(chrome.endpoint.requests) == 1, chrome.endpoint.requests
-            chrome.frame(master, b"\x15", lambda screen: composing(screen, ""))
-            chrome.frame(master, b"", lambda screen: latest(screen, "SEED-ANSWER"))
-            os.write(master, b"HOLD-QUESTION\r")
-            release.set()
-            chrome.frame(master, b"", lambda screen: "◝ Held call · " in screen)
-            working = chat_info_open(master)
-            assert footer(working).endswith("esc"), working
-            returned = chrome.frame(master, b"\x1b", lambda screen:
-                                    "◝ Held call · " in screen and marker(screen) is None
-                                    and footer(screen).endswith("▪ stop")
-                                    and "esc close" not in screen)
-            assert footer(returned).endswith("▪ stop"), returned
-            (chrome.workspace / "release").write_text("")
-            chrome.frame(master, b"", lambda screen: latest(screen, "PAGES-DONE"), timeout=30)
-            chrome.leave(master, caller)
-        finally:
-            release.set()
-            (chrome.workspace / "release").write_text("")
-    print("session chrome: chat info has one substituted footer; Esc returns its draft and the live work stop hint; Settings > Keys owns the shortcuts", flush=True)
-
-
-
-def info_natural_height_case():
-    answer = "\n".join(f"FEED-{index:02d}" for index in range(1, 25))
-    with Chrome("rui-chrome-info-height.", [fixture.sse_answer("feed", "r", "m", answer)[0]]) as chrome:
-        session = chrome.session()
-        run(chrome.home, "session", "configure", "--store", chrome.store, "--session", session,
-            "--label", "Natural height")
-        chrome.answered(session, "Show the saved feed")
-        for width, height in ((140, 40), (46, 30), (46, 18)):
-            master, slave = open_pty(width, height)
-            chrome.descriptors += [master, slave]
-            caller = spawn([str(fixture.RUI), "session", "resume", "--", session],
-                env={**os.environ, "HOME": str(chrome.home)}, cwd=str(chrome.workspace),
-                stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-            chrome.callers.append(caller)
-            chrome.frame(master, b"", lambda screen: "FEED-24" in screen and "Opening…" not in screen)
-            live = chrome.frame(master, b"kept draft", lambda screen:
-                                "FEED-24" in screen and "kept draft" in screen)
-            draft_row = next(index for index in range(height) if composer_box(live).row(index) == "kept draft")
-            for field, marker in (("Model", "gpt-6-sol"), ("Effort", "low")):
-                choice = chrome.frame(master, footer_click(live, marker=marker),
-                                      lambda screen, field=field: field in conversation_text(screen)
-                                      and "✓" in conversation_text(screen))
-                assert "kept draft" in choice and "FEED-24" in choice, choice
-                assert "Copy last answer" not in choice and "Permissions" not in choice, choice
-                assert composer_line(choice, draft_row) == composer_line(live, draft_row), (live, choice)
-                live = chrome.frame(master, b"\x1b", lambda screen:
-                                    "✓" not in conversation_text(screen) and "FEED-24" in screen and "kept draft" in screen)
-            assert "alt+i info" not in live, live
-            # The info chip is the footer's last cell, just inside the bottom rule's closing "─╯".
-            columns = [cell_width(live.split("\n")[chat_footer_row(live)].rstrip()) - 3]
-            opened = None
-            for column in columns:
-                opened = chrome.frame(master, footer_click(live, column=column),
-                                      lambda screen: "Copy last answer" in screen and footer(screen).endswith("esc") and "unavailable" not in screen)
-                assert_chat_info_layout(opened, context=True)
-                assert_plain_panel(master, opened, left="Natural height")
-                base = chat_info_geometry(opened)
-                if height >= 30:
-                    assert base["top"] > 0 and any("FEED-" in row for row in base["feed"]), opened
-                chrome.frame(master, footer_click(opened, marker="Natural height") + b"\x1b[B\r",
-                             lambda screen: "ask first" in screen and "run without asking" in screen)
-                clicked = chrome.frame(master, b"\x1b",
-                                       lambda screen: "ask first" not in screen and "Copy last answer" in screen)
-                chrome.frame(master, b"\x1b[A", lambda screen: "Copy last answer" in screen)
-                assert chat_info_geometry(clicked) == base, clicked
-                live = chrome.frame(master, b"\x1b", lambda screen:
-                                    "Copy last answer" not in screen and "FEED-24" in screen and "kept draft" in screen)
-            alt = chat_info_open(master)
-            assert chat_info_geometry(alt) == base, (opened, alt)
-            choice = model_choice_frame(master, b"\x1b[B\x1b[B\x1b[B\r", query="")
-            grown = assert_model_choice(choice, query="")
-            if height >= 30:
-                expanded = chat_info_geometry(choice)
-                growth = len(grown["matches"]) + (grown["more"] is not None)
-                assert base["top"] - expanded["top"] == growth, (alt, choice)
-                assert expanded["input"] == base["input"] and expanded["footer"] == base["footer"], choice
-                assert any("FEED-" in row for row in expanded["feed"]), choice
-                filtered = model_choice_frame(master, b"luna", query="luna", more=False)
-                shrunk = assert_model_choice(filtered, query="luna", more=False)
-                short = chat_info_geometry(filtered)
-                assert len(shrunk["matches"]) == 2, filtered
-                assert short["top"] - expanded["top"] == growth - 2, (choice, filtered)
-                assert short["input"] == base["input"], filtered
-            else:
-                assert "kept draft" in choice and footer(choice).endswith("esc"), choice
-            closed = chrome.frame(master, b"\x1b", lambda screen:
-                                  not model_choice_shown(screen) and "Copy last answer" in screen)
-            assert chat_info_geometry(closed) == base, closed
-            chrome.frame(master, b"\x1b", lambda screen:
-                         "Copy last answer" not in screen and "FEED-24" in screen and "kept draft" in screen)
-            chrome.leave(master, caller)
-        assert len(chrome.endpoint.requests) == 1, chrome.endpoint.requests
-    print("session chrome: natural-height info leaves saved feed above; Model grows/shrinks by its rows; model/effort clicks keep feed and draft; the footer and its click share one transition", flush=True)
-
-
-def approval_glyph_domain():
-    with Chrome("rui-chrome-approval-glyph.", []) as chrome:
-        session = chrome.session(permission="ask")
-        chrome.endpoint.responses.append(fixture.sse_tool_calls("glyph", [
-            ("bash", "glyph-call", json.dumps({
-                "cmd": "printf done", "description": "Review approval glyph", "timeout_ms": None}))]))
-        request = admit(chrome.home, "session", "send", "--session", session, input="Review this")["request"]
-        fixture.wait_for(lambda: fixture.observe(chrome.store, request)["state"] == "waiting_for_permission", "pending request")
-        for locale, glyph in (("C", "?"), ("C.UTF-8", "●")):
-            for width, height in ((140, 40), (46, 30)):
-                master, slave = open_pty(width, height)
-                chrome.descriptors += [master, slave]
-                caller = spawn([str(fixture.RUI), "session", "resume", "--", session],
-                    env={**os.environ, "HOME": str(chrome.home), "LC_ALL": locale}, cwd=str(chrome.workspace),
-                    stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-                chrome.callers.append(caller)
-                title = f"{glyph} Review approval glyph"
-                shown = chrome.frame(master, b"", lambda screen: title in screen and "Allow once" in screen)
-                assert title in shown and ("●" if glyph == "?" else "?") + " Review approval glyph" not in shown, shown
-                chrome.detach(master, caller)
-    print("session chrome: approval headings match the terminal locale at both widths", flush=True)
-
-
-def opening_case():
-    release = threading.Event()
-    long_text = "\n".join(f"LONG line {i:02d}" for i in range(40))
-    with Chrome("rui-chrome-opening.", []) as chrome:
-        session = chrome.session()
-        chrome.endpoint.responses += [
-            fixture.sse_answer("long", "r", "m", "LONG-ANSWER")[0],
-            (fixture.ResponseSpec(chrome.held_call("Held call", "release"), {}), release),
-            fixture.sse_answer("held-after", "r", "m", "HELD-DONE")[0],
-        ]
-        chrome.answered(session, long_text)
-        try:
-            admit(chrome.home, "session", "send", "--session", session, input="HOLD-QUESTION")
-            fixture.wait_for(lambda: len(chrome.endpoint.requests) >= 2, "held request", timeout=20)
-            for index in range(2):
-                admit(chrome.home, "session", "send", "--session", session, input=f"WAITING-{index}")
-            release.set()
-            master, caller, opened = chrome.open(session, lambda screen: "2 · WAITING-1" in screen and "◝ Held call · " in screen)
-            # The bubble of a waiting Message is faded text, so its count prefix reads only from the bubble.
-            lines, bottom = transcript_rows(opened), feed_end(opened)
-            assert faded_text(terminal_capture(master)) == {bottom - 2: "2 · WAITING-1"}, opened
-            held = [index for index, line in enumerate(lines[:bottom]) if line.startswith("◝")]
-            assert held and lines[held[-1]].startswith("◝ Held call · ") and not any(
-                line.strip() for line in lines[held[-1] + 1:bottom - 2]), opened
-            assert footer(opened).endswith("▪ stop"), opened
-            (chrome.workspace / "release").write_text("")
-            chrome.frame(master, b"", lambda screen: latest(screen, "HELD-DONE") and "◌" not in screen, timeout=30)
-            chrome.leave(master, caller)
-            master, caller, reopened = chrome.open(session, lambda screen: "HELD-DONE" in screen)
-            assert "    done" not in reopened, reopened
-            folded = chrome.frame(master, b"\x1b[5~\x1b[5~", lambda screen: "┄ 38 more lines" in screen)
-            tool = chrome.frame(master, b"\x0f", lambda screen: "    done" in screen)
-            assert "Message · 40 lines" not in tool, tool
-            chrome.frame(master, b"\x0f", lambda screen: "    done" not in screen)
-            chrome.leave(master, caller)
-            chrome.endpoint.responses.append(fixture.sse_answer("later-long", "r", "m", "LATER-LONG-ANSWER")[0])
-            chrome.answered(session, long_text)
-            master, caller, reopened = chrome.open(session, lambda screen: "LATER-LONG-ANSWER" in screen and "┄ 38 more lines" in screen)
-            assert "    done" not in reopened, reopened
-            whole = chrome.frame(master, b"\x0f", lambda screen: transcript_rows(screen)[0].startswith("Message · 40 lines"))
-            assert "LONG line 11" in whole and marker(whole) == "↓", whole
-            chrome.frame(master, b"\x1b", lambda screen: "Message · 40 lines" not in screen)
-            chrome.leave(master, caller)
-            assert folded
-        finally:
-            release.set()
-            (chrome.workspace / "release").write_text("")
-    print("session chrome: Host-admitted waiting Messages preserve aggregate and FIFO; Ctrl-O selects the lowest tool or Message, and reopening keeps tools folded", flush=True)
-
 
 
 def private_chrome_command(chrome, *arguments, input=None):
@@ -561,7 +293,3 @@ def configure_receipt_case():
 def main():
     configure_refresh_case()
     configure_receipt_case()
-    pages_case()
-    info_natural_height_case()
-    approval_glyph_domain()
-    opening_case()

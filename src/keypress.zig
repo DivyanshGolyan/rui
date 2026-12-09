@@ -133,6 +133,7 @@ test "a choice takes its arrows and Enter, the screen's keys and typing, and ref
         .{ .bytes = "\x1b[97;3u", .expected = .refused },
         .{ .bytes = "\x1b[27;3;97~", .expected = .refused },
         .{ .bytes = "\x1bu", .expected = .refused },
+        .{ .bytes = "\x1bs", .expected = .refused },
         .{ .bytes = "\x1c", .expected = .refused },
         .{ .bytes = "\x1b[113;5u", .expected = .refused },
         .{ .bytes = "\x01", .expected = .refused },

@@ -7532,7 +7532,7 @@
     },
     {
       "name": "focus-browse-wide",
-      "note": "Wide keyboard list selection settles through the existing open transition; the highlighted other chat is already in the main pane.",
+      "note": "Wide keyboard list moves only move the highlight: the open chat stays in the main pane until Enter.",
       "sizes": [
         "140x40"
       ],
@@ -7555,11 +7555,12 @@
         }
       ],
       "expect": [
-        "Alternate focus task",
+        "Alternate focus audit",
+        "Current focus task",
         "The retry draft is ready."
       ],
       "absent": [
-        "Current focus task",
+        "Alternate focus task",
         "Opening…"
       ],
       "absent_sidebar_regex": [

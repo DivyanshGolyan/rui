@@ -6,7 +6,7 @@ from pathlib import Path
 from release_numbers import (ZIG_STRING, format_source, git, main_base, migration_steps, schema_version, zig_string_value)
 
 ROOT = Path(__file__).resolve().parents[2]
-SIDE_TABLE_ONLY = ("command", "model_call", "tool_record", "admission")
+SIDE_TABLE_ONLY = ("command", "tool_record", "admission")
 # The stamp columns are a fact of every table (catalog.zig's stamp_columns), so no side table can hold them.
 STAMP_COLUMNS = frozenset(re.findall(r'"(\w+)"', re.search(r"pub const stamp_columns = \[_\]\[\]const u8\{([^}]*)\}",
                                                            (ROOT / "src/store/catalog.zig").read_text())[1]))
@@ -86,8 +86,9 @@ def side_table_violations(steps, base=None):
 
 def side_table_message(start, dialect, table):
     return (f"the {dialect} step from {start} gives {table} a column, and it is one of the tables a format rebuilds most "
-            f"often ({', '.join(SIDE_TABLE_ONLY)}). Fix: put the new fact in its own table (CREATE TABLE) keyed by the "
-            "row it describes")
+            f"often ({', '.join(SIDE_TABLE_ONLY)}). Fix: name the row that owns the fact and put the column there, or "
+            "give a one-to-many fact its own table (CREATE TABLE) keyed by the row it describes; a column on this table "
+            "is the Store owner's call (docs/contracts/store.md, Schema-change rules)")
 
 
 def copy_forcing(step):
