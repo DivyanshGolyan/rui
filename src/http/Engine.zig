@@ -4,6 +4,7 @@ const http = @import("http.zig");
 const policy = @import("policy.zig");
 const dial_policy = @import("dial_policy.zig");
 const liveness = @import("liveness.zig");
+const connection_state = @import("connection_state.zig");
 const Record = @import("Stream.zig");
 const Connection = @import("Connection.zig");
 const H2Session = @import("H2Session.zig");
@@ -524,7 +525,7 @@ fn freeConnection(self: *Engine) ?*Connection {
         return connection;
     }
     for (self.active()) |*connection| {
-        if ((connection.state == .ready or connection.state == .draining) and connection.inFlight() == 0) {
+        if (connection_state.reclaimable(connection.state, connection.inFlight())) {
             connection.close(.goaway);
             return connection;
         }
@@ -557,10 +558,13 @@ fn sendAll(self: *Engine) void {
 fn checkLiveness(self: *Engine) void {
     const time = self.clock.now();
     for (self.active()) |*connection| {
-        if (connection.state != .ready and connection.state != .draining) continue;
-        if (connection.state == .draining and connection.inFlight() == 0) {
-            connection.close(.abrupt);
-            continue;
+        switch (connection_state.upkeep(connection.state, connection.inFlight())) {
+            .none => continue,
+            .close => {
+                connection.close(.abrupt);
+                continue;
+            },
+            .liveness => {},
         }
         switch (self.options.liveness.action(self.livenessFacts(connection, time))) {
             .none => {},

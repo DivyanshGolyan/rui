@@ -118,6 +118,49 @@ pub fn graphqlRateLimited(root: Value) bool {
     return false;
 }
 
+pub fn reflects(secret: []const u8, texts: []const ?[]const u8) bool {
+    if (secret.len == 0) return false;
+    for (texts) |text| if (std.mem.indexOf(u8, text orelse continue, secret) != null) return true;
+    return false;
+}
+
+pub const Keep = enum { pass, store, forget };
+
+pub fn keep(cacheable: bool, status: u16, reflected: bool) Keep {
+    if (!cacheable or status != 200) return .pass;
+    return if (reflected) .forget else .store;
+}
+
+test "a reply reflects the token only when the token is non-empty and one of its texts holds it" {
+    const Row = struct { secret: []const u8, texts: []const ?[]const u8, want: bool };
+    for ([_]Row{
+        .{ .secret = "tok", .texts = &.{ "a tok b", null, null }, .want = true },
+        .{ .secret = "tok", .texts = &.{ "body", "W/\"tok\"", null }, .want = true },
+        .{ .secret = "tok", .texts = &.{ "body", null, "<https://x/?t=tok>; rel=\"next\"" }, .want = true },
+        .{ .secret = "tok", .texts = &.{ "body", "etag", "<https://x/>" }, .want = false },
+        .{ .secret = "tok", .texts = &.{ "to", "k", null }, .want = false },
+        .{ .secret = "tok", .texts = &.{ null, null, null }, .want = false },
+        .{ .secret = "tok", .texts = &.{}, .want = false },
+        .{ .secret = "tok", .texts = &.{"TOK"}, .want = false },
+        .{ .secret = "", .texts = &.{ "tok", "anything", "" }, .want = false },
+        .{ .secret = "tok", .texts = &.{"tok"}, .want = true },
+    }) |row| try std.testing.expectEqual(row.want, reflects(row.secret, row.texts));
+}
+
+test "only a 200 reply to a cacheable read is kept, and one that reflects the token is forgotten" {
+    const Row = struct { cacheable: bool, status: u16, reflected: bool, want: Keep };
+    for ([_]Row{
+        .{ .cacheable = true, .status = 200, .reflected = false, .want = .store },
+        .{ .cacheable = true, .status = 200, .reflected = true, .want = .forget },
+        .{ .cacheable = false, .status = 200, .reflected = false, .want = .pass },
+        .{ .cacheable = false, .status = 200, .reflected = true, .want = .pass },
+        .{ .cacheable = true, .status = 304, .reflected = false, .want = .pass },
+        .{ .cacheable = true, .status = 404, .reflected = true, .want = .pass },
+        .{ .cacheable = true, .status = 201, .reflected = false, .want = .pass },
+        .{ .cacheable = false, .status = 500, .reflected = false, .want = .pass },
+    }) |row| try std.testing.expectEqual(row.want, keep(row.cacheable, row.status, row.reflected));
+}
+
 fn textDigest(root: Value, name: []const u8) ?watch.Identity {
     const value = field(root, name) catch return null;
     if (value == .null and std.mem.eql(u8, name, "body")) return identity("body-null", "");

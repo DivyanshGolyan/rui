@@ -168,15 +168,14 @@ const Backend = struct {
             response.deinit(allocator);
             return copy;
         }
-        if (response.status == 200 and endpoint != .identity) {
-            const reflected = secret.bytes.len > 0 and (std.mem.indexOf(u8, response.body, secret.bytes) != null or
-                (if (response.etag) |value| std.mem.indexOf(u8, value, secret.bytes) != null else false) or
-                (if (response.link) |value| std.mem.indexOf(u8, value, secret.bytes) != null else false));
-            if (reflected) {
+        switch (parse.keep(endpoint != .identity, response.status, parse.reflects(secret.bytes, &.{ response.body, response.etag, response.link }))) {
+            .pass => {},
+            .store => try self.cache.put(allocator, self.login, endpoint, scope, &response),
+            .forget => {
                 var uncached = response;
                 uncached.etag = null;
                 try self.cache.put(allocator, self.login, endpoint, scope, &uncached);
-            } else try self.cache.put(allocator, self.login, endpoint, scope, &response);
+            },
         }
         return response;
     }
@@ -228,7 +227,7 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
                 return null;
             };
             if (exhausted(&response)) self.backoff.limited(&response, now);
-            if (request == .workflow_rollup and self.secret.bytes.len != 0 and std.mem.indexOf(u8, response.body, self.secret.bytes) != null) return null;
+            if (request == .workflow_rollup and parse.reflects(self.secret.bytes, &.{response.body})) return null;
             const parsed = json(self.wiping, &response) catch return null;
             if (parse.graphqlRateLimited(parsed.value)) self.backoff.limited(&response, now);
             return parsed;
@@ -499,7 +498,7 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
                 return null;
             };
             if (exhausted(&response)) backoff.limited(&response, now);
-            if (self.secret.bytes.len != 0 and std.mem.indexOf(u8, response.body, self.secret.bytes) != null) return null;
+            if (parse.reflects(self.secret.bytes, &.{response.body})) return null;
             const value = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, response.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
