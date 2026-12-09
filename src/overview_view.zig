@@ -1535,6 +1535,8 @@ pub const Row = struct {
 
 pub const State = struct {
     gpa: Allocator,
+    /// The fixed memory every list below lives in, taken once at `init`.
+    storage: *Storage,
     home: []const u8,
 
     now_ms: u64 = 0,
@@ -1644,7 +1646,14 @@ pub const State = struct {
     }
 
     pub fn init(self: *State, gpa: Allocator, options: Options) error{OutOfMemory}!void {
-        self.* = .{ .gpa = gpa, .home = options.home, .login_at = options.login_at, .default = options.default };
+        // Taken raw, so its pages stay untouched (and not resident) until a list reaches them.
+        const bytes = gpa.rawAlloc(@sizeOf(Storage), .of(Storage), @returnAddress()) orelse return error.OutOfMemory;
+        const storage: *Storage = @ptrCast(@alignCast(bytes));
+        self.* = .{ .gpa = gpa, .storage = storage, .home = options.home, .login_at = options.login_at, .default = options.default };
+        inline for (@typeInfo(Storage).@"struct".field_names) |name| {
+            const list = if (comptime std.mem.eql(u8, name, "pending")) &self.walk.pending else &@field(self, name);
+            list.* = .over(&@field(storage, name));
+        }
     }
 
     pub fn nextBinding(self: *const State) Binding {
@@ -1711,7 +1720,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         self.models.menu.deinit(self.gpa);
-        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
+        self.gpa.rawFree(@as([*]u8, @ptrCast(self.storage))[0..@sizeOf(Storage)], .of(Storage), @returnAddress());
     }
 
     pub fn find(self: *const State, ref: Reference) ?*const Row {
@@ -2002,7 +2011,7 @@ pub const State = struct {
             var at = lookup(self.by_reference.items, read.reference);
             if (at == null) {
                 at = @intCast(self.rows.items.len);
-                try self.rows.append(self.gpa, .{
+                try self.rows.append(.{
                     .reference = read.reference,
                     .listed = false,
                     .label = null,
@@ -2041,7 +2050,7 @@ pub const State = struct {
             return;
         }
         const now: attention.Reading = .of(work, null);
-        try self.arrivals.append(self.gpa, .{ .key = referenceKey(ref), .listed_ms = self.now_ms, .listed = now, .status = attention.Status.next(null, null, now, opening) });
+        try self.arrivals.append(.{ .key = referenceKey(ref), .listed_ms = self.now_ms, .listed = now, .status = attention.Status.next(null, null, now, opening) });
     }
 
     fn settleArrivals(self: *State) error{OutOfMemory}!void {
@@ -2055,7 +2064,7 @@ pub const State = struct {
         }.less);
         self.forgetSeen(arrivals.len);
         const old = self.seen.items.len;
-        try self.seen.ensure(self.gpa, old + arrivals.len);
+        try self.seen.ensure(old + arrivals.len);
         for (arrivals) |arrival| self.unsettled += @intFromBool(!arrival.settled());
         self.status_changes +%= 1;
         self.seen.items.len = old + arrivals.len;
@@ -2080,7 +2089,7 @@ pub const State = struct {
         const key = referenceKey(ref);
         self.forgetSeen(1);
         const at = self.seenAt(key);
-        try self.seen.ensure(self.gpa, self.seen.items.len + 1);
+        try self.seen.ensure(self.seen.items.len + 1);
         self.seen.insertAssumeCapacity(at, .{ .key = key });
         return &self.seen.items[at];
     }
@@ -2289,18 +2298,44 @@ const Node = struct {
 
 const SortKey = struct { pin_order: ?u64, key: u128, index: u32 };
 
+/// The held archived window's most rows: the view plus the margins read around it, and a page
+/// each way (`archivedReads`).
+const archived_capacity = max_view_rows + 6 * max_screen_rows + 2 * @as(usize, archived_page_rows);
+/// The most rows held at once: the active chats past the cap a commit adds before it trims them
+/// (`capListed`), the archived window, and the open and selected chats.
+const row_capacity = 2 * max_rows + archived_capacity + 4;
+
+/// The memory of every list the overview holds, sized to their bounds.
+const Storage = struct {
+    rows: [row_capacity]Row,
+    pending: [row_capacity]Row,
+    by_reference: [row_capacity]Keyed,
+    order: [row_capacity]u32,
+    sort_keys: [row_capacity]SortKey,
+    nodes: [row_capacity]Node,
+    scratch: [row_capacity]u32,
+    ordered_refs: [row_capacity]Reference,
+    full_order: [row_capacity]u32,
+    /// Past `max_seen` by at most the chats whose terminal clears are owed (`forgetSeen`).
+    seen: [max_seen + row_capacity]Seen,
+    arrivals: [row_capacity]Seen,
+    folded: [max_rows]Reference,
+};
+
+/// A list over a fixed slice of the overview's `Storage`: it never grows past it, since every
+/// list has a bound (`max_rows`, `max_seen`, the archived window) the storage is sized for.
 fn Vec(comptime T: type) type {
     return struct {
         items: []T = &.{},
         capacity: usize = 0,
         const Self = @This();
 
-        fn ensure(self: *Self, gpa: Allocator, total: usize) error{OutOfMemory}!void {
-            if (total <= self.capacity) return;
-            const capacity = @max(total, 2 * self.capacity, 8);
-            const memory = try gpa.realloc(self.items.ptr[0..self.capacity], capacity);
-            self.items = memory[0..self.items.len];
-            self.capacity = capacity;
+        fn over(buffer: []T) Self {
+            return .{ .items = buffer[0..0], .capacity = buffer.len };
+        }
+
+        fn ensure(self: *Self, total: usize) error{OutOfMemory}!void {
+            if (total > self.capacity) return error.OutOfMemory;
         }
 
         fn appendAssumeCapacity(self: *Self, value: T) void {
@@ -2309,8 +2344,8 @@ fn Vec(comptime T: type) type {
             self.items[self.items.len - 1] = value;
         }
 
-        fn append(self: *Self, gpa: Allocator, value: T) error{OutOfMemory}!void {
-            try self.ensure(gpa, self.items.len + 1);
+        fn append(self: *Self, value: T) error{OutOfMemory}!void {
+            try self.ensure(self.items.len + 1);
             self.appendAssumeCapacity(value);
         }
 
@@ -2319,11 +2354,6 @@ fn Vec(comptime T: type) type {
             self.items.len += 1;
             std.mem.copyBackwards(T, self.items[at + 1 ..], self.items[at .. self.items.len - 1]);
             self.items[at] = value;
-        }
-
-        fn deinit(self: *Self, gpa: Allocator) void {
-            gpa.free(self.items.ptr[0..self.capacity]);
-            self.* = .{};
         }
     };
 }
@@ -2850,7 +2880,7 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         return;
     };
     if (page.restarts) state.walk.clear();
-    try state.walk.pending.ensure(state.gpa, state.walk.pending.items.len + page.rows.len);
+    try state.walk.pending.ensure(state.walk.pending.items.len + page.rows.len);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
             rejectPage(state, page, effects);
@@ -2920,7 +2950,7 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
             var row = incoming;
             row.read_version = null;
             row.born_held = holding(state);
-            try state.rows.append(state.gpa, row);
+            try state.rows.append(row);
             if (classOf(state, &row).visible) state.presentation_revision +%= 1;
         };
         if (before != state.rows.items.len) try reindex(state);
@@ -3110,7 +3140,7 @@ fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{Ou
             try applyArchived(state, &state.rows.items[index], &incoming);
         } else {
             incoming.line = readableLine(incoming.first);
-            try state.rows.append(state.gpa, incoming);
+            try state.rows.append(incoming);
             try reindex(state);
         }
         if (state.entryOf(listed.reference)) |entry| {
@@ -3509,7 +3539,7 @@ fn retitle(state: *State, row: *const Row, was: []const u8) void {
 
 fn reindex(state: *State) error{OutOfMemory}!void {
     const rows = state.rows.items;
-    try state.by_reference.ensure(state.gpa, rows.len);
+    try state.by_reference.ensure(rows.len);
     state.by_reference.items.len = rows.len;
     for (state.by_reference.items, rows, 0..) |*keyed, *row, at| keyed.* = .{ .key = referenceKey(row.reference), .index = @intCast(at) };
     std.mem.sortUnstable(Keyed, state.by_reference.items, {}, struct {
@@ -3602,13 +3632,13 @@ fn classOf(state: *const State, row: *const Row) session_class.Class {
 
 fn arrange(state: *State) error{OutOfMemory}!void {
     const rows = state.rows.items;
-    try state.nodes.ensure(state.gpa, rows.len);
-    try state.scratch.ensure(state.gpa, rows.len);
-    try state.sort_keys.ensure(state.gpa, rows.len);
-    try state.order.ensure(state.gpa, rows.len);
+    try state.nodes.ensure(rows.len);
+    try state.scratch.ensure(rows.len);
+    try state.sort_keys.ensure(rows.len);
+    try state.order.ensure(rows.len);
     state.nodes.items.len = rows.len;
-    try state.ordered_refs.ensure(state.gpa, rows.len);
-    try state.full_order.ensure(state.gpa, rows.len);
+    try state.ordered_refs.ensure(rows.len);
+    try state.full_order.ensure(rows.len);
     const nodes = state.nodes.items;
     for (rows, 0..) |*row, i| {
         nodes[i] = .{
@@ -3798,7 +3828,7 @@ fn foldSelected(state: *State, folded: bool) error{OutOfMemory}!void {
     }
     if (!folded) return;
     if (state.folded.items.len == max_rows and !forgetFold(state)) return;
-    try state.folded.append(state.gpa, reference);
+    try state.folded.append(reference);
     try arrange(state);
 }
 
@@ -5702,11 +5732,11 @@ test "the person folds at most as many chats as the overview holds, forgetting t
     const leaf = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = "a1b2c3".* });
     var state = try opened(&.{ root, leaf });
     defer state.deinit();
-    try state.folded.append(state.gpa, leaf.reference);
+    try state.folded.append(leaf.reference);
     var gone: Reference = undefined;
     for (1..max_rows) |i| {
         _ = std.fmt.bufPrint(&gone, "g{d:0>5}", .{i}) catch unreachable;
-        try state.folded.append(state.gpa, gone);
+        try state.folded.append(gone);
     }
     state.cursor.selected = .{ .session = root.reference };
     try foldSelected(&state, true);
@@ -5718,7 +5748,7 @@ test "the person folds at most as many chats as the overview holds, forgetting t
     // Every fold now of a held chat: a new fold is refused, none is dropped.
     var held = try opened(&.{ root, leaf });
     defer held.deinit();
-    for (0..max_rows) |_| try held.folded.append(held.gpa, leaf.reference);
+    for (0..max_rows) |_| try held.folded.append(leaf.reference);
     held.cursor.selected = .{ .session = root.reference };
     try foldSelected(&held, true);
     try std.testing.expectEqual(@as(usize, max_rows), held.folded.items.len);
