@@ -208,7 +208,6 @@ shell-decision provider.Transfer.start
 shell-decision providers.Headers.initDevice
 shell-decision read_transcript.outline
 shell-decision read_transcript.run
-shell-decision relaunch_handoff.read
 shell-decision server.Intake.Exchange.read
 shell-decision server.Intake.serviceWorkers
 shell-decision server.serve
