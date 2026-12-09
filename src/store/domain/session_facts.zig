@@ -227,10 +227,10 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     stored: [batch]?session_head.Head = @splat(null),
     encoded: [batch]bool = @splat(false),
 
-    pub fn check(a: anytype) !void {
+    pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
         const touched = &a.store.touched;
-        if (a.store.engine.batches() or !a.store.testing_head_oracle or touched.everything or touched.count == 0) return;
+        if (batches or !a.store.testing_head_oracle or touched.everything or touched.count == 0) return;
         var ids: [change_ring.Touched.max]change_ring.Id = undefined;
         for (touched.entries[0..touched.count], ids[0..touched.count]) |*entry, *id| id.* = entry.session;
         const passes = a.store.testingAccessPasses().*;
