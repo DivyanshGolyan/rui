@@ -246,7 +246,7 @@ pub const Effects = struct {
         reset,
     };
     pub const Focus = enum { main, list, settings, sign_in };
-    pub const Delivery = struct { under: Layer.Covered, pasted: bool, wide: bool = false, list_origin: bool = true };
+    pub const Delivery = struct { under: Layer.Covered, pasted: bool, list_origin: bool = true };
     pub const Route = union(enum) {
         pass,
         sign_in,
@@ -440,7 +440,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         return .{};
     }
     if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and input.key.intent == .overview)
-        return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .wide = facts.wide, .list_origin = state.listFocused() or !facts.session_open } } };
+        return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .list_origin = state.listFocused() or !facts.session_open } } };
     if (input == .key and !state.pasting and !facts.frame.modal) {
         const move: ?Intent = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.intent == .next) null else if (input.key.intent) |intent| switch (intent) {
             .next, .previous => intent,
@@ -489,8 +489,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
     if (state.layer != .main or input == .mouse) return .{};
     const delivery: Effects.Delivery = .{ .under = .main, .pasted = state.pasting };
     if (facts.frame.modal and facts.session_open) return .{ .route = .{ .session = delivery } };
-    if (state.listFocused()) return .{ .route = .{ .overview = .{ .under = .main, .pasted = state.pasting, .wide = facts.wide } } };
-    return .{ .route = if (facts.session_open) .{ .session = delivery } else .{ .overview = .{ .under = .main, .pasted = state.pasting, .wide = facts.wide } } };
+    if (state.listFocused()) return .{ .route = .{ .overview = .{ .under = .main, .pasted = state.pasting } } };
+    return .{ .route = if (facts.session_open) .{ .session = delivery } else .{ .overview = .{ .under = .main, .pasted = state.pasting } } };
 }
 
 pub fn currentFocus(state: State) Target {
@@ -874,7 +874,7 @@ test "App input list activation routes unchanged to its semantic owner" {
         var state: State = .{ .area = .list };
         for ([_]bool{ false, true }) |enter| {
             const result = step(&state, .{ .session_open = wide, .wide = wide }, .{ .key = .{ .intent = null, .enter = enter } });
-            try std.testing.expectEqual(Effects.Route{ .overview = .{ .under = .main, .pasted = false, .wide = wide } }, result.route);
+            try std.testing.expectEqual(Effects.Route{ .overview = .{ .under = .main, .pasted = false } }, result.route);
             try std.testing.expect(state.listFocused());
         }
         const resumed = step(&state, .{ .session_open = true, .wide = wide }, .focus_chat);

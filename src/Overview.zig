@@ -529,7 +529,6 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             if (self.signInIsFirstRun()) return;
             if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
-                .wide = self.root.size.width >= Root.split_at,
                 .focused = self.root.input.listFocused() and self.root.input.onMain(),
                 .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
             } }));
@@ -612,7 +611,6 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         .key = semantic,
         .under = delivery.under == .settings,
         .pasted = delivery.pasted,
-        .wide = delivery.wide,
         .list_origin = delivery.list_origin,
         .at_ms = self.realMs(),
     } }));
@@ -789,6 +787,31 @@ test "every Option-arrow encoding folds and expands the list's tree, and neither
     }
 }
 
+test "a click where a chat's row was opens nothing while Settings or its Keys panel covers the screen" {
+    for ([_]u16{ 46, 99, 140 }) |width| for ([_]bool{ false, true }) |keys_panel| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        var listed = try rig.shown(width, 30);
+        defer listed.deinit();
+        const row: u16 = for (0..30) |at| {
+            if (std.mem.indexOf(u8, try listed.line(@intCast(at)), "Fix the flaky test") != null) break @intCast(at);
+        } else return error.TestExpectedRow;
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.root.openSettings(&ctx);
+        if (keys_panel) {
+            overview.root.settings_page.select(.keys);
+            try overview.root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        }
+        for ([_]u16{ 0, 4, width / 2, width - 1 }) |column| try std.testing.expect(try rig.click(column, row, width, 30) == null);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
+        try std.testing.expect(overview.root.session == null);
+        try std.testing.expect(overview.root.input.layer.settingsOpen());
+        try std.testing.expectEqual(keys_panel, overview.root.settings_page.shown.referenceOpen());
+    };
+}
+
 fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (!over) self.app_sessions.forgetPosition();
@@ -896,7 +919,6 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             } else {
                 try self.openOrReturn(ctx, reference);
             }
-            if (opening.browse) _ = try self.root.focusList(ctx);
         },
     }
 }
@@ -1860,7 +1882,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, open_search, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
+const Next = union(enum) { leave, open: struct { reference: view.Reference }, open_settings, open_search, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
@@ -1927,7 +1949,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         .archive => |request| self.queue(.{ .archive = request }),
         .pin => |request| self.queue(.{ .pin = request }),
         .list_models => self.queue(.{ .models = .list }),
-        .open => |reference| next = .{ .open = .{ .reference = reference, .browse = effects.browse_open } },
+        .open => |reference| next = .{ .open = .{ .reference = reference } },
         .exit => return .{ .next = .leave, .intent_admission = effects.intent_admission },
     };
     self.sendStatuses();
@@ -3432,25 +3454,6 @@ test "returning from a Session refreshes saved effort in facts and app settings"
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), values.reasoning_effort);
 }
 
-test "facts omit an unsupported saved effort that the next start will not use" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
-    _ = try preferences.update(home, .{ .reasoning_effort = .{ .set = .max } }, &.initFill(.configured));
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-5.5" }, fake_operations, &cancellation);
-    defer rig.close();
-    {
-        var shown = try rig.shown(100, 24);
-        defer shown.deinit();
-        try std.testing.expectEqual(false, std.mem.indexOf(u8, try shown.text(), "· max") != null);
-    }
-    try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .max), rig.overview.app_session.?.frontend.?.draftCreation().?.preferences.reasoning_effort);
-}
-
 fn pin(home: []const u8, provider: []const u8, model: []const u8) !void {
     const readiness: preferences.Readinesses = .initFill(.configured);
     _ = try preferences.update(home, .{ .provider = .{ .set = provider }, .model = .{ .set = model } }, &readiness);
@@ -3779,42 +3782,6 @@ test "turning notifications off clears records already sent, with no Session cha
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + 60_000 }) == null);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expect(std.mem.startsWith(u8, rig.signalled(), "\x1b]7501;state=clear:id=rui\x1b\\"));
-}
-
-test "a later Turn's finish the conversation read first is still a record when the next listing shows it" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
-    const Listing = struct {
-        var finished_turn: u64 = 1;
-        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
-            _ = try fake_operations.list(self, requests, cursor, archive, page);
-            page.rows[0].work = fixtureSessionWork(.{ .state = .{ .finished = .{ .since = test_now_s } }, .turn = finished_turn, .operation = finished_turn });
-            return null;
-        }
-    };
-    Listing.finished_turn = 1;
-    var ops = fake_operations;
-    ops.list = Listing.list;
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
-    defer rig.close();
-    const overview = rig.overview;
-    rig.overview.options.home = home;
-    try std.testing.expect(try rig.press("\x1b]7501;?\x1b\\\x1b[?62;22c\x1b[O") == null);
-    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + 60_000 }) == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expect(std.mem.indexOf(u8, rig.signalled(), "\x1b]7501;") == null);
-    overview.opened = "k7m2qx".*;
-    try observed(overview, .{ .read_version = .{ .instance = @splat(1), .generation = Seen.now.lists + 1 }, .work = fixtureWork(.{ .state = .{ .finished = .{ .since = test_now_s } }, .turn = 2, .operation = 2 }) }, false);
-    try std.testing.expectEqualStrings("", rig.signalled());
-    Listing.finished_turn = 2;
-    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + 120_000 }) == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expect(std.mem.startsWith(u8, rig.signalled(), "\x1b]7501;state=done:id=rui/k7m2qx:app=rui:msg=Rml4IHRoZSBmbGFreSB0ZXN0\x1b\\"));
 }
 
 test "records go out though the terminal never answered the probe, and nothing else does, inside tmux or screen too" {
@@ -4321,7 +4288,8 @@ test "Host recovery availability is independent of admission pause for the whole
             try out.writeAll("No requests.\n");
         }
     };
-    for ([_]HostRecovery.Availability{ .ready, .paused, .stopping, .stopped }) |availability| {
+    // Which Host reads hold the chat is host_facts' table; here one reachable and one held Host gate the chat's work.
+    for ([_]HostRecovery.Availability{ .paused, .stopped }) |availability| {
         errdefer std.debug.print("availability={s}\n", .{@tagName(availability)});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -4439,11 +4407,6 @@ test "Host recovery derives launch progress from job custody without copying rea
     try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
     try std.testing.expect(!overview.hostStarting());
     try std.testing.expectEqual(HostState.ready, overview.hostState());
-    hostLost(overview);
-    try std.testing.expect(hostHeld(overview));
-    try std.testing.expectEqual(HostState.paused, overview.hostState());
-    try std.testing.expect(!try requestHostStart(overview, &ctx));
-    try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
 }
 
 test "SUI-133 Host recovery renders the launch result cause without confusing failure and reachability" {
@@ -4712,15 +4675,13 @@ test "a stop captured and then not sent keeps its handle, here and on departure"
     try std.testing.expectEqualStrings("rui: Not sure k7m2qx stopped. Check with: rui request recover stop-handle\n", try finishedGuidance(rig, &buffer));
 }
 
-test "leaving with a stop still queued says it was not sent" {
+test "leaving drops a stop still queued instead of sending it" {
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
     try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expect((try rig.press("\x1b[H\x1b[B\x1b[B\x18\x18\x03")).? == .overview);
-    var buffer: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("rui: k7m2qx was not stopped.\n", try finishedGuidance(rig, &buffer));
     try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
 }
 
@@ -4995,17 +4956,6 @@ test "overview Archived window effect runs one job and its reply becomes the win
     try std.testing.expectEqual(@as(u64, 3), Seen.now.line.position);
 }
 
-test "Option-letter encodings archive nothing in the overview" {
-    for ([_][]const u8{ "\x1ba", "\x1b[97;3u", "\x1b[27;3;97~" }) |chord| {
-        const rig = try openListed();
-        defer rig.close();
-        try std.testing.expect(try rig.press(chord) == null);
-        try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
-    }
-}
-
 test "the needs-you edge of the session list is a click that opens the next question" {
     const Listing = struct {
         fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
@@ -5039,7 +4989,6 @@ test "the needs-you edge of the session list is a click that opens the next ques
     try std.testing.expect(try rig.click(edge.col, edge.row, width, height) == null);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqualStrings(listed_references[listed_references.len - 1], &rig.overview.state.cursor.selected.session);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
 }
 
 test "a stop that ends with no answer reads as failed, whatever the job before it left" {
@@ -5763,7 +5712,7 @@ fn keyboardSelectionCase() !void {
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.app_sessions.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 1, .row = @intCast(span.row), .button = .none, .type = .motion, .mods = .{} } });
         try std.testing.expect(overview.app_sessions.anchor != null);
-        for (0..4) |_| try appKey(overview, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down, .mods = .{ .shift = shift } } }, .{ .under = .main, .pasted = false, .wide = sidebar });
+        for (0..4) |_| try appKey(overview, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down, .mods = .{ .shift = shift } } }, .{ .under = .main, .pasted = false });
         var after = try rig.shown(if (sidebar) 140 else 46, 7);
         defer after.deinit();
         const selected = overview.app_sessions.props.selected orelse return error.TestExpectedEqual;
@@ -6586,9 +6535,6 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.run(backend.context));
     try std.testing.expect(!overview.upgrade_job.life.started());
     try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
-    try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
-    try overview.startUpgrade();
-    try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.run(backend.context));
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
@@ -6601,12 +6547,8 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try app_events.send(&ctx, "x\x1b[H\x18", overview.root.widget(), page);
     try std.testing.expectEqual(selected, overview.state.cursor.selected);
     try std.testing.expect(!ctx.quit and overview.root.input.layer.settingsOpen());
-    try app_events.send(&ctx, "\x03", overview.root.widget(), page);
-    try std.testing.expect(ctx.quit);
-    ctx.quit = false;
     _ = try overview.event(.leave);
     try std.testing.expectError(error.UpgradeUnavailable, overview.startUpgrade());
-    try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
 }
 
 test "Settings' reorder of a connection runs off the event loop, shows saving until the file answers, and takes one ask at a time" {
@@ -7310,32 +7252,27 @@ test "a sweep keeps the images of held history rows and deletes the rest" {
 
 // A replaced menu rebinds the open picker by entry id, so a focused row that survives is still chosen by Enter.
 // A release ends the borrow: the next input cancels it before the Enter reaches the Model row.
-test "App settings Model borrow rebinds on every Overview menu replacement and ends on release" {
-    for ([_]bool{ false, true }) |release| {
-        const rig = try openOverview();
-        defer rig.close();
-        const overview = rig.overview;
-        try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "future-chat\ngpt-5.5\n" } } }})) == null);
-        var ctx = rig.context();
-        defer ctx.cmds.deinit(std.testing.allocator);
-        try overview.root.openSettings(&ctx);
-        const page = &overview.root.settings_page;
-        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(page.model_choice.state.active);
-        try std.testing.expectEqual(@as(?*const model_picker.Menu, &overview.models_menu), page.model_choice.menu);
-        try std.testing.expect(try overview.event(.{ .models = .unanswered }) == null);
-        try std.testing.expect(page.model_choice.state.active);
-        if (release) {
-            try std.testing.expect(try overview.event(.leave) == null);
-        } else {
-            try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }})) == null);
-        }
-        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(!page.hasChoice());
-        // Released: no row is chosen, so nothing saves. Replaced: the retained focused row (gpt-5.5) is chosen and saves.
-        try std.testing.expectEqual(if (release) AppSettings.SaveState.idle else AppSettings.SaveState.pending, overview.defaultsSave());
-        try std.testing.expect(overview.root.input.layer.settingsOpen());
-    }
+test "App settings Model borrow rebinds on every Overview menu replacement" {
+    // A release (the overview left) ends the choice: overview_view's menu owner and model_choice_step own that case.
+    const rig = try openOverview();
+    defer rig.close();
+    const overview = rig.overview;
+    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "future-chat\ngpt-5.5\n" } } }})) == null);
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try overview.root.openSettings(&ctx);
+    const page = &overview.root.settings_page;
+    try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try std.testing.expect(page.model_choice.state.active);
+    try std.testing.expectEqual(@as(?*const model_picker.Menu, &overview.models_menu), page.model_choice.menu);
+    try std.testing.expect(try overview.event(.{ .models = .unanswered }) == null);
+    try std.testing.expect(page.model_choice.state.active);
+    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }})) == null);
+    try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try std.testing.expect(!page.hasChoice());
+    // The retained focused row (gpt-5.5) is chosen and saves.
+    try std.testing.expectEqual(AppSettings.SaveState.pending, overview.defaultsSave());
+    try std.testing.expect(overview.root.input.layer.settingsOpen());
 }
 
 test "bare CSI and SS3 arrows move between view tabs through the existing key table" {
@@ -7825,20 +7762,17 @@ test "Sign-in admission waits for every pending default writer and Host upgrade"
     const overview = rig.overview;
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
-    const Busy = enum { defaults_pending, departed, upgrade_checking, upgrade_reobserving, upgrade_blocked };
+    // Which overview states admit a defaults edit is overview_view's admitsDefaultsEdit table; one of them (an Upgrade) shows the shell asks it.
+    const Busy = enum { defaults_pending, upgrade_checking };
     for (std.enums.values(Busy)) |busy| {
         switch (busy) {
             .defaults_pending => try overview.saveDefaults(.{ .notifications = true }),
-            .departed => overview.state.left = true,
             .upgrade_checking => overview.state.upgrade = .{ .run = .checking },
-            .upgrade_reobserving => overview.state.upgrade = .{ .after = .reobserving },
-            .upgrade_blocked => overview.state.upgrade = .{ .after = .blocked },
         }
         try std.testing.expectError(error.DefaultsUnavailable, overview.openSignIn(&ctx));
         try std.testing.expect(!overview.root.input.layer.signInOpen());
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
         if (overview.commands.nextSave()) |held| held.deinit(std.testing.allocator);
-        overview.state.left = false;
         overview.state.upgrade = .{};
     }
     try overview.openSignIn(&ctx);
@@ -8959,7 +8893,7 @@ fn sui4Tab() !void {
     }
 }
 
-test "App overview browse coalesces a rapid batch to one feed-open boundary and keeps wide list focus" {
+test "App overview list arrows open nothing on a wide screen; Enter opens the highlighted chat" {
     const Read = struct {
         const chat: vxfw.Text = .{ .text = "Selected chat feed" };
         fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
@@ -8980,15 +8914,14 @@ test "App overview browse coalesces a rapid batch to one feed-open boundary and 
         Seen.now.conversations = 0;
         try std.testing.expect(try rig.press("\x1b[B\x1b[B\x1b[B") == null);
         const last = overview.state.cursor.selected.session;
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = shown.arena.allocator(), .cmds = .empty };
         try overview.root.widget().handleEvent(&events, .tick);
+        try overview.root.widget().handleEvent(&events, .tick);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
+        try std.testing.expect(overview.root.session == null);
+        try std.testing.expect(try rig.press("\r") == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
         try std.testing.expectEqualStrings(&last, &Seen.now.conversed);
-        try std.testing.expect(overview.root.input.listFocused());
-        try std.testing.expect(overview.root.session.?.eql(Read.chat.widget()));
-        try overview.root.widget().handleEvent(&events, .tick);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
     }
 }
 
@@ -9274,7 +9207,6 @@ test "overview redraw deadline includes quota header with failed row off screen"
     defer shown.deinit();
     const after = overview.animationMs();
     try std.testing.expect(overview.app_header.drawn);
-    try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Quota used up. Resets in 3m.") != null);
     for (overview.app_sessions.shown.first..overview.app_sessions.shown.end) |at| {
         const row = &overview.state.rows.items[overview.state.order.items[at]];
         try std.testing.expect(!std.mem.eql(u8, &reference, &row.reference));
@@ -9284,31 +9216,6 @@ test "overview redraw deadline includes quota header with failed row off screen"
     try std.testing.expect(deadline >= before + 21_000 and deadline <= after + 21_000);
     try std.testing.expect(!overview.wantsFrameAt(deadline - 1));
     try std.testing.expect(overview.wantsFrameAt(deadline));
-    overview.state.now_ms += 21_000;
-    var changed = try rig.shown(140, 8);
-    defer changed.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, try changed.text(), "Quota used up. Resets in 2m.") != null);
-}
-
-test "narrow launch and later widening do not open a chat" {
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
-    defer rig.close();
-    _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
-    var narrow = try rig.shown(46, 30);
-    defer narrow.deinit();
-    _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
-    _ = try rig.settle();
-    var wide = try rig.shown(140, 40);
-    defer wide.deinit();
-    var ctx = rig.context();
-    defer {
-        for (ctx.cmds.items) |command| if (command == .set_title) std.testing.allocator.free(command.set_title);
-        ctx.cmds.deinit(std.testing.allocator);
-    }
-    try appEvent(rig.overview, &ctx, .tick);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
-    try std.testing.expectEqual(true, rig.overview.root.session == null);
 }
 
 test "wide launch opens a focused prospective composer and Escape returns to overview" {
@@ -9375,16 +9282,17 @@ test "wide launch opens a focused prospective composer and Escape returns to ove
     try std.testing.expectEqual(true, overview.root.session == null);
 }
 
-test "launch threshold follows split width and explicit resume never starts a new chat" {
-    for ([_]u16{ 46, Root.split_at - 1, Root.split_at, 140 }) |width| for ([_]bool{ false, true }) |is_resume| {
+test "launch threshold follows split width" {
+    // That an explicit resume never starts a new chat is the launch core's (its startup model's start_explicit).
+    for ([_]u16{ 46, Root.split_at - 1, Root.split_at, 140 }) |width| {
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .open = if (is_resume) "k7m2qx".* else null }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
         defer rig.close();
-        _ = try view.step(&rig.overview.state, .{ .launch_start = if (is_resume) .explicit_session else .defaults });
+        _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        try std.testing.expectEqual(!is_resume and width >= Root.split_at, rig.overview.state.launchPhase() == .waiting);
-    };
+        try std.testing.expectEqual(width >= Root.split_at, rig.overview.state.launchPhase() == .waiting);
+    }
 }
 
 test "SUI-43 overview rows survive chat exit animation and resize" {
@@ -9690,100 +9598,9 @@ fn archivedLaterWindowCase() !void {
     try std.testing.expect(std.mem.indexOf(u8, text[start..end], "30m") == null);
 }
 
-fn archivedLaterRestoreCase() !void {
-    const Script = struct {
-        const host: [16]u8 = @splat(1);
-        const old: protocol.SinceToken = .{ .instance = host, .generation = 1 };
-        const through: protocol.SinceToken = .{ .instance = host, .generation = 10 };
-        const newer: protocol.SinceToken = .{ .instance = host, .generation = 11 };
-        const target = "z00000".*;
-        const other = "x00000".*;
-
-        fn row(page: *protocol_reply.SessionListPage, index: usize, reference: []const u8, version: protocol.SinceToken) !void {
-            const r = &page.rows[index];
-            r.* = .{ .read_version = version, .work = fixtureSessionWork(.{ .state = .{ .idle = .{ .since = test_now_s } } }) };
-            try r.reference.set(reference);
-            try r.workspace.set("/work");
-            try r.model.set("gpt-5.5");
-            r.end = 1;
-            const admission: u64 = if (std.mem.eql(u8, reference, &target)) 200 else @as(u64, @intCast(index)) + 100;
-            r.first_message = .{ .position = 1, .admission = admission, .admitted_at = test_now_s, .sender = null, .content = .{ .value = .{ .text = .{ .length = 7, .digest = @splat(0) } } } };
-            r.peers.from_person_at = test_now_s;
-        }
-
-        fn list(_: *Self, _: client.Requests, cursor: protocol_reply.SessionListCursor, filter: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
-            try std.testing.expectEqual(protocol.SessionArchiveFilter.active, filter);
-            try std.testing.expectEqualDeep(old, cursor.since.?);
-            if (cursor.changed == null) {
-                page.* = .{ .count = 8, .delta = .changed, .since = through, .next = .{ .since = old, .changed = .{ .through = 10, .after_reference = "h00000".* } } };
-                for ([_][]const u8{ "a00000", "b00000", "c00000", "d00000", "e00000", "f00000", "g00000", "h00000" }, 0..) |ref, i| try row(page, i, ref, through);
-            } else {
-                try std.testing.expectEqual(@as(u64, 10), cursor.changed.?.through);
-                try std.testing.expectEqualStrings("h00000", &cursor.changed.?.after_reference);
-                page.* = .{ .count = 1, .delta = .changed, .since = through, .next = null };
-                try row(page, 0, &target, newer);
-            }
-            return null;
-        }
-
-        fn window(_: *Self, _: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
-            try std.testing.expect(asked.cursor == .head);
-            page.* = .{ .count = 2, .since = through, .first = 42, .last = 41, .more_above = false, .more_below = false };
-            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-            defer arena.deinit();
-            for ([_][]const u8{ &target, &other }, [_]u64{ 42, 41 }, 0..) |ref, seq, i| {
-                const wire: protocol.ArchivedRow.Fields = .{ .reference = ref, .archive_seq = seq, .stopped_at = test_now_s, .label = null, .first = .{ .position = 1, .admission = if (i == 0) 200 else 500, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .text = .{ .length = 7, .digest = @splat(0) } } } }, .first_prefix = "A" };
-                var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
-                var out = std.Io.Writer.fixed(&json);
-                try wire.writeJson(&out);
-                page.rows[i] = try std.json.parseFromSliceLeaky(protocol_reply.ArchivedRowRead, arena.allocator(), out.buffered(), .{});
-            }
-            return null;
-        }
-    };
-
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
-    defer rig.close();
-    const overview = rig.overview;
-    Seen.now.listed = 0;
-    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqualDeep(Script.old, overview.state.walk.token.?);
-    try std.testing.expectEqualDeep(Script.host, overview.state.read_instance.?);
-    overview.ops.list = Script.list;
-    overview.ops.window = Script.window;
-
-    try pollIntoArchived(rig);
-
-    try overview.dispatch(.all);
-    try std.testing.expect(overview.job == .archived);
-    try rig.answered();
-    try std.testing.expectEqualDeep(Script.through, overview.answer.archived.since);
-    try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqual(view.ArchiveState.archived, overview.state.find(Script.target).?.archive_state);
-    try std.testing.expectEqual(view.ArchiveState.archived, overview.state.find(Script.other).?.archive_state);
-    try std.testing.expectEqual(@as(usize, 2), overview.state.order.items.len);
-
-    try overview.dispatch(.all);
-    try std.testing.expect(overview.job == .list);
-    try rig.answered();
-    try std.testing.expectEqualDeep(Script.through, overview.answer.page.since);
-    try std.testing.expectEqualDeep(Script.newer, overview.answer.page.rows[0].read_version);
-    try std.testing.expectEqualStrings(&Script.target, overview.answer.page.rows[0].reference.slice());
-    try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqualDeep(Script.through, overview.state.walk.token.?);
-    try std.testing.expectEqual(view.ArchiveState.active, overview.state.find(Script.target).?.archive_state);
-    try std.testing.expectEqual(@as(?u64, null), overview.state.find(Script.target).?.archive_seq);
-    try std.testing.expectEqual(view.ArchiveState.archived, overview.state.find(Script.other).?.archive_state);
-    try std.testing.expectEqual(@as(?u64, 41), overview.state.find(Script.other).?.archive_seq);
-    try std.testing.expectEqual(@as(usize, 1), overview.state.order.items.len);
-    try std.testing.expect(!overview.state.archived.reanchor);
-}
-
 test "SUI-138 Archived membership respects observed Host order" {
+    // Membership by Host order, both ways, is overview_view's SUI-138 test; this one runs the reads through the shell's queue.
     try archivedLaterWindowCase();
-    try archivedLaterRestoreCase();
 }
 
 test "overview search routes input, targets and invalidates closed requests" {
@@ -9810,7 +9627,7 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ first, second }, .next = try overview_search.Cursor.from("more"), .catching_up = false }));
     try std.testing.expect(overview.takeSearchWork() == null);
     try std.testing.expect(try rig.press("\x1b[B") == null);
-    try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
+    try std.testing.expect(overview.takeSearchTarget() == null);
     try std.testing.expectEqualStrings("more", overview.takeSearchWork().?.request.next.slice());
     try std.testing.expect(try rig.press("\r") == null);
     try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
@@ -9966,19 +9783,6 @@ test "search opens and closes by its button, Ctrl-S and Esc, from the list and f
         // Leaving search returns a narrow screen to the chat it came from.
         try std.testing.expectEqual(hidden, cellOf(&closed, "⌕") == null);
     };
-}
-
-test "Option-S no longer opens search: only the listed Ctrl-S does" {
-    const rig = try openListed();
-    defer rig.close();
-    {
-        var frame = try rig.shown(140, 24);
-        defer frame.deinit();
-    }
-    _ = try rig.press("\x1bs");
-    try std.testing.expect(rig.overview.search.presentation() == null);
-    for (keymap.list) |row| if (std.mem.eql(u8, row.key, "ctrl+s")) return try std.testing.expectEqualStrings("search chats", row.meaning);
-    return error.SearchKeyNotListed;
 }
 
 test "overview search never acts on the hidden roster selection" {

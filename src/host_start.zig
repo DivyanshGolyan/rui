@@ -640,7 +640,8 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         } else add: {
             try list.array.append(try jsonValue(gpa, .{
                 .name = name,
-                .formats = .{.{ .family = "responses", .dialect = "openai-responses/2", .web_search = false }},
+                // An added endpoint may be any Responses server; only the plain shape is safe to assume.
+                .formats = .{.{ .family = "responses", .dialect = "open-responses/1", .web_search = false }},
                 .headers = &[_]std.json.Value{},
                 .refusals = &[_]std.json.Value{},
                 .assign = &[_]std.json.Value{},
@@ -2313,6 +2314,14 @@ test "saved connection detail is safe to read offline and carries the entry revi
     try std.testing.expectEqual(.key, before.credential);
     try std.testing.expectEqualStrings("/responses", before.responses_path.?.slice());
     try std.testing.expectEqual(added.committed.expected.entry, before.revision);
+    {
+        // An added endpoint speaks the plain Responses shape: OpenAI's own input items are refused elsewhere.
+        var document_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const document = try std.Io.Dir.cwd().readFileAlloc(init.io, try std.fmt.bufPrint(&document_path, "{s}/host.json", .{dir}), arena.allocator(), .limited(hs.max_document_bytes));
+        const written = try parse(arena.allocator(), document, &failure);
+        const format = lookup(written, "connections").?.array.items[0].object.get("formats").?.array.items[0].object;
+        try std.testing.expectEqualStrings("open-responses/1", format.get("dialect").?.string);
+    }
     const edited = try editSavedConnection(init, dir, name, .{ .edit = .{
         .expected = before.revision,
         .patch = .{ .label = "Local endpoint", .base_url = "http://localhost:42069/v1", .credential = .keyless },

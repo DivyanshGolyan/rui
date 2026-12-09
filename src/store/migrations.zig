@@ -2149,4 +2149,14 @@ pub const steps = [_]Step{
             "CREATE INDEX action_stop_updated_at ON action_stop(updated_at)",
         },
     },
+    .{
+        // The import item that wrote an Operation (#2081), NULL on every Operation a live admission opened: nullable
+        // with no CHECK, no key and no foreign key, so MySQL adds it in place (Store rule 4).
+        .sqlite = &.{
+            "ALTER TABLE model_call ADD COLUMN import_ordinal INTEGER",
+        },
+        .mysql = &.{
+            "ALTER TABLE model_call ADD COLUMN import_ordinal BIGINT AFTER updated_at",
+        },
+    },
 };

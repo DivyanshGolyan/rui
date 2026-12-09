@@ -74,6 +74,9 @@ pub const Column = struct {
     sqlite_added: bool = false,
     /// One of the stamp columns ADD COLUMN gave every table at the stamp step (stamp_columns).
     stamp: bool = false,
+    /// A step gave this column by ADD COLUMN after the stamp step: it follows the stamp columns in a Store's own
+    /// text, and no step's CREATE TABLE holds it (schema.zig's `objectsAsCreated`).
+    after_stamps: bool = false,
     holds: enum { bytes, value } = .bytes,
 };
 
@@ -197,7 +200,14 @@ pub const tables = blk: {
     for (&stamped) |*table| {
         const engines: Engines = if (streamsPayload(table.*)) .mysql else .all;
         for (stamp_columns) |name| {
-            if (!hasColumn(table.*, name)) table.columns = table.columns ++ .{Column{ .name = name, .type = .int, .nullable = true, .stamp = true, .engines = engines }};
+            if (hasColumn(table.*, name)) continue;
+            // The stamp step ran before every step that adds a column, so the stamps come before what those added.
+            var before: []const Column = &.{};
+            var after: []const Column = &.{};
+            for (table.columns) |column| {
+                if (after.len != 0 or column.after_stamps) after = after ++ .{column} else before = before ++ .{column};
+            }
+            table.columns = before ++ .{Column{ .name = name, .type = .int, .nullable = true, .stamp = true, .engines = engines }} ++ after;
         }
     }
     break :blk stamped;
@@ -680,6 +690,10 @@ const written_tables = blk: {
                 .{ .name = "refusal_report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true },
                 .{ .name = "refusal_report_code_cut", .type = .flag, .default = "0" },
                 .{ .name = "refusal_report_message_cut", .type = .flag, .default = "0" },
+                // The import item that wrote this Operation (#2081): which one, so an imported head's `first_kept`
+                // resolves to a position, and that an import wrote it, so `compaction_writer` reads its compaction
+                // as the Host's own plain text. NULL on every Operation a live admission opened.
+                .{ .name = "import_ordinal", .type = .int, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"operation_id"},
             .uniques = &.{&.{ "operation_id", "session_ref" }},

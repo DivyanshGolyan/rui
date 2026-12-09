@@ -138,7 +138,6 @@ pub const InputDelivery = struct {
     key: Input,
     under: bool = false,
     pasted: bool = false,
-    wide: bool = false,
     list_origin: bool = true,
     at_ms: ?u64 = null,
 };
@@ -370,7 +369,7 @@ const ParentClick = struct {
 
 pub const Event = union(enum) {
     input: InputDelivery,
-    list_settled: struct { wide: bool, focused: bool, click_clock_ms: ?u64 = null },
+    list_settled: struct { focused: bool, click_clock_ms: ?u64 = null },
     /// The keyboard moved into the list.
     list_entered,
     list_presence: struct { at_ms: u64, pointer_over: bool },
@@ -663,11 +662,9 @@ const Shown = struct {
     }
 };
 
-/// The selection and the Session a wide terminal opens for browsing once it has been shown. Every change to either goes through `apply`.
+/// The list's selection: what Enter acts on. Moving it never opens anything. Every change goes through `apply`.
 const Cursor = struct {
     selected: Selection = .new_session,
-    /// Only ever the selected Session: `apply` drops it whenever the selection leaves that Session.
-    browse: ?Reference = null,
 
     const Step = enum { first, last, next, previous };
 
@@ -732,9 +729,6 @@ const Cursor = struct {
             },
             .entered => if (self.selected == .none) self.move(.next, shown),
         }
-        if (self.browse) |target| {
-            if (self.selected != .session or !std.mem.eql(u8, &self.selected.session, &target)) self.browse = null;
-        }
     }
 
     fn move(self: *Cursor, direction: Step, shown: Shown) void {
@@ -758,24 +752,6 @@ const Cursor = struct {
             .previous => current -| 1,
         };
         self.selected = if (target == 0) .new_session else if (target == 1) tab else if (target > count + 1) .settings else .{ .session = shown.ref(target - 2) };
-    }
-
-    /// A wide terminal opens the Session a key just reached, or one already waiting, once the list has settled on it.
-    fn queueBrowse(self: *Cursor, wide: bool, moved: bool) void {
-        const pending = self.browse != null;
-        self.browse = if (wide and (pending or moved) and self.selected == .session) self.selected.session else null;
-    }
-
-    fn cancelBrowse(self: *Cursor) void {
-        self.browse = null;
-    }
-
-    /// The waiting Session, if the list settled on it; the wait ends either way.
-    fn takeBrowse(self: *Cursor, wide: bool, focused: bool, listed: bool) ?Reference {
-        const target = self.browse;
-        self.browse = null;
-        if (target) |reference| if (wide and focused and listed and self.selected == .session and std.mem.eql(u8, &self.selected.session, &reference)) return reference;
-        return null;
     }
 };
 
@@ -1340,7 +1316,6 @@ pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool
 pub const IntentAdmission = enum { admitted, refused };
 
 pub const Effects = struct {
-    browse_open: bool = false,
     intent_admission: IntentAdmission = .refused,
     remember_chat: ?configure_outcome.Confirmed = null,
     items: [8]Effect = undefined,
@@ -2473,10 +2448,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 state.presentation_revision +%= 1;
                 try clickOpen(state, reference, &effects);
             }
-            if (state.cursor.takeBrowse(frame.wide, frame.focused, state.selectedRow() != null) != null) {
-                state.presentation_revision +%= 1;
-                try activateList(state, .browse, &effects);
-            }
         },
         .list_entered => {
             const before = state.cursor.selected;
@@ -2495,7 +2466,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .archived => |answer| try archivedAnswer(state, answer, &effects),
         .pointer => |pointer| try carryPointer(state, pointer, &effects),
         .clicked => |input| {
-            state.cursor.cancelBrowse();
             state.started(.engaged);
             endCarry(state);
             const candidate = if (input.target == .open) input.target.open else null;
@@ -3997,8 +3967,6 @@ fn startUpgrade(state: *State) void {
 fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{OutOfMemory}!void {
     const input = delivery.key;
     if (delivery.pasted or input == .ignored) return;
-    const browse_move = input == .action and (input.action == .previous or input.action == .next);
-    if (!browse_move) state.cursor.cancelBrowse();
     if (input == .action and input.action == .exit) {
         effects.add(.exit);
         return;
@@ -4013,7 +3981,6 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
         return;
     }
     state.cancelParentClick();
-    const before = state.cursor.selected;
     switch (input) {
         .ignored => unreachable,
         .enter => try activateList(state, .enter, effects),
@@ -4051,9 +4018,6 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
             },
         },
     }
-    if (input == .action and (input.action == .previous or input.action == .next)) {
-        state.cursor.queueBrowse(delivery.wide, !std.meta.eql(before, state.cursor.selected));
-    }
 }
 
 fn nextQuestion(state: *State, effects: *Effects) error{OutOfMemory}!void {
@@ -4088,7 +4052,7 @@ fn enterSelected(state: *State, effects: *Effects) error{OutOfMemory}!void {
     try activateList(state, .enter, effects);
 }
 
-const ListIntent = enum { enter, open_session, browse };
+const ListIntent = enum { enter, open_session };
 fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutOfMemory}!void {
     if (state.cursor.selected == .none) return;
     if (intent != .enter and state.cursor.selected != .session) return;
@@ -4099,7 +4063,7 @@ fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutO
     if (state.cursor.selected == .sessions) return selectView(state, .active, effects);
     if (state.cursor.selected == .archived) return selectView(state, .archived, effects);
     if (state.cursor.selected == .session) if (state.conversing) |open| if (std.mem.eql(u8, &state.cursor.selected.session, &open)) {
-        if (intent != .browse) effects.add(.focus_chat);
+        effects.add(.focus_chat);
         return;
     };
     if (!admitHostRequest(state)) return;
@@ -4112,7 +4076,6 @@ fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutO
         .settings, .sessions, .archived => unreachable,
         .session => if (state.selectedRow()) |row| {
             effects.add(.{ .open = row.reference });
-            effects.browse_open = intent == .browse;
         },
         .new_session => startNewSession(state, effects),
     }
@@ -5753,7 +5716,7 @@ test "SUI-101 creator tree folding and expansion" {
 }
 
 test "a tree key folds or expands only the list in front and unpasted, and never opens, replaces or reselects a chat" {
-    for ([_]bool{ false, true }) |under| for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |folded| for ([_]Action{ .collapse_tree, .expand_tree }) |action| {
+    for ([_]bool{ false, true }) |under| for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |folded| for ([_]Action{ .collapse_tree, .expand_tree }) |action| {
         var state = try opened(&.{
             session("a1b2c3", .{ .working = ago(10) }, .{ .label = "A", .descendant_count = 1 }),
             session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = "a1b2c3".* }),
@@ -5762,7 +5725,7 @@ test "a tree key folds or expands only the list in front and unpasted, and never
         selectCursor(&state, .{ .row = "a1b2c3".* });
         if (folded) _ = try press(&state, .collapse_tree);
         const selected = state.cursor.selected;
-        try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .{ .action = action }, .under = under, .pasted = pasted, .wide = wide } }));
+        try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .{ .action = action }, .under = under, .pasted = pasted } }));
         const now_folded = if (under or pasted) folded else action == .collapse_tree;
         try expectOrder(&state, if (now_folded) &.{"A"} else &.{ "A", "Child" });
         try std.testing.expectEqual(selected, state.cursor.selected);
@@ -5883,14 +5846,14 @@ fn creatorFoldCase() !void {
 /// Delivers frame-tick list_settled events every 16 ms from `clock.*` up to `to_ms`, the way the
 /// overview's tick arrives while it is responsive. Every step before the last emits nothing; the
 /// last step's effects are returned.
-fn settleFrames(state: *State, clock: *u64, wide: bool, focused: bool, to_ms: u64) !Effects {
+fn settleFrames(state: *State, clock: *u64, focused: bool, to_ms: u64) !Effects {
     const frame_ms = 16;
     while (clock.* + frame_ms < to_ms) {
         clock.* += frame_ms;
-        try expectEffects(&.{}, try step(state, .{ .list_settled = .{ .wide = wide, .focused = focused, .click_clock_ms = clock.* } }));
+        try expectEffects(&.{}, try step(state, .{ .list_settled = .{ .focused = focused, .click_clock_ms = clock.* } }));
     }
     clock.* = to_ms;
-    return step(state, .{ .list_settled = .{ .wide = wide, .focused = focused, .click_clock_ms = to_ms } });
+    return step(state, .{ .list_settled = .{ .focused = focused, .click_clock_ms = to_ms } });
 }
 
 fn creatorClickCase() !void {
@@ -5903,7 +5866,7 @@ fn creatorClickCase() !void {
     const deadline = last_before_deadline + 1;
     // A frame stall: the clock jumps 1500 ms past the deadline before the second press is handled.
     const stalled_at = deadline + 1500;
-    for ([_]bool{ false, true }) |wide| for (std.enums.values(enum { single, double, childless, focus_left, drag, ignored, paste, navigation, held_single, held_paste, late_drag, release_elsewhere, stalled, stalled_press })) |gesture| {
+    for (std.enums.values(enum { single, double, childless, focus_left, drag, ignored, paste, navigation, held_single, held_paste, late_drag, release_elsewhere, stalled, stalled_press })) |gesture| {
         var state = try opened(&.{
             session(&parent, .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 }),
             session(&child, .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent }),
@@ -5918,23 +5881,23 @@ fn creatorClickCase() !void {
         var clock: u64 = 100;
         if (gesture == .stalled or gesture == .stalled_press) {
             try expectEffects(&.{}, try step(&state, release_parent));
-            if (gesture == .stalled) try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true, .click_clock_ms = stalled_at } }));
+            if (gesture == .stalled) try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .focused = true, .click_clock_ms = stalled_at } }));
             try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = stalled_at } }));
             try expectOrder(&state, &.{"Parent"});
             clock = stalled_at;
-            try expectEffects(&.{}, try settleFrames(&state, &clock, wide, true, stalled_at + ParentClick.interval_ms));
+            try expectEffects(&.{}, try settleFrames(&state, &clock, true, stalled_at + ParentClick.interval_ms));
             try expectOrder(&state, &.{"Parent"});
             continue;
         }
         switch (gesture) {
             .held_single, .held_paste, .late_drag, .release_elsewhere => {
-                try expectEffects(&.{}, try settleFrames(&state, &clock, wide, true, deadline + 1));
+                try expectEffects(&.{}, try settleFrames(&state, &clock, true, deadline + 1));
                 switch (gesture) {
                     .held_single, .held_paste => {
                         const ignored = if (gesture == .held_paste) InputDelivery{ .key = .enter, .pasted = true } else InputDelivery{ .key = .ignored };
                         try expectEffects(&.{}, try step(&state, .{ .input = ignored }));
                         try expectEffects(&.{}, try step(&state, release_parent));
-                        try expectEffects(&.{ .{ .open = parent }, .list_models }, try settleFrames(&state, &clock, wide, true, deadline + 1));
+                        try expectEffects(&.{ .{ .open = parent }, .list_models }, try settleFrames(&state, &clock, true, deadline + 1));
                     },
                     .late_drag => {
                         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .held, .over = .archived } }));
@@ -5943,7 +5906,7 @@ fn creatorClickCase() !void {
                     .release_elsewhere => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .free, .over = null } })),
                     else => unreachable,
                 }
-                try expectEffects(&.{}, try settleFrames(&state, &clock, wide, true, deadline + 1));
+                try expectEffects(&.{}, try settleFrames(&state, &clock, true, deadline + 1));
                 continue;
             },
             else => {},
@@ -5959,7 +5922,7 @@ fn creatorClickCase() !void {
             .navigation => try expectEffects(&.{}, try press(&state, .select_next)),
             else => {},
         }
-        try expectEffects(&.{}, try settleFrames(&state, &clock, wide, gesture != .focus_left, last_before_deadline));
+        try expectEffects(&.{}, try settleFrames(&state, &clock, gesture != .focus_left, last_before_deadline));
         if (gesture == .double) {
             try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = last_before_deadline } }));
             try expectOrder(&state, &.{"Parent"});
@@ -5968,11 +5931,11 @@ fn creatorClickCase() !void {
             try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = deadline + 1 } }));
             try expectOrder(&state, &.{ "Parent", "Child" });
         }
-        if (gesture == .paste) try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true } }));
-        const settled = try settleFrames(&state, &clock, wide, true, deadline + 1);
+        if (gesture == .paste) try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .focused = true } }));
+        const settled = try settleFrames(&state, &clock, true, deadline + 1);
         const open_parent = gesture == .single or gesture == .ignored or gesture == .paste;
         try expectEffects(if (open_parent) &.{ .{ .open = parent }, .list_models } else &.{}, settled);
-    };
+    }
 }
 
 fn creatorHiddenOpenCase() !void {
@@ -7212,11 +7175,11 @@ fn cursorExpected(before: Selection, domain: []const Selection, tab: Selection, 
     };
 }
 
-test "Overview cursor decides every selection change and carries the browse target only for the selected Session" {
+test "Overview cursor decides every selection change" {
     const refs = [_][6]u8{ "aaaaaa".*, "bbbbbb".*, "cccccc".*, "zzzzzz".* };
     var archived_host: [4]Listed = undefined;
     for (refs[0..3], 0..) |*ref, index| archived_host[index] = session(ref, .{ .stopped = .{ .since = test_now_s - index - 1, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = 3 - index });
-    for ([_]usize{ 0, 1, 3 }) |count| for ([_]bool{ false, true }) |archived| for ([_]bool{ false, true }) |browsing| {
+    for ([_]usize{ 0, 1, 3 }) |count| for ([_]bool{ false, true }) |archived| {
         // Start 0 is New, 1 the tab, 2.. the rows, count + 2 Settings; count + 3 is none.
         for (0..count + 4) |start| for (std.enums.values(CursorProbe)) |probe| {
             const wants_row = probe == .click_first_row or probe == .click_last_row;
@@ -7238,10 +7201,7 @@ test "Overview cursor decides every selection change and carries the browse targ
                 _ = try refresh(&state, .full, testToken(2), active[0..count]);
                 vanished = refs[3];
             } else {
-                const row_start = start >= 2 and start <= count + 1;
-                const lead = if (browsing and row_start) start - 1 else start;
-                if (start == count + 2) _ = try press(&state, .last) else for (0..lead) |_| _ = try press(&state, .next);
-                if (browsing and row_start) _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
+                if (start == count + 2) _ = try press(&state, .last) else for (0..start) |_| _ = try press(&state, .next);
             }
             var domain: [7]Selection = undefined;
             domain[0] = .new_session;
@@ -7283,7 +7243,7 @@ test "Overview cursor decides every selection change and carries the browse targ
                 if (std.meta.eql(entry, expected)) break index;
             } else null else null;
             try std.testing.expectEqual(named_at, Lines.named(&state));
-            const settled = try step(&state, .{ .list_settled = .{ .wide = true, .focused = true } });
+            const settled = try step(&state, .{ .list_settled = .{ .focused = true } });
             for (settled.slice()) |effect| if (effect == .open) {
                 try std.testing.expect(state.cursor.selected == .session);
                 try std.testing.expectEqualStrings(&state.cursor.selected.session, &effect.open);
@@ -8005,7 +7965,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
         session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
         session("cccccc", .{ .finished = ago(3) }, .{ .label = "third" }),
     };
-    for ([_]bool{ false, true }) |wide| for (0..3) |removed_at| for ([_]Action{ .previous, .next }) |direction| {
+    for (0..3) |removed_at| for ([_]Action{ .previous, .next }) |direction| {
         var state = try opened(&rows);
         defer testRelease(&state);
         const removed = rows[removed_at];
@@ -8023,7 +7983,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
         try std.testing.expectEqual(@as(usize, 0), effects.len);
         effects = try press(&state, .open_session);
         try std.testing.expectEqual(@as(usize, 0), effects.len);
-        _ = try step(&state, .{ .input = .{ .wide = wide, .key = .{ .action = direction } } });
+        _ = try step(&state, .{ .input = .{ .key = .{ .action = direction } } });
         if (direction == .previous) {
             try std.testing.expect(state.cursor.selected == .sessions);
         } else if (removed_at != 0) {
@@ -8062,13 +8022,13 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     defer testRelease(&preview);
     _ = try step(&preview, .{ .conversation = "aaaaaa".* });
     preview.cursor.selected = .{ .session = rows[0].reference };
-    _ = try step(&preview, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
+    _ = try step(&preview, .{ .input = .{ .key = .{ .action = .next } } });
     try expectSelected(&preview, &rows[1].reference);
     var archived = rows[1];
     archived.archive_state = .archived;
     archived.archive_seq = 11;
     _ = try refresh(&preview, .changed, testToken(2), &.{archived});
-    try expectEffects(&.{}, try step(&preview, .{ .list_settled = .{ .wide = true, .focused = true } }));
+    try expectEffects(&.{}, try step(&preview, .{ .list_settled = .{ .focused = true } }));
     try std.testing.expectEqualStrings("aaaaaa", &preview.conversing.?);
 
     var views = try opened(&rows);
@@ -8141,9 +8101,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expect(views.cursor.selected == .sessions);
 
     try sUI132RefreshCase();
-    try sUI132AdjacentBrowseCase();
-    try sUI132ExplicitBrowseCase();
-    try sUI132IgnoredPasteBrowseCase();
     try sUI132ArchivedTrimCase();
 }
 
@@ -10607,153 +10564,64 @@ test "Overview list Right does not create or open Settings and clicks share resu
     try std.testing.expectEqual(@as(usize, 1), resumes);
 }
 
-test "Overview browse settles only the last wide list move and never activates controls" {
+test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows open" {
     const rows = [_]Listed{
         session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "One" }),
         session("bbbbbb", .{ .idle = ago(2) }, .{ .label = "Two" }),
         session("cccccc", .{ .idle = ago(3) }, .{ .label = "Three" }),
-        session("dddddd", .{ .idle = ago(4) }, .{ .label = "Four" }),
     };
-    for ([_]bool{ false, true }) |wide| for (std.enums.values(enum { chat, new_session, settings, rapid })) |landing| {
+    const moves = [_]Action{ .next, .previous, .first, .last, .select_next, .select_previous };
+    const starts = [_]Selection{ .new_session, .sessions, .{ .session = "aaaaaa".* }, .{ .session = "bbbbbb".* }, .{ .session = "cccccc".* }, .settings };
+    for ([_]?Reference{ null, "aaaaaa".* }) |conversing| for (starts) |start| for (moves) |action| for ([_]bool{ false, true }) |focused| {
+        var state = try opened(&rows);
+        defer testRelease(&state);
+        if (conversing) |open| _ = try step(&state, .{ .conversation = open });
+        state.cursor.selected = start;
+        for (0..3) |_| {
+            const moved = try press(&state, action);
+            for (moved.slice()) |effect| try std.testing.expect(effect != .open and effect != .compose and effect != .open_settings and effect != .focus_chat and effect != .new_session);
+        }
+        const settled = try step(&state, .{ .list_settled = .{ .focused = focused } });
+        try expectEffects(&.{}, settled);
+        if (conversing) |open| try std.testing.expectEqualStrings(&open, &state.conversing.?);
+    };
+    // The explicit gestures each open the highlighted (or adjacent) chat at once.
+    const Opener = enum { enter, right, click, next_session };
+    for (std.enums.values(Opener)) |opener| {
         var state = try opened(&rows);
         defer testRelease(&state);
         _ = try step(&state, .{ .conversation = "aaaaaa".* });
         state.cursor.selected = .{ .session = "aaaaaa".* };
-        if (landing == .settings) state.cursor.selected = .{ .session = "dddddd".* };
-        const moves: usize = if (landing == .rapid) 3 else 1;
-        var reads: usize = 0;
-        for (0..moves) |_| {
-            const effects = try step(&state, .{ .input = .{ .wide = wide, .key = .{ .action = if (landing == .new_session) .previous else .next } } });
-            for (effects.slice()) |effect| {
-                if (effect == .open) reads += 1;
-                try std.testing.expect(effect != .compose and effect != .open_settings);
-            }
-        }
-        try std.testing.expectEqual(@as(usize, 0), reads);
-        const settled = try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true } });
-        for (settled.slice()) |effect| {
-            if (effect == .open) {
-                reads += 1;
-                try std.testing.expectEqualStrings(if (landing == .rapid) "dddddd" else "bbbbbb", &effect.open);
-            }
-            try std.testing.expect(effect != .compose and effect != .open_settings and effect != .focus_chat);
-        }
-        const expected = wide and (landing == .chat or landing == .rapid);
-        try std.testing.expectEqual(@as(usize, @intFromBool(expected)), reads);
-        try std.testing.expectEqual(expected, settled.browse_open);
-        try std.testing.expectEqual(@as(usize, 0), (try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true } })).len);
-    };
-}
-
-test "Overview browse explicit Enter and Right share activation and focus departure cancels settle" {
-    for ([_]bool{ false, true }) |wide| for ([_]Input{ .enter, .{ .action = .open_session } }) |key| for ([_]Selection{ .new_session, .settings, .{ .session = "b2c3d4".* }, .{ .session = "g7h8j9".* } }) |selection| {
-        var state = try opened(&mixed);
+        _ = try press(&state, .next);
+        try expectSelected(&state, "bbbbbb");
+        const effects = switch (opener) {
+            .enter => try submit(&state),
+            .right => try press(&state, .open_session),
+            .click => try step(&state, .{ .clicked = .{ .target = .{ .open = "bbbbbb".* } } }),
+            .next_session => try press(&state, .next_session),
+        };
+        try expectEffects(&.{ .{ .open = "bbbbbb".* }, .list_models }, effects);
+        try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .focused = true } }));
+    }
+    // Enter on the open chat returns the keys to it; on New or Settings it acts, Right does not.
+    for ([_]Input{ .enter, .{ .action = .open_session } }) |key| for ([_]Selection{ .new_session, .settings, .{ .session = "aaaaaa".* } }) |selection| {
+        var state = try opened(&rows);
         defer testRelease(&state);
-        _ = try step(&state, .{ .conversation = "b2c3d4".* });
+        _ = try step(&state, .{ .conversation = "aaaaaa".* });
         state.cursor.selected = selection;
-        const effects = try step(&state, .{ .input = .{ .wide = wide, .key = key } });
-        try std.testing.expect(!effects.browse_open);
-        const expected: std.meta.Tag(Effect) = switch (selection) {
-            .none, .sessions, .archived => unreachable,
-            .new_session => if (key == .enter) .new_session else continue,
-            .settings => if (key == .enter) .open_settings else continue,
-            .session => |reference| if (std.mem.eql(u8, &reference, "b2c3d4")) .focus_chat else .open,
+        const effects = try step(&state, .{ .input = .{ .key = key } });
+        const expected: ?std.meta.Tag(Effect) = switch (selection) {
+            .new_session => if (key == .enter) .new_session else null,
+            .settings => if (key == .enter) .open_settings else null,
+            .session => .focus_chat,
+            else => unreachable,
         };
         var count: usize = 0;
-        for (effects.slice()) |effect| if (std.meta.activeTag(effect) == expected) {
+        for (effects.slice()) |effect| if (expected != null and std.meta.activeTag(effect) == expected.?) {
             count += 1;
         };
-        try std.testing.expectEqual(@as(usize, 1), count);
+        try std.testing.expectEqual(@as(usize, @intFromBool(expected != null)), count);
     };
-    var none = try opened(&mixed);
-    defer testRelease(&none);
-    none.cursor.selected = .none;
-    try expectEffects(&.{}, try submit(&none));
-    try expectEffects(&.{}, try press(&none, .open_session));
-    try std.testing.expect(none.cursor.selected == .none);
-
-    var state = try opened(&mixed);
-    defer testRelease(&state);
-    _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
-    const cancelled = try step(&state, .{ .list_settled = .{ .wide = true, .focused = false } });
-    try std.testing.expectEqual(@as(usize, 0), cancelled.len);
-}
-
-fn sUI132AdjacentBrowseCase() !void {
-    const rows = [_]Listed{
-        session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" }),
-        session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
-        session("cccccc", .{ .finished = ago(3) }, .{ .label = "third" }),
-    };
-    var state = try opened(&rows);
-    defer testRelease(&state);
-    _ = try step(&state, .{ .conversation = rows[0].reference });
-    state.cursor.selected = .{ .session = rows[0].reference };
-    _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
-    try std.testing.expectEqualSlices(u8, &rows[1].reference, &state.cursor.selected.session);
-    const activated = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next_session } } });
-    try expectEffects(&.{ .{ .open = rows[1].reference }, .list_models }, activated);
-    const settled = try step(&state, .{ .list_settled = .{ .wide = true, .focused = true } });
-    try expectEffects(&.{}, settled);
-    try std.testing.expect(!settled.browse_open);
-}
-
-fn sUI132ExplicitBrowseCase() !void {
-    const rows = [_]Listed{
-        session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" }),
-        session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
-        session("cccccc", .{ .finished = ago(3) }, .{ .label = "third" }),
-    };
-    for ([_]Input{ .enter, .{ .action = .open_session } }) |key| {
-        var state = try opened(&rows);
-        defer testRelease(&state);
-        _ = try step(&state, .{ .conversation = rows[0].reference });
-        state.cursor.selected = .{ .session = rows[0].reference };
-        _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
-        try expectSelected(&state, &rows[1].reference);
-
-        try expectEffects(&.{ .{ .open = rows[1].reference }, .list_models }, try step(&state, .{ .input = .{ .wide = true, .key = key } }));
-        const settled = try step(&state, .{ .list_settled = .{ .wide = true, .focused = true } });
-        try expectEffects(&.{}, settled);
-        try std.testing.expect(!settled.browse_open);
-    }
-}
-
-fn sUI132IgnoredPasteBrowseCase() !void {
-    const rows = [_]Listed{
-        session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" }),
-        session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
-    };
-    for ([_]InputDelivery{
-        .{ .key = .ignored, .wide = true },
-        .{ .key = .enter, .pasted = true, .wide = true },
-    }) |delivery| {
-        var state = try opened(&rows);
-        defer testRelease(&state);
-        _ = try step(&state, .{ .conversation = rows[0].reference });
-        state.cursor.selected = .{ .session = rows[0].reference };
-        _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
-        try expectSelected(&state, &rows[1].reference);
-        _ = try step(&state, .{ .input = delivery });
-        const settled = try step(&state, .{ .list_settled = .{ .wide = true, .focused = true } });
-        try expectEffects(&.{ .{ .open = rows[1].reference }, .list_models }, settled);
-        try std.testing.expect(settled.browse_open);
-    }
-}
-
-test "Overview browse New Session never activates until Enter and remains reachable from chat lists" {
-    for ([_]bool{ false, true }) |wide| {
-        var state = try opened(&mixed);
-        defer testRelease(&state);
-        state.cursor.selected = .new_session;
-        const settled = try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true } });
-        try std.testing.expectEqual(@as(usize, 0), settled.len);
-        _ = try step(&state, .{ .conversation = "b2c3d4".* });
-        _ = try step(&state, .{ .input = .{ .wide = wide, .key = .{ .action = .first } } });
-        try std.testing.expect(state.cursor.selected == .new_session);
-        _ = try step(&state, .{ .input = .{ .wide = wide, .key = .{ .action = .previous } } });
-        try std.testing.expect(state.cursor.selected == .new_session);
-    }
 }
 
 test "the shared row fitter translates source marks through normalization and clipping" {
@@ -13256,4 +13124,112 @@ test "scrolling the mouse to the end of the held chats pages too" {
     const lines = Lines.count(&state);
     _ = try step(&state, .{ .viewport = .{ .first = lines - 10, .end = lines } });
     try std.testing.expect(state.band == .below);
+}
+
+test "a later Turn's finish the open chat read first is still a done record when the next listing shows it" {
+    const ref = "k7m2qx".*;
+    var state = try opened(&.{session(&ref, .{ .finished = ago(0) }, .{ .label = "Lane", .turn = 1 })});
+    defer testRelease(&state);
+    var records: [8]StatusRecord = undefined;
+    // A finish the first listing already shows is old news: no record.
+    try expectRecords(&.{}, sentRecords(&state, &records));
+    // The chat is open, and its conversation reads Turn 2's finish before any listing does: no record yet.
+    _ = try step(&state, .{ .conversation = ref });
+    _ = sentRecords(&state, &records);
+    _ = try step(&state, .{ .observed = .{ .reference = ref, .read_version = testToken(2), .work = fixtureWork(.{ .state = .{ .finished = ago(0) }, .turn = 2, .operation = 2 }), .opening = false } });
+    try expectRecords(&.{}, sentRecords(&state, &records));
+    // The next listing shows that finish: it is a done record.
+    _ = try refresh(&state, .changed, testToken(3), &.{session(&ref, .{ .finished = ago(0) }, .{ .label = "Lane", .turn = 2 })});
+    try expectRecords(&.{.{ .reference = ref, .name = "Lane", .status = .done }}, sentRecords(&state, &records));
+}
+
+test "a stop asked for but not yet answered says on departure that the chat was not stopped" {
+    const ref = "k7m2qx".*;
+    var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{})});
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = ref };
+    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
+    var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer departure.deinit();
+    try writeDeparture(&state, null, &departure.writer);
+    try std.testing.expectEqualStrings("rui: k7m2qx was not stopped.\n", departure.written());
+}
+
+test "a click on the list's needs-you edge opens the next chat that needs the person" {
+    var state = try opened(&.{
+        session("a1b2c3", .{ .idle = ago(10) }, .{ .label = "Rests" }),
+        session("w4w4w4", .{ .approval = ago(20) }, .{ .label = "Waits", .turn = 1, .first_action = 3 }),
+    });
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = "a1b2c3".* };
+    const effects = try step(&state, .{ .clicked = .{ .target = .next_question } });
+    try expectSelected(&state, "w4w4w4");
+    try std.testing.expect(hasEffect(effects, .open));
+    for (effects.slice()) |effect| if (effect == .open) try std.testing.expectEqualStrings("w4w4w4", &effect.open);
+}
+
+test "Settings and Sign-in may save defaults only while the overview is here and no Upgrade holds it" {
+    const unchanged: upgrade_status.Run = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } };
+    const Case = struct { left: bool = false, upgrade: session_upgrade.Upgrade = .{}, admits: bool };
+    for ([_]Case{
+        .{ .admits = true },
+        .{ .left = true, .admits = false },
+        .{ .upgrade = .{ .run = .checking }, .admits = false },
+        .{ .upgrade = .{ .run = .cancelling }, .admits = false },
+        .{ .upgrade = .{ .run = unchanged }, .admits = true },
+        .{ .upgrade = .{ .run = unchanged, .after = .reobserving }, .admits = false },
+        .{ .upgrade = .{ .after = .blocked }, .admits = false },
+    }, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        state.upgrade = case.upgrade;
+        if (case.left) _ = try step(&state, .leave);
+        try std.testing.expectEqual(case.admits, admitsDefaultsEdit(&state));
+    }
+}
+
+test "SUI-138 Archived membership follows whichever Host read is newer, the window's or the walk's" {
+    const archived_row = struct {
+        fn of(ref: *const [6]u8, seq: u64) Listed {
+            return session(ref, .{ .stopped = .{ .since = test_now_s - 60, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = seq });
+        }
+    }.of;
+    // The window read after the walk's page saw the chat active: the chat stays archived.
+    {
+        const target = "b4n8wd".*;
+        var state = try opened(&.{session(&target, .{ .approval = ago(1800) }, .{ .turn = 7, .first_action = 42 })});
+        defer testRelease(&state);
+        try std.testing.expect(hasEffect(try tickPast(&state, state.now_ms + list_interval_ms), .list));
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session(&target, .{ .approval = ago(1800) }, .{ .read_version = testToken(10), .turn = 7, .first_action = 42 })}, .answer = null } } });
+        var effects: Effects = .{};
+        try changeArchiveView(&state, .archived, &effects);
+        const read = effects.slice()[0].read_archived;
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(11), .rows = &.{archived_row(&target, 42)}, .first = 42, .last = 42, .more_above = false, .more_below = false } } });
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = testToken(10) } } } });
+        const row = state.find(target).?;
+        try std.testing.expectEqual(ArchiveState.archived, row.archive_state);
+        try std.testing.expectEqual(@as(?u64, 42), row.archive_seq);
+        try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
+    }
+    // The walk read the chat restored after the window saw it archived: the chat is active again.
+    {
+        const target = "z00000".*;
+        const other = "x00000".*;
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        try std.testing.expect(hasEffect(try tickPast(&state, state.now_ms + list_interval_ms), .list));
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session("a00000", .{ .idle = ago(1) }, .{ .read_version = testToken(10) })}, .answer = null } } });
+        var effects: Effects = .{};
+        try changeArchiveView(&state, .archived, &effects);
+        const read = effects.slice()[0].read_archived;
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(10), .rows = &.{ archived_row(&target, 42), archived_row(&other, 41) }, .first = 42, .last = 41, .more_above = false, .more_below = false } } });
+        try std.testing.expectEqual(@as(usize, 2), state.order.items.len);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session(&target, .{ .idle = ago(1) }, .{ .read_version = testToken(11) })}, .answer = .{ .delta = .changed, .since = testToken(10) } } } });
+        try std.testing.expectEqual(ArchiveState.active, state.find(target).?.archive_state);
+        try std.testing.expectEqual(@as(?u64, null), state.find(target).?.archive_seq);
+        try std.testing.expectEqual(ArchiveState.archived, state.find(other).?.archive_state);
+        try std.testing.expectEqual(@as(?u64, 41), state.find(other).?.archive_seq);
+        try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
+    }
 }
