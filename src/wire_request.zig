@@ -362,8 +362,12 @@ const PartSink = struct {
     }
 };
 
+/// refuse the caller's own input, and under what name (`InputCapture.fault`). Any other
 fn partRefusal(err: anyerror) anyerror {
-    return @import("InputCapture.zig").inputRefusal(err) orelse err;
+    return switch (@import("InputCapture.zig").fault(err)) {
+        .caller => |refused| refused,
+        .host => err,
+    };
 }
 
 fn anonymousPartFile(options: ParseOptions, ordinal: u8) !std.Io.File {
