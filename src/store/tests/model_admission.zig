@@ -1899,3 +1899,68 @@ test "a Session retry resumes its saved peer task and tool result before later i
         }
     }.run);
 }
+
+test "a Session retry sends the model configured after the failure and each earlier Message once" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "receiver");
+            try submitTestMessage(&storage, &tmp, "person", "person", session.slice(), "Earlier person message");
+            const answered = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try store_testing.settleAnswerTestTurn(&storage, &tmp, answered, "answered", &.{.{ .encoded = "answered", .decoded = "answered" }});
+            var path: [protocol.max_workspace_bytes]u8 = undefined;
+            var config = try completeConfiguration("sender", "", try canonicalCwd(std.testing.io, &path), "model-a");
+            config.configuration.tools = try .of(&.{"message_agent"});
+            const sender = (try storage.configure(&config, .{})).accepted.session;
+            try submitTestMessage(&storage, &tmp, "delegate", "delegate", sender.slice(), "Delegate this task");
+            const delegation = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            var args_buf: [128]u8 = undefined;
+            const args = try std.fmt.bufPrint(&args_buf, "{{\"id\":\"{s}\",\"text\":\"Inspect the report\"}}", .{session.slice()});
+            var encoded_buf: [160]u8 = undefined;
+            const encoded = try std.fmt.bufPrint(&encoded_buf, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"Inspect the report\\\"}}", .{session.slice()});
+            try settleCallsForTesting(&storage, &tmp, delegation, "send-task", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "delegate", .decoded_call_id = "delegate", .encoded_arguments = encoded, .decoded_arguments = args }});
+            const send = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
+            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(send, session.slice(), "Inspect the report", .{}));
+            const finish_sender = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            try store_testing.settleAnswerTestTurn(&storage, &tmp, finish_sender, "sent", &.{.{ .encoded = "sent", .decoded = "sent" }});
+            const failed = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(failed, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+
+            var switch_model: wire_request.ConfigureCommand = .{};
+            try switch_model.key.set("switch-model");
+            try switch_model.session.set(session.slice());
+            switch_model.configuration.model.state = .value;
+            try switch_model.configuration.model.value.set("model-b");
+            try std.testing.expect(try storage.configure(&switch_model, .{}) == .accepted);
+            var retry: protocol.SessionRetryCommand = .{ .retry_offer = failed.turn_id };
+            try retry.session.set(session.slice());
+            try retry.key.set("retry");
+            try std.testing.expect(storage.retrySession(&retry, .{}) == .accepted);
+
+            const retried = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expect(retried.turn_id != failed.turn_id);
+            var history: TestingPage = undefined;
+            history.open(&storage, retried);
+            defer history.close();
+            var settings: HistoricalSettings = undefined;
+            try history.settings(&settings);
+            try std.testing.expectEqualStrings("model-b", settings.model.slice());
+            var cursor: TestingHistoryCursor = .{};
+            var bytes: [128]u8 = undefined;
+            const person = (try cursor.next(&history)).?;
+            try std.testing.expectEqual(historical_domain.HistoricalEntryKind.user, person.kind);
+            try std.testing.expect(person.sender == null);
+            try std.testing.expectEqualStrings("Earlier person message", try renderTestingEntry(&history, person, &bytes));
+            try std.testing.expectEqual(historical_domain.HistoricalEntryKind.provider_output, (try cursor.next(&history)).?.kind);
+            const peer = (try cursor.next(&history)).?;
+            try std.testing.expectEqual(historical_domain.HistoricalEntryKind.user, peer.kind);
+            try std.testing.expectEqualStrings(sender.slice(), peer.sender.?.slice());
+            try std.testing.expectEqualStrings("Inspect the report", try renderTestingEntry(&history, peer, &bytes));
+            try std.testing.expect((try cursor.next(&history)) == null);
+        }
+    }.run);
+}
