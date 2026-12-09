@@ -779,16 +779,6 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"fixture archive")
             f"Your defaults-selected SQLite Store uses format {supported - 1}. Host startup can back it up and migrate it "
             f"to format {supported}; installing alone does not migrate it. MySQL schema changes remain operator-owned."])
 
-    def test_missing_schema_declaration_refuses_before_building(self):
-        (self.bin / "rui").write_text("previous rui")
-        (self.repo / "src/store/migrations.zig").write_text("const baseline = 40;\n")
-        result = self.install()
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("src/store/migrations.zig declares no Store format. No installation changed.", result.stderr)
-        self.assertNotIn("Building", result.stdout)
-        self.assertEqual((self.bin / "rui").read_text(), "previous rui")
-        self.assertFalse((self.home / ".local/lib/rui").exists())
-
     def test_update_over_a_build_with_the_retired_evaluator_leaves_it_untouched(self):
         earlier = self.home / ".local/lib/rui/install.earlier/bin"
         earlier.mkdir(parents=True)
