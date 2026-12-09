@@ -24,9 +24,6 @@ pub fn local(text: []const u8, has_image: bool) Line {
 
 pub const bubble_capacity = std.fmt.count("{d} · ", .{std.math.maxInt(u64)}) + session_line.max_line_bytes + session_line.ellipsis.len;
 
-/// The text of the faded bubble for Messages the model has not read yet: the newest line, after how many wait when more than one does,
-/// spelled as the feed spells it under `method` (a cluster no cell can show becomes its escape) and cut to `width` cells.
-/// Measuring the escapes here, not the raw clusters, is what keeps the band the feed draws around this text one row tall.
 pub fn bubbleText(buffer: *[bubble_capacity]u8, line: []const u8, count: u64, width: usize, method: Method) []const u8 {
     std.debug.assert(count != 0 and line.len <= session_line.max_line_bytes);
     var joined: [bubble_capacity]u8 = undefined;
@@ -37,7 +34,6 @@ pub fn bubbleText(buffer: *[bubble_capacity]u8, line: []const u8, count: u64, wi
     const ellipsis = session_line.cells(session_line.ellipsis, method);
     var out = std.Io.Writer.fixed(buffer[0 .. buffer.len - session_line.ellipsis.len]);
     var used: usize = 0;
-    // The longest prefix that still leaves room for the ellipsis, where a cut ends.
     var cut_at: usize = 0;
     const whole = done: {
         var clusters = unicode.graphemeIterator(text);
@@ -67,7 +63,6 @@ test "the faded bubble shows the newest line after how many wait, cut to its roo
     try std.testing.expectEqualStrings("日本…", bubbleText(&buffer, "日本語です", 1, 6, .unicode));
     try std.testing.expectEqualStrings("…", bubbleText(&buffer, "also", 3, 1, .unicode));
     try std.testing.expectEqualStrings("", bubbleText(&buffer, "also", 1, 0, .unicode));
-    // A cluster no cell can show is measured, and cut, as the escape the feed draws for it.
     try std.testing.expectEqualStrings("a\\u{200b}b", bubbleText(&buffer, "a\u{200b}b", 1, 10, .unicode));
     try std.testing.expectEqualStrings("a\\u{200b}…", bubbleText(&buffer, "a\u{200b}bc", 1, 10, .unicode));
     try std.testing.expectEqualStrings("ok 🧑‍🧑‍🧑‍🧑‍🧑", bubbleText(&buffer, "ok 🧑‍🧑‍🧑‍🧑‍🧑", 1, 5, .unicode));

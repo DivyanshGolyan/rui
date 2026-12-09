@@ -1,4 +1,3 @@
-//! Same-target invocation and outcomes shared by the Linux PR CLI and Host objects.
 const std = @import("std");
 const caller_exit = @import("caller_exit.zig");
 const host_settings = @import("host_settings.zig");
@@ -13,8 +12,6 @@ pub const Request = struct {
 pub const Refusal = struct { failure: start_report.Failure, status: caller_exit.Status };
 
 pub const Invocation = struct {
-    // The Host owns its I/O and allocations. It borrows process data and the
-    // already admitted settings for the duration of the synchronous call.
     process: std.process.Init.Minimal,
     environment: *std.process.Environ.Map,
     request: Request,

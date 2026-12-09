@@ -1,6 +1,3 @@
-//! Calls an MCP server holds as tasks (#1911). The Store records each handle
-//! (its Action's `task_*` columns); this list polls them on the execution loop until each
-//! settles once through the one MCP result route.
 const std = @import("std");
 const store = @import("store.zig");
 const tool_result = @import("tool_result.zig");
@@ -23,13 +20,10 @@ const labels: action_attempt.Labels = .{
     .failure = "MCP task settlement",
 };
 
-/// How long to wait before asking again: the server's advice, kept between a floor and a cap.
 pub fn pollDelayMs(advised: ?u64) u64 {
     return std.math.clamp(advised orelse default_poll_ms, min_poll_ms, max_poll_ms);
 }
 
-/// Whether the server's time to live for the task has passed. `handed_at_s` is the
-/// Host's second when the Store recorded the handle; a null ttl never passes.
 pub fn expired(handed_at_s: u64, ttl_ms: ?u64, now_unix_ms: u64) bool {
     const ttl = ttl_ms orelse return false;
     return now_unix_ms >= (handed_at_s *| 1000) +| ttl;
@@ -56,7 +50,6 @@ pub const Handed = struct {
 };
 
 pub const Tasks = struct {
-    /// Each entry has its own allocation: a running request borrows its task id.
     held: std.ArrayList(*Held) = .empty,
     loaded: bool = false,
 
@@ -64,15 +57,12 @@ pub const Tasks = struct {
         return self.held.items.len != 0;
     }
 
-    /// A call the server just took as a task; the Store already holds its handle, so an
-    /// entry this list cannot keep is read back from the Store on the next pass.
     pub fn adopt(self: *Tasks, results: tool_result.Results, handed: Handed) void {
         self.push(results, handed, .poll) catch {
             self.loaded = false;
         };
     }
 
-    /// A call already settled after its task started: send one best-effort `tasks/cancel`.
     pub fn cancel(self: *Tasks, results: tool_result.Results, handed: Handed) void {
         self.push(results, handed, .cancel) catch return;
     }
@@ -94,7 +84,6 @@ pub const Tasks = struct {
         try self.add(results.allocator, entry);
     }
 
-    /// Every task the Store still records, read once when the Host starts. Each is polled at once.
     fn load(self: *Tasks, parts: action_attempt.Parts, results: tool_result.Results) !void {
         var after: u64 = 0;
         var page: [32]store.ServerTask = undefined;
@@ -173,7 +162,6 @@ pub const Tasks = struct {
     }
 };
 
-/// `wait`: nothing changed; `keep`: the entry moved on and stays; `drop`: it is finished.
 const Next = enum { wait, keep, drop };
 
 fn settler(parts: action_attempt.Parts, entry: *const Held) action_attempt.Held {
@@ -185,7 +173,6 @@ fn settleText(parts: action_attempt.Parts, entry: *const Held, body: []const u8)
     _ = held.settle(.{ .text = .{ .code = .indeterminate, .text = body } });
 }
 
-/// A due entry: a stop or a passed ttl settles first; otherwise ask the server.
 fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, servers: server_settings.Connections, now: u64) Next {
     if (entry.want == .poll) {
         var held = settler(parts, entry);
@@ -223,8 +210,6 @@ fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results
     return .keep;
 }
 
-/// The one move from polling to cancelling: settle the call first, so the model never
-/// waits on the server, then send one best-effort `tasks/cancel` on the next pass.
 fn abandon(entry: *Held, parts: action_attempt.Parts, body: []const u8, now: u64) Next {
     settleText(parts, entry, body);
     entry.want = .cancel;
@@ -232,7 +217,6 @@ fn abandon(entry: *Held, parts: action_attempt.Parts, body: []const u8, now: u64
     return .keep;
 }
 
-/// A request that could not start: a poll tries again later; a cancel is best effort.
 fn unsent(entry: *Held, now: u64) Next {
     return if (entry.want == .cancel) .drop else retry(entry, now);
 }
@@ -248,7 +232,6 @@ fn step(entry: *Held, running: *Running, parts: action_attempt.Parts, results: t
         .progress => return .keep,
         .ended => |ended| ended,
     };
-    // The answer's bytes live in `running` until it is freed.
     defer {
         running.deinit();
         results.allocator.destroy(running);
@@ -260,11 +243,8 @@ fn step(entry: *Held, running: *Running, parts: action_attempt.Parts, results: t
         .stopped => return retry(entry, now),
     };
     switch (answer.ended) {
-        // The poll did not reach the server; the task is still its to finish.
         .not_sent, .lost, .timed_out => return retry(entry, now),
         .outcome => |outcome| switch (outcome) {
-            // An answer without the task's state (a proxy's 502, a stray notification) says
-            // nothing about the task; only the server's own error says it is gone.
             .task_lost => |lost| if (lost == .unreadable) return retry(entry, now),
             .task => |task| switch (task.status) {
                 .working => {
@@ -335,7 +315,6 @@ test "a held task keeps its address while other tasks join and leave" {
     }
     const first = tasks.held.items[0];
     const borrowed = first.task_id.slice();
-    // Removal moves the last pointer into the hole; the entries themselves stay put.
     allocator.destroy(tasks.held.swapRemove(1));
     for (0..20) |index| tasks.adopt(results, .{ .binding = .{ .action_id = 100 + index, .parent_operation_id = 1, .turn_id = 1 }, .server = "docs", .task = .{ .id = "late", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
     try std.testing.expectEqual(first, tasks.held.items[0]);

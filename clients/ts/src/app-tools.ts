@@ -50,6 +50,32 @@ export interface AppToolServer {
 const REOPEN_MS = 250;
 const MAX_RETRY_MS = 8_000;
 
+type LineEpoch = { readonly token: string };
+
+function singleFlight(pass: () => Promise<void>): { kick(): void; idle(): Promise<void> } {
+	let running: Promise<void> | undefined;
+	let again = false;
+	const kick = () => {
+		if (running) {
+			again = true;
+			return;
+		}
+		running = pass()
+			.catch(() => {})
+			.finally(() => {
+				running = undefined;
+				if (again) {
+					again = false;
+					kick();
+				}
+			});
+	};
+	const idle = async () => {
+		while (running) await running;
+	};
+	return { kick, idle };
+}
+
 export function serveAppTools(link: ServeLink, lane: string, tools: readonly AppTool[], options: ServeOptions = {}): AppToolServer {
 	const byName = new Map(tools.map((tool) => [tool.name, tool]));
 	if (byName.size !== tools.length) throw new TypeError("serve: two app tools share a name");
@@ -59,17 +85,23 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	const stopped = new Promise<void>((resolve) => stop.signal.addEventListener("abort", () => resolve(), { once: true }));
 	const held = new Map<string, { session: string; action: string; controller: AbortController }>();
 	let line: Line | undefined;
-	let lineNumber: number | undefined;
-	let generation = 0;
+	let open: LineEpoch | undefined;
 	let claims = 0;
-	let claiming: Promise<void> | undefined;
-	let again = false;
 
 	const lineClosed = () => {
 		line = undefined;
-		lineNumber = undefined;
-		generation++;
+		open = undefined;
 		endHeld();
+	};
+
+	const adoptLine = (opened: Line): boolean => {
+		line = opened;
+		if (!opened.isOpen) {
+			lineClosed();
+			return false;
+		}
+		opened.watchAll();
+		return true;
 	};
 
 	const endHeld = () => {
@@ -113,46 +145,31 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	};
 
 	const claimAll = async () => {
-		let claim: string | undefined;
-		for (let delay = REOPEN_MS; lineNumber !== undefined && !stop.signal.aborted;) {
-			const sentUnder = generation;
-			const token = String(lineNumber);
-			const number = (claim ??= String(++claims));
+		let pendingClaim: string | undefined;
+		for (let delay = REOPEN_MS; open !== undefined && !stop.signal.aborted;) {
+			const under = open;
+			const claimNumber = (pendingClaim ??= String(++claims));
 			let reply: Schemas["AppCallClaimReply"];
 			try {
 				reply = JSON.parse((await link.exchange("/v1/app-call-claim", (store) => JSON.stringify({
-					version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: token, claim: number, served,
+					version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: under.token, claim: claimNumber, served,
 				} satisfies Schemas["AppCallClaimRequest"]))).toString("utf8")) as Schemas["AppCallClaimReply"];
 			} catch {
-				if (generation !== sentUnder) return;
+				if (open !== under) return;
 				await Promise.race([new Promise((resolve) => setTimeout(resolve, delay).unref()), stopped]);
 				delay = Math.min(delay * 2, MAX_RETRY_MS);
 				continue;
 			}
-			claim = undefined;
+			pendingClaim = undefined;
 			delay = REOPEN_MS;
-			if (reply.call === null || generation !== sentUnder) return;
+			if (reply.call === null || open !== under) return;
 			void answer(reply.call).catch(() => {});
 		}
 	};
 
-	const kick = () => {
-		if (claiming) {
-			again = true;
-			return;
-		}
-		claiming = claimAll()
-			.catch(() => {})
-			.finally(() => {
-				claiming = undefined;
-				if (again) {
-					again = false;
-					kick();
-				}
-			});
-	};
+	const claimer = singleFlight(claimAll);
 
-	const checkHeld = async (session: string | undefined) => {
+	const abortResolvedHeld = async (session: string | undefined) => {
 		for (const [handle, call] of held) {
 			if (session !== undefined && call.session !== session) continue;
 			const status = await new Session(link, call.session).readAction(call.action).catch(() => undefined);
@@ -164,17 +181,16 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 		frame(frame: LineFrame) {
 			switch (frame.type) {
 				case "hello":
-					lineNumber = frame.line;
-					generation++;
-					kick();
+					open = { token: String(frame.line) };
+					claimer.kick();
 					return;
 				case "changed":
-					void checkHeld(frame.session);
-					kick();
+					void abortResolvedHeld(frame.session);
+					claimer.kick();
 					return;
 				case "resync":
-					void checkHeld(undefined);
-					kick();
+					void abortResolvedHeld(undefined);
+					claimer.kick();
 					return;
 				default:
 					return;
@@ -190,17 +206,16 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 		while (!stop.signal.aborted) {
 			try {
 				const opened = await link.openLine(handler, stop.signal);
-				line = opened;
-				if (!opened.isOpen) lineClosed();
-				else opened.watchAll();
-				await new Promise<void>((resolve) => {
-					const poll = setInterval(() => {
-						if (line !== opened || !opened.isOpen || stop.signal.aborted) {
-							clearInterval(poll);
-							resolve();
-						}
-					}, REOPEN_MS);
-				});
+				if (adoptLine(opened)) {
+					await new Promise<void>((resolve) => {
+						const poll = setInterval(() => {
+							if (line !== opened || !opened.isOpen || stop.signal.aborted) {
+								clearInterval(poll);
+								resolve();
+							}
+						}, REOPEN_MS);
+					});
+				}
 				if (stop.signal.aborted) opened.close();
 				if (line === opened) lineClosed();
 			} catch {
@@ -210,7 +225,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 		}
 		line?.close();
 		endHeld();
-		await claiming;
+		await claimer.idle();
 	})();
 
 	options.signal?.addEventListener("abort", () => stop.abort(options.signal?.reason), { once: true });

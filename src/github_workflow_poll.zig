@@ -95,7 +95,6 @@ const CandidatePull = struct {
     head: struct { ref: []const u8, repo: struct { id: workflow.RepoId } },
 };
 
-// Returned rows live in the caller's poll arena.
 pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watch.Digest, root: Value, state: *State, tracker: *const watch.AttemptTracker) !Sample {
     state.selectHead(head);
     const pull = (try decode(WirePull, a, root)) orelse return partial;
@@ -146,18 +145,15 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             current_len += 1;
         }
     }
-    // A proof gap withholds only the affected rows. Discovery still supports exact retries.
     const due_storage = try a.alloc(workflow.Attempt.Key, tracker.dueKeyCapacity(head));
     const due = tracker.dueKeys(head, .complete, current[0..current_len], due_storage) catch return partial;
     const exact = try a.alloc(workflow.Attempt, @min(due.len, exact_limit));
     var exact_len: usize = 0;
-    // Rotate the first retry across polls. A perpetually unavailable attempt cannot monopolize this lane.
     for (0..exact.len) |offset| {
         const key = due[(state.rotation +% offset) % due.len];
         const identity = state.identity(key.run) orelse continue;
         if (identity.isRevoked()) continue;
         const reply = (try reader.read(.{ .rest = .{ .exact_attempt = key } })) orelse continue;
-        // An invalid or mismatched exact response leaves this attempt due for retry.
         const prior = (workflow.Run.parse(a, reply.value) catch |err| switch (err) {
             error.InvalidResponse => continue,
             error.OutOfMemory => return err,
@@ -169,7 +165,6 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             exact_len += 1;
         }
     }
-    // An exact reply can contradict an attribution tentatively accepted above.
     current_len = state.retainAttributed(current[0..current_len]);
     exact_len = state.retainAttributed(exact[0..exact_len]);
     state.rotation +%= exact_limit;
@@ -213,12 +208,10 @@ fn candidates(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, watched: w
             const p = (try decode(CandidatePull, a, row)) orelse return null;
             if (p.number == 0 or p.base.repo.id != watched.key.base_repo or @backingInt(p.head.repo.id) == 0 or !std.mem.eql(u8, p.head.ref, watched.source_ref)) return null;
             for (result[0..len]) |existing| if (existing.pull.number == p.number) return null;
-            // Current closed_at cannot exclude a competitor that was reopened between observations.
             result[len] = .{ .pull = .{ .base_repo = p.base.repo.id, .number = p.number }, .source_repo = p.head.repo.id, .source_ref = watched.source_ref, .created_at = workflow.Timestamp.parse(p.created_at) catch return null, .final_closed_at = null };
             len += 1;
         }
         if (!more and rows.len < watch.observation_page_size) return result[0..len];
-        // Probe one more page after a full page even when Link was omitted.
     }
     return null;
 }
@@ -277,7 +270,6 @@ fn rollup(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull) !?[]con
 }
 
 fn decode(comptime T: type, a: std.mem.Allocator, value: Value) error{OutOfMemory}!?T {
-    // A malformed document invalidates its collection. Allocation failure reaches the poll boundary.
     return std.json.parseFromValueLeaky(T, a, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,

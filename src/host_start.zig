@@ -128,9 +128,6 @@ fn saved(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, settin
     return @import("host_settings_file.zig").read(init.io, init.gpa, gpa, host, settings, checks, failure, null);
 }
 
-/// Reads the secret of the OAuth client configured for MCP server `name`, if any.
-/// Only `rui mcp sign-in` needs it: the Host refreshes with the client its
-/// sign-in record keeps, so a Host start never reads it.
 pub fn resolveMcpClientSecret(init: std.process.Init, name: []const u8, server: *hs.McpServer, failure: *start_report.Failure) !void {
     const client = server.oauth_client orelse return;
     if (client.secret.source == .default) return;
@@ -140,8 +137,6 @@ pub fn resolveMcpClientSecret(init: std.process.Init, name: []const u8, server: 
     };
 }
 
-/// Fills `settings` with the saved Host settings of the Store at `dir`, as
-/// `rui host settings` shows them, for a command that acts on one of them.
 pub fn readSaved(init: std.process.Init, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !void {
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -153,12 +148,8 @@ pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, valu
     return savedEditExpecting(init, dir, path, value, .any, failure);
 }
 
-/// Whether `path` must already hold a saved value for an edit to go ahead,
-/// decided under the same lock that writes the edit.
 pub const Expect = enum { any, absent, present };
 
-/// `savedEdit`, refused with error.SavedPresence (nothing written) when
-/// `path`'s saved presence differs from `expect`.
 pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const u8, value: ?[]const u8, expect: Expect, failure: *start_report.Failure) !void {
     if (std.mem.eql(u8, path, "connections")) {
         std.debug.assert(expect == .any);
@@ -194,7 +185,6 @@ pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const
 
 pub const Restore = enum { restored, unchanged, no_checkpoint };
 
-/// Puts back the settings document that last started the Host in `dir`, from its `host.applied` checkpoint.
 pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const host = try platform.canonicalStoreDestination(init.io, dir, &canonical);
@@ -223,13 +213,11 @@ pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
     return if (restoring.changed) .restored else .unchanged;
 }
 
-/// The document that last started a Host in the canonical `host` directory; null when its checkpoint is missing or does not read back.
 fn appliedDocument(io: std.Io, gpa: std.mem.Allocator, host: []const u8) error{OutOfMemory}!?[]const u8 {
     const path = try std.fs.path.join(gpa, &.{ host, checkpoint.filename });
     const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
     const bytes = (private_file.read(io, path, buffer) catch return null) orelse return null;
     const snapshot = checkpoint.inspect(bytes, host) catch return null;
-    // A Host that last started with no host.json started from the empty document.
     return snapshot.document orelse "{}";
 }
 
@@ -336,7 +324,6 @@ pub const SavedConnections = struct {
         return self.entries[0..self.len];
     }
 
-    /// Whether the Host would add a new connection under `name` (the same rule as its add, `addRefusal`).
     pub fn admitsNew(self: *const SavedConnections, name: served_connection.Name) bool {
         const listed = for (self.slice()) |entry| {
             if (entry.name.eql(name)) break true;
@@ -352,8 +339,6 @@ pub const SavedConnections = struct {
     }
 };
 
-/// Why the Host refuses to add a connection named `name`, or null when it adds it: a saved connection has the name, or
-/// the name was removed or belongs to a built-in provider.
 pub fn addRefusal(listed: bool, retired: bool, name: []const u8) ?enum { conflict, reserved } {
     if (listed) return .conflict;
     if (retired or std.meta.stringToEnum(protocol.Provider, name) != null) return .reserved;
@@ -379,7 +364,6 @@ test "a new connection's name is refused when saved, removed or built in, and th
     }
 }
 
-/// `dir` is the local Host settings directory selected by the caller.
 pub fn inspectSavedConnections(init: std.process.Init, dir: []const u8, failure: *start_report.Failure) !SavedConnections {
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -425,7 +409,6 @@ pub const SavedConnectionDetail = struct {
     label: []const u8,
     base_url: []const u8,
     responses_path: ?protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
-    /// The request shape of the connection's one Responses format; null when it has another shape of formats.
     dialect: ?protocol.Codec,
     revision: SavedRevision,
     credential: SavedCredentialKind,
@@ -437,7 +420,6 @@ pub const SavedConnectionDetail = struct {
     }
 };
 
-/// Returns editable fields and their revision from one private settings read.
 pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: served_connection.Name, allocator: std.mem.Allocator, failure: *start_report.Failure) !?SavedConnectionDetail {
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -475,7 +457,6 @@ fn readSavedConnectionSettings(init: std.process.Init, dir: []const u8, scratch:
 
 pub const CredentialEdit = union(enum) {
     keyless,
-    /// The caller owns and wipes the borrowed input. The transaction never adds it to JSON.
     pasted_key: []const u8,
     file: []const u8,
     environment: []const u8,
@@ -486,12 +467,10 @@ pub const ConnectionPatch = struct {
     label: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
     credential: ?CredentialEdit = null,
-    /// The request shape of the connection's one Responses format.
     dialect: ?protocol.Codec = null,
 };
 
 pub const ConnectionChange = union(enum) {
-    /// The form chooses `dialect`; the Host refuses one that is not a Responses dialect.
     add: struct { label: []const u8, base_url: []const u8, credential: CredentialEdit, dialect: protocol.Codec },
     edit: struct { expected: SavedRevision, patch: ConnectionPatch },
     remove: SavedRevision,
@@ -515,7 +494,6 @@ pub fn editSavedConnection(init: std.process.Init, dir: []const u8, name: served
     return publishNamedConnection(init, dir, name, .{ .change = change }, failure, .{});
 }
 
-/// Recheck the attempted publication under the settings lock without replaying it.
 pub fn confirmSavedConnection(init: std.process.Init, dir: []const u8, check: PublicationCheck, failure: *start_report.Failure) !ConnectionPublication {
     return publishNamedConnection(init, dir, check.name, .{ .confirm = check.expected }, failure, .{});
 }
@@ -691,7 +669,6 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
     return .{ .write = .{ .document = document.*, .receipt = .{ .named = check }, .key = key } };
 }
 
-/// Sets the dialect of a saved entry's one Responses format, copying what it changes so the prior document stays intact.
 fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, dialect: protocol.Codec, failure: *start_report.Failure) !void {
     const formats = entry.object.get("formats") orelse return invalid(failure, "formats", "this connection has no Responses format to change");
     if (formats != .array or formats.array.items.len != 1 or formats.array.items[0] != .object)
@@ -713,8 +690,6 @@ pub const DraftConnection = struct {
     credential_env_name: ?[]const u8,
 };
 
-/// Preview uses the same revision, reservation, sparse edit and validation as Save.
-/// Its detached document is owned by scratch. A pasted key remains borrowed from the edit.
 pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator, dir: []const u8, name: served_connection.Name, change: ConnectionChange, failure: *start_report.Failure) !DraftConnection {
     if (change == .remove) return invalid(failure, "connections", "Remove has no draft to test");
     if (!std.fs.path.isAbsolute(dir) or platform.resolveClientSelection(dir) != .directory) return error.UnsupportedHostConfiguration;
@@ -1214,7 +1189,6 @@ fn connectionReadiness(init: std.process.Init, served: *const served_connection.
     return .configured;
 }
 
-/// The connection a sign-in form starts from: the one at `dir` when there is a Host and a target, else the default OpenAI one.
 pub fn formStart(init: ?std.process.Init, dir: []const u8) !ConnectionInfo {
     const host = init orelse return defaultConnection();
     if (dir.len == 0) return defaultConnection();
@@ -1449,7 +1423,6 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
 
 pub const ConnectionResolution = union(enum) { admission, serving: struct { deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool) } };
 
-/// The directory of MCP sign-in records, or null without a home directory, where no sign-in can be kept.
 pub fn mcpSignIns(environ: *const std.process.Environ.Map, buffer: []u8) ?[]const u8 {
     return credential_location.mcpDirectory(environ, buffer) catch null;
 }
@@ -2282,7 +2255,6 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     try put(arena.allocator(), &expected, "label", .{ .string = "Alpha renamed" });
     try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[0]);
 
-    // The CLI can replace the whole list. An older form then conflicts with that entry.
     const cli_alpha = try std.mem.replaceOwned(u8, arena.allocator(), raw_alpha, "Alpha", "CLI Alpha");
     try savedEdit(init, dir, "connections", cli_alpha, &failure);
     const stale_after_cli = try editSavedConnection(init, dir, alpha, .{ .remove = edited.committed.expected.entry }, &failure);
@@ -2383,7 +2355,6 @@ test "saved connection detail is safe to read offline and carries the entry revi
     try std.testing.expectEqual(@as(?protocol.Codec, .@"open-responses/1"), before.dialect);
     try std.testing.expectEqual(added.committed.expected.entry, before.revision);
     {
-        // An added endpoint speaks the plain Responses shape: OpenAI's own input items are refused elsewhere.
         var document_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const document = try std.Io.Dir.cwd().readFileAlloc(init.io, try std.fmt.bufPrint(&document_path, "{s}/host.json", .{dir}), arena.allocator(), .limited(hs.max_document_bytes));
         const written = try parse(arena.allocator(), document, &failure);
@@ -2649,7 +2620,6 @@ test "named settings retirement suppresses shadowed OpenAI across the frozen set
         try std.testing.expect(settings.providers.entries.openai == null);
         try std.testing.expect(settings.providers.entries.codex != null);
     }
-    // An administrator can explicitly restore this name. CLI removal reserves it again.
     try savedEdit(init, dir, "retiredConnections", "[]", &failure);
     const connection = try openAiConnectionText(arena.allocator(), saved_key.saved.endpoint.slice(), saved_key.saved.key_file.slice());
     const list = try std.fmt.allocPrint(arena.allocator(), "[{s}]", .{connection});
@@ -3308,8 +3278,6 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     launchChild(init, request, ops, progress, result, &paths, frame_bytes, &pending) catch |err| return launchFailure(result, .setup, err, paths.selector());
 }
 
-/// Settles `result` and returns false when a Host already answers for the selected Store, or when
-/// it cannot be started from here; returns true when this launcher should start one.
 fn readyToLaunch(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.Settings, reach_failure: *start_report.Failure, result: *HostLaunchResult) bool {
     const io = init.io;
     if (typed.frozen) |bytes| {
@@ -3334,7 +3302,6 @@ fn readyToLaunch(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.S
     return false;
 }
 
-/// Where a Host for the selected Store would answer, or null when no Store or settings are there yet.
 fn selectedPaths(io: std.Io, typed: Spawn, settings: *hs.Settings, selection: platform.ClientSelection) !?platform.Paths {
     var resolved: platform.Paths = (if (typed.frozen != null) platform.placementPaths(io, settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, typed.dir)) catch |err| switch (err) {
         error.FileNotFound, error.SettingsInvalid => return null,
@@ -3349,14 +3316,12 @@ fn mysqlUnavailable(result: *HostLaunchResult) bool {
     return false;
 }
 
-/// The anchored request, with its settings frozen (and a checkpoint begun) unless the caller froze them.
 fn admitStart(init: std.process.Init, arena: std.mem.Allocator, cwd: *Cwd, typed: Spawn, settings: *hs.Settings, reach_failure: *start_report.Failure, frozen: *?settings_handoff.Owned, pending: *?checkpoint.Pending) !Spawn {
     const anchored = try anchorTyped(arena, cwd, typed, reach_failure);
     if (typed.frozen == null) frozen.* = try freezeStartWithCheckpoint(init, anchored, settings, reach_failure, pending);
     return anchored;
 }
 
-/// The `host serve` command line for `request`; its `--set` values are wiped and freed by `deinit`.
 const ServeArgv = struct {
     argv: [:null]?[*:0]const u8,
     directory: [:0]u8,
@@ -3407,7 +3372,6 @@ const ServeArgv = struct {
     }
 };
 
-/// The child's typed start report, read line by line until it names a refusal.
 const StartReport = struct {
     bytes: [HostLaunchResult.max_startup_bytes]u8 = undefined,
     len: usize = 0,
@@ -3436,14 +3400,11 @@ const StartReport = struct {
         return if (failure.code == .store_locked) .store_locked else .other;
     }
 
-    /// The start report or the startup output has filled its buffer.
     fn filled(self: *const StartReport, result: *const HostLaunchResult) bool {
         return self.len == self.bytes.len or result.startup_len == HostLaunchResult.max_startup_bytes;
     }
 };
 
-/// Starts `host serve` for the admitted request and waits for it to answer. Errors are setup
-/// failures of the selected Store.
 fn launchChild(init: std.process.Init, request: Spawn, ops: Ops, progress: ?Progress, result: *HostLaunchResult, paths: *platform.Paths, frame_bytes: []const u8, pending: *?checkpoint.Pending) !void {
     const io = init.io;
     const gpa = std.heap.c_allocator;
@@ -3471,7 +3432,6 @@ fn launchChild(init: std.process.Init, request: Spawn, ops: Ops, progress: ?Prog
     awaitReadiness(init, ops, progress, result, paths, &delivery, &child, frame_bytes, pending);
 }
 
-/// The launched `host serve` process and the read ends of its startup output and start report.
 const Child = struct {
     executable: [:0]const u8,
     startup_read: c_int = -1,
@@ -3485,7 +3445,6 @@ const Child = struct {
     }
 };
 
-/// Reads the child's output and polls its status until launch_readiness.step settles the start.
 fn awaitReadiness(init: std.process.Init, ops: Ops, progress: ?Progress, result: *HostLaunchResult, paths: *platform.Paths, delivery: *transfer.Transfer, child: *Child, frame_bytes: []const u8, pending: *?checkpoint.Pending) void {
     const io = init.io;
     var start: StartReport = .{};
@@ -3530,7 +3489,6 @@ fn observedOf(status: @import("protocol_reply.zig").HostStatus) launch_readiness
     };
 }
 
-/// Holds the test gate while another Host owns the Store. False when the gate failed and settled `result`.
 fn holdForLockGate(init: std.process.Init, ops: Ops, result: *HostLaunchResult, paths: *platform.Paths, until: i128) bool {
     const remaining = @max(0, until - ops.now(ops.context, init.io));
     @import("upgrade_process.zig").waitForTestGate(std.heap.c_allocator, init.io, init.environ_map.get("RUI_TEST_HOST_STORE_LOCKED_GATE"), null, .fromNanoseconds(@intCast(remaining))) catch |err| {
@@ -3540,8 +3498,6 @@ fn holdForLockGate(init: std.process.Init, ops: Ops, result: *HostLaunchResult, 
     return true;
 }
 
-/// The Host answers: read the last startup output, confirm it is the launched child, save the
-/// settings checkpoint when it is, and adopt it.
 fn adoptLaunched(init: std.process.Init, ops: Ops, result: *HostLaunchResult, paths: *platform.Paths, child: *Child, ready: @import("protocol_reply.zig").HostInfoFacts, refusal: ?start_report.Failure, until: i128, frame_bytes: []const u8, pending: *?checkpoint.Pending) void {
     const io = init.io;
     const final_count = ops.read(ops.context, child.startup_read, result.startup_bytes[result.startup_len..]);
@@ -3628,7 +3584,6 @@ fn publishCheckpoint(pending: *const checkpoint.Pending, gpa: std.mem.Allocator,
 }
 
 fn reportCheckpointFailure(err: anyerror) void {
-    // A checkpoint failure leaves the ready Host usable. Report the private write separately.
     stderr.diagnostic("rui: could not confirm the Host settings checkpoint ({s}).\n", .{@errorName(err)});
 }
 

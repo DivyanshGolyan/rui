@@ -29,7 +29,6 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
         error.InvalidCursor => return fail(store, arena, input, if (arguments.full != null) "full names no public entry" else "before must name a public entry or position in this Session", faults),
         error.InvalidEntryText => return fail(store, arena, input, "full entry is not valid UTF-8 text", faults),
         error.InvalidOffset => return fail(store, arena, input, "offset must be within the entry and on a UTF-8 character boundary", faults),
-        // Another Session's damaged rows fail this call only, never the caller's Host (#3221).
         error.SessionDamaged => return fail(store, arena, input, "the Session's saved rows are damaged", faults),
         else => return err,
     };
@@ -230,11 +229,9 @@ fn readLocation(arena: std.mem.Allocator, location: storage.ContentLocation, off
     return bytes;
 }
 
-/// What a transcript reads in place of a call's name or arguments a database team deleted (#2371).
 const unavailable_name = "(name unavailable)";
 const unavailable_arguments = "(arguments unavailable)";
 
-/// A call field's saved text, or the words that stand in for it once deleted.
 const CallField = union(enum) {
     saved: protocol.ProposalFieldReference,
     unavailable: []const u8,
@@ -381,7 +378,6 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
             text = bytes;
         },
         .report => |report| {
-            // The provider's words as one line, the same text a search of the row matched.
             var line: [outcome_code.max_report_bytes]u8 = undefined;
             const joined = report.joined(&line);
             total = joined.len;

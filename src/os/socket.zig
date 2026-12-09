@@ -78,8 +78,6 @@ pub fn unreadBytes(fd: std.c.fd_t) ?c_int {
     return if (std.c.ioctl(fd, fionread, &bytes) == 0) bytes else null;
 }
 
-/// Bytes sent and not yet acknowledged: Linux's SIOCOUTQ ioctl, Darwin's
-/// SO_NWRITE socket option.
 pub fn unacknowledgedBytes(fd: std.c.fd_t) ?c_int {
     const siocoutq = 0x5411;
     const so_nwrite = 0x1024;

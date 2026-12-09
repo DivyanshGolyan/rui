@@ -197,8 +197,6 @@ test "MCP stdio retires a partial Action frame without writing its remaining byt
         try testing.expectEqual(Connection.WriteProgress.pending, connection.advanceCall(partial, 0));
         try testing.expectEqual(Connection.WriteProgress.blocked, connection.advanceCall(after, 0));
         if (pump) {
-            // Explicitly observe that the pipe can accept more bytes. Generic
-            // steps still may not consume that write readiness for the Action.
             try waitForPipe(connection);
             for (0..32) |_| connection.step(0);
         }
@@ -467,7 +465,6 @@ test "MCP shared call settles unsent stop, partial stop, and a reply already rec
     try definite.start(testing.allocator, runningInput(connection, "{}"), 0);
     defer definite.deinit();
     try testing.expectEqual(Running.Step.progress, definite.step(0, .write));
-    // The list is behind the reply on stdout, so taking it proves the reply is latched.
     try expectReply(connection, try connection.queue(.{ .list = null }), "{\"tools\":[]}");
     const answered = definite.step(0, .stop).ended.answer.ended;
     try testing.expectEqual(result_text.Code.succeeded, result_text.classify(answered));

@@ -96,7 +96,6 @@ pub const Facts = struct {
     home: []const u8 = "",
     effort: ?ReasoningEffort = null,
     context: ?Context = null,
-    /// Running background Actions; the bottom edge counts them.
     background: u64 = 0,
 };
 
@@ -116,7 +115,6 @@ fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
     };
 }
 
-/// Whether the footer names a connection: more than one is served, or the served ones leave it out.
 fn namesConnection(served: *const connection_names.NameSet, provider: connection.Name) bool {
     return served.len > 1 or (served.len != 0 and !served.contains(provider));
 }
@@ -148,8 +146,6 @@ pub fn fit(bytes: []const u8, limit: usize, method: Method) struct { len: usize,
 
 pub const Moment = struct { revision: u64, end: u64 };
 
-/// What the chat's line shows about its Session, as the last current read found it. Before any
-/// read it holds only the route a new chat was created with.
 pub const Line = struct {
     comptime {
         std.debug.assert(@max(protocol.max_label_bytes, protocol.max_session_bytes) <= max_name_bytes);
@@ -167,7 +163,6 @@ pub const Line = struct {
     background: u64 = 0,
 
     pub const First = struct { position: u64, content: content_value.Available };
-    /// `read`: a current read's line replaces this one. `created`: the chat was created on a route.
     pub const Event = union(enum) { read: Line, created: @import("chat_choice.zig").Choice };
 
     pub fn update(self: *Line, event: Event) void {
@@ -181,7 +176,6 @@ pub const Line = struct {
         }
     }
 
-    /// The moment the line was read at, if it was.
     pub fn moment(self: *const Line) ?Moment {
         return self.read;
     }
@@ -194,7 +188,6 @@ pub const Line = struct {
         return self.first;
     }
 
-    /// Whether a read found an empty chat, which shows its folder.
     pub fn empty(self: *const Line) bool {
         return self.read != null and self.folder != null;
     }
@@ -207,37 +200,27 @@ pub const Line = struct {
         return if (self.provider) |*provider| provider else null;
     }
 
-    /// The model and effort, once a read or a creation named them.
     pub fn route(self: *const Line) struct { model: []const u8, effort: ?protocol.ReasoningEffort } {
         return .{ .model = self.model.slice(), .effort = self.effort };
     }
 
-    /// `hint` is the first message's line, when one was read.
     pub fn title(self: *const Line, hint: ?[]const u8, reference: []const u8) []const u8 {
         if (self.read == null) return reference;
         const label: ?[]const u8 = if (self.label) |*text| text.slice() else null;
         return name(label, hint, reference).text;
     }
 
-    /// A chat not yet created. `pending` while its creation is under way; `ready` once its model
-    /// is chosen and its connection served.
     pub const Draft = struct {
         connection: *const connection.Name,
         model: []const u8,
-        /// The effort to show: null until creation can go ahead.
         effort: ?ReasoningEffort,
         folder: []const u8,
         pending: bool,
         ready: bool,
     };
 
-    /// `updating` while a saved change is not yet read back; `draft` for a chat not yet created.
     pub const Footer = struct { home: []const u8, served: *const connection_names.NameSet, updating: bool, draft: ?Draft = null };
 
-    /// The footer's facts. A draft's effort shows once its creation can go ahead, falling back to
-    /// the effort its model starts at. A created chat's show once a read or its creation named its
-    /// route, and say "Updating…" while a saved change is unread. Each names its connection when
-    /// the served ones call for it.
     pub fn footer(self: *const Line, at: Footer) ?Facts {
         if (at.draft) |draft| return draftFacts(draft, at);
         var shown = self.facts(at.home) orelse if (self.provider != null) Facts{ .model = self.model.slice(), .effort = self.effort } else return null;
@@ -297,14 +280,10 @@ test "a chat's line takes a created route, then each read whole, and says what i
     }
 }
 
-/// The first message's line, which names a chat that has no Label. It is read once; a read that
-/// finds no line, or cannot start, leaves the chat named by its Label or reference.
 pub const Hint = struct {
     state: union(enum) { unread, absent, line: Bounded(max_line_bytes) } = .unread,
 
-    /// What a read of the first message found.
     pub const Found = union(enum) { absent, line: Bounded(max_line_bytes) };
-    /// `found`: a read answered. `unavailable`: the read could not start, so none will.
     pub const Event = union(enum) { found: Found, unavailable };
 
     pub fn update(self: *Hint, event: Event) void {
@@ -317,7 +296,6 @@ pub const Hint = struct {
         };
     }
 
-    /// Whether the line is still to read.
     pub fn owed(self: *const Hint) bool {
         return self.state == .unread;
     }

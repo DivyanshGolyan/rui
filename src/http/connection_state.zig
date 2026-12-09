@@ -1,6 +1,5 @@
 const std = @import("std");
 
-/// An h2 Connection's lifecycle. `next` is its one decision table; null means the event is illegal there.
 pub const State = enum(u8) { free = 0, resolving, connecting, tunneling, handshaking, verifying, awaiting_settings, ready, draining };
 
 pub const Event = enum { resolve, connect, tunnel, handshake, verify, await_settings, ready, drain };
@@ -30,12 +29,8 @@ pub fn next(state: State, event: Event) ?State {
     };
 }
 
-/// What a session read on a connection, as far as its lifecycle is concerned.
 pub const Report = struct { settings: bool, drain: bool };
 
-/// The lifecycle after one session report. SETTINGS readies an awaiting
-/// connection, then a drain stops a ready one taking new streams; both in one
-/// read apply in that order, so a connection told both never takes a stream.
 pub fn afterReport(state: State, report: Report) State {
     var now = state;
     if (report.settings) now = next(now, .ready) orelse now;
@@ -46,8 +41,6 @@ pub fn afterReport(state: State, report: Report) State {
 test "EXR-116 an h2 connection moves through its lifecycle only by its table" {
     const States = @typeInfo(State).@"enum".field_names.len;
     const Row = struct { event: Event, want: [States]?State };
-    // Columns follow State declaration order: free, resolving, connecting, tunneling,
-    // handshaking, verifying, awaiting_settings, ready, draining.
     const rows = [_]Row{
         .{ .event = .resolve, .want = .{ .resolving, null, null, null, null, null, null, null, null } },
         .{ .event = .connect, .want = .{ .connecting, .connecting, .connecting, null, null, null, null, null, null } },
@@ -74,8 +67,6 @@ test "EXR-116 an h2 connection moves through its lifecycle only by its table" {
 test "EXR-123 a session report moves the lifecycle by one table: SETTINGS readies, then a drain stops new streams" {
     const States = @typeInfo(State).@"enum".field_names.len;
     const Row = struct { report: Report, want: [States]State };
-    // Columns follow State declaration order: free, resolving, connecting, tunneling,
-    // handshaking, verifying, awaiting_settings, ready, draining.
     const rows = [_]Row{
         .{ .report = .{ .settings = false, .drain = false }, .want = .{ .free, .resolving, .connecting, .tunneling, .handshaking, .verifying, .awaiting_settings, .ready, .draining } },
         .{ .report = .{ .settings = true, .drain = false }, .want = .{ .free, .resolving, .connecting, .tunneling, .handshaking, .verifying, .ready, .ready, .draining } },

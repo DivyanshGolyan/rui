@@ -16,8 +16,6 @@ pub fn settleMode(upgrade_requested: bool, command_queued: bool) departure.Mode 
 
 pub const Inspection = enum { copy, command, other };
 
-/// Where one tick of the chat screen left it: reading as usual, waiting on an update or a lost Host, or showing a
-/// failed update to retry; and whether the tick changed what the screen shows.
 pub const Progress = struct { phase: enum { active, waiting, retry }, changed: bool };
 
 const Shows = enum {
@@ -39,36 +37,24 @@ fn shows(phase: ReadPhase, inspection: Inspection) Shows {
     };
 }
 
-/// What a chat knew when its read ended, read before any step of settling it runs.
 pub const Ended = struct {
     end: departure.ReadEnd,
     phase: ReadPhase,
-    /// The Host fenced the chat's reads.
     fenced: bool,
-    /// The read failed in the Host's transport.
     transport_failed: bool,
-    /// A Host is linked to tell of a failure.
     host_linked: bool,
 
-    /// What the panel waits to save: a configure that this read carries, a copy, or neither.
     panel: enum { configure, copy, other },
-    /// The read put the copy on the clipboard.
     copied: bool,
-    /// The read opened the chat or read its status for the info page.
     status_read: bool,
-    /// The read stages a revealed Activity.
     reveal: bool,
     inspection: Inspection,
 
-    /// The read lost the Host: it was fenced, or failed in the Host's transport, and a Host is
-    /// linked to tell. A transport failure on a read that ended otherwise is not the Host's.
     fn hostFailure(self: Ended) bool {
         return (self.fenced or (self.end == .failed and self.transport_failed)) and self.host_linked;
     }
 };
 
-/// What settling an ended read does, in the order the shell runs it. A lost Host or a reveal ends
-/// the settle before the read's result applies.
 pub const Settle = struct {
     lose_host: bool,
     abandon_recall: bool,
@@ -81,30 +67,21 @@ pub const Settle = struct {
     pub const Then = union(enum) {
         lost,
         reveal: struct { unavailable: bool },
-        /// `command_shown`: a slash command's page showed, so what the command changed takes effect.
         show: struct { shows: Shows, command_settled: bool, command_shown: bool },
     };
 };
 
-/// What a read that settled to its result knew about the chat it read.
 pub const Applied = struct {
     end: departure.ReadEnd,
     phase: ReadPhase,
-    /// The feed read was the opening read or a scan, which carry the chat's state.
     feed_landed: bool,
-    /// A read diagnostic is pending and says what failed.
     diagnostic: bool,
-    /// The chat still waits for a title hint and has no label.
     hint_owed: bool,
-    /// The chat's first message is still the one the hint read.
     same_first: bool,
 };
 
-/// Which parts of a read's result the chat takes in.
 pub const Apply = union(enum) {
     none,
-    /// The read failed while preparing: a fill stops asking for its page, and without a
-    /// diagnostic the chat says what is unavailable.
     unavailable: struct { fill: bool, say: bool },
     result: struct { withdraw_notice: bool, adopt: bool, prepared_action: bool, hint: bool },
 };
@@ -283,7 +260,6 @@ test "a read's result applies only when it completed, and its hint only to the f
     }
 }
 
-/// `base` with the fields `changes` names replaced.
 fn with(base: anytype, changes: anytype) @TypeOf(base) {
     var result = base;
     inline for (@typeInfo(@TypeOf(changes)).@"struct".field_names) |name| @field(result, name) = @field(changes, name);

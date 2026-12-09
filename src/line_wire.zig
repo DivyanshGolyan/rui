@@ -1,17 +1,10 @@
-//! The live line's wire format: a 4-byte big-endian length, then one JSON object.
-//! Pure: no allocation and no I/O, so the Host and any Zig client share one owner.
-
 const std = @import("std");
 const session_id = @import("session_id.zig");
 
-/// The `Upgrade` token that opens the line; the Host and clients both name it from here.
 pub const upgrade_token = "rui-line/1";
-/// Who the line serves: an interactive client may take any free slot, a background one leaves a reserve.
 pub const Use = enum { interactive, background };
-/// The upgrade header that names the line's use; absent means interactive.
 pub const use_header = "X-Rui-Line-Use";
 
-/// Exact lowercase tag names only; any other value is refused, not guessed at.
 pub fn parseUse(value: []const u8) ?Use {
     return std.meta.stringToEnum(Use, value);
 }
@@ -46,7 +39,6 @@ pub const Frame = struct {
     consumed: usize,
 };
 
-/// The first whole frame in `bytes`, or null when it is not yet complete.
 pub fn nextFrame(bytes: []const u8) error{ProtocolError}!?Frame {
     if (bytes.len < prefix_bytes) return null;
     const length = std.mem.readInt(u32, bytes[0..prefix_bytes], .big);
@@ -58,7 +50,6 @@ pub fn nextFrame(bytes: []const u8) error{ProtocolError}!?Frame {
     };
 }
 
-/// Writes one frame into `out` and returns how many bytes it took.
 pub fn writeFrame(out: []u8, payload: []const u8) usize {
     std.debug.assert(payload.len > 0 and payload.len <= max_frame_bytes);
     std.mem.writeInt(u32, out[0..prefix_bytes], @intCast(payload.len), .big);
@@ -160,7 +151,6 @@ pub fn parseWatch(payload: []const u8, sessions: *[max_watched]Id) error{Protoco
     return .{ .sessions = count };
 }
 
-/// `sessions` holds the Sessions of a `.sessions` watch and is ignored for `.all`.
 pub fn formatWatch(watch: Watch, sessions: []const Id, buf: *[max_frame_bytes]u8) []const u8 {
     var length = (std.fmt.bufPrint(buf, "{{\"type\":\"watch\",\"sessions\":", .{}) catch unreachable).len;
     switch (watch) {
@@ -201,7 +191,6 @@ const Cursor = struct {
         if (!self.consume(literal)) return error.ProtocolError;
     }
 
-    /// A string with no escapes; the text between the quotes.
     fn quoted(self: *Cursor) error{ProtocolError}![]const u8 {
         try self.expect("\"");
         const start = self.index;

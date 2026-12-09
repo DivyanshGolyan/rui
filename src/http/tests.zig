@@ -370,8 +370,6 @@ test "a GOAWAY that carries an error code, then a dropped connection, fails the 
     var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
-    // The PING sent after the GOAWAY is acknowledged only once the client has read the GOAWAY,
-    // so the drop below is the loss while the stream still runs.
     try harness.runUntil({}, struct {
         fn done(h: *Harness, _: void) bool {
             return h.peer.seen.ping_acks == 1;
@@ -806,13 +804,9 @@ test "a read cap defers expiry only for streams on that connection" {
     try harness.client.drive(&harness.receiver);
     try std.testing.expectEqual(@as(usize, 1), harness.client.finishedCount());
     try std.testing.expectEqual(http.End{ .cause = .inactive, .request_sent = true }, try harness.collect(&silent));
-    // The peer sends one 16 KiB frame per stream in turn, so a 64 KiB read reaches four of the five: the fifth is overdue,
-    // got no bytes, and outlived that read only because the read was capped.
     const starved = for (&busy) |*stream| {
         if (stream.responseLength() == 0) break stream;
     } else return error.TestUnexpectedResult;
-    // Its first frame follows the fourth frame's tail in the socket. With the frozen clock it is still overdue, so the next
-    // read must carry that frame: wait until a frame's worth is queued instead of leaving it to socket scheduling.
     const Frame = struct {
         harness: *Harness,
         socket: std.posix.fd_t,
@@ -1060,15 +1054,11 @@ test "https by name: the lookup runs, every address is tried, and the name is ve
     defer harness.destroy();
     var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
-    // A loopback port whose listener just closed answers first and refuses, so the peer is reached only by trying the next address.
     try launchRacing(harness, &stream, &sink, &.{try refusedAddress()});
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
 }
 
-/// A loopback address whose listener just closed, so a connect to it is
-/// refused at once on Linux and on Darwin (as socket_fixture.refusedPort,
-/// which the h2 module cannot import).
 fn refusedAddress() !Resolver.Address {
     var address = Resolver.Address.literal("127.0.0.1", 0).?;
     const listener = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
@@ -1124,7 +1114,6 @@ fn launchRacing(harness: *Harness, stream: *http.Stream, sink: []u8, before_peer
     try launchAnswered(harness, stream, sink, addresses[0 .. before_peer.len + 1]);
 }
 
-/// Launches one request and answers its name lookup with `addresses`, so the test never asks the machine's resolver.
 fn launchAnswered(harness: *Harness, stream: *http.Stream, sink: []u8, addresses: []const Resolver.Address) !void {
     try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
     try harness.client.drive(&harness.receiver);
@@ -1709,8 +1698,6 @@ test "exchange: loopback and NO_PROXY hosts connect directly" {
         defer peer.stop();
         try std.testing.expectEqual(@as(u16, 200), (try proxiedExchange(&peer, peer.peer.url(), url, "")).answered.status);
     }
-    // The name goes to the runner's own resolver, which may answer "no such name" or not answer in time;
-    // either way the claim is that Rui never asked the proxy for a tunnel.
     switch (try proxiedExchange(null, "https://proxied.test/v1", url, "example.com, .test")) {
         .failed => |end| try std.testing.expectEqual(http.End{ .cause = .resolve_failed, .request_sent = false }, end),
         .timed_out => |timed_out| try std.testing.expect(!timed_out.request_sent),
