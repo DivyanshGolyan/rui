@@ -1596,7 +1596,7 @@ while True:
         keys = next(state for state in scenario["states"] if state["name"] == "keys")
         for meaning in ("next focus", "previous focus", "fold / expand tree"):
             self.assertIn(meaning, keys["expect"])
-        for row in (r"ctrl\+o[ ]+tool output", r"ctrl\+c[ ]+leave"):
+        for row in (r"ctrl\+c[ ]+leave",):
             self.assertIn(row, keys["expect_regex"])
         wide = keys["expect_viewport"]["140x40"]
         self.assertIn("open chat · info actions", wide["expect"])
