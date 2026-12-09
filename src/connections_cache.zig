@@ -21,19 +21,19 @@ pub const Fetched = struct {
     changed: bool = false,
 };
 
-/// A button on the Connections reference: Add connection and Restart Host on the page's top row, the rest on a row under
-/// the selected connection. Its place in this enum is its place in Tab order.
+/// A button on the Connections reference. The selected connection's own buttons sit on a row under it, Remove apart at
+/// the row's end; Add connection ends the list; Restart Host sits in the Host's group below. Its place in this enum is its
+/// place in Tab order, which is the order the page shows them.
 pub const Button = enum {
-    add,
-    restart,
     edit,
-    remove,
     check,
     up,
     down,
+    remove,
+    add,
+    restart,
 
-    pub const page = [_]Button{ .add, .restart };
-    pub const per_connection = [_]Button{ .edit, .remove, .check, .up, .down };
+    pub const per_connection = [_]Button{ .edit, .check, .up, .down, .remove };
 
     pub fn bit(self: Button) u8 {
         return @as(u8, 1) << @backingInt(self);
