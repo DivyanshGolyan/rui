@@ -25,6 +25,11 @@ pub const Values = struct {
         return self.notifications;
     }
 
+    pub fn chosenStore(self: *const Values, default: anyerror![]const u8) ?[]const u8 {
+        if (self.store.len != 0) return self.store.slice();
+        return default catch null;
+    }
+
     pub fn lastChat(self: *const Values, store: []const u8) ?LastChat {
         const choice = self.last_chat orelse return null;
         return if (choice.store.eql(store)) choice else null;
@@ -72,6 +77,10 @@ pub const Edit = struct {
 
     pub fn movesStart(self: Edit) bool {
         return self.provider != .keep or self.model != .keep;
+    }
+
+    pub fn changes(self: Edit) bool {
+        return self.store != .keep or self.provider != .keep or self.model != .keep or self.notifications != null or self.reasoning_effort != .keep or self.permission_mode != .keep;
     }
 };
 
@@ -441,6 +450,37 @@ test "CLI-23 an edit changes only what it names" {
     }
     try std.testing.expectError(error.InvalidPreferenceModel, apply(saved, .{ .model = .{ .set = "two words" } }, null, &readiness));
     try std.testing.expectError(error.UnsupportedPreferenceProvider, apply(saved, .{ .provider = .{ .set = "retired" } }, null, &readiness));
+}
+
+test "an edit changes preferences when it names any of them" {
+    const Row = struct { edit: Edit, want: bool };
+    for ([_]Row{
+        .{ .edit = .{}, .want = false },
+        .{ .edit = .{ .store = .{ .set = "/s" } }, .want = true },
+        .{ .edit = .{ .provider = .{ .set = "work" } }, .want = true },
+        .{ .edit = .{ .model = .{ .set = "gpt-5" } }, .want = true },
+        .{ .edit = .{ .model = .clear }, .want = true },
+        .{ .edit = .{ .notifications = false }, .want = true },
+        .{ .edit = .{ .reasoning_effort = .clear }, .want = true },
+        .{ .edit = .{ .permission_mode = .{ .set = .ask } }, .want = true },
+    }) |row| try std.testing.expectEqual(row.want, row.edit.changes());
+}
+
+test "saved preferences choose their Store, else the default when HOME names one" {
+    var saved: Values = .{};
+    try saved.store.set("/saved/store");
+    const empty: Values = .{};
+    const Row = struct { values: *const Values, default: anyerror![]const u8, want: ?[]const u8 };
+    for ([_]Row{
+        .{ .values = &saved, .default = "/home/a/.local/share/rui/store", .want = "/saved/store" },
+        .{ .values = &saved, .default = error.InvalidHome, .want = "/saved/store" },
+        .{ .values = &empty, .default = "/home/a/.local/share/rui/store", .want = "/home/a/.local/share/rui/store" },
+        .{ .values = &empty, .default = error.InvalidHome, .want = null },
+        .{ .values = &empty, .default = error.PreferencePathTooLong, .want = null },
+    }) |row| {
+        const got = row.values.chosenStore(row.default);
+        if (row.want) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expect(got == null);
+    }
 }
 
 test "an edit is refused before any write when it names a malformed connection, model or Store" {

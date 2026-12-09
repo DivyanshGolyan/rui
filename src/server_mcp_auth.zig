@@ -143,3 +143,32 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
     try std.testing.expectEqual(Bearer.none, sign_in.bearer(0));
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sign_in.token), 0));
 }
+
+test "a removed record file leaves the sign-in with no token and wiped token bytes" {
+    const gpa = std.testing.allocator;
+    const scratch = try gpa.create(auth_file.Scratch);
+    defer gpa.destroy(scratch);
+    const sign_in = try gpa.create(SignIn);
+    defer gpa.destroy(sign_in);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(io, "mcp", .{ .permissions = .fromMode(0o700) });
+    private.close(io);
+    var root: [max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root);
+    var directory_buffer: [max_path_bytes]u8 = undefined;
+    const directory = try std.fmt.bufPrint(&directory_buffer, "{s}/mcp", .{root[0..root_len]});
+
+    try sign_in.init(directory, "https://mcp.example.test/mcp");
+    defer sign_in.deinit();
+    var fresh = try testRecord("access.one", 1_000);
+    _ = try auth_file.signIn(sign_in.path.slice(), scratch, &fresh);
+    sign_in.load(scratch, 0);
+    try std.testing.expectEqualStrings("access.one", sign_in.bearer(0).token.bytes);
+
+    try std.Io.Dir.deleteFileAbsolute(io, sign_in.path.slice());
+    sign_in.load(scratch, 0);
+    try std.testing.expectEqual(@as(usize, 0), sign_in.token.len);
+    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sign_in.token), 0));
+    try std.testing.expectEqual(Bearer.none, sign_in.bearer(0));
+}

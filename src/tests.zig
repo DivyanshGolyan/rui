@@ -58,6 +58,8 @@ test {
     _ = @import("OverviewLines.zig");
     _ = @import("overview_frames.zig");
     _ = @import("overview_search_host.zig");
+    _ = @import("overview_search_worker.zig");
+    _ = @import("session_read_job.zig");
     _ = @import("Palette.zig");
     _ = @import("upgrade_kept.zig");
     _ = @import("mutation_reply.zig");
@@ -227,6 +229,7 @@ test {
     _ = @import("SessionSubmission.zig");
     _ = @import("SessionFrontend.zig");
     _ = @import("Overview.zig");
+    _ = @import("command_wait.zig");
     _ = @import("session_reads.zig");
     _ = @import("feed_pieces.zig");
     _ = @import("SessionScreen.zig");

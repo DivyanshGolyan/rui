@@ -1111,6 +1111,8 @@ pub const max_parameters = 65;
 /// time. The ready-set read, which folds each lane's readiness into one row, is the longest at about 16 KiB.
 pub const max_sql_bytes = 32 * 1024;
 
+pub const max_compound_terms = 4;
+
 fn statementText(comptime text: anytype) @TypeOf(text) {
     if (text.len > max_sql_bytes) @compileError(std.fmt.comptimePrint("statement is {d} bytes, over the {d}-byte SQLite statement limit: ", .{ text.len, max_sql_bytes }) ++ text[0..200]);
     return text;
@@ -1449,12 +1451,14 @@ const Parser = struct {
             }
         }
         const first = try p.core();
-        var compound = false;
+        var terms: usize = 1;
         while (p.peek().is("UNION") or p.peek().is("INTERSECT") or p.peek().is("EXCEPT")) {
             if (p.accept("UNION")) _ = p.accept("ALL") else p.at += 1;
             _ = try p.core();
-            compound = true;
+            terms += 1;
         }
+        if (terms > max_compound_terms) return p.refuseWith(std.fmt.comptimePrint("rsql: a compound SELECT has {d} terms, over the {d} a SQLite Store prepares", .{ terms, max_compound_terms }));
+        const compound = terms > 1;
         if (compound) p.compounds += 1;
         if (p.accept("ORDER")) {
             try p.expect("BY");
@@ -3914,6 +3918,15 @@ test "a LEFT JOIN's ON pins only its own table" {
     try std.testing.expect(!comptime oneRow("SELECT a.action_id FROM action_operation a LEFT JOIN turn t ON a.action_id=?1 AND t.turn_id=?2"));
     try std.testing.expect(comptime oneRow("SELECT a.action_id FROM action_operation a LEFT JOIN turn t ON t.turn_id=a.action_id WHERE a.action_id=?1"));
     try std.testing.expect(!comptime oneRow("SELECT 1 AS a UNION ALL SELECT 2 AS a"));
+}
+
+test "a compound SELECT holds at most max_compound_terms terms, nested or not" {
+    const four = "SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4";
+    try std.testing.expect(comptime check(.read, four, struct {}, struct { a: u64 }, true) == .accepted);
+    const refused = "rsql: a compound SELECT has 5 terms, over the 4 a SQLite Store prepares";
+    try std.testing.expectEqualStrings(refused, comptime check(.read, four ++ " UNION ALL SELECT 5", struct {}, struct { a: u64 }, true).refused);
+    try std.testing.expectEqualStrings(refused, comptime check(.read, "SELECT turn_id FROM turn WHERE turn_id IN (" ++ four ++ " UNION SELECT 5)", struct {}, struct { turn_id: u64 }, true).refused);
+    try std.testing.expectEqualStrings(refused, comptime check(.read, "WITH t(a) AS (" ++ four ++ " UNION SELECT 5) SELECT a FROM t", struct {}, struct { a: u64 }, true).refused);
 }
 
 test "a compound's column names are its first SELECT's" {

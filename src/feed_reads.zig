@@ -2,6 +2,7 @@ const std = @import("std");
 const reading = @import("session_reading.zig");
 const activity = @import("activity_read.zig");
 const feed = @import("widgets/Feed.zig");
+const ReadPhase = @import("session_departure.zig").ReadPhase;
 
 pub const scanDue = reading.scanDue;
 pub const scan_interval_ns = reading.scan_interval_ns;
@@ -39,7 +40,30 @@ pub const Read = enum {
     fill_below,
     permission,
     hint,
+
+    pub fn phase(self: Read) ReadPhase {
+        return switch (self) {
+            .opening, .scan => .activity,
+            .fill_above, .fill_below => .fill,
+            .permission => .permission,
+            .hint => .hint,
+        };
+    }
 };
+
+test "a feed read runs as a fill only when it fills an edge, and as its own phase for permission and hint" {
+    const Case = struct { read: Read, phase: ReadPhase };
+    const cases = [_]Case{
+        .{ .read = .opening, .phase = .activity },
+        .{ .read = .scan, .phase = .activity },
+        .{ .read = .fill_above, .phase = .fill },
+        .{ .read = .fill_below, .phase = .fill },
+        .{ .read = .permission, .phase = .permission },
+        .{ .read = .hint, .phase = .hint },
+    };
+    try std.testing.expectEqual(std.enums.values(Read).len, cases.len);
+    for (cases) |case| try std.testing.expectEqual(case.phase, case.read.phase());
+}
 
 pub fn Policy(comptime Cursor: type) type {
     return struct {
@@ -336,6 +360,40 @@ pub const Opening = struct {
         return if (self.owed and activity_page) .opening else .scan;
     }
 };
+
+pub const CurrentTake = struct {
+    line: bool,
+    tools: bool,
+    status: Status,
+
+    pub const Status = enum { take, open, watch };
+    pub const Asked = struct { line_stale: bool, open_status: bool, watch_status: bool, read_tools: bool };
+
+    pub fn of(asked: Asked) ?CurrentTake {
+        if (!(asked.line_stale or asked.open_status or asked.watch_status or asked.read_tools)) return null;
+        return .{
+            .line = asked.line_stale or asked.open_status,
+            .tools = asked.line_stale or asked.read_tools,
+            .status = if (asked.open_status) .open else if (asked.watch_status) .watch else .take,
+        };
+    }
+};
+
+test "a whole-chat page reads Current for a stale line, the status page or the tool list, and takes only what each needs" {
+    const Case = struct { asked: CurrentTake.Asked, take: ?CurrentTake };
+    const cases = [_]Case{
+        .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = false, .read_tools = false }, .take = null },
+        .{ .asked = .{ .line_stale = true, .open_status = false, .watch_status = false, .read_tools = false }, .take = .{ .line = true, .tools = true, .status = .take } },
+        .{ .asked = .{ .line_stale = false, .open_status = true, .watch_status = false, .read_tools = false }, .take = .{ .line = true, .tools = false, .status = .open } },
+        .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = true, .read_tools = false }, .take = .{ .line = false, .tools = false, .status = .watch } },
+        .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = false, .read_tools = true }, .take = .{ .line = false, .tools = true, .status = .take } },
+        .{ .asked = .{ .line_stale = false, .open_status = true, .watch_status = true, .read_tools = false }, .take = .{ .line = true, .tools = false, .status = .open } },
+        .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = true, .read_tools = true }, .take = .{ .line = false, .tools = true, .status = .watch } },
+        .{ .asked = .{ .line_stale = true, .open_status = false, .watch_status = true, .read_tools = true }, .take = .{ .line = true, .tools = true, .status = .watch } },
+        .{ .asked = .{ .line_stale = true, .open_status = true, .watch_status = true, .read_tools = true }, .take = .{ .line = true, .tools = true, .status = .open } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.take, CurrentTake.of(case.asked));
+}
 
 test "feed_reads owes an opening read from acceptance, creation and a jump away from the end until one lands" {
     for ([_]bool{ false, true }) |owed| {
@@ -652,7 +710,7 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
     const Case = struct {
         events: []const P.Pace.Event,
         next_ns: i96,
-        due: [3]i96,
+        due: struct { own: i96, linked: i96, owed: i96 },
         at: struct { position: u64, ordinal: ?u64, end: ?u64 } = .{ .position = 0, .ordinal = null, .end = null },
     };
     const landed = struct {
@@ -661,23 +719,25 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
         }
     }.at;
     const cases = [_]Case{
-        .{ .events = &.{}, .next_ns = 0, .due = .{ 0, 0, 0 } },
-        .{ .events = &.{.hold}, .next_ns = max, .due = .{ max, max, 0 } },
-        .{ .events = &.{ .hold, .poll_now }, .next_ns = 0, .due = .{ 0, 0, 0 } },
-        .{ .events = &.{landed(all, 7, 2, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
-        .{ .events = &.{landed(all, 7, 2, null, true)}, .next_ns = scanDue(10, true), .due = .{ scanDue(10, true), if (scanDue(10, true) == 0) 0 else max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
-        .{ .events = &.{landed(all, 7, null, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = null, .end = null } },
-        .{ .events = &.{landed(all, 0, 3, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 } },
-        .{ .events = &.{landed(all, 7, 2, 20, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), scanDue(10, false), scanDue(10, false) }, .at = .{ .position = 7, .ordinal = 2, .end = 20 } },
-        .{ .events = &.{ landed(all, 7, 2, 20, false), landed(all, 9, 1, null, false) }, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 9, .ordinal = 1, .end = null } },
-        .{ .events = &.{ landed(all, 7, 2, null, false), landed(visible, 40, 1, 50, false) }, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{}, .next_ns = 0, .due = .{ .own = 0, .linked = 0, .owed = 0 } },
+        .{ .events = &.{.hold}, .next_ns = max, .due = .{ .own = max, .linked = max, .owed = 0 } },
+        .{ .events = &.{ .hold, .poll_now }, .next_ns = 0, .due = .{ .own = 0, .linked = 0, .owed = 0 } },
+        .{ .events = &.{landed(all, 7, 2, null, false)}, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{landed(all, 7, 2, null, true)}, .next_ns = scanDue(10, true), .due = .{ .own = scanDue(10, true), .linked = if (scanDue(10, true) == 0) 0 else max, .owed = 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{landed(all, 7, null, null, false)}, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 }, .at = .{ .position = 7, .ordinal = null, .end = null } },
+        .{ .events = &.{landed(all, 0, 3, null, false)}, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 } },
+        .{ .events = &.{landed(all, 7, 2, 20, false)}, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = scanDue(10, false), .owed = scanDue(10, false) }, .at = .{ .position = 7, .ordinal = 2, .end = 20 } },
+        .{ .events = &.{ landed(all, 7, 2, 20, false), landed(all, 9, 1, null, false) }, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 }, .at = .{ .position = 9, .ordinal = 1, .end = null } },
+        .{ .events = &.{ landed(all, 7, 2, null, false), landed(visible, 40, 1, 50, false) }, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         var pace: P.Pace = .{};
         for (case.events) |event| pace.update(event);
         try std.testing.expectEqual(case.next_ns, pace.next_ns);
-        for ([_]Pacing{ .own, .linked, .owed }, case.due) |pacing, due| try std.testing.expectEqual(due, pace.due(pacing));
+        try std.testing.expectEqual(case.due.own, pace.due(.own));
+        try std.testing.expectEqual(case.due.linked, pace.due(.linked));
+        try std.testing.expectEqual(case.due.owed, pace.due(.owed));
         try std.testing.expectEqual(case.at.end != null, pace.sweeping());
         const at = pace.at();
         try std.testing.expectEqual(case.at.position, at.position);

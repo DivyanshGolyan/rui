@@ -504,22 +504,23 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .tick => {
             try self.pumpLine(ctx);
             try self.pumpSearch(ctx);
-            if (self.state.pointerOver() and (!self.root.listVisible() or !self.root.input.onMain())) {
+            if (self.state.pointerLeft(self.root.listVisible(), self.root.input.onMain())) {
                 self.app_sessions.forgetPosition();
                 try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = false } }));
                 ctx.redraw = true;
             }
             if (self.signInIsFirstRun()) return;
-            if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
-                .focused = self.root.input.listFocused() and self.root.input.onMain(),
-                .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
+            try self.appNext(ctx, try self.event(.{ .list_settled = .{
+                .focused = self.root.input.listFocused(),
+                .on_main = self.root.input.onMain(),
+                .searching = self.search.presentation() != null,
+                .pasting = self.root.input.inPaste(),
+                .click_clock_ms = self.animationMs(),
             } }));
             while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames.count()) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
             }
-            const revision = self.state.revision();
-            const host_state = self.hostState();
-            const host_before = self.host;
+            const before = self.tickSeen();
             if (self.root.session != null) {
                 if (self.state.upgrading()) try self.appUpgrade(ctx) else {
                     _ = try service(self);
@@ -552,7 +553,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            if (self.state.revision() != revision or self.hostState() != host_state or self.host.startChanged(host_before) or self.wantsFrame()) ctx.redraw = true;
+            if (host_facts.Changed.of(before, self.tickSeen()) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
         },
@@ -612,15 +613,15 @@ pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
 }
 
 pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
-    return self.search.step(.{ .page = .{ .work = asked, .page = page } }).accepted;
+    return self.search.step(.{ .answered = .{ .work = asked, .answer = .{ .ready = page } } }).accepted;
 }
 
 pub fn retrySearch(self: *Self) void {
     _ = self.search.step(.retry);
 }
 
-pub fn failSearch(self: *Self, asked: overview_search.Work, status: overview_search.Status) bool {
-    return self.search.step(.{ .failure = .{ .work = asked, .status = status, .at_ms = self.realMs() } }).accepted;
+pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
+    return self.search.step(.{ .answered = .{ .work = asked, .answer = .failed, .at_ms = self.realMs() } }).accepted;
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -674,31 +675,10 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     const busy = if (self.search_worker) |*worker| worker.task.thread != null else false;
     const decision = self.search.step(.{ .poll = .{ .busy = busy, .upgrading = upgrading, .at_ms = self.realMs() } });
     if (decision.cancel) if (self.search_worker) |*worker| worker.cancel();
-    if (upgrading) {
-        if (self.search_worker) |*worker| if (worker.take()) |finished| {
-            _ = finished.outcome catch |err| {
-                if (err == error.CanonicalStoreFailure) return err;
-                _ = self.search.step(.interrupted);
-                return;
-            };
-            _ = self.search.step(.interrupted);
-        };
-        return;
-    }
     if (self.search_worker) |*worker| if (worker.take()) |finished| {
-        if (finished.outcome) |answer| {
-            const accepted = switch (answer) {
-                .ready => |page| self.acceptSearchPage(finished.work, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
-                .building => self.failSearch(finished.work, .building),
-                .unsupported => self.failSearch(finished.work, .unsupported),
-                .restart => self.search.step(.{ .restart = finished.work }).accepted,
-            };
-            if (accepted) ctx.redraw = true;
-        } else |err| {
-            if (err == error.CanonicalStoreFailure) return err;
-            if (self.failSearch(finished.work, .failed)) ctx.redraw = true;
-        }
+        if (self.search.step(.{ .answered = .{ .work = finished.work, .answer = try finished.answer(), .at_ms = self.realMs(), .upgrading = upgrading } }).accepted) ctx.redraw = true;
     };
+    if (upgrading) return;
     const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
         .busy = if (self.search_worker) |*worker| worker.task.thread != null else false,
         .upgrading = false,
@@ -707,14 +687,14 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     if (ready) |pending| {
         if (self.search_worker == null) {
             const file = self.hooks.scratch(self.init) catch {
-                _ = self.failSearch(pending, .failed);
+                _ = self.failSearch(pending);
                 ctx.redraw = true;
                 return;
             };
             self.search_worker = .{ .io = self.init.io, .store = self.options.store, .file = file };
         }
         self.search_worker.?.start(pending) catch {
-            _ = self.failSearch(pending, .failed);
+            _ = self.failSearch(pending);
             ctx.redraw = true;
         };
     }
@@ -2148,16 +2128,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.connection_failures.record(edit.receipt, result.answered.failed);
             } else self.connection_failures.release(edit.receipt);
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
-            if (self.state.hasLeft()) switch (result) {
-                .failed => |problem| return problem.cause,
-                .unconfirmed => |uncertain| return uncertain.original,
-                .answered => |published| switch (published) {
-                    .committed, .unchanged => {},
-                    .conflict, .reserved => return error.ConnectionSettingsChanged,
-                    .failed => |problem| return problem.cause,
-                    .unconfirmed => |uncertain| return uncertain.cause,
-                },
-            };
+            if (self.state.hasLeft()) if (result.departureError()) |err| return err;
         },
         .restart => {
             if (outcome) |_| {
@@ -2173,12 +2144,12 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             }
         },
         .defaults => |change| {
-            const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
-            const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
+            const save = view.DefaultsWrite.of(outcome, self.state.hasLeft());
+            const next = if (save.saved) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
-            const ended = try self.event(.{ .defaults_written = if (outcome) |_| true else |_| false });
+            const ended = try self.event(.{ .defaults_written = save.written });
             std.debug.assert(ended == null);
-            outcome catch |err| if (self.state.hasLeft()) return err;
+            if (save.departure) |err| return err;
         },
     }
     return null;
@@ -2434,6 +2405,10 @@ fn hostLine(state: HostState) struct { mark: marks.Mark, words: []const u8 } {
 
 fn hostState(self: *const Self) HostState {
     return self.host.shown(self.state.upgrading(), self.hostStarting());
+}
+
+fn tickSeen(self: *const Self) host_facts.Changed {
+    return self.host.seen(self.state.revision(), self.state.upgrading(), self.hostStarting());
 }
 
 fn hostHeld(raw: *anyopaque) bool {
@@ -3493,6 +3468,28 @@ test "a canonical Store failure in a listing ends the overview" {
     defer rig.close();
     try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expectError(error.CanonicalStoreFailure, rig.settle());
+}
+
+test "a line whose watch set cannot be sent closes and reports the line closed" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "line", .data = "" });
+    const file = try tmp.dir.openFile(std.testing.io, "line", .{ .mode = .read_only });
+    const ticket: host_link.Ticket = .{ .slot = .line, .epoch = 7 };
+    overview.line = .{ .socket = file.handle };
+    overview.line_ticket = ticket;
+    overview.runLink(.{ .send_watch = .all });
+    try std.testing.expect(overview.line == null);
+    try std.testing.expectEqual(ticket, overview.line_lost.?);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try overview.pumpLine(&ctx);
+    try std.testing.expect(overview.line_lost == null);
 }
 
 test "a refused first line answers its row, and a canonical Store failure ends the overview" {

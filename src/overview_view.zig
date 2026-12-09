@@ -18,6 +18,7 @@ const overview_style = @import("overview_style.zig");
 const provider_name = @import("provider_name.zig");
 const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
+const preference_document = @import("preference_document.zig");
 const provider_route = @import("provider_route.zig");
 const session_list = @import("session_list.zig");
 const session_work = @import("session_work.zig");
@@ -372,9 +373,20 @@ const ParentClick = struct {
     const responsive_gap_ms = 50;
 };
 
+pub const DefaultsWrite = struct {
+    saved: bool,
+    written: bool,
+    departure: ?anyerror,
+
+    pub fn of(outcome: anyerror!void, left: bool) DefaultsWrite {
+        outcome catch |err| return .{ .saved = preference_document.failure(err).saved, .written = false, .departure = if (left) err else null };
+        return .{ .saved = true, .written = true, .departure = null };
+    }
+};
+
 pub const Event = union(enum) {
     input: InputDelivery,
-    list_settled: struct { focused: bool, click_clock_ms: ?u64 = null },
+    list_settled: struct { focused: bool, on_main: bool = true, searching: bool = false, pasting: bool = false, click_clock_ms: ?u64 = null },
     list_entered,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
@@ -1802,6 +1814,10 @@ pub const State = struct {
         return self.pointer_over;
     }
 
+    pub fn pointerLeft(self: *const State, list_visible: bool, on_main: bool) bool {
+        return self.pointer_over and (!list_visible or !on_main);
+    }
+
     pub fn holdsHost(self: *const State) bool {
         return self.upgrade.held();
     }
@@ -2331,8 +2347,8 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.pointer_over = presence.pointer_over;
             if (was_held and !holding(state)) try releaseOrder(state);
         },
-        .list_settled => |frame| {
-            if (state.readyParentClick(frame.focused, frame.click_clock_ms)) |reference| {
+        .list_settled => |frame| if (!frame.searching) {
+            if (state.readyParentClick(frame.focused and frame.on_main, if (frame.pasting) null else frame.click_clock_ms)) |reference| {
                 state.presentation_revision +%= 1;
                 try clickOpen(state, reference, &effects);
             }
@@ -5516,6 +5532,57 @@ test "SUI-101 creator tree folding and expansion" {
     try creatorFoldCase();
     try creatorClickCase();
     try creatorHiddenOpenCase();
+}
+
+test "a released parent click opens on a settled frame only while search is closed, the list is focused on main and no paste is running" {
+    const parent: Reference = "a1b2c3".*;
+    const child: Reference = "b4n8wd".*;
+    const target: Click = .{ .open = parent };
+    const deadline = 100 + ParentClick.interval_ms;
+    for (0..16) |bits| {
+        const searching = bits & 1 != 0;
+        const focused = bits & 2 != 0;
+        const on_main = bits & 4 != 0;
+        const pasting = bits & 8 != 0;
+        var state = try opened(&.{
+            session(&parent, .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 }),
+            session(&child, .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent }),
+        });
+        defer testRelease(&state);
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = 100 } }));
+        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = target } }));
+        var clock: u64 = 100;
+        try expectEffects(&.{}, try settleFrames(&state, &clock, true, deadline - 1));
+        const settled = try step(&state, .{ .list_settled = .{ .focused = focused, .on_main = on_main, .searching = searching, .pasting = pasting, .click_clock_ms = deadline } });
+        const opens = !searching and focused and on_main and !pasting;
+        if (opens) try expectEffects(&.{ .{ .open = parent }, .list_models }, settled) else try expectEffects(&.{}, settled);
+        const later = try step(&state, .{ .list_settled = .{ .focused = true, .click_clock_ms = deadline + 1 } });
+        const kept = !opens and (searching or (focused and on_main));
+        if (kept) try expectEffects(&.{ .{ .open = parent }, .list_models }, later) else try expectEffects(&.{}, later);
+    }
+}
+
+test "a defaults save moves the start once its file is saved, reports writing only a clean write, and fails a departure with its error" {
+    const Case = struct { outcome: anyerror!void, left: bool, want: DefaultsWrite };
+    const cases = [_]Case{
+        .{ .outcome = {}, .left = false, .want = .{ .saved = true, .written = true, .departure = null } },
+        .{ .outcome = {}, .left = true, .want = .{ .saved = true, .written = true, .departure = null } },
+        .{ .outcome = error.PreferenceDirectorySyncFailed, .left = false, .want = .{ .saved = true, .written = false, .departure = null } },
+        .{ .outcome = error.PreferenceDirectorySyncFailed, .left = true, .want = .{ .saved = true, .written = false, .departure = error.PreferenceDirectorySyncFailed } },
+        .{ .outcome = error.AccessDenied, .left = false, .want = .{ .saved = false, .written = false, .departure = null } },
+        .{ .outcome = error.AccessDenied, .left = true, .want = .{ .saved = false, .written = false, .departure = error.AccessDenied } },
+        .{ .outcome = error.UnsupportedPreferenceProvider, .left = true, .want = .{ .saved = false, .written = false, .departure = error.UnsupportedPreferenceProvider } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.want, DefaultsWrite.of(case.outcome, case.left));
+}
+
+test "the pointer leaves the list once the list is hidden or the main view is covered" {
+    var state = try opened(&.{session("a1b2c3", .{ .working = ago(20) }, .{ .label = "A" })});
+    defer testRelease(&state);
+    for ([_]bool{ false, true }) |over| for ([_]bool{ false, true }) |visible| for ([_]bool{ false, true }) |on_main| {
+        _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = over } });
+        try std.testing.expectEqual(over and !(visible and on_main), state.pointerLeft(visible, on_main));
+    };
 }
 
 test "a tree key folds or expands only the list in front and unpasted, and never opens, replaces or reselects a chat" {
@@ -12569,7 +12636,7 @@ test "overview redraw ignores roster animation while search results are visible"
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
-    _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
     try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
     try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = 3 }, .{}, 1000));
 }
@@ -12595,12 +12662,12 @@ test "overview search renders result lines and search control" {
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = true };
-    _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
     try std.testing.expectEqual(@as(usize, 2), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 0), lineOfReference(&state, "aaaaaa".*));
     _ = search.step(.{ .key = .refresh });
     const indexing = search.step(.take_work).work.?;
-    _ = search.step(.{ .page = .{ .work = indexing, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    _ = search.step(.{ .answered = .{ .work = indexing, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
     try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 1), lineOfReference(&state, "aaaaaa".*));
     const notice = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
@@ -12614,7 +12681,7 @@ test "overview search renders result lines and search control" {
     try std.testing.expect((try styleOf(second.segments, "matching excerpt")).colour == .ink);
     _ = search.step(.{ .key = .refresh });
     const empty = search.step(.take_work).work.?;
-    _ = search.step(.{ .page = .{ .work = empty, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .answered = .{ .work = empty, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } });
     const empty_line = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
     try std.testing.expect((try styleOf(empty_line.segments, "No matching sessions")).colour == .quiet);
 }

@@ -163,6 +163,47 @@ pub const Paste = union(enum) {
     }
 };
 pub const Effect = union(enum) { none, start: Attempt, cancel, close, copy: Code, copy_text: []const u8, open: Link, callback };
+pub const Activation = struct {
+    refuse_cancel: bool,
+    stage_receipt: bool,
+    open_form: bool,
+    wipe_key: bool,
+
+    pub const Facts = struct { leaves: std.meta.Tag(Page), reaches: std.meta.Tag(Page), worker: bool, publishing: bool, form: bool };
+
+    pub fn of(effect: std.meta.Tag(Effect), facts: Facts) Activation {
+        const open_form = facts.reaches == .api and !facts.form;
+        return .{
+            .refuse_cancel = effect == .cancel and facts.worker and facts.publishing,
+            .stage_receipt = effect == .start or open_form,
+            .open_form = open_form,
+            .wipe_key = facts.leaves == .api and facts.reaches != .api and effect != .start,
+        };
+    }
+};
+
+test "an activation refuses a cancel during publication, keeps the receipt before a start or the form, and wipes a left key" {
+    const Row = struct { effect: std.meta.Tag(Effect), facts: Activation.Facts, expected: Activation };
+    const rest: Activation.Facts = .{ .leaves = .account, .reaches = .account, .worker = false, .publishing = false, .form = false };
+    const none: Activation = .{ .refuse_cancel = false, .stage_receipt = false, .open_form = false, .wipe_key = false };
+    const rows = [_]Row{
+        .{ .effect = .none, .facts = rest, .expected = none },
+        .{ .effect = .cancel, .facts = .{ .leaves = .browser, .reaches = .stopping, .worker = true, .publishing = true, .form = false }, .expected = .{ .refuse_cancel = true, .stage_receipt = false, .open_form = false, .wipe_key = false } },
+        .{ .effect = .cancel, .facts = .{ .leaves = .browser, .reaches = .stopping, .worker = true, .publishing = false, .form = false }, .expected = none },
+        .{ .effect = .cancel, .facts = .{ .leaves = .browser, .reaches = .stopping, .worker = false, .publishing = true, .form = false }, .expected = none },
+        .{ .effect = .close, .facts = .{ .leaves = .saving, .reaches = .saving, .worker = true, .publishing = true, .form = false }, .expected = none },
+        .{ .effect = .start, .facts = .{ .leaves = .method, .reaches = .browser, .worker = false, .publishing = false, .form = false }, .expected = .{ .refuse_cancel = false, .stage_receipt = true, .open_form = false, .wipe_key = false } },
+        .{ .effect = .start, .facts = .{ .leaves = .api, .reaches = .saving, .worker = false, .publishing = false, .form = true }, .expected = .{ .refuse_cancel = false, .stage_receipt = true, .open_form = false, .wipe_key = false } },
+        .{ .effect = .none, .facts = .{ .leaves = .account, .reaches = .api, .worker = false, .publishing = false, .form = false }, .expected = .{ .refuse_cancel = false, .stage_receipt = true, .open_form = true, .wipe_key = false } },
+        .{ .effect = .none, .facts = .{ .leaves = .account, .reaches = .api, .worker = false, .publishing = false, .form = true }, .expected = none },
+        .{ .effect = .none, .facts = .{ .leaves = .api, .reaches = .api, .worker = false, .publishing = false, .form = true }, .expected = none },
+        .{ .effect = .none, .facts = .{ .leaves = .api, .reaches = .account, .worker = false, .publishing = false, .form = true }, .expected = .{ .refuse_cancel = false, .stage_receipt = false, .open_form = false, .wipe_key = true } },
+        .{ .effect = .close, .facts = .{ .leaves = .api, .reaches = .api, .worker = false, .publishing = false, .form = true }, .expected = none },
+        .{ .effect = .start, .facts = .{ .leaves = .failed, .reaches = .api, .worker = false, .publishing = false, .form = false }, .expected = .{ .refuse_cancel = false, .stage_receipt = true, .open_form = true, .wipe_key = false } },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.expected, Activation.of(row.effect, row.facts));
+}
+
 pub const State = struct {
     page: Page = .account,
     attempt: u64 = 0,

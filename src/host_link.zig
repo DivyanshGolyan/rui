@@ -947,6 +947,50 @@ test "every event over every link and target phase keeps the invariants" {
     };
 }
 
+test "with the Host's start unavailable, no event sequence starts it" {
+    const links = [_]Link{
+        .idle,
+        .{ .dialing = .{ .failures = 0 } },
+        .{ .probing = .{ .failures = 0 } },
+        .{ .polling = .{ .retry_line_ms = null } },
+        .held,
+        .{ .store_failed = .{} },
+    };
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+    for (links) |link| for (std.enums.values(Phase)) |phase| for ([_]u64{ 0, 40_000 }) |now_ms| {
+        var base: State = .{ .link = link, .instance = instance_a };
+        base.watched[0] = .{ .target = .list, .phase = phase };
+        const line_ticket = base.tickets.issue(.line);
+        const target = base.tickets.issue(.target0);
+        const earlier = base.tickets.issue(.host_read);
+        const prefixes = [_]Event{
+            .{ .interest = .{ .list = true } },
+            .{ .interest = .{} },
+            .{ .frame = .{ .ticket = line_ticket, .frame = .{ .hello = .{ .line = 1, .instance = instance_a } } } },
+            .{ .frame = .{ .ticket = line_ticket, .frame = .resync } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .{ .refused = .capacity } } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .unreachable_host } },
+            .{ .closed = line_ticket },
+            .lost,
+            .{ .read_done = target },
+            .{ .read_failed = target },
+            .{ .host_read = .{ .ticket = earlier, .seen = stopped, .instance = null, .start_available = false } },
+            .{ .upgrade = .holds },
+            .{ .upgrade = .released },
+            .tick,
+        };
+        for (prefixes) |prefix| {
+            var state = base;
+            const before = step(&state, prefix, now_ms);
+            try std.testing.expectEqual(@as(usize, 0), countOf(before, .start_host));
+            const host = state.tickets.issue(.host_read);
+            const read = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = false } }, now_ms);
+            try std.testing.expectEqual(@as(usize, 0), countOf(read, .start_host));
+        }
+    };
+}
+
 test "a changed during a read owes exactly one more read, and the read in flight stays admitted" {
     var state: State = .{ .instance = instance_a };
     const line_ticket = dialTicket(step(&state, .{ .interest = .{ .list = true } }, 0)) orelse return error.TestUnexpectedResult;

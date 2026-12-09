@@ -1,6 +1,7 @@
 const std = @import("std");
 const InputCapture = @import("InputCapture.zig");
 const excerpt = @import("excerpt.zig");
+const file_excerpt = @import("file_excerpt.zig");
 const input_parts = @import("input_parts.zig");
 const media = @import("input_media.zig");
 const intake = @import("image_intake.zig");
@@ -114,10 +115,9 @@ pub const Result = struct {
     pub noinline fn files(self: *Result, streams: []const SeekableStream) !void {
         std.debug.assert(!self.done and !self.attached and self.capture == null);
         if (self.files_started) return error.ResultFilesComplete;
-        if (streams.len > excerpt.max_retained) return error.TooManyStreams;
-        for (streams) |stream| {
-            if (stream.label.len > excerpt.max_label_bytes) return error.InvalidRetainedLabel;
-        }
+        var longest_label: usize = 0;
+        for (streams) |stream| longest_label = @max(longest_label, stream.label.len);
+        try file_excerpt.admitStreams(streams.len, longest_label);
         self.files_started = true;
         std.debug.assert(self.prefix_len == 0 and self.spill == null and self.window.run_total == 0);
         self.closeRun();
@@ -143,43 +143,24 @@ pub const Result = struct {
             if (previous) try self.appendFrame("\n");
             try self.appendFrame(stream.section);
             previous = true;
-            var writer: std.Io.Writer = .fixed(self.run[self.run_len..]);
-            const sample = samples[i];
-            const cut = cuts[i];
-            try writeValid(&writer, sample.head[0..cut.head_end]);
-            if (cut.truncated) {
-                any_cut = true;
-                if (cut.head_end != 0 and sample.head[cut.head_end - 1] != '\n') try writer.writeByte('\n');
-                try writer.print("[{d} bytes left out]\n", .{cut.left_out});
-                const tail = if (sample.head.len == sample.source_length) sample.head else sample.tail;
-                try writeValid(&writer, tail[cut.tail_start..]);
-            }
-            self.run_len += writer.buffered().len;
+            any_cut = any_cut or cuts[i].truncated;
+            self.run_len += (try file_excerpt.writeCut(samples[i], cuts[i], self.run[self.run_len..])).len;
         }
         if (!any_cut or !self.profile.retain) return;
         var items: [excerpt.max_retained]excerpt.Retained = undefined;
         var count: usize = 0;
         for (streams, 0..) |stream, i| {
             if (!cuts[i].truncated) continue;
-            var path: ?[]const u8 = null;
-            if (self.profile.retain) {
-                self.file_spills[i] = stream.adopt(stream.context);
-                if (self.file_spills[i]) |*spill| path = std.fmt.bufPrint(self.prefix[i * std.posix.PATH_MAX ..][0..std.posix.PATH_MAX], "{s}/{s}", .{ self.results.retention.scratch_path, spill.name() }) catch null;
-            }
+            self.file_spills[i] = stream.adopt(stream.context);
+            const path = if (self.file_spills[i]) |*spill| file_excerpt.retainedPath(self.results.retention.scratch_path, spill.name(), self.prefix[i * std.posix.PATH_MAX ..][0..std.posix.PATH_MAX]) else null;
             items[count] = .{ .label = stream.label, .path = path };
             count += 1;
         }
-        self.file_advertised = self.profile.retain;
-        for (items[0..count]) |item| if (item.path == null) {
-            self.file_advertised = false;
+        self.file_advertised = excerpt.advertises(items[0..count]);
+        if (!self.file_advertised) for (&self.file_spills) |*spill| if (spill.*) |*value| {
+            value.release();
+            spill.* = null;
         };
-        if (!self.file_advertised) {
-            for (&self.file_spills) |*spill| if (spill.*) |*value| {
-                value.release();
-                spill.* = null;
-            };
-            items[0].path = null;
-        }
         self.run_len += (try excerpt.footer(items[0..count], true, self.run[self.run_len..])).len;
     }
 
@@ -327,7 +308,7 @@ pub const Result = struct {
         const has_footer = self.window.omittedAny() and self.profile.retain;
         if (has_footer) {
             if (self.spill) |*spill| {
-                if (spill.alive()) path = std.fmt.bufPrint(&self.path_buffer, "{s}/{s}", .{ self.results.retention.scratch_path, spill.name() }) catch null;
+                if (spill.alive()) path = file_excerpt.retainedPath(self.results.retention.scratch_path, spill.name(), &self.path_buffer);
             }
             if (path == null) {
                 if (self.spill) |*spill| _ = spill.yield();
@@ -343,7 +324,7 @@ pub const Result = struct {
                     const fallback = self.run_len + excerpt.not_retained.len + input_parts.Record.byte_length;
                     if (!self.credit.?.reserve(fallback)) return .{ .failed = .{ .failure = .{ .capture = error.ScratchCapacityExceeded }, .seal = false } };
                 }
-                if (@import("builtin").is_test) if (self.test_reserve_hook) |hook| hook(self);
+                if (comptime @import("builtin").is_test) if (self.test_reserve_hook) |hook| hook(self);
                 if (self.spill) |*spill| {
                     if (!spill.alive()) path = null;
                 } else path = null;
@@ -382,36 +363,12 @@ pub const Result = struct {
 };
 
 fn readFileSample(file: std.Io.File, io: std.Io, length: u64, take: usize, buffer: []u8) !excerpt.Seekable {
-    if (length <= take) {
-        if (try file.readPositionalAll(io, buffer[0..take], 0) != take) return error.ShortCaptureRead;
-        return .{ .head = buffer[0..take], .tail = "", .tail_starts_line = true, .source_length = length };
-    }
-    const head_take = take / 2;
-    const head_read: usize = @intCast(@min(length, head_take + 3));
-    if (try file.readPositionalAll(io, buffer[0..head_read], 0) != head_read) return error.ShortCaptureRead;
-    var head_end: usize = 0;
-    while (head_end < head_take) head_end += excerpt.utf8Unit(buffer[0..head_read], head_end).source;
-    const tail_take = take - head_take;
-    const tail_offset = length - tail_take;
-    const context: usize = @intCast(@min(tail_offset, 4));
-    const tail = buffer[head_read..][0 .. tail_take + context];
-    if (try file.readPositionalAll(io, tail, tail_offset - context) != tail.len) return error.ShortCaptureRead;
-    var start: usize = 0;
-    while (start < context) {
-        const next = start + excerpt.utf8Unit(tail, start).source;
-        if (next > context) break;
-        start = next;
-    }
-    return .{ .head = buffer[0..head_end], .tail = tail[start..], .tail_starts_line = if (start == 0) tail_offset - context == 0 else tail[start - 1] == '\n', .source_length = length };
-}
-
-fn writeValid(writer: *std.Io.Writer, bytes: []const u8) !void {
-    var at: usize = 0;
-    while (at < bytes.len) {
-        const unit = excerpt.utf8Unit(bytes, at);
-        if (unit.valid) try writer.writeAll(bytes[at..][0..unit.source]) else try writer.writeAll("�");
-        at += unit.source;
-    }
+    const plan: file_excerpt.SampleRead = .of(length, take);
+    const head = buffer[0..plan.head_read];
+    if (try file.readPositionalAll(io, head, 0) != head.len) return error.ShortCaptureRead;
+    const tail = buffer[plan.head_read..][0..plan.tail_read];
+    if (try file.readPositionalAll(io, tail, plan.tail_at) != tail.len) return error.ShortCaptureRead;
+    return plan.sample(head, tail);
 }
 
 const TestSource = struct {
