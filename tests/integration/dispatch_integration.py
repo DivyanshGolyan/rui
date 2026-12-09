@@ -2701,100 +2701,9 @@ def main(mode="all", correlation_case="all"):
         processes.remove(continued_host)
         stop_endpoint(continued_endpoint, endpoints)
 
-        evidence_cases = (
-            ("body-only", "model-a-served", {}, ("model-a-served", None, None, None)),
-            (
-                "openai-only",
-                None,
-                {"OpenAI-Model": "model-a-served"},
-                (None, "model-a-served", None, None),
-            ),
-            (
-                "x-openai-only",
-                None,
-                {"X-OpenAI-Model": "model-a-served"},
-                (None, None, "model-a-served", None),
-            ),
-            (
-                "all-sources",
-                "model-a-served",
-                {
-                    "OpenAI-Model": "model-a-served",
-                    "X-OpenAI-Model": "model-a-served",
-                    "X-Request-Id": "all-sources-request",
-                },
-                (
-                    "model-a-served",
-                    "model-a-served",
-                    "model-a-served",
-                    "all-sources-request",
-                ),
-            ),
-            ("absent", None, {}, (None, None, None, None)),
-            (
-                "headers-disagree",
-                None,
-                {"OpenAI-Model": "header-a", "X-OpenAI-Model": "header-b"},
-                (None, "header-a", "header-b", None),
-            ),
-            (
-                "body-header-disagree",
-                "model-body",
-                {"OpenAI-Model": "header-a"},
-                ("model-body", "header-a", None, None),
-            ),
-        )
-        evidence_endpoint = SuccessEndpoint(
-            [
-                ResponseSpec(
-                    sse_answer(
-                        f"evidence-{name}",
-                        f"evidence-{name}-reasoning",
-                        f"evidence-{name}-message",
-                        f"answer-{name}",
-                        served_model=body_model,
-                    )[0],
-                    headers,
-                )
-                for name, body_model, headers, _ in evidence_cases
-            ]
-        )
-        evidence_thread = threading.Thread(target=evidence_endpoint.serve_forever, daemon=True)
-        endpoints[evidence_endpoint] = evidence_thread
-        evidence_thread.start()
-        evidence_url = f"http://127.0.0.1:{evidence_endpoint.server_port}/responses"
-        for name, _, _, expected_evidence in evidence_cases:
-            evidence_store = state / f"evidence-{name}-store"
-            evidence_host = start_host(evidence_store, evidence_url)
-            processes.append(evidence_host)
-            session = configure(state, evidence_store, f"evidence-{name}-config", None, "gpt-6-sol")
-            message(
-                state,
-                evidence_store,
-                f"evidence-{name}-message",
-                session,
-                "evidence",
-            )
-            wait_for(
-                lambda key=f"evidence-{name}-message", store=evidence_store: completed_observation(store, key),
-                f"{name} evidence completion",
-            )
-            stop_host(evidence_host)
-            processes.remove(evidence_host)
-            reopened = start_host(evidence_store, None)
-            processes.append(reopened)
-            assert read_result(evidence_store, f"evidence-{name}-message") == f"answer-{name}".encode()
-            stop_host(reopened)
-            processes.remove(reopened)
-            database = sqlite3.connect(evidence_store / "rui.sqlite3")
-            actual_evidence = database.execute(
-                "SELECT model_evidence,request_id FROM model_call"
-            ).fetchone()
-            database.close()
-            actual_evidence = (*decode_model_evidence(actual_evidence[0]), actual_evidence[1])
-            assert actual_evidence == expected_evidence, (name, actual_evidence, expected_evidence)
-        stop_endpoint(evidence_endpoint, endpoints)
-
+        # Which source each model name is recorded under, absent or disagreeing, is model_adapter's
+        # "provider interpretation preserves independently reported model evidence" table. The case
+        # below sends all three sources with different values, so each header reaches its slot.
         contradictory_sse, contradictory_reasoning, contradictory_item = sse_answer(
             "contradictory-response",
             "contradictory-reasoning",
@@ -3068,40 +2977,6 @@ def main(mode="all", correlation_case="all"):
             "role": "assistant",
             "content": [{"type": "output_text", "text": "must not escape", "annotations": []}],
         }
-        contradictory = encode_sse(
-            [
-                {"type": "response.output_item.done", "output_index": 0, "item": invalid_reasoning},
-                {"type": "response.output_item.done", "output_index": 1, "item": invalid_message},
-                {
-                    "type": "response.completed",
-                    "response": {
-                        "id": "contradictory",
-                        "status": "completed",
-                        "model": "model-a-served",
-                        "output": [invalid_message, invalid_reasoning],
-                    },
-                },
-            ]
-        )
-        changed_message = dict(invalid_message)
-        changed_message["content"] = [
-            {"type": "output_text", "text": "changed terminal text", "annotations": []}
-        ]
-        changed_terminal = encode_sse(
-            [
-                {"type": "response.output_item.done", "output_index": 0, "item": invalid_reasoning},
-                {"type": "response.output_item.done", "output_index": 1, "item": invalid_message},
-                {
-                    "type": "response.completed",
-                    "response": {
-                        "id": "changed-terminal",
-                        "status": "completed",
-                        "model": "model-a-served",
-                        "output": [invalid_reasoning, changed_message],
-                    },
-                },
-            ]
-        )
         duplicate_message = dict(invalid_message)
         duplicate_message["id"] = invalid_reasoning["id"]
         duplicate_identity = encode_sse(
@@ -3114,83 +2989,33 @@ def main(mode="all", correlation_case="all"):
                 }},
             ],
         )
-        incomplete_tool = encode_sse(
-            [
-                {
-                    "type": "response.output_item.added",
-                    "output_index": 0,
-                    "item": {"type": "function_call", "id": "tool-1"},
-                },
-                {"type": "response.completed", "response": {
-                    "id": "unfinished-tool", "status": "completed", "output": [],
-                }},
-            ],
-        )
-        late_malformed = first_sse.replace(
-            b"data: [DONE]\n\n", b"data: {malformed\n\ndata: [DONE]\n\n"
-        )
-        encrypted_cases = []
-        for encrypted in (None, "", 42, [], {}, True):
-            item = dict(invalid_reasoning)
-            item["encrypted_content"] = encrypted
-            encrypted_cases.append(encode_sse([
-                {"type": "response.output_item.done", "output_index": 0, "item": item}
-            ], done=False))
-        missing = dict(invalid_reasoning)
-        del missing["encrypted_content"]
-        encrypted_cases.append(encode_sse([
-            {"type": "response.output_item.done", "output_index": 0, "item": missing}
-        ], done=False))
         private_sentinel = "PRIVATE-CONTINUATION-MUST-NOT-APPEAR"
-        unsupported_message = dict(invalid_message)
-        unsupported_message["phase"] = "future_phase"
-        unsupported_message["content"] = [{"type": "output_text", "text": private_sentinel}]
-        unsupported_cases = [
-            encode_sse([{"type": "response.output_item.done", "output_index": 0,
-                         "item": unsupported_message}], done=False),
-            encode_sse([{"type": "response.output_item.future_event", "private": private_sentinel}], done=False),
-        ]
         duplicate_calls = sse_tool_calls("duplicate-calls", [
             ("bash", "same-call", json.dumps({
                 "description": f"Print duplicate marker {index}",
                 "cmd": "true", "timeout_ms": None,
             })) for index in range(2)
         ])
-        invalid_bodies = [
-            first_sse[:-1],
-            contradictory,
-            changed_terminal,
-            duplicate_identity,
-            late_malformed,
-            incomplete_tool,
-            *encrypted_cases,
-            *unsupported_cases,
-            duplicate_calls,
+        # Which bodies the decoder rejects, and with which code and reason, is output_decode's tables
+        # ("the item grammar ...", "provider reasoning validation ...", "terminal output agrees ...",
+        # "SSE line framing ...", "message phases ...") and model_adapter's "closes failure variants".
+        # One row per path stays: a decode rejection without a request id, a decode rejection that
+        # must not leak private text, and the two Store-settlement rejections no core owns yet.
+        rows = [
+            (first_sse[:-1], "malformed_provider_output", {}),
+            (duplicate_identity, "contradictory_provider_output", {"reason": "InvalidProviderEnvelope"}),
+            (encode_sse([{"type": "response.output_item.future_event", "private": private_sentinel}], done=False),
+             "unsupported_provider_output", {"reason": "UnsupportedEventType", "stage": "event", "output_index": None}),
+            (duplicate_calls, "contradictory_provider_output", {
+                "reason": "InvalidProviderEnvelope", "stage": "response",
+                "byte_offset": str(len(duplicate_calls)), "output_index": None,
+            }),
         ]
-        invalid_endpoint = SuccessEndpoint([ResponseSpec(invalid_bodies[0], {}), *invalid_bodies[1:]])
+        invalid_endpoint = SuccessEndpoint([ResponseSpec(rows[0][0], {}), *(row[0] for row in rows[1:])])
         invalid_thread = threading.Thread(target=invalid_endpoint.serve_forever, daemon=True)
         endpoints[invalid_endpoint] = invalid_thread
         invalid_thread.start()
-        for index, expected_code in enumerate(
-            (
-                "malformed_provider_output",
-                "malformed_provider_output",
-                "malformed_provider_output",
-                "contradictory_provider_output",
-                "malformed_provider_output",
-                "malformed_provider_output",
-                "malformed_provider_output",
-                "continuation_unavailable",
-                "malformed_provider_output",
-                "malformed_provider_output",
-                "malformed_provider_output",
-                "malformed_provider_output",
-                "continuation_unavailable",
-                "unsupported_provider_output",
-                "unsupported_provider_output",
-                "contradictory_provider_output",
-            )
-        ):
+        for index, (invalid_body, expected_code, expected_detail) in enumerate(rows):
             invalid_store = state / f"invalid-output-{index}"
             invalid_host = start_host(
                 invalid_store, f"http://127.0.0.1:{invalid_endpoint.server_port}/responses"
@@ -3247,29 +3072,15 @@ def main(mode="all", correlation_case="all"):
             assert len(resolution["content"]["text"].encode()) <= 512
             assert private_sentinel not in json.dumps(report), report
             assert_complete_failed_response(
-                invalid_store, invalid_bodies[index], operation=operation["operation"],
+                invalid_store, invalid_body, operation=operation["operation"],
                 code=expected_code, http_status=200, request_id=expected_request_id,
                 diagnostic=resolution["content"]["text"],
             )
-            if index == 3:
-                assert detail["reason"] == "InvalidProviderEnvelope", detail
-            if index == 5:
-                assert detail["reason"] == "UnfinishedProviderOutputItem", detail
-            if index == 13:
-                assert detail["reason"] == "UnsupportedMessagePhase", detail
-                assert detail["stage"] == "item" and detail["output_index"] == 0, detail
-            if index == 14:
-                assert detail["reason"] == "UnsupportedEventType", detail
-                assert detail["stage"] == "event" and detail["output_index"] is None, detail
-            if index == 15:
-                assert detail == {
-                    "reason": "InvalidProviderEnvelope", "stage": "response",
-                    "byte_offset": str(len(duplicate_calls)), "output_index": None,
-                }, detail
+            assert {key: detail[key] for key in expected_detail} == expected_detail, detail
             assert report["full"]["turns"][0]["outcome"]["content"] is None, report
             stop_host(reopened)
             processes.remove(reopened)
-        assert len(invalid_endpoint.requests) == 16
+        assert len(invalid_endpoint.requests) == len(rows)
         stop_endpoint(invalid_endpoint, endpoints)
 
         def unfinished_tool(label, padding):
