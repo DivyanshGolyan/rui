@@ -20,7 +20,7 @@ pub const Failure = union(enum) {
 
 pub const Fault = struct { after: usize, cause: anyerror };
 
-const Kept = struct { file: std.Io.File, committed_end: u64 = 0, reported: u64 = 0, first_failure: ?anyerror = null };
+const Kept = struct { file: std.Io.File, io: std.Io, committed_end: u64 = 0, reported: u64 = 0, first_failure: ?anyerror = null };
 
 kept: ?Kept = null,
 reported_current: usize = 0,
@@ -39,7 +39,7 @@ pub fn stage(self: *Self, init: ?std.process.Init, scratch: ?*const fn (std.proc
     if (self.kept == null) {
         const make = scratch orelse return self.retain(.{ .internal = error.SignInReceiptUnavailable });
         const file = make(init_) catch |err| return self.retain(.{ .unavailable = err });
-        self.kept = .{ .file = file };
+        self.kept = .{ .file = file, .io = init_.io };
     }
     const kept = &self.kept.?;
     if (fault) |cut| {
@@ -84,7 +84,7 @@ fn drainKept(kept: *Kept, io: std.Io, presentation: Presentation) !void {
     }
 }
 
-pub fn finish(self: *Self, init: ?std.process.Init, presentation: Presentation, receipt: []const u8, current_failure: ?anyerror) !?anyerror {
+pub fn finish(self: *Self, presentation: Presentation, receipt: []const u8, current_failure: ?anyerror) !?anyerror {
     switch (presentation) {
         .native_departure => @import("stderr.zig").writeReceiptBytes(receipt, &self.reported_current) catch |err| return self.ioFailure(presentation, err),
         .departure => |output| while (self.reported_current < receipt.len) {
@@ -101,12 +101,12 @@ pub fn finish(self: *Self, init: ?std.process.Init, presentation: Presentation, 
     if (failure == null) if (self.retention_failure) |retained| {
         if (retained == .internal) failure = retained.cause();
     };
-    self.reset(init);
+    self.reset();
     return failure;
 }
 
-pub fn reset(self: *Self, init: ?std.process.Init) void {
-    if (self.kept) |kept| kept.file.close(init.?.io);
+pub fn reset(self: *Self) void {
+    if (self.kept) |kept| kept.file.close(kept.io);
     self.* = .{};
 }
 
@@ -165,7 +165,7 @@ test "a receipt is kept only whole and within the budget; a refused one keeps th
         const init = try home.open();
         defer home.close();
         var receipts: Self = .{};
-        defer receipts.reset(init);
+        defer receipts.reset();
         if (row.earlier) try receipts.stage(init, TestHome.scratch, "earlier\n", error.EarlierCause, null);
         const committed: u64 = if (receipts.kept) |kept| kept.committed_end else 0;
         if (row.full) receipts.kept.?.committed_end = max_deferred_bytes;
@@ -206,13 +206,13 @@ test "leaving reports staged receipts, then the current one, and answers the fir
         const init = try home.open();
         defer home.close();
         var receipts: Self = .{};
-        defer receipts.reset(init);
+        defer receipts.reset();
         try receipts.stage(init, TestHome.scratch, "staged\n", row.staged, null);
         if (row.retention) |failure| try std.testing.expectEqual(failure.cause(), receipts.retain(failure));
         var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer output.deinit();
         try receipts.drain(init, .{ .departure = &output.writer });
-        try std.testing.expectEqual(row.want, try receipts.finish(init, .{ .departure = &output.writer }, "current\n", row.current));
+        try std.testing.expectEqual(row.want, try receipts.finish(.{ .departure = &output.writer }, "current\n", row.current));
         try std.testing.expectEqualStrings("staged\ncurrent\n", output.written());
         try std.testing.expect(receipts.kept == null and receipts.retention_failure == null);
     }
@@ -223,7 +223,7 @@ test "leaving reports only committed bytes, never the tail of a cut receipt that
     const init = try home.open();
     defer home.close();
     var receipts: Self = .{};
-    defer receipts.reset(init);
+    defer receipts.reset();
     try receipts.stage(init, TestHome.scratch, "first\n", null, null);
     try std.testing.expectError(error.NoSpaceLeft, receipts.stage(init, TestHome.scratch, "a long receipt cut by the disk\n", null, .{ .after = 30, .cause = error.NoSpaceLeft }));
     try receipts.stage(init, TestHome.scratch, "short\n", null, null);
@@ -258,18 +258,18 @@ test "leaving after a failed write resumes at the bytes the writer took, staged 
         const init = try home.open();
         defer home.close();
         var receipts: Self = .{};
-        defer receipts.reset(init);
+        defer receipts.reset();
         try receipts.stage(init, TestHome.scratch, staged, error.StagedCause, null);
         var sink: Sink = .{ .limit = limit };
         const presentation: Presentation = .{ .departure = &sink.writer };
-        const first = if (receipts.drain(init, presentation)) receipts.finish(init, presentation, current, null) else |err| err;
+        const first = if (receipts.drain(init, presentation)) receipts.finish(presentation, current, null) else |err| err;
         try std.testing.expectError(error.WriteFailed, first);
         try std.testing.expectEqual(error.WriteFailed, receipts.reporting_failure.?);
         try std.testing.expectEqual(@as(u64, @min(limit, staged.len)), receipts.kept.?.reported);
         try std.testing.expectEqual(limit -| staged.len, receipts.reported_current);
         sink.limit = sink.bytes.len;
         try receipts.drain(init, presentation);
-        try std.testing.expectEqual(@as(?anyerror, error.StagedCause), try receipts.finish(init, presentation, current, null));
+        try std.testing.expectEqual(@as(?anyerror, error.StagedCause), try receipts.finish(presentation, current, null));
         try std.testing.expectEqualStrings(staged ++ current, sink.bytes[0..sink.count]);
     }
 }
@@ -301,7 +301,7 @@ test "an unreadable staged receipt stays kept with its failure until reset close
     try std.testing.expectError(error.SignInReceiptReadFailed, receipts.drain(init, .{ .departure = &output.writer }));
     try std.testing.expect(receipts.kept.?.reported == 0 and receipts.kept.?.first_failure.? == error.KeptCause);
     try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) >= 0);
-    receipts.reset(init);
+    receipts.reset();
     try std.testing.expect(receipts.kept == null);
     try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) < 0);
 }

@@ -652,7 +652,7 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
     const Case = struct {
         events: []const P.Pace.Event,
         next_ns: i96,
-        due: [3]i96,
+        due: struct { own: i96, linked: i96, owed: i96 },
         at: struct { position: u64, ordinal: ?u64, end: ?u64 } = .{ .position = 0, .ordinal = null, .end = null },
     };
     const landed = struct {
@@ -661,23 +661,25 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
         }
     }.at;
     const cases = [_]Case{
-        .{ .events = &.{}, .next_ns = 0, .due = .{ 0, 0, 0 } },
-        .{ .events = &.{.hold}, .next_ns = max, .due = .{ max, max, 0 } },
-        .{ .events = &.{ .hold, .poll_now }, .next_ns = 0, .due = .{ 0, 0, 0 } },
-        .{ .events = &.{landed(all, 7, 2, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
-        .{ .events = &.{landed(all, 7, 2, null, true)}, .next_ns = scanDue(10, true), .due = .{ scanDue(10, true), if (scanDue(10, true) == 0) 0 else max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
-        .{ .events = &.{landed(all, 7, null, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = null, .end = null } },
-        .{ .events = &.{landed(all, 0, 3, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 } },
-        .{ .events = &.{landed(all, 7, 2, 20, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), scanDue(10, false), scanDue(10, false) }, .at = .{ .position = 7, .ordinal = 2, .end = 20 } },
-        .{ .events = &.{ landed(all, 7, 2, 20, false), landed(all, 9, 1, null, false) }, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 9, .ordinal = 1, .end = null } },
-        .{ .events = &.{ landed(all, 7, 2, null, false), landed(visible, 40, 1, 50, false) }, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{}, .next_ns = 0, .due = .{ .own = 0, .linked = 0, .owed = 0 } },
+        .{ .events = &.{.hold}, .next_ns = max, .due = .{ .own = max, .linked = max, .owed = 0 } },
+        .{ .events = &.{ .hold, .poll_now }, .next_ns = 0, .due = .{ .own = 0, .linked = 0, .owed = 0 } },
+        .{ .events = &.{landed(all, 7, 2, null, false)}, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{landed(all, 7, 2, null, true)}, .next_ns = scanDue(10, true), .due = .{ .own = scanDue(10, true), .linked = if (scanDue(10, true) == 0) 0 else max, .owed = 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{landed(all, 7, null, null, false)}, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 }, .at = .{ .position = 7, .ordinal = null, .end = null } },
+        .{ .events = &.{landed(all, 0, 3, null, false)}, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 } },
+        .{ .events = &.{landed(all, 7, 2, 20, false)}, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = scanDue(10, false), .owed = scanDue(10, false) }, .at = .{ .position = 7, .ordinal = 2, .end = 20 } },
+        .{ .events = &.{ landed(all, 7, 2, 20, false), landed(all, 9, 1, null, false) }, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 }, .at = .{ .position = 9, .ordinal = 1, .end = null } },
+        .{ .events = &.{ landed(all, 7, 2, null, false), landed(visible, 40, 1, 50, false) }, .next_ns = scanDue(10, false), .due = .{ .own = scanDue(10, false), .linked = max, .owed = 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         var pace: P.Pace = .{};
         for (case.events) |event| pace.update(event);
         try std.testing.expectEqual(case.next_ns, pace.next_ns);
-        for ([_]Pacing{ .own, .linked, .owed }, case.due) |pacing, due| try std.testing.expectEqual(due, pace.due(pacing));
+        try std.testing.expectEqual(case.due.own, pace.due(.own));
+        try std.testing.expectEqual(case.due.linked, pace.due(.linked));
+        try std.testing.expectEqual(case.due.owed, pace.due(.owed));
         try std.testing.expectEqual(case.at.end != null, pace.sweeping());
         const at = pace.at();
         try std.testing.expectEqual(case.at.position, at.position);

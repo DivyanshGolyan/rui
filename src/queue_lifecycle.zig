@@ -111,6 +111,32 @@ pub fn lastKey(state: State) ?Key {
     return if (state.message) |message| message.key else null;
 }
 
+pub const Row = struct { message_key: ?Key, shown: bool, provisional: bool, position: u64, page_all: bool };
+
+pub fn staged(row: Row) ?Event {
+    const key = row.message_key orelse return null;
+    if (row.shown) return .{ .applied = key };
+    if (!row.provisional) return null;
+    return .{ .pending = .{ .key = key, .position = row.position, .page_all = row.page_all, .adopted = false } };
+}
+
+test "a staged row with text applies its message, an empty provisional row leaves it pending, and any other row says nothing" {
+    const key: Key = @splat('A');
+    const Case = struct { name: []const u8, row: Row, want: ?Event };
+    const cases = [_]Case{
+        .{ .name = "a row with text applies its message", .row = .{ .message_key = key, .shown = true, .provisional = false, .position = 4, .page_all = true }, .want = .{ .applied = key } },
+        .{ .name = "a provisional row with text still applies", .row = .{ .message_key = key, .shown = true, .provisional = true, .position = 4, .page_all = true }, .want = .{ .applied = key } },
+        .{ .name = "an empty provisional row on a whole page is pending", .row = .{ .message_key = key, .shown = false, .provisional = true, .position = 4, .page_all = true }, .want = .{ .pending = .{ .key = key, .position = 4, .page_all = true, .adopted = false } } },
+        .{ .name = "an empty provisional row on a partial page is pending", .row = .{ .message_key = key, .shown = false, .provisional = true, .position = 5, .page_all = false }, .want = .{ .pending = .{ .key = key, .position = 5, .page_all = false, .adopted = false } } },
+        .{ .name = "an empty settled row says nothing", .row = .{ .message_key = key, .shown = false, .provisional = false, .position = 4, .page_all = true }, .want = null },
+        .{ .name = "a row with no message says nothing", .row = .{ .message_key = null, .shown = true, .provisional = true, .position = 4, .page_all = true }, .want = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        try std.testing.expectEqualDeep(case.want, staged(case.row));
+    }
+}
+
 test "SUI-161 local queue lifecycle accounts only matching represented identities" {
     const a: Key = @splat('A');
     const b: Key = @splat('B');
