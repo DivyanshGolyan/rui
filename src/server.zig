@@ -959,29 +959,24 @@ fn descriptorTransport(served: *const providers.Providers) descriptor_capacity.T
 
 extern "c" fn rui_write_readiness(fd: c_int, bytes: [*]const u8, length: usize) c_int;
 
-fn hostDescriptors(observation: descriptor_limit.Observation, calls: usize, line_capacity: usize, served: *const providers.Providers, http_servers: usize, stdio_servers: usize) !descriptor_capacity.Requirement {
-    var requirement = try descriptor_capacity.calculate(
-        observation.open_descriptors,
-        calls,
-        line_capacity,
-        product_defaults.intake_capacity,
-        3,
-        descriptorTransport(served),
-        served.anySignIn(),
-        os.tag,
-    );
-    try reserveMcpDescriptors(&requirement, http_servers, stdio_servers);
-    return requirement;
+fn hostNeeds(observation: descriptor_limit.Observation, line_capacity: usize, served: *const providers.Providers, http_servers: usize, stdio_servers: usize) descriptor_capacity.Needs {
+    return .{
+        .inherited = observation.open_descriptors,
+        .line_capacity = line_capacity,
+        .ordinary_exchanges = product_defaults.intake_capacity,
+        .control_exchanges = 3,
+        .transport = descriptorTransport(served),
+        .authentication_configured = served.anySignIn(),
+        .os_tag = os.tag,
+        .extra_execution = mcpDescriptors(http_servers, stdio_servers),
+    };
 }
 
-fn reserveMcpDescriptors(requirement: *descriptor_capacity.Requirement, http_servers: usize, stdio_servers: usize) !void {
-    // One connection per open request (calls, a listing and a listen stream per server),
-    // plus the MCP client's waker.
+/// One connection per open request (calls, a listing and a listen stream per server), plus the MCP client's waker.
+fn mcpDescriptors(http_servers: usize, stdio_servers: usize) usize {
     const http_fds = if (http_servers == 0) 0 else @import("server_mcp.zig").capacity + 2 * http_servers + 2;
     const stdio_fds = if (stdio_servers == 0) 0 else server_mcp_settings.pollfds_per_child * stdio_servers + server_mcp_settings.spawn_transient_fds;
-    const mcp_fds = http_fds + stdio_fds;
-    requirement.execution = try std.math.add(usize, requirement.execution, mcp_fds);
-    requirement.total = try std.math.add(usize, requirement.total, mcp_fds);
+    return http_fds + stdio_fds;
 }
 
 noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?*const std.atomic.Value(bool)) !void {
@@ -1018,10 +1013,10 @@ pub noinline fn serve(
     const http_servers = mcp_servers.len - stdio_servers;
     descriptor_limit.raise(std.math.maxInt(usize));
     const descriptor_observation = try descriptor_limit.observe(io);
-    const one_call = try hostDescriptors(descriptor_observation, 1, line_capacity, served, http_servers, stdio_servers);
-    const descriptor_reserve = one_call.total - try descriptor_capacity.callDescriptors(1);
-    const fitted_calls = descriptor_capacity.fitCalls(descriptor_reserve, descriptor_observation.soft_limit) catch |err| {
-        if (err == error.DescriptorCapacityInsufficient) {
+    // Tests may hold every call (a ceiling of 0) to queue work; descriptors are still sized for one call.
+    const capacity = switch (try descriptor_capacity.plan(hostNeeds(descriptor_observation, line_capacity, served, http_servers, stdio_servers), descriptor_observation.soft_limit, limits.test_call_ceiling)) {
+        .serving => |serving| serving,
+        .short => |one_call| {
             stderr.print(
                 "rui: Host cannot start: descriptor soft limit {d} is below {d}, what the Store, {d} clients and one running call need. Rui already tried raising it. Inspect limits with ulimit -Sn and ulimit -Hn; raise the hard limit in your system/session settings (ask your administrator if needed), then retry rui host start.\n",
                 .{ descriptor_observation.soft_limit, one_call.total, product_defaults.intake_capacity },
@@ -1034,12 +1029,11 @@ pub noinline fn serve(
                     one_call.authentication, one_call.self_wake,                one_call.lines,
                 },
             );
-        }
-        return err;
+            return error.DescriptorCapacityInsufficient;
+        },
     };
-    // Tests may hold every call (a ceiling of 0) to queue work; descriptors are still sized for one call.
-    const active_capacity = if (limits.test_call_ceiling) |ceiling| @min(ceiling, fitted_calls) else fitted_calls;
-    const descriptor_requirement = try hostDescriptors(descriptor_observation, @max(active_capacity, 1), line_capacity, served, http_servers, stdio_servers);
+    const active_capacity = capacity.calls;
+    const descriptor_requirement = capacity.requirement;
     const intake_capacity = product_defaults.intake_capacity;
     var descriptor_limit_buffer: [32]u8 = undefined;
     const descriptor_limit_text = try std.fmt.bufPrint(&descriptor_limit_buffer, "{d}", .{descriptor_observation.soft_limit});
@@ -3849,14 +3843,13 @@ test "MySQL Host readiness reports doublewrite OFF while SQLite stays unchanged"
 }
 
 test "MCP socket capacity is reserved beside model and Bash descriptors" {
-    var requirement = try descriptor_capacity.calculate(3, 2, product_defaults.line_capacity, 10, 3, .requests, false, os.tag);
-    const before = requirement;
-    try reserveMcpDescriptors(&requirement, 2, 3);
-    const mcp_fds = @import("server_mcp.zig").capacity + 2 * 2 + 2 + 3 * 3 + 4;
-    try std.testing.expectEqual(before.execution + mcp_fds, requirement.execution);
-    try std.testing.expectEqual(before.total + mcp_fds, requirement.total);
-    try std.testing.expectEqual(before.clients, requirement.clients);
-    try std.testing.expectEqual(before.inherited, requirement.inherited);
+    const http = @import("server_mcp.zig").capacity + 2 * 2 + 2;
+    const stdio = server_mcp_settings.pollfds_per_child * 3 + server_mcp_settings.spawn_transient_fds;
+    try std.testing.expectEqual(@as(usize, 0), mcpDescriptors(0, 0));
+    try std.testing.expectEqual(http, mcpDescriptors(2, 0));
+    try std.testing.expectEqual(stdio, mcpDescriptors(0, 3));
+    try std.testing.expectEqual(http + stdio, mcpDescriptors(2, 3));
+    try std.testing.expectEqual(@as(usize, @import("server_mcp.zig").capacity + 2 * 2 + 2 + 3 * 3 + 4), mcpDescriptors(2, 3));
 }
 
 fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_request.Request, offer: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {

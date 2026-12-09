@@ -304,5 +304,6 @@ fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Ite
         .location = .{ .file = file.path, .line = at.line, .column = at.column },
         .notes = notes,
         .picture = .{ .lists = .{ .shown = 0, .hidden = 0, .lists = &.{} } },
+        .measure = count,
     };
 }

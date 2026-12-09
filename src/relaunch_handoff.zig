@@ -198,11 +198,7 @@ pub fn read(init: std.process.Init, home: []const u8, store: []const u8) ?std.js
 }
 
 fn readFile(init: std.process.Init, home: []const u8, path: []const u8, store: []const u8) !std.json.Parsed(Payload) {
-    const expected = try std.fs.path.join(init.gpa, &.{ home, directory_name });
-    defer init.gpa.free(expected);
-    if (!std.mem.eql(u8, std.fs.path.dirname(path) orelse "", expected)) return error.InvalidHandoffPath;
-    const name = std.fs.path.basename(path);
-    if (!validName(name)) return error.InvalidHandoffPath;
+    const name = try handoffName(home, path);
     var directory = try openDirectory(init.io, home, false);
     defer directory.close(init.io);
     const fd = std.posix.openat(directory.handle, name, .{
@@ -258,6 +254,45 @@ noinline fn retained(path: []const u8) void {
     text.finish(&out) catch return stderr.diagnosticBytes("rui: Private relaunch data could not be removed; check HOME/.rui-relaunch.\n");
     out.writeByte('\n') catch return stderr.diagnosticBytes("rui: Private relaunch data could not be removed; check HOME/.rui-relaunch.\n");
     _ = stderr.writeReceipt(out.buffered());
+}
+
+/// The file name of a handoff `path` names: only a valid name directly inside HOME's handoff directory.
+fn handoffName(home: []const u8, path: []const u8) error{InvalidHandoffPath}![]const u8 {
+    var memory: [std.Io.Dir.max_path_bytes + directory_name.len + 1]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&memory);
+    const expected = std.fs.path.join(fixed.allocator(), &.{ home, directory_name }) catch return error.InvalidHandoffPath;
+    if (!std.mem.eql(u8, std.fs.path.dirname(path) orelse "", expected)) return error.InvalidHandoffPath;
+    const name = std.fs.path.basename(path);
+    if (!validName(name)) return error.InvalidHandoffPath;
+    return name;
+}
+
+test "a handoff path is accepted only as a valid name directly inside HOME's handoff directory" {
+    const name = "0123456789abcdef0123456789abcdef.json";
+    const Row = struct { home: []const u8, path: []const u8, want: ?[]const u8 };
+    for ([_]Row{
+        .{ .home = "/h", .path = "/h/.rui-relaunch/" ++ name, .want = name },
+        .{ .home = "/h/", .path = "/h/.rui-relaunch/" ++ name, .want = name },
+        .{ .home = "/h", .path = "/h/.rui-relaunch/sub/" ++ name, .want = null },
+        .{ .home = "/h", .path = "/h/" ++ name, .want = null },
+        .{ .home = "/h", .path = "/other/.rui-relaunch/" ++ name, .want = null },
+        .{ .home = "/h", .path = "/h/.rui-relaunch/../.rui-relaunch/" ++ name, .want = null },
+        .{ .home = "/h", .path = "/h/.rui-relaunch", .want = null },
+        .{ .home = "/h", .path = name, .want = null },
+        .{ .home = "/h", .path = "", .want = null },
+        .{ .home = "/h", .path = "/h/.rui-relaunch/0123456789ABCDEF0123456789abcdef.json", .want = null },
+        .{ .home = "/h", .path = "/h/.rui-relaunch/0123456789abcdef0123456789abcdef.txt", .want = null },
+        .{ .home = "/h", .path = "/h/.rui-relaunch/0123456789abcdef0123456789abcde.json", .want = null },
+        .{ .home = "/h", .path = "/h/.rui-relaunch/0123456789abcdef0123456789abcdeg.json", .want = null },
+    }) |row| {
+        const got = handoffName(row.home, row.path);
+        if (row.want) |want| try std.testing.expectEqualStrings(want, try got) else try std.testing.expectError(error.InvalidHandoffPath, got);
+    }
+    // The expected directory is joined into a fixed buffer: the longest HOME still fits, one byte more is refused.
+    const longest: [std.Io.Dir.max_path_bytes]u8 = @splat('a');
+    try std.testing.expectEqualStrings(name, try handoffName(&longest, &longest ++ "/.rui-relaunch/" ++ name));
+    const too_long: [std.Io.Dir.max_path_bytes + 1]u8 = @splat('a');
+    try std.testing.expectError(error.InvalidHandoffPath, handoffName(&too_long, &too_long ++ "/.rui-relaunch/" ++ name));
 }
 
 fn validName(name: []const u8) bool {

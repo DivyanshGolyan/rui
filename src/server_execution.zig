@@ -1145,12 +1145,6 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
     var drain: host_drain.Watch = .{};
     const index_corpus = run.shared.store.kind() == .sqlite;
     var corpus_through: ?u64 = null;
-    var held_passes: u8 = 0;
-    // A pass that held its group and then left the loop closes it here, so nothing the loop
-    // wrote waits for the Store's close.
-    defer if (held_passes != 0) {
-        _ = closePass(run, workspace);
-    };
     while (!run.shared.lifecycle.executionEnding()) {
         var native = NativeTurn{
             .run = run,
@@ -1169,18 +1163,6 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         // Access commits with its writes and a launch need not wait for the group to close.
         run.shared.store.passAlone(run.slots.occupied <= 1);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
-        const ends = passEnd(.{
-            .redo_pending = run.shared.store.redoPending(),
-            .progressed = outcome == .continue_immediately and !native.fenced,
-            .ending = run.shared.lifecycle.executionEnding(),
-            .held_passes = held_passes,
-        });
-        held_passes = if (ends == .hold) held_passes + 1 else 0;
-        if (ends == .close) switch (closePass(run, workspace)) {
-            .served => {},
-            .redone => continue,
-            .stop => break,
-        };
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
             catchUpCorpus(run.shared.store, &corpus_through);
@@ -1188,7 +1170,6 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| switch (waitForWork(run, reactor, mcp_calls, kind, drain_wait_ms, corpus_pending, &heap_release, &measurement)) {
                 .stop => break,
-                .redo => if (redoLostPass(run, workspace)) continue else break,
                 .again => {
                     heap_release.worked = true;
                     continue;
@@ -1200,115 +1181,6 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         if (native.fenced) break;
     }
     traceStop(run, &measurement);
-}
-
-const PassEnd = enum { served, redone, stop };
-
-/// The most loop passes one MySQL group spans. A pass serves at most one model completion, so a
-/// lost group takes at most this many model responses with it, and dispatch sends those calls again.
-pub const max_group_passes = 16;
-
-const PassFacts = struct {
-    redo_pending: bool,
-    progressed: bool,
-    ending: bool,
-    /// Passes since the group was last closed, before this one.
-    held_passes: u8,
-};
-
-/// Whether a pass leaves the Store's group open for the next pass, so many chats' steps share one
-/// COMMIT. A pass that found nothing to do closes, so a loop about to wait has committed everything
-/// it wrote and launches what parked on it; so does a Host that is ending, a lost connection being
-/// redone, and a group that spanned `max_group_passes`.
-fn passEnd(facts: PassFacts) enum { hold, close } {
-    if (facts.redo_pending or facts.ending or !facts.progressed) return .close;
-    return if (facts.held_passes + 1 < max_group_passes) .hold else .close;
-}
-
-test "a group spans passes while each makes progress, up to the cap, and closes before the loop waits, ends or redoes" {
-    const last = max_group_passes - 1;
-    const Case = struct { redo: bool = false, progressed: bool = true, ending: bool = false, held: u8 = 0, hold: bool };
-    const cases = [_]Case{
-        .{ .hold = true },
-        .{ .held = last - 1, .hold = true },
-        .{ .held = last, .hold = false },
-        .{ .progressed = false, .hold = false },
-        .{ .ending = true, .hold = false },
-        .{ .redo = true, .hold = false },
-        .{ .redo = true, .progressed = false, .ending = true, .held = last, .hold = false },
-    };
-    for (cases) |case| {
-        const got = passEnd(.{ .redo_pending = case.redo, .progressed = case.progressed, .ending = case.ending, .held_passes = case.held });
-        try std.testing.expectEqual(case.hold, got == .hold);
-    }
-}
-
-/// What the loop does once a pass's group is closed: go on; redo, because a connection lost
-/// during the pass took writes the pass built on; or stop, because the Store fenced.
-fn passEndStep(redo_pending: bool, committed: bool) enum { serve, redo, fence } {
-    if (redo_pending) return .redo;
-    return if (committed) .serve else .fence;
-}
-
-test "a pass whose writes a lost connection took is redone, never fenced, and a fenced Store stops the loop" {
-    try std.testing.expectEqual(.serve, passEndStep(false, true));
-    try std.testing.expectEqual(.fence, passEndStep(false, false));
-    try std.testing.expectEqual(.redo, passEndStep(true, true));
-    try std.testing.expectEqual(.redo, passEndStep(true, false));
-}
-
-/// On MySQL the Accesses of the passes since the last close share one transaction. It commits
-/// here at the latest, with the dispatch survey riding its COMMIT, and lands the tickets their
-/// launches parked on, so they start at the next pass.
-fn closePass(run: *Run, workspace: *Workspace) PassEnd {
-    const closed = run.shared.store.closeGroup();
-    switch (passEndStep(run.shared.store.redoPending(), if (closed) |_| true else |_| false)) {
-        .serve => return .served,
-        .redo => return if (redoLostPass(run, workspace)) .redone else .stop,
-        .fence => {
-            run.shared.lifecycle.fenceDispatch("pass group commit", error.StoreFenced);
-            return .stop;
-        },
-    }
-}
-
-/// Drops everything the loop holds that has not launched, because it may rest on writes a lost
-/// connection took with it: parked launches, preparations, and Bash not yet started. What did
-/// launch stays: its launch was committed first. Then the Store lets the loop in again, and dispatch
-/// redoes the dropped work from what the Store holds, as a restarted Host would: an unsettled model
-/// call goes again through retry admission, an Action admitted but not settled is recovered as
-/// uncertain, and work whose admission was lost is admitted again. False when the Store fenced.
-fn redoLostPass(run: *Run, workspace: *Workspace) bool {
-    workspace.model_admission.deinit();
-    for (run.slots.entries) |*entry| {
-        const slot = &entry.slot;
-        switch (slot.*) {
-            .model_preparing => {
-                workspace.model_preparation.cancel();
-                finishCustodyNow(run, slot);
-            },
-            .model_authenticating => |*active| active.cancelled = true,
-            .model_refreshing => |*active| active.cancelled = true,
-            .model_failure_preparing => |*active| {
-                active.deinit();
-                finishCustodyNow(run, slot);
-            },
-            .provider => |*active| if (active.awaiting_sync != 0) {
-                active.transfer.deinit();
-                finishCustodyNow(run, slot);
-            },
-            .bash_preparing => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
-            .free, .bash, .bash_prepared_cleanup, .named_scratch => {},
-        }
-    }
-    // The pass's scans and keys were read from rows that may be gone; start them over, as a new
-    // loop does, so uncertain Actions and retries are scanned again.
-    workspace.turn_state = .{ .capacity_was_full = run.calls.slots.items.len == 0 };
-    run.shared.store.finishRedo() catch |err| {
-        run.shared.lifecycle.fenceDispatch("lost Store connection", err);
-        return false;
-    };
-    return true;
 }
 
 fn traceStop(run: *Run, measurement: *LifecycleMeasurement) void {
@@ -1327,19 +1199,13 @@ fn traceStop(run: *Run, measurement: *LifecycleMeasurement) void {
     run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
 }
 
-const WaitEnd = enum { waited, again, redo, stop };
+const WaitEnd = enum { waited, again, stop };
 
 /// Waits for the next dispatch wake after a turn that asked to wait; `again`, without waiting, when the search corpus owes another pass.
 fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus_pending: bool, heap_release: *HeapRelease, measurement: *LifecycleMeasurement) WaitEnd {
     run.shared.store.requestSyncForLines() catch |err| {
-        // A connection lost after the pass closed refuses the ticket: redone, as at a pass end.
-        switch (passEndStep(run.shared.store.redoPending(), false)) {
-            .redo => return .redo,
-            .serve, .fence => {
-                run.shared.lifecycle.fenceDispatch("live line settlement", err);
-                return .stop;
-            },
-        }
+        run.shared.lifecycle.fenceDispatch("live line settlement", err);
+        return .stop;
     };
     if (corpus_pending) return .again;
     if (heap_release.due(&run.slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
@@ -1517,6 +1383,49 @@ const NativeTurn = struct {
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
         return callAdvanceRetainedCleanup(self.run, observed, retry_at);
+    }
+
+    /// A connection lost since the last pass took writes this loop built on.
+    pub fn redoPending(self: *const NativeTurn) bool {
+        return self.run.shared.store.redoPending();
+    }
+
+    /// Drops everything the loop holds that has not launched, because it may rest on writes a lost
+    /// connection took with it: parked launches, preparations, and Bash not yet started. What did
+    /// launch stays: its launch was committed first. Then the Store lets the loop in again, and
+    /// dispatch redoes the dropped work from what the Store holds, as a restarted Host would: an
+    /// unsettled model call goes again through retry admission, an Action admitted but not settled
+    /// is recovered as uncertain, and work whose admission was lost is admitted again. False when
+    /// the Store fenced.
+    pub fn redoLostPass(self: *NativeTurn) bool {
+        releaseSlots(self.run, self.workspace, .redo);
+        // The pass's scans and keys were read from rows that may be gone; start them over, as a
+        // new loop does, so uncertain Actions and retries are scanned again.
+        self.workspace.turn_state = .{ .capacity_was_full = self.run.calls.slots.items.len == 0 };
+        self.run.shared.store.finishRedo() catch |err| {
+            self.fenced = true;
+            self.run.shared.lifecycle.fenceDispatch("lost Store connection", err);
+            return false;
+        };
+        return true;
+    }
+
+    /// On MySQL the pass's Accesses share one transaction. It commits here at the latest, with
+    /// the dispatch survey riding its COMMIT, and lands the tickets this pass's launches parked
+    /// on, so they start at the next pass. False when the Store fenced; a lost connection is
+    /// redone at the next pass's start instead.
+    pub fn executionEnding(self: *const NativeTurn) bool {
+        return self.run.shared.lifecycle.executionEnding();
+    }
+
+    pub fn closePass(self: *NativeTurn) bool {
+        self.run.shared.store.closeGroup() catch |err| {
+            if (self.run.shared.store.redoPending()) return true;
+            self.fenced = true;
+            self.run.shared.lifecycle.fenceDispatch("pass group commit", err);
+            return false;
+        };
+        return true;
     }
 
     pub fn dispatchFenced(self: *const NativeTurn) bool {
@@ -4030,34 +3939,80 @@ fn advanceRetainedCleanup(
     return made_progress;
 }
 
-fn shutdownExecution(run: *Run, workspace: *Workspace) void {
+/// Why the loop lets go of its slots: the Host is stopping, or a lost Store connection took writes
+/// that work not yet launched rested on (`redoLostPass`), which keeps launched work running.
+const Release = enum { shutdown, redo };
+
+const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_request, finish, drop_failure, drop_transfer, discard_bash, stop_bash };
+
+/// What letting go of one slot does, by its kind; on a redo, a provider transfer is dropped only
+/// while it still waits for its launch to be durable.
+fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release, awaiting_sync: bool) SlotRelease {
+    return switch (kind) {
+        .free, .bash_prepared_cleanup, .named_scratch => .keep,
+        .model_preparing => .cancel_preparation,
+        .model_authenticating => if (why == .redo) .flag_cancelled else .drop_auth_request,
+        .model_refreshing => if (why == .redo) .flag_cancelled else .finish,
+        .model_failure_preparing => .drop_failure,
+        .provider => if (why == .shutdown or awaiting_sync) .drop_transfer else .keep,
+        .bash_preparing => .discard_bash,
+        .bash => if (why == .shutdown) .stop_bash else .keep,
+    };
+}
+
+test "a redo lets go only of work not yet launched, and a shutdown of everything" {
+    try std.testing.expectEqual(SlotRelease.keep, slotRelease(.bash, .redo, false));
+    try std.testing.expectEqual(SlotRelease.stop_bash, slotRelease(.bash, .shutdown, false));
+    try std.testing.expectEqual(SlotRelease.keep, slotRelease(.provider, .redo, false));
+    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .redo, true));
+    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .shutdown, false));
+    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_authenticating, .redo, false));
+    try std.testing.expectEqual(SlotRelease.drop_auth_request, slotRelease(.model_authenticating, .shutdown, false));
+    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_refreshing, .redo, false));
+    try std.testing.expectEqual(SlotRelease.finish, slotRelease(.model_refreshing, .shutdown, false));
+    try std.testing.expectEqual(SlotRelease.discard_bash, slotRelease(.bash_preparing, .redo, false));
+}
+
+fn releaseSlots(run: *Run, workspace: *Workspace, why: Release) void {
     workspace.model_admission.deinit();
     for (run.slots.entries) |*entry| {
         const slot = &entry.slot;
-        switch (slot.*) {
-            .free => {},
-            .model_preparing => {
+        const awaiting_sync = switch (slot.*) {
+            .provider => |*active| active.awaiting_sync != 0,
+            else => false,
+        };
+        switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {
+            .keep => {},
+            .cancel_preparation => {
                 workspace.model_preparation.cancel();
                 finishCustodyNow(run, slot);
             },
-            .model_authenticating => {
+            .flag_cancelled => switch (slot.*) {
+                .model_authenticating => |*active| active.cancelled = true,
+                .model_refreshing => |*active| active.cancelled = true,
+                else => unreachable,
+            },
+            .drop_auth_request => {
                 workspace.model_preparation.request.deinit(run.shared.io, run.scratch_budget.?);
                 finishCustodyNow(run, slot);
             },
-            .model_refreshing => finishCustodyNow(run, slot),
-            .model_failure_preparing => |*active| {
-                active.deinit();
+            .finish => finishCustodyNow(run, slot),
+            .drop_failure => {
+                slot.model_failure_preparing.deinit();
                 finishCustodyNow(run, slot);
             },
-            .bash_preparing => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
-            .bash => |*active| active.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
-            .bash_prepared_cleanup, .named_scratch => {},
-            .provider => |*active| {
-                active.transfer.deinit();
+            .drop_transfer => {
+                slot.provider.transfer.deinit();
                 finishCustodyNow(run, slot);
             },
+            .discard_bash => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+            .stop_bash => slot.bash.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
         }
     }
+}
+
+fn shutdownExecution(run: *Run, workspace: *Workspace) void {
+    releaseSlots(run, workspace, .shutdown);
     if (comptime test_pause.enabled) run.shared.probes.reach(.host_shutdown_signalled, .{});
     var retained_cleanup_at = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     while (run.slots.occupied != 0) {
