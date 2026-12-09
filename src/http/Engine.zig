@@ -15,7 +15,6 @@ const Reserved = @import("os").reserved.Reserved;
 const tls = @import("tls.zig");
 const Engine = @This();
 
-/// Connections the tables commit at a time, so the tables grow rarely.
 const growth_step = 64;
 
 allocator: std.mem.Allocator,
@@ -134,8 +133,6 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: ht
     };
 }
 
-/// One owner for whether a head may reach the receiver: no content coding is
-/// decoded here, so a final head carrying one ends the stream first.
 fn streamsHead(context: *anyopaque, record: *Record, head: http.Head) ?policy.Cause {
     const self: *Engine = @ptrCast(@alignCast(context));
     if (head.kind == .final) for (head.fields) |field| {
@@ -183,9 +180,6 @@ fn trimTable(self: *Engine) void {
         self.connections_len -= 1;
 }
 
-/// Commits the connection tables to hold `count` connections, rounded up to
-/// whole `growth_step`s, so growth is rare and pointers into the tables stay
-/// valid. False means a table could not grow: the caller treats it as full.
 fn commitTables(
     connections: *Reserved(Connection),
     views: *Reserved(policy.ConnectionView),
@@ -450,7 +444,6 @@ fn settleFailure(self: *Engine, connection: *Connection, failure: ?Connection.Fa
     switch (applied) {
         .setup => |cause| self.setupFailed(connection, cause),
         .lost => |lost| self.lose(connection, lost),
-        // Nothing was sent on this connection, so no stream settles; the next drive opens HTTP/1.1 connections.
         .redial => connection.close(.abrupt),
     }
 }

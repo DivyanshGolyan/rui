@@ -1,20 +1,14 @@
-//! The browser's way back to a browser sign-in: the loopback listener and the
-//! person's paste, waited on together. The sign-in that waits judges each
-//! address that arrives, so this file knows nothing of any one sign-in.
 const std = @import("std");
 const authorize = @import("authorize.zig");
 
 pub const max_connections = 8;
 const wake_ms = 250;
 
-/// Where the person can paste the address the browser ended on. `read` returns
-/// null when nothing is ready and 0 when input ended.
 pub const Paste = struct {
     fd: ?std.posix.fd_t = null,
     read: *const fn (buffer: []u8) ?usize,
 };
 
-/// A browser request to the listener; answered with a page once judged.
 pub const Connection = struct {
     stream: ?std.Io.net.Stream = null,
     bytes: [authorize.max_request_line_bytes]u8 = undefined,
@@ -35,8 +29,6 @@ pub const Connection = struct {
     }
 };
 
-/// Holds what the browser and the person sent; it may carry a sign-in code, so
-/// its owner keeps it off the stack and wipes it.
 pub const Room = struct {
     connections: [max_connections]Connection = undefined,
     paste: [authorize.max_request_line_bytes]u8 = undefined,
@@ -52,7 +44,6 @@ pub const Room = struct {
     }
 };
 
-/// The target of a GET once its request line has ended, or null while it may still come.
 pub fn requestTarget(received: []const u8) error{NotCallbackAddress}!?[]const u8 {
     const end = std.mem.indexOf(u8, received, "\r\n") orelse {
         if (received.len >= authorize.max_request_line_bytes) return error.NotCallbackAddress;
@@ -75,7 +66,6 @@ fn page(comptime status: []const u8, comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body });
 }
 
-/// Listens on the first of `ports` that is free; 0 asks for any port.
 pub fn listen(io: std.Io, ports: []const u16) ?std.Io.net.Server {
     for (ports) |port| {
         const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
@@ -85,18 +75,12 @@ pub fn listen(io: std.Io, ports: []const u16) ?std.Io.net.Server {
 }
 
 pub const Arrived = union(enum) {
-    /// The browser brought the address: answer it with a page once the sign-in ends.
     browser: *Connection,
     pasted,
     timed_out,
-    /// Input ended and nothing listens, so no address can arrive.
     no_answer_source,
 };
 
-/// Waits up to `wait_ns` for the address that ends the sign-in. `judge.take(received)`
-/// says whether `received` (a request target or a pasted line) is it: false
-/// leaves the wait going, and an error ends it (the browser is shown that the
-/// sign-in failed). `judge.stray()` hears of a pasted line that was not it.
 pub fn wait(io: std.Io, room: *Room, listener: ?*std.Io.net.Server, paste: Paste, cancelled: *const fn () bool, wait_ns: i96, judge: anytype) !Arrived {
     var paste_open = true;
     const started = std.Io.Clock.Timestamp.now(io, .boot);
@@ -177,7 +161,6 @@ fn readPaste(room: *Room, paste: Paste, open: *bool, judge: anytype) !bool {
 
 const Pasted = struct { taken: bool = false, strays: usize = 0 };
 
-/// Judges each whole pasted line; a line still being typed waits for its end.
 fn takeLines(room: *Room, ended: bool, judge: anytype) !Pasted {
     var pasted: Pasted = .{};
     while (room.paste_len != 0) {
@@ -199,7 +182,6 @@ fn takeLines(room: *Room, ended: bool, judge: anytype) !Pasted {
     return pasted;
 }
 
-/// Takes text holding "ok", refuses text holding "bad", and counts strays.
 const TestJudge = struct {
     taken: [64]u8 = undefined,
     taken_len: usize = 0,

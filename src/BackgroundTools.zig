@@ -1,6 +1,3 @@
-//! The chat's running background tools, drawn in the composer box in the draft's place while their list is open.
-//! Each row reads what the tool is doing, its newest value's first line, how long it has run, and `▪ stop`.
-//! background_list.zig owns what the keys and clicks do; this widget draws its state and reports clicks.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -19,12 +16,9 @@ const stop_gap = 2;
 state: *const background_list.State,
 rows: *const background_list.Rows,
 caps: Caps = .{ .width = .unicode },
-/// Tools whose stop is out, as the overview holds them.
 stopping: ToolsStopping = .{},
-/// Unix seconds now, for each row's age.
 now_s: u64 = 0,
 userdata: ?*anyopaque = null,
-/// A click on a row's `▪ stop`.
 on_stop: ?*const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void = null,
 hover: Hover = .{},
 stops: [background_list.max_rows]struct { rect: Hover.Rect, action: u64 } = undefined,
@@ -34,7 +28,6 @@ pub fn stopWords(unicode: bool) []const u8 {
     return if (unicode) "▪ stop" else "# stop";
 }
 
-/// The list as this frame draws it: the terminal's caps, the time each row's age counts to, and the tools whose stop is out.
 pub fn frame(self: *Self, caps: Caps, now_s: u64, stopping: ToolsStopping) vxfw.Widget {
     self.caps = caps;
     self.now_s = now_s;
@@ -78,17 +71,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const selected_quiet = widget_style.of(self.caps, .{ .colour = .quiet, .background = .selection });
     for (shown[0..height], 0..) |*row, index| {
         const y: u16 = @intCast(index);
-        // The highlight is the row Enter stops; the list has the keyboard while it is open.
         const look = lit.row(.{ .live = .{ .cursor = if (self.state.highlight == row.action) .enter else .none } });
         const ink = if (look == .cursor) selected else plain;
         const faint = if (look == .cursor) selected_quiet else quiet;
         if (look == .cursor) @memset(surface.buffer[@as(usize, y) * width ..][0..width], .{ .style = ink });
         const line = window.child(.{ .x_off = @intCast(bounds.start), .y_off = y, .width = bounds.width(), .height = 1 });
-        // The right side, `4m  ▪ stop`, keeps its place; what the tool is doing takes the rest and is cut first.
         var age_buffer: [8]u8 = undefined;
-        // Cells keep slices of what they print, so the age lives as long as the frame.
         const age = try ctx.arena.dupe(u8, tool_fold.span(self.now_s -| row.since, &age_buffer));
-        // A row offers its stop only once a click can send it.
         const is_stopping = std.mem.indexOfScalar(u64, self.stopping.slice(), row.action) != null;
         const stop = if (self.on_stop == null) "" else if (is_stopping) "stopping" else stopWords(self.caps.unicode);
         const right_width = line.gwidth(age) + (if (stop.len == 0) 0 else stop_gap + line.gwidth(stop));
@@ -139,10 +128,8 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     try std.testing.expect(std.mem.startsWith(u8, &text[0], "  Watch the release # 3 of 10 built"));
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, &text[0], " "), "12m  # stop"));
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, &text[1], " "), "20s  stopping"));
-    // The highlighted row is lit across its width; the other row is not.
     const lit_style = widget_style.of(list.caps, .{ .background = .selection });
     try std.testing.expect(surface.buffer[60].style.eql(lit_style));
     try std.testing.expect(!surface.buffer[0].style.eql(lit_style));
-    // Only a row not already stopping offers a click target.
     try std.testing.expectEqual(@as(usize, 1), list.stop_count);
 }

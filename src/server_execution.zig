@@ -75,12 +75,7 @@ const AuthWorker = struct {
     credential: providers.Lease = undefined,
     work: providers.Work = undefined,
     stopping: bool = false,
-    /// MCP sign-in refreshes, in their own lane on this one thread (the Host adds
-    /// no threads): a provider's credential job requested while a refresh runs
-    /// waits for it, at most the refresh's 60 s timeout; a pending provider job
-    /// goes first.
     mcp: McpLane = .idle,
-    /// Present when some MCP server signs in.
     mcp_room: ?*auth_refresh.Room = null,
 
     const McpLane = union(enum) {
@@ -91,8 +86,6 @@ const AuthWorker = struct {
 
         const Event = union(enum) { request: server_mcp_settings.Connections.Refresh, start, end: McpEnded, taken };
 
-        /// The lane's one decision table: the loop requests and takes, the worker
-        /// starts and ends.
         fn next(self: McpLane, event: Event) McpLane {
             return switch (event) {
                 .request => |refresh| request: {
@@ -142,7 +135,6 @@ const AuthWorker = struct {
         self.condition.broadcast(self.io);
     }
 
-    /// Hands `refresh` to the worker; its MCP lane must be idle.
     pub fn requestMcp(self: *AuthWorker, refresh: server_mcp_settings.Connections.Refresh) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -241,38 +233,27 @@ const Run = struct {
     execution: *execution_owner.Execution,
     custody: *execution.CustodyPool,
     auth_worker: ?*AuthWorker = null,
-    /// The same worker when MCP servers sign in; provider work never sees it.
     sign_in_worker: ?*AuthWorker = null,
     scratch_budget: ?provider.ScratchBudget = null,
     credentials: provider.Credentials = undefined,
     turn_states: turn_states_module.PerConnection = undefined,
     history_memos: model_adapter.HistoryMemos = .{},
     bash_work: []BashWork = &.{},
-    /// Readiness of running Bash commands' pipes and exit watches. Without it every command
-    /// is serviced every pass.
     bash_ready: ?bash.ReadySet = null,
-    /// Answers group checks on its own thread. Without it each pass scans for its own checks.
     bash_groups: ?*bash_group_scan.Scanner = null,
-    /// What each running Bash command names, by custody token, from launch to settlement.
     bash_places: []bash_paths.Places = &.{},
-    /// Each running call's slot, at its custody token's index.
     slots: SlotTable = .{ .entries = &.{} },
-    /// Address space for the per-call arrays above, committed as running calls grow.
     calls: CallRegions = .{},
     slot_changes: u64 = 0,
 };
 
 const SlotTable = @import("slot_table.zig").Table(ExecutionSlot);
 
-/// One array per piece of a call's state, each indexed by custody token, so a model call
-/// touches only its slot's page and not the Bash state beside it.
 const CallRegions = struct {
     slots: Reserved(SlotTable.Entry) = .{ .items = &.{} },
     bash_work: Reserved(BashWork) = .{ .items = &.{} },
     bash_places: Reserved(bash_paths.Places) = .{ .items = &.{} },
-    /// The history memo slots, grown with custody so the table never holds more slots than calls.
     memos: Reserved(model_adapter.HistoryMemos.Entry) = .{ .items = &.{} },
-    /// One region per served name, in the order the names were given to `turn_states.init`; the first `served` are reserved.
     turn_states: [connection.max_served]Reserved(turn_states_module.TurnStates.Entry) = @splat(.{ .items = &.{} }),
     served: usize = 0,
 
@@ -298,11 +279,8 @@ const CallRegions = struct {
     }
 };
 
-/// Readies custody's next record and gives every record that exists its call state, so an admitted call always has a slot.
-/// Coverage is read from the arrays the run uses, so a step that failed is finished on the next try.
 fn coverNextCall(run: *Run) bool {
     run.custody.growWhenFull() catch return false;
-    // A run with no reserved regions was handed its arrays whole, sized for its fixed custody.
     if (run.calls.slots.items.len == 0) return true;
     const wanted = run.custody.grown();
     if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len, run.history_memos.entries.len, run.turn_states.capacity())) return true;
@@ -338,15 +316,20 @@ pub const Shared = struct {
     environments: ?*SessionEnvironments,
     allowance_diagnostic: *server_host.AllowanceDiagnostic,
     github_environment: ?*const std.process.Environ.Map = null,
-    /// The Host's open claimant lines; their closes drive the cut-off of the claims they held.
     open_lines: ?*const @import("line_intake.zig").OpenLines = null,
+};
+
+pub const CatalogUrl = union(enum) {
+    default,
+    off,
+    url: []const u8,
 };
 
 pub const Settings = struct {
     bash_path: []const u8 = server_host.default_bash_path,
     bash_timeout_ms: u64 = server_host.default_bash_timeout_ms,
     background_after_ms: u64 = @import("host_settings.zig").default_background_after_ms,
-    catalog_url: ?[]const u8 = null,
+    catalog_url: CatalogUrl = .default,
     failed_response_store: ?std.Io.Dir = null,
     limits: Limits = .{},
     providers: *const providers.Providers = &providers.none,
@@ -380,24 +363,18 @@ const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
     purpose: store_module.ModelOperationKind = undefined,
-    /// What the response decodes as; a Host summary is an assistant response.
     decoded: store_module.ModelOperationKind = .assistant_response,
     model: model_refusals.Model = .{},
 };
 
 const model_unavailable_code = "provider_model_unavailable";
 
-// What one turn's outcome says about its model. Every outcome reaches the memory through noteModelOutcome,
-// whether it arrived as an HTTP failure or as a decoded stream rejection (HTTP 200 with response.failed).
-// `none` is no evidence: the output was never decoded (acquisition failure, retained cleanup, schema rejection).
 const ModelOutcome = enum { served, refused, unrelated, none };
 
 fn modelOutcome(code: []const u8) ModelOutcome {
     return if (std.mem.eql(u8, code, model_unavailable_code)) .refused else .unrelated;
 }
 
-// Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
-// Takes the routed turn by value: a retired Transfer is undefined, so its key must be read before retirement.
 fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
     const turn = routed orelse return;
     switch (outcome) {
@@ -431,7 +408,6 @@ test "MRF-12 an HTTP refusal and a streamed refusal are one outcome; an unrelate
     try model.set("gpt-6.1-sol");
     usage.begin(codex, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
-    // Both encodings carry the same code: an HTTP 404 model_not_found and a streamed response.failed model_not_found.
     const http_refusal = modelOutcome(model_unavailable_code);
     const streamed_refusal = modelOutcome(model_unavailable_code);
     try std.testing.expectEqual(ModelOutcome.refused, http_refusal);
@@ -456,20 +432,18 @@ test "MRF-14 a completion that never decoded its output records no evidence, so 
     try model.set("gpt-6.1-sol");
     usage.begin(codex, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
-    // Each non-serving path of completeSuccessfulTransfer returns `.none` (or a decoded non-refusal) before any memory write.
     const undecoded_paths = [_]ModelOutcome{
-        .none, // response metadata or event data acquisition failed after HTTP 200 (cleanup)
-        .none, // response metadata or event data unlink failed (named_scratch retained for cleanup)
-        .none, // output schema rejection before decoding (cleanup)
-        .none, // contradictory envelope rejected at settlement, after decoding (cleanup)
-        .unrelated, // decoded rejection with a code other than a refusal
+        .none,
+        .none,
+        .none,
+        .none,
+        .unrelated,
     };
     for (undecoded_paths) |outcome| {
         usage.refuseModel(codex, "gpt-6.1-sol", 4);
         noteModelOutcome(&usage, routed, model, outcome);
         try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
     }
-    // A decoded refusal records the refusal at its epoch; accepted output is the only outcome that clears it.
     noteModelOutcome(&usage, routed, model, modelOutcome(model_unavailable_code));
     try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
     noteModelOutcome(&usage, routed, model, .served);
@@ -479,10 +453,8 @@ test "MRF-14 a completion that never decoded its output records no evidence, so 
 const ProviderSlot = struct {
     owner: AttemptOwner,
     rejection: providers.Credential.Rejection = .settle,
-    /// The connection's own rules for reading a refused request; they live as long as the run's settings.
     refusals: []const connection.RefusalRule = &.{},
     transfer: provider.Transfer = undefined,
-    /// Nonzero while the request waits for this ticket's sync before it is handed to the transport.
     awaiting_sync: store_module.Ticket = 0,
 };
 
@@ -520,11 +492,9 @@ const BashPreparedCleanupSlot = struct {
 
 const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
-    /// Nonzero once the Bash is prepared and waits for this ticket's sync before it starts.
     awaiting_sync: store_module.Ticket = 0,
 };
 
-/// What a preparing Bash holds: its preparation, or once prepared and waiting for its sync, the prepared Bash.
 fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
     return if (slot.bash_preparing.awaiting_sync != 0) workspace.bash_prepared.takeCleanup() else workspace.bash_preparation.cancel();
 }
@@ -759,7 +729,6 @@ fn testBashAttempt(shared: Shared, custody: *execution.CustodyPool, token: execu
     return testAttempt(shared, custody, token, try custody.attach(token, permit));
 }
 
-/// Where launches under test leave the places their commands name.
 var test_places: bash_paths.Places = undefined;
 
 test "execution slots change only through attachSlot and moveSlot" {
@@ -926,7 +895,6 @@ const ListingWork = struct {
     response: ?[]u8,
     url: ?[]const u8 = null,
     generation: ?u64 = null,
-    // The owner epoch a usage read was sent under, so its reading is admitted only while that sign-in still owns the name.
     usage_epoch: u64 = 0,
     usage_account: provider.AccountEmail = .{},
     auth: enum { none, waiting, requested } = .none,
@@ -946,7 +914,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     withAuthWorkers(&run, workspace);
 }
 
-/// The sign-in worker, when a provider or MCP server signs in, lives as long as the execution loop.
 fn withAuthWorkers(run: *Run, workspace: *Workspace) void {
     const mcp_sign_ins = run.settings.mcp_servers.scratch != null;
     const provider_sign_ins = run.settings.providers.anySignIn();
@@ -971,7 +938,6 @@ fn withAuthWorkers(run: *Run, workspace: *Workspace) void {
     withCallRegions(run, workspace);
 }
 
-/// Call regions, turn tables, history memos and listing URLs, set before the transport starts.
 fn withCallRegions(run: *Run, workspace: *Workspace) void {
     const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
     run.calls = CallRegions.reserve(run.custody.records.len, served_names.len) catch |err| {
@@ -992,10 +958,7 @@ fn withCallRegions(run: *Run, workspace: *Workspace) void {
     };
     run.turn_states.init(served_names, run.shared.usage);
     defer run.turn_states.deinit();
-    // Fix each table's base before the transport thread starts; coverNextCall then only publishes lengths.
     for (run.calls.turn_states[0..run.calls.served], 0..) |*region, index| run.turn_states.extend(index, region.usable());
-    // Its slots come from `calls.memos` as custody grows, in coverNextCall. The deferred
-    // deinit runs before `calls.release`, while the slots are still mapped.
     run.history_memos = .of(run.calls.memos.usable(), run.shared.lease.paths.scratch.slice());
     defer run.history_memos.deinit(run.shared.io);
     const budget = run.shared.retention.sharedBudget().narrowed(
@@ -1006,13 +969,15 @@ fn withCallRegions(run: *Run, workspace: *Workspace) void {
         if (kind != .catalog) if (url) |owned| run.shared.allocator.free(owned);
     };
     resolveListingUrls(run, &listing_urls);
-    const catalog_url = run.settings.catalog_url orelse "https://models.dev/api.json";
-    listing_urls.set(.catalog, catalog_url);
+    listing_urls.set(.catalog, switch (run.settings.catalog_url) {
+        .default => "https://models.dev/api.json",
+        .off => null,
+        .url => |url| url,
+    });
     for (listing_urls.values, &workspace.listings.values) |url, *work| work.url = url;
     withReactor(run, workspace, budget, listing_urls);
 }
 
-/// The URL each listing reads, or none when its provider has no discovery or usage endpoint.
 fn resolveListingUrls(run: *Run, urls: *listing_slot.ListingArray(?[]const u8)) void {
     for (listing_slot.ListingSlot.all) |kind| {
         if (usageRead(run.settings.providers, kind)) |found| {
@@ -1065,7 +1030,6 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     withTransport(run, workspace, reactor, budget, &child_wake);
 }
 
-/// The transport reactor, or null when there is nothing to call or list; error.Fenced after fencing dispatch.
 fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBudget, listing_urls: listing_slot.ListingArray(?[]const u8)) error{Fenced}!?*provider.Reactor {
     const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
     const call_capacity = run.calls.slots.items.len;
@@ -1137,7 +1101,6 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     serveTurns(run, workspace, reactor, &mcp_calls, &github_pr_watches, &timers, attempts);
 }
 
-/// Runs execution turns until the Host ends execution, dispatch fences, or a turn terminates.
 fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, github_pr_watches: *server_github_pr_watch.Calls, timers: *server_timer.Calls, attempts: action_attempt.Parts) void {
     workspace.turn_state = .{ .capacity_was_full = run.calls.slots.items.len == 0 };
     var measurement: LifecycleMeasurement = .{};
@@ -1159,8 +1122,6 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .fenced = false,
         };
         run.shared.lifecycle.resetDispatchWake();
-        // With one Session's work or none in custody, nothing else would share a group, so each
-        // Access commits with its writes and a launch need not wait for the group to close.
         run.shared.store.passAlone(run.slots.occupied <= 1);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
@@ -1201,7 +1162,6 @@ fn traceStop(run: *Run, measurement: *LifecycleMeasurement) void {
 
 const WaitEnd = enum { waited, again, stop };
 
-/// Waits for the next dispatch wake after a turn that asked to wait; `again`, without waiting, when the search corpus owes another pass.
 fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus_pending: bool, heap_release: *HeapRelease, measurement: *LifecycleMeasurement) WaitEnd {
     run.shared.store.requestSyncForLines() catch |err| {
         run.shared.lifecycle.fenceDispatch("live line settlement", err);
@@ -1228,7 +1188,6 @@ fn catchUpCorpus(store: *store_module.Store, through: *?u64) bool {
         if (err != error.StoreFenced) stderr.print("rui: session search indexing paused: {s}\n", .{@errorName(err)});
         break :pending false;
     };
-    // Sample before taking the Store queue so a concurrent publication owes another pass.
     if (!pending) through.* = generation;
     return pending;
 }
@@ -1301,8 +1260,6 @@ const NativeTurn = struct {
         return self.run.shared.lifecycle.takeControlsChanged();
     }
 
-    /// Ends every rate-limit pause whose deadline has passed and returns the served set's pacing count,
-    /// so a pause that starts, lifts or ends changes the loop's idle keys like a commit does.
     pub fn releasePauses(self: *const NativeTurn) u64 {
         const pauses = self.run.shared.store.connectionPauses();
         if (pauses.nextEnd() != null) {
@@ -1352,7 +1309,6 @@ const NativeTurn = struct {
         const generation = store.recordedGeneration();
         var cursor: execution.CustodyPool.WatchCursor = .{};
         while (self.run.custody.nextMessageWatch(&cursor, generation)) |watch| {
-            // Only a Message admitted to the Action's Session can turn the answer from no to yes, and that commit touches the Session.
             if (watch.checked) |since| if (!store.sessionChanged(&watch.watch.session, since, generation)) continue;
             const interrupt = store.messageAfterActionLaunch(watch.binding, watch.watch.cutoff) catch |err| {
                 self.run.shared.lifecycle.fenceDispatch("Message Action selection", err);
@@ -1385,22 +1341,12 @@ const NativeTurn = struct {
         return callAdvanceRetainedCleanup(self.run, observed, retry_at);
     }
 
-    /// A connection lost since the last pass took writes this loop built on.
     pub fn redoPending(self: *const NativeTurn) bool {
         return self.run.shared.store.redoPending();
     }
 
-    /// Drops everything the loop holds that has not launched, because it may rest on writes a lost
-    /// connection took with it: parked launches, preparations, and Bash not yet started. What did
-    /// launch stays: its launch was committed first. Then the Store lets the loop in again, and
-    /// dispatch redoes the dropped work from what the Store holds, as a restarted Host would: an
-    /// unsettled model call goes again through retry admission, an Action admitted but not settled
-    /// is recovered as uncertain, and work whose admission was lost is admitted again. False when
-    /// the Store fenced.
     pub fn redoLostPass(self: *NativeTurn) bool {
         releaseSlots(self.run, self.workspace, .redo);
-        // The pass's scans and keys were read from rows that may be gone; start them over, as a
-        // new loop does, so uncertain Actions and retries are scanned again.
         self.workspace.turn_state = .{ .capacity_was_full = self.run.calls.slots.items.len == 0 };
         self.run.shared.store.finishRedo() catch |err| {
             self.fenced = true;
@@ -1410,10 +1356,6 @@ const NativeTurn = struct {
         return true;
     }
 
-    /// On MySQL the pass's Accesses share one transaction. It commits here at the latest, with
-    /// the dispatch survey riding its COMMIT, and lands the tickets this pass's launches parked
-    /// on, so they start at the next pass. False when the Store fenced; a lost connection is
-    /// redone at the next pass's start instead.
     pub fn executionEnding(self: *const NativeTurn) bool {
         return self.run.shared.lifecycle.executionEnding();
     }
@@ -1742,14 +1684,10 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
     }
 }
 
-/// The connection a listing slot reads for: its model list, or else its usage. Every request a slot sends takes its
-/// credential and headers from here, so a slot never sends a request as a connection other than the one it reads for.
 fn slotConnection(run: *Run, kind: listing_slot.ListingSlot) ?providers.Providers.Listed {
     return run.settings.providers.listed(kind) orelse usageRead(run.settings.providers, kind);
 }
 
-/// A device-code sign-in lists no models, so its connection's listing slot reads ChatGPT's usage endpoint instead: the
-/// one source of a reading between model calls, so a reset ChatGPT made since the last call reaches Settings.
 fn usageRead(served: *const providers.Providers, kind: listing_slot.ListingSlot) ?providers.Providers.Listed {
     const index = kind.connectionIndex() orelse return null;
     if (index >= served.table.len) return null;
@@ -1760,7 +1698,6 @@ fn usageRead(served: *const providers.Providers, kind: listing_slot.ListingSlot)
     return .{ .name = served.table.names[index], .served = entry };
 }
 
-/// Reads the usage of each device-code connection whose reading is missing or a minute old and that has no read under way.
 noinline fn startUsageReads(run: *Run, reactor: ?*provider.Reactor, works: *listing_slot.ListingArray(ListingWork)) void {
     const active = reactor orelse return;
     const now: u64 = @intCast(@max(std.Io.Clock.real.now(run.shared.io).toSeconds(), 0));
@@ -1807,14 +1744,12 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     }
     const usage_read = usageRead(run.settings.providers, kind) != null;
     const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usage_read) usage_fetch.max_response_bytes else model_list.max_response_bytes;
-    // A usage read's mapping also holds its parse scratch, past the part the response may fill.
     work.response = try pages.mapZeroed(u8, response_limit + @as(usize, if (usage_read) usage_fetch.parse_scratch_bytes else 0));
     try reactor.startListing(kind, &work.fetch, request_fields, work.response.?[0..response_limit]);
 }
 
 fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, generation: ?u64, err: anyerror) void {
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, generation, err);
-    // A failed usage read leaves the last reading, whose age Settings shows; the next ask reads again.
     if (usageRead(run.settings.providers, kind) != null) return;
     stderr.print("rui: models.dev catalog unavailable ({s}); the saved catalog stands\n", .{@errorName(err)});
 }
@@ -1828,7 +1763,6 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
     saveCatalogAnswer(run.shared.store, work, fetch.stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
 }
 
-/// A usage read's windows are admitted exactly as a model call's usage headers are, under the epoch it was sent with.
 fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, account: provider.AccountEmail, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
     const windows = usage_fetch.parse(body, scratch);
     run.shared.usage.nameAccount(name, epoch, account.slice() orelse "");
@@ -1941,7 +1875,6 @@ test "call state covers every token custody hands out as both grow, after a part
     defer run.turn_states.deinit();
     run.slots = .init(run.calls.slots.usable());
     run.history_memos = .of(run.calls.memos.usable(), "");
-    // As if the Bash work region failed to grow after the slot region and custody had grown.
     try custody.growWhenFull();
     try run.calls.slots.grow(custody.grown());
     for (0..custody.records.len) |_| {
@@ -1954,7 +1887,6 @@ test "call state covers every token custody hands out as both grow, after a part
     }
     try std.testing.expect(coverNextCall(&run));
     try std.testing.expectEqual(custody.records.len, run.bash_places.len);
-    // Memo slots grow with custody, past the first growth step too.
     try std.testing.expectEqual(custody.records.len, run.history_memos.entries.len);
     try std.testing.expect(custody.records.len > execution.CustodyPool.growth_step);
     for (run.history_memos.entries) |entry| try std.testing.expectEqual(model_adapter.HistoryMemos.Place.free, entry.place);
@@ -2000,8 +1932,6 @@ fn awaitDispatchWake(run: *Run, timeout_ms: u32) void {
     run.shared.lifecycle.awaitDispatchWake(timeout_ms);
 }
 
-/// Hands MCP sign-in refreshes to the auth worker one at a time and brings
-/// their answers back to the sign-ins.
 fn serviceSignIns(run: *Run) bool {
     const worker = run.sign_in_worker orelse return false;
     var progress = false;
@@ -2027,7 +1957,6 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     const auth_record = @import("mcp/auth_record.zig");
     const Script = @import("mcp/test_server.zig");
     const poll = @import("test_poll");
-    // http.exchange first tries HTTP/2 prior knowledge, which the HTTP/1.1 answer turns down.
     const answer = Script.jsonReply("{\"access_token\":\"access.two\",\"token_type\":\"Bearer\",\"expires_in\":600}");
     const again = [_][]const u8{answer};
     var token_server: Script = .{ .reply = answer, .more = &again };
@@ -2057,7 +1986,6 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     var record = try auth_record.testing("access.one", "refresh-one", 0, try std.fmt.bufPrint(&endpoint, "http://127.0.0.1:{d}/token", .{token_server.port}));
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
     const first = servers[0].httpTarget().?.ready;
-    // The server refuses a token from a sign-in, not a refresh: one refresh is due.
     signed.refused(first.generation.?, .unauthorized);
     try std.testing.expectEqual(server_mcp_settings.Server.HttpTarget.hold, servers[0].httpTarget().?);
 
@@ -2173,7 +2101,6 @@ test "an execution slot is sized for a model Attempt, not for Bash" {
 }
 
 test "a waiting model call's records fit half the per-agent memory budget" {
-    // A waiting model call writes its custody record, its slot, its history memo and one Turn entry; the other half is its heap.
     const records = @sizeOf(execution.CustodyRecord) + @sizeOf(SlotTable.Entry) + @sizeOf(model_adapter.HistoryMemos.Entry) +
         @sizeOf(turn_states_module.TurnStates.Entry);
     try std.testing.expect(records <= memory_budget.per_agent / 2);
@@ -2241,9 +2168,6 @@ fn bashScratch(run: *Run) bash.Scratch {
     };
 }
 
-/// A quiet running Bash is touched only when the pass's `ReadySet` reports one of its pipes or
-/// its exit watch readable: with hundreds of commands running, polling each one's descriptors
-/// every pass was a tenth of the loop. Every other Bash is serviced every pass.
 fn advanceBash(run: *Run, workspace: *Workspace) bool {
     var made_progress = takeBashGroupAnswers(run);
     const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
@@ -2275,7 +2199,6 @@ fn advanceBash(run: *Run, workspace: *Workspace) bool {
     return checks.answer() or made_progress;
 }
 
-/// Starts the group check thread. A Host that cannot start it scans on the loop, as before.
 fn startBashGroupScan(run: *Run, wake: *std.Io.Event) ?std.Thread {
     const scanner = run.shared.allocator.create(bash_group_scan.Scanner) catch return null;
     scanner.* = .{ .io = run.shared.io, .wake = wake };
@@ -2287,8 +2210,6 @@ fn startBashGroupScan(run: *Run, wake: *std.Io.Event) ?std.Thread {
     return thread;
 }
 
-/// Applies the scanner's finished answers. An answer whose slot no longer awaits that same
-/// check is dropped: its command was answered another way.
 fn takeBashGroupAnswers(run: *Run) bool {
     const scanner = run.bash_groups orelse return false;
     var into: [bash_group_scan.capacity]bash_group_scan.Answer = undefined;
@@ -2303,8 +2224,6 @@ fn takeBashGroupAnswers(run: *Run) bool {
     return made_progress;
 }
 
-/// Services `slot` and hands the group check its service left owed to the scanner thread, or to
-/// the pass's shared scan when there is no scanner or it is full.
 fn serviceBashGathering(run: *Run, slot: *ExecutionSlot, workspace: *Workspace, checks: *BashGroupChecks) bool {
     var made_progress = serviceBash(run, slot, workspace);
     if (slot.* != .bash) return made_progress;
@@ -2318,7 +2237,6 @@ fn serviceBashGathering(run: *Run, slot: *ExecutionSlot, workspace: *Workspace, 
     return made_progress;
 }
 
-/// Leader checks owed by this pass's observations, answered by one shared /proc scan per batch.
 const BashGroupChecks = struct {
     checks: [bash.group_check_batch]bash.GroupCheck = undefined,
     owners: [bash.group_check_batch]*ExecutionSlot = undefined,
@@ -2330,7 +2248,6 @@ const BashGroupChecks = struct {
         self.len += 1;
     }
 
-    /// Answers every gathered check with one scan and applies each owner's answer.
     fn answer(self: *BashGroupChecks) bool {
         defer self.len = 0;
         if (self.len == 0) return false;
@@ -2416,8 +2333,6 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
     };
 }
 
-/// A call whose arguments a database team deleted (#2371) never runs: the Action fails, not run, so the model
-/// reads why instead of a result of arguments it did not write.
 noinline fn runUnavailableArguments(run: *Run, call: store_module.ReadyAction) execution_turn.Admission {
     run.shared.store.resolveAction(call, .spawn_failed, store_module.unavailable_arguments_text, run.shared.probes.storeFaults(.action_result)) catch |err| {
         run.shared.lifecycle.fenceDispatch("unavailable call arguments", err);
@@ -2804,7 +2719,6 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
     }
 }
 
-/// Asks for the commits a launch depends on to become durable; null once dispatch is fenced.
 fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
     return run.shared.store.durableTicket() catch |err| {
         run.shared.lifecycle.fenceDispatch(phase, err);
@@ -2814,8 +2728,6 @@ fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
 
 const ParkedStep = enum { launch, wait, discard };
 
-/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch; one
-/// whose group was lost and redone drops the launch, and the loop redoes its work.
 fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8) ParkedStep {
     const allowed = run.shared.lifecycle.launchAllowed();
     const state = run.shared.store.ticketState(ticket);
@@ -2965,8 +2877,6 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     closeBashDelivery(run, slot);
 }
 
-/// The AGENTS.md files the places a finished command names reach, read after it exits so a place it made counts. Best
-/// effort: a draining Host or any failure reads none, and the call's result settles either way.
 fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Places) []const store_module.AgentsMdCandidate {
     var out: [bash_paths.max_paths][]const u8 = undefined;
     const places = named.list(&out);
@@ -3446,7 +3356,6 @@ fn launchPreparedRequest(
     }
 }
 
-/// Launches each request whose commits are now durable; the rest keep waiting while the loop serves others.
 fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     var moved = false;
     var walk = run.slots.each(.provider);
@@ -3532,7 +3441,6 @@ fn completeTransfer(
             .request_id = active.transfer.requestId(),
         });
     }
-    // Capture the routed turn while the transfer is live: completeSuccessfulTransfer retires it.
     const routed = active.transfer.routedTurn();
     switch (decision) {
         .interpret_output => return interpretTransfer(run, workspace, slot, routed, read.http_status.?),
@@ -3544,7 +3452,6 @@ fn completeTransfer(
     finishCustodyNow(run, slot);
 }
 
-/// Records what the transfer observed about the connection's allowance and traces the completion.
 fn observeCompletion(run: *Run, active: *ProviderSlot, completion: provider.Completion) void {
     if (active.transfer.allowance) |observation| {
         run.shared.usage.record(observation);
@@ -3556,7 +3463,6 @@ fn observeCompletion(run: *Run, active: *ProviderSlot, completion: provider.Comp
 
 const ErrorRead = struct { error_response: execution.ErrorResponse = .ordinary, http_status: ?u16 = null };
 
-/// Reads what an answered error response says, taking the response into `answered_response`.
 fn readErrorResponse(run: *Run, workspace: *Workspace, active: *ProviderSlot, outcome: transport_policy.TransferOutcome, answered_response: *?provider.SealedResponse) ErrorRead {
     const evidence = switch (outcome) {
         .transport_finished => |evidence| evidence,
@@ -3583,8 +3489,6 @@ fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rou
     }
 }
 
-/// Carries out execution.failurePlan for a failed transfer. True when the slot has moved on, so the
-/// caller must not retire it.
 fn failTransfer(
     run: *Run,
     workspace: *Workspace,
@@ -3628,8 +3532,6 @@ fn failTransfer(
     return false;
 }
 
-/// Settles an answered failure, after a forced credential refresh when the plan asks for one and
-/// the refresh can start, or by preparing the history floor when a compaction overflowed.
 fn settleAnswered(
     run: *Run,
     workspace: *Workspace,
@@ -3661,7 +3563,6 @@ fn settleAnswered(
     return false;
 }
 
-/// The turn's report names the connection that failed, so a later change of the chat's connection cannot rename it.
 fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_report.Report {
     var line: [@import("connection.zig").max_name_bytes + 2 + 64]u8 = undefined;
     const text = if (connection_name) |name| std.fmt.bufPrint(&line, "{s}: {s}", .{ name, words }) catch words else words;
@@ -3673,8 +3574,6 @@ test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
-/// Pauses a 429's connection for every Session on it until the provider's Retry-After, or the
-/// first configured wait when it names none; the connection's next answered success lifts it.
 fn pauseRateLimited(run: *Run, key: provider.TurnStateKey, failure: execution.TransferFailure) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
     const wait_ms = @max(failure.retry_after_ms orelse 0, run.settings.limits.retry_waits_ms[0]);
@@ -3705,9 +3604,6 @@ const RejectedCompletion = struct {
     request_id: protocol.Bounded(256),
 };
 
-// One owner decides both halves of a successful transfer's completion, from the same point in the flow:
-// `model` is what the output proves about the model (see ModelOutcome), and `next` is where the attempt goes.
-// The disposition never implies the outcome, so a cleanup after an undecoded stream records no evidence.
 const SuccessfulCompletion = struct {
     model: ModelOutcome,
     next: union(enum) {
@@ -3717,8 +3613,6 @@ const SuccessfulCompletion = struct {
     },
 };
 
-/// The disposition that hands a retained named scratch owner to the lifecycle, shared by every acquisition that can
-/// retain one, so each site names the same arm the same way.
 fn retainedScratchNext(retained: named_scratch.Owner) @FieldType(SuccessfulCompletion, "next") {
     return @unionInit(@FieldType(SuccessfulCompletion, "next"), "named_scratch", retained);
 }
@@ -3862,8 +3756,6 @@ const ResponseScratch = enum {
     }
 };
 
-/// A successful response whose decode scratch could not be acquired: a file left behind fences
-/// dispatch and keeps its owner; otherwise the attempt fails and keeps the response for inspection.
 fn scratchUnavailable(
     run: *Run,
     answered: *const AnsweredAttempt,
@@ -3939,14 +3831,10 @@ fn advanceRetainedCleanup(
     return made_progress;
 }
 
-/// Why the loop lets go of its slots: the Host is stopping, or a lost Store connection took writes
-/// that work not yet launched rested on (`redoLostPass`), which keeps launched work running.
 const Release = enum { shutdown, redo };
 
 const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_request, finish, drop_failure, drop_transfer, discard_bash, stop_bash };
 
-/// What letting go of one slot does, by its kind; on a redo, a provider transfer is dropped only
-/// while it still waits for its launch to be durable.
 fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release, awaiting_sync: bool) SlotRelease {
     return switch (kind) {
         .free, .bash_prepared_cleanup, .named_scratch => .keep,
@@ -4020,8 +3908,6 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
         var made_progress = advanceBash(run, workspace);
         const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         made_progress = advanceRetainedCleanup(run, now, &retained_cleanup_at) or made_progress;
-        // A child exit or a group scan answer sets the dispatch wake, so a stopping Bash is not held
-        // for the whole wait.
         if (!made_progress) awaitDispatchWake(run, 100);
     }
 }
@@ -4143,7 +4029,6 @@ fn beginOverflowFailure(
     return true;
 }
 
-/// Takes one step for the oldest overflow failure and sends it to the back, so failures share the loop in turn.
 fn advancePendingFailure(run: *Run) bool {
     const slot = run.slots.first(.model_failure_preparing) orelse return false;
     run.slots.requeue(slot);
@@ -6222,7 +6107,6 @@ test "an encode failure or a damaged Session history settles unanswered and rele
     };
     for ([_]enum { codec_declined, ordered_limit, damaged }{ .codec_declined, .ordered_limit, .damaged }) |case| {
         const ordered_limit = case == .ordered_limit;
-        // Damaged history fails this Turn as session_damaged and leaves the Store open (#3221).
         const damaged = case == .damaged;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

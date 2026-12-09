@@ -45,7 +45,6 @@ pub const max_label_bytes = @import("tool_presentation.zig").max_label_bytes;
 
 pub const max_page_rows = 8;
 
-/// The tab row's New button icon on a Unicode terminal; terminal tests read it from here to find the button.
 pub const new_icon = "✚";
 pub const max_first_line_reads = 8;
 
@@ -223,7 +222,6 @@ pub const Listed = struct {
         };
     }
 
-    /// A first Message a database team deleted (#2371) has no line to read.
     fn readable(content: content_value.Available) ?content_value.Value {
         return switch (content) {
             .value => |value| value,
@@ -348,14 +346,11 @@ pub const StopResult = struct {
     outcome: StopOutcome,
 };
 
-/// One background Action of a Session, asked to stop from the chat's list of running tools.
 pub const ActionStop = struct { reference: Reference, action: u64 };
 pub const ActionStopResult = struct { request: ActionStop, outcome: StopOutcome };
 
-/// The overview's requests that change a chat on the Host.
 pub const Mutation = enum { stop, stop_action, pin, archive };
 
-/// The refusal a mutation reads as when its Host call ends with no answer, so it never reads as done.
 pub fn unanswered(mutation: Mutation) []const u8 {
     return switch (mutation) {
         .stop, .stop_action => "stop_request_failed",
@@ -374,15 +369,12 @@ const ParentClick = struct {
     released: bool = false,
 
     const interval_ms = 300;
-    /// Frame ticks arrive every 16 ms. A longer gap between two clock readings is time the overview
-    /// could not read input, so only this much of it counts toward a pending click's window.
     const responsive_gap_ms = 50;
 };
 
 pub const Event = union(enum) {
     input: InputDelivery,
     list_settled: struct { focused: bool, click_clock_ms: ?u64 = null },
-    /// The keyboard moved into the list.
     list_entered,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
@@ -390,9 +382,7 @@ pub const Event = union(enum) {
 
     layout: Laid,
     launch_start: LaunchIntent,
-    /// A relaunch handed back the new-chat composer's draft; `composer_open` says whether it was open.
     relaunched: struct { composer_open: bool },
-    /// What became of the new chat's prospect (its creation and draft), which the shell holds.
     prospect: ProspectChange,
     launch_size: struct { size: Size, wide: bool },
     launch_poll,
@@ -414,9 +404,7 @@ pub const Event = union(enum) {
     open: Reference,
 
     host: ?Host,
-    /// What a Host read means for the link; follows `host` after every `read_host`.
     host_seen: HostSeen,
-    /// What happened to the shell's line: dialed, a frame, or closed.
     link: host_link.Event,
 
     memory: Memory,
@@ -429,7 +417,6 @@ pub const Event = union(enum) {
     model_refresh: struct { work: Refresh.Work, at_ns: i128, reply: ?ModelRefreshAnswer },
 
     defaults_saved: ?Default,
-    /// A defaults save ended: true when it wrote everything, false when any part failed.
     defaults_written: bool,
     remember_chat_failed: RememberChatFailure,
     startup_model_picked: Default,
@@ -447,11 +434,9 @@ pub const Event = union(enum) {
 };
 
 pub const HostSeen = struct {
-    /// The ticket of the `read_host` this read answers; host_link ignores one it no longer waits on.
     ticket: host_link.Ticket,
     seen: @import("host_restart.zig").Seen,
     instance: ?[16]u8,
-    /// Whether the shell could start the Host now.
     start_available: bool,
 };
 
@@ -465,7 +450,6 @@ pub const Click = union(enum) {
     archived,
     settings,
     update: upgrade_status.Target,
-    /// The needs-you edge of the session list: runs the next_question action.
     next_question,
 };
 
@@ -607,7 +591,6 @@ pub fn unknownConfigureKeys(state: *const State, reference: Reference, out_keys:
     return count;
 }
 
-/// The newest request of `kind` made for `reference`, or null when none was.
 pub fn requestStatus(state: *const State, kind: RequestKind, reference: Reference) ?RequestStatus {
     var at = state.request_count;
     while (at > 0) {
@@ -620,17 +603,12 @@ pub fn requestStatus(state: *const State, kind: RequestKind, reference: Referenc
 }
 
 pub const ModelsView = struct {
-    /// Whether the picker shows the shell's menu (read, or still holding entries).
     shows_menu: bool,
     revision: u64,
     ready: bool,
     limited: connection_names.NameSet,
 };
 
-/// What the model picker may show: the menu once it was read or holds entries, whether it is ready, and the Host's limited providers.
-/// A model picker opened inside a chat or settings asks for a fresh Host list
-/// through the same transition as opening the view. The cached list stays
-/// visible while the read runs. Returns true when the caller must send list_models.
 pub fn requestModels(state: *State) bool {
     var effects: Effects = .{};
     state.askModels(&effects, .ask);
@@ -659,18 +637,13 @@ pub fn canHoldSend(state: *const State) bool {
     return state.request_count < max_requests;
 }
 
-/// What the list shows, as far as the cursor needs to decide: taken from the State after it arranged its rows.
 const Shown = struct {
     rows: []const Row,
     order: []const u32,
     archive: ArchiveFilter,
-    /// Where the selected Session is listed, if it is one and is.
     selected_at: ?usize,
-    /// The selected Session has a row the list includes.
     selected_included: bool,
-    /// The selected Session is an Archived row that only the held Archived window dropped, so it is still real.
     selected_held: bool,
-    /// Where the first row of the viewport is listed.
     viewport_top: ?usize,
 
     fn ref(self: Shown, at: usize) Reference {
@@ -678,7 +651,6 @@ const Shown = struct {
     }
 };
 
-/// The list's selection: what Enter acts on. Moving it never opens anything. Every change goes through `apply`.
 const Cursor = struct {
     selected: Selection = .new_session,
 
@@ -688,22 +660,14 @@ const Cursor = struct {
         move: Step,
         tab_left,
         tab_right,
-        /// Pointed at, opened, created or jumped to.
         row: Reference,
         new_session,
-        /// The tab of a view was chosen.
         view: ArchiveFilter,
-        /// The Archive filter changed, so the old selection has nothing to stand on.
         view_changed,
-        /// The Session before or after the open conversation, else the one selected, else the end the direction starts from.
         adjacent: struct { next: bool, conversation_at: ?usize },
-        /// A listing was committed. A vanished row clears the selection (SUI-132), and the first listing selects the first row when nothing is chosen.
         listed: struct { opening: bool },
-        /// The conversation closed or its rows moved. Leaving the row selects its neighbour at `was_at`, else New.
         conversation: struct { was_at: ?usize },
-        /// A page of the held Archived window no longer holds this Session.
         window_trimmed: Reference,
-        /// The keyboard moved into the list. With nothing selected it lands where Down would, so it has a row to act on.
         entered,
     };
 
@@ -771,9 +735,6 @@ const Cursor = struct {
     }
 };
 
-/// What is known of the shared model menu, and whether a read of it is under way. The menu
-/// itself is the shell's: it installs an answer's menu exactly when `revision` moves.
-/// Every change goes through `apply`.
 const Models = struct {
     menu: MenuFacts = .{},
     revision: u64 = 0,
@@ -783,16 +744,13 @@ const Models = struct {
     asking_at: ?Refresh.Read = null,
 
     const Transition = union(enum) {
-        /// A consumer that needs the menu was opened (the chat or the settings).
         ask,
-        /// The list tick found a menu still loading.
         refresh,
         answered: struct { read: ModelsRead, left: bool },
         refreshed: struct { work: Refresh.Work, at_ns: i128, reply: ?ModelRefreshAnswer, host: ?@import("protocol.zig").InstanceId, left: bool },
         release,
     };
 
-    /// Returns whether the shell must now send a model list request.
     fn apply(self: *Models, event: Transition) bool {
         var installs: ?MenuFacts = null;
         switch (event) {
@@ -806,7 +764,6 @@ const Models = struct {
                 }
                 self.asking_at = null;
                 switch (answer.read) {
-                    // A late answer must not resurrect a menu the Overview already released.
                     .menu => |menu| if (!answer.left) {
                         installs = menu;
                     },
@@ -836,8 +793,6 @@ const Models = struct {
         return false;
     }
 
-    /// An open always asks again, so the picker shows the Host's list as it stands now. The held menu stays on
-    /// screen until the answer replaces it; only a read already in flight is not doubled.
     fn ask(self: *Models) bool {
         if (self.asking) return false;
         self.asking = true;
@@ -863,26 +818,19 @@ const StartupEvent = union(enum) {
     presentation_tick: struct { now_ms: u64, list_visible: ?bool, host_unavailable: bool },
     presented,
     host_lost,
-    /// A listing reply was handled; `listed` and `stale` are the roster walk's state after it.
     listed: struct { listed: bool, stale: bool },
-    /// Any input, click, open or leave: a wait that fell back to the visible Overview ends.
     attended,
-    /// A key or click: the launch has nothing left to decide.
     engaged,
 };
 
-/// Startup: the launch decision (size, listing, reopen or create) and the first-frame hold, and the one answer to whether the Overview is hidden.
-/// Every change goes through `apply`.
 const Startup = struct {
     const Launch = enum { sizing, waiting, done };
 
     launch: Launch = .done,
     intent: LaunchIntent = .defaults,
     presentation: union(enum) { done, holding: u64, released } = .done,
-    /// The hold ended without a chosen launch, so the Overview is shown rather than hidden behind a wait.
     fell_back: bool = false,
 
-    /// Returns whether the drawn frame must be rebuilt for a decision the generic per-event bump does not cover: a held first frame released, or the launch chose to reopen or create.
     fn apply(self: *Startup, event: StartupEvent) bool {
         var release = false;
         switch (event) {
@@ -950,14 +898,10 @@ const Startup = struct {
 };
 
 const WalkEvent = union(enum) {
-    /// host_link asks for the roster: a walk starts and answers this ticket when it ends.
     start: host_link.Ticket,
-    /// A page named a Host instance this Overview does not read, or rows from one.
     page_rejected: struct { answered: bool },
     failed,
-    /// The walk's last page was read; `since` is the token it answered with.
     answered: Token,
-    /// A full answer came to a walk that asked for changes only.
     restart,
     host_changed,
 };
@@ -965,30 +909,20 @@ const WalkEvent = union(enum) {
 const WalkEffect = struct {
     start: ?ListRequest = null,
     became_stale: bool = false,
-    /// The walk ended: host_link's read of the roster is done (`read`) or must be retried (`failed`).
     ended: ?struct { ticket: host_link.Ticket, read: bool } = null,
 };
 
-/// The roster walk: which listing is under way and whether the last one can still be trusted.
-/// host_link decides when a walk starts; every change goes through `apply`.
 const Walk = struct {
     phase: union(enum) {
         idle,
-        /// `since`: the walk asked for changes since a token and may be asked to start over. `wanted`: false once its answer must be dropped.
         walking: struct { since: bool, wanted: bool, ticket: host_link.Ticket },
     } = .idle,
-    /// A listing was committed at least once.
     listed: bool = false,
-    /// The last walk failed or was refused after the Host stopped being trusted, so what the rows show may be out of date.
     stale: bool = false,
     token: ?Token = null,
-    /// Rows of the walk under way, staged until its answer commits them: at most `max_rows`
-    /// active ones, and of the rest only those the overview holds.
     pending: Vec(Row) = .{},
-    /// Active chats the walk passed over or let go past the cap, by the side they left from.
     seen_above: u32 = 0,
     seen_below: u32 = 0,
-    /// Archive keys of chats the walk saw archived that the overview does not hold.
     archived: ArchivedKeys = .{},
 
     fn clear(self: *Walk) void {
@@ -998,13 +932,7 @@ const Walk = struct {
         self.archived = .{};
     }
 
-    /// Stages a listed row, keeping the walk within `max_rows` active chats of the band: on a full
-    /// read a chat outside the band is passed over unless kept, and past the cap the chat farthest
-    /// from the band's anchor leaves (`Window.leavesFirst`).
     fn stage(self: *Walk, row: Row, window: Window) void {
-        // A full read passes over chats outside the band so it never holds more than the cap; a
-        // changes-only read stages every row, so a held chat that moved across an edge is updated
-        // and `capListed` lets it go by its new rank.
         const full = !self.phase.walking.since;
         if (full and row.active() and !window.kept.holds(&row)) switch (window.side(&row)) {
             .above => {
@@ -1026,7 +954,6 @@ const Walk = struct {
 
     fn apply(self: *Walk, event: WalkEvent) WalkEffect {
         const effect: WalkEffect = switch (event) {
-            // host_link keeps one read of a target in flight, so a start never meets a walk.
             .start => |ticket| blk: {
                 std.debug.assert(self.phase == .idle);
                 self.phase = .{ .walking = .{ .since = self.token != null, .wanted = true, .ticket = ticket } };
@@ -1049,7 +976,6 @@ const Walk = struct {
                 effect.ended = self.ended(false);
                 break :blk effect;
             },
-            // A dropped answer still owes host_link a read, so it ends as failed and is read again.
             .answered => |since| if (!self.phase.walking.wanted) .{ .ended = self.ended(false) } else blk: {
                 self.clear();
                 self.token = since;
@@ -1078,7 +1004,6 @@ const Walk = struct {
         return .{ .became_stale = !self.stale };
     }
 
-    /// How the walk under way ends: host_link's ticket, and whether the roster was read.
     fn ended(self: *const Walk, read: bool) @FieldType(WalkEffect, "ended") {
         return .{ .ticket = self.phase.walking.ticket, .read = read };
     }
@@ -1099,8 +1024,6 @@ pub const ModelRefreshAnswer = struct {
     menu: MenuFacts,
 };
 
-/// What the core needs to know of a model menu the shell holds: whether a provider's list is
-/// still loading, and whether it has any entries. The menu itself stays with the shell.
 pub const MenuFacts = struct {
     loading: bool = false,
     entries: bool = false,
@@ -1134,7 +1057,6 @@ pub const ChatReads = @import("feed_reads.zig").Pacing;
 pub const ConversationInput = union(enum) {
     other,
     stop: bool,
-    /// Stop one of the chat's running background tools.
     stop_action: u64,
     archive: ArchiveState,
     unarchive,
@@ -1144,7 +1066,6 @@ pub const ConversationInput = union(enum) {
         completed: configure_outcome.Completion,
         observed: configure_outcome.Resolved,
     },
-    /// The chat's scan that carried host_link's ticket ended: `read` when it landed.
     chat_read: struct { ticket: host_link.Ticket, read: bool },
 
     cancel_upgrade,
@@ -1224,32 +1145,22 @@ pub const ArchivedWindow = struct {
 
 pub const ListRequest = struct { since: ?Token, archive: ArchiveFilter };
 
-/// `kept`: its composer departed, or a relaunch handed it back. `taken`: a composer opened and
-/// holds the draft now. `left`: its composer closed; an `empty` draft (nothing typed, pasted or
-/// refused) is not kept.
 pub const ProspectChange = union(enum) { kept, taken, left: struct { empty: bool } };
 
 pub const Effect = union(enum) {
     list: ListRequest,
-    /// Read the Host's status and answer with `host`. A read host_link asked for carries its
-    /// ticket and is also answered with `host_seen`; the routine facts read carries none.
     read_host: ?host_link.Ticket,
-    /// A line effect of host_link for the shell to run: dial, send the watch set, close, or start the Host.
     link: host_link.Effect,
     read_first_lines: Reads,
     read_archived: ArchivedRead,
 
-    /// Open a new-chat composer from the saved defaults, or from this binding.
     compose: ?Default,
-    /// Open the new-chat composer with the prospect it kept, which wins over the saved defaults.
     compose_kept,
-    /// Let go of the kept prospect's draft: its composer closed with nothing in it.
     drop_prospect,
     open: Reference,
     focus_chat,
     new_session,
     open_settings,
-    /// Open session search and give it the keyboard; it is already open when the chat had the keys.
     open_search,
     choose_startup_model: Provider,
 
@@ -1293,7 +1204,6 @@ pub const Default = struct {
         return binding;
     }
 
-    /// The connection and model a confirmed chat saved as the defaults.
     pub fn confirmed(chat: configure_outcome.Confirmed) Default {
         return .{ .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
     }
@@ -1302,15 +1212,12 @@ pub const Default = struct {
         return self.model.len == 0;
     }
 
-    /// What a new chat opens on: `binding` when given, else the first served connection with no
-    /// model chosen yet; null when the Host serves none.
     pub fn orFirstServed(binding: ?Default, served: *const connection_names.NameSet) ?Default {
         if (binding) |given| return given;
         const names = served.slice();
         return if (names.len == 0) null else .{ .provider = names[0], .model = .{} };
     }
 
-    /// A new chat's draft on this connection and model, under the saved preferences.
     pub fn firstCreation(self: Default, saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ ValueTooLong, InvalidUtf8 }!@import("chat_creation.zig").FirstCreation {
         return .first(self.provider, self.model, saved, store, workspace);
     }
@@ -1334,26 +1241,20 @@ pub const Binding = struct {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
-/// `card`: the list is drawn as the sidebar card, its tabs on the top edge and Settings on the bottom edge.
 pub const Laid = struct { size: Size, card: bool = false, host_line: bool = false };
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
 pub const IntentAdmission = enum { admitted, refused };
 
-/// What holds the chat's intents back from the lender.
 pub const IntentHolds = struct {
-    /// The chat has no Session yet.
     prospective: bool = false,
     host_held: bool = false,
     upgrade: session_upgrade.Phase = .active,
 };
 
-/// Whether an intent reaches the lender: `refused` says nothing, `said` names the Upgrade that holds it.
 pub const HeldAdmission = union(enum) { forward, refused, said: state_marks.Say };
 
-/// Intents that reach the Host wait while the chat has no Session, the Host is held or an Upgrade holds; the chat's own
-/// intents (configuring, its reads, cancelling an Upgrade) always go through.
 pub fn admitIntent(intent: std.meta.Tag(ConversationInput), holds: IntentHolds) HeldAdmission {
     const host_intent = switch (intent) {
         .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
@@ -1388,7 +1289,6 @@ pub const Said = struct {
     stopping: ToolsStopping = .{},
 };
 
-/// The chat's background tools whose stop is out: their rows say so and offer no second stop.
 pub const ToolsStopping = struct {
     actions: [max_requests]u64 = undefined,
     len: usize = 0,
@@ -1430,7 +1330,6 @@ pub const Request = struct {
     status: RequestStatus = .pending,
     stop_baseline: ?StopBaseline = null,
     stop_overlay: bool = true,
-    /// The Action a `stop_action` request stops.
     action: u64 = 0,
 
     text: Bounded(@max(max_handle_bytes, session_work.max_code_bytes)) = .{},
@@ -1468,7 +1367,6 @@ pub const Notice = struct {
     }
 };
 
-/// The chat's first line as the row knows it; a read line is the row's own copy.
 const FirstLineRead = union(enum) { unread, requested, unavailable, read: Bounded(max_line_bytes) };
 
 const archived_sort_bit: u128 = 1 << 127;
@@ -1547,7 +1445,6 @@ pub const Row = struct {
         if (std.mem.eql(u8, &self.reference, &reference) and std.mem.eql(u8, &read.instance, &version.instance) and read.generation < version.generation) self.membership_superseded = true;
     }
 
-    /// A listed member of the active list, the rows the cap counts.
     fn active(self: *const Row) bool {
         return self.hasMembership() and self.archive_state != .archived;
     }
@@ -1584,14 +1481,9 @@ pub const State = struct {
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
-    /// Which slice of the active chats, in display order, the overview holds; the person moves it by scrolling past an edge.
     band: Slice = .head,
-    /// The Host has active chats ranked below the held ones.
     older: bool = false,
-    /// The Host has active chats ranked above the held ones (only away from the head).
     newer: bool = false,
-    /// The read host_link owes a chat it watches, until a scan of it starts; only the chat it was
-    /// issued for may take it.
     chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
     read_instance: ?[16]u8 = null,
     notice: ?Notice = null,
@@ -1609,9 +1501,7 @@ pub const State = struct {
     upgrade: session_upgrade.Upgrade = .{},
 
     default: ?Default = null,
-    /// A new chat's prospect is kept outside any composer, so the next composer opens with it.
     prospect_kept: bool = false,
-    /// How the person's last defaults save ended; null before any.
     defaults_written: ?bool = null,
 
     size: Size = .{},
@@ -1624,16 +1514,12 @@ pub const State = struct {
 
     walk: Walk = .{},
     full_restarts: u32 = 0,
-    /// The view's connection to the Host's live line: when the roster is read, and whether to start the Host.
     link: host_link.State = .{},
-    /// When the Host's facts (memory, pause, slots) are next read for display. They are not
-    /// Session data, so they keep their own cadence beside the roster's.
     facts_due_ms: u64 = 0,
 
     seen: Vec(Seen) = .{},
 
     unsettled: usize = 0,
-    /// A program status was put on the terminal and not yet cleared, so turning statuses off owes a clear.
     statuses_shown: bool = false,
 
     status_changes: u64 = 0,
@@ -1686,9 +1572,6 @@ pub const State = struct {
     pub fn nextStart(self: *const State) ?Default {
         return self.default;
     }
-    /// The one owner of the double-click window's clock. Called with every clock reading (presses and
-    /// list settles). A gap longer than ParentClick.responsive_gap_ms is a stall, during which the
-    /// overview could not read input, so the pending click's deadline moves past the excess.
     fn advanceClickClock(self: *State, at_ms: ?u64) void {
         const now = at_ms orelse return;
         const last = self.click_clock_ms;
@@ -1755,7 +1638,6 @@ pub const State = struct {
         return if (row.line == .read) row.line.read.slice() else null;
     }
 
-    /// Whether any listing has been committed, so an empty roster means no Sessions rather than not yet read.
     pub fn listedOnce(self: *const State) bool {
         return self.walk.listed;
     }
@@ -1772,8 +1654,6 @@ pub const State = struct {
         if (self.models.apply(event)) effects.add(.list_models);
     }
 
-    /// The one place the view feeds host_link and runs what it asks: a roster read starts a
-    /// walk, a Host read is answered by the next `host_seen`, and the line effects go to the shell.
     fn linked(self: *State, event: host_link.Event, effects: *Effects) void {
         var out: host_link.Effects = .{};
         host_link.update(&self.link, event, self.now_ms, &out);
@@ -1791,32 +1671,23 @@ pub const State = struct {
         };
     }
 
-    /// What the view keeps current through host_link until the Overview is left: the roster,
-    /// and the chat open beside it.
     fn interest(self: *const State) host_link.Interest {
         var wanted: host_link.Interest = .{ .list = !self.left };
         if (!self.left) if (self.conversing) |chat| wanted.addChat(chat);
         return wanted;
     }
 
-    /// Who paces the open chat's scans now: a read host_link owes is due at once; while
-    /// host_link reads the chat it paces the polls; otherwise (no chat beside the Overview, or a
-    /// link that cannot read: dialing, held, a lost Host) the chat polls on its own.
     pub fn chatReads(self: *const State) ChatReads {
         if (self.left or self.conversing == null) return .own;
         if (self.owedRead() != null) return .owed;
         return if (host_link.reads(&self.link)) .linked else .own;
     }
 
-    /// Takes the read host_link owes the open chat, for the scan starting now to answer with
-    /// `chat_read`. A scan that started earlier read too early, so it carries none.
     pub fn takeChatRead(self: *State) ?host_link.Ticket {
         defer self.chat_owed = null;
         return self.owedRead();
     }
 
-    /// The owed read, if it was issued for the chat open now; one for a chat since closed or
-    /// left is no one's.
     fn owedRead(self: *const State) ?host_link.Ticket {
         if (self.left) return null;
         const owed = self.chat_owed orelse return null;
@@ -1828,18 +1699,14 @@ pub const State = struct {
         if (self.startup.apply(event)) self.presentation_revision +%= 1;
     }
 
-    /// A local change the roster should show: host_link reads it again even without a line.
     pub fn listSoon(self: *State, effects: *Effects) void {
         self.linked(.{ .changed = .list }, effects);
     }
 
-    /// A surface saw the Host gone before the line said so: host_link drops any line and probes,
-    /// so its ticketed read is the one that both shows the loss and decides a restart.
     pub fn hostLost(self: *State, effects: *Effects) void {
         self.linked(.lost, effects);
     }
 
-    /// The next instant the view must be ticked: host_link's next act, the Host facts read, or its own timers.
     pub fn wakeAt(self: *const State) ?u64 {
         var at = self.ownWakeAt();
         if (host_link.deadline(&self.link)) |due| at = @min(at orelse due, due);
@@ -1847,7 +1714,6 @@ pub const State = struct {
         return at;
     }
 
-    /// The view's own timers: held keys, row flashes and retries, and a band's reset.
     fn ownWakeAt(self: *const State) ?u64 {
         var at: ?u64 = null;
         if (self.key_until_ms > self.now_ms) at = @min(at orelse self.key_until_ms, self.key_until_ms);
@@ -1868,87 +1734,70 @@ pub const State = struct {
         return self.upgrade.going();
     }
 
-    /// Whether the person left the app: nothing new starts after that.
     pub fn hasLeft(self: *const State) bool {
         return self.left;
     }
 
-    /// Counts every change the overview presents; a shell redraws when it moves.
     pub fn revision(self: *const State) u64 {
         return self.presentation_revision;
     }
 
-    /// How the person's last defaults save ended; null before any.
     pub fn defaultsWritten(self: *const State) ?bool {
         return self.defaults_written;
     }
 
-    /// The upgrade as the overview tracks it.
     pub fn upgradeFacts(self: *const State) session_upgrade.Upgrade {
         return self.upgrade;
     }
 
-    /// Where the running or last Upgrade stands; null before the person starts one.
     pub fn upgradeRun(self: *const State) ?upgrade_status.Run {
         return self.upgrade.run;
     }
 
-    /// The newer release the release watch last found, if any.
     pub fn availableUpgrade(self: *const State) ?upgrade_status.Version {
         return self.upgrade.available;
     }
 
-    /// Whether an ended Upgrade blocks every chat; only another Upgrade or a changed Rui lifts it, not a new Host read.
     pub fn upgradeBlocks(self: *const State) bool {
         return self.upgrade.after == .blocked;
     }
 
-    /// The row the person is on.
     pub fn selection(self: *const State) Selection {
         return self.cursor.selected;
     }
 
-    /// The Host memory the overview shows.
     pub fn memoryShown(self: *const State) ?Memory {
         return self.memory;
     }
 
-    /// The providers the Host serves; null before the Host has answered.
     pub fn served(self: *const State) ?@FieldType(Host, "served") {
         return if (self.host) |host| host.served else null;
     }
 
-    /// How many chats need the person.
     pub fn needsYou(self: *const State) @FieldType(Counts, "needs_you") {
         return self.summary.counts.needs_you;
     }
 
-    /// Whether the list shows archived chats.
     pub fn showsArchived(self: *const State) bool {
         return self.archive == .archived;
     }
 
-    /// Whether a carried press is waiting for its release.
     pub fn carrying(self: *const State) bool {
         return self.carry.pressed != null;
     }
 
-    /// The notice the footer shows.
     pub fn noticeShown(self: *const State) ?Notice {
         return self.notice;
     }
 
-    /// Whether the list draws as a card.
     pub fn drawsCard(self: *const State) bool {
         return self.card;
     }
 
-    /// The default provider and model, once known.
     pub fn defaultChoice(self: *const State) ?Default {
         return self.default;
     }
 
-    /// Whether the pointer is over the list.
     pub fn pointerOver(self: *const State) bool {
         return self.pointer_over;
     }
@@ -2113,11 +1962,6 @@ pub const State = struct {
         return &self.seen.items[at];
     }
 
-    /// Makes room for `room` more chats within `max_seen` by forgetting chats the overview no
-    /// longer holds, the longest unlisted first; a forgotten chat comes back as a new one. A chat
-    /// whose status clear the terminal has not yet taken stays while there is room for it, so the
-    /// list can go over `max_seen`; at the storage's end those leave too, and a terminal that took
-    /// none of their clears may go on showing them.
     fn forgetSeen(self: *State, room: usize) void {
         self.forget(.cleared, (self.seen.items.len + room) -| max_seen);
         self.forget(.unheld, (self.seen.items.len + room) -| self.seen.capacity);
@@ -2125,11 +1969,8 @@ pub const State = struct {
 
     const Forgettable = enum { cleared, unheld };
 
-    /// Forgets `count` chats of the given kind, the longest unlisted first, in one pass.
     fn forget(self: *State, comptime kind: Forgettable, count: usize) void {
         if (count == 0) return;
-        // The latest listing time that still forgets no more than `count`: everything listed
-        // before it leaves, and those listed at it leave in key order until `count` have.
         var low: u64 = 0;
         var high: u64 = std.math.maxInt(u64);
         while (low < high) {
@@ -2151,15 +1992,12 @@ pub const State = struct {
         self.seen.items.len = kept;
     }
 
-    /// How many entries of the kind were last listed before `before`.
     fn forgettable(self: *const State, comptime kind: Forgettable, before: u64) usize {
         var count: usize = 0;
         for (self.seen.items) |*entry| count += @intFromBool(entry.listed_ms < before and self.canForget(kind, entry));
         return count;
     }
 
-    /// A chat the overview no longer holds and shows no status for; `cleared` also has the
-    /// terminal's clear of it taken.
     fn canForget(self: *const State, comptime kind: Forgettable, entry: *const Seen) bool {
         if (entry.status != null or lookupKey(self.by_reference.items, entry.key) != null) return false;
         return kind == .unheld or entry.delivered == .none;
@@ -2197,23 +2035,18 @@ pub const State = struct {
         return self.unsettled == 0;
     }
 
-    /// Whether statuses must be sent: an unsettled list always does, a settled one only to clear a shown status.
     pub fn statusesOwed(self: *const State) bool {
         return self.unsettled != 0 or self.statuses_shown;
     }
 
-    /// Whether a status is on the terminal, so a clear has something to clear.
     pub fn statusesShown(self: *const State) bool {
         return self.statuses_shown;
     }
 
-    /// Whether the terminal's status records need work now: owed, and the overview not yet left.
     pub fn statusesDue(self: *const State) bool {
         return !self.left and self.statusesOwed();
     }
 
-    /// The work statuses that are due need, given whether the person keeps notifications on: with them off,
-    /// shown records are cleared and the rest forgotten, so turning them on again sends only what is new.
     pub fn statusWork(self: *const State, notifies: bool) StatusWork {
         if (!self.statusesDue()) return .none;
         if (notifies) return .send;
@@ -2292,7 +2125,6 @@ const Keyed = struct { key: u64, index: u32 };
 
 const Seen = struct {
     key: u64,
-    /// When a listing last named the chat, so the longest unlisted is forgotten first.
     listed_ms: u64 = 0,
     acknowledged: ?attention.Attention = null,
     listed: ?attention.Reading = null,
@@ -2343,16 +2175,9 @@ const Node = struct {
 
 const SortKey = struct { pin_order: ?u64, key: u128, index: u32 };
 
-/// The held archived window's most rows: the view plus the margins read around it, and a page
-/// each way (`archivedReads`).
 const archived_capacity = max_view_rows + 6 * max_screen_rows + 2 * @as(usize, archived_page_rows);
-/// The most rows held at once: the active chats past the cap a commit adds before it trims them
-/// (`capListed`), the archived window, and the open and selected chats.
 const row_capacity = 2 * max_rows + archived_capacity + 4;
 
-/// The memory of every list the overview holds, sized to their bounds.
-/// The fixed memory every overview list lives in. The shell takes one and lends it to `State.init`;
-/// taken raw, so its pages stay untouched (and not resident) until a list reaches them.
 pub const Storage = struct {
     rows: [row_capacity]Row,
     pending: [row_capacity]Row,
@@ -2363,7 +2188,6 @@ pub const Storage = struct {
     scratch: [row_capacity]u32,
     ordered_refs: [row_capacity]Reference,
     full_order: [row_capacity]u32,
-    /// Past `max_seen` by at most the chats whose terminal clears are owed (`forgetSeen`).
     seen: [max_seen + row_capacity]Seen,
     arrivals: [row_capacity]Seen,
     folded: [max_rows]Reference,
@@ -2378,8 +2202,6 @@ pub const Storage = struct {
     }
 };
 
-/// A list over a fixed slice of the overview's `Storage`: it never grows past it, since every
-/// list has a bound (`max_rows`, `max_seen`, the archived window) the storage is sized for.
 fn Vec(comptime T: type) type {
     return struct {
         items: []T = &.{},
@@ -2469,7 +2291,6 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
     const archived_before = state.archived.empty();
     var effects = try stepEvent(state, event);
     if (state.archive == .archived and state.order.items.len == 0 and state.archived.empty() != archived_before) state.presentation_revision +%= 1;
-    // host_link follows a running Upgrade's custody of the Host, whatever changed it.
     if (upgrading_before != state.upgrading()) state.linked(.{ .upgrade = if (state.upgrading()) .holds else .released }, &effects);
     const moved = !std.meta.eql(selected_before, state.cursor.selected);
     if (event == .clicked or (event != .viewport and moved)) state.viewport = null;
@@ -2754,8 +2575,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             if (event == .composer_admitted) state.listSoon(&effects);
             const selected_at = if (state.cursor.selected == .session) position(state, state.cursor.selected.session) else null;
             state.conversing = ref;
-            // host_link follows the open chat at once: a chat reopened before the next tick is
-            // watched afresh, never left behind a read its departed scan never answered.
             state.linked(.{ .interest = state.interest() }, &effects);
             try retainRows(state);
             try arrange(state);
@@ -2778,7 +2597,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             }
         },
         .host_seen => |read| {
-            // Until an Upgrade's outcome is reobserved, the Host is not restarted.
             const start_available = read.start_available and !state.holdsHost();
             state.linked(.{ .host_read = .{ .ticket = read.ticket, .seen = read.seen, .instance = read.instance, .start_available = start_available } }, &effects);
         },
@@ -2906,7 +2724,6 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     if (state.archived.retry) |retry| if (now_ms >= retry.at_ms) {
         state.archived.retry = null;
     };
-    // The roster is wanted from the first tick until the Overview is left.
     state.linked(.{ .interest = state.interest() }, effects);
     state.linked(.tick, effects);
     if (!state.left and now_ms >= state.facts_due_ms) {
@@ -2915,8 +2732,6 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     }
 }
 
-/// Settings' Check access asks the same refresh the model picker uses, so one admission serves both and the connection's
-/// answer is read back from it.
 pub fn checkConnection(state: *State, name: @import("connection.zig").Name) void {
     if (!state.left) state.models.refresh.move(name);
 }
@@ -2947,8 +2762,6 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
             return;
         }
         const row = try pendingRow(state, listed);
-        // A chat no longer in the active list matters only if the overview holds it; an archived
-        // one it does not hold may still move the archived window.
         if (!row.active() and state.find(row.reference) == null) {
             if (row.hasMembership()) if (row.archive_seq) |key| state.walk.archived.add(key);
             continue;
@@ -2977,8 +2790,6 @@ fn rejectPage(state: *State, page: Page, effects: *Effects) void {
     _ = state.walked(.{ .page_rejected = .{ .answered = page.answer != null } }, effects);
 }
 
-/// Reads each listed row's status from the row that `commit` settled, so a
-/// listing older than an activity read cannot set the status record back.
 fn readListing(state: *State) error{OutOfMemory}!void {
     const opening = state.walk.token == null;
     state.arrivals.items.len = 0;
@@ -3100,15 +2911,12 @@ fn archivedBounds(state: *const State) struct { first: ?u64, last: ?u64 } {
     return .{ .first = first, .last = last };
 }
 
-/// The archive keys the held archived window answers for: those between its ends, those above
-/// it when it reaches the head, and those below it when nothing more is below.
 fn archivedCover(state: *const State) ?[2]u64 {
     const bounds = archivedBounds(state);
     const first = bounds.first orelse return if (state.archived.at_head) .{ 0, std.math.maxInt(u64) } else null;
     return .{ if (state.archived.more_below) bounds.last.? else 0, if (state.archived.at_head) std.math.maxInt(u64) else first };
 }
 
-/// A summary of archive keys: how many, and the highest and lowest.
 const ArchivedKeys = struct {
     count: u32 = 0,
     high: u64 = 0,
@@ -3121,9 +2929,6 @@ const ArchivedKeys = struct {
     }
 };
 
-/// Asks the archived window again when chats the overview does not hold were archived where it
-/// answers for: from the one key when only one was, else from the head, which may read once more
-/// than needed but never misses one.
 fn refreshArchived(state: *State, keys: ArchivedKeys) void {
     if (keys.count == 0) return;
     const cover = archivedCover(state) orelse return;
@@ -3300,7 +3105,6 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
 }
 
 fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
-    // Windowed lists page by what is on screen: the archived tab always, the active list once it holds a band.
     if (state.archive != .archived and !(state.older or state.newer)) return null;
     var first: ?usize = null;
     var last: usize = 0;
@@ -3362,26 +3166,15 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
     row.actions = read.work.actions;
 }
 
-/// The overview holds at most this many active chats; the Host keeps the rest (#2442).
 pub const max_rows = 1024;
-/// The most screen rows the overview reads around the person by: a taller terminal shows
-/// "more" lines past them rather than holding more chats.
 const max_screen_rows = 256;
-/// The most rows of a view the overview pages by; a terminal taller than this pages by its top
-/// rows only.
 const max_view_rows = 1024;
 
 fn screenRows(state: *const State) usize {
     return std.math.clamp(@as(usize, state.size.height), 1, max_screen_rows);
 }
-/// How many chats the overview remembers what it showed of (their status, what the person saw),
-/// held or not.
 const max_seen = 4 * max_rows;
 
-/// The order `arrange` gives top-level chats, as data: a greater rank shows earlier. Pins first,
-/// then the latest change in the chat's tree, then the reference (arrange's tie-break). A child
-/// ranks by its own tree, which is never newer than its parent's, so a child whose parent falls
-/// in the other band shows at top level in its own.
 pub const Rank = struct {
     pin: u64,
     at: u64,
@@ -3399,9 +3192,6 @@ pub const Rank = struct {
     }
 };
 
-/// Chats held outside the band: pinned, needing the person, at work or queued, open, or
-/// selected. Past the cap the others leave first, then these, but never the open or selected one,
-/// so the cap bounds every held chat.
 const Kept = struct {
     open: ?Reference,
     selected: ?Reference,
@@ -3422,15 +3212,12 @@ const Kept = struct {
     }
 };
 
-/// A slice of the active chats in display order: the newest (`head`), those ranked below an
-/// edge, or those ranked above one.
 pub const Slice = union(enum) {
     head,
     below: Rank,
     above: Rank,
 };
 
-/// What the cap judges with: the band the person scrolled to and the chats it never drops.
 const Window = struct {
     band: Slice,
     kept: Kept,
@@ -3446,18 +3233,12 @@ const Window = struct {
         };
     }
 
-    /// Past the cap, a chat the window does not keep leaves before a kept one; among equals one
-    /// outside the band leaves before one inside it, so the band the person scrolled to stays
-    /// held; then the one farthest from the band: inside it the lowest ranked, or the highest when
-    /// the band reaches up from an edge. The open and selected chats never leave (`droppable`).
     fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
         const hold_a = self.kept.hold(a);
         const hold_b = self.kept.hold(b);
         if (hold_a != hold_b) return @backingInt(hold_a) < @backingInt(hold_b);
         const out_a = self.side(a) != .inside;
         if (out_a != (self.side(b) != .inside)) return out_a;
-        // Outside the band, the farthest from its edge leaves first: the highest above a band
-        // reaching down, the lowest below one reaching up.
         if (out_a) return if (self.band == .above) Rank.of(a).below(Rank.of(b)) else Rank.of(b).below(Rank.of(a));
         return if (self.band == .above) Rank.of(b).below(Rank.of(a)) else Rank.of(a).below(Rank.of(b));
     }
@@ -3466,8 +3247,6 @@ const Window = struct {
         return row.active() and self.kept.hold(row) != .always;
     }
 
-    /// The side of the held chats a chat dropped past the cap leaves from: its side of the band,
-    /// or for one inside it, the side away from the band's anchor.
     fn dropSide(self: Window, row: *const Row) Side {
         return switch (self.side(row)) {
             .inside => if (self.band == .above) .above else .below,
@@ -3480,8 +3259,6 @@ fn windowOf(state: *const State) Window {
     return .{ .band = state.band, .kept = .{ .open = state.conversing, .selected = if (state.cursor.selected == .session) state.cursor.selected.session else null } };
 }
 
-/// Removes the active rows the window drops first until at most `max_rows` stay active. Returns
-/// which sides they left from.
 fn trimActive(rows: *[]Row, window: Window) Dropped {
     var active: usize = 0;
     for (rows.*) |*row| active += @intFromBool(row.active());
@@ -3500,7 +3277,6 @@ fn trimActive(rows: *[]Row, window: Window) Dropped {
     return dropped;
 }
 
-/// Which sides held chats left from.
 const Dropped = struct {
     above: bool = false,
     below: bool = false,
@@ -3514,8 +3290,6 @@ const Dropped = struct {
     }
 };
 
-/// Unlists held chats outside the band and, past `max_rows`, those the window drops first, so
-/// `retainRows` lets them go.
 fn capListed(state: *State) Dropped {
     const window = windowOf(state);
     var dropped: Dropped = .{};
@@ -3542,9 +3316,6 @@ fn capListed(state: *State) Dropped {
     return dropped;
 }
 
-/// Moves the band when the person nears an edge of the held chats with more beyond it, and
-/// reads the roster again for the new band. The new edge sits half the cap away from where the
-/// person is, so they land in the middle of the new band, away from both of its edges.
 fn rosterPages(state: *State, effects: *Effects) void {
     if (state.archive != .active or state.walk.phase != .idle or !(state.older or state.newer)) return;
     const order = state.order.items;
@@ -3564,8 +3335,6 @@ fn rosterPages(state: *State, effects: *Effects) void {
     state.listSoon(effects);
 }
 
-/// The rank of the first unpinned top-level chat shown from `at` in `direction`: pinned chats are
-/// always held, and a child sits inside its parent's tree, so neither can mark an edge.
 fn edgeRank(state: *const State, at: usize, direction: enum { up, down }) ?Rank {
     const order = state.order.items;
     var index = at;
@@ -3892,9 +3661,6 @@ fn foldSelected(state: *State, folded: bool) error{OutOfMemory}!void {
     try arrange(state);
 }
 
-/// Makes room for one more fold by forgetting the oldest fold of a chat the overview no longer
-/// holds. Returns false when every fold is of a chat it holds: a fold the person can see is
-/// never dropped, so the new fold is refused instead.
 fn forgetFold(state: *State) bool {
     const folds = state.folded.items;
     for (folds, 0..) |reference, at| if (lookup(state.by_reference.items, reference) == null) {
@@ -3973,7 +3739,6 @@ fn firstLine(state: *State, result: FirstLine) error{OutOfMemory}!void {
     if (classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
 }
 
-/// One stop per tool at a time: a second ask while the first is out sends nothing.
 fn stopAction(state: *State, stop: ActionStop, effects: *Effects) void {
     if (state.pendingAction(stop) != null or !state.request(.stop_action, stop.reference)) return;
     state.requests[state.request_count - 1].action = stop.action;
@@ -4062,7 +3827,6 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
         .enter => try activateList(state, .enter, effects),
         .left => selectCursor(state, .tab_left),
         .action => |action| switch (action) {
-            // Both were answered above, before the list's own selection could change.
             .exit, .search => unreachable,
             .open_session => {
                 switch (state.cursor.selected) {
@@ -4083,7 +3847,6 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
             .select_next => select(state, .next),
             .previous_session => try adjacentSession(state, .previous, effects),
             .next_session => try adjacentSession(state, .next, effects),
-            // The same path as a click on New: select it, then enter it.
             .new_session => {
                 selectCursor(state, .new_session);
                 try enterSelected(state, effects);
@@ -4164,7 +3927,6 @@ fn startNewSession(state: *State, effects: *Effects) void {
     compose(state, binding, effects);
 }
 
-/// A binding that still needs a model asks for one, unless a kept prospect already holds its choice.
 fn offerModelChoice(state: *const State, binding: ?Default, effects: *Effects) bool {
     const selected = binding orelse return false;
     if (!selected.needsModel()) return false;
@@ -4172,7 +3934,6 @@ fn offerModelChoice(state: *const State, binding: ?Default, effects: *Effects) b
     return true;
 }
 
-/// A kept prospect wins over a fresh composer from the saved defaults or `binding`.
 fn compose(state: *const State, binding: ?Default, effects: *Effects) void {
     effects.add(if (state.prospect_kept) .compose_kept else .{ .compose = binding });
 }
@@ -4305,7 +4066,6 @@ fn move(state: *State, action: Action) void {
 
 pub const Band = session_class.Band;
 
-/// The provider trouble the band shows; none while search takes the list's place, so the search box sits directly above its results.
 pub fn band(state: *const State) ?Band {
     if (state.search) |search| if (search.presentation() != null) return null;
     const Reader = struct {
@@ -4358,7 +4118,6 @@ pub const Layout = struct {
 pub fn layout(state: *const State) Layout {
     const height = state.size.height;
     if (height == 0 or state.size.width == 0) return .{};
-    // The card's Settings row is its bottom edge; the whole overview keeps a rule above Settings on the input's top rule.
     const settings = if (state.card) height - 1 else @import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height;
     const top: u16 = @intCast(@min(topRows(state), settings));
     const footer_rows: u16 = @intFromBool(footerShown(state));
@@ -4375,8 +4134,6 @@ fn statusRows(state: *const State) u16 {
     return @intCast(noticeRows(line.drawn(&drawn), state.size.width, .{}, &rows).len);
 }
 
-/// The band, then the tabs and the blank row under them; the whole overview also keeps a blank row above the tabs, which
-/// the card does not need because its tabs sit on its top edge.
 fn topRows(state: *const State) usize {
     return @as(usize, @intFromBool(band(state) != null)) + @as(usize, if (state.card) 2 else 3);
 }
@@ -4716,7 +4473,6 @@ fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize 
 pub const Lines = struct {
     const Entry = union(enum) { gap, row: usize, empty, loading_older };
 
-    /// Older chats are being read for the band the person scrolled down to.
     fn loadingOlder(state: *const State) bool {
         return state.band == .below and state.walk.phase == .walking and state.walk.token == null;
     }
@@ -4816,7 +4572,6 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
     built.begin();
     if (search.rows.len == 0) {
         const message: []const u8 = switch (search.status) {
-            // The box above says what search covers; an empty query has no results to describe.
             .idle => "",
             .loading => "Searching…",
             .ready => if (search.catching_up) "Indexing · Ctrl+R refresh" else "No matching sessions",
@@ -4842,7 +4597,6 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
         const available = width -| 4;
         const show_badge = badge_width + 3 <= available;
         const room = available -| (if (show_badge) badge_width else 0);
-        // A name match marks the matched word in the name itself; its snippet is that name.
         const used = if (row.kind == .label)
             try putMarked(&built, arena, caps, 3, row.snippet.slice(), room, row.highlight, .strong)
         else
@@ -4862,7 +4616,6 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .target = .{ .search_result = .{ .generation = search.generation, .target = row.target } } };
 }
 
-/// Puts `text` fitted to `room` cells from `column`, its highlighted bytes bold; returns the cells used.
 fn putMarked(built: *Spans, arena: Allocator, caps: Caps, column: usize, text: []const u8, room: usize, highlight: @FieldType(@import("overview_search.zig").Row, "highlight"), colour: @FieldType(Style, "colour")) error{OutOfMemory}!usize {
     const mark: ?ByteSpan = .{ .start = highlight.offset, .len = highlight.length };
     const excerpt = try fittedMarked(arena, caps, text, room, .head, mark);
@@ -4878,13 +4631,11 @@ fn putMarked(built: *Spans, arena: Allocator, caps: Caps, column: usize, text: [
 
 pub const SearchField = struct { query: []const u8, cursor: usize };
 
-/// The search box's text and caret while search is open.
 pub fn searchField(state: *const State) ?SearchField {
     const search = searchPresentation(state) orelse return null;
     return .{ .query = search.query, .cursor = search.cursor };
 }
 
-/// Draws the visible part of the query, or the placeholder while the query is empty.
 pub fn searchFieldSegments(arena: Allocator, shown: []const u8, empty: bool, width: u16, caps: Caps) error{OutOfMemory}![]const Segment {
     var built: Spans = .of(arena, caps, width);
     built.begin();
@@ -4930,7 +4681,6 @@ pub fn listLength(state: *const State) usize {
     return Lines.count(state);
 }
 
-/// The open chat's name keeps the strong ink; the cursor alone never changes a name's ink (lit SUI-246).
 fn rowOpen(state: *const State, row: *const Row) bool {
     const ref = state.conversing orelse return false;
     return std.mem.eql(u8, &ref, &row.reference);
@@ -5047,7 +4797,6 @@ pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: C
     return segmentsOf(arena, try providerBand(&built, trouble, state.now_ms), width, .{});
 }
 
-/// The tab row: the Chats and Archived tabs, then the new-chat mark at the row's right end, which leaves when the row is short.
 pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     built.begin();
@@ -5083,12 +4832,9 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     if (drop != null) {
         taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
-    // Each button is a bold icon, then its word one cell later.
     const open = searchPresentation(state) != null;
-    // Search keeps one width open or closed, so its icon does not move under the pointer.
     const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
     const new: Button = .{ .icon = if (caps.unicode) new_icon else "+", .word = "New", .room = "New".len };
-    // The sidebar beside a chat keeps the icons alone; the full list says the words when they fit.
     const worded = state.conversing == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
     const new_at = width -| 1 -| new.cells(worded);
     const search_at = new_at -| @as(usize, if (worded) 3 else 2) -| search.cells(worded);
@@ -5104,11 +4850,9 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) };
 }
 
-/// A tab-row button: a bold icon, and while the row is wide its word one cell later.
 const Button = struct {
     icon: []const u8,
     word: []const u8,
-    /// Cells kept for the word, at least its length.
     room: usize,
 
     fn cells(self: Button, worded: bool) usize {
@@ -5231,19 +4975,15 @@ const Age = union(enum) {
 
 const test_now_s = 1_792_937_000;
 
-/// Test support: lends a fresh view its storage the way the shell does.
 fn testInit(state: *State, options: State.Options) error{OutOfMemory}!void {
     state.init(try .create(std.testing.allocator), options);
 }
 
-/// The storage `testInit` lent: every list keeps pointing into it, `rows` at its start.
 fn testRelease(state: *State) void {
     const rows: *[row_capacity]Row = @ptrCast(state.rows.items.ptr);
     @as(*Storage, @alignCast(@fieldParentPtr("rows", rows))).destroy(std.testing.allocator);
 }
 
-/// A view whose Host is known and whose roster host_link polls, as a Host without a line
-/// makes it: the first walk has started, and each later one is due a poll interval apart.
 fn testState() error{OutOfMemory}!State {
     var state: State = undefined;
     try testInit(&state, .{ .home = "/home/d" });
@@ -5252,9 +4992,6 @@ fn testState() error{OutOfMemory}!State {
     return state;
 }
 
-/// Test support: tells the view its Host and gives it its first tick at `now_ms`, then answers
-/// the dial as a Host without a line route and the Host read that follows, so host_link polls
-/// the roster and its first walk starts.
 pub fn testPolling(state: *State, now_ms: u64, facts: Host) error{OutOfMemory}!void {
     _ = try step(state, .{ .host = facts });
     const dial = dialOf(try step(state, .{ .tick = now_ms })).?;
@@ -5263,26 +5000,20 @@ pub fn testPolling(state: *State, now_ms: u64, facts: Host) error{OutOfMemory}!v
     std.debug.assert(state.walk.phase == .walking);
 }
 
-/// The ticket of a dial among `effects`, which the shell answers with `dialed`.
 fn dialOf(effects: Effects) ?host_link.Ticket {
     for (effects.slice()) |effect| if (effect == .link and effect.link == .dial) return effect.link.dial.ticket;
     return null;
 }
 
-/// The ticket of the Host read host_link asks for among `effects`, which the shell answers with `host_seen`.
 fn probeOf(effects: Effects) ?host_link.Ticket {
     for (effects.slice()) |effect| if (effect == .read_host) if (effect.read_host) |ticket| return ticket;
     return null;
 }
 
-/// Test support: the instant host_link next acts (a poll or a retry falls due).
 pub fn testLinkDue(state: *const State) u64 {
     return host_link.deadline(&state.link).?;
 }
 
-/// Test support: starts a roster walk now, as a local change does, playing the shell through
-/// whatever host_link asks first (after a failed read it asks after the Host, waits out its
-/// backoff and dials again). Returns the effects of the step that started the walk.
 pub fn testWalk(state: *State) error{OutOfMemory}!Effects {
     var last: Effects = .{};
     if (state.walk.phase == .walking) return last;
@@ -5303,7 +5034,6 @@ pub fn testWalk(state: *State) error{OutOfMemory}!Effects {
     return last;
 }
 
-/// Asks for the roster now, as a local change does.
 fn listNow(state: *State) !Effects {
     var effects: Effects = .{};
     state.listSoon(&effects);
@@ -5412,19 +5142,14 @@ fn answerWalk(state: *State, delta: Delta, since: Token, rows: []const Listed) !
     }
 }
 
-/// Test support: leaves the roster stale or trusted the way a Host does: a walk that fails, or one that answers with nothing changed.
-/// The walk starts at the current time, because moving the clock settles rows and changes what the test draws.
 pub fn testWalkTo(state: *State, stale: bool) !void {
     if (state.walk.stale == stale) return;
-    // Finding the Host again after a failed walk waits out a redial delay; what the test draws stays at its time.
     const now_ms = state.now_ms;
     _ = try testWalk(state);
     state.now_ms = now_ms;
     if (stale) _ = try step(state, .{ .list = .failed }) else _ = try respond(state, .not_modified, state.walk.token.?, &.{});
 }
 
-/// Answers the next roster walk: the one under way, or the next poll's (after a failure,
-/// once host_link has found the Host again).
 fn refresh(state: *State, delta: Delta, since: Token, rows: []const Listed) !Effects {
     if (state.walk.phase != .walking) {
         const asked = if (host_link.reads(&state.link)) try step(state, .{ .tick = state.now_ms + list_interval_ms }) else try testWalk(state);
@@ -5442,8 +5167,6 @@ fn submit(state: *State) !Effects {
     return step(state, .{ .input = .{ .key = .enter } });
 }
 
-/// Ticks at `now_ms` and returns the effects besides the Host facts read, which a tick
-/// asks for exactly when the facts fall due.
 fn tickPast(state: *State, now_ms: u64) !Effects {
     const facts_due = !state.left and now_ms >= state.facts_due_ms;
     const all = try step(state, .{ .tick = now_ms });
@@ -5456,7 +5179,6 @@ fn tickPast(state: *State, now_ms: u64) !Effects {
     return rest;
 }
 
-/// Stands for any ticket host_link issues, where `expectEffects` checks only that one was.
 const some_ticket: host_link.Ticket = .{ .slot = .host_read, .epoch = 0 };
 
 fn expectEffects(expected: []const Effect, actual: Effects) !void {
@@ -5489,7 +5211,6 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
                 try std.testing.expectEqualStrings(&request.reference, &got.archive.reference);
                 try std.testing.expectEqual(request.archived, got.archive.archived);
             },
-            // Tickets are host_link's to issue; an expectation says only whether host_link asked.
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
             .list_models, .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link, .compose_kept, .drop_prospect => {},
@@ -5832,7 +5553,6 @@ test "the person folds at most as many chats as the overview holds, forgetting t
     try std.testing.expect(std.mem.eql(u8, &state.folded.items[1], "g00002"));
     try std.testing.expect(std.mem.eql(u8, &state.folded.items[max_rows - 1], &root.reference));
 
-    // Every fold now of a held chat: a new fold is refused, none is dropped.
     var held = try opened(&.{ root, leaf });
     defer testRelease(&held);
     for (0..max_rows) |_| try held.folded.append(leaf.reference);
@@ -5925,9 +5645,6 @@ fn creatorFoldCase() !void {
     try expectOrder(&state, &.{ "A", "Child" });
 }
 
-/// Delivers frame-tick list_settled events every 16 ms from `clock.*` up to `to_ms`, the way the
-/// overview's tick arrives while it is responsive. Every step before the last emits nothing; the
-/// last step's effects are returned.
 fn settleFrames(state: *State, clock: *u64, focused: bool, to_ms: u64) !Effects {
     const frame_ms = 16;
     while (clock.* + frame_ms < to_ms) {
@@ -5946,7 +5663,6 @@ fn creatorClickCase() !void {
     const release_parent = Event{ .pointer = .{ .phase = .released, .over = target } };
     const last_before_deadline = 100 + ParentClick.interval_ms - 1;
     const deadline = last_before_deadline + 1;
-    // A frame stall: the clock jumps 1500 ms past the deadline before the second press is handled.
     const stalled_at = deadline + 1500;
     for (std.enums.values(enum { single, double, childless, focus_left, drag, ignored, paste, navigation, held_single, held_paste, late_drag, release_elsewhere, stalled, stalled_press })) |gesture| {
         var state = try opened(&.{
@@ -6438,7 +6154,6 @@ test "OVM-4 stop gestures follow the work state" {
         try std.testing.expect(std.mem.indexOf(u8, text, "ctrl+x yes") == null);
         try expectEffects(&.{}, try press(&state, .stop));
         try expectNotice(&state, "k7m2qx: Stopping");
-        // The stop's outcome lists the roster again at once.
         try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .stop = .{ .reference = "k7m2qx".*, .outcome = .stopped } }));
     };
 }
@@ -6541,8 +6256,6 @@ test "listing and activity settle one row by source revision in every state and 
             try std.testing.expectEqual(latest.since(), shownSince(&state, row));
             try std.testing.expectEqualDeep(testToken(3), row.read_version.?);
         }
-        // Once a listing settles after both reads, the sent status reads the
-        // newest work, never the older read the listing may carry.
         var settled = session(&ref, latest, .{ .label = "Same Session", .turn = 3 });
         settled.operation = 3;
         if (!activity_first) _ = try refresh(&state, delta, testToken(3), &.{settled});
@@ -6947,7 +6660,6 @@ fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !vo
     for (expected) |line| try std.testing.expectEqualStrings(line, std.mem.trimEnd(u8, lines.next().?, " "));
 }
 
-/// The tab row of an 80-column list: the tabs on the names' edge, the new-chat mark ending on the ages' edge.
 const tab_row_80 = "   Chats  Archived                                             ⌕ Search   ✚ New";
 const tab_row_80_ascii = "   Chats  Archived                                             S Search   + New";
 
@@ -7040,7 +6752,6 @@ test "Host facts change only the counts line, and a row from before a restart st
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings(before[std.mem.indexOf(u8, before, tab_row_80).?..], after[std.mem.indexOf(u8, after, tab_row_80).?..]);
     try std.testing.expect(std.mem.indexOf(u8, after, " ◜ Admitted before the restart") != null);
-    // Reads that find nothing new change no presentation, so they ask for no frame; a change does.
     var quiet = try opened(&listed);
     defer testRelease(&quiet);
     const facts: Host = .{ .instance = testToken(1).instance, .started_at = test_now_s - 20, .slots = 2, .slots_in_use = 2 };
@@ -7185,7 +6896,6 @@ test "listings give each Session one program status record that follows its chan
         .{ .reference = "b4n8wd".*, .name = "Busy", .status = .done },
         .{ .reference = "z9y8x7".*, .name = "New", .status = .failed },
     }, sentRecords(&state, &records));
-    // A changed Label alone renames the record, though the work did not change.
     _ = try refresh(&state, .changed, testToken(7), &.{session("b4n8wd", .{ .finished = ago(0) }, .{ .label = "Lane four", .turn = 3 })});
     try expectRecords(&.{.{ .reference = "b4n8wd".*, .name = "Lane four", .status = .done }}, sentRecords(&state, &records));
     _ = try refresh(&state, .changed, testToken(8), &.{session("b4n8wd", .{ .finished = ago(0) }, .{ .label = "Lane four", .turn = 3 })});
@@ -7198,22 +6908,17 @@ test "statuses are owed while any is unsettled, and after a shown status until i
     const idle = session(&ref, .{ .idle = ago(0) }, .{ .label = "Busy" });
     var records: [8]StatusRecord = undefined;
 
-    // Settled and never shown: nothing is owed.
     var quiet = try opened(&.{idle});
     defer testRelease(&quiet);
     try std.testing.expect(quiet.statusesSettled() and !quiet.statusesOwed() and !quiet.statusesShown());
 
     var state = try opened(&.{working});
     defer testRelease(&state);
-    // Unsettled: owed before anything is shown.
     try std.testing.expect(!state.statusesSettled() and state.statusesOwed() and !state.statusesShown());
-    // A delivered status settles the list and stays owed, since a clear may follow.
     _ = sentRecords(&state, &records);
     try std.testing.expect(state.statusesSettled() and state.statusesOwed() and state.statusesShown());
-    // A clear forgets the shown status; the working chat is owed again.
     state.statusesCleared();
     try std.testing.expect(!state.statusesShown() and state.statusesOwed());
-    // A delivery of no status shows nothing.
     state.statusTaken(.{ .reference = ref, .delivered = .none });
     try std.testing.expect(!state.statusesShown());
 }
@@ -7262,7 +6967,6 @@ test "Overview cursor decides every selection change" {
     var archived_host: [4]Listed = undefined;
     for (refs[0..3], 0..) |*ref, index| archived_host[index] = session(ref, .{ .stopped = .{ .since = test_now_s - index - 1, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = 3 - index });
     for ([_]usize{ 0, 1, 3 }) |count| for ([_]bool{ false, true }) |archived| {
-        // Start 0 is New, 1 the tab, 2.. the rows, count + 2 Settings; count + 3 is none.
         for (0..count + 4) |start| for (std.enums.values(CursorProbe)) |probe| {
             const wants_row = probe == .click_first_row or probe == .click_last_row;
             if (wants_row and count == 0) continue;
@@ -7332,7 +7036,6 @@ test "Overview cursor decides every selection change" {
             };
         };
     };
-    // Leaving a conversation hides its empty row, so a selection on a row that goes moves to the neighbour that takes its place, else New.
     const Leave = struct { rows: []const Listed, to: ?[6]u8, from: ?[6]u8, expect: Selection };
     const empties = [_]Listed{
         session("empty1", .{ .idle = ago(1) }, .{ .first = null, .label = "First empty" }),
@@ -7349,7 +7052,6 @@ test "Overview cursor decides every selection change" {
         var state = try opened(leave.rows);
         defer testRelease(&state);
         _ = try step(&state, .{ .conversation = "empty1".* });
-        // A key would hold the list's order still, so the row is chosen the way a resume chooses it.
         if (leave.from) |reference| _ = try step(&state, .{ .open = reference }) else _ = try press(&state, .last);
         _ = try step(&state, .{ .conversation = leave.to });
         try std.testing.expectEqual(leave.expect, state.cursor.selected);
@@ -7398,7 +7100,6 @@ test "the roster walk owner decides every phase and freshness against every even
             .discarding => walk.phase = .{ .walking = .{ .since = false, .wanted = false, .ticket = ticket } },
         }
         const idle = phase == .idle;
-        // host_link keeps one read in flight, and only a walk can answer, fail or restart.
         if (happening != .host_changed and idle != (happening == .start)) continue;
         if (happening == .restart and phase != .since_walking) continue;
         errdefer std.debug.print("phase={s} freshness={s} happening={s}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening) });
@@ -7551,7 +7252,6 @@ fn activeRosterDuplicates() !void {
 test "the open chat joins host_link's interest: a poll owes it a read, answered by its scan" {
     const ref = "c4h4t4".*;
     {
-        // A link that cannot read yet leaves the chat to poll on its own.
         var idle: State = undefined;
         try testInit(&idle, .{ .home = "/home/d" });
         defer testRelease(&idle);
@@ -7562,7 +7262,6 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     var state = try testState();
     defer testRelease(&state);
     const start = state.now_ms;
-    // No chat is open: none is owed a read.
     _ = try step(&state, .{ .tick = start });
     try std.testing.expectEqual(ChatReads.own, state.chatReads());
     try std.testing.expect(state.takeChatRead() == null);
@@ -7570,17 +7269,14 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     _ = try step(&state, .{ .tick = start });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
     const owed = state.takeChatRead().?;
-    // One read in flight: until the chat answers, nothing more is owed and host_link paces it.
     _ = try step(&state, .{ .tick = start + 100 });
     try std.testing.expectEqual(ChatReads.linked, state.chatReads());
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = owed, .read = true } } } });
-    // Without a line, the chat's poll falls due every 250 ms.
     _ = try step(&state, .{ .tick = start + 200 });
     try std.testing.expectEqual(ChatReads.linked, state.chatReads());
     _ = try step(&state, .{ .tick = start + 250 });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
     const next = state.takeChatRead().?;
-    // A closed chat is owed nothing more, and its late answer changes nothing.
     _ = try step(&state, .{ .conversation = null });
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = next, .read = false } } } });
     for (0..4) |at| {
@@ -7588,8 +7284,6 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
         try std.testing.expectEqual(ChatReads.own, state.chatReads());
         try std.testing.expect(state.takeChatRead() == null);
     }
-    // A read owed to one chat is no other's: opening another before its scan starts drops it,
-    // and host_link owes the new chat its own read at once.
     _ = try step(&state, .{ .conversation = ref });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
     const first = state.chat_owed.?.ticket;
@@ -7598,8 +7292,6 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     try std.testing.expectEqualStrings("d5e5f5", &state.chat_owed.?.chat);
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = first, .read = true } } } });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
-    // A chat that closes with its read taken and unanswered, and reopens before the next tick,
-    // is owed a fresh read at once; the departed scan's late answer changes nothing.
     for ([_]bool{ false, true }) |ticked| for ([_]bool{ false, true }) |answered| {
         const taken = state.takeChatRead() orelse blk: {
             _ = try step(&state, .{ .tick = state.now_ms + 250 });
@@ -7613,7 +7305,6 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
         _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken, .read = true } } } });
         try std.testing.expectEqual(ChatReads.owed, state.chatReads());
     };
-    // Leaving the Overview drops it too.
     _ = try step(&state, .leave);
     try std.testing.expectEqual(ChatReads.own, state.chatReads());
     try std.testing.expect(state.takeChatRead() == null);
@@ -7623,9 +7314,7 @@ test "the overview says when it next needs a tick" {
     var state = try testState();
     defer testRelease(&state);
     const start = test_now_s * 1000;
-    // The Host's facts are read every second, whatever else is due.
     try std.testing.expectEqual(start + list_interval_ms, state.facts_due_ms);
-    // Without a line, host_link's next roster poll is the next wake, even while a walk is under way.
     try std.testing.expectEqual(@as(?u64, start + list_interval_ms), state.wakeAt());
     const quota = failedRow("q1q1q1", 60, "provider_quota", test_now_s + 300);
     _ = try respond(&state, .full, testToken(1), &.{ retryRow("r1r1r1", "provider_temporary_http_429", 12), quota });
@@ -7633,7 +7322,6 @@ test "the overview says when it next needs a tick" {
     const polled = try step(&state, .{ .tick = start + list_interval_ms });
     try std.testing.expect(hasEffect(polled, .read_host) and hasEffect(polled, .list));
     try std.testing.expectEqual(start + 2 * list_interval_ms, state.facts_due_ms);
-    // A failed walk sends host_link after the Host, which times nothing, so beside the facts read a row's retry is next.
     _ = try step(&state, .{ .list = .failed });
     try std.testing.expectEqual(@as(?u64, start + 2 * list_interval_ms), state.wakeAt());
     try std.testing.expectEqual(@as(?u64, start + 12_000), state.ownWakeAt());
@@ -7649,12 +7337,10 @@ fn activeRosterRetry() !void {
     var state = try testState();
     defer testRelease(&state);
     const start = test_now_s * 1000;
-    // A poll that falls due during a walk owes one more, which starts as soon as the walk answers.
     try expectEffects(&.{}, try tickPast(&state, start + 2 * list_interval_ms));
     try std.testing.expect(hasEffect(try respond(&state, .full, testToken(1), &mixed), .list));
     try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
     try expectEffects(&.{}, try tickPast(&state, start + 2 * list_interval_ms + 500));
-    // A failed walk sends host_link after the Host; once found, the next walk asks for changes again.
     try expectEffects(&.{.{ .read_host = some_ticket }}, try step(&state, .{ .list = .failed }));
     try std.testing.expect(hasEffect(try testWalk(&state), .list));
     try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
@@ -8274,7 +7960,6 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  . drop here") != null);
         const shaded = try styleOf(tabs, if (archived_row) "Chats" else "Archived");
         try std.testing.expectEqual(if (over_target) Background.selection else Background.hover, shaded.background);
-        // The open filter's tab is emphasis; a drop target is emphasis only while the pointer holds it there.
         const shaded_is_open = state.archive == (if (archived_row) ArchiveFilter.active else ArchiveFilter.archived);
         try std.testing.expectEqual(if (over_target or shaded_is_open) Colour.strong else Colour.quiet, shaded.colour);
         const other = try styleOf(tabs, if (archived_row) "Archived" else "Chats");
@@ -9279,7 +8964,6 @@ test "archived window stays bounded on a terminal taller than the rows it reads 
     }
     var state = try opened(&.{});
     defer testRelease(&state);
-    // Taller than the view the overview pages by, and scrolled with views that fill it.
     const height = 2 * max_view_rows;
     state.size = .{ .width = 80, .height = height };
     var effects: Effects = .{};
@@ -9854,7 +9538,6 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
         const wanted = hold == .active;
         try expectEffects(if (wanted) &.{ .open_settings, .list_models } else &.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         try expectEffects(&.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
-        // A running Upgrade holds the Host, so the roster waits for its end.
         if (hold == .checking) {
             try std.testing.expect(state.link.link == .held);
             continue;
@@ -9887,7 +9570,6 @@ test "list input has no text domain and ignored printable or slash input preserv
     try std.testing.expectEqual(@as(usize, 0), state.request_count);
 }
 
-/// A write's outcome asks only for the roster again: at once, or after a walk under way.
 fn expectOnlyListing(effects: Effects) !void {
     for (effects.slice()) |effect| try std.testing.expect(effect == .list);
 }
@@ -10553,7 +10235,6 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
             try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
             try std.testing.expectEqual(before_requests, state.request_count);
         } else if (key == .action and key.action == .new_session) {
-            // Ctrl-N takes the path of Enter on the New row, which the cursor already holds.
             if (phase.held) {
                 try expectEffects(&.{}, effects);
                 try expectNotice(&state, state_marks.attention_sign ++ upgrade_recovery);
@@ -10667,7 +10348,6 @@ test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows
         try expectEffects(&.{}, settled);
         if (conversing) |open| try std.testing.expectEqualStrings(&open, &state.conversing.?);
     };
-    // The explicit gestures each open the highlighted (or adjacent) chat at once.
     const Opener = enum { enter, right, click, next_session };
     for (std.enums.values(Opener)) |opener| {
         var state = try opened(&rows);
@@ -10685,7 +10365,6 @@ test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows
         try expectEffects(&.{ .{ .open = "bbbbbb".* }, .list_models }, effects);
         try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .focused = true } }));
     }
-    // Enter on the open chat returns the keys to it; on New or Settings it acts, Right does not.
     for ([_]Input{ .enter, .{ .action = .open_session } }) |key| for ([_]Selection{ .new_session, .settings, .{ .session = "aaaaaa".* } }) |selection| {
         var state = try opened(&rows);
         defer testRelease(&state);
@@ -11575,7 +11254,6 @@ const StartupSpec = struct {
         engaged,
     };
 
-    /// The promise, written as a table over what a person can observe; returns whether the frame must be rebuilt beyond the per-event bump.
     fn apply(self: *StartupSpec, event: Fact) bool {
         var release = false;
         var rebuilt = false;
@@ -11656,7 +11334,6 @@ const StartupStimulus = enum {
 
 const StartupStart = struct { launch: StartupSpec.Launch, named: bool, held: StartupSpec.Held, fell_back: bool };
 
-/// A state reached only by stepping events; null when no order of events produces it.
 fn startupReached(start: StartupStart) !?State {
     if (start.fell_back and start.held == .held) return null;
     var state = try testState();
@@ -11679,7 +11356,6 @@ fn startupObserved(state: *const State, start: StartupStart) !void {
     try std.testing.expectEqualStrings(@tagName(start.held), @tagName(state.initialPresentation(true)));
 }
 
-/// Pages only arrive for a walk the Overview asked for, so a state whose walk was answered asks again first.
 fn startupAsksAgain(state: *State, start: StartupStart) !void {
     if (start.held != .released or start.fell_back) return;
     try std.testing.expect(hasEffect(try step(state, .{ .tick = test_now_s * 1000 + 3_600_000 }), .list));
@@ -11914,7 +11590,6 @@ fn creatorActivityWidthCase() !void {
                 };
                 const prefix = text[0..name_start];
                 try std.testing.expectEqual(expected_col, gwidth.gwidth(prefix, .unicode));
-                // Nesting indents the mark with its row: the mark sits two cells before the name at every depth.
                 const mark_end = std.mem.trimEnd(u8, prefix, " ");
                 try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else expected_col - 1), gwidth.gwidth(mark_end, .unicode));
                 try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else 1), gwidth.gwidth(std.mem.trim(u8, prefix, " "), .unicode));
@@ -12605,7 +12280,6 @@ test "a layout event decides the reserved rows and a later one replaces them who
             try std.testing.expectEqual(Layout{}, rows);
             continue;
         }
-        // The card's Settings is its bottom edge, one row; the whole overview's starts at the rule above it.
         try std.testing.expectEqual(if (case.card) @as(u16, 29) else default_rule, rows.settings.start);
         try std.testing.expectEqual(if (case.card) @as(u16, 2) else 3, rows.top);
         try std.testing.expectEqual(@as(u16, 30), rows.settings.end);
@@ -12862,7 +12536,6 @@ test "refresh completion retains the last menu for stale host, a newer check, an
             checkConnection(&state, connection.Name.parse("other").?);
         }
         _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .cause = .none, .menu = MenuFacts{ .entries = true } } } });
-        // The shell keeps its last menu: the revision it installs on did not move.
         try std.testing.expectEqual(installed, state.models.revision);
         if (scenario == .timeout) try std.testing.expect(state.modelRefreshOpportunity(21 * 1_000_000_000, false) == null);
     }
@@ -12880,7 +12553,6 @@ test "an open search hides the provider band, so its box sits directly above its
     const shut = layout(&state);
     _ = search.step(.{ .open = false });
     try std.testing.expectEqual(@as(usize, 0), (try headerSegments(arena.allocator(), &state, 80, .{})).len);
-    // The list starts where the band was, not one row lower.
     try std.testing.expectEqual(shut.top - 1, layout(&state).top);
     _ = search.step(.close);
     try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
@@ -12897,7 +12569,7 @@ test "overview redraw ignores roster animation while search results are visible"
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
-    _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
     try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
     try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = 3 }, .{}, 1000));
 }
@@ -12923,12 +12595,12 @@ test "overview search renders result lines and search control" {
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = true };
-    _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
     try std.testing.expectEqual(@as(usize, 2), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 0), lineOfReference(&state, "aaaaaa".*));
     _ = search.step(.{ .key = .refresh });
     const indexing = search.step(.take_work).work.?;
-    _ = search.step(.{ .page = .{ .work = indexing, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    _ = search.step(.{ .answered = .{ .work = indexing, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
     try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 1), lineOfReference(&state, "aaaaaa".*));
     const notice = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
@@ -12942,7 +12614,7 @@ test "overview search renders result lines and search control" {
     try std.testing.expect((try styleOf(second.segments, "matching excerpt")).colour == .ink);
     _ = search.step(.{ .key = .refresh });
     const empty = search.step(.take_work).work.?;
-    _ = search.step(.{ .page = .{ .work = empty, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .answered = .{ .work = empty, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } });
     const empty_line = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
     try std.testing.expect((try styleOf(empty_line.segments, "No matching sessions")).colour == .quiet);
 }
@@ -13007,7 +12679,6 @@ test "the overview remembers at most 4,096 chats it no longer holds, forgetting 
         try std.testing.expect(state.seen.items.len <= max_seen);
     }
     try std.testing.expectEqual(@as(usize, max_seen), state.seen.items.len);
-    // The chats held now and the batches listed most recently are remembered; the first are not.
     try std.testing.expect(state.entryOf(refs[batches - 1][0]) != null);
     try std.testing.expect(state.entryOf(refs[2][batch - 1]) != null);
     try std.testing.expect(state.entryOf(refs[0][0]) == null and state.entryOf(refs[1][batch - 1]) == null);
@@ -13035,7 +12706,6 @@ test "the remembered chats never outgrow their storage, even while the terminal 
     var unsettled: usize = 0;
     for (state.seen.items) |*entry| unsettled += @intFromBool(!entry.settled());
     try std.testing.expectEqual(unsettled, state.unsettled);
-    // The oldest owed clears left; the chats held now are all remembered.
     try std.testing.expect(state.entryOf(refs[1][0]) == null);
     for (refs[batches - 1]) |ref| try std.testing.expect(state.entryOf(ref) != null);
 }
@@ -13051,7 +12721,6 @@ test "a chat whose status is still on the terminal is remembered until the termi
     };
     var state = try opened(&.{});
     defer testRelease(&state);
-    // The terminal shows each status but never takes a clear.
     for (0..batches) |b| {
         for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .finished = ago(10 + i) }, .{});
         state.now_ms += 1000;
@@ -13059,7 +12728,6 @@ test "a chat whose status is still on the terminal is remembered until the termi
         var owed = state.unsettledStatuses();
         while (owed.next()) |record| if (record.status != null) state.statusTaken(record.taken());
     }
-    // Chats whose statuses are still shown stay, so the list is over until the terminal clears them.
     const shown = state.entryOf(refs[1][0]).?;
     try std.testing.expect(shown.status == null and shown.delivered != .none);
     try std.testing.expect(state.seen.items.len > max_seen);
@@ -13085,7 +12753,6 @@ test "past the cap even chats at work leave, oldest first, but never the open on
     for (state.rows.items) |*row| active += @intFromBool(row.active());
     try std.testing.expectEqual(@as(usize, max_rows), active);
     try std.testing.expect(state.older);
-    // The finished chat leaves before any at work, then the oldest at work, never the open one.
     try std.testing.expect(state.find(refs[0]) == null);
     try std.testing.expect(state.find(refs[total - 1]) != null);
     for (total - 4..total - 1) |dropped| try std.testing.expect(state.find(refs[dropped]) == null);
@@ -13111,7 +12778,6 @@ test "past the cap of chats at work, the band scrolled to stays held, and the op
     try std.testing.expect(state.band == .below);
     if (!hasEffect(down, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     _ = try respond(&state, .full, testToken(4), rows);
-    // The oldest chats at work are held now, the newest leave, except the open one.
     try std.testing.expect(state.find(refs[total - 1]) != null);
     try std.testing.expect(state.find(refs[0]) == null and state.find(refs[6]) == null);
     try std.testing.expect(state.find(refs[5]) != null);
@@ -13157,8 +12823,6 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     try std.testing.expect(state.find(refs[0]) == null);
     try std.testing.expect(state.newer and !state.older);
 
-    // A changes-only read: a held chat that finished just now ranks above the edge and leaves the
-    // band; one that started working is kept where it is.
     const finished = total - 2;
     const working = total - 3;
     try std.testing.expect(state.find(refs[finished]) != null and state.find(refs[working]) != null);
@@ -13174,12 +12838,10 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     try std.testing.expect(state.band == .above);
     if (!hasEffect(up, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     _ = try respond(&state, .full, testToken(50), rows);
-    // The 1,024 chats nearest above the edge: the newest one is still beyond them.
     try std.testing.expect(state.find(refs[1]) != null);
     try std.testing.expect(state.find(refs[0]) == null);
     try std.testing.expect(state.newer and state.older);
 
-    // Paging up again reaches the head: fewer than 1,024 chats rank above the edge.
     var token: u64 = 60;
     while (state.band != .head and token < 64) : (token += 1) {
         if (state.walk.phase == .idle) {
@@ -13213,14 +12875,11 @@ test "a later Turn's finish the open chat read first is still a done record when
     var state = try opened(&.{session(&ref, .{ .finished = ago(0) }, .{ .label = "Lane", .turn = 1 })});
     defer testRelease(&state);
     var records: [8]StatusRecord = undefined;
-    // A finish the first listing already shows is old news: no record.
     try expectRecords(&.{}, sentRecords(&state, &records));
-    // The chat is open, and its conversation reads Turn 2's finish before any listing does: no record yet.
     _ = try step(&state, .{ .conversation = ref });
     _ = sentRecords(&state, &records);
     _ = try step(&state, .{ .observed = .{ .reference = ref, .read_version = testToken(2), .work = fixtureWork(.{ .state = .{ .finished = ago(0) }, .turn = 2, .operation = 2 }), .opening = false } });
     try expectRecords(&.{}, sentRecords(&state, &records));
-    // The next listing shows that finish: it is a done record.
     _ = try refresh(&state, .changed, testToken(3), &.{session(&ref, .{ .finished = ago(0) }, .{ .label = "Lane", .turn = 2 })});
     try expectRecords(&.{.{ .reference = ref, .name = "Lane", .status = .done }}, sentRecords(&state, &records));
 }
@@ -13277,7 +12936,6 @@ test "SUI-138 Archived membership follows whichever Host read is newer, the wind
             return session(ref, .{ .stopped = .{ .since = test_now_s - 60, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = seq });
         }
     }.of;
-    // The window read after the walk's page saw the chat active: the chat stays archived.
     {
         const target = "b4n8wd".*;
         var state = try opened(&.{session(&target, .{ .approval = ago(1800) }, .{ .turn = 7, .first_action = 42 })});
@@ -13294,7 +12952,6 @@ test "SUI-138 Archived membership follows whichever Host read is newer, the wind
         try std.testing.expectEqual(@as(?u64, 42), row.archive_seq);
         try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
     }
-    // The walk read the chat restored after the window saw it archived: the chat is active again.
     {
         const target = "z00000".*;
         const other = "x00000".*;

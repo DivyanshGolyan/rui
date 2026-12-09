@@ -1,17 +1,3 @@
-/**
- * The `pi-durable-storage@1` spoke: it reads a pi-durable conversation through `Storage`'s own
- * methods, translates it to `transcript/1` items (`transcript.ts`), and lands them in a Session
- * over the Host's import doors (`src/server_import.zig`), so Drift's existing chats arrive in Rui
- * without anyone copying them by hand (#2082).
- *
- * One conversation is one Session, found by the same idempotency key every run and bound to the
- * same source, so a run that stopped resumes in the Session its items already landed in and lands
- * only what is missing. `importAll` is the eager entry point and
- * `npx ruicode-pi-durable-import` (`cli.ts`) is that entry point from a shell. The lazy path,
- * `ruiStorage({ legacy })`, belongs to the `ruicode/pi-durable` compat package, which this
- * repository does not hold yet; `importConversation` is the call it will make on first open.
- */
-
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
@@ -21,7 +7,6 @@ import type { SessionCreate } from "../sessions.ts";
 import { PI_DURABLE_SYSTEM, PI_DURABLE_TARGET, type PiCursor, type PiStorage } from "./storage.ts";
 import { addSkipped, noneSkipped, PiTranslator, type PiSkipped } from "./transcript.ts";
 
-/** Entries or conversations one `Storage` scan asks for. */
 const PAGE = 256;
 
 /** What this spoke needs of a Host: a Session by idempotency key, and the import driver over the
@@ -108,8 +93,6 @@ export interface PiRead {
 	readonly skipped: PiSkipped;
 }
 
-/** The answer `piDurableVersion` found: an installed package's version does not change under a
- * running process, so the manifest is resolved and read once. */
 let installedVersion: string | undefined;
 
 /**
@@ -127,12 +110,10 @@ function readInstalledVersion(): string {
 		const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version?: unknown };
 		if (typeof version === "string" && version.length !== 0) return `pi-durable-${version}`;
 	} catch {
-		// Not installed, or a manifest without a version: the targeted release is what was read.
 	}
 	return `pi-durable-${PI_DURABLE_TARGET}`;
 }
 
-/** The foreign conversation one Session is bound to. */
 function sourceOf(namespace: string, conversationId: number, version: string): ImportSource {
 	return { system: PI_DURABLE_SYSTEM, version, id: `${namespace}/${conversationId}` };
 }
@@ -196,8 +177,6 @@ export async function importConversation(
 	const { namespace, signal } = options;
 	const key = sessionKeyOf(namespace, conversationId);
 	const session = await host.sessions.create(options.session, { idempotencyKey: key }).catch((error: unknown) => {
-		// The key is how every run finds the same Session, so a changed spec cannot be answered
-		// here: say which spec the Host is holding the key against.
 		if (error instanceof RuiRequestError && error.code === "idempotency_key_conflict") {
 			throw new RuiRequestError(error.type, error.code, `The Session of pi-durable conversation ${conversationId} (${key}) was created with another spec: pass the spec its import began with. [${error.code}]`);
 		}
@@ -225,15 +204,14 @@ export async function importConversation(
  * stands. An abandoned run (`options.signal`) rejects instead, because its caller asked it to stop.
  */
 export async function importAll(host: PiImportHost, storage: PiStorage, options: PiImportOptions): Promise<PiImportAll> {
-	// One version for the whole run, so an upgrade underway cannot split one conversation's import.
-	const version = options.version ?? piDurableVersion();
-	const run: PiImportOptions = { ...options, version };
+	const runVersion = options.version ?? piDurableVersion();
+	const pinned: PiImportOptions = { ...options, version: runVersion };
 	const conversations: PiConversationImport[] = [];
 	const failed: { conversationId: number; error: unknown }[] = [];
 	const skipped = noneSkipped();
-	for await (const conversationId of listConversations(storage, run)) {
+	for await (const conversationId of listConversations(storage, pinned)) {
 		try {
-			const imported = await importConversation(host, storage, conversationId, run);
+			const imported = await importConversation(host, storage, conversationId, pinned);
 			if (imported === undefined) throw new Error(`pi-durable conversation ${conversationId} is gone from the storage this run scanned`);
 			conversations.push(imported);
 			addSkipped(skipped, imported.skipped);

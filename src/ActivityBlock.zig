@@ -18,16 +18,12 @@ pub const Styles = struct {
     quiet: vaxis.Style = .{ .dim = true },
     attention: vaxis.Style = .{},
     failure: vaxis.Style = .{},
-    /// How the feed draws a User-message band, which a Message the model has not read yet shares with its text faint (SGR 2).
     colour: bool = false,
     colours: ConversationViewport.Colours = .{},
 };
 
-/// A waiting Message draws as the User band it becomes once the model reads it, faded: a ground row, then a tinted row above and below its line.
-/// Where the tail has no room for that, the bubble is its one tinted line.
 const bubble_rows = 4;
 
-/// A click on the tail call's row names its operation; the owner decides with `activity_group.OpenGroup.clicked` whether that group is open.
 pub const Handler = struct {
     userdata: *anyopaque,
     on_group: *const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void,
@@ -45,7 +41,6 @@ pub const View = struct {
     on_group: ?Handler = null,
 };
 
-/// The call rows the last draw showed at the top of the block, and the operation a click on them names.
 const CallHit = struct { rows: usize, operation: u64 };
 
 view: View = .{},
@@ -87,9 +82,6 @@ fn clockCall(self: *const Self) ?usize {
     return null;
 }
 
-/// The tail's one row while calls run: the newest call shown that still runs. While the work line names a running call
-/// (the model waits on its tools) that call stands in when none shown still runs; any other work line (thinking, retrying)
-/// takes the row itself, since calls running then are background ones. With no work at all the newest call shown is the row.
 fn tailCall(self: *const Self) ?usize {
     if (self.view.work) |work| {
         if (work.call == null) return null;
@@ -108,12 +100,9 @@ fn newestRunning(self: *const Self) ?usize {
     return null;
 }
 
-/// The rows the tail call's batch group shows at the top of the block: the members from rank `from` (ascending by ordinal,
-/// ranked among the group's members shown) for `rows` rows. The tail call's rank is always inside that window.
 const Group = struct { from: usize = 0, rows: usize = 0 };
 
 const Plan = struct {
-    /// The tail's call when it is a call (`tailCall`); otherwise the work line is the row.
     call: ?usize,
     group: Group = .{},
     work_row: bool,
@@ -165,9 +154,6 @@ fn noteRows(self: *const Self, width: usize) ?usize {
     return count;
 }
 
-/// The tail call's group at `call`, given `room` rows above the bubbles. Closed, the group is the call alone. Open, it is
-/// every shown call of the same operation, the newest `room` of them; when the tail call is older than that window the
-/// window starts at the tail call instead, so the tail's row always shows.
 fn callGroup(self: *const Self, call: usize, room: usize) Group {
     const operation = self.view.live.entries[call].operation;
     var members: usize = 0;
@@ -186,8 +172,6 @@ fn plan(self: *const Self, height: usize, width: usize) Plan {
     const call = self.tailCall();
     var result: Plan = .{ .call = call, .work_row = self.view.work != null and call == null, .queued = self.view.queued != null, .local_queued = self.view.local_queued != null, .queued_note_rows = 0 };
     const note_rows = if (result.queued or result.local_queued) self.noteRows(width) orelse 0 else 0;
-    // The tail row (a call's group or the work line) and the bubbles come first; the open group takes what is left of the
-    // height above the bubbles, and the recovery note gets only what the group leaves.
     const tail = @as(usize, @intFromBool(call != null or result.work_row));
     if (tail + result.bubbles() + note_rows > height) result.bubble_height = 1;
     if (call) |index| result.group = self.callGroup(index, height -| result.bubbles());
@@ -217,7 +201,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const clock = try ctx.arena.create([work_line.max_clock_bytes]u8);
 
     if (kept.call) |call| {
-        // The group's members in ascending order from the top of the block; the tail call carries the work line's clock.
         const operation = self.view.live.entries[call].operation;
         var rank: usize = 0;
         for (0..self.view.live.count) |at| {
@@ -282,10 +265,8 @@ fn drawBubble(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, w
     const room = ConversationViewport.box(width, ConversationViewport.bubble_text_width).text.width;
     const buffer = try ctx.arena.create([queued_line.bubble_capacity]u8);
     const text = queued_line.bubbleText(buffer, waiting.line, waiting.count, room, self.view.method);
-    // The band is the feed's own User-message band, drawn by its owner with faint text; a one-row bubble shows only the band's text row.
     const document = try ctx.arena.create(BubbleDocument);
     document.* = .{ .width_method = self.view.method };
-    // The line is plain and fits the fixed document, so nothing should refuse it; a refusal draws no bubble rather than a broken one.
     fill(document, text) catch return;
     const band_top = top + @as(i32, if (height == 1) 0 else 1);
     const band_rows: i32 = @intCast(@min(height, 3));
@@ -340,13 +321,10 @@ fn style(self: *const Self, value: session_view.Style) vaxis.Style {
     };
 }
 
-/// A faded bubble of `height` rows from `top`: a ground row, then the feed's User-message band hugging `text` at the feed column's right edge,
-/// its cells reversed (these tests draw without colour) and faint, `text` on its middle row; one row is the text row alone.
 fn expectBubble(surface: vxfw.Surface, top: u16, height: usize, text: []const u8) !void {
     try expectBubbleIn(surface, top, height, text, .unicode);
 }
 
-/// `expectBubble` measured by `method`, the width method the bubble was drawn with.
 fn expectBubbleIn(surface: vxfw.Surface, top: u16, height: usize, text: []const u8, method: vaxis.gwidth.Method) !void {
     const width = surface.size.width;
     const geometry = ConversationViewport.box(width, @intCast(session_line.cells(text, method)));
@@ -408,26 +386,21 @@ fn runningCallDomain() !void {
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 20 }, .cell_size = .{} };
     const drawn = try block.widget().draw(ctx);
-    // The model waits on its tools: the tail is one row, the newest call still running, timed by the work line's clock; no count.
     try std.testing.expectEqual(@as(u16, 1), drawn.size.height);
     try std.testing.expectEqualStrings("◝ Run zig build test-store · 42s", try rowText(drawn, 0));
     try std.testing.expectEqual(@as(usize, 0), drawn.children.len);
-    // Once that call finishes, the row is the newest call still running, with the line's call colours and a quiet clock.
     block.view.live.entries[2] = entry(7, 3, "Run zig build test-store", .succeeded);
     const older = try block.widget().draw(ctx);
     try std.testing.expectEqualStrings("◝ Run zig build test · 42s", try rowText(older, 0));
     try std.testing.expectEqual(vaxis.Color{ .index = 4 }, older.readCell(0, 0).style.fg);
     try std.testing.expectEqual(vaxis.Color{ .index = 4 }, older.readCell(2, 0).style.fg);
     try std.testing.expectEqual(vaxis.Color{ .index = 8 }, older.readCell(21, 0).style.fg);
-    // With none running the named call stands in.
     block.view.live.entries[1] = entry(7, 2, "Run zig build test", .succeeded);
     try std.testing.expectEqualStrings("✓ Run zig build test · 42s", try rowText(try block.widget().draw(ctx), 0));
     block.view.live.entries[1] = entry(7, 2, "Run zig build test", .unresolved);
-    // Without work the row is the newest call running, with no clock.
     const clocked = block.view.work;
     block.view.work = null;
     try std.testing.expectEqualStrings("◝ Run zig build test", try rowText(try block.widget().draw(ctx), 0));
-    // Thinking while calls run: those run in the background, so the work line is the row.
     block.view.work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 9 } };
     try std.testing.expectEqualStrings("◝ Thinking · 9s", try rowText(try block.widget().draw(ctx), 0));
     block.view.work = clocked;
@@ -454,7 +427,6 @@ fn runningCallDomain() !void {
     const waiting = try block.widget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 5), waiting.size.height);
     try std.testing.expectEqualStrings("◝ Thinking · 12s", try rowText(waiting, 0));
-    // Hand-computed: the block is the 80-cell feed column, so the 29-cell line's 33-cell band ends on its right edge, starting at 47, and its text starts at 49.
     try std.testing.expectEqualStrings("", try rowText(waiting, 1));
     try std.testing.expectEqual(@as(usize, 49), std.mem.indexOfNone(u8, try rowText(waiting, 3), " ").?);
     try expectBubble(waiting, 1, bubble_rows, "also update docs/using-rui.md");
@@ -485,23 +457,19 @@ fn narrowTailDomain() !void {
             return owner.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
         }
     };
-    // At 30 cells the call is cut to fit before its clock.
     const narrow = try at.draw(&block, arena.allocator(), 30, 20);
     try std.testing.expectEqualStrings("◝ Run the whole store… · 1m 1s", try rowText(narrow, 0));
     try std.testing.expectEqual(@as(usize, 0), narrow.children.len);
     try expectBubble(narrow, 1, bubble_rows, "3 · and then summarize");
-    // Two rows: the call keeps its row and the bubble shrinks to its line.
     const short = try at.draw(&block, arena.allocator(), 30, 2);
     try std.testing.expectEqual(@as(u16, 2), short.size.height);
     try std.testing.expectEqualStrings(try rowText(narrow, 0), try rowText(short, 0));
     try expectBubble(short, 1, 1, "3 · and then summarize");
-    // One row goes to the bubble, and the work line keeps the clock the call row would have carried.
     const one = try at.draw(&block, arena.allocator(), 30, 1);
     try std.testing.expectEqual(@as(u16, 1), one.size.height);
     try expectBubble(one, 0, 1, "3 · and then summarize");
     const work = block.view.work;
     block.view.work = null;
-    // Without a clock the row is the newest call shown, cut to the width.
     const newest = try at.draw(&block, arena.allocator(), 20, 3);
     try std.testing.expectEqualStrings("◝ Run the whole sto…", try rowText(newest, 0));
     block.view.live.total = 30;
@@ -525,7 +493,6 @@ fn queuedRecoveryDomain() !void {
     for ([_]u16{ 2, 3, 5, 6 }) |height| {
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = height }, .cell_size = .{} };
         const frame = try block.widget().draw(ctx);
-        // The recovery note outranks the bubble's tinted rows: the bubble keeps them only when the note fits too.
         const bubble: usize = if (height >= 6) bubble_rows else 1;
         try std.testing.expect(std.mem.indexOf(u8, try rowText(frame, 0), "Thinking") != null);
         try expectBubble(frame, 1, bubble, "original");
@@ -577,8 +544,6 @@ fn separateQueueDomain() !void {
     try std.testing.expect(!block.noteVisible());
 }
 
-/// The bubble is measured, escaped and drawn under the session's one width method, so its band hugs the text it shows under either method,
-/// including a joined emoji one method draws as a single cluster and the other spells out, and a cluster too large for any cell.
 fn wideClusterDomain() !void {
     const cases = .{
         .{ "ok 🧑‍🧑‍🧑‍🧑‍🧑", .unicode, "ok 🧑‍🧑‍🧑‍🧑‍🧑" },
@@ -599,9 +564,6 @@ fn wideClusterDomain() !void {
     }
 }
 
-/// Every tail the Session can show, at every height: the tail is one row (the newest running call while the model waits on
-/// tools, else the work line, else the newest call), the plan never outgrows a height that holds its required rows, and the
-/// recovery note takes only what is left.
 fn tailPriorityDomain() !void {
     var block: Self = .{};
     block.view.live.entries[0] = entry(7, 1, "Read src/overview_view.zig", .succeeded);
@@ -620,7 +582,6 @@ fn tailPriorityDomain() !void {
                 const kept = block.plan(height, 46);
                 const tail = @as(usize, @intFromBool(kept.call != null)) + @intFromBool(kept.work_row);
                 try std.testing.expectEqual(@as(usize, @intFromBool(working or calls != .none)), tail);
-                // Waiting on tools, the row is the newest running call; thinking with calls running, the work line; idle, the newest call.
                 if (calls == .clocked) try std.testing.expectEqual(@as(?usize, 1), kept.call);
                 if (working and calls != .clocked) try std.testing.expect(kept.work_row);
                 if (!working and calls != .none) try std.testing.expectEqual(@as(?usize, 1), kept.call);
@@ -632,10 +593,6 @@ fn tailPriorityDomain() !void {
     };
 }
 
-/// The tail call's batch group, for every open state, group size, running member and height, with and without a bubble and
-/// the recovery note, read only from the drawn rows and from clicks. Closed, the tail call alone shows. Open, the group shows
-/// its newest members that fit, ascending from the top, always including the tail call, and fills the block unless every
-/// member shows. A click on a shown call row names the group's operation; a click below them names nothing.
 fn groupDomain() !void {
     const names = [_][]const u8{ "Read call one", "Read call two", "Read call three", "Read call four", "Read call five" };
     const waiting: queued_line.Waiting = .{ .line = "and then summarize", .count = 1 };
@@ -647,13 +604,11 @@ fn groupDomain() !void {
         }
     };
     for ([_]bool{ false, true }) |open| for (1..names.len + 1) |members| for (0..members + 1) |running| for (1..9) |height| for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |noted| {
-        // Only heights that hold the tail call and a whole bubble; shorter frames are tailPriorityDomain's.
         if (height < 1 + @as(usize, if (queued) bubble_rows else 0)) continue;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var clicks: Clicks = .{};
         var block: Self = .{ .view = .{ .open_group = .{ .operation = if (open) 7 else null }, .on_group = .{ .userdata = &clicks, .on_group = Clicks.group } } };
-        // One call of another operation leads, so the group is picked by operation and not by position.
         block.view.live.entries[0] = entry(9, 1, "Grep other", .succeeded);
         for (0..members) |member| {
             const code: @import("protocol.zig").ToolPresentation.Code = if (member == running) .unresolved else .succeeded;
@@ -663,16 +618,13 @@ fn groupDomain() !void {
         block.view.live.total = members + 1;
         block.view.queued = if (queued) waiting else null;
         block.view.queued_note = if (noted) .quiet("Rejected · /discard") else null;
-        // The tail is the running member; with none running it is the newest call.
         const tail = if (running < members) running else members - 1;
         const drawn = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = @intCast(height) }, .cell_size = .{} });
         try std.testing.expect(drawn.size.height <= height);
-        // The call rows are the leading rows that read as a member of the group.
         var shown: usize = 0;
         var first: ?usize = null;
         while (shown < drawn.size.height) : (shown += 1) {
             const text = try rowText(drawn, @intCast(shown));
-            // A member's row reads its mark (running or done) and its name, nothing else.
             const member = for (names[0..members], 0..) |name, at| {
                 var want: [64]u8 = undefined;
                 if (std.mem.eql(u8, text, try std.fmt.bufPrint(&want, "{s} {s}", .{ if (at == running) "◝" else "✓", name }))) break at;
@@ -687,7 +639,6 @@ fn groupDomain() !void {
             try std.testing.expectEqual(@as(usize, 1), shown);
         } else {
             try std.testing.expect(shown == members or drawn.size.height == height);
-            // The newest members that fit, still holding the tail.
             try std.testing.expectEqual(@min(members - shown, tail), from);
         }
         for (0..drawn.size.height) |row| {

@@ -22,7 +22,6 @@ pub const Scratch = struct {
 
 pub const Streams = struct {
     context: *anyopaque,
-    /// Null when the head is accepted, else the cause that ends the stream.
     head: *const fn (context: *anyopaque, record: *Record, head: http.Head) ?policy.Cause,
     deliver: *const fn (context: *anyopaque, record: *Record, iovecs: []std.posix.iovec_const, total: usize) ?policy.Cause,
     retireBody: *const fn (context: *anyopaque, record: *Record) void,
@@ -31,12 +30,10 @@ pub const Streams = struct {
 
 pub const Outcome = enum { drained, capped };
 
-/// What one session `receive`, `send` or `detach` observed, for Connection to apply.
 pub const Report = struct {
     outcome: Outcome = .drained,
     failure: ?policy.Cause = null,
     learned: ?policy.Learned = null,
-    /// Take no new streams on this connection.
     drain: bool = false,
 };
 

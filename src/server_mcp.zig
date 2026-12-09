@@ -36,7 +36,6 @@ pub const Active = struct {
     arena: std.heap.ArenaAllocator,
     running: ?Running = null,
     profile: @import("tool_record.zig").Profile = undefined,
-    /// The sign-in generation whose token the request carries, so a 401 reaches it.
     sign_in_generation: ?u64 = null,
 
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
@@ -45,7 +44,10 @@ pub const Active = struct {
     }
 
     fn destroy(self: *Active, results: tool_result.Results) void {
-        const closing = self.attempt.close();
+        self.release(results, self.attempt.close());
+    }
+
+    fn release(self: *Active, results: tool_result.Results, closing: action_attempt.Closing) void {
         if (self.running) |*running| running.deinit();
         self.freeLocal(results.allocator);
         closing.finish();
@@ -54,7 +56,6 @@ pub const Active = struct {
 
 pub const Calls = struct {
     entries: [capacity]?*Active = @splat(null),
-    /// Calls a server took as tasks; they no longer hold an entry.
     tasks: server_mcp_tasks.Tasks = .{},
 
     pub fn holdsToken(self: *const Calls, token: execution.CustodyToken) bool {
@@ -62,8 +63,6 @@ pub const Calls = struct {
         return false;
     }
 
-    /// Each held call's custody is attached to its Action and its token is held once;
-    /// returns how many custody records the calls account for.
     pub fn checkCustody(self: *const Calls, custody: *execution.CustodyPool) !usize {
         var count: usize = 0;
         for (self.entries, 0..) |entry, i| if (entry) |active| {
@@ -95,7 +94,6 @@ pub const Calls = struct {
 
     const Limits = struct { parts: action_attempt.Parts, timeout_ms: u64 };
 
-    /// The named server's own timeout and background threshold; an unknown server keeps the Host's.
     fn callLimits(parts: action_attempt.Parts, servers: Servers, name: []const u8) Limits {
         const server = servers.find(name) orelse return .{ .parts = parts, .timeout_ms = server_settings.default_timeout_ms };
         var own = parts;
@@ -167,14 +165,17 @@ pub const Calls = struct {
                 .waiting => {},
                 .progress => progress = true,
                 .ended => |ended| {
-                    switch (ended) {
-                        .answer => |answer| {
+                    const handed: ?action_attempt.Closing = switch (ended) {
+                        .answer => |answer| handed: {
                             reportRefusal(servers, active, answer);
-                            finishAnswer(self, results, active, answer);
+                            break :handed finishAnswer(self, results, active, answer);
                         },
-                        .stopped => |sent| settleStop(active, sent),
-                    }
-                    active.destroy(results);
+                        .stopped => |sent| handed: {
+                            settleStop(active, sent);
+                            break :handed null;
+                        },
+                    };
+                    active.release(results, handed orelse active.attempt.close());
                     entry.* = null;
                     progress = true;
                 },
@@ -192,10 +193,6 @@ pub const Calls = struct {
     }
 };
 
-/// A call's answer: a task the server started is handed to it and polled; any other
-/// answer, or a task the server already cancelled, settles through the result route.
-/// A 401 to a request that carried a sign-in's token tells the sign-in, so the
-/// next request refreshes or asks the person to sign in again.
 fn reportRefusal(servers: Servers, active: *const Active, answer: @import("mcp/result_text.zig").Ended) void {
     const generation = active.sign_in_generation orelse return;
     const outcome = if (answer.ended == .outcome) answer.ended.outcome else return;
@@ -206,33 +203,39 @@ fn reportRefusal(servers: Servers, active: *const Active, answer: @import("mcp/r
     signed.refused(generation, .unauthorized);
 }
 
-fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: @import("mcp/result_text.zig").Ended) void {
-    const outcome = if (answer.ended == .outcome) answer.ended.outcome else return complete(results, &active.attempt, active.profile, answer);
-    const task = if (outcome == .task) outcome.task else return complete(results, &active.attempt, active.profile, answer);
+fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: result_text.Ended) ?action_attempt.Closing {
+    const task = runningTask(answer) orelse {
+        complete(results, &active.attempt, active.profile, answer);
+        return null;
+    };
     const handed: server_mcp_tasks.Handed = .{ .binding = active.attempt.binding, .server = answer.server_name, .task = task };
-    switch (task.status) {
-        .working => {},
-        .input_required => {
-            settle(active, .indeterminate, @import("mcp_action_text.zig").task_question);
-            calls.tasks.cancel(results, handed);
-            return;
-        },
-        .completed, .failed, .cancelled => return complete(results, &active.attempt, active.profile, answer),
+    if (task.status == .input_required) {
+        settle(active, .indeterminate, @import("mcp_action_text.zig").task_question);
+        calls.tasks.cancel(results, handed);
+        return null;
     }
-    active.attempt.handToServer(.{ .server = answer.server_name, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms }) catch |err| switch (err) {
-        error.SupersededByControl => {
-            settleStop(active, true);
-            calls.tasks.cancel(results, handed);
-            return;
-        },
-        // A handle the Store cannot keep is a task Rui cannot follow.
-        error.InvalidActionTask => return complete(results, &active.attempt, active.profile, answer),
-        else => {
-            _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP task hand-off", .fault = .{ .store = err } } });
-            return;
-        },
+    const closing = active.attempt.handToServer(.{ .server = answer.server_name, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms }) catch |err| {
+        switch (err) {
+            error.SupersededByControl => {
+                settleStop(active, true);
+                calls.tasks.cancel(results, handed);
+            },
+            error.InvalidActionTask => complete(results, &active.attempt, active.profile, answer),
+            else => _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP task hand-off", .fault = .{ .store = err } } }),
+        }
+        return null;
     };
     calls.tasks.adopt(results, handed);
+    return closing;
+}
+
+fn runningTask(answer: result_text.Ended) ?@import("mcp/reply.zig").Task {
+    const outcome = if (answer.ended == .outcome) answer.ended.outcome else return null;
+    const task = if (outcome == .task) outcome.task else return null;
+    return switch (task.status) {
+        .working, .input_required => task,
+        .completed, .failed, .cancelled => null,
+    };
 }
 
 fn settle(active: *Active, code: store.ActionResolutionCode, text: []const u8) void {
@@ -454,8 +457,6 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
     }
 }
 
-/// Runs one call of `docs__fetch_page` against a local server that answers
-/// `reply`, and returns what the server received.
 fn runDocsCall(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn, sent: []u8) ![]const u8 {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
@@ -552,7 +553,6 @@ test "an MCP call carries the sign-in's token, and a 401 to it leaves the next c
     var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try signed.state.init(try std.fmt.bufPrint(&directory, "{s}/mcp", .{root[0..root_len]}), "https://mcp.example.test/mcp");
     defer signed.state.deinit();
-    // A sign-in with no refresh token: a refusal leaves only a new sign-in.
     var record: auth_record.Record = .{ .generation = 0 };
     try record.resource.set("https://mcp.example.test/mcp");
     try record.issuer.set("https://auth.example.test");

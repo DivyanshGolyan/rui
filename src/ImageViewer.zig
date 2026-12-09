@@ -1,6 +1,3 @@
-//! One held image shown big: the screen cleared to page ground and the image fitted by its shape in the middle of the
-//! lit dialog box, which says on its top edge which image this is and on its bottom edge the keys it takes. A terminal
-//! cannot draw over an image, so nothing else shares its cells.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -9,11 +6,9 @@ const Dialog = @import("Dialog.zig");
 const tile_layout = @import("tile_layout.zig");
 const Self = @This();
 
-/// Which keys the viewer takes: a draft image's move, remove and close, or a sent message's image, which only closes.
 pub const Keys = enum { draft, history };
 
 pub const Props = struct {
-    /// The shown image as the terminal holds it; null when the terminal has none for it, so its label stands in.
     image: ?vaxis.Image,
     at: usize,
     count: usize,
@@ -22,12 +17,10 @@ pub const Props = struct {
 };
 
 props: Props = .{ .image = null, .at = 0, .count = 1, .caps = .{} },
-/// The box the viewer keeps while one image stays shown.
 hold: Dialog.Hold = .{},
 
 pub fn present(self: *Self, props: Props) void {
     std.debug.assert(props.at < props.count);
-    // Another image is another page: its box is measured afresh.
     const same = props.at == self.props.at and (if (props.image) |shown| if (self.props.image) |had| shown.id == had.id else false else self.props.image == null);
     if (!same) self.hold = .{};
     self.props = props;
@@ -57,7 +50,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const label = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{self.props.at + 1});
     const image = if (self.props.image != null and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and room.width != 0 and room.height != 0) self.props.image.? else null;
     const shown: vxfw.Size = if (image) |picture| tile_layout.fitted(picture.width, picture.height, ctx.cell_size, room) else .{ .width = @intCast(@min(label.len, room.width)), .height = @min(1, room.height) };
-    // The box wraps what it shows, widened only so its edges keep the title and keys whole.
     const edges = @max(ctx.stringWidth(title) + 2, ctx.stringWidth(leave));
     const content = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = @intCast(@min(room.width, @max(shown.width, edges))), .height = shown.height });
     @memset(content.buffer, .{ .style = look.ground });
@@ -82,12 +74,8 @@ test "the viewer clears the screen and fits the shown image by its shape in the 
     const Case = struct { size: vxfw.Size, image: vaxis.Image, at: vxfw.RelativePoint, fit: vxfw.Size };
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const cases = [_]Case{
-        // 140x40 framed: the content is 134x36 cells (1340x720 px) at row 2, column 3; 1920x1080 is height-bound at 36
-        // rows and 128 columns, centred 3 columns in.
         .{ .size = .{ .width = 140, .height = 40 }, .image = .init(3, 1920, 1080), .at = .{ .row = 2, .col = 3 + 3 }, .fit = .{ .width = 128, .height = 36 } },
-        // A tall image is height-bound too, and narrow: 18 columns, centred 58 columns in.
         .{ .size = .{ .width = 140, .height = 40 }, .image = .init(4, 100, 400), .at = .{ .row = 2, .col = 3 + 58 }, .fit = .{ .width = 18, .height = 36 } },
-        // Too small to frame: the image takes the whole screen's room.
         .{ .size = .{ .width = 30, .height = 8 }, .image = .init(5, 300, 160), .at = .{ .row = 0, .col = 0 }, .fit = .{ .width = 30, .height = 8 } },
     };
     for (cases) |case| {

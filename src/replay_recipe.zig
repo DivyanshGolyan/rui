@@ -3,7 +3,6 @@ const replay_binding = @import("replay_binding.zig");
 
 pub const Writer = @import("turn_policy.zig").Writer;
 
-/// The output item that carries a base, which decides when it replays.
 fn baseItem(writer: Writer) replay_binding.Kind {
     return switch (writer) {
         .provider => .compaction,
@@ -17,7 +16,6 @@ pub const Base = struct {
     binding: replay_binding.Binding,
     writer: Writer,
 
-    /// Whether a base its `writer` wrote at `producer` replays into `request`: a Host summary replays on any binding.
     pub fn replays(writer: Writer, producer: replay_binding.Binding, request: replay_binding.Binding) bool {
         return replay_binding.decide(baseItem(writer), producer, request, .selected_base) != .omit;
     }

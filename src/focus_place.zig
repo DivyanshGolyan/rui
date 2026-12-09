@@ -1,5 +1,3 @@
-//! Where a drawn widget landed on the screen: measured geometry the terminal host keeps beside its
-//! focus order, so a click can name the control under it.
 const vxfw = @import("vaxis").vxfw;
 
 pub const Rect = struct {
@@ -12,14 +10,11 @@ pub const Rect = struct {
         return row >= self.row and row < self.row + self.height and col >= self.col and col < self.col + self.width;
     }
 
-    /// Reading order, which Tab follows through drawn controls: the higher one first, then the one further left.
     pub fn before(self: Rect, other: Rect) bool {
         return self.row < other.row or (self.row == other.row and self.col < other.col);
     }
 };
 
-/// The visible part of `target` in the drawn `surface`, clipped by every ancestor; null when it is
-/// not drawn or wholly clipped.
 pub fn find(surface: vxfw.Surface, target: vxfw.Widget) ?Rect {
     return clipped(surface, target, 0, 0, .{ .row = 0, .col = 0, .width = surface.size.width, .height = surface.size.height });
 }

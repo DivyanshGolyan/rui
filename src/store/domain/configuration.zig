@@ -326,10 +326,8 @@ pub const Applied = struct {
     output_schema_id: ?u64,
     instructions_updated: bool,
     changes: std.EnumSet(session_settings.SessionField) = .empty,
-    /// The configuration whose settings kept only on revisions this revision takes; null carries the prior revision's.
     beside: ?*const CurrentConfiguration = null,
 
-    /// The changed settings as `session_revision.changed_fields`: one bit per revision tag's ordinal.
     fn changedFields(applied: *const Applied) ?u64 {
         var fields: u64 = 0;
         var changed = applied.changes.iterator();
@@ -457,7 +455,6 @@ fn preferences(configuration: *const content_custody.Configuration) configuratio
 pub fn inheritParent(configuration: *const content_custody.Configuration, reads: *ConfigurationReads) !?configuration_admission.Rejection {
     if (!reads.inherits_parent) return null;
     if (!reads.parent_found.get()) return .unknown_session;
-    // An importing parent takes no input, so it can start no agent whose ending it would have to take.
     if (reads.inherited.importing) return .session_importing;
     if (reads.parent_checked) return if (reads.parent_failure) |failure| failure.code else null;
     if (modelRejection(&configuration.model)) |code| return code;
@@ -546,8 +543,6 @@ pub const ConfigurationReads = struct {
     }
 };
 
-/// Whether a Session compacts: the Host writes the summary when `host_compacts` (compaction_writer.hostCompacts,
-/// #1650), else the provider does when the pinned codec compacts.
 pub fn compactsWith(codec: provider_name.Codec, host_compacts: bool) bool {
     return host_compacts or codecs.compacts(codec);
 }
@@ -563,7 +558,6 @@ test "a Session compacts with its instructions on every codec, and without them 
     }
 }
 
-/// Whether this Session compacts at its head revision.
 pub fn compacts(current: *const CurrentConfiguration) bool {
     return compactsWith(current.codec, compaction_writer.hostCompacts(current.codec, current.compaction_instructions_id != null));
 }
@@ -1426,7 +1420,6 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
     switch (content_actions.metadata) {
         .preserve => {},
         .import_requested => next.metadata_id = @intCast(try content_domain.importSealed(a, io, configuration.metadata, &reads.metadata, faults)),
-        // An agent's child carries its parent's metadata unless it names its own or null (#1654).
         .clear => next.metadata_id = if (creating and reads.inherits_parent and configuration.metadata.state == .omitted) reads.inherited.metadata_id else null,
     }
     const app_set = if (reads.apps.declaration != null) reads.apps.set_id orelse 0 else reads.lane.set;

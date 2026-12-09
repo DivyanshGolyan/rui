@@ -113,7 +113,7 @@
     },
     {
       "name": "deleted-tool-result",
-      "note": "A tool result whose content row a database team deleted from the Store keeps its row; Ctrl-O opens it to a content unavailable line where the output would be",
+      "note": "A tool result whose content row a database team deleted from the Store keeps its row; a click opens it to a content unavailable line where the output would be",
       "open": "Deleted tool result witness",
       "cast": [
         {
@@ -133,9 +133,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "✓ Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "content unavailable"
@@ -175,7 +173,7 @@
       ],
       "steps": [
         {"wait": "2 steps"},
-        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
         {"wait": "Run local fixture"}
       ],
       "expect": ["▾ 2 steps", "✓ Open example.com/fixture", "› ✓ Run local fixture"],
@@ -202,7 +200,7 @@
       ],
       "steps": [
         {"wait": "2 steps"},
-        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
         {"wait": "Messaged Fixture sender"}
       ],
       "expect": ["▾ 2 steps", "← Received message from Fixture sender", "› → Messaged Fixture sender"],
@@ -3630,7 +3628,7 @@
         },
         {
           "mouse": {
-            "at": "3 steps",
+            "at": "✓ 3 steps",
             "do": "click"
           }
         },
@@ -3668,6 +3666,51 @@
       ]
     },
     {
+      "name": "click-selects-tool",
+      "note": "A click on a step's name selects it (time and copy mark show, the keys move to the feed) and leaves it closed; only its caret opens it.",
+      "open": "Fix retry deadline",
+      "needs": [
+        "start"
+      ],
+      "steps": [
+        {
+          "wait": "The project has a README"
+        },
+        {
+          "mouse": {
+            "at": "✓ 3 steps",
+            "do": "click"
+          }
+        },
+        {
+          "wait": "\u2713 List project files"
+        },
+        {
+          "mouse": {
+            "at": "Fail with an excerpt",
+            "do": "click"
+          }
+        },
+        {
+          "sleep": 1.0
+        }
+      ],
+      "expect": [
+        "\u25be 3 steps",
+        "\u00d7 Fail with an excerpt"
+      ],
+      "absent": [
+        "usage: example",
+        "Opening tool output"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "tool-open",
       "open": "Fix retry deadline",
       "needs": ["start"],
@@ -3677,7 +3720,7 @@
         },
         {
           "mouse": {
-            "at": "3 steps",
+            "at": "✓ 3 steps",
             "do": "click"
           }
         },
@@ -3685,9 +3728,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"
@@ -3721,7 +3762,7 @@
         "46x30",
         "140x40"
       ],
-      "note": "10a-tool-open: the group header is clicked open, then Ctrl-O selects the lowest tool; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+      "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
@@ -3744,7 +3785,7 @@
         },
         {
           "mouse": {
-            "at": "3 steps",
+            "at": "✓ 3 steps",
             "do": "click"
           }
         },
@@ -3752,9 +3793,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"
@@ -3788,7 +3827,7 @@
         },
         {
           "mouse": {
-            "at": "List project files",
+            "at": "› ✓ List project files",
             "do": "click"
           }
         },
@@ -4103,9 +4142,7 @@
           "wait": "more lines"
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "more lines", "do": "click"}
         },
         {
           "wait": "show less"
@@ -4147,9 +4184,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "✓ Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "more lines"
@@ -4191,9 +4226,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "✓ Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "more lines"
@@ -4245,9 +4278,7 @@
           "wait": "Printed three thousand numbered lines."
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "✓ Print three thousand lines", "do": "click"}
         },
         {
           "wait": "output line 0002"
@@ -4313,7 +4344,7 @@
         },
         {
           "mouse": {
-            "at": "3 steps",
+            "at": "✓ 3 steps",
             "do": "click"
           }
         },
@@ -4321,9 +4352,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"
@@ -4607,7 +4636,7 @@
       ],
       "steps": [
         {"wait": "Read an image"},
-        {"mouse": {"at": "Read an image", "do": "click"}},
+        {"mouse": {"at": "✓ Read an image", "do": "click"}},
         {"sleep": 1.5},
         {"gone": "Opening tool output"},
         {"sleep": 2}
@@ -5580,7 +5609,6 @@
         "ctrl\\+x[ ]+stop",
         "↑↓[ ]+earlier/later message",
         "⇧↑↓[ ]+scroll",
-        "ctrl\\+o[ ]+tool output",
         "ctrl\\+n[ ]+new chat",
         "ctrl\\+r[ ]+retry",
         "/[ ]+skills",
@@ -5603,7 +5631,6 @@
             "ctrl\\+x[ ]+stop",
             "↑↓[ ]+earlier/later message",
           "⇧↑↓[ ]+scroll",
-            "ctrl\\+o[ ]+tool output",
             "ctrl\\+n[ ]+new chat",
             "ctrl\\+r[ ]+retry",
             "/[ ]+skills",
@@ -6152,6 +6179,75 @@
       ],
       "expect": ["Schema migration", "Chat name"],
       "absent": ["What shall we work on?", "No matching sessions"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "search-lands-tool",
+      "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+      "open": "overview",
+      "needs": [
+        "start"
+      ],
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "wait": "Schema migration"
+        },
+        {
+          "mouse": {
+            "at": "⌕",
+            "do": "click"
+          }
+        },
+        {
+          "text": "excerpt"
+        },
+        {
+          "sleep": 1.5
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Fail with an excerpt"
+        },
+        {
+          "wait": "Bash failed. Exit code: 1."
+        },
+        {
+          "gone": "Opening tool output…"
+        }
+      ],
+      "expect": [
+        "Fail with an excerpt",
+        "unknown option --help"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
     },
     {
       "name": "overview-printable-ignored",

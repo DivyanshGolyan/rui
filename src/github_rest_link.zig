@@ -37,8 +37,6 @@ pub const Continuation = union(enum) {
     sequential: usize,
 };
 
-/// Validates every link against the serialized request and reports whether a next relation exists.
-/// Link targets are evidence only. Callers construct any subsequent request independently.
 pub fn validate(header: []const u8, request_path: []const u8, repository_id: ?u64, continuation: Continuation) error{InvalidLink}!bool {
     const named_path = std.mem.cutPrefix(u8, request_path, "/repos/") orelse return error.InvalidLink;
     const request_query = std.mem.indexOfScalar(u8, named_path, '?') orelse return error.InvalidLink;
@@ -108,7 +106,6 @@ fn matchingPage(query: []const u8, expected: []const u8) ?usize {
             break;
         } else return null;
     }
-    // With page excluded, every remaining expected parameter has an ampersand.
     return if (@popCount(seen) == filter_count) page else null;
 }
 

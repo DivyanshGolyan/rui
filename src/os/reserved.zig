@@ -1,9 +1,5 @@
 const std = @import("std");
 
-/// Address space for up to `capacity` items, of which only the first `committed`
-/// are usable. Reserving costs no memory and no commit charge, so the reservation can be
-/// sized for a large maximum; `grow` makes more items usable without moving any, so
-/// pointers into the region stay valid. Grown items start as zero bytes.
 pub fn Reserved(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -24,7 +20,6 @@ pub fn Reserved(comptime T: type) type {
             return .{ .items = @as([*]T, @ptrCast(@alignCast(bytes.ptr)))[0..capacity] };
         }
 
-        /// Makes the first `count` items usable; never shrinks.
         pub fn grow(self: *Self, count: usize) !void {
             std.debug.assert(count <= self.items.len);
             if (count <= self.committed) return;

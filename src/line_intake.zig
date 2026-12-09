@@ -27,12 +27,8 @@ pub const Waker = struct {
     }
 };
 
-/// The tokens of the open lines, read by request workers that act for a line: an app claims calls
-/// under its line's token, and only while that line is open. One cell per line slot; zero is free.
 pub const OpenLines = struct {
     cells: []std.atomic.Value(u64),
-    /// Moves after each close clears its cell, so a reader that saw a count before sweeping the
-    /// closed lines' claims sweeps again for any line that closed since.
     closes: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) !OpenLines {
@@ -41,7 +37,6 @@ pub const OpenLines = struct {
         return .{ .cells = cells };
     }
 
-    /// The Store's view: which of this Host's claimant lines are still open.
     pub fn openLine(self: *const OpenLines) store.AppCallOpenLine {
         return .{ .context = self, .contains = containsContext };
     }
@@ -56,18 +51,15 @@ pub const OpenLines = struct {
         self.cells = &.{};
     }
 
-    /// Line `token` now holds slot `index`.
     pub fn opened(self: *OpenLines, index: usize, token: u64) void {
         self.cells[index].store(token, .release);
     }
 
-    /// The line in slot `index` closed: its claims may no longer be answered, and sweepers see the count move.
     pub fn closed(self: *OpenLines, index: usize) void {
         self.cells[index].store(0, .release);
         _ = self.closes.fetchAdd(1, .release);
     }
 
-    /// How many lines have closed; a sweep that starts after reading it sees each of those lines closed.
     pub fn closeCount(self: *const OpenLines) u64 {
         return self.closes.load(.acquire);
     }
@@ -82,7 +74,6 @@ pub const OpenLines = struct {
 pub const Pool = struct {
     const Slot = struct { line: *line.Line, fd: std.posix.fd_t };
 
-    /// Set once by attach, before the first open; the first open allocates the slots.
     capacity: usize = 0,
     slots: []?Slot = &.{},
     count: usize = 0,
@@ -92,7 +83,6 @@ pub const Pool = struct {
     allocator: ?std.mem.Allocator = null,
     captures: usize = 0,
     view: ?*change_ring.Ring.View = null,
-    /// Shared with request workers; sized to `capacity`.
     open_lines: ?*OpenLines = null,
     closes_seen: u64 = 0,
 
@@ -153,7 +143,6 @@ pub const Pool = struct {
         self.syncOpen();
     }
 
-    /// A background line leaves the last capacity / 4 free slots to interactive clients.
     fn admits(self: *const Pool, use: line_wire.Use) bool {
         const reserve: usize = switch (use) {
             .interactive => 0,
@@ -162,7 +151,6 @@ pub const Pool = struct {
         return self.count + reserve < self.capacity;
     }
 
-    /// True once after lines closed since the last call, so the owner wakes the sweep of their claims.
     pub fn takeCloses(self: *Pool) bool {
         const lines = self.open_lines orelse return false;
         const closes = lines.closeCount();
@@ -436,7 +424,6 @@ test "the pool refuses a line past its capacity and leaves the open lines alone,
 }
 
 test "admission over every capacity and occupancy: interactive takes any free slot, background leaves a quarter" {
-    // Most background lines each capacity admits, stated by hand rather than by the rule.
     const most_background = [_][2]usize{ .{ 1, 1 }, .{ 2, 2 }, .{ 3, 3 }, .{ 4, 3 }, .{ 5, 4 }, .{ 6, 5 }, .{ 7, 6 }, .{ 8, 6 }, .{ 9, 7 }, .{ 12, 9 }, .{ 13, 10 }, .{ 32, 24 }, .{ 4096, 3072 } };
     for (most_background) |row| {
         var pool: Pool = .{ .capacity = row[0] };
@@ -446,8 +433,6 @@ test "admission over every capacity and occupancy: interactive takes any free sl
             try std.testing.expectEqual(count < row[1], pool.admits(.background));
         }
     }
-    // Across every capacity, background never admits where interactive would not, and a pool
-    // filled by background lines alone leaves capacity / 4 slots free.
     for (1..257) |capacity| {
         var pool: Pool = .{ .capacity = capacity };
         var filled: usize = 0;
@@ -472,7 +457,6 @@ test "a released slot is admitted again under the same reserve, in any arrival o
     defer for (pairs) |pair| {
         _ = std.c.close(pair[1]);
     };
-    // Interactive first, then background: background stops one short of full.
     try pool.open(allocator, @splat(1), pairs[0][0], "", .interactive, 0, 0);
     try pool.open(allocator, @splat(2), pairs[1][0], "", .background, 0, 0);
     try pool.open(allocator, @splat(3), pairs[2][0], "", .background, 0, 0);
@@ -480,11 +464,9 @@ test "a released slot is admitted again under the same reserve, in any arrival o
     try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0, 0));
     try pool.open(allocator, @splat(5), pairs[4][0], "", .interactive, 0, 0);
     try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .interactive, 0, 0));
-    // One release leaves only the reserved slot: background stays out, interactive gets it.
     pool.close(&pool.slots[1]);
     try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0, 0));
     try pool.open(allocator, @splat(6), pairs[5][0], "", .interactive, 0, 0);
-    // Two releases free a slot beyond the reserve, so background is admitted again.
     pool.close(&pool.slots[2]);
     pool.close(&pool.slots[3]);
     try pool.open(allocator, @splat(7), pairs[6][0], "", .background, 0, 0);

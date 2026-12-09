@@ -59,13 +59,9 @@ pub const State = struct {
     retained_cleanup_at: ?std.Io.Clock.Timestamp = null,
     capacity_was_full: bool = false,
     retry_deadlines: ?struct { through: u64, generation: u64, next: ?u64 } = null,
-    /// The Store's app call wait count when `app_due` was read; 0 before the first read.
     app_waits: u64 = 0,
-    /// When the earliest app call wait ends, in Unix milliseconds; null when no call waits.
     app_due: ?u64 = null,
-    /// The line close count through which every closed line's claims were cut off.
     app_closes: u64 = 0,
-    /// Passes the Store's open group spans; see `groupEnd`.
     held_passes: u8 = 0,
 
     pub fn retryOutlook(self: *const State, now_unix_ms: ?u64) @import("host_drain.zig").RetryOutlook {
@@ -254,8 +250,6 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
     return made_progress;
 }
 
-/// Rereads the next app call deadline only when a transaction changed a wait, so a Host with no app
-/// calls reads it once; then ends one wait that has passed.
 fn expireAppCalls(state: *State, context: anytype) error{Fence}!bool {
     const waits = context.appCallWaits();
     if (waits != state.app_waits) {
@@ -268,8 +262,6 @@ fn expireAppCalls(state: *State, context: anytype) error{Fence}!bool {
     return context.expireAppCall(now_ms);
 }
 
-/// Ends one claim of a line that closed since the last full sweep. The close count is read before
-/// the sweep, so a line that closes during it is swept on the next pass.
 fn cutOffClosedLines(state: *State, context: anytype) error{Fence}!bool {
     const closes = context.appLineCloses();
     if (closes == state.app_closes) return false;
@@ -288,9 +280,6 @@ fn keyIs(kept: ?RetryKey, key: RetryKey) bool {
     return if (kept) |previous| std.meta.eql(previous, key) else false;
 }
 
-/// One pass of the execution loop. A pass first redoes what a lost Store connection took, and
-/// ends by closing its group, so the launches it parked start at the next pass, unless the group
-/// stays open for the next pass (`groupEnd`).
 pub fn run(state: *State, context: anytype) Outcome {
     if (context.redoPending() and !context.redoLostPass()) return .terminate;
     const outcome = pass(state, context);
@@ -309,23 +298,15 @@ pub fn run(state: *State, context: anytype) Outcome {
     return outcome;
 }
 
-/// The most loop passes one MySQL group spans. A pass serves at most one model completion, so a
-/// lost group takes at most this many model responses with it, and dispatch sends those calls again.
 pub const max_group_passes = 16;
 
 pub const GroupFacts = struct {
     progressed: bool,
     redo_pending: bool,
     ending: bool,
-    /// Passes the open group already spans, before this one.
     held_passes: u8,
 };
 
-/// Whether a pass leaves the Store's group open for the next pass, so many chats' steps share one
-/// COMMIT. A pass that found nothing to do closes, so a loop about to wait has committed what it
-/// wrote and launches what parked on it; so does a Host that is ending, a lost connection about to
-/// be redone, and a group that spans `max_group_passes`. A loop that leaves with its group held
-/// leaves it to the Store's close, which commits it last.
 pub fn groupEnd(facts: GroupFacts) enum { hold, close } {
     if (facts.redo_pending or facts.ending or !facts.progressed) return .close;
     return if (facts.held_passes + 1 < max_group_passes) .hold else .close;
@@ -591,8 +572,6 @@ const Recording = struct {
         return self.line_closes;
     }
 
-    /// Ends one held claim of a closed line, as the Store does. A line may close just after a
-    /// sweep read the claims, so that sweep misses it.
     fn cutOffAppCall(self: *Recording) error{Fence}!bool {
         self.cut_off_sweeps += 1;
         defer if (self.close_during_sweep) |at| if (self.cut_off_sweeps == at) {
@@ -606,7 +585,6 @@ const Recording = struct {
         return true;
     }
 
-    /// Ends the oldest wait, as the Store does: the commit moves the generation and the wait count.
     fn expireAppCall(self: *Recording, now_ms: u64) error{Fence}!bool {
         if (self.app_dues.len == 0 or now_ms < self.app_dues[0]) return false;
         self.app_expiries += 1;
@@ -818,7 +796,6 @@ test "a pass redoes a lost connection's work first, closes its group last, and s
         var state: State = .{};
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(run(&state, &context)));
         try std.testing.expectEqual(case.redos, context.redos);
-        // A pass that could not redo builds nothing and leaves no group to close.
         try std.testing.expectEqual(case.lifecycle, context.lifecycle_count != 0);
         try std.testing.expectEqual(@as(usize, @intFromBool(case.lifecycle)), context.closes);
     }
@@ -1598,14 +1575,9 @@ test "EXR-34 discovery_wakeup" {
 test "closed lines' claims are swept once per close count, and a close during a sweep sweeps again" {
     const Case = struct { closes: u64, claims: usize, close_during: ?usize = null, passes: usize, cut_offs: usize, sweeps: usize };
     for ([_]Case{
-        // No line ever closed: never sweeps.
         .{ .closes = 0, .claims = 0, .passes = 3, .cut_offs = 0, .sweeps = 0 },
-        // A close with no claims: one empty sweep, then none.
         .{ .closes = 1, .claims = 0, .passes = 3, .cut_offs = 0, .sweeps = 1 },
-        // Two held claims end one per pass, then one empty sweep records the count.
         .{ .closes = 1, .claims = 2, .passes = 5, .cut_offs = 2, .sweeps = 3 },
-        // A line closes just after an empty sweep read the claims: the count read before that sweep
-        // is the one recorded, so the next pass sweeps again and ends the late claim.
         .{ .closes = 1, .claims = 0, .close_during = 1, .passes = 5, .cut_offs = 1, .sweeps = 3 },
     }) |case| {
         var state: State = .{};
@@ -1619,15 +1591,10 @@ test "closed lines' claims are swept once per close count, and a close during a 
 test "app call deadlines are read once per wait change and each passed wait ends once" {
     const Case = struct { dues: []const u64, now: ?u64, passes: usize, expiries: usize, reads: usize };
     for ([_]Case{
-        // No app call ever: one read at start, never again.
         .{ .dues = &.{}, .now = 1_000_000, .passes = 3, .expiries = 0, .reads = 1 },
-        // A wait not yet passed: read once, nothing ends.
         .{ .dues = &.{1_000_001}, .now = 1_000_000, .passes = 3, .expiries = 0, .reads = 1 },
-        // A wait passed exactly now, and one long passed: both end, one per pass, each followed by a reread.
         .{ .dues = &.{ 999_000, 1_000_000 }, .now = 1_000_000, .passes = 4, .expiries = 2, .reads = 3 },
-        // Of two waits only the first passed.
         .{ .dues = &.{ 999_000, 2_000_000 }, .now = 1_000_000, .passes = 4, .expiries = 1, .reads = 2 },
-        // No clock: nothing ends.
         .{ .dues = &.{999_000}, .now = null, .passes = 3, .expiries = 0, .reads = 1 },
     }) |case| {
         var state: State = .{};

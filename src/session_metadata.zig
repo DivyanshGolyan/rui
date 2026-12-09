@@ -1,9 +1,7 @@
-//! A Session's app metadata (#1654): a flat JSON object of strings the Host forwards, unread, on every MCP call.
 const std = @import("std");
 
 pub const max_bytes = 4096;
 
-/// Whether `bytes` is a JSON object, at most `max_bytes` long, whose every value is a string.
 pub fn valid(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
     if (bytes.len > max_bytes) return false;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {

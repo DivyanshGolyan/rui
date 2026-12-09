@@ -107,7 +107,6 @@ pub const Line = struct {
         self.seen = newest;
     }
 
-    /// Bring the line up to the newest settled generation. A cursor the ring forgot owes a resync.
     pub fn catchUp(self: *Line, view: *const change_ring.Ring.View, settled: u64) void {
         const newest = @min(view.newest, settled);
         if (self.seen >= newest) return;

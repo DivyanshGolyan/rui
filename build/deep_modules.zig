@@ -1,11 +1,7 @@
-//! The deep-modules lint: `deep-modules` runs the tool over Rui's first-party named modules, and
-//! `deep-modules-test` runs the tool's own tests.
-
 const std = @import("std");
 
 const NamedPath = struct { name: []const u8, path: []const u8 };
 
-/// Returns the `deep-modules` step, which `check` runs outside the PR tier.
 pub fn add(b: *std.Build, product: *std.Build.Module) *std.Build.Step {
     const modules = firstPartyModules(b, product);
 
@@ -17,7 +13,6 @@ pub fn add(b: *std.Build, product: *std.Build.Module) *std.Build.Step {
             .optimize = .Debug,
         }),
     });
-    // The tool reads the production sources, which no build input names.
     const run = b.addRunArtifact(tool);
     run.has_side_effects = true;
     run.setCwd(b.path("."));
@@ -38,8 +33,6 @@ pub fn add(b: *std.Build, product: *std.Build.Module) *std.Build.Step {
     return lint;
 }
 
-/// The named modules `product` reaches through its imports whose root file is a source of this
-/// repository under src/, sorted by name. A dependency's own src/ files have another owner and are skipped.
 fn firstPartyModules(b: *std.Build, product: *std.Build.Module) []const NamedPath {
     var found: std.ArrayList(NamedPath) = .empty;
     var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;

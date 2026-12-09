@@ -1,7 +1,3 @@
-//! One MCP server's sign-in record on disk: a 0600 file in a private directory
-//! beside the Host, named by the SHA-256 of the configured server URL, so one
-//! server has one sign-in per Host. Every change is read, applied by
-//! `auth_record` and written back under the private file's exclusive lock.
 const std = @import("std");
 const credentials = @import("../codex_credentials.zig");
 const auth_record = @import("auth_record.zig");
@@ -9,7 +5,6 @@ const Record = auth_record.Record;
 
 pub const Publication = credentials.PrivatePublication;
 
-/// Room for one read and one write; large, so callers keep it off the stack.
 pub const Scratch = struct {
     record: Record,
     file: [auth_record.max_file_bytes]u8,
@@ -19,14 +14,12 @@ pub const Scratch = struct {
 const prefix = "mcp-";
 pub const name_bytes = prefix.len + 2 * std.crypto.hash.sha2.Sha256.digest_length;
 
-/// The record's path for the server configured at `url`, in `directory`.
 pub fn path(directory: []const u8, url: []const u8, buffer: []u8) error{NoSpaceLeft}![]const u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(url, &digest, .{});
     return std.fmt.bufPrint(buffer, "{s}/" ++ prefix ++ "{x}", .{ directory, &digest });
 }
 
-/// The record at `file_path`, or null when this server was never signed in to.
 pub fn read(file_path: []const u8, scratch: *Scratch) !?*const Record {
     const bytes = try credentials.readPrivate(file_path, &scratch.file) orelse return null;
     defer std.crypto.secureZero(u8, bytes);
@@ -34,7 +27,6 @@ pub fn read(file_path: []const u8, scratch: *Scratch) !?*const Record {
     return &scratch.record;
 }
 
-/// Applies `event` to the stored record if it is still `expected_generation`.
 pub fn change(file_path: []const u8, scratch: *Scratch, expected_generation: u64, event: auth_record.Event, now_seconds: i64) !Publication {
     const Change = struct {
         scratch: *Scratch,
@@ -53,7 +45,6 @@ pub fn change(file_path: []const u8, scratch: *Scratch, expected_generation: u64
     return credentials.editPrivate(file_path, &scratch.file, Change{ .scratch = scratch, .expected_generation = expected_generation, .event = event, .now_seconds = now_seconds }, Change.edit, null);
 }
 
-/// Stores `fresh`, a whole new sign-in, in place of whatever record is there.
 pub fn signIn(file_path: []const u8, scratch: *Scratch, fresh: *Record) !Publication {
     const SignIn = struct {
         scratch: *Scratch,

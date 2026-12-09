@@ -58,7 +58,6 @@ pub const Credential = union(enum) {
     oauth: OAuth,
     @"openai-device": Device,
     key: Key,
-    /// The gateway at a loopback base URL adds its own credentials; Rui sends none.
     none,
 
     pub fn audience(self: Credential) ?[]const u8 {
@@ -117,7 +116,6 @@ pub const Key = struct {
     };
 };
 
-/// The most extra headers one connection sends; the transport carries a fixed number per request.
 pub const max_extra_headers = 4;
 
 pub const Header = struct {
@@ -165,7 +163,6 @@ pub const Connection = struct {
     assign: []const Assignment,
     models: Models,
 
-    /// What the host must do to authorize this connection: run a sign-in, or read a key.
     pub const Access = union(enum) {
         sign_in: SignIn,
         key: Key.Source,
@@ -193,7 +190,6 @@ pub const Connection = struct {
         return self.formats[0];
     }
 
-    /// Cleartext `http://` is allowed only for a keyless connection, and only to a loopback host.
     fn cleartext(self: *const Connection) endpoint_value.Cleartext {
         return switch (self.credential) {
             .none => .loopback,
@@ -237,7 +233,6 @@ pub const Refusal = struct {
         scope_not_granted,
         keyless_not_loopback,
 
-        /// What the person who wrote the settings reads after the field's path: what is wrong and what to write instead.
         pub fn words(self: Reason) []const u8 {
             return switch (self) {
                 .too_large => "is larger than 16 KiB",
@@ -395,7 +390,6 @@ pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ Amb
     };
 }
 
-/// Preview the served Responses URL from draft fields without inspecting credentials or making a request.
 pub fn previewResponsesUrl(buffer: []u8, base: []const u8, path: []const u8, keyless: bool) ?[]const u8 {
     const cleartext: endpoint_value.Cleartext = if (keyless) .loopback else .refused;
     if (baseProblem(base, cleartext) != null or pathProblem(std.mem.trimEnd(u8, base, "/"), path) != null) return null;

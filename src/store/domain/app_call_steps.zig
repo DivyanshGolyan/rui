@@ -1,7 +1,3 @@
-//! The Host's steps over app calls: when the next wait ends, ending it, handing a call to an app (the
-//! claim) and finding the call a handle holds. They sit above the Action domain; what that domain
-//! calls is `app_call.zig`.
-
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const app_call = @import("app_call.zig");
@@ -45,7 +41,6 @@ const next_due = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// When the earliest wait ends, in Unix milliseconds; null when no call waits.
 pub fn nextDue(a: anytype) !?u64 {
     var row: next_due.Result = null;
     a.read(next_due, .{}, &row);
@@ -55,10 +50,8 @@ pub fn nextDue(a: anytype) !?u64 {
 
 const max_expired_text_bytes = 96;
 
-/// Whether an app claimed the call before its wait ended.
 const Stage = enum { unclaimed, claimed };
 
-/// The result the model reads when no app answered in time. It names the stage and the limit.
 fn expiredText(stage: Stage, wait_ms: u64, buffer: *[max_expired_text_bytes]u8) []const u8 {
     const lead = switch (stage) {
         .unclaimed => "No app claimed this call within",
@@ -90,9 +83,6 @@ test "the expiry text names the stage and the wait in its largest whole unit" {
     for (cases) |case| try std.testing.expectEqualStrings(case[2], expiredText(case[0], case[1], &buffer));
 }
 
-/// Ends the oldest passed wait. An unclaimed call settles `failed`; a claimed one ends as held
-/// calls do (`action.endHeld`: `indeterminate`, since the app may have run it). A wait whose Action
-/// was already resolved, or whose Action row is gone, only ends. Returns whether a wait ended.
 pub const ExpireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
@@ -158,9 +148,6 @@ pub const ExpireOne = struct {
     }
 };
 
-/// Calls an app may claim in `lane`, oldest first: ready to run as any Action is (`action.ready_sql`:
-/// authorized, unattempted, eligible, not stopped) and inside their wait, with the frozen record each
-/// was made against.
 const offered = rsql.Read(.{
     .sql = "SELECT action.action_id,action.app_wait_ms AS wait_ms,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms AS record_wait_ms," ++
         "description.digest AS description,input_schema.digest AS input_schema " ++
@@ -198,8 +185,6 @@ const claim_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Picks the oldest offered call whose frozen record is one the claimant serves, by record digest,
-/// so an app built against one declaration never runs a call made against another.
 const OfferedChoice = struct {
     served: []const [32]u8,
     chosen: ?struct { action_id: u64, wait_ms: u64, name: Bounded(tool_record.max_name_bytes) } = null,
@@ -210,7 +195,6 @@ const OfferedChoice = struct {
             choice.corrupt = true;
             return false;
         };
-        // A record whose text a database team deleted (#2371) matches no declaration, so no app claims its calls.
         const description = row.description orelse return true;
         const input_schema = row.input_schema orelse return true;
         const identity: tool_record.RecordIdentity = .{
@@ -231,10 +215,8 @@ const OfferedChoice = struct {
     }
 };
 
-/// The most record digests one claim may name.
 pub const max_served = 64;
 
-/// The call a claim handle already holds, so a claim retried after a lost reply answers the same call.
 const held_by_handle = rsql.Read(.{
     .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position," ++
         "(" ++ action.offeredCallSelectSql("action", "operation", "tool.name") ++ " LIMIT 1) AS name FROM action_operation action " ++
@@ -245,7 +227,6 @@ const held_by_handle = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// A claimed call: its Attempt, its Session and its tool's name.
 pub const Claimed = struct { binding: ActionAttemptBinding, session: rsql.SessionHead, name: Bounded(tool_record.max_name_bytes) };
 
 fn claimedOf(held: @typeInfo(held_by_handle.Result).optional.child) !Claimed {
@@ -256,7 +237,6 @@ fn claimedOf(held: @typeInfo(held_by_handle.Result).optional.child) !Claimed {
     };
 }
 
-/// The unanswered call `handle` holds; null once it was answered, cut off, stopped or expired.
 pub fn heldBy(a: anytype, handle: *const [app_call.handle_bytes]u8) !?Claimed {
     var row: held_by_handle.Result = null;
     a.read(held_by_handle, .{ .handle = handle }, &row);
@@ -264,9 +244,6 @@ pub fn heldBy(a: anytype, handle: *const [app_call.handle_bytes]u8) !?Claimed {
     return if (row) |found| try claimedOf(found) else null;
 }
 
-/// The first claim wins: in one transaction it picks the oldest offered call in `lane` that the
-/// claimant serves and writes its attempt, with the claimant's handle as the attempt's sender.
-/// A handle that already holds a call answers that call. Null when no such call waits.
 pub const ClaimNext = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.branch} });
     pub const round_budget = 2;

@@ -7,7 +7,6 @@ import { test } from "node:test";
 
 import { PLATFORM_PACKAGES, resolveBinary } from "../src/binary.ts";
 import { RuiUnavailableError } from "../src/errors.ts";
-// @ts-expect-error: a plain JavaScript release script with no type declarations.
 import { PLATFORMS } from "../scripts/pack.mjs";
 
 const binary = process.env.RUI_BINARY;
@@ -28,7 +27,7 @@ test("TS-10 binary resolution refuses without a platform package", () => {
 		assert.throws(() => resolveBinary(undefined, { platform, arch }), (error: unknown) =>
 			error instanceof RuiUnavailableError && error.message.startsWith(`Rui has no build for ${platform} on ${arch}. Rui runs on glibc Linux on x64 or arm64, and darwin on arm64.`));
 	}
-	const published = Object.values(PLATFORMS as Record<string, { name: string; os: string; cpu: string }>).map(({ name, os, cpu }) => `${os}/${cpu}=${name}`).sort();
+	const published = Object.values(PLATFORMS).map(({ name, os, cpu }) => `${os}/${cpu}=${name}`).sort();
 	const resolved = Object.entries(PLATFORM_PACKAGES).flatMap(([os, arches]) => Object.entries(arches).map(([cpu, name]) => `${os}/${cpu}=${name}`)).sort();
 	assert.deepEqual(resolved, published, "the client resolves exactly the platform packages pack.mjs publishes");
 	const empty = mkdtempSync(join(tmpdir(), "rui-ts-nopkg-"));
@@ -52,13 +51,8 @@ test("the packed tarballs install and start a Host from the platform package", {
 		const installed = JSON.parse(readFileSync(join(app, "node_modules", "ruicode", "package.json"), "utf8"));
 		assert.deepEqual(Object.keys(installed.optionalDependencies).sort(), ["ruicode-darwin-arm64", "ruicode-linux-arm64", "ruicode-linux-x64"]);
 		assert.deepEqual(installed.os, ["linux", "darwin"]);
-		// pi-durable is a devDependency, of the conformance histories (#3117) alone: the spoke reads
-		// a `Storage` the caller hands it, so an application installing the client installs nothing
-		// of pi-durable's and none of its dependencies.
 		assert.equal(installed.dependencies, undefined, "the published package declares no runtime dependency");
 		assert.equal(existsSync(join(app, "node_modules", "@earendil-works")), false, "installing the client installed a pi-durable package");
-		// The eager pi-durable import (#2082) is a command of the installed package, and it says
-		// what it needs without a Host.
 		assert.deepEqual(installed.bin, { "ruicode-pi-durable-import": "./dist/pi-durable/cli.js" });
 		const command = join(app, "node_modules", "ruicode", installed.bin["ruicode-pi-durable-import"]);
 		assert.match(execFileSync(process.execPath, [command, "--help"], { encoding: "utf8" }), /^Usage: npx ruicode-pi-durable-import --plan <file>/);

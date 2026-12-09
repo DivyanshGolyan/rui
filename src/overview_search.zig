@@ -10,7 +10,6 @@ pub const Snippet = Bounded(160);
 pub const capacity = 64;
 pub const session_limit = 1024;
 
-/// Where a matched Activity sits in its chat's transcript.
 pub const Activity = struct { position: u64, ordinal: u64 };
 
 pub const Target = struct {
@@ -18,12 +17,10 @@ pub const Target = struct {
     position: u64,
     ordinal: u64,
 
-    /// The chat the match is in.
     pub fn chat(self: Target) Reference {
         return self.session;
     }
 
-    /// The matched Activity within its chat.
     pub fn activity(self: Target) Activity {
         return .{ .position = self.position, .ordinal = self.ordinal };
     }
@@ -34,7 +31,6 @@ pub const Row = struct {
     label: ?Label,
     snippet: Snippet,
     highlight: struct { offset: u16, length: u16 } = .{ .offset = 0, .length = 0 },
-    /// `label`: the chat's own name matched, and `snippet` is that name.
     kind: enum { user, assistant, call, label } = .user,
     archived: bool,
 };
@@ -48,6 +44,8 @@ pub const Page = struct {
 };
 
 pub const Status = enum { idle, loading, ready, building, failed, unsupported };
+
+pub const Answer = union(enum) { ready: Page, building, unsupported, restart, failed };
 pub const Request = union(enum) { start: Query, next: Cursor };
 pub const Work = struct { generation: u64, request: Request };
 
@@ -62,21 +60,16 @@ pub const Presentation = struct {
     limited: bool,
 };
 
-/// What a key does in search besides editing the query. The shell's editor, the one the chat box uses,
-/// owns editing and reports the query it holds as `typed`.
 pub const Action = enum { previous, next, enter, refresh };
 
 pub const Event = union(enum) {
     open: bool,
     close,
-    /// The query and caret as the editor holds them after an edit or caret move.
     typed: struct { text: []const u8, cursor: usize },
     key: Action,
     choose: Choice,
     viewport: struct { top: usize, height: usize },
-    page: struct { work: Work, page: Page },
-    failure: struct { work: Work, status: Status, at_ms: u64 = 0 },
-    restart: Work,
+    answered: struct { work: Work, answer: Answer, at_ms: u64 = 0, upgrading: bool = false },
     retry,
     take_work,
     take_target,
@@ -96,7 +89,6 @@ pub const Effect = struct {
     cancel: bool = false,
 };
 
-/// Owns the search interaction, including requests and their selected targets.
 pub const Search = struct {
     const Phase = enum { idle, loading, ready, paging, building, failed, unsupported };
     opened: bool = false,
@@ -130,8 +122,6 @@ pub const Search = struct {
             .status = switch (self.phase) {
                 .idle => .idle,
                 .loading => .loading,
-                // A page can come back empty with more to read: the Host scans a slice of candidates per page.
-                // Until a row arrives or the Host says it has no more, the search is still searching.
                 .paging => if (self.count == 0) .loading else .ready,
                 .ready => .ready,
                 .building => .building,
@@ -173,7 +163,6 @@ pub const Search = struct {
                 if (!self.opened) return effect;
                 switch (key) {
                     .previous, .next => {
-                        // Moving only moves the highlight; Enter or a click opens the chat at the hit.
                         if (self.count != 0) {
                             const index = self.selected orelse 0;
                             self.selected = if (key == .previous) (if (index == 0) self.count - 1 else index - 1) else (index + 1) % self.count;
@@ -204,28 +193,25 @@ pub const Search = struct {
             .viewport => |viewport| if (self.opened and viewport.top + viewport.height + 4 >= self.count * 2) {
                 self.phase = self.more();
             },
-            .page => |answer| {
-                if (!self.opened or answer.work.generation != self.generation or !self.inFlight()) return effect;
-                const before = self.count;
-                self.add(answer.page);
-                self.phase = .ready;
-                if (self.count == before) self.phase = self.more();
-                effect.accepted = true;
-            },
-            .failure => |failure| {
-                std.debug.assert(failure.status == .failed or failure.status == .building or failure.status == .unsupported);
-                if (!self.opened or failure.work.generation != self.generation or !self.inFlight()) return effect;
-                self.phase = switch (failure.status) {
-                    .failed => .failed,
-                    .building => .building,
-                    .unsupported => .unsupported,
-                    else => unreachable,
-                };
-                if (failure.status == .building) self.retry_at = failure.at_ms + 1000;
-                effect.accepted = true;
-            },
-            .restart => |work| if (self.opened and work.generation == self.generation) {
-                self.phase = self.begin();
+            .answered => |answered| {
+                if (answered.upgrading) return self.step(.interrupted);
+                if (!self.opened or answered.work.generation != self.generation) return effect;
+                if (answered.answer != .restart and !self.inFlight()) return effect;
+                switch (answered.answer) {
+                    .restart => self.phase = self.begin(),
+                    .ready => |page| {
+                        const before = self.count;
+                        self.add(page);
+                        self.phase = .ready;
+                        if (self.count == before) self.phase = self.more();
+                    },
+                    .building => {
+                        self.phase = .building;
+                        self.retry_at = answered.at_ms + 1000;
+                    },
+                    .unsupported => self.phase = .unsupported,
+                    .failed => self.phase = .failed,
+                }
                 effect.accepted = true;
             },
             .retry => if (self.opened) {
@@ -358,7 +344,6 @@ pub const Search = struct {
     }
 };
 
-/// The query stays one line: a pasted line break or tab separates words like a space.
 pub fn oneLine(text: []u8) bool {
     var changed = false;
     for (text) |*byte| if (byte.* == '\n' or byte.* == '\r' or byte.* == '\t') {
@@ -368,39 +353,24 @@ pub fn oneLine(text: []u8) bool {
     return changed;
 }
 
-/// A press as search's routing reads it; src/tui_keys.zig says which keys are which.
 pub const Press = enum {
-    /// A paste's start or end.
     paste_edge,
-    /// Closes search.
     close,
-    /// Steps through the results from wherever the keyboard is.
     step,
-    /// The app's own keys that leave the overview or refocus search.
     app,
-    /// Moves focus; the query is one line, so a newline does too.
     focus,
-    /// Typing.
     text,
-    /// Any other key.
     key,
-    /// Not a key or a paste edge.
     other,
 };
 
-/// A press on the overview: whether search is open on the main layer, whether search holds the keyboard (the
-/// press came from the list, or no chat is open), and whether it is part of a paste.
 pub const Arrival = struct { open: bool, owns: bool, press: Press, pasted: bool };
 
 pub const Route = union(enum) {
-    /// The overview's own keys take it.
     app,
-    /// Search takes it first; what happens when search leaves it.
     search: enum { swallow, app },
 };
 
-/// Where a press on the overview goes. Search replaces the roster, so a key it leaves cannot act on a hidden
-/// selection: only the app's own keys, typed, pass on.
 pub fn route(arrival: Arrival) Route {
     if (!arrival.open) return .app;
     switch (arrival.press) {
@@ -414,15 +384,11 @@ pub fn route(arrival: Arrival) Route {
 
 pub const Take = enum {
     close,
-    /// Search leaves it, so focus can move.
     decline,
-    /// The editor takes it.
     edit,
-    /// The editor takes it, and search leaves it when the editor does nothing with it.
     edit_key,
 };
 
-/// What search does with a press routed to it. A pasted press is always text for the editor.
 pub fn take(press: Press, pasted: bool) Take {
     if (pasted) return .edit;
     return switch (press) {
@@ -452,18 +418,48 @@ test "overview search says searching until the Host has nothing more, for every 
         const work = search.step(.take_work).work.?;
         try std.testing.expectEqual(Status.loading, search.presentation().?.status);
         const next: ?Cursor = if (case.more) try Cursor.from("next") else null;
-        try std.testing.expect(search.step(.{ .page = .{ .work = work, .page = .{ .rows = case.rows, .next = next, .catching_up = false } } }).accepted);
+        try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = case.rows, .next = next, .catching_up = false } } } }).accepted);
         const shown = search.presentation().?;
         try std.testing.expectEqual(case.status, shown.status);
         try std.testing.expectEqual(case.shown, shown.rows.len);
         const asked = search.step(.take_work).work;
         try std.testing.expectEqual(case.asks, asked != null);
         if (asked) |continuation| {
-            try std.testing.expect(search.step(.{ .page = .{ .work = continuation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
+            try std.testing.expect(search.step(.{ .answered = .{ .work = continuation, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } }).accepted);
             try std.testing.expectEqual(Status.ready, search.presentation().?.status);
             try std.testing.expectEqual(@as(usize, 0), search.presentation().?.rows.len);
         }
     }
+}
+
+test "each worker answer settles a search only while its work is current, and an upgrade asks again" {
+    const answers = [_]Answer{ .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } }, .building, .unsupported, .failed, .restart };
+    const settled = [_]Status{ .ready, .building, .unsupported, .failed, .loading };
+    const When = enum { in_flight, stale, settled_already, closed, upgrading };
+    for (answers, settled) |answer, status| for (std.enums.values(When)) |arrival| {
+        var search: Search = .{};
+        _ = search.step(.{ .open = false });
+        _ = search.step(typedAll("q"));
+        var work = search.step(.take_work).work.?;
+        switch (arrival) {
+            .in_flight, .upgrading => {},
+            .stale => work.generation +%= 1,
+            .settled_already => _ = search.step(.{ .answered = .{ .work = work, .answer = .failed } }),
+            .closed => _ = search.step(.close),
+        }
+        const before = search.presentation();
+        const effect = search.step(.{ .answered = .{ .work = work, .answer = answer, .at_ms = 10, .upgrading = arrival == .upgrading } });
+        const takes = arrival == .in_flight or (arrival == .settled_already and answer == .restart);
+        try std.testing.expectEqual(takes, effect.accepted);
+        const now = search.presentation() orelse {
+            try std.testing.expect(arrival == .closed);
+            continue;
+        };
+        const expected: Status = if (takes) status else if (arrival == .upgrading) .loading else before.?.status;
+        try std.testing.expectEqual(expected, now.status);
+        const again = search.step(.take_work).work;
+        try std.testing.expectEqual((takes and answer == .restart) or arrival == .upgrading, again != null and again.?.request == .start and again.?.generation != work.generation);
+    };
 }
 
 test "overview search invalidates stale work and refreshes indexing snapshot" {
@@ -475,16 +471,16 @@ test "overview search invalidates stale work and refreshes indexing snapshot" {
     const fresh = search.step(.take_work).work.?;
     try std.testing.expect(fresh.generation != old.generation);
     try std.testing.expectEqualStrings("old", fresh.request.start.slice());
-    try std.testing.expect(!search.step(.{ .page = .{ .work = old, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
-    try std.testing.expect(search.step(.{ .page = .{ .work = fresh, .page = .{ .rows = &.{}, .next = null, .catching_up = true } } }).accepted);
+    try std.testing.expect(!search.step(.{ .answered = .{ .work = old, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } }).accepted);
+    try std.testing.expect(search.step(.{ .answered = .{ .work = fresh, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = true } } } }).accepted);
     try std.testing.expect(search.presentation().?.catching_up);
     _ = search.step(.{ .key = .refresh });
     const refreshed = search.step(.take_work).work.?;
     try std.testing.expect(!search.presentation().?.catching_up);
-    try std.testing.expect(search.step(.{ .page = .{ .work = refreshed, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
+    try std.testing.expect(search.step(.{ .answered = .{ .work = refreshed, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } }).accepted);
     try std.testing.expect(search.step(.close).focus_chat);
     try std.testing.expect(search.presentation() == null);
-    try std.testing.expect(!search.step(.{ .page = .{ .work = refreshed, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
+    try std.testing.expect(!search.step(.{ .answered = .{ .work = refreshed, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } }).accepted);
 }
 
 test "overview search keeps distinct sessions across evicted pages and caps results" {
@@ -500,12 +496,12 @@ test "overview search keeps distinct sessions across evicted pages and caps resu
             row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(n >> 8), @truncate(n), 0 }, .lower), .position = n + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
         }
         if (page == 0) first = rows[0];
-        try std.testing.expect(search.step(.{ .page = .{ .work = work, .page = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
+        try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
         if (page == 3) {
             _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[15].target } });
             _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
             work = search.step(.take_work).work.?;
-            try std.testing.expect(search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{first}, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
+            try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{first}, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
             try std.testing.expectEqual(@as(usize, 48), search.presentation().?.rows.len);
             work = search.step(.take_work).work.?;
         } else if (page + 1 < session_limit / rows.len) {
@@ -530,9 +526,9 @@ test "overview search edits unicode and retries a failed continuation" {
     try std.testing.expectEqual(@as(usize, 1), search.presentation().?.cursor);
     _ = search.step(.{ .typed = .{ .text = "aéz", .cursor = 3 } });
     const start = search.step(.take_work).work.?;
-    try std.testing.expect(search.step(.{ .page = .{ .work = start, .page = .{ .rows = &.{}, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
+    try std.testing.expect(search.step(.{ .answered = .{ .work = start, .answer = .{ .ready = .{ .rows = &.{}, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
     const next = search.step(.take_work).work.?;
-    try std.testing.expect(search.step(.{ .failure = .{ .work = next, .status = .building, .at_ms = 500 } }).accepted);
+    try std.testing.expect(search.step(.{ .answered = .{ .work = next, .answer = .building, .at_ms = 500 } }).accepted);
     try std.testing.expect(search.step(.{ .poll = .{ .busy = false, .upgrading = false, .at_ms = 1499 } }).work == null);
     const retry = search.step(.{ .poll = .{ .busy = false, .upgrading = false, .at_ms = 1500 } }).work.?;
     try std.testing.expectEqualStrings("next", retry.request.next.slice());
@@ -557,7 +553,7 @@ test "overview search keeps the selected target when paging evicts rows" {
     for (&rows, 0..) |*row, index| {
         row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(index), 0, 0 }, .lower), .position = index + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
     }
-    try std.testing.expect(search.step(.{ .page = .{ .work = work, .page = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
+    try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
     _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
     try std.testing.expect(search.step(.take_work).work == null);
     _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[63].target } });
@@ -575,12 +571,12 @@ test "overview search rejects an obsolete drawn result rather than opening a new
     _ = search.step(typedAll("match"));
     const first = search.step(.take_work).work.?;
     var row: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
-    _ = search.step(.{ .page = .{ .work = first, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .answered = .{ .work = first, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
     const drawn: Choice = .{ .generation = first.generation, .target = row.target };
     _ = search.step(.{ .key = .refresh });
     const second = search.step(.take_work).work.?;
     row.target.position = 2;
-    _ = search.step(.{ .page = .{ .work = second, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .answered = .{ .work = second, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
     _ = search.step(.{ .choose = drawn });
     try std.testing.expect(search.step(.take_target).target == null);
     _ = search.step(.{ .choose = .{ .generation = second.generation, .target = row.target } });
@@ -598,7 +594,7 @@ test "overview search arrows only move the highlight; Enter or a click names the
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("match"));
         const work = search.step(.take_work).work.?;
-        _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &rows, .next = null, .catching_up = false } } });
+        _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = null, .catching_up = false } } } });
         for (0..moves) |_| _ = search.step(.{ .key = direction });
         try std.testing.expect(search.step(.take_target).target == null);
         const at = search.presentation().?.selected.?;
@@ -619,10 +615,8 @@ test "overview search arrows only move the highlight; Enter or a click names the
 test "while search is open it takes the list's keys, and leaves only the app's own keys and focus moves to the app" {
     const Case = struct { arrival: Arrival, route: Route, take: Take };
     for ([_]Case{
-        // Closed, every press is the app's.
         .{ .arrival = .{ .open = false, .owns = true, .press = .key, .pasted = false }, .route = .app, .take = .edit_key },
         .{ .arrival = .{ .open = false, .owns = true, .press = .close, .pasted = false }, .route = .app, .take = .close },
-        // Open and holding the keyboard: search first, and a key it leaves is swallowed unless it is the app's.
         .{ .arrival = .{ .open = true, .owns = true, .press = .key, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit_key },
         .{ .arrival = .{ .open = true, .owns = true, .press = .text, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit },
         .{ .arrival = .{ .open = true, .owns = true, .press = .app, .pasted = false }, .route = .{ .search = .app }, .take = .edit_key },
@@ -633,7 +627,6 @@ test "while search is open it takes the list's keys, and leaves only the app's o
         .{ .arrival = .{ .open = true, .owns = true, .press = .close, .pasted = true }, .route = .{ .search = .swallow }, .take = .edit },
         .{ .arrival = .{ .open = true, .owns = true, .press = .paste_edge, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit },
         .{ .arrival = .{ .open = true, .owns = true, .press = .other, .pasted = false }, .route = .app, .take = .edit },
-        // Open beside a chat that holds the keyboard: only closing and stepping reach search.
         .{ .arrival = .{ .open = true, .owns = false, .press = .close, .pasted = false }, .route = .{ .search = .swallow }, .take = .close },
         .{ .arrival = .{ .open = true, .owns = false, .press = .step, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit_key },
         .{ .arrival = .{ .open = true, .owns = false, .press = .key, .pasted = false }, .route = .app, .take = .edit_key },

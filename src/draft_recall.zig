@@ -1,57 +1,32 @@
-//! Up and Down through sent messages in the composer: which sent message the draft shows, how many
-//! steps the keys still owe, and whether a read for one is running. Pure: no allocator, no I/O.
-//! The shell reports keys, edits, reads and fills, reads the sent message a step asks for, and
-//! clears the draft when a step past the newest empties it.
-
 const std = @import("std");
 
-/// Where a sent message lies in the transcript.
 pub const Recalled = struct { position: u64, end: u64 };
 
 pub const Recall = struct {
-    /// The sent message the draft shows, until an edit makes the draft the person's own.
     shown: ?Recalled = null,
-    /// Steps the keys still owe: below zero toward older messages, above toward newer.
     pending: i32 = 0,
-    /// Whether a read for a step runs, and whether an edit since made its answer stale.
     reader: enum { idle, current, stale } = .idle,
 
     pub const Event = union(enum) {
-        /// The draft changed by hand, so it no longer shows a sent message.
         edited,
-        /// A paste began: owed steps drop and a running read goes stale, but the draft keeps what it shows.
         paste_started,
-        /// Up (older: true) or Down was pressed on a draft that browses sent messages; whether
-        /// it does is session_keys.editorAction's call, not this core's.
         pressed: bool,
-        /// The shell may start one read now.
         poll,
-        /// The read ended without an answer.
         abandoned,
-        /// The read answered. `same_draft` says the draft has not changed since it began; `found`
-        /// says a message lay in that direction.
         landed: struct { older: bool, same_draft: bool, found: bool },
-        /// The draft now shows this sent message, or none: a fill or a restored snapshot.
         shows: ?Recalled,
     };
 
     pub const Effect = union(enum) {
         none,
-        /// The key waits for its turn to read.
         queued,
-        /// Read the next sent message from `from` (the newest when null) in this direction.
         read: struct { from: ?Recalled, older: bool },
-        /// The answer is for a draft that has since changed; drop it.
         stale,
-        /// Fill the draft with the message the read found.
         show,
-        /// There is nothing older; the draft stays.
         oldest,
-        /// Past the newest message: clear the draft.
         emptied,
     };
 
-    /// Whether the keys browse: a sent message is shown, a step is owed, or a read is in flight.
     pub fn browsing(self: *const Recall) bool {
         return self.shown != null or self.pending != 0 or self.reader == .current;
     }

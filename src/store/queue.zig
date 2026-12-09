@@ -9,10 +9,12 @@ pub const Queue = struct {
     tail: ?*Job = null,
     owner: std.atomic.Value(std.Thread.Id) = .init(0),
     deferring: std.atomic.Value(std.Thread.Id) = .init(0),
-    /// A job in the drain being run did not defer, so its caller waits for the batch's COMMIT.
-    /// Written and read only by the thread that owns the drain.
-    observed: bool = false,
+    owner_only: OwnerOnly = .{},
     batch: Batch,
+
+    pub const OwnerOnly = struct {
+        observed: bool = false,
+    };
 
     pub const Settlement = enum { durable, committed_but_fenced, failed };
 
@@ -96,15 +98,15 @@ pub const Queue = struct {
     }
 
     noinline fn drain(self: *Queue, own: ?*Job) bool {
-        std.debug.assert(self.owned());
+        const owner_only = self.ownerOnly();
         var batching = false;
         var first = true;
         var committed = true;
         var ran: u32 = 0;
         var batched: ?*Job = null;
-        self.observed = false;
+        owner_only.observed = false;
         if (own) |job| {
-            self.observed = !job.defers;
+            owner_only.observed = !job.defers;
             self.batch.start(self.batch.context);
             self.batch.arm(self.batch.context, true);
             batching = true;
@@ -125,7 +127,7 @@ pub const Queue = struct {
                 }
                 batching = true;
                 // Before the job runs: its Access asks whether anything waits on the COMMIT.
-                self.observed = self.observed or !job.defers;
+                owner_only.observed = owner_only.observed or !job.defers;
                 job.run.?(job);
                 ran += 1;
                 job.next = batched;
@@ -143,8 +145,8 @@ pub const Queue = struct {
                     while (at) |job| : (at = job.next) job.run.?(job);
                     ok = self.batch.finish(self.batch.context, false);
                 }
-                if (ok and self.observed) ok = self.batch.settle(self.batch.context) != .failed;
-                self.observed = false;
+                if (ok and owner_only.observed) ok = self.batch.settle(self.batch.context) != .failed;
+                owner_only.observed = false;
                 if (first and own != null) committed = ok;
                 first = false;
                 batching = false;
@@ -219,9 +221,13 @@ pub const Queue = struct {
     }
 
     /// Whether a job in the drain being run waits to hear that its writes landed.
-    pub fn drainObserved(self: *const Queue) bool {
+    pub fn drainObserved(self: *Queue) bool {
+        return self.ownerOnly().observed;
+    }
+
+    fn ownerOnly(self: *Queue) *OwnerOnly {
         std.debug.assert(self.owned());
-        return self.observed;
+        return &self.owner_only;
     }
 
     pub fn writeWaiting(self: *Queue) bool {

@@ -457,7 +457,7 @@ class FramesTest(unittest.TestCase):
         state = {entry["name"]: entry for entry in scenario["states"]}["chat-tool-image"]
         self.assertEqual(state["cast"][0]["image"], "design/checkout.png")
         self.assertEqual(state["cast"][0]["mode"], "bypass")
-        self.assertIn({"mouse": {"at": "Read an image", "do": "click"}}, state["steps"])
+        self.assertIn({"mouse": {"at": "✓ Read an image", "do": "click"}}, state["steps"])
         for image, message in (("/etc/checkout.png", "relative"), ("design/../../checkout.png", "relative")):
             data = self.scenario()
             data["states"][1]["cast"][0]["image"] = image
@@ -1596,7 +1596,7 @@ while True:
         keys = next(state for state in scenario["states"] if state["name"] == "keys")
         for meaning in ("next focus", "previous focus", "fold / expand tree"):
             self.assertIn(meaning, keys["expect"])
-        for row in (r"ctrl\+o[ ]+tool output", r"ctrl\+c[ ]+leave"):
+        for row in (r"ctrl\+c[ ]+leave",):
             self.assertIn(row, keys["expect_regex"])
         wide = keys["expect_viewport"]["140x40"]
         self.assertIn("open chat · info actions", wide["expect"])
@@ -1609,14 +1609,13 @@ while True:
     def test_default_frames_cover_inline_tool_folds(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(self.helper["KEYS"]["C-o"], b"\x0f")
         self.assertEqual(self.helper["KEYS"]["S-Up"], b"\x1b[1;2A")
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             with self.subTest(state=name):
                 self.assertIn(name, states)
                 state = states[name]
-                keys = [key for step in state["steps"] for key in step.get("keys", [])]
-                self.assertIn("C-o", keys)
+                clicked = "✓ Print thirty-two lines" if name == "tool-open-long" else "› × Fail with an excerpt"
+                self.assertIn({"mouse": {"at": clicked, "do": "click"}}, state["steps"])
                 self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
                 if name != "tool-open-long":
                     self.assertIn({"gone": "▸"}, state["steps"])
@@ -1632,9 +1631,7 @@ while True:
         self.assertEqual(states["tool-open-nocolor"]["env"], {"NO_COLOR": "1"})
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
-        keys = [key for step in states["tool-open-two"]["steps"] for key in step.get("keys", [])]
-        self.assertEqual(keys.count("C-o"), 1)
-        self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
+        self.assertIn({"mouse": {"at": "› ✓ List project files", "do": "click"}}, states["tool-open-two"]["steps"])
         self.assertIn("▸ Output", states["tool-open-long"]["expect"])
         self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
@@ -1699,16 +1696,16 @@ while True:
         self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
         self.assertEqual(state["steps"][:14], [
             {"wait": "The project has a README"},
-            {"mouse": {"at": "3 steps", "do": "click"}},
+            {"mouse": {"at": "✓ 3 steps", "do": "click"}},
             {"wait": "✓ List project files"},
-            {"keys": ["C-o"]},
+            {"mouse": {"at": "› × Fail with an excerpt", "do": "click"}},
             {"wait": "  usage: example"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"]},
             {"wait": "  unknown option --help"},
             {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
-            {"mouse": {"at": "List project files", "do": "click"}},
+            {"mouse": {"at": "› ✓ List project files", "do": "click"}},
             {"wait": "  README.md"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},

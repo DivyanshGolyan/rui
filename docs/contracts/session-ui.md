@@ -22,7 +22,7 @@ A Settings save changes the terminal binding only if the edit changes the connec
 A refused replacement is reported but does not fail an otherwise successful login.
 
 The overview caches no last-seen list.
-The magnifier immediately left of `+` and Alt-S open corpus search in the overview. The overview shows one result per Session, with the newest matching Activity and an Archived label when applicable. Arrow keys and clicks open the exact matching Activity; tool calls and queued Messages without a conversational row open their public detail. The search stays open while results are browsed, Escape closes it, and unsent drafts are retained. A narrow terminal gives the overview the full width and Alt-S returns to it from a conversation. Search identifies an index that is still catching up, and Ctrl-R starts a fresh search. At most 1,024 distinct Sessions are exposed in one search; the limit is shown when reached.
+The magnifier immediately left of `+` and Alt-S open corpus search in the overview. The overview shows one result per Session, with the newest matching Activity and an Archived label when applicable. Arrow keys move the highlight; Enter and clicks land on the exact matching Activity in the feed, a tool call on its tool row. An Activity with no row of its own lands on the row before it, with a notice. The search stays open while results are browsed, Escape closes it, and unsent drafts are retained. A narrow terminal gives the overview the full width and Alt-S returns to it from a conversation. Search identifies an index that is still catching up, and Ctrl-R starts a fresh search. At most 1,024 distinct Sessions are exposed in one search; the limit is shown when reached.
 `overview_view.Carry` owns archive and restore gestures through ordinary pointer routing.
 The sidebar width preference belongs to the current terminal run and applies across chats.
 Quietness is never stored or on the wire.
@@ -121,21 +121,19 @@ This is accepted for one library-owned renderer.
 There is no history mode, frozen transcript or seam listing.
 Sending invalidates a page requested before it.
 The three-screen fill margin is a loading target, not a promise at arbitrary terminal sizes.
-Inspection, Action and Message pages remain separate bounded documents.
-Esc or Ctrl-O returns from a Message page to the same view and rows.
-A Message page asked for before a send, Esc or a newer Ctrl-O never opens.
-A Message page never shows or decides an Action.
+Inspection and Action pages remain separate bounded documents.
+There is no Message page: every message and tool output opens in place in the feed, and a search hit lands on its row there (or the row before an item the feed shows no row for).
 
 A turn still working folds its finished steps like a finished one.
 A step heading too wide for its row drops the duration and wraps under its text, and its rows are one target: the pointer on any of them lights them all, as it does for any wrapped heading.
 A step group's count and duration are derived at draw time, never stored.
 Copying across a closed group copies its hidden text.
 Opening tool output, or a long sent message's whole text, changes neither the Store, model-facing text nor the wire protocol.
-A sent message opens in place under the same open set as tool rows, and ends in a mark that closes it; an answer cut at the feed's row limit still opens on a Message page.
+A collapsed message opens in place under the same open set as tool rows, and ends in a mark that closes it; a row past the feed's row limit reads whole in pieces as it scrolls.
 Row text is a function of its Activity row and the open facts.
 The open sets change only when a toggle's read lands: a failed, cancelled or superseded read leaves the row as it was.
 Neither open set nor any output is saved.
-The footer names no close key, because Ctrl-O acts on the lowest openable row in view, which need not be the open one.
+A feed row opens or closes from a click on its caret (›, ▾, or a closed group's ✓) or on a "more lines" row, or from Enter once Shift+Tab has put the keys on it. A click anywhere else on a row selects it and puts the keys on the feed.
 NO_COLOR removes colours and backgrounds, not the indent.
 
 The app does not enable alternate scroll mode 1007.

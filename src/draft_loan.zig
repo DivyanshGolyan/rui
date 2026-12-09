@@ -1,9 +1,5 @@
-//! The composer's two draft banks: the one the person types into, and the message they submitted
-//! that the chat has not taken yet. While that message is out on loan the composer admits no other.
 const std = @import("std");
 
-/// A submitted message: the bank that holds its bytes, how long it is, whether it was given as
-/// literal text, and where the caret stood, so a reclaimed draft comes back as it was.
 pub const Loan = struct { bank: u1, literal: bool, length: usize, cursor: usize };
 
 pub const Error = error{ SubmissionChanged, NoSubmission };
@@ -13,7 +9,6 @@ pub const State = struct {
     serial: u64 = 0,
     loan: ?Loan = null,
 
-    /// The bank the person types into.
     pub fn bank(self: State) u1 {
         return self.typing;
     }
@@ -22,7 +17,6 @@ pub const State = struct {
         return self.loan != null;
     }
 
-    /// Lends the typing bank's draft and moves typing to the other bank. Returns the loan's serial.
     pub fn lend(self: *State, literal: bool, length: usize, cursor: usize) u64 {
         std.debug.assert(self.loan == null);
         self.serial += 1;
@@ -31,20 +25,17 @@ pub const State = struct {
         return self.serial;
     }
 
-    /// The loan a serial names, refused once a later submission replaced it.
     pub fn held(self: State, serial: u64) Error!Loan {
         if (serial != self.serial) return error.SubmissionChanged;
         return self.loan orelse error.NoSubmission;
     }
 
-    /// The chat took the message: the loan ends and typing stays where it is.
     pub fn release(self: *State, serial: u64) Error!Loan {
         const loan = try self.held(serial);
         self.loan = null;
         return loan;
     }
 
-    /// The chat gave the message back: typing returns to its bank.
     pub fn reclaim(self: *State, serial: u64) Error!Loan {
         const loan = try self.held(serial);
         self.typing = loan.bank;

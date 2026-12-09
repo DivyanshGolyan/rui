@@ -33,13 +33,10 @@ const Pending = struct {
     kind: union(enum) { text: Utf8, image: struct { scanner: media.Scanner, name: ?parts.Name } },
 };
 
-/// Where the capture stands. Operations run only while it is `building`: a
-/// refused operation fails it, and a successful `seal` settles it.
 const State = enum { building, sealed, failed };
 
 const Event = enum { refused, sealed };
 
-/// The one decision table for `state`. A settled capture stays settled.
 fn next(state: State, event: Event) State {
     return switch (state) {
         .building => switch (event) {
@@ -66,32 +63,27 @@ pub fn close(self: *InputCapture) void {
     self.resources = null;
 }
 
-/// How a door answers a fault of its capture: the input the caller sent is at fault for these, so
-/// the door hands the error to the Host's request-failure owner (`server.zig`'s `Exchange.fail`)
-/// under this name, exactly as a live Message's parts are refused. A full scratch budget takes the
-/// door-facing name live parts take, which that owner answers 507. Null means the fault is the
-/// Host's own, which a door reports as a failed observation.
-pub fn inputRefusal(err: anyerror) ?anyerror {
+pub const Fault = union(enum) {
+    caller: anyerror,
+    host,
+};
+
+pub fn fault(err: anyerror) Fault {
     switch (err) {
-        error.ScratchCapacityExceeded, error.ScratchCapacityExhausted => return error.ScratchCapacityExhausted,
-        error.TooManyInputParts, error.ContentTooLarge, error.InvalidUtf8 => return err,
+        error.ScratchCapacityExceeded, error.ScratchCapacityExhausted => return .{ .caller = error.ScratchCapacityExhausted },
+        error.TooManyInputParts, error.ContentTooLarge, error.InvalidUtf8 => return .{ .caller = err },
         else => {},
     }
-    // An image's rules are `input_media`'s, whatever door read the bytes.
     inline for (@typeInfo(media.Error).error_set.error_names.?) |name| {
-        if (err == @field(anyerror, name)) return err;
+        if (err == @field(anyerror, name)) return .{ .caller = err };
     }
-    return null;
+    return .host;
 }
 
 pub fn begin(self: *InputCapture, kind: Incoming, length: u64) !void {
     return self.open(kind, length, false);
 }
 
-/// Begin a part whose length is not known until EOF. Text uses the same
-/// bounded spool and UTF-8 validation as a known-length part. An image's
-/// length is bounded by what remains of the image budget, and the caller must
-/// validate its declared format with endImage before sealing.
 pub fn beginUnknown(self: *InputCapture, kind: Incoming) !void {
     const length = switch (kind) {
         .text => content_string.max_bytes,
@@ -654,26 +646,23 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
         run: *const fn (*InputCapture) anyerror!void,
         refusal: ?anyerror,
         state: State,
-        /// What a door answers for this refusal (`inputRefusal`): the error itself when the input
-        /// the caller sent is at fault, and null when the fault is the Host's own.
-        door: ?anyerror = null,
+        door: Fault = .host,
     };
     const cases = [_]Case{
         .{ .name = "known begin", .run = runBeginKnown, .refusal = null, .state = .building },
         .{ .name = "unknown text begin", .run = runBeginUnknownText, .refusal = null, .state = .building },
         .{ .name = "known empty text sealed", .run = runEndKnownEmptyText, .refusal = null, .state = .sealed },
         .{ .name = "unknown image with MIME sealed", .run = runEndImageAccepted, .refusal = null, .state = .sealed },
-        .{ .name = "oversized begin", .run = runBeginTooLarge, .refusal = error.ContentTooLarge, .state = .failed, .door = error.ContentTooLarge },
+        .{ .name = "oversized begin", .run = runBeginTooLarge, .refusal = error.ContentTooLarge, .state = .failed, .door = .{ .caller = error.ContentTooLarge } },
         .{ .name = "canceled append", .run = runAppendCanceled, .refusal = error.Canceled, .state = .failed },
-        .{ .name = "invalid UTF-8 end", .run = runEndInvalidUtf8, .refusal = error.InvalidUtf8, .state = .failed, .door = error.InvalidUtf8 },
+        .{ .name = "invalid UTF-8 end", .run = runEndInvalidUtf8, .refusal = error.InvalidUtf8, .state = .failed, .door = .{ .caller = error.InvalidUtf8 } },
         .{ .name = "unknown image without MIME", .run = runEndUnknownImageNoMime, .refusal = error.InvalidInputPart, .state = .failed },
-        .{ .name = "unknown image wrong MIME", .run = runEndImageWrongMime, .refusal = error.ImageMimeMismatch, .state = .failed, .door = error.ImageMimeMismatch },
+        .{ .name = "unknown image wrong MIME", .run = runEndImageWrongMime, .refusal = error.ImageMimeMismatch, .state = .failed, .door = .{ .caller = error.ImageMimeMismatch } },
         .{ .name = "seal empty", .run = runSealEmpty, .refusal = error.EmptyInput, .state = .failed },
         .{ .name = "seal incomplete", .run = runSealIncomplete, .refusal = error.IncompleteInput, .state = .failed },
-        .{ .name = "part count past the maximum", .run = runBeginPastPartCount, .refusal = error.TooManyInputParts, .state = .failed, .door = error.TooManyInputParts },
-        .{ .name = "image bytes past the image budget", .run = runBeginPastImageBytes, .refusal = error.ImageResourceLimit, .state = .failed, .door = error.ImageResourceLimit },
-        // A full shared budget is the Host's storage, answered under the door-facing name.
-        .{ .name = "append past the scratch budget", .run = runAppendPastScratchBudget, .refusal = error.ScratchCapacityExceeded, .state = .failed, .door = error.ScratchCapacityExhausted },
+        .{ .name = "part count past the maximum", .run = runBeginPastPartCount, .refusal = error.TooManyInputParts, .state = .failed, .door = .{ .caller = error.TooManyInputParts } },
+        .{ .name = "image bytes past the image budget", .run = runBeginPastImageBytes, .refusal = error.ImageResourceLimit, .state = .failed, .door = .{ .caller = error.ImageResourceLimit } },
+        .{ .name = "append past the scratch budget", .run = runAppendPastScratchBudget, .refusal = error.ScratchCapacityExceeded, .state = .failed, .door = .{ .caller = error.ScratchCapacityExhausted } },
     };
     for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -687,7 +676,7 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
                 std.debug.print("case {s}\n", .{case.name});
                 return err;
             };
-            std.testing.expectEqual(case.door, inputRefusal(expected)) catch |err| {
+            std.testing.expectEqual(case.door, fault(expected)) catch |err| {
                 std.debug.print("case {s}\n", .{case.name});
                 return err;
             };
@@ -700,9 +689,8 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
             return err;
         };
     }
-    // Every image rule is `input_media`'s, so a door refuses the caller for each of them alike.
     inline for (@typeInfo(media.Error).error_set.error_names.?) |name| {
-        try std.testing.expectEqual(@field(anyerror, name), inputRefusal(@field(anyerror, name)).?);
+        try std.testing.expectEqual(Fault{ .caller = @field(anyerror, name) }, fault(@field(anyerror, name)));
     }
 }
 

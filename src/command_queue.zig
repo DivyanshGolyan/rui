@@ -1,23 +1,13 @@
-//! The order a viewer runs its Commands in, while one worker runs them one at a time. The rules
-//! are one table over the Command kinds (`Rules`), so a new kind cannot be added without
-//! deciding them. Pure: no allocator, no I/O. The shell adds what the core asks for, takes
-//! `next` when its worker is idle, and runs it.
-
 const std = @import("std");
 const Class = @import("ticket_ledger.zig").Class;
 
 pub const Rule = struct {
     class: Class,
-    /// Runs ahead of everything else while the viewer lends its worker to a chat.
     urgent: bool = false,
-    /// At most one is queued; a later one folds into it through `Command.coalesce`.
     coalesces: bool = false,
-    /// A save the person made: leaving runs it rather than dropping it.
     saves: bool = false,
 };
 
-/// `Command` is a tagged union. `rules` names a Rule for every tag. A coalescing kind needs
-/// `fn coalesce(queued: *Command, later: Command) void` on `Command`.
 pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: std.enums.EnumFieldStruct(std.meta.Tag(Command), Rule, null)) type {
     return struct {
         const Self = @This();
@@ -44,13 +34,11 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             return self.find(kind) != null;
         }
 
-        /// The Command of `kind` in the viewer's custody: the one its worker is `running`, else the oldest queued.
         pub fn custody(self: *const Self, running: ?Command, kind: Kind) ?Command {
             if (running) |command| if (std.meta.activeTag(command) == kind) return command;
             return if (self.find(kind)) |index| self.items[index] else null;
         }
 
-        /// Queues `command`; a coalescing kind folds into the one already queued.
         pub fn add(self: *Self, command: Command) error{CommandQueueFull}!void {
             const kind = std.meta.activeTag(command);
             if (rule(kind).coalesces) if (self.find(kind)) |index| {
@@ -62,7 +50,6 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             self.len += 1;
         }
 
-        /// The next Command to run: the first urgent one while lent, otherwise the oldest.
         pub fn next(self: *Self, lent: bool) ?Command {
             if (lent) for (self.items[0..self.len], 0..) |command, index| {
                 if (rule(std.meta.activeTag(command)).urgent) return self.take(index);
@@ -70,7 +57,6 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             return if (self.len == 0) null else self.take(0);
         }
 
-        /// The oldest save still queued, for a viewer that is leaving.
         pub fn nextSave(self: *Self) ?Command {
             for (self.items[0..self.len], 0..) |command, index| {
                 if (rule(std.meta.activeTag(command)).saves) return self.take(index);
@@ -78,12 +64,10 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             return null;
         }
 
-        /// The queued Commands, oldest first, for a shell that must release what they own.
         pub fn queued(self: *const Self) []const Command {
             return self.items[0..self.len];
         }
 
-        /// Removes the Command at `index` in `queued()`, for a shell that cancels it before it runs.
         pub fn withdraw(self: *Self, index: usize) Command {
             return self.take(index);
         }
@@ -133,7 +117,6 @@ test "a Command queue runs the oldest first, an urgent one first while lent, and
         const urgent_second = lent and !TestQueue.rule(first).urgent and TestQueue.rule(second).urgent;
         try std.testing.expectEqual(if (urgent_second) second else first, std.meta.activeTag(taken));
         if (folded) {
-            // The later ask folds into the queued one and carries its ticket.
             try std.testing.expectEqual(@as(?u8, 2), taken.host);
             try std.testing.expect(queue.empty());
             continue;
@@ -152,7 +135,6 @@ test "a Command queue refuses past its capacity, and keeps saves for leaving" {
     try queue.add(.{ .stop = 3 });
     try std.testing.expect(queue.full());
     try std.testing.expectError(error.CommandQueueFull, queue.add(.{ .read = 4 }));
-    // A coalescing kind folds in even when full.
     try queue.add(.{ .host = 5 });
     try std.testing.expect(queue.holds(.host));
 

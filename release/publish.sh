@@ -5,7 +5,7 @@ rui_publish() {
     if [ -e "$_rui_link" ] || [ -L "$_rui_link" ]; then _rui_had=1; fi
     _rui_old_bin=$(_rui_target "$_rui_link")
     _rui_old=$(_rui_label "$_rui_link" "${_rui_old_bin%/bin/rui}")
-    _rui_receipt=$("$2/bin/rui" --publish-install "$HOME" "$2" "${4:-intentional-source}") || return 1
+    _rui_receipt=$("$2/bin/rui" --publish-install "$HOME" "$2" "${3:-intentional-source}") || return 1
     _rui_publication=unknown
     case $_rui_receipt in
         *'"outcome":"installed"'*) _rui_publication=installed ;;
@@ -15,9 +15,9 @@ rui_publish() {
         set +eu
         _rui_after=$(_rui_target "$_rui_link")
         if [ -n "$_rui_after" ]; then
-            _rui_observe "$1" "${_rui_after%/bin/rui}" "$3"
+            _rui_observe "$1" "${_rui_after%/bin/rui}"
             _rui_render "$1"
-            _rui_path "$1" "$2" "${4:-intentional-source}"
+            _rui_path "$1" "$2" "${3:-intentional-source}"
         else
             printf 'Publication completed, but the selected command could not be inspected. Check %s.\n' "$_rui_link" >&2
         fi

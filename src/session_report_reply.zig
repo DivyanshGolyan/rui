@@ -85,7 +85,6 @@ pub fn Reply(comptime Capture: type) type {
             });
         }
 
-        /// Separates a list's rows: every row after a list's first is preceded by a comma.
         const Rows = struct {
             count: usize = 0,
 
@@ -444,7 +443,6 @@ pub const ToolName = struct {
     }
 };
 
-/// A listed Action's tool name, or `{"type":"unavailable"}` once a database team deleted it (#2371).
 pub const ReportedTool = struct {
     name: ?[]const u8,
 
@@ -560,7 +558,6 @@ pub const CurrentJson = struct {
         ordinal: u64,
         published_at: u64,
         text: protocol.AvailableContentJson,
-        /// The value's first line, cut, so a list names it without reading the value.
         line: []const u8,
 
         pub const openapi_name = "domainreportCurrentJsonBackgroundValue";
@@ -729,7 +726,6 @@ pub const FullJson = struct {
     };
 };
 
-/// Keeps a report reply's bytes in memory for tests.
 const TestText = struct {
     bytes: [4096]u8 = undefined,
     len: usize = 0,
@@ -774,9 +770,7 @@ test "CM-84 report lists put a comma between rows, none before a list's first ro
     const contents: session_report.FullRow = .{ .revision_contents = .{ .instructions = owned, .output_schema = .unavailable } };
     const recent_json = "{\"turn\":\"1\",\"message\":\"m\",\"outcome\":\"o\"}";
     const decision_json = "{\"command_key\":\"k\",\"action\":\"a\",\"decision\":\"deny\",\"status\":\"accepted\",\"code\":\"c\"}";
-    // Revision contents continue the row before them, so they start with their own comma.
     const contents_json = ",\"instructions\":{\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"owner\":{\"revision\":\"1\",\"field\":\"instructions\"}},\"output_schema\":{\"type\":\"unavailable\"}}";
-    // Owned and unavailable revision contents carry no inline text, so no text is ever streamed.
     const NoText = struct {
         pub fn stream(_: @This(), _: session_report.Text, _: anytype) !void {
             unreachable;
@@ -786,7 +780,6 @@ test "CM-84 report lists put a comma between rows, none before a list's first ro
         var text: TestText = .{};
         var reply: Reply(TestText) = undefined;
         reply.init(&text, execution);
-        // Two consecutive lists in each profile, each with `count` rows.
         for ([_]session_report.List{ .recent_messages, .resolved_actions }) |list| {
             try reply.open(list);
             for (0..count) |_| try reply.row(&recent);

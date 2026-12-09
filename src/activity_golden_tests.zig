@@ -140,7 +140,6 @@ fn normalizeTimes(bytes: *[]u8, value: std.json.Value) !void {
                 {
                     try replaceField(bytes, key, child.string, "<time>");
                 } else if (std.mem.eql(u8, key, "tools") and child == .object) {
-                    // The offered set's digest changes with every built-in tool's text.
                     try replaceField(bytes, "sha256", child.object.get("sha256").?.string, "<tools>");
                 } else try normalizeTimes(bytes, child);
             }
@@ -224,7 +223,6 @@ test "activity golden every kind" {
         .{ .reasoning = .{ .operation = 3, .part = .summary, .content = .{ .value = .{ .text = content } } } },
     };
     comptime std.debug.assert(values.len == std.meta.tags(protocol.ActivityItem.Kind).len);
-    // Every kind spans two pages, since a page holds at most 16 items.
     const goldens = [_][]const u8{ every_kind, every_kind_rest };
     comptime std.debug.assert(values.len <= goldens.len * @import("activity_read.zig").ActivityPage.items);
     for (goldens, 0..) |golden, page| try renderEveryKind(&values, page * @import("activity_read.zig").ActivityPage.items, golden, presentation, content);

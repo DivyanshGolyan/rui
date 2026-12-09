@@ -1,17 +1,3 @@
-/**
- * The `pi-durable-storage@1` spoke's translator: pi-durable entries to `transcript/1` items, the
- * hub `src/import_transcript.zig` owns. It is the one owner of the mapping; the reader
- * (`read.ts`) only pages entries into it, and the import (`import.ts`) only sends what it yields.
- *
- * pi-durable records a call and its result as two entries, and the hub's rule is that a call
- * carries its result, so the translator holds an assistant entry until its calls' results arrive.
- * A call still outstanding when the next entry displaces it is what the source lost, which the hub
- * says with outcome `lost`.
- *
- * Nothing is left behind uncounted: every entry, part, call and override the translator cannot say
- * raises its reason in `PiSkipped`.
- */
-
 import type { TranscriptItem, TranscriptPart, TranscriptReply, TranscriptResult } from "../history-import.ts";
 import {
 	PI_ENTRY,
@@ -77,11 +63,6 @@ export function anySkipped(skipped: PiSkipped): boolean {
 	return Object.values(skipped).some((count) => count > 0);
 }
 
-/**
- * The Rui dialect each pi-ai `api` writes its reasoning in (`src/codec_abi.zig` names the two).
- * An api absent here keeps its own name as the dialect: the hub takes any name, and the Host then
- * drops the reasoning as another dialect's and counts it in `droppedReasoning`.
- */
 const DIALECTS: Readonly<Record<string, string>> = {
 	"openai-responses": "openai_responses",
 	"azure-openai-responses": "openai_responses",
@@ -89,17 +70,14 @@ const DIALECTS: Readonly<Record<string, string>> = {
 	"anthropic-messages": "anthropic_messages",
 };
 
-/** One assistant entry held until its calls' results arrive. */
 interface Held {
 	readonly ordinal: number;
 	readonly dialect: string;
 	readonly model: string;
 	readonly replies: TranscriptReply[];
-	/** `toolCallId` to its index in `replies`, for the results still to come. */
 	readonly outstanding: Map<string, number>;
 }
 
-/** One emitted item's entry, so a later head resolves to the ordinal that entry reached. */
 interface Mark {
 	readonly entry: number;
 	readonly ordinal: number;
@@ -112,10 +90,8 @@ interface Mark {
  */
 export class PiTranslator {
 	readonly skipped: PiSkipped = noneSkipped();
-	/** The ordinal the next item takes. Ordinals count items from 0, as the hub's `first_kept` does. */
 	#next = 0;
 	#held: Held | undefined;
-	/** Ascending by `entry`, so a head's first kept item is one binary search. */
 	readonly #marks: Mark[] = [];
 
 	/** The items `entry` completes, which may be none. */
@@ -132,7 +108,6 @@ export class PiTranslator {
 		return this.#flush();
 	}
 
-	/** A `pi.tool-result` resolves the held call its `toolCallId` names, and is no item of its own. */
 	#result(entry: PiEntryRecord): TranscriptItem[] {
 		const message = single<PiToolResultMessage>(entry, "toolResult");
 		if (message === undefined) {
@@ -148,7 +123,6 @@ export class PiTranslator {
 		held.outstanding.delete(message.toolCallId);
 		const reply = held.replies[at];
 		if (reply !== undefined && reply.kind === "call") held.replies[at] = { ...reply, result: this.#resultOf(message) };
-		// The entry reached the held item's ordinal, so a head pointing here starts at that item.
 		this.#marks.push({ entry: entry.id, ordinal: held.ordinal });
 		return held.outstanding.size === 0 ? this.#flush() : [];
 	}
@@ -157,7 +131,6 @@ export class PiTranslator {
 		return { outcome: message.isError ? "failed" : "succeeded", parts: this.#parts(message.content) };
 	}
 
-	/** Sends the held assistant item, if any. */
 	#flush(): TranscriptItem[] {
 		const held = this.#held;
 		if (held === undefined) return [];
@@ -165,8 +138,6 @@ export class PiTranslator {
 		return [{ kind: "assistant", dialect: held.dialect, model: held.model, replies: held.replies }];
 	}
 
-	/** The item `entry` is, or undefined when it is no item of the hub's. Every item but a held
-	 * assistant's is returned at once; a held one takes its ordinal here and is sent later. */
 	#item(entry: PiEntryRecord): TranscriptItem | undefined {
 		switch (entry.kind) {
 			case PI_ENTRY.user: {
@@ -190,8 +161,6 @@ export class PiTranslator {
 			}
 			case PI_ENTRY.reset:
 			case PI_ENTRY.compaction: {
-				// A reset heads itself and a compaction the first entry it kept, so a head's own
-				// mark goes in first: it is the ordinal a self-head and a lost head both resolve to.
 				const ordinal = this.#mark(entry.id);
 				const summary = summaryOf(entry.model);
 				const head = entry.kind === PI_ENTRY.reset ? entry.id : entry.head;
@@ -204,7 +173,6 @@ export class PiTranslator {
 		}
 	}
 
-	/** The ordinal of the first item at or after entry `head`; `own` when no item is. */
 	#firstKept(head: number, own: number): number {
 		let low = 0;
 		let high = this.#marks.length;
@@ -216,8 +184,6 @@ export class PiTranslator {
 		return this.#marks[low]?.ordinal ?? own;
 	}
 
-	/** The one owner of an item's ordinal: takes the next one for the item entry `id` reached, and
-	 * records it so a later head resolves to it. */
 	#mark(id: number): number {
 		const ordinal = this.#next;
 		this.#marks.push({ entry: id, ordinal });
@@ -225,14 +191,11 @@ export class PiTranslator {
 		return ordinal;
 	}
 
-	/** Takes the next ordinal for `item` and records the entry that reached it. */
 	#take(entry: PiEntryRecord, item: TranscriptItem): TranscriptItem {
 		this.#mark(entry.id);
 		return item;
 	}
 
-	/** A kind that needs a model has none, so it is display-only. A reset without one is still a
-	 * head, and never reaches here. */
 	#noModel(): undefined {
 		this.skipped.displayOnly += 1;
 		return undefined;
@@ -243,7 +206,6 @@ export class PiTranslator {
 		return undefined;
 	}
 
-	/** Holds the assistant item until the results of its calls arrive. */
 	#hold(entry: PiEntryRecord, message: PiAssistantMessage): undefined {
 		const dialect = DIALECTS[message.api] ?? message.api;
 		const replies: TranscriptReply[] = [];
@@ -261,9 +223,8 @@ export class PiTranslator {
 					this.skipped.call += 1;
 					continue;
 				}
-				// A repeated id would break the hub's `repeated_call_id`, and only the first call
-				// of that id could take a result anyway.
-				if (outstanding.has(call.call_id) || replies.some((reply) => reply.kind === "call" && reply.call_id === call.call_id)) {
+				const repeatedCallId = (id: string) => outstanding.has(id) || replies.some((reply) => reply.kind === "call" && reply.call_id === id);
+				if (repeatedCallId(call.call_id)) {
 					this.skipped.call += 1;
 					continue;
 				}
@@ -279,7 +240,6 @@ export class PiTranslator {
 		return undefined;
 	}
 
-	/** The parts the hub carries, with the rest counted. */
 	#parts(content: readonly (PiTextContent | PiImageContent)[]): TranscriptPart[] {
 		const parts: TranscriptPart[] = [];
 		for (const block of content) {
@@ -306,7 +266,6 @@ export function translate(entries: Iterable<PiEntryRecord>): { items: Transcript
 	return { items, skipped: translator.skipped };
 }
 
-/** The one model message of `entry`, when it holds exactly that one and it has `role`. */
 function single<T extends PiMessage>(entry: PiEntryRecord, role: T["role"]): T | undefined {
 	const model = entry.model;
 	if (model === undefined || model.length !== 1) return undefined;
@@ -314,15 +273,12 @@ function single<T extends PiMessage>(entry: PiEntryRecord, role: T["role"]): T |
 	return message.role === role ? (message as T) : undefined;
 }
 
-/** What one `pi.system` entry added to the prompt: its own instructions, then the sections it
- * declares. A `null` section removes one, and the hub has no member for a removal. */
 function instructionsOf(message: PiSystemMessage): string {
 	const parts = [textOf(message.content)];
 	for (const section of Object.values(message.sections ?? {})) if (section !== null) parts.push(section);
 	return parts.filter((part) => part.length !== 0).join("\n\n");
 }
 
-/** A reset's handoff text or a compaction's summary, both `[UserMessage]`. */
 function summaryOf(model: readonly PiMessage[] | undefined): string | undefined {
 	const message = model?.length === 1 ? model[0]! : undefined;
 	if (message === undefined || message.role !== "user") return undefined;
@@ -335,27 +291,17 @@ function textOf(content: string | readonly { readonly type: string; readonly tex
 	return content.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n\n");
 }
 
-/**
- * The reasoning bag the dialect's codec reads back (`src/codecs/responses.zig`,
- * `src/codecs/messages.zig`), built from what pi-ai stored for the provider to replay:
- * for the Responses family the reasoning item as JSON, for Anthropic Messages the signature or
- * the redacted payload. Undefined when nothing replayable was stored.
- */
 function bagOf(dialect: string, block: PiThinkingContent): string | undefined {
 	const signature = block.thinkingSignature ?? "";
-	// Every dialect replays only what the provider gave back: without it there is nothing to send.
 	if (signature.length === 0) return undefined;
 	if (dialect === "anthropic_messages") {
 		return block.redacted === true
 			? JSON.stringify({ type: "redacted_thinking", data: signature })
 			: JSON.stringify({ type: "thinking", thinking: block.thinking, signature });
 	}
-	// Every other dialect, served or not, replays that verbatim.
 	return signature;
 }
 
-/** A call with its result still to come. The hub needs one, so an outstanding call carries the
- * `lost` result until its `pi.tool-result` entry replaces it. */
 function callOf(block: PiToolCall): Extract<TranscriptReply, { kind: "call" }> | undefined {
 	if (block.id.length === 0 || block.name.length === 0) return undefined;
 	return {

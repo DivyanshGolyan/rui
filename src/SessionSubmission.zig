@@ -20,7 +20,6 @@ pub const FirstCreation = submission_core.FirstCreation;
 pub const Created = submission_core.Created;
 
 pub const Intent = submission_core.Intent(Input.Ticket);
-/// The send's state and its rules; this file runs its I/O.
 pub const Core = submission_core.Core(Input.Ticket);
 pub const Kind = original_state.Kind;
 pub const State = original_state.State;
@@ -37,7 +36,6 @@ store: []const u8,
 core: Core,
 directory: []const u8,
 input: *Input,
-/// The folder holding each held image's bytes in a file named by its digest.
 image_directory: []const u8 = "",
 environment: client.Environment,
 task: Task = .{},
@@ -48,7 +46,6 @@ creation_seal: ?client.CaptureSeal = null,
 reply_buffer: client.ReplyBuffer = .{},
 reply: ?protocol_reply.MutationReply = null,
 
-/// What the send's state says now, with whether its worker is out.
 pub fn facts(self: *const Self) Core.Facts {
     return self.core.facts(self.task.thread != null);
 }
@@ -58,10 +55,12 @@ pub fn begin(self: *Self, intent: Intent, before: ?queue_lifecycle.Queue) !void 
     errdefer self.stepCore(.abandon) catch unreachable;
     self.reply = null;
     const target: client.CaptureTarget = .{ .generated = self.directory };
-    // The capture's location names the key in the core's own buffer, so the request and the send state share one key.
-    self.target = .{ .reserved = try target.resolve(self.io, &self.path, &self.core.key) };
-    if (intent == .first_message) self.target.reserved.seal = &self.creation_seal;
-    try self.stepCore(.reserved);
+    var key: [36]u8 = undefined;
+    var location = try target.resolve(self.io, &self.path, &key);
+    try self.stepCore(.{ .reserved = key });
+    location.key = &self.core.key;
+    if (intent == .first_message) location.seal = &self.creation_seal;
+    self.target = .{ .reserved = location };
     try self.startWorker(submit);
     try self.stepCore(.launched);
 }
@@ -90,7 +89,6 @@ pub fn send(self: *Self, request: Request) !Core.Effect {
     }
 }
 
-/// Steps the core and carries out its effect on the draft and the capture.
 fn stepCore(self: *Self, event: Core.Event) !void {
     _ = try self.stepped(event);
 }
@@ -289,7 +287,6 @@ pub fn join(self: *Self) End {
     return self.joined(self.task.join());
 }
 
-/// Hands the worker's outcome and the Host's reply to the core and carries out what it decides.
 fn joined(self: *Self, worker: anyerror!void) End {
     const result: anyerror!submission_core.Answered = if (worker) |_| answered: {
         const reply = &self.reply.?;
@@ -304,7 +301,6 @@ fn heldTicket(self: *const Self) ?Input.Ticket {
     return self.facts().held;
 }
 
-/// The message this send still holds, as the queue shows it.
 pub fn message(self: *const Self) ?struct { text: []const u8, has_image: bool } {
     const ticket = self.heldTicket() orelse return null;
     return .{ .text = self.input.message(ticket) catch unreachable, .has_image = (self.input.messageImages(ticket) catch unreachable).len != 0 };
@@ -320,7 +316,6 @@ pub const Verdict = submission_core.Verdict;
 
 pub const Probe = submission_core.Probe;
 
-/// Reads the Host's observation of a settled message's key.
 pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
     if (observed.status != .accepted or observed.kind != .message) return .unverified;
     return switch (observed.state orelse return .unverified) {
@@ -371,8 +366,6 @@ fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?C
         .require_model = true,
     };
     const images = try self.input.messageImages(ticket);
-    // A draft can hold up to `Input.max_images` paths of `max_path_bytes` each, far too much for the stack; the arena
-    // lives until the capture below has read the operands.
     var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
     defer arena.deinit();
     if (images.len != 0) {
@@ -388,7 +381,6 @@ fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?C
     return client.captureMessage(io, input, self.target).get();
 }
 
-/// The file that holds `image`'s bytes: its digest in lowercase hex inside `directory`.
 fn imagePath(buffer: []u8, directory: []const u8, image: Input.Image) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{s}/{s}", .{ directory, &@import("draft_image_store.zig").fileName(image.digest()) });
 }
@@ -707,7 +699,6 @@ test "first Message recovers only the sealed creation and settles its draft once
     };
 }
 
-/// The pixel fixture, kept in `directory` under its digest the way the draft image store keeps a pasted image.
 fn keptFixtureImage(io: std.Io, directory: std.Io.Dir) !Input.Image {
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     const image = try Input.Image.validate(png);

@@ -148,7 +148,6 @@ fn mcpOfferJoinsSql(comptime operation_alias: []const u8) []const u8 {
     return "JOIN tool_set_member member ON " ++ offerMemberSql(operation_alias) ++ offered_tool_join;
 }
 
-/// An offered MCP tool named by `name_bytes`, an SQL expression for a name's bytes.
 fn mcpNameSql(comptime name_bytes: []const u8) []const u8 {
     return "AND @bytes(tool.name)=" ++ name_bytes ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
 }
@@ -181,7 +180,6 @@ pub fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []c
         "WHERE tool_call.operation_id=" ++ action ++ ".parent_operation_id AND tool_call.call_ordinal=" ++ action ++ ".call_ordinal AND " ++ offered_name_sql;
 }
 
-/// A person's or peer's Message arrived after the approval was asked, which declines it; `index` names the hint the statement reads it by.
 fn messageDeclinesApproval(comptime action: []const u8, comptime index: ?[]const u8) rules.Expr {
     return rules.of("EXISTS(SELECT 1 FROM admission m @index({index}) WHERE m.session_ref={action}.session_ref AND {message} AND m.admission_position>{action}.approval_position)", .{
         .index = index,
@@ -190,7 +188,6 @@ fn messageDeclinesApproval(comptime action: []const u8, comptime index: ?[]const
     });
 }
 
-/// An approval can still take a person's decision: unauthorized, unresolved, its Turn open or the Action backgrounded, and no Message declined it.
 pub fn externalDecisionEligible(comptime action: []const u8, comptime turn: []const u8) rules.Expr {
     return rules.of("{action}.authorized=0 AND {action}.resolution_code IS NULL AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {declines}", .{
         .action = action,
@@ -218,7 +215,6 @@ fn sessionStop(comptime action: []const u8, comptime operation: []const u8) rule
     return rules.of("source_stop.session_ref={action}.session_ref AND {selects}", .{ .action = action, .selects = stopSelects(action, operation) });
 }
 
-/// A Session is stopped for what `selected` picks: a stop of that Session that selects it, or an unsettled stop owed to it as a child.
 pub fn sessionStopped(comptime session: rules.Expr, comptime selected: rules.Expr) rules.Expr {
     return rules.of("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref={session} AND {selected}) OR EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref={session} AND owed.settled=0))", .{ .session = session, .selected = selected });
 }
@@ -227,9 +223,6 @@ pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []cons
     return "SELECT source_stop.command_key FROM command source_stop WHERE " ++ rules.render(sessionStop(action, operation));
 }
 
-/// An Action is stopped directly by another Action's stop_action call, or by an accepted action_stop command that
-/// selected it rather than answering with its final Resolution.
-///
 /// The command probe names `command_action`: almost every command row leaves `action_id` null, so MySQL's statistics
 /// give that index one distinct value and cost a keyed probe the same as reading the whole table.
 pub fn directStop(comptime action: []const u8) rules.Expr {
@@ -244,7 +237,6 @@ pub fn actionStopped(comptime action: []const u8, comptime operation: []const u8
     });
 }
 
-/// A stop is complete once its selected Turn has ended by `end` and every Action it covers was accepted by then.
 pub fn stopCompleted(comptime stop: []const u8, comptime turn: []const u8, comptime end: rules.Expr) rules.Expr {
     return rules.of("({stop}.selected_turn_id IS NULL OR ({turn}.outcome_position IS NOT NULL AND ({end} IS NULL OR {turn}.outcome_position<={end}))) AND " ++
         "NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref={stop}.session_ref AND selected_action.action_id<={stop}.action_cutoff AND " ++
@@ -264,7 +256,6 @@ pub fn unresolved(comptime action: []const u8) rules.Expr {
     return rules.of("{action}.resolution_code IS NULL", .{ .action = action });
 }
 
-/// An Action may still run: unresolved, its Turn open or the Action backgrounded, and not stopped.
 pub fn eligible(comptime action: []const u8, comptime operation: []const u8, comptime turn: []const u8) rules.Expr {
     return rules.of("{unresolved} AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {stopped}", .{
         .unresolved = unresolved(action),
@@ -274,15 +265,12 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
     });
 }
 
-/// An authorized call that has not been attempted may still run.
 pub const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
 
 fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
 }
 
-/// Each call's runner must be ready for it: provider, app and imported calls are not the Host's to start, an MCP call
-/// waits for an open MCP lane, a Bash call for the Bash preparation lane, and a built-in stop_action for its targets.
 const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.imported) ++ ") " ++
     "AND (?2=1 OR NOT " ++ runnerIs(.mcp) ++ ") AND (?3=1 OR NOT " ++ runnerIs(.bash) ++ ") " ++
     "AND (NOT " ++ runnerIs(.core) ++ " OR " ++ stop_targets_settled_sql ++ ")";
@@ -290,7 +278,6 @@ const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.a
 const stop_targets_settled_sql = "NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
     "WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL)";
 
-/// Which ready-set lane a call's runner starts it in; a lane that is not open now holds its calls back.
 fn laneSql(comptime lane: ready_set.Lane) []const u8 {
     return switch (lane) {
         .core => runnerIs(.core) ++ " AND " ++ stop_targets_settled_sql,
@@ -300,21 +287,16 @@ fn laneSql(comptime lane: ready_set.Lane) []const u8 {
     };
 }
 
-/// The Session's oldest call ready in `lane`, packed as its action_id times two plus one when a database team deleted
-/// its arguments (#2371); `ready_set_row.unpackCall` reads it back.
 pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane) []const u8 {
     return "(SELECT min(action.action_id*2+(CASE WHEN arguments.content_id IS NULL THEN 1 ELSE 0 END)) " ++ ready_call_from_sql ++
         "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
 }
 
-/// What a ready-call read joins: each Action with its Operation, Turn and call, the tools its Operation offered (a read
-/// keeps those `offered_name_sql` matches), and its arguments, NULL when a database team deleted them.
 pub const ready_call_from_sql = "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
     "JOIN turn active ON active.turn_id=operation.turn_id " ++
     "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
     content_domain.Field.join("arguments", "tool_call.arguments_content_id");
 
-/// Every call takes a free execution slot to start, whatever its runner (Divyansh 12-05: no exemption for stop_action).
 const slot_sql = "?1=1";
 
 const ReadyActionRow = struct {
@@ -330,8 +312,6 @@ const ReadyActionRow = struct {
     arguments_gone: bool,
 };
 
-/// The oldest call any runner can start now, read in one walk of the ready index, and whether a database team
-/// deleted its arguments (#2371).
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
         .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background," ++
@@ -348,7 +328,6 @@ fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, compti
     });
 }
 const next_ready_action = NextReadyAction(" @index(action_operation_executable)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
-/// The call the ready set picked, if it is still the one any runner can start now.
 const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 });
 pub const next_ready_action_sql = next_ready_action.sql;
 
@@ -357,7 +336,6 @@ fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Resul
     a.read(next_ready_action, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, next);
 }
 
-/// Reads the oldest ready call: every Session's when `picks` is null, else only the one the ready set picked.
 fn queueReadyCall(a: anytype, capacity: Capacity, picks: ?*const Picks, next: *next_ready_action.Result) void {
     const chosen = picks orelse return queueNextReady(a, capacity, next);
     const action_id = chosen.call orelse {
@@ -368,13 +346,10 @@ fn queueReadyCall(a: anytype, capacity: Capacity, picks: ?*const Picks, next: *n
     a.read(ready_action_at, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open, .action_id = action_id }, next);
 }
 
-/// What the ready set picked for the action lanes: the oldest ready call among the open lanes and the oldest
-/// declined approval, by action id, each read again before it is used.
 pub const Picks = struct {
     call: ?u64,
     declined: ?u64,
 
-    /// Which picks' reads found nothing: the set held work a commit that did not touch its Session ended.
     pub fn missed(picks: *const Picks, call: anytype, declined: anytype) Miss {
         return .{ .call = picks.call != null and call == null, .declined = picks.declined != null and declined == null };
     }
@@ -389,8 +364,6 @@ pub const Picks = struct {
     };
 };
 
-/// A Message that arrived after an approval was asked declines it; the Host records that decline, which is not a tool call.
-/// The Session's oldest approval that a later Message declines.
 pub fn readyDeclineSql(comptime session: []const u8) []const u8 {
     return "(SELECT min(action.action_id) FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id WHERE action.session_ref=" ++ session ++ " AND " ++ declined_sql ++ ")";
@@ -413,7 +386,6 @@ fn MessageDeclinedAction(comptime scope: []const u8, comptime Args: type) type {
 }
 const DeclinedRow = struct { action_id: rsql.Positive, session: Bounded(session_id.max_reference_bytes) };
 const message_declined_action = MessageDeclinedAction("", struct {});
-/// The declined approval the ready set picked, if a later Message still declines it.
 const declined_action_at = MessageDeclinedAction("action.action_id=?1 AND ", struct { action_id: u64 });
 
 pub const CoreTool = tool_defs.CoreTool;
@@ -449,12 +421,9 @@ pub const CoreWork = union(enum) {
     read_image: ReadyAction,
     github_pr_watch: ReadyAction,
     timer: ReadyAction,
-    /// A ready call whose arguments a database team deleted (#2371): it never runs, and its result says so.
     unavailable_arguments: ReadyAction,
 };
 
-/// The result of a call refused because its arguments are gone: the model sees `{}` as the call's
-/// arguments and this as its result, so it never reads a result of arguments it did not write.
 pub const unavailable_arguments_text = "Failed, not run: this call's arguments are no longer in the Store.";
 
 pub const ending_stop_sql = "EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=e.source_id) AS stopped," ++
@@ -491,13 +460,11 @@ pub fn owedStopKey(buffer: []u8, child: []const u8, cause: []const u8, position:
     return std.fmt.bufPrint(buffer, "rui.core/stop/{s}/{s}/{d}", .{ child, cause, position });
 }
 
-/// The core lane's work, oldest first: owed stops, endings and forwards, a Message's decline, then the oldest ready call.
 pub const CoreSelection = struct {
     links: WorkProbe = .{},
     declined: message_declined_action.Result = undefined,
     ready: next_ready_action.Result = undefined,
 
-    /// Reads every Session's work when `picks` is null, else the links and only what the ready set picked.
     pub fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity, picks: ?*const Picks) void {
         selection.links.queue(a);
         if (picks) |chosen| {
@@ -507,8 +474,6 @@ pub const CoreSelection = struct {
     }
 };
 
-/// Work whose writers touch other Sessions than the one it waits in (an owed stop, a child's ending, a forward),
-/// which the ready set does not hold, so the survey reads it.
 pub const WorkProbe = struct {
     stop: owed_stop.Result = undefined,
     ending: owed_ending.Result = undefined,
@@ -529,9 +494,6 @@ fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child)
     return .{ .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
 }
 
-/// The work the core lane takes next: owed stops, endings and forwards first, then a Message's decline, then the
-/// oldest ready call when its runner is not Bash; a Bash call is the Bash lane's. A ready call whose arguments are
-/// gone is the core lane's whatever its runner.
 pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?CoreWork {
     var selection: CoreSelection = .{};
     selection.queue(a, capacity, picks);
@@ -575,7 +537,6 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
                 .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
                 .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
                 .session = try .from(&found.session.ref),
-                // The same read found the arguments present, so a missing row now is damage, not a deletion (#2371).
                 .arguments = actionContent(a, &found.session.ref, found.action_id.get(), .arguments) catch |err| return if (err == error.ContentNotFound) error.CorruptStore else err,
             },
         },
@@ -640,11 +601,7 @@ pub const ActionExecutionInput = struct {
             name: Bounded(tool_name.max_bytes),
             remote_name: Bounded(tool_name.max_bytes),
             server: Bounded(tool_defs.max_server_bytes),
-            /// The tool's input schema; null when a database team deleted it (#2371), and the call carries
-            /// `tool_record.unavailable(.mcp, .input_schema)`, the stand-in the offer showed.
             input_schema: ?ContentReference,
-            /// The Session's app metadata at the calling Operation's settings revision (#1654); null when none is set
-            /// or a database team deleted its content.
             metadata: ?ContentReference,
         },
     },
@@ -688,12 +645,10 @@ pub fn actionContent(a: anytype, session_ref: []const u8, action_id: u64, field:
     a.read(action_call_position, .{ .action_id = action_id, .session = session_ref }, &found);
     try a.run();
     const position = (found orelse return error.ActionNotFound).position.get();
-    // A field a database team deleted (#2371) has no content to read.
     const reference = (try reads_domain.proposal(a, session_ref, position)).fields[@backingInt(field)] orelse return error.ContentNotFound;
     return .{ .length = reference.length, .digest = reference.digest };
 }
 
-/// Takes the oldest ready call when it is a Bash call, as the Bash lane does.
 pub const AdmitNextAttempt = struct {
     pub const rounds = transition.rounds(.{ .candidate = .{.always} });
     pub const round_budget = 2;
@@ -777,8 +732,6 @@ pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bi
     const position = (row.position orelse return error.CorruptStore).get();
     const proposal = try reads_domain.proposal(a, out.session.slice(), position);
     if (!row.runner_matches) return error.StaleActionAttemptBinding;
-    // Selection refuses a call whose arguments a database team deleted before its attempt (#2371); a row
-    // deleted after the attempt committed is not yet settled for a running call, and still fences.
     const reference = proposal.fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     out.timeout_ms = row.timeout_ms.get();
@@ -968,8 +921,6 @@ pub const SettleAttempt = struct {
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
-    /// `captures` holds the AGENTS.md files the call reached; they commit with its result or not at all.
-    /// `claimant` is set when an app answers a call it claimed: the answer counts only while the claim is still its own.
     pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
     pub const Result = ActionSettlement;
     pub const Ordinary = store_core.Ordinary.action_attempt;
@@ -994,7 +945,6 @@ pub const SettleAttempt = struct {
         switch (at) {
             .facts => {
                 if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
-                // An app call settles only by its claimant's answer, and only an app call has a claimant.
                 if (found.runner == .app) {
                     const claimant = t.input.claimant orelse return error.StaleActionAttemptBinding;
                     const held = found.sender_handle orelse return error.StaleActionAttemptBinding;
@@ -1043,9 +993,6 @@ pub const SettleAttempt = struct {
     }
 };
 
-/// Every attempted call no runner holds, after a Host start. App calls this Host instance's lines
-/// claimed (handles in `live`) are still held by their apps. Opening the Store clears every handle, so an
-/// earlier instance's claim has none: `IS NOT NULL` keeps the exclusion from going unknown, which would skip it.
 const uncertain_actions = rsql.Read(.{
     .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
@@ -1057,11 +1004,8 @@ const uncertain_actions = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// One held call and its sender, so a sweep of closed lines can tell which line holds it.
 const HeldRow = struct { action_id: rsql.Positive, sender_handle: ?Bounded(app_call.handle_bytes) };
 
-/// The app calls a Host instance's claimant lines hold. A sweep rescans them from the start each
-/// pass: they number at most the open and just-closed lines' calls in flight.
 const line_claims = rsql.Read(.{
     .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
@@ -1072,7 +1016,6 @@ const line_claims = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// `restarts_left` is an app call's (`app_call.cutOff`); null for any other runner.
 pub const held_facts = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.app_restarts_left AS restarts_left FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
@@ -1121,16 +1064,12 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
     };
 }
 
-/// NULL when no offered tool carries the call's name, as when its name content was deleted.
 fn attemptRunnerSql() []const u8 {
     return "(" ++ offeredCallSelectSql("action", "operation", tool_defs.sql.runnerOf("tool.owner", "tool.name")) ++ ")";
 }
 
 pub const stopped_text = "Action was stopped.";
 
-/// Resolves an attempted call that no runner will settle: its Host restarted, its claimant line
-/// closed, or its claimed wait passed. A stopped call resolves `cancelled`, any other `otherwise`.
-/// `found` comes from `held_facts`, and `completion` from `turn_domain.stopped_turn`, in earlier rounds.
 pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, otherwise: ActionResolutionCode) !void {
     const turn_id = found.turn_id.get();
     const positions = try r.positions(found.session);
@@ -1142,7 +1081,6 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
 
 const UncertainChoice = struct {
     active: ActiveOperationFilter,
-    /// Skips the claims of lines still open.
     open: ?app_call.OpenLine = null,
     chosen: ?u64 = null,
 
@@ -1162,9 +1100,6 @@ pub const RecoverUncertain = struct {
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
-    /// Which held calls have lost their runner: after a start, every attempted call except the app
-    /// claims this Host instance's lines hold; after its lines close, the claims of every one of its
-    /// lines no longer open. An app call among them ends as `app_call.cutOff` says.
     pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
     pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
     pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
@@ -1202,7 +1137,6 @@ pub const RecoverUncertain = struct {
             },
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
-                // A stopped call is never offered again, so a stop still wins.
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.session, found.restarts_left);
                 if (t.cut == .offer_again) {
                     r.write(offer_again, .{ .action_id = action_id, .session = found.session });
@@ -1245,7 +1179,6 @@ const ready_facts_from_sql = "FROM action_operation action @index(action_operati
     "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref ";
 const ReadyFacts = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool, timeout_override_ms: ?rsql.Positive };
 
-/// What taking a call `runner` runs re-reads by id: the call is still ready and still that runner's.
 fn readyFacts(comptime runner: tool_defs.Runner) type {
     return rsql.Read(.{
         .sql = ready_facts_sql ++ (if (runner == .bash) "action.bash_timeout_override_ms" else "NULL") ++ " AS timeout_override_ms " ++ ready_facts_from_sql ++
@@ -1263,7 +1196,6 @@ pub const ReadyAction = struct {
     server: Bounded(tool_defs.max_server_bytes) = .{},
 };
 
-/// The oldest ready call when `runner` runs it; null when there is none or another runner's call comes first.
 pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?ReadyAction {
     if (runner == .core or runner == .provider or runner == .app or runner == .imported) @compileError("only Action runners can select Actions");
     var next: next_ready_action.Result = undefined;
@@ -1416,8 +1348,6 @@ pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *Ac
     }
     out.timeout_ms = row.timeout_ms.get();
     const position = (row.position orelse return error.CorruptStore).get();
-    // Selection refuses a call whose arguments a database team deleted before its attempt (#2371); a row
-    // deleted after the attempt committed is not yet settled for a running call, and still fences.
     const reference = (try reads_domain.proposal(a, out.session.slice(), position)).fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     specific.root = out.session;

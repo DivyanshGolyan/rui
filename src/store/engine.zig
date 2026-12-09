@@ -140,10 +140,10 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn guard(e: *Engine, comptime at_most: bool, rows: u64) bool {
+    pub inline fn guard(e: *Engine, comptime at_most: bool, rows: u64, commit_may_ride: bool) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.guard(at_most, rows),
+            .mysql => |*s| s.guard(at_most, rows, commit_may_ride),
         };
     }
 
@@ -152,6 +152,13 @@ pub const Engine = union(Kind) {
             .sqlite => false,
             .mysql => |*s| s.appendCommit(),
         };
+    }
+
+    pub inline fn markTail(e: *Engine) void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| s.markTail(),
+        }
     }
 
     pub inline fn dropTail(e: *Engine) void {

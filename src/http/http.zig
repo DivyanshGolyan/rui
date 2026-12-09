@@ -11,6 +11,7 @@ const url_value = @import("url");
 
 pub const testing = if (@import("builtin").is_test) struct {
     pub const Peer = @import("testing/Peer.zig");
+    pub const refusedPort = @import("testing/refused.zig").refusedPort;
 } else struct {};
 
 pub const test_access = if (@import("builtin").is_test) struct {
@@ -58,8 +59,6 @@ pub const Trust = tls_client.Trust;
 
 pub const ProtocolRequirement = enum { negotiated, h2_required };
 
-/// What a cleartext (`http://`) origin is spoken to in first: HTTP/2 with prior
-/// knowledge, falling back to HTTP/1.1 when the peer answers in it, or HTTP/1.1 only.
 pub const Cleartext = enum { h2_prior_knowledge, http1 };
 
 pub const Options = struct {
@@ -203,12 +202,10 @@ pub const Stream = extern struct {
         return .{ .cause = rec.cause.?, .request_sent = rec.flags.request_sent };
     }
 
-    /// Bytes in the sink: for a buffer sink, those not yet dropped by `Client.take`.
     pub fn responseLength(self: *const Stream) u64 {
         return recordConst(self).sink_written;
     }
 
-    /// Whether any request byte has left: from then on the peer may act on it.
     pub fn requestSent(self: *const Stream) bool {
         return recordConst(self).flags.request_sent;
     }
@@ -274,8 +271,6 @@ pub const Client = extern struct {
         engine(self).cancel(record(stream));
     }
 
-    /// Drops the first `bytes` of a buffer sink's held response bytes, so a
-    /// stream longer than its buffer can be read as it arrives.
     pub fn take(self: *Client, stream: *Stream, bytes: usize) void {
         engine(self).take(record(stream), bytes);
     }

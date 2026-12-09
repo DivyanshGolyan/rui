@@ -55,7 +55,6 @@ pub const Prepared = struct {
     request: *wire_request.Request,
     environment: ?*SessionEnvironments.Offer,
     parts: ?@import("InputCapture.zig").Loan,
-    /// The connection's slot for a scratch name a reply could not unlink; the connection reclaims it.
     retained_scratch: *?named_scratch.Owner,
 };
 
@@ -74,7 +73,6 @@ pub const Shared = struct {
     usage_asks: *UsageAsks,
     scratch_used: *const std.atomic.Value(u64),
     environments: ?*SessionEnvironments,
-    /// The lines an app may claim calls on; null where the Host serves no lines.
     open_lines: ?*const line_intake.OpenLines = null,
 };
 
@@ -89,7 +87,6 @@ pub const Facts = struct {
     bash_home: ?[]const u8,
 };
 
-/// Each connection's reading and account from one snapshot, so a reading is never shown under another account.
 fn factsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: []protocol.UsageFact) void {
     for (entries, out) |entry, *fact| fact.* = usage.fact(entry.name);
 }
@@ -348,9 +345,7 @@ pub const Replies = struct {
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
         if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
         const entries = self.served.items();
-        // Reading the Host's usage asks for fresher readings; the execution thread reads each stale device-code connection.
         if (self.usage_asks.ask(@intCast(@max(std.Io.Clock.real.now(self.io).toSeconds(), 0)))) self.lifecycle.wakeDispatch();
-        // Off the worker's stack: sixteen facts with their emails are over a Host frame's 8 KiB.
         const allocator = server_reply.allocatorOf(fd);
         const facts = try allocator.alloc(protocol.UsageFact, entries.len);
         defer allocator.free(facts);
@@ -419,8 +414,6 @@ pub const Replies = struct {
         }
     }
 
-    /// Claims the oldest call in the lane that the app serves, for the app's open line. A claim that
-    /// commits after its line closed is cut off at once, so a closed line never keeps a call.
     noinline fn replyAppCallClaim(self: *Replies, fd: *Reply, command: *const protocol.AppCallClaim) !void {
         const lines = self.open_lines orelse return refuse(fd, 409, .invocation_error, "line_closed");
         if (command.line > std.math.maxInt(u32) or !lines.contains(command.line)) return refuse(fd, 409, .invocation_error, "line_closed");
@@ -440,7 +433,6 @@ pub const Replies = struct {
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, reply)});
     }
 
-    /// Settles a claimed call with the app's answer while its handle still holds it.
     noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "app_call_result")) !void {
         const handle = command.handle.slice()[0..store_module.app_call_handle_bytes];
         const bytes = try self.allocator.alloc(u8, @intCast(command.text.length));
@@ -461,8 +453,6 @@ pub const Replies = struct {
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{true});
     }
 
-    /// The three history-import doors (#2081). `server_import.zig` owns the lowering onto the
-    /// Store's import calls; each refusal answers 409 under the name of the rule that refused it.
     fn importer(self: *Replies, retained: *?named_scratch.Owner, request_number: u64) server_import.Importer {
         return .{
             .io = self.io,
@@ -488,12 +478,9 @@ pub const Replies = struct {
 
     noinline fn replyHistoryImportItem(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_item"), retained: *?named_scratch.Owner, request_number: u64) !void {
         var doors = Replies.importer(self, retained, request_number);
-        // An item's parts are the caller's own input, so a fault of their capture refuses this
-        // request where a live Message's parts are refused, under the name the capture gives it,
-        // and not as an observation this Host failed to make.
-        const answer = doors.landItem(command) catch |err| {
-            if (InputCapture.inputRefusal(err)) |refused| return refused;
-            return Replies.refuseRead(self, fd, "history import item", err);
+        const answer = doors.landItem(command) catch |err| switch (InputCapture.fault(err)) {
+            .caller => |refused| return refused,
+            .host => return Replies.refuseRead(self, fd, "history import item", err),
         };
         switch (answer) {
             .refused => |code| return refuse(fd, 409, .invocation_error, code),
@@ -751,7 +738,6 @@ pub const Replies = struct {
             self.store.actionCallId(command.session.slice(), command.action_id)
         else
             self.store.actionArguments(command.session.slice(), command.action_id);
-        // A call id or arguments row a database team deleted (#2371) is unavailable, as on the activity page.
         const resolved = reference catch |err| switch (err) {
             error.ActionNotFound => return refuse(fd, 404, .action_unavailable, "action_not_found"),
             error.ContentNotFound => return refuse(fd, 409, .action_unavailable, @errorName(err)),
@@ -828,9 +814,6 @@ const SessionListExport = struct {
     }
 };
 
-/// A model call's offered tools as one JSON list, in offer order: `[{"name","server","description","input_schema"}]`, with
-/// `server` null for a tool no MCP server owns and `input_schema` the schema's own JSON, or null for a provider tool,
-/// which has none. A description or schema a database team deleted (#2371) reads `{"type":"unavailable"}`.
 const ToolSetExport = struct {
     replies: *Replies,
     digest: [32]u8,
@@ -2091,7 +2074,6 @@ test "an app claims a call only on its open line, a retried claim answers the sa
             return server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
         }
     };
-    // A line that is not open claims nothing.
     {
         const wire = try Exchange.claimed(&replies, &claim);
         defer std.testing.allocator.free(wire);
@@ -2108,7 +2090,6 @@ test "an app claims a call only on its open line, a retried claim answers the sa
         const action_id = (try storage.heldAppCall(&handle)).?.binding.action_id;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"call\":{{\"handle\":\"{s}\",\"session\":\"{s}\",\"action\":\"{d}\",\"name\":\"ask\"}}}}", .{ &handle, session, action_id }), server_reply.bodyOf(wire));
     }
-    // Another claim number finds the only call taken.
     claim.claim = 2;
     {
         const wire = try Exchange.claimed(&replies, &claim);
@@ -2162,7 +2143,6 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var generous = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
-    // Enough shared budget to frame and settle one item, and not enough to spool its result's parts.
     var starved = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 16 << 10 }, &.{});
     var exhausted = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 1 }, &.{});
 
@@ -2170,7 +2150,6 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
         const Item = struct { file: std.Io.File, length: u64 };
         const Opened = struct { session: protocol.Bounded(protocol.max_session_bytes), import_id: u64 };
 
-        /// Lands `item` at `ordinal` through the Host's own import door, answering the wire it sent.
         fn landed(owner: *Fixture, state: *execution_owner.Execution, retention: *output_retention.Queue, session: []const u8, import_id: u64, ordinal: u64, item: Item) ![]u8 {
             owner.retention = retention;
             var replies = Replies.init(testing_parts.sharedOf(owner), testing_parts.factsOf(owner), state);
@@ -2185,8 +2164,6 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
             return server_reply.sentWire(owner.io, std.testing.allocator, &reply);
         }
 
-        /// A fresh Session bound to source `id`, holding `first` as the Message its import opens with:
-        /// only an item that follows a Message can open the Operation an assistant item settles.
         fn opened(owner: *Fixture, state: *execution_owner.Execution, retention: *output_retention.Queue, key: []const u8, id: []const u8, first: Item) !Opened {
             const session = try store_module.testing.configureTestSession(owner.store, key);
             const begun = try owner.store.beginHistoryImport(session.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = id }, 1, .{});
@@ -2197,14 +2174,12 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
             return answer;
         }
 
-        /// One item's line, in a file of `dir` as the door reads it.
         fn written(dir: *std.testing.TmpDir, name: []const u8, line: []const u8) !Item {
             const file = try dir.dir.createFile(std.testing.io, name, .{ .read = true });
             try file.writeStreamingAll(std.testing.io, line);
             return .{ .file = file, .length = line.len };
         }
 
-        /// One assistant item whose single call's recorded result holds `result_parts`.
         fn assistant(allocator: std.mem.Allocator, result_parts: []const u8) ![]const u8 {
             return std.fmt.allocPrint(allocator, "{{\"kind\":\"assistant\",\"dialect\":\"openai_responses\",\"model\":\"model-a\",\"replies\":[{{\"kind\":\"text\",\"text\":\"here\"}},{{\"kind\":\"call\",\"call_id\":\"call-1\",\"name\":\"read_file\",\"arguments\":\"{{}}\",\"result\":{{\"outcome\":\"succeeded\",\"parts\":[{s}]}}}}]}}", .{result_parts});
         }
@@ -2213,16 +2188,13 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
     const image = try std.fmt.allocPrint(arena, "{{\"kind\":\"image\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}", .{&data});
     const user = try Door.written(&tmp, "import-user", "{\"kind\":\"user\",\"parts\":[{\"kind\":\"text\",\"text\":\"show me\"}]}");
     const pictured = try Door.written(&tmp, "import-pictured", try Door.assistant(arena, try std.fmt.allocPrint(arena, "{{\"kind\":\"text\",\"text\":\"look\"}},{s}", .{image})));
-    // One image and 1500 text parts: one part past the count a part list holds.
     var many: std.Io.Writer.Allocating = .init(arena);
     try many.writer.writeAll(image);
     for (0..@import("input_parts.zig").max_parts) |_| try many.writer.writeAll(",{\"kind\":\"text\",\"text\":\"x\"}");
     const past = try Door.written(&tmp, "import-past", try Door.assistant(arena, many.written()));
-    // One image and more text than the starved budget can spool.
     const bulk: []const u8 = &@as([64 << 10]u8, @splat('x'));
     const bulky = try Door.written(&tmp, "import-bulky", try Door.assistant(arena, try std.fmt.allocPrint(arena, "{{\"kind\":\"text\",\"text\":\"{s}\"}},{s}", .{ bulk, image })));
 
-    // An item within the capture's limits lands, so what follows refuses the limits and nothing else.
     const within = try Door.opened(&host, &execution_state, &generous, "import-capture", "maps/conversation-1", user);
     {
         const wire = try Door.landed(&host, &execution_state, &generous, within.session.slice(), within.import_id, 1, pictured);
@@ -2230,25 +2202,15 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
         try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
     }
 
-    // A result past the part count is the caller's own input, refused by `input_parts`' count rule,
-    // which refuses a live Message's parts under the same name.
     const counted = try Door.opened(&host, &execution_state, &generous, "import-count", "maps/conversation-2", user);
     try std.testing.expectError(error.TooManyInputParts, Door.landed(&host, &execution_state, &generous, counted.session.slice(), counted.import_id, 1, past));
 
-    // The capture's other rule over its input, the total image bytes, is unreachable from this door:
-    // one item holds at most `history_import_limits.max_item_bytes`, far under `input_media`'s byte
-    // budget, and the hub refuses each image on its own first. `InputCapture`'s own domain test
-    // holds what a door answers for that rule.
-
-    // A full shared budget is the Host's own storage, refused under the name live parts take.
     const spooled = try Door.opened(&host, &execution_state, &starved, "import-budget", "maps/conversation-3", user);
     try std.testing.expectError(error.ScratchCapacityExhausted, Door.landed(&host, &execution_state, &starved, spooled.session.slice(), spooled.import_id, 1, bulky));
 
-    // The same refusal when the budget cannot hold even the framed item the settlement spools.
     const framing = try Door.opened(&host, &execution_state, &generous, "import-framing", "maps/conversation-4", user);
     try std.testing.expectError(error.ScratchCapacityExhausted, Door.landed(&host, &execution_state, &exhausted, framing.session.slice(), framing.import_id, 1, pictured));
 
-    // The caller's own input never fences the Store, and every charge the door took is released.
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
 }

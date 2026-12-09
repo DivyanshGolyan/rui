@@ -71,21 +71,17 @@ pub const servedEntry = provider_route.builtIn;
 pub const max_account_bytes = 320;
 pub const AccountEmail = Bounded(max_account_bytes);
 
-/// Whether an account email can travel: printable ASCII without a quote or backslash, so it needs no JSON escaping and
-/// cannot draw control sequences or spoof layout in a client. Both the Host and the client hold an email to this.
 pub fn plainAccount(text: []const u8) bool {
     if (text.len == 0 or text.len > max_account_bytes) return false;
     for (text) |byte| if (byte <= ' ' or byte >= 0x7f or byte == '"' or byte == '\\') return false;
     return true;
 }
 
-/// A connection's usage reading and the account it was read for, as one snapshot; an empty account names none.
 pub const UsageFact = struct {
     reading: ?UsageReading = null,
     account: AccountEmail = .{},
 };
 
-/// An account email on the wire, written unescaped because `plainAccount` admits nothing JSON escapes.
 pub const AccountEmailJson = struct {
     value: []const u8,
 
@@ -103,8 +99,6 @@ pub const ConnectionFact = struct {
     name: connection.Name,
     label: provider_route.Label,
     route: Route,
-    /// The signed-in account's email, as named by the credential its latest request used; null before one, or for a
-    /// key or a token that names none.
     account: ?AccountEmail = null,
     usage: ?UsageReading = null,
 };
@@ -302,9 +296,6 @@ pub const PublicPartContent = struct {
     stream: bool = false,
 };
 
-/// An app claims the oldest ready call in `lane` made against a record it serves. `line` is the claimant
-/// line's token from its hello, and `claim` the app's own number for this claim: a retry with the same
-/// pair answers the call that claim already holds.
 pub const AppCallClaim = struct {
     store: Bounded(max_store_bytes) = .{},
     lane: Bounded(max_session_bytes) = .{},
@@ -318,8 +309,6 @@ pub const max_app_call_served = 64;
 
 pub const AppCallOutcome = enum { succeeded, failed };
 
-/// The foreign conversation a history import reads, as its reader names it: `system` and `id`
-/// key the import, `version` records the source format the reader read.
 pub const HistoryImportSource = struct {
     system: Bounded(history_import_limits.max_system_bytes) = .{},
     version: Bounded(history_import_limits.max_version_bytes) = .{},
@@ -846,13 +835,9 @@ fn RequestOf(comptime Custody: type) type {
         action_stop: command_input.ActionStopCommand,
         action_publish: struct { store: Bounded(max_store_bytes) = .{}, handle: Bounded(32) = .{}, key: Bounded(max_key_bytes) = .{}, text: ContentField = .{} },
         app_call_claim: AppCallClaim,
-        /// The answer to a claimed call, settled only while `handle` still holds it.
         app_call_result: struct { store: Bounded(max_store_bytes) = .{}, handle: Bounded(32) = .{}, outcome: AppCallOutcome = .succeeded, text: ContentField = .{} },
-        /// Binds a fresh Session to one foreign conversation, or answers the import already bound to it.
         history_import_begin: struct { store: Bounded(max_store_bytes) = .{}, session: Bounded(max_session_bytes) = .{}, source: HistoryImportSource = .{}, transcript_version: u32 = 0 },
-        /// One `transcript/1` item of an open import, as the line its reader wrote.
         history_import_item: struct { store: Bounded(max_store_bytes) = .{}, session: Bounded(max_session_bytes) = .{}, import_id: u64 = 0, ordinal: u64 = 0, item: ContentField = .{} },
-        /// Ends an import once `item_count` items have landed.
         history_import_seal: struct { store: Bounded(max_store_bytes) = .{}, import_id: u64 = 0, item_count: u64 = 0 },
         observe_command: ObserveCommand,
         read_result: ReadResult,
@@ -916,7 +901,6 @@ pub const MetadataSource = struct {
     }
 };
 
-/// Location and count of finished input parts in append-only wire metadata.
 pub const PartsProgress = struct {
     start: usize,
     end: usize,
@@ -953,8 +937,6 @@ fn ParserOf(comptime Custody: type) type {
             try self.expectByte('{');
             var members: Members = .{};
             const store = header.store;
-            // Each arm is a literal written straight into `out`, then filled in
-            // place: @unionInit would build a whole Request on the stack first.
             switch (header.kind) {
                 .host_info => {
                     out.* = .{ .host_info = .{ .store = store } };
@@ -1730,7 +1712,6 @@ fn ParserOf(comptime Custody: type) type {
             };
             try require(Field, seen, &.{ .handle, .outcome, .value });
             if (out.handle.len != 32) return error.InvalidJsonShape;
-            // An Action's result is never empty, so an empty answer is the app's mistake, not the Host's.
             if (out.text.length == 0) return error.InvalidJsonShape;
         }
 
@@ -1771,7 +1752,6 @@ fn ParserOf(comptime Custody: type) type {
             };
             try require(Field, seen, &.{ .session, .import_id, .ordinal, .value });
             if (!validSessionId(out.session.slice())) return error.InvalidSession;
-            // A `transcript/1` item is a JSON object, so an empty line is the reader's mistake.
             if (out.item.length == 0) return error.InvalidJsonShape;
         }
 
@@ -2519,21 +2499,16 @@ pub const action_background_request = .{ "{\"version\":\"" ++ wire_version ++ "\
 pub const action_stop_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"action_stop\",\"store\":", store_hole, ",\"key\":", key_hole, ",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"}" };
 pub const max_action_value_bytes = @import("action_value_limits.zig").max_value_bytes;
 pub const action_publish_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"action_publish\",\"store\":", store_hole, ",\"handle\":", Hole{ .string = 32 }, ",\"key\":", key_hole, ",\"value\":", Hole{ .string = max_action_value_bytes }, "}" };
-/// Kinds whose body carries a `value` the ingress spools to a file.
 pub fn carriesValue(kind: Kind) bool {
     return kind == .action_publish or kind == .app_call_result or kind == .history_import_item;
 }
 
 pub const app_call_claim_request_head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"app_call_claim\",\"store\":", store_hole, ",\"lane\":", session_hole, ",\"line\":\"", Hole.decimal, "\",\"claim\":\"", Hole.decimal, "\",\"served\":[" };
-/// One served tool record's digest, as lowercase hex.
 pub const app_call_served_digest = .{ "\"", Hole{ .hex = 32 }, "\"" };
 pub const app_call_claim_request = app_call_claim_request_head ++ app_call_served_digest ++ .{"]}"};
-/// The shape names one served digest; a claim may name up to `max_app_call_served`.
 pub const app_call_claim_request_bytes = shapeBytes(app_call_claim_request) + (max_app_call_served - 1) * (",".len + shapeBytes(app_call_served_digest));
-/// `call` is null when no call waits for this claimant.
 pub const app_call_claim_reply = .{ "{\"call\":", Hole{ .optional_json = ClaimedAppCallJson }, "}" };
 
-/// A claimed call: the handle that answers it, and where to read its arguments (`/v1/read-action-arguments`).
 pub const ClaimedAppCall = struct {
     handle: [32]u8,
     session: [session_id_bytes]u8,
@@ -2558,21 +2533,15 @@ pub const ClaimedAppCallJson = struct {
     }
 };
 pub const app_call_result_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"app_call_result\",\"store\":", store_hole, ",\"handle\":", Hole{ .string = 32 }, ",\"outcome\":\"", Hole{ .tag = AppCallOutcome }, "\",\"value\":", Hole{ .string = max_sqlite_content_bytes }, "}" };
-/// `settled` is false when the handle no longer holds the call: it was answered, cut off, stopped or expired.
 pub const app_call_result_reply = .{ "{\"settled\":", Hole.boolean, "}" };
 
 pub const history_import_begin_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"history_import_begin\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"source\":{\"system\":", Hole{ .string = history_import_limits.max_system_bytes }, ",\"version\":", Hole{ .string = history_import_limits.max_version_bytes }, ",\"id\":", Hole{ .string = history_import_limits.max_source_id_bytes }, "},\"transcript_version\":\"", Hole.decimal, "\"}" };
-/// Where the import stands: send items from `next_ordinal` on. `sealed` says it already ended.
 pub const history_import_begin_reply = .{ "{\"import_id\":\"", Hole.decimal, "\",\"next_ordinal\":\"", Hole.decimal, "\",\"sealed\":", Hole.boolean, "}" };
 
-/// `value` is one `transcript/1` line, as its reader wrote it.
 pub const history_import_item_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"history_import_item\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"import_id\":\"", Hole.decimal, "\",\"ordinal\":\"", Hole.decimal, "\",\"value\":", Hole{ .string = history_import_limits.max_item_bytes }, "}" };
-/// A 200 means the item landed; `dropped_reasoning` counts the reasoning parts the Host left out
-/// because another provider or model wrote them.
 pub const history_import_item_reply = .{ "{\"landed\":", Hole.boolean, ",\"dropped_reasoning\":\"", Hole.decimal, "\"}" };
 
 pub const history_import_seal_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"history_import_seal\",\"store\":", store_hole, ",\"import_id\":\"", Hole.decimal, "\",\"item_count\":\"", Hole.decimal, "\"}" };
-/// `sealed` is false when another count than `landed` items landed, so the import stays open.
 pub const history_import_seal_reply = .{ "{\"sealed\":", Hole.boolean, ",\"landed\":\"", Hole.decimal, "\"}" };
 pub const action_publish_reply = .{ "{\"action_id\":\"", Hole.decimal, "\",\"ordinal\":\"", Hole.decimal, "\",\"admission_id\":", Hole.optional_id, ",\"replayed\":", Hole.boolean, "}" };
 pub const observe_command_request = struct {
@@ -2702,7 +2671,6 @@ pub const FailureReportJson = struct {
     }
 };
 
-/// The tool set a model call offered: its identity and size. The definitions are that row's content.
 pub const ToolSetJson = struct {
     value: activity_facts.Item.ToolSet,
 
@@ -2741,7 +2709,6 @@ pub const ContentValueJson = struct {
     }
 };
 
-/// Content a database team may have deleted (#2371): a ContentValue, or `{"type":"unavailable"}`.
 pub const AvailableContentJson = struct {
     value: content_value.Available,
 
@@ -2773,8 +2740,6 @@ pub const MessageInputJson = struct {
     }
 };
 
-/// A Message's input a database team may have deleted (#2371): a MessageInput, or `{"type":"unavailable"}`.
-/// Text a database team may have deleted (#2371), such as a Message's answer: text, or `{"type":"unavailable"}`.
 pub const AvailableTextJson = struct {
     value: ?content_value.Reference,
 
@@ -3062,9 +3027,7 @@ pub const action_read_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"action_read\",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"," };
     pub const pending = .{ "\"state\":\"", Hole{ .tag = @import("action_read.zig").PendingState }, "\",\"final\":null" };
     pub const final = .{ "\"state\":\"resolved\",\"final\":{\"position\":\"", Hole.decimal, "\",\"code\":", Hole{ .string = max_code_bytes }, ",\"content\":", Hole{ .json = ContentValueJson }, ",\"window\":{\"offset\":\"", Hole.decimal, "\",\"next\":\"", Hole.decimal, "\",\"more\":", Hole.boolean, ",\"text\":", Hole{ .string = content_window_bytes }, "}}" };
-    /// A Resolution with no text to window: parts, or content a database team deleted (#2371).
     pub const without_window = .{ "\"state\":\"resolved\",\"final\":{\"position\":\"", Hole.decimal, "\",\"code\":", Hole{ .string = max_code_bytes }, ",\"content\":", Hole{ .json = AvailableContentJson }, ",\"window\":null}" };
-    /// A value whose content a database team deleted (#2371) is `{"type":"unavailable"}` with null text.
     pub const item = .{ "{\"ordinal\":\"", Hole.decimal, "\",\"key\":", Hole{ .string = 128 }, ",\"published_at\":\"", Hole.decimal, "\",\"content\":", Hole{ .json = AvailableContentJson }, ",\"text\":", Hole{ .optional_string = @import("action_read.zig").page_bytes }, "}" };
     pub const values_head = ",\"values\":{\"items\":";
     pub const values_tail = .{ ",\"next\":\"", Hole.decimal, "\",\"more\":", Hole.boolean, "}}" };
@@ -3243,9 +3206,7 @@ pub const model_list_reply = struct {
         return head.len + model_list.providersBytes(facts) + tail.len;
     }
 };
-/// `unlisted`: the connection has no live model list to read, so there was nothing to check.
 pub const ModelRefreshStatus = enum { accepted, pending, succeeded, unlisted, failed, superseded, unknown, stale_instance };
-/// Why a connection's model list could not be read; `none` unless the status is `failed`.
 pub const ModelRefreshCause = enum { none, no_answer, unauthorized, not_found, refused, unreadable };
 pub const model_refresh_reply = struct {
     pub const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":";

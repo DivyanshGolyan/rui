@@ -5,26 +5,18 @@
 const std = @import("std");
 const authorize = @import("authorize.zig");
 
-/// Rui's Client ID Metadata Document: its address is the client id. `client.json`
-/// beside this file is what that address serves.
 pub const document_client_id = "https://ruicode.com/oauth/client.json";
-/// Until `document_client_id` serves `client.json`, Rui does not offer it.
 pub const document_hosted = false;
-/// The listener's ports, in the order tried. A metadata document must name every
-/// redirect address, so they are fixed rather than any free port.
 pub const redirect_ports = [_]u16{ 33418, 33419, 33420 };
 const client_name = "Rui";
 
 pub const Method = enum { configured, metadata_document, dynamic };
 
-/// What the authorization server's metadata says it accepts.
 pub const Offered = struct {
     client_id_metadata: bool,
     registration_endpoint: bool,
 };
 
-/// The registration to use, or null when the server offers none Rui can use:
-/// the person must then register a client and configure its id.
 pub fn choose(configured: bool, offered: Offered) ?Method {
     if (configured) return .configured;
     if (offered.client_id_metadata and document_hosted) return .metadata_document;
@@ -32,7 +24,6 @@ pub fn choose(configured: bool, offered: Offered) ?Method {
     return null;
 }
 
-/// The metadata both the hosted document and a dynamic registration state.
 fn writeMetadata(writer: *std.Io.Writer, client_id: ?[]const u8) std.Io.Writer.Error!void {
     try writer.writeAll("{\n");
     if (client_id) |id| try writer.print("  \"client_id\": \"{s}\",\n", .{id});

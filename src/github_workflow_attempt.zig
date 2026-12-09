@@ -57,15 +57,11 @@ pub const Candidate = struct {
     source_repo: RepoId,
     source_ref: []const u8,
     created_at: Timestamp,
-    // A final close bounds plausibility. A later reopen invalidates that bound.
     final_closed_at: ?Timestamp,
 };
 
 pub const Evidence = struct {
     rollup: ?[]const RollupLink = null,
-    // Complete means an all-state lookup of this source ref and base repo was
-    // exhausted, including rows whose current head has moved. Missing identity
-    // or uncertain historical coverage must be represented as partial.
     candidates: union(Coverage) { complete: []const Candidate, partial: void } = .partial,
 };
 
@@ -139,8 +135,6 @@ pub const Run = struct {
     created_at: Timestamp,
     associations: []const Pull,
 
-    /// Normalizes one Actions list row or exact-attempt response. The caller
-    /// supplies scratch allocation and retains the parsed JSON through attribution.
     pub fn parse(scratch: std.mem.Allocator, row: std.json.Value) error{ InvalidResponse, OutOfMemory }!?Run {
         if (row != .object) return error.InvalidResponse;
         const event = row.object.get("event") orelse return error.InvalidResponse;
@@ -191,7 +185,6 @@ pub const Run = struct {
         var identity = Identity.of(self, watched);
         if (saved) |known| {
             if (known.isRevoked()) return .rejected;
-            // A reply for another immutable identity is not evidence about this run.
             if (known.run != identity.run or !std.mem.eql(u8, &known.digest, &identity.digest)) return .rejected;
             identity = known;
         }
@@ -266,8 +259,6 @@ fn fixtureRun(scratch: std.mem.Allocator, options: struct {
     links_json: []const u8 = "[]",
     head_sha: []const u8 = incident_sha,
 }) !?Run {
-    // Reconstructed from the sanitized #2736 incident. Repository IDs, SHA and
-    // branch are fixture values. The run and suite are the observed identities.
     const json = try std.fmt.allocPrint(scratch,
         \\{{"id":46859965472,"run_attempt":{d},"check_suite_id":126726978458,
         \\ "event":"{s}","created_at":"2026-12-01T12:00:00Z",

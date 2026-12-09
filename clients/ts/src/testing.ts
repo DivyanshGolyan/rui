@@ -96,6 +96,8 @@ export class ScriptedProvider {
 	}
 }
 
+const replayableSeal = (index: number) => `sealed-${index}`;
+
 function answer(reply: ScriptedReply | undefined, index: number): { status: number; type: string; body: string } {
 	if (reply === undefined) return { status: 500, type: "application/json", body: JSON.stringify({ error: { code: "scripted_reply_missing", message: `no reply queued for request ${index}` } }) };
 	if ("failure" in reply) return { status: reply.failure.status, type: "application/json", body: reply.failure.body ?? JSON.stringify({ error: { code: "scripted_failure" } }) };
@@ -104,8 +106,7 @@ function answer(reply: ScriptedReply | undefined, index: number): { status: numb
 		type: "reasoning", id: `rs-${index}`,
 		summary: (reply.reasoning.summary ?? []).map((text) => ({ type: "summary_text", text })),
 		content: (reply.reasoning.text ?? []).map((text) => ({ type: "reasoning_text", text })),
-		// The Host continues a Turn only from reasoning it can hand back; a real provider seals it the same way.
-		encrypted_content: `sealed-${index}`,
+		encrypted_content: replayableSeal(index),
 	}];
 	const output = "text" in reply
 		? [{ type: "message", id: `msg-${index}`, status: "completed", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: reply.text, annotations: [] }] }]

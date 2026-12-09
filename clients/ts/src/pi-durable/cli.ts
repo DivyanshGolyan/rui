@@ -1,13 +1,4 @@
 #!/usr/bin/env node
-/**
- * `npx ruicode-pi-durable-import`: the eager import of #2082 from a shell. It loads one module
- * that opens the caller's pi-durable `Storage` and says which Host and Session spec to import
- * into, then runs `importAll` and reports what landed.
- *
- * The module is the caller's, because only they can open their storage: Drift's is its own MySQL
- * backend, with its own credentials. Everything else the import needs is in the plan it returns,
- * so the command itself takes no settings.
- */
 
 import { pathToFileURL } from "node:url";
 
@@ -38,7 +29,6 @@ export interface PiImportPlan {
 	close?(): void | Promise<void>;
 }
 
-/** A plan module default-exports the plan, or a function that opens one. */
 type PlanModule = { readonly default?: PiImportPlan | (() => PiImportPlan | Promise<PiImportPlan>) };
 
 const USAGE = `Usage: npx ruicode-pi-durable-import --plan <file> [--namespace <name>] [--json]
@@ -62,7 +52,6 @@ interface Arguments {
 	readonly json: boolean;
 }
 
-/** Reads `argv`, or the usage to print and the status to exit with. */
 export function parseArguments(argv: readonly string[]): Arguments | { readonly usage: string; readonly status: number } {
 	let plan: string | undefined;
 	let namespace: string | undefined;
@@ -93,7 +82,6 @@ export function parseArguments(argv: readonly string[]): Arguments | { readonly 
 	return { plan, namespace, json };
 }
 
-/** One line per conversation, then the run's own, as a person reads them. */
 export function report(run: PiImportAll): string[] {
 	const lines = run.conversations.map(describe);
 	for (const { conversationId, error } of run.failed) lines.push(`conversation ${conversationId}: not imported: ${message(error)}`);
@@ -107,7 +95,6 @@ function describe(imported: PiConversationImport): string {
 	return `conversation ${imported.conversationId} -> session ${imported.session}: ${state}${anySkipped(imported.skipped) ? `, skipped ${reasons(imported.skipped)}` : ""}`;
 }
 
-/** Every reason that held something back, so nothing is left behind silently. */
 function reasons(skipped: PiSkipped): string {
 	return Object.entries(skipped).filter(([, count]) => count > 0).map(([reason, count]) => `${reason}=${count}`).join(" ");
 }
@@ -116,7 +103,12 @@ function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** Runs one plan and returns the exit status. */
+async function closeAll(closes: readonly (Promise<unknown> | undefined)[]): Promise<unknown | undefined> {
+	const settled = await Promise.allSettled(closes);
+	const refused = settled.find((outcome) => outcome.status === "rejected");
+	return refused?.status === "rejected" ? refused.reason : undefined;
+}
+
 export async function main(argv: readonly string[], write: (text: string) => void = (text) => process.stdout.write(text)): Promise<number> {
 	const parsed = parseArguments(argv);
 	if ("usage" in parsed) {
@@ -134,12 +126,9 @@ export async function main(argv: readonly string[], write: (text: string) => voi
 		namespace, context: plan.context, session: plan.session,
 		...(plan.version === undefined ? {} : { version: plan.version }),
 	}).then((run) => ({ run }), (error: unknown) => ({ error }));
-	// Both closes run whichever of them fails, so neither the Host nor the storage is left open,
-	// and the run's own failure is the one raised: a close failure never hides it.
-	const closed = await Promise.allSettled([rui.close(), plan.close?.()]);
+	const closeFailure = await closeAll([rui.close(), Promise.resolve(plan.close?.())]);
 	if ("error" in outcome) throw outcome.error;
-	const refused = closed.find((settled) => settled.status === "rejected");
-	if (refused?.status === "rejected") throw refused.reason;
+	if (closeFailure !== undefined) throw closeFailure;
 	const run = outcome.run;
 	write(parsed.json ? `${JSON.stringify(run)}\n` : `${report(run).join("\n")}\n`);
 	return run.failed.length === 0 && run.conversations.every((imported) => imported.sealed) ? 0 : 1;

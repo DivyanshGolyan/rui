@@ -4,13 +4,13 @@ const model_timing = @import("model_timing.zig");
 const failure_class = @import("failure_class.zig");
 const transport_policy = @import("transport_policy.zig");
 const Reserved = @import("os").reserved.Reserved;
+const index_list = @import("index_list.zig");
 
 const CaptureFailure = transport_policy.CaptureFailure;
 const TransferOutcome = transport_policy.TransferOutcome;
 
 pub const FailureKind = enum { permanent, temporary, context_overflow, effort_change_refused };
 
-/// What a connection's own refusal rule says a rejected request means about the credential.
 pub const CredentialRefusal = enum { key_rejected, sign_in_required };
 
 pub const ErrorResponse = union(enum) { ordinary, context_overflow, effort_change_refused, quota: transport_policy.Quota, refusal: transport_policy.Refusal, credential: CredentialRefusal, unreadable: anyerror };
@@ -104,28 +104,22 @@ pub fn rejectsCredential(failure: TransferFailure) bool {
     return failure.answered and failure.code == .http and failure.code.http == 401;
 }
 
-/// The quota's own words for a failure the quota caused, written into `buffer`.
 pub fn quotaDetail(decision: TransferDecision, buffer: *[transport_policy.Quota.max_bytes]u8) ?[]const u8 {
     if (decision != .fail) return null;
     const quota = decision.fail.quota orelse return null;
     return quota.format(buffer);
 }
 
-/// What the shell does with a failed transfer: every choice the facts settle before any effect runs.
 pub const FailurePlan = struct {
-    /// A 429 on a routed connection pauses that connection for every Session on it.
     pause_connection: bool,
     settle: union(enum) { answered: Answered, unanswered: Unanswered },
 
     pub const Answered = struct {
-        /// An answered 401 on a credential that may refresh once tries that refresh before settling.
         refresh_first: bool,
-        /// A quota failure is saved as a rejection carrying the quota's words.
         rejected: bool,
     };
 
     pub const Unanswered = struct {
-        /// The transport's words for the failure, which the turn's report shows.
         words: ?[]const u8,
     };
 };
@@ -138,7 +132,6 @@ pub const FailureFacts = struct {
 
 pub const PartialEnding = enum { capture_failed, interrupted };
 
-/// How an unanswered transfer ended, when part of a response arrived and is kept for inspection.
 pub fn partialEnding(partial_bytes: u64, capture_failed: bool) ?PartialEnding {
     if (partial_bytes == 0) return null;
     return if (capture_failed) .capture_failed else .interrupted;
@@ -158,16 +151,13 @@ test "a failed transfer's plan over its whole domain" {
     const Case = struct { failure: TransferFailure, facts: FailureFacts, want: FailurePlan };
     const facts: FailureFacts = .{ .routed = true, .may_refresh = true, .words = null };
     const cases = [_]Case{
-        // Answered: a 401 refreshes first only when the credential may refresh; a quota is a rejection.
         .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = true, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = .{ .routed = true, .may_refresh = false, .words = null }, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .http = 403 }, .answered = true }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .named = "provider_quota" }, .answered = true, .quota = quota }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = true } } } },
-        // A 429 pauses its connection only when the turn was routed to one.
         .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause_connection = true, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = .{ .routed = false, .may_refresh = true, .words = null }, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .temporary_http = 503 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        // Unanswered: a 401 code without an answer never refreshes; the transport's words reach the report.
         .{ .failure = .{ .code = .{ .http = 401 } }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .unanswered = .{ .words = null } } } },
         .{ .failure = .{ .code = .{ .named = "provider_transport_failure" }, .kind = .temporary }, .facts = .{ .routed = true, .may_refresh = false, .words = "connection reset" }, .want = .{ .pause_connection = false, .settle = .{ .unanswered = .{ .words = "connection reset" } } } },
     };
@@ -198,15 +188,10 @@ test "only a failure the quota caused carries the quota's words" {
     try std.testing.expect(quotaDetail(.{ .fail = .{ .code = .{ .named = "provider_quota" }, .quota = .{ .refusal = .quota } } }, &buffer).?.len > 0);
 }
 
-/// Why a validated model output could not be settled, and so what the shell does about it.
 pub const SettlementFailure = enum {
-    /// A control (a stop, an archive) settled the attempt first.
     superseded,
-    /// The Store refused the decoded envelope as contradictory.
     contradictory,
-    /// A Host summary called a tool, which its request asked it not to; the Operation asks again.
     ask_again,
-    /// Anything else leaves the Store's state unknown.
     fence,
 
     pub fn of(err: anyerror) SettlementFailure {
@@ -218,7 +203,6 @@ pub const SettlementFailure = enum {
         };
     }
 
-    /// A contradictory envelope was decoded but never accepted for settlement, so it proves nothing about the model.
     pub fn provesModel(self: SettlementFailure) bool {
         return self != .contradictory;
     }
@@ -425,25 +409,28 @@ pub const CustodyRecord = struct {
     binding: CustodyBinding = undefined,
     timing_operation: std.atomic.Value(u64) = .init(0),
     timing: model_timing.Attempt = .{},
-    /// When a launched Action is backgrounded; null before launch, or when its tool never backgrounds.
     background_due: ?std.Io.Clock.Timestamp = null,
     background_checked: bool = false,
     message_watch: ?attempt.MessageCutoff = null,
     message_checked_generation: ?u64 = null,
-    /// Place among launched Actions still owed a background check, soonest due first.
-    started_link: Link = .{},
-    /// Place among Actions that watch for Messages.
-    watch_link: Link = .{},
+    started_link: index_list.Link = .{},
+    watch_link: index_list.Link = .{},
+
+    fn startedLink(record: *CustodyRecord) *index_list.Link {
+        return &record.started_link;
+    }
+
+    fn watchLink(record: *CustodyRecord) *index_list.Link {
+        return &record.watch_link;
+    }
 };
 
-/// A record's place in one of the pool's lists; neighbours are record index + 1, so zero bytes mean unlinked.
-const Link = struct { previous: u32 = 0, next: u32 = 0, linked: bool = false };
-const Ends = struct { first: u32 = 0, last: u32 = 0 };
+const Started = index_list.Of(CustodyRecord, CustodyRecord.startedLink);
+const Watching = index_list.Of(CustodyRecord, CustodyRecord.watchLink);
 
 pub const DispatchCapacity = packed struct(u4) {
     free_credit: enum(u2) { none, one, multiple },
     mcp_open: bool,
-    /// The Bash lane can take a call now: a slot is free and no Bash preparation holds the shared workspace.
     bash_open: bool = true,
 
     pub fn fromFree(free: usize, mcp_open: bool) DispatchCapacity {
@@ -464,32 +451,36 @@ pub const DispatchCapacity = packed struct(u4) {
 };
 
 pub const CustodyPool = struct {
-    /// Room for every record the pool may hold; only the first `available` exist yet.
     records: []CustodyRecord,
-    /// Records in use so far. Only the reserving thread raises it, with a release store after
-    /// the new records exist; readers on other threads load it with acquire and never look past it.
     available: std.atomic.Value(usize),
-    /// Address space the pool grows into, so records never move; null for a fixed caller-owned array.
     region: ?Reserved(CustodyRecord) = null,
-    /// How many records are in each state, moved with every transition so no reader walks the records.
-    /// A transition adds to its new state before leaving its old one, so a reader on another thread may briefly count a record twice but never misses one.
     counts: std.EnumArray(State, std.atomic.Value(usize)),
-    /// Launched Actions in the order they come due, so the first is the only one a background check reads.
-    /// The lists and the fields below belong to the thread that reserves.
-    started: Ends = .{},
-    watching: Ends = .{},
-    /// The Store generation every watch was last read through, so a pass with no new commit reads none.
-    watches_read_through: ?u64 = null,
+    reserver_only: ReserverOnly = .{},
 
-    /// Records are added this many at a time as running calls outgrow the ones in use.
+    pub const ReserverOnly = struct {
+        started: index_list.Ends = .{},
+        watching: index_list.Ends = .{},
+        watches_read_through: ?u64 = null,
+        thread: if (std.debug.runtime_safety) std.atomic.Value(std.Thread.Id) else void = if (std.debug.runtime_safety) .init(0) else {},
+    };
+
     pub const growth_step = 64;
+
+    fn reserverOnly(self: *CustodyPool) *ReserverOnly {
+        const state = &self.reserver_only;
+        if (std.debug.runtime_safety) {
+            const this_thread = std.Thread.getCurrentId();
+            const first = state.thread.cmpxchgStrong(0, this_thread, .monotonic, .monotonic) orelse this_thread;
+            std.debug.assert(first == this_thread);
+        }
+        return state;
+    }
 
     pub fn initialize(records: []CustodyRecord) CustodyPool {
         for (records) |*record| std.debug.assert(record.state.load(.monotonic) == .free);
         return .{ .records = records, .available = .init(records.len), .counts = freeCounts(records.len) };
     }
 
-    /// A pool for up to `capacity` running calls that holds memory only for the records it has used.
     pub fn growing(capacity: usize) !CustodyPool {
         const region = try Reserved(CustodyRecord).reserve(capacity);
         return .{ .records = region.items, .available = .init(0), .region = region, .counts = freeCounts(capacity) };
@@ -505,17 +496,14 @@ pub const CustodyPool = struct {
         return counts;
     }
 
-    /// The records that exist; a reader on any thread sees each one whole.
     fn used(self: *const CustodyPool) []CustodyRecord {
         return self.records[0..self.available.load(.acquire)];
     }
 
-    /// How many records exist, so per-call state kept elsewhere can cover every token index.
     pub fn grown(self: *const CustodyPool) usize {
         return self.available.load(.acquire);
     }
 
-    /// Adds the next step of records when every existing one is taken, so the next reserve finds a free one.
     pub fn growWhenFull(self: *CustodyPool) error{OutOfMemory}!void {
         const region = if (self.region) |*region| region else return;
         const existing = self.available.load(.monotonic);
@@ -535,21 +523,21 @@ pub const CustodyPool = struct {
         return self.counts.getPtrConst(state).load(.acquire);
     }
 
-    /// Takes the lowest free record that exists. Only one thread reserves; it calls growWhenFull first.
     pub fn reserve(self: *CustodyPool) ?CustodyToken {
         if (self.count(.free) == 0) return null;
         return self.takeExisting();
     }
 
     fn takeExisting(self: *CustodyPool) ?CustodyToken {
+        const reserver = self.reserverOnly();
         for (self.used(), 0..) |*record, index| {
             if (record.state.cmpxchgStrong(.free, .reserved, .acq_rel, .acquire) != null) continue;
             self.moved(.free, .reserved);
             const generation = record.generation.fetchAdd(1, .acq_rel) + 1;
             record.timing_operation.store(0, .release);
             record.timing.reset();
-            self.unlink("started", "started_link", index);
-            self.unlink("watching", "watch_link", index);
+            if (Started.contains(reserver.started, self.records, index)) Started.remove(&reserver.started, self.records, index);
+            if (Watching.contains(reserver.watching, self.records, index)) Watching.remove(&reserver.watching, self.records, index);
             record.background_due = null;
             record.background_checked = false;
             record.message_watch = null;
@@ -561,60 +549,57 @@ pub const CustodyPool = struct {
     }
 
     pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp) ?attempt.ActionAttemptBinding {
-        while (self.started.first != 0) {
-            const index = self.started.first - 1;
+        const reserver = self.reserverOnly();
+        while (reserver.started.first.index()) |index| {
             const record = &self.records[index];
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire) or record.background_checked) {
-                self.unlink("started", "started_link", index);
+                Started.remove(&reserver.started, self.records, index);
                 continue;
             }
             if (observed.durationTo(record.background_due.?).raw.nanoseconds > 0) return null;
-            self.unlink("started", "started_link", index);
+            Started.remove(&reserver.started, self.records, index);
             record.background_checked = true;
             return record.binding.action;
         }
         return null;
     }
 
-    /// Links a launched Action among the started ones by when it comes due; equal times keep launch order.
     fn linkDue(self: *CustodyPool, index: usize) void {
+        const reserver = self.reserverOnly();
         const due = self.records[index].background_due.?;
-        var after = self.started.last;
-        while (after != 0) : (after = self.records[after - 1].started_link.previous) {
-            if (due.durationTo(self.records[after - 1].background_due.?).raw.nanoseconds <= 0) break;
+        var before: index_list.Place = .none;
+        var after = reserver.started.last;
+        while (after.index()) |at| : (after = self.records[at].started_link.previous) {
+            if (due.durationTo(self.records[at].background_due.?).raw.nanoseconds <= 0) break;
+            before = after;
         }
-        const place = &self.records[index].started_link;
-        const before = if (after != 0) self.records[after - 1].started_link.next else self.started.first;
-        place.* = .{ .previous = after, .next = before, .linked = true };
-        if (after != 0) self.records[after - 1].started_link.next = @intCast(index + 1) else self.started.first = @intCast(index + 1);
-        if (before != 0) self.records[before - 1].started_link.previous = @intCast(index + 1) else self.started.last = @intCast(index + 1);
+        Started.insertBefore(&reserver.started, self.records, index, before);
     }
 
-    /// `checked` is the generation the watch last read through; null until its first read.
     pub const MessageWatch = struct { binding: attempt.ActionAttemptBinding, watch: attempt.MessageCutoff, checked: ?u64 };
 
     pub fn watchMessages(self: *CustodyPool, token: CustodyToken, watch: attempt.MessageCutoff) !void {
+        const reserver = self.reserverOnly();
         const record = try self.current(token);
         if (record.state.load(.acquire) != .attached or record.binding != .action) return error.CustodyDetached;
         record.message_watch = watch;
         record.message_checked_generation = null;
-        self.link("watching", "watch_link", token.index);
-        self.watches_read_through = null;
+        if (!Watching.contains(reserver.watching, self.records, token.index)) Watching.append(&reserver.watching, self.records, token.index);
+        reserver.watches_read_through = null;
     }
 
-    /// Where a walk of the watches stands: the next record to read, as index + 1.
-    pub const WatchCursor = struct { next: ?u32 = null };
+    pub const WatchCursor = struct { next: ?index_list.Place = null };
 
     pub fn nextMessageWatch(self: *CustodyPool, cursor: *WatchCursor, generation: u64) ?MessageWatch {
-        if (self.watches_read_through == generation) return null;
-        var next = cursor.next orelse self.watching.first;
-        while (next != 0) {
-            const index = next - 1;
+        const reserver = self.reserverOnly();
+        if (reserver.watches_read_through == generation) return null;
+        var next = cursor.next orelse reserver.watching.first;
+        while (next.index()) |index| {
             const record = &self.records[index];
             next = record.watch_link.next;
             cursor.next = next;
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire)) {
-                self.unlink("watching", "watch_link", index);
+                Watching.remove(&reserver.watching, self.records, index);
                 continue;
             }
             const checked = record.message_checked_generation;
@@ -622,26 +607,8 @@ pub const CustodyPool = struct {
             record.message_checked_generation = generation;
             return .{ .binding = record.binding.action, .watch = record.message_watch.?, .checked = checked };
         }
-        self.watches_read_through = generation;
+        reserver.watches_read_through = generation;
         return null;
-    }
-
-    fn link(self: *CustodyPool, comptime list: []const u8, comptime field: []const u8, index: usize) void {
-        const place = &@field(self.records[index], field);
-        if (place.linked) return;
-        const ends = &@field(self, list);
-        place.* = .{ .previous = ends.last, .next = 0, .linked = true };
-        if (ends.last != 0) @field(self.records[ends.last - 1], field).next = @intCast(index + 1) else ends.first = @intCast(index + 1);
-        ends.last = @intCast(index + 1);
-    }
-
-    fn unlink(self: *CustodyPool, comptime list: []const u8, comptime field: []const u8, index: usize) void {
-        const place = &@field(self.records[index], field);
-        if (!place.linked) return;
-        const ends = &@field(self, list);
-        if (place.previous != 0) @field(self.records[place.previous - 1], field).next = place.next else ends.first = place.next;
-        if (place.next != 0) @field(self.records[place.next - 1], field).previous = place.previous else ends.last = place.previous;
-        place.* = .{};
     }
 
     pub fn attach(
@@ -687,7 +654,6 @@ pub const CustodyPool = struct {
         token: CustodyToken,
         expected: CustodyBinding,
         observed: std.Io.Clock.Timestamp,
-        /// How long a launched Action runs before it is backgrounded; null never backgrounds it. Model calls ignore it.
         background_after_ms: ?u64,
     ) !void {
         const record = try self.current(token);
@@ -1510,7 +1476,6 @@ test "background checks come due in due order, whatever the launch order, record
             return .{ .clock = .awake, .raw = .{ .nanoseconds = value * std.time.ns_per_ms } };
         }
     }.ms;
-    // Launch at 0, 10, 20, 30, 40 ms; due at 100, 110, never, 50 (a shorter threshold launched later), 140.
     const launches = [_]struct { index: usize, after: ?u64 }{ .{ .index = 3, .after = 100 }, .{ .index = 1, .after = 100 }, .{ .index = 4, .after = null }, .{ .index = 0, .after = 20 }, .{ .index = 2, .after = 100 } };
     for (launches, 0..) |launch, order| {
         try pool.consumeLaunchAuthority(tokens[launch.index], .{ .action = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = launch.index } }, at(@intCast(order * 10)), launch.after);

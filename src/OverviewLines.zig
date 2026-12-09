@@ -27,10 +27,8 @@ pub const Header = struct {
     }
 };
 
-/// A row drawn as an edge of the sidebar card: its blank ground becomes the box's line, indigo while `lit`.
 pub const Edge = struct { lit: bool };
 
-/// Draws row `row` of a drawn surface tree as a card edge, in every buffer that covers it.
 fn edgeRow(surface: vxfw.Surface, row: i32, caps: Caps, edge: Edge) void {
     if (row < 0 or row >= surface.size.height) return;
     if (surface.buffer.len != 0) @import("card_box.zig").edge(surface, @intCast(row), caps, edge.lit);
@@ -40,9 +38,7 @@ fn edgeRow(surface: vxfw.Surface, row: i32, caps: Caps, edge: Edge) void {
 pub const SessionControls = struct {
     state: *const overview_view.State,
     caps: Caps = .{},
-    /// Set while the tabs are the sidebar card's top edge.
     edge: ?Edge = null,
-    /// Set while the search box has the keyboard: the terminal's own cursor marks where typing goes.
     caret: bool = false,
     userdata: *anyopaque,
     on_click: *const fn (*anyopaque, *vxfw.EventContext, overview_view.Click) anyerror!void,
@@ -53,7 +49,6 @@ pub const SessionControls = struct {
         return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
     }
 
-    /// Sets how the next frame draws the tabs: the terminal's capabilities, and whether they are the list card's top edge.
     pub fn present(self: *SessionControls, caps: Caps, edge: ?Edge, caret: bool) void {
         self.caps = caps;
         self.edge = edge;
@@ -77,7 +72,6 @@ pub const SessionControls = struct {
         var caret: ?u16 = null;
         const rows = try ctx.arena.create([]const GroupedList.Row);
         if (field) |typed| {
-            // The query is edited by the chat box's editor and shown the same way: scrolled to keep the caret in view.
             const Panel = @import("widgets/Panel.zig");
             const text = try Panel.displayText(ctx.arena, typed.query, self.caps.unicode);
             const before = (try Panel.displayText(ctx.arena, typed.query[0..typed.cursor], self.caps.unicode)).len;
@@ -143,7 +137,6 @@ pub const Settings = struct {
         available: ?@import("upgrade_status.zig").Version = null,
         run: ?@import("upgrade_status.zig").Run = null,
         caps: Caps = .{},
-        /// Set while Settings is the sidebar card's bottom edge: one row, the card's line instead of a rule above it.
         edge: ?Edge = null,
     };
 
@@ -274,7 +267,6 @@ fn sui45TabsGeometry() !void {
         var screen: vaxis.Screen = try .init(arena.allocator(), .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
         try shown.render(window, controls.widget());
-        // Beside a chat, or under 41 columns, the buttons keep their icons alone; otherwise each word follows its icon.
         const worded = !sidebar and width >= 41;
         const new_col: ?usize = if (worded) width - 8 else if (width >= 26) width - 4 else null;
         const search_col: ?usize = if (worded) width - 19 else if (width >= 29) width - 7 else null;
@@ -451,7 +443,6 @@ fn sui45TabsTint() !void {
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u16{ 46, 140 }) |width| for ([_]overview_view.ArchiveFilter{ .active, .archived }) |filter| for ([_]overview_view.Selection{ .sessions, .archived, .new_session, .settings }) |focus| for ([_]i16{ 4, 5, 9, 10, 11, 12, 19, 20, 30, -20, -19, -12, -11, -9, -8, -4, -3 }) |offset| {
         const pointer: i16 = if (offset < 0) @as(i16, @intCast(width)) + offset else offset;
-        // The full list shows each icon with its word: "⌕ Search" at width - 19, "✚ New" at width - 8.
         const new_col = width - 8;
         const search_col = width - 19;
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 2 }, .cell_size = .{} };

@@ -109,13 +109,11 @@ pub fn copyName(buffer: *[copy_name_bytes]u8, session: []const u8) []const u8 {
 pub const Moment = session_line.Moment;
 pub const Line = session_line.Line;
 
-/// Whether the line was read at another revision or end than this page's.
 fn lineStale(read: ?Moment, page: *const protocol.ActivityFacts) bool {
     const moment = read orelse return true;
     return moment.revision != page.work.revision or moment.end != page.end;
 }
 
-/// The line a current read reports.
 fn takeLine(line: *?Line, current: *const protocol_reply.Current, moment: Moment) void {
     const settings = &current.settings;
     const first = (current.first_message.value orelse null) orelse null;
@@ -310,8 +308,6 @@ fn pageCursor(job: *const Job, plan: FeedPolicy.Page) protocol_reply.ActivityCur
     return cursor;
 }
 
-// The title is optional; transport loss, canonical Store failure and cancellation still
-// reach the reader owner. Other failures settle as an absent hint.
 pub fn readTitleHint(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     job.result.hint = .absent;
@@ -327,41 +323,73 @@ pub fn readTitleHint(raw: *anyopaque, task: *Task) !void {
     };
 }
 
-/// Resolve the target through public Activity before replacing any visible rows.
 pub fn reveal(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const requests = task.requests();
     const key = job.request.reveal.?;
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
+    if (try landAt(job, task, reads, key, .result) != .call) return;
+    _ = try landAt(job, task, reads, (try resultOf(reads, key)) orelse key, .row);
+}
+
+const Landing = enum { landed, near, call };
+const CallLands = enum { result, row };
+
+fn exactCursor(previous: *const protocol.ActivityFacts) protocol_reply.ActivityCursor {
+    if (previous.count == 0) return .{ .position = 0, .limit = 1 };
+    return .{ .position = previous.items[0].position, .ordinal = previous.items[0].ordinal, .limit = 1 };
+}
+
+fn pageStart(previous: *const protocol.ActivityFacts) ?Key {
+    if (!previous.more) return null;
+    const first = previous.items[previous.count - 1];
+    return .{ .position = first.position, .ordinal = first.ordinal };
+}
+
+fn isCall(exact: *const protocol.ActivityFacts, key: Key) error{ActivityTargetMissing}!bool {
+    if (exact.count != 1 or exact.items[0].position != key.position or exact.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
+    return exact.items[0].value == .call;
+}
+
+fn nearest(rows: []const RenderedRow, key: Key) ?Key {
+    var found: ?Key = null;
+    for (rows) |row| {
+        if (row.key.order(key) == .gt) break;
+        found = row.key;
+    }
+    if (found == null and rows.len != 0) return rows[0].key;
+    return found;
+}
+
+fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key, call: CallLands) !Landing {
     const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    const predecessor: ?Key = if (previous.facts.count == 0) null else .{ .position = previous.facts.items[0].position, .ordinal = previous.facts.items[0].ordinal };
-    const exact = switch (try reads.activityPage(.{ .position = if (predecessor) |p| p.position else 0, .ordinal = if (predecessor) |p| p.ordinal else null, .limit = 1 })) {
+    const exact = switch (try reads.activityPage(exactCursor(&previous.facts))) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    if (exact.facts.count != 1 or exact.facts.items[0].position != key.position or exact.facts.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
-    const item = exact.facts.items[0];
-    const conversational = activity_read.roleOf(std.meta.activeTag(item.value)) == .conversation and !(item.value == .admission and item.value.admission.state == .queued);
-    if (conversational) {
-        const start: ?Key = if (!previous.facts.more) null else blk: {
-            const first = previous.facts.items[previous.facts.count - 1];
-            break :blk .{ .position = first.position, .ordinal = first.ordinal };
-        };
-        const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
-        job.request.feed_page = plan;
-        try scanAt(job, task, reads, plan);
-        for (job.result.shownRows()) |row| if (row.key.order(key) == .eq) return;
+    if (try isCall(&exact.facts, key) and call == .result) return .call;
+    const start = pageStart(&previous.facts);
+    const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
+    job.request.feed_page = plan;
+    try scanAt(job, task, reads, plan);
+    job.result.landed = nearest(job.result.shownRows(), key);
+    job.result.near = job.result.landed == null or job.result.landed.?.order(key) != .eq;
+    return if (job.result.near) .near else .landed;
+}
+
+fn resultOf(reads: client.SessionReads, call: Key) !?Key {
+    const after = switch (try reads.activityPage(.{ .position = call.position, .ordinal = call.ordinal, .kinds = .initMany(&.{.tool_result}) })) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
+    };
+    for (after.facts.items[0..after.facts.count]) |item| {
+        if (item.value == .tool_result and item.value.tool_result.call == call.position) return .{ .position = item.position, .ordinal = item.ordinal };
     }
-    // Calls, queued admissions and non-rendered rows have their own exact public content.
-    try job.env.files.scratch.setLength(task.io, 0);
-    var staging: ContentStaging = .{ .io = task.io, .file = job.env.files.scratch };
-    if (try reads.readActivityContent(key.position, key.ordinal, null, &staging)) |failure| return reads.failRead(failure);
-    try writeMessagePage(task.io, job.env.files.scratch, staging.offset, staging.newlines + @intFromBool(staging.last != '\n'), staging.last, key, job.env.store, job.env.session, job.env.files.inspection);
-    job.result.reveal_detail = true;
+    return null;
 }
 
 const ContentStaging = struct {
@@ -405,7 +433,6 @@ fn scanWorker(raw: *anyopaque, task: *Task, prepare_permission: bool) !void {
     };
 }
 
-/// The running tools in `current`'s report, as the composer's list draws them.
 fn readTools(io: std.Io, current: *const protocol_reply.Current, scratch: std.Io.File) !background_list.Rows {
     const Sink = struct {
         rows: background_list.Rows = .{},
@@ -415,7 +442,6 @@ fn readTools(io: std.Io, current: *const protocol_reply.Current, scratch: std.Io
                 else => return,
             };
             const presentation = row.presentation.value.line;
-            // A running tool whose name a database team deleted (#2371) has no words to list.
             const words = if (presentation) |*line| line.words.slice() else row.tool.name() orelse return;
             sink.rows.add(.{
                 .action = row.action.value,
@@ -472,13 +498,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     closePage(&job.result, plan, &page, stopped);
 }
 
-/// A page read upward starts a long item at its last piece, so the rows above it wait for its earlier pieces.
 fn startsAtLast(plan: FeedPolicy.Page, row: RenderedRow) bool {
     return row.pieces > 1 and plan.direction == .backward;
 }
 
-/// Adds `row` (item `key`) to the page; true when the page ends with it. A long item stops the page at it: read down,
-/// the page ends with its first piece; read up, the rows before it drop and its last piece starts the page.
 fn placeRow(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, key: Key, row: RenderedRow, stopped: *?Key) bool {
     const pieced = row.pieces > 1;
     if (pieced and plan.direction == .backward) {
@@ -493,8 +516,6 @@ fn placeRow(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, key: Key,
     return pieced and plan.direction == .forward;
 }
 
-/// Reads the next piece of a long item, above or below the piece at the feed's edge, from the pieces cache.
-/// The cache holds the item's last render; when it holds another item, the item is rendered again first.
 pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const plan = job.request.feed_page.?;
@@ -511,14 +532,12 @@ pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     job.result.output_length = row.length;
 }
 
-/// The item at the feed's edge no longer reads in these pieces: the rows past it come from the Host.
 fn scanPast(job: *Job, task: *Task) !void {
     job.request.feed_page.?.piece = false;
     job.request.feed_page.?.from = job.request.feed_page.?.from.?.item();
     return scan(job, task);
 }
 
-/// Renders the item at `key` again, as a one-row page that starts just before it: a long text refills the cache.
 fn renderExact(job: *Job, task: *Task, key: Key) !void {
     const before: Key = if (key.ordinal == 0) .{ .position = key.position - 1, .ordinal = std.math.maxInt(u64) } else .{ .position = key.position, .ordinal = key.ordinal - 1 };
     const asked = job.request.feed_page;
@@ -528,8 +547,6 @@ fn renderExact(job: *Job, task: *Task, key: Key) !void {
     job.result = .{};
 }
 
-/// Where the scanned page leaves the feed: whether it reached either end, and where the next read starts.
-/// A page that `stopped` at a long item ends there: the item's other pieces come before the rows past it.
 fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage, stopped: ?Key) void {
     result.at_start = plan.direction == .backward and !page.facts.more and stopped == null;
     result.at_end = (plan.direction == .backward or !page.facts.more) and !(plan.direction == .forward and stopped != null);
@@ -544,13 +561,11 @@ fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *c
     }
 }
 
-/// The one tool row a toggle read opens or closes, if the read is one.
 fn toggledTool(target: ?Target) ?@FieldType(Target, "tool") {
     const one = target orelse return null;
     return if (one == .tool) one.tool else null;
 }
 
-/// Takes a whole-chat page's work, line, tools, status and queue facts into the result.
 fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page) !void {
     job.result.work = facts.work;
     const line_stale = lineStale(job.request.line_read, facts);
@@ -571,7 +586,6 @@ fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *con
 fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, line_stale: bool) !void {
     const current = try View.currentWith(reads, job.env.files.scratch);
     if (line_stale or job.request.open_status) takeLine(&job.result.line, &current, .{ .revision = facts.work.revision, .end = facts.end });
-    // The rows follow every change to the chat, and every read while the list is open.
     if (line_stale or job.request.read_tools) job.result.tools = if (current.background_count == 0) .{} else try readTools(task.io, &current, job.env.files.scratch);
     const taken = job.env.status_taken orelse return;
     if (job.request.open_status or job.request.watch_status) {
@@ -582,7 +596,6 @@ fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *
     }
 }
 
-/// Renders one Activity item into the inspection file at `offset`, or null when it shows nothing.
 fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     if (!shownItem(item)) return null;
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
@@ -596,7 +609,6 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
         .start = offset,
         .row = &row,
         .watch_key = job.request.local_message_key,
-        .cap_target = capTarget(item, fold),
         .pieces = pieceRoom(job, key, fold, pending),
     };
     const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles);
@@ -616,7 +628,6 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
 fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *const activity_facts.Item, open: bool, row: *RenderedRow) void {
     switch (item.value) {
         .admission, .received, .user => |message| collectImages(job, task, reads, message.content, row),
-        // An opened tool result draws its images as tiles above its output; a closed one shows none of them.
         .tool_result => |result| if (open) collectImages(job, task, reads, result.content, row),
         else => {},
     }
@@ -629,7 +640,6 @@ fn shownItem(item: *const activity_facts.Item) bool {
     };
 }
 
-/// A row's facts that come from its item alone; rendering fills in its length and layout.
 fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) RenderedRow {
     return .{
         .key = key,
@@ -650,48 +660,22 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
     };
 }
 
-/// A row keeps its message's key while it shows text or waits for it; an empty settled row stands for no message.
 fn shownKey(key: ?[36]u8, length: u64, pending: bool) ?[36]u8 {
     return if (length == 0 and !pending) null else key;
 }
 
-/// Where row `key` goes whole when it passes the row limit: a queued row never does.
 fn pieceRoom(job: *const Job, key: Key, fold: View.Fold, pending: bool) ?RowCapture.Pieced {
     const room = job.env.pieces orelse return null;
     return if (pending) null else .{ .room = room, .drawn = drawnOf(job, key, fold) };
 }
 
-/// How this read draws row `key`: what a cached piece must match.
 fn drawnOf(job: *const Job, key: Key, fold: View.Fold) Env.Drawn {
     return .{ .key = key, .fold = fold, .colour = job.request.colour, .width_method = job.request.width_method, .tiles = job.request.tiles };
 }
 
-/// How row `key` draws: the toggled row as the toggle left it, any other row as the request's open sets hold it.
 fn foldOf(request: anytype, toggled: ?@FieldType(Target, "tool"), key: Key) View.Fold {
     if (toggled) |one| return if (one.open) .{ .open = one.parts } else .closed;
     return if (request.opened.has(key)) .{ .open = feed_window.Tools.partsIn(request.parts, key) } else .closed;
-}
-
-/// Where a row cut at the row limit ends in the mark that opens it whole: an answer, a sent message opened in place, or
-/// an open tool row's opened part (its output first, else its input).
-fn capTarget(item: *const activity_facts.Item, fold: View.Fold) ?View.Collapsed {
-    var at: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    const content = switch (item.value) {
-        .assistant => |answer| answer.content,
-        .user, .received => |message| if (fold != .closed) message.content else return null,
-        .tool_result => |result| switch (fold) {
-            .open => |parts| if (parts.output) result.content else if (parts.input) input: {
-                at = .{ .position = result.call, .ordinal = 0 };
-                break :input result.input;
-            } else return null,
-            else => return null,
-        },
-        else => return null,
-    };
-    return switch (content) {
-        .value => |value| .{ .position = at.position, .ordinal = at.ordinal, .row = false, .content = value },
-        .unavailable => null,
-    };
 }
 
 fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
@@ -701,8 +685,6 @@ fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
     };
 }
 
-/// Fills `row.images` from a sent message's image parts, and puts the shown images' bytes in the draft store when the
-/// store lacks them. Image reads are best effort: a failure logs and leaves the row's images, or that image, absent.
 fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, content: content_value.Available, row: *RenderedRow) void {
     const parts = switch (content) {
         .value => |value| switch (value) {
@@ -793,9 +775,8 @@ const DisplayCapture = struct {
 };
 
 const RowCapture = struct {
-    const more = TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ More — Ctrl-O for whole message" ++ View.Mark.reset ++ "\n";
     const notice_capacity = 128;
-    const unkeyed_more = TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ More content omitted" ++ View.Mark.reset ++ "\n";
+    const more_omitted = TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ More content omitted" ++ View.Mark.reset ++ "\n";
     task: *Task,
     file: std.Io.File,
     row: *RenderedRow,
@@ -803,11 +784,8 @@ const RowCapture = struct {
     length: u64 = 0,
     cut: bool = false,
     in_body: bool = false,
-    cap_target: ?View.Collapsed = null,
-    /// Where the row goes whole, cut into pieces, once it passes the row limit; null cuts it with a notice.
     pieces: ?Pieced = null,
     writer: ?Env.Pieces.Writer = null,
-    /// Where each retained summary starts in the row, so a row cut into pieces keeps each mark's target.
     target_at: [16]u64 = undefined,
     watch_key: ?[36]u8 = null,
     excluded_key: ?[36]u8 = null,
@@ -839,8 +817,6 @@ const RowCapture = struct {
         if (self.cut) _ = try self.overflow(bytes[fit.len..]);
     }
 
-    /// Follows the escapes and characters of `fit`, written at the row's end, so `boundary` is the last place a cut
-    /// leaves whole.
     fn track(self: *@This(), fit: []const u8) void {
         for (fit, 0..) |byte, index| {
             const end = self.length + index + 1;
@@ -877,7 +853,6 @@ const RowCapture = struct {
         }
     }
 
-    /// The row ran out of room: it goes on whole in pieces, starting with `rest`, when it can. False when it cannot.
     fn overflow(self: *@This(), rest: []const u8) !bool {
         const pieced = self.pieces orelse return false;
         try self.beginPieces(pieced);
@@ -885,7 +860,6 @@ const RowCapture = struct {
         return true;
     }
 
-    /// Goes on writing the row whole into the pieces file, starting with what the row already holds.
     fn beginPieces(self: *@This(), pieced: Pieced) !void {
         self.writer = Env.Pieces.Writer.begin(self.task.io, pieced.room.file, pieced.room.cache, pieced.drawn);
         var buffer: [4096]u8 = undefined;
@@ -932,8 +906,6 @@ const RowCapture = struct {
         return true;
     }
 
-    /// A summary the row has no room or mark left for starts the row's pieces, which keep every mark; a row that
-    /// cannot go to pieces drops it and says so.
     pub fn collapsedSummary(self: *@This(), value: View.Collapsed, bytes: []const u8) !void {
         try self.feed("");
         if (self.writer == null) {
@@ -962,137 +934,11 @@ const RowCapture = struct {
         if (self.cut) self.length = self.boundary;
         const notice = if (self.omitted_summaries != 0)
             try std.fmt.bufPrint(&aggregate, TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ {d} more summar{s}{s}" ++ View.Mark.reset ++ "\n", .{ self.omitted_summaries, if (self.omitted_summaries == 1) "y" else "ies", if (self.cut) "; more content omitted" else "" })
-        else if (self.cap_target) |target| keyed: {
-            if (try self.retainSummary(target, more, feed_window.row_capacity)) {
-                try self.file.setLength(self.task.io, self.start + self.length);
-                return;
-            }
-            break :keyed unkeyed_more;
-        } else unkeyed_more;
+        else
+            more_omitted;
         try self.file.writePositionalAll(self.task.io, notice, self.start + self.length);
         self.length += notice.len;
         try self.file.setLength(self.task.io, self.start + self.length);
-    }
-};
-
-pub fn fullMessage(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
-    const requests = task.requests();
-    const target = job.request.target.?.message;
-    try job.env.files.scratch.setLength(task.io, 0);
-    var staging: ContentStaging = .{ .io = task.io, .file = job.env.files.scratch };
-    const display = switch (try value_reads.Display.open(requests, job.env.store, job.env.session, target.at(), target.content, false, job.env.files.parts)) {
-        .display => |opened| opened,
-        .failure => |failure| return requests.failRead(failure),
-    };
-    if (try display.stream(requests, &staging)) |failure| return requests.failRead(failure);
-    if (staging.offset != display.length) return error.ContentLengthMismatch;
-    const lines = staging.newlines + @intFromBool(staging.last != '\n');
-    try writeMessagePage(task.io, job.env.files.scratch, staging.offset, lines, staging.last, if (target.row) .{ .position = target.position, .ordinal = target.ordinal } else null, job.env.store, job.env.session, job.env.files.inspection);
-}
-
-fn writeMessagePage(io: std.Io, scratch: std.Io.File, length: u64, lines: u64, last: u8, target: ?Key, store: []const u8, session: []const u8, file: std.Io.File) !void {
-    try file.setLength(io, 0);
-    var page: MessagePage = .{ .io = io, .file = file };
-    var size: [24]u8 = undefined;
-    var heading: [96]u8 = undefined;
-    try page.feed(View.Mark.summary);
-    try page.feed(try std.fmt.bufPrint(&heading, "Message · {d} line{s} · {s}", .{ lines, if (lines == 1) "" else "s", byte_size.kilobytes(length, &size) }));
-    try page.feed(View.Mark.reset ++ "\n");
-    if (target) |key| {
-        try writeExport(&page, store, session, key.position, key.ordinal);
-        try page.feed("\n");
-    }
-    try page.feed("\n");
-    page.limit = Viewport.capacity - 2 * page.offset - 128;
-    page.heading_lines = page.lines;
-    var escaped: View.Escaped(*MessagePage) = .{ .sink = &page, .text = .{ .mode = .multiline } };
-    var window: [protocol.content_window_bytes]u8 = undefined;
-    var offset: u64 = 0;
-    while (offset < length and !page.full) {
-        const wanted: usize = @intCast(@min(window.len, length - offset));
-        if (try scratch.readPositionalAll(io, window[0..wanted], offset) != wanted) return error.TruncatedDisplayScratch;
-        try escaped.feed(window[0..wanted]);
-        offset += wanted;
-    }
-    if (!page.full) try escaped.finish();
-    if (!page.full) return if (last != '\n') page.feed("\n");
-    const whole = page.lines - page.heading_lines;
-    const end = if (whole != 0) page.line_end else page.boundary;
-    try file.setLength(io, end);
-    page.offset = end;
-    page.limit = std.math.maxInt(u64);
-    page.full = false;
-    var notice: [96]u8 = undefined;
-    const hidden = lines - whole;
-    try page.feed(try std.fmt.bufPrint(&notice, "\n! Display limit reached; {d} line{s} not shown in full\n", .{ hidden, if (hidden == 1) "" else "s" }));
-    if (target) |key| {
-        try writeExport(&page, store, session, key.position, key.ordinal);
-        try page.feed("\n");
-    }
-}
-
-test "session_reads a Message page past the display limit keeps what fits and says what it cut" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const scratch = try tmp.dir.createFile(io, "scratch", .{ .read = true });
-    defer scratch.close(io);
-    const file = try tmp.dir.createFile(io, "page", .{ .read = true });
-    defer file.close(io);
-    const target: Key = .{ .position = 7, .ordinal = 0 };
-    const page = try std.testing.allocator.alloc(u8, Viewport.capacity + 4096);
-    defer std.testing.allocator.free(page);
-    const Case = struct { body: []const u8, lines: u64, kept: []const u8, notice: []const u8 };
-    const wide = try std.testing.allocator.alloc(u8, Viewport.capacity + 5);
-    defer std.testing.allocator.free(wide);
-    @memset(wide[0 .. Viewport.capacity - 3], 'w');
-    for (0..4) |index| @memcpy(wide[Viewport.capacity - 3 + 2 * index ..][0..2], "é");
-    const controls = try std.testing.allocator.alloc(u8, 100 * 1000);
-    defer std.testing.allocator.free(controls);
-    @memset(controls, 0x01);
-    for (0..1000) |index| controls[index * 100 + 99] = '\n';
-    for ([_]Case{
-        .{ .body = wide, .lines = 1, .kept = "wwww", .notice = "\n! Display limit reached; 1 line not shown in full\n" },
-        .{ .body = controls, .lines = 1000, .kept = "\\x01\\x01", .notice = "lines not shown in full\n" },
-    }) |case| {
-        try scratch.setLength(io, 0);
-        try scratch.writePositionalAll(io, case.body, 0);
-        try writeMessagePage(io, scratch, case.body.len, case.lines, case.body[case.body.len - 1], target, "/s", "a", file);
-        const text = page[0..try file.readPositionalAll(io, page, 0)];
-        try std.testing.expect(text.len <= Viewport.capacity);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(text));
-        try std.testing.expect(std.mem.indexOf(u8, text, case.kept) != null);
-        const notice = std.mem.indexOf(u8, text, case.notice).?;
-        try std.testing.expect(std.mem.indexOfPos(u8, text, notice, "--position 7 --ordinal 0") != null);
-    }
-}
-
-const MessagePage = struct {
-    io: std.Io,
-    file: std.Io.File,
-    offset: u64 = 0,
-    limit: u64 = std.math.maxInt(u64),
-    line_end: u64 = 0,
-    lines: u64 = 0,
-    heading_lines: u64 = 0,
-    boundary: u64 = 0,
-    full: bool = false,
-
-    pub fn feed(self: *@This(), bytes: []const u8) !void {
-        if (self.full) return;
-        const fit = bytes[0..@intCast(@min(bytes.len, self.limit -| self.offset))];
-        try self.file.writePositionalAll(self.io, fit, self.offset);
-        for (fit, 0..) |byte, index| {
-            if (byte & 0xc0 != 0x80) self.boundary = self.offset + index;
-            if (byte == '\n') {
-                self.lines += 1;
-                self.line_end = self.offset + index + 1;
-            }
-        }
-        if (fit.len == bytes.len) self.boundary = self.offset + fit.len;
-        self.offset += fit.len;
-        self.full = fit.len != bytes.len;
     }
 };
 
@@ -1168,7 +1014,6 @@ fn lastAnswer(requests: client.Requests, store: []const u8, session: []const u8)
     if (page.facts.count == 0) return null;
     const item = page.facts.items[0];
     const text = switch (item.value.assistant.content) {
-        // A deleted answer has nothing to copy (#2371).
         .value => |value| value.identity(),
         .unavailable => return null,
     };
@@ -1511,7 +1356,7 @@ const FakeHost = struct {
     fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
         var facts: protocol.ActivityFacts = .{ .end = end, .direction = direction };
         var next: ?Row = if (ordinal) |at|
-            (if (direction == .backward and at > 0) .{ .position = position } else step(.{ .position = position, .ordinal = at }, end, direction))
+            (if (direction == .backward and at > 0 and position <= end and self.item(.{ .position = position }, end).ordinal < at) .{ .position = position } else step(.{ .position = position, .ordinal = at }, end, direction))
         else switch (direction) {
             .forward => step(.{ .position = position }, end, direction),
             .backward => if (position != 0) step(.{ .position = position }, end, direction) else if (end >= 1) .{ .position = end } else null,
@@ -1598,7 +1443,6 @@ const FakeHost = struct {
                 const io = std.testing.io;
                 const inspection = try dir.createFile(io, "inspection", .{ .read = true });
                 defer inspection.close(io);
-                // Part bytes get their own file so a part read does not overwrite the rendered row text.
                 const parts = try dir.createFile(io, "parts", .{ .read = true });
                 defer parts.close(io);
                 action.job.env.store = root;
@@ -2071,14 +1915,12 @@ test "SUI-60 the queued strip reads a parts Message's first line through its own
     try std.testing.expectEqual(@as(usize, 1), parts_host.lists);
 }
 
-/// An image part whose digest is the real digest of `bytes`, so the content read verifies what it serves.
 fn imagePartOf(ordinal: u32, bytes: []const u8) content_value.Part {
     var hash = protocol.contentHasher();
     hash.update(bytes);
     return .{ .ordinal = ordinal, .kind = .{ .image = .{ .media = .{ .format = .png, .width = 2, .height = 2 }, .name = null } }, .reference = .{ .length = bytes.len, .digest = hash.finalResult() } };
 }
 
-/// The process Init the image path reads: only `gpa` and `io` are used by these tests.
 fn imageInit(io: std.Io) std.process.Init {
     return .{ .minimal = undefined, .arena = undefined, .gpa = std.testing.allocator, .io = io, .environ_map = undefined, .preopens = undefined };
 }
@@ -2089,7 +1931,6 @@ fn imageDigestOf(bytes: []const u8) [32]u8 {
     return hash.finalResult();
 }
 
-/// One sent Message with a caption and two images, read as the opening row of a Session whose history is empty.
 const ImageMessage = struct {
     const caption = "Describe these screenshots.";
     const first = "first png";
@@ -2100,7 +1941,6 @@ const ImageMessage = struct {
     }
 
     fn tail() [1]FakeHost.Tail {
-        // A received message is not provisional, so its row has a body to render; a queued admission has none.
         var peer: protocol.NamedPeer = .{ .session = .{} };
         peer.session.set("9f8e7d") catch unreachable;
         var received = FakeHost.received(1, peer);
@@ -2136,7 +1976,6 @@ test "session_reads with tiles on fills a sent message's image rows and stores e
     try std.testing.expectEqual(@as(u32, 2), shown[1].ordinal);
     try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.first), shown[0].reference.digest);
     try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.second), shown[1].reference.digest);
-    // One read per shown image; rendering this received row reads no part content.
     try std.testing.expectEqual(@as(usize, 2), parts_host.part_reads);
 
     const first = try store.read(gpa, io, imageDigestOf(ImageMessage.first));
@@ -2165,13 +2004,11 @@ test "session_reads with tiles off reads no image bytes and keeps no row images"
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
     try std.testing.expectEqual(@as(usize, 0), job.result.rows[0].images.slice().len);
-    // Rendering reads no part content, and no image content is read.
     try std.testing.expectEqual(@as(usize, 0), parts_host.part_reads);
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
 }
 
-/// One tool result whose content is the Parts value with two images, owned by the action, as the opened or closed row reads it.
 const ImageToolResult = struct {
     fn tail() ![1]FakeHost.Tail {
         const line = try protocol.ToolLine.plain("Read");
@@ -2208,13 +2045,11 @@ test "session_reads with tiles on fills an opened tool result's image rows with 
     try std.testing.expectEqual(@as(u32, 2), shown[1].ordinal);
     try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.first), shown[0].reference.digest);
     try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.second), shown[1].reference.digest);
-    // The output's text carries the tiles mark and no detailed image label: the tiles draw the images.
     const row = job.result.rows[0];
     const text = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
     try std.testing.expect(std.mem.indexOf(u8, text, TerminalText.tiles_on) != null);
     try std.testing.expect(std.mem.indexOf(u8, text, ImageMessage.caption) != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "[image ") == null);
-    // One read per shown image, plus the caption text the output renders as its first line.
     try std.testing.expectEqual(@as(usize, 3), parts_host.part_reads);
 
     const first = try store.read(std.testing.allocator, io, imageDigestOf(ImageMessage.first));
@@ -2263,10 +2098,8 @@ test "session_reads with tiles off keeps an opened tool result's image text and 
     try std.testing.expectEqual(@as(usize, 0), job.result.rows[0].images.slice().len);
     const row = job.result.rows[0];
     const text = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
-    // The detailed label stays in the output text, and no tiles mark is written.
     try std.testing.expect(std.mem.indexOf(u8, text, "[image 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, TerminalText.tiles_on) == null);
-    // Only the caption text is read, for the output's first line; no image bytes are read.
     try std.testing.expectEqual(@as(usize, 1), parts_host.part_reads);
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
 }
@@ -2279,7 +2112,6 @@ test "session_reads a failed image content read leaves that image absent and the
     const home_length = try tmp.dir.realPath(io, &home_buffer);
     const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
     defer store.remove(io) catch {};
-    // The second image's content is served with other bytes, so its digest check fails.
     const parts = ImageMessage.parts();
     var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &ImageMessage.texts, .served_owner = .{ .message = 1 }, .served = .{ .ordinal = 2, .bytes = "wrong" } };
     const tail = ImageMessage.tail();
@@ -2291,8 +2123,6 @@ test "session_reads a failed image content read leaves that image absent and the
     const row = job.result.rows[0];
     try std.testing.expectEqual(@as(u8, 2), row.images.count);
     try std.testing.expect(row.length != 0);
-    // The row is not provisional, so it renders a body. The caption is not checked: this harness writes
-    // every output file to one inspection file, and the parts reply overwrites the body's bytes.
     try std.testing.expect(!row.provisional);
     try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
@@ -2401,7 +2231,6 @@ test "SUI-126 closed tool headings defer missing, truncated and corrupt output u
                 try std.testing.expect(!try result);
                 try std.testing.expectEqualStrings(tool_fold.heading_marker ++ "✓ Read file\n", row_text.visible(writer.buffered()));
             } else {
-                // The failed read fails the whole render; the caller keeps none of the row.
                 try std.testing.expectError(switch (host.failure) {
                     .missing => error.HostInvocationFailed,
                     .truncated => error.TruncatedResponse,
@@ -2431,7 +2260,6 @@ test "a tool result a database team deleted keeps its row and opens to content u
         var buffer: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         var sink: TestRowSink = .{ .out = &writer };
-        // No Host listens at this root, so any content read would fail the render.
         _ = try View.render(.{ .io = std.testing.io }, "/nonexistent-rui-root", "k7m2qx", undefined, null, item, false, &sink, false, "", if (fold == .none) .terminal else .{ .viewport = .wcwidth }, fold, false);
         const shown = row_text.visible(writer.buffered());
         switch (fold) {
@@ -2831,14 +2659,14 @@ test "session_reads row heads are bounded with ordered exact collapsed targets" 
     var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
     var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row };
     try capture.feed("head\n");
-    for (0..20) |index| try capture.collapsedSummary(.{ .position = index + 1, .ordinal = 0, .row = false, .content = FakeHost.textValue() }, View.Mark.summary ++ "┄ prior" ++ View.Mark.reset ++ "\n");
+    for (0..20) |index| try capture.collapsedSummary(.{ .position = index + 1, .ordinal = 0, .content = FakeHost.textValue() }, View.Mark.summary ++ "┄ prior" ++ View.Mark.reset ++ "\n");
     try std.testing.expectEqual(@as(usize, 16), row.collapsed_count);
     for (row.collapsed_targets[0..row.collapsed_count], 1..) |target, position| try std.testing.expectEqual(@as(u64, position), target.position);
     const large = try std.testing.allocator.alloc(u8, 2 * feed_window.row_capacity);
     defer std.testing.allocator.free(large);
     @memset(large, 'x');
     try capture.feed(large);
-    try capture.collapsedSummary(.{ .position = 99, .ordinal = 0, .row = false, .content = FakeHost.textValue() }, View.Mark.summary ++ "┄ late" ++ View.Mark.reset);
+    try capture.collapsedSummary(.{ .position = 99, .ordinal = 0, .content = FakeHost.textValue() }, View.Mark.summary ++ "┄ late" ++ View.Mark.reset);
     try capture.feed("tail");
     try capture.finish();
     const shown = large[0..try file.readPositionalAll(io, large, 0)];
@@ -2876,14 +2704,40 @@ test "Activity reveal seeks a bounded window and requires the exact identity" {
     try std.testing.expectEqual(@as(usize, 3), host.pages);
     try std.testing.expectEqual(@as(usize, 16), job.result.row_count);
     try std.testing.expectEqual(@as(u64, 5000), job.result.rows[7].key.position);
-    try std.testing.expect(!job.result.reveal_detail);
+    try std.testing.expect(!job.result.near);
     var missing: Job = .{ .request = .{ .reveal = .{ .position = 5000, .ordinal = 1 } } };
     try std.testing.expectError(error.ActivityTargetMissing, host.readWith(&missing, reveal));
 }
 
-test "Activity reveal opens exact call and queued admission content" {
+test "Activity reveal of a queued admission lands on its row, a running call on the row before it, reading only the feed" {
     const Action = struct {
         pub fn run(_: *@This(), host: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
+            const io = std.testing.io;
+            const scratch = try dir.createFile(io, "reveal-scratch", .{ .read = true });
+            defer scratch.close(io);
+            const display = try dir.createFile(io, "display", .{ .read = true });
+            defer display.close(io);
+            var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .files = .{ .scratch = scratch, .action = display, .inspection = display, .details = display, .actions = .{ display, display }, .parts = display } }, .request = .{ .reveal = .{ .position = 2 } } };
+            var task: Task = .{ .io = io };
+            try reveal(&job, &task);
+            const running = host.tail[1].value == .call;
+            try std.testing.expectEqual(running, job.result.near);
+            try std.testing.expectEqual(@as(u64, if (running) 1 else 2), job.result.landed.?.position);
+            try std.testing.expectEqual(@as(usize, 1), host.contents);
+        }
+    };
+    const call: protocol.ActivityItem.Value = .{ .call = .{ .position = 1, .operation = 1, .turn = 1, .call_ordinal = 0, .action = 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } };
+    for ([_]protocol.ActivityItem.Value{ FakeHost.message(2), call }) |value| {
+        const tail = [_]FakeHost.Tail{ .{ .value = .{ .assistant = .{ .content = .{ .value = FakeHost.textValue() }, .final = true } } }, .{ .value = value } };
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
+        var action: Action = .{};
+        try host.withHost(&action);
+    }
+}
+
+test "Activity reveal of a call lands on the tool row of the result that answers it" {
+    const Action = struct {
+        pub fn run(_: *@This(), _: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
             const io = std.testing.io;
             const scratch = try dir.createFile(io, "reveal-scratch", .{ .read = true });
             defer scratch.close(io);
@@ -2892,22 +2746,22 @@ test "Activity reveal opens exact call and queued admission content" {
             var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .files = .{ .scratch = scratch, .action = display, .inspection = display, .details = display, .actions = .{ display, display }, .parts = display } }, .request = .{ .reveal = .{ .position = 1 } } };
             var task: Task = .{ .io = io };
             try reveal(&job, &task);
-            try std.testing.expect(job.result.reveal_detail);
-            try std.testing.expectEqual(@as(usize, 2), host.pages);
-            try std.testing.expectEqual(@as(usize, 1), host.contents);
-            var shown: [1024]u8 = undefined;
-            const page = shown[0..try display.readPositionalAll(io, &shown, 0)];
-            try std.testing.expect(std.mem.indexOf(u8, page, FakeHost.text) != null);
-            try std.testing.expect(std.mem.indexOf(u8, page, "--position 1 --ordinal 0") != null);
+            try std.testing.expect(!job.result.near);
+            const landed = job.result.landed.?;
+            try std.testing.expectEqual(@as(u64, 2), landed.position);
+            var shown = false;
+            for (job.result.shownRows()) |row| shown = shown or row.key.order(landed) == .eq;
+            try std.testing.expect(shown);
         }
     };
-    const call: protocol.ActivityItem.Value = .{ .call = .{ .position = 1, .operation = 1, .turn = 1, .call_ordinal = 0, .action = 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } };
-    for ([_]protocol.ActivityItem.Value{ FakeHost.message(1), call }) |value| {
-        const tail = [_]FakeHost.Tail{.{ .value = value }};
-        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1 };
-        var action: Action = .{};
-        try host.withHost(&action);
-    }
+    const line = try protocol.ToolLine.plain("List files");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .call = .{ .position = 1, .operation = 1, .turn = 1, .call_ordinal = 0, .action = 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = FakeHost.content() } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 2 }, .call = 1, .input = .unavailable } } },
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
+    var action: Action = .{};
+    try host.withHost(&action);
 }
 
 test "session_reads row caps never split UTF-8 scalars or presentation controls" {
@@ -2952,7 +2806,7 @@ test "capped stop row reports the exact excluded identity without changing its p
     defer std.testing.allocator.free(bytes);
     @memset(bytes, 'x');
     var task: Task = .{ .io = io };
-    const earlier: View.Collapsed = .{ .position = 1, .ordinal = 0, .content = FakeHost.textValue(), .row = false };
+    const earlier: View.Collapsed = .{ .position = 1, .ordinal = 0, .content = FakeHost.textValue() };
     var baseline_row: RenderedRow = .{ .key = .{ .position = 9 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
     var baseline: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &baseline_row };
     try baseline.feed("earlier stopped input\n");
@@ -2981,7 +2835,7 @@ test "capped stop row reports the exact excluded identity without changing its p
     try std.testing.expectEqual(@as(?[36]u8, @as([36]u8, @splat('K'))), capture.excluded_key);
 }
 
-test "session_reads stopped collapsed Messages retain their exact ordered identities up to the metadata bound" {
+test "session_reads messages a stop excluded show whole inside its row, with no mark to open" {
     const text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen";
     for ([_]usize{ 3, 15, 16, 17 }) |count| {
         var tail: [18]FakeHost.Tail = undefined;
@@ -2999,22 +2853,14 @@ test "session_reads stopped collapsed Messages retain their exact ordered identi
         try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
         const row = &job.result.rows[0];
         try std.testing.expectEqual(@as(?[36]u8, @as([36]u8, @splat('K'))), row.excluded_key);
-        try std.testing.expectEqual(@min(count, 16), row.collapsed_count);
-        try std.testing.expectEqual(@min(count, 16) + @intFromBool(count > 16), std.mem.count(u8, host.shown, "┄"));
+        try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "┄"));
+        try std.testing.expectEqual(count, std.mem.count(u8, host.shown, "thirteen"));
         try std.testing.expectEqual(@as(u64, count + 1), row.key.position);
-        var document: Viewport.Sized(feed_window.row_capacity, true) = .{};
-        try document.append(host.shown);
-        try document.prepare();
-        try std.testing.expectEqual(@min(count, 16) + @intFromBool(count > 16), document.collapsed(0, document.length).count);
-        if (count > 16) try std.testing.expect(std.mem.endsWith(u8, document.text(), "┄ 1 more summary\n"));
-        for (row.collapsed_targets[0..row.collapsed_count], 1..) |target, position| {
-            try std.testing.expectEqual(@as(u64, position), target.position);
-            try std.testing.expectEqual(View.Collapsed{ .position = position, .ordinal = 0, .row = false, .content = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } }, target);
-        }
     }
 }
 
-test "session_reads a row cut at the limit (an answer, or a sent message opened in place) ends in the mark that opens it whole" {
+test "session_reads a row cut at the limit with nowhere to go in pieces (an answer, or a sent message opened in place) says more was left out" {
     const Domain = struct {
         text: []const u8,
         reference: content_value.Reference,
@@ -3031,24 +2877,12 @@ test "session_reads a row cut at the limit (an answer, or a sent message opened 
             try scan(&job, &task);
             const row = job.result.rows[0];
             try std.testing.expect(row.length <= feed_window.row_capacity);
-            try std.testing.expectEqual(@as(usize, 1), row.collapsed_count);
-            const target = row.collapsed_targets[0];
-            try std.testing.expectEqualDeep(content_value.Value{ .text = self.reference }, target.content);
-            try std.testing.expectEqual(@as(u64, 1), target.position);
-            try std.testing.expectEqual(@as(u64, 0), target.ordinal);
-            try std.testing.expect(!target.row);
-            var document: Viewport.Sized(feed_window.row_capacity + 100, true) = .{};
+            try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
             var preview: [feed_window.row_capacity]u8 = undefined;
-            try document.append(preview[0..try inspection.readPositionalAll(io, &preview, 0)]);
-            try document.prepare();
-            try std.testing.expectEqual(@as(usize, 1), document.collapsed(0, document.length).count);
-            job.request.target = .{ .message = target };
-            try fullMessage(&job, &task);
-            const shown = try std.testing.allocator.alloc(u8, self.text.len + 1024);
-            defer std.testing.allocator.free(shown);
-            const length = try inspection.readPositionalAll(io, shown, 0);
-            try std.testing.expect(std.mem.indexOf(u8, shown[0..length], self.text) != null);
-            try std.testing.expectEqual(@as(usize, 2), host.contents);
+            const shown = preview[0..try inspection.readPositionalAll(io, &preview, 0)];
+            try std.testing.expect(std.mem.endsWith(u8, shown, "┄ More content omitted" ++ View.Mark.reset ++ "\n"));
+            try std.testing.expect(std.mem.indexOf(u8, shown, "WHOLE answer") == null);
+            try std.testing.expectEqual(@as(usize, 1), host.contents);
         }
     };
     const text = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 500);
@@ -3138,39 +2972,7 @@ test "session_reads a long answer reads in pieces: the opening page ends at its 
     try host.withHost(&domain);
 }
 
-test "session_reads cap target follows prior collapsed markers without mispairing" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(io, "row", .{ .read = true });
-    defer file.close(io);
-    var task: Task = .{ .io = io };
-    const large = try std.testing.allocator.alloc(u8, feed_window.row_capacity * 2);
-    defer std.testing.allocator.free(large);
-    @memset(large, 'x');
-    for (0..17) |prior| {
-        try file.setLength(io, 0);
-        var row: RenderedRow = .{ .key = .{ .position = 99 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
-        const target: View.Collapsed = .{ .position = 99, .ordinal = 7, .row = false, .content = FakeHost.textValue() };
-        var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row, .cap_target = target };
-        for (0..prior) |index| {
-            try capture.collapsedSummary(.{ .position = index + 1, .ordinal = 0, .row = true, .content = FakeHost.textValue() }, View.Mark.summary ++ "┄ prior" ++ View.Mark.reset ++ "\n");
-        }
-        try capture.feed(large);
-        try capture.finish();
-        var document: Viewport.Sized(feed_window.row_capacity + 100, true) = .{};
-        var preview: [feed_window.row_capacity]u8 = undefined;
-        try document.append(preview[0..try file.readPositionalAll(io, &preview, 0)]);
-        try document.prepare();
-        const keyed = prior < row.collapsed_targets.len;
-        try std.testing.expectEqual(prior + 1, document.collapsed(0, document.length).count);
-        try std.testing.expectEqual(prior + @intFromBool(keyed), row.collapsed_count);
-        for (row.collapsed_targets[0..prior], 1..) |value, position| try std.testing.expectEqual(@as(u64, position), value.position);
-        if (keyed) try std.testing.expectEqualDeep(target, row.collapsed_targets[prior]);
-    }
-}
-
-test "session_reads summary byte overflow retains neither partial mark nor target before exact source cap" {
+test "session_reads summary byte overflow retains neither partial mark nor target, and the cut says more was left out" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3180,11 +2982,11 @@ test "session_reads summary byte overflow retains neither partial mark nor targe
     const bytes = try std.testing.allocator.alloc(u8, feed_window.row_capacity);
     defer std.testing.allocator.free(bytes);
     @memset(bytes, 'x');
-    for ([_]View.Collapsed{ .{ .position = 37, .ordinal = 2, .row = false, .content = FakeHost.textValue() }, .{ .position = 39, .ordinal = 3, .row = true, .content = FakeHost.textValue() } }) |source| {
+    for ([_]View.Collapsed{ .{ .position = 37, .ordinal = 2, .content = FakeHost.textValue() }, .{ .position = 39, .ordinal = 3, .content = FakeHost.textValue(), .part = .output } }) |source| {
         try file.setLength(io, 0);
         @memset(bytes, 'x');
         var row: RenderedRow = .{ .key = .{ .position = source.position }, .offset = 0, .length = 0, .tight = false, .provisional = false };
-        var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row, .cap_target = source };
+        var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row };
         try capture.feed(bytes[0 .. feed_window.row_capacity - RowCapture.notice_capacity - 5]);
         var omitted = source;
         omitted.position = 100;
@@ -3192,8 +2994,7 @@ test "session_reads summary byte overflow retains neither partial mark nor targe
         try std.testing.expect(capture.cut);
         try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
         try capture.finish();
-        try std.testing.expectEqual(@as(usize, 1), row.collapsed_count);
-        try std.testing.expectEqualDeep(source, row.collapsed_targets[0]);
+        try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
         const shown = bytes[0..try file.readPositionalAll(io, bytes, 0)];
         try std.testing.expect(shown.len <= feed_window.row_capacity);
         try std.testing.expect(std.unicode.utf8ValidateSlice(shown));
@@ -3482,56 +3283,12 @@ test "session_reads advances through pages containing only hidden background Act
     try std.testing.expect(job.result.rows[0].provisional);
 }
 
-pub fn writeExport(sink: anytype, store: []const u8, session: []const u8, position: u64, ordinal: u64) !void {
-    var buffer: [64]u8 = undefined;
-    try sink.feed("Raw export: rui session read-content --store-hex ");
-    try writeHex(sink, store);
-    try sink.feed(" --session ");
-    try sink.feed(session);
-    try sink.feed(try std.fmt.bufPrint(&buffer, " --position {d} --ordinal {d}", .{ position, ordinal }));
-}
-
-fn writeHex(sink: anytype, bytes: []const u8) !void {
-    var buffer: [256]u8 = undefined;
-    var used: usize = 0;
-    for (bytes) |byte| {
-        const encoded = std.fmt.bytesToHex([1]u8{byte}, .lower);
-        @memcpy(buffer[used..][0..2], &encoded);
-        used += 2;
-        if (used == buffer.len) {
-            try sink.feed(&buffer);
-            used = 0;
-        }
-    }
-    if (used != 0) try sink.feed(buffer[0..used]);
-}
-
-test "historical export preserves hex Store escaping and canonical Session IDs" {
-    const Sink = struct {
-        bytes: [2048]u8 = undefined,
-        length: usize = 0,
-        pub fn feed(self: *@This(), bytes: []const u8) !void {
-            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
-            self.length += bytes.len;
-        }
-    };
-    var sink: Sink = .{};
-    try writeExport(&sink, "/tmp/a'$(false)\x1b[2J\né\u{202e}", "09azvw", 2, 0);
-    try std.testing.expectEqualStrings("Raw export: rui session read-content --store-hex 2f746d702f6127242866616c7365291b5b324a0ac3a9e280ae --session 09azvw --position 2 --ordinal 0", sink.bytes[0..sink.length]);
-    sink = .{};
-    const long: [200]u8 = @splat('a');
-    try writeExport(&sink, &long, "09azvw", 7, 2);
-    const hex: [400]u8 = @bitCast(@as([200][2]u8, @splat("61".*)));
-    try std.testing.expectEqualStrings("Raw export: rui session read-content --store-hex " ++ hex ++ " --session 09azvw --position 7 --ordinal 2", sink.bytes[0..sink.length]);
-}
-
 test "an open tool row shows its input and its output as parts, each whole when short and opening in place when long" {
     const input = "{\"cmd\":\"seq 1 9\"}";
     const output = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
     const Shown = struct {
         var storage: [4096]u8 = undefined;
 
-        /// The row's text as cells show it: escape sequences and links left out.
         fn plain(bytes: []const u8) []const u8 {
             var length: usize = 0;
             var at: usize = 0;
@@ -3566,15 +3323,14 @@ test "an open tool row shows its input and its output as parts, each whole when 
         .{ .open = false, .parts = .{}, .shows = &.{"✓ Print nine lines\n"}, .hides = &.{ "Input", "Output" } },
         .{ .open = true, .parts = .{}, .shows = &.{ "✓ Print nine lines\n", "  Input\n  cmd: seq 1 9\n", "▸ Output\n  1\n  2\n┄ 7 more lines\n" }, .hides = &.{ "  3\n", "show less" } },
         .{ .open = true, .parts = .{ .output = true }, .shows = &.{ "▾ Output\n  1\n", "  9\n┄ show less\n" }, .hides = &.{"more lines"} },
-        // A short part shows whole whether or not it was opened.
         .{ .open = true, .parts = .{ .input = true }, .shows = &.{ "  Input\n  cmd: seq 1 9\n", "▸ Output\n" }, .hides = &.{"show less"} },
     };
     for (cases) |case| {
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
         var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
         var tools: feed_window.Tools = .{};
-        tools.setOpen(.{ .position = 2, .ordinal = 1 }, case.open);
-        tools.setParts(.{ .position = 2, .ordinal = 1 }, case.parts);
+        try tools.setOpen(.{ .position = 2, .ordinal = 1 }, case.open);
+        try tools.setParts(.{ .position = 2, .ordinal = 1 }, case.parts);
         job.request.opened = tools.openRows();
         job.request.parts = tools.openParts();
         try host.read(&job);
@@ -3584,12 +3340,11 @@ test "an open tool row shows its input and its output as parts, each whole when 
         errdefer std.debug.print("open={} parts={} shown=\n{s}\n", .{ case.open, case.parts, shown });
         for (case.shows) |words| try std.testing.expect(std.mem.indexOf(u8, shown, words) != null);
         for (case.hides) |words| try std.testing.expect(std.mem.indexOf(u8, shown, words) == null);
-        // The output's mark opens or closes that part of this row in place.
-        if (case.open) try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Shown.reference(output) }, .row = false, .part = .output }, row.collapsed_targets[0]);
+        if (case.open) try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Shown.reference(output) }, .part = .output }, row.collapsed_targets[0]);
     }
 }
 
-test "an open tool part cut at the row limit ends in a mark that opens it on its own page" {
+test "an open tool part cut at the row limit keeps its label's mark, which closes it in place" {
     const input = "{\"cmd\":\"seq\"}";
     const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 4096);
     defer std.testing.allocator.free(output);
@@ -3609,14 +3364,14 @@ test "an open tool part cut at the row limit ends in a mark that opens it on its
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     var tools: feed_window.Tools = .{};
-    tools.setOpen(.{ .position = 2, .ordinal = 1 }, true);
-    tools.setParts(.{ .position = 2, .ordinal = 1 }, .{ .output = true });
+    try tools.setOpen(.{ .position = 2, .ordinal = 1 }, true);
+    try tools.setParts(.{ .position = 2, .ordinal = 1 }, .{ .output = true });
     job.request.opened = tools.openRows();
     job.request.parts = tools.openParts();
     try host.read(&job);
     const row = job.result.rows[1];
     try std.testing.expect(row.length <= feed_window.row_capacity);
-    try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) }, .row = false }, row.collapsed_targets[row.collapsed_count - 1]);
+    try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) }, .part = .output }, row.collapsed_targets[row.collapsed_count - 1]);
 }
 
 test "peer activity joins settled work through the feed scan" {
@@ -3682,7 +3437,6 @@ test "session_reads takes the running tools' rows from the Current report, in ba
     try std.testing.expectEqualStrings("Watch the release", shown[0].words.slice());
     try std.testing.expectEqualStrings("3 of 10 built", shown[0].line.slice());
     try std.testing.expectEqual(@as(u64, 1792925300), shown[0].since);
-    // A tool with no value yet shows no line.
     try std.testing.expectEqualStrings("Read the docs page", shown[1].words.slice());
     try std.testing.expectEqualStrings("", shown[1].line.slice());
 }
@@ -3723,7 +3477,6 @@ test "session_reads a row that can go to pieces keeps every summary: past its ma
     const large = try std.testing.allocator.alloc(u8, feed_window.row_capacity);
     defer std.testing.allocator.free(large);
     const summary = View.Mark.summary ++ "┄ prior" ++ View.Mark.reset ++ "\n";
-    // Past the row's marks (20 summaries), or past its room (a summary that no longer fits).
     for ([_]usize{ 20, 1 }) |summaries| {
         const cache = try std.testing.allocator.create(Env.Pieces);
         defer std.testing.allocator.destroy(cache);
@@ -3734,7 +3487,7 @@ test "session_reads a row that can go to pieces keeps every summary: past its ma
         try capture.feed("head\n");
         @memset(large, 'x');
         if (summaries == 1) try capture.feed(large[0 .. feed_window.row_capacity - RowCapture.notice_capacity - 5]);
-        for (0..summaries) |index| try capture.collapsedSummary(.{ .position = index + 1, .ordinal = 0, .row = false, .content = FakeHost.textValue() }, summary);
+        for (0..summaries) |index| try capture.collapsedSummary(.{ .position = index + 1, .ordinal = 0, .content = FakeHost.textValue() }, summary);
         for (0..3) |_| {
             try capture.feed(large[0 .. 16 * 1024 - 1]);
             try capture.feed("\n");

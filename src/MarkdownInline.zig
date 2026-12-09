@@ -62,7 +62,6 @@ pub const Step = struct {
     again: bool = false,
 };
 
-/// Consume only the idle transition that hands an ordinary byte back to prose.
 pub inline fn plainByte(self: *Inline, byte: u8) bool {
     if (self.run != .prose or self.escape_next or self.literal_run != null) return false;
     switch (byte) {
@@ -74,7 +73,6 @@ pub inline fn plainByte(self: *Inline, byte: u8) bool {
     }
 }
 
-/// A retry settles retained bytes before the same input is observed again.
 pub inline fn step(self: *Inline, input: Input, span: []const u8) Step {
     switch (input) {
         .byte => |byte| return self.push(byte, span.len),
@@ -215,7 +213,6 @@ fn endSpan(self: *Inline, boundary: Boundary, span: []const u8) Step {
     return .{ .effect = effect };
 }
 
-/// An unmatched tick run in retained replay is consumed whole as prose.
 pub fn literalTicks(self: Inline, suffix: []const u8) usize {
     if (suffix[0] != '`' or self.escape_next or self.ticks.active() or Backticks.matchingEnd(suffix) != null) return 0;
     return Backticks.runWidth(suffix);
@@ -237,7 +234,6 @@ fn clearRun(self: *Inline) void {
     self.* = .{ .previous = self.previous, .literal_run = self.literal_run };
 }
 
-// The bounded renderer classifies ASCII neighbors and treats UTF-8 as text.
 fn leftFlanking(previous: u8, following: u8) bool {
     return !std.ascii.isWhitespace(following) and
         (!std.ascii.isPunctuation(following) or underscoreBoundary(previous));

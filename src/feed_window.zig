@@ -13,7 +13,6 @@ const Say = @import("marks.zig").Say;
 pub const Key = struct {
     position: u64,
     ordinal: u64 = 0,
-    /// Which piece of a long item's text the row holds: 0 for its first, or only, piece.
     piece: u32 = 0,
 
     pub fn order(a: Key, b: Key) std.math.Order {
@@ -23,7 +22,6 @@ pub const Key = struct {
         return if (secondary == .eq) std.math.order(a.piece, b.piece) else secondary;
     }
 
-    /// The item the row shows, whichever piece of it the row holds: what opens, folds and reads from the Host.
     pub fn item(key: Key) Key {
         return .{ .position = key.position, .ordinal = key.ordinal };
     }
@@ -54,13 +52,10 @@ pub const Entry = struct {
     at: u64 = 0,
     joins_group: bool = false,
     images: Images = .{},
-    /// How many pieces the item's text was cut into; the row holds piece `key.piece`.
     pieces: u32 = 1,
-    /// Lines at the end of a later piece's text it does not show: the item's lines a pin holds over it.
     head_lines: u2 = 0,
 };
 
-/// Bytes of the last `lines` lines of `bytes`, when it holds more lines than that.
 fn lastLines(bytes: []const u8, lines: u2) usize {
     if (lines == 0 or bytes.len == 0) return 0;
     var found: u2 = 0;
@@ -74,18 +69,13 @@ fn lastLines(bytes: []const u8, lines: u2) usize {
     return 0;
 }
 
-/// Most image parts a row holds for the draft image store; a row's further images are counted by the read, not kept.
 pub const max_row_images = 8;
-/// One image a row shows: its digest names the bytes in the draft image store, and its media sizes the tile.
 pub const Image = @import("tile_layout.zig").Held;
-/// A row's shown images in part order, and how many image parts the row has in all (more than shown gets a "+N" mark).
-/// The feed holds them so the draft image store keeps their bytes.
 pub const Images = struct {
     shown: [max_row_images]Image = undefined,
     count: u8 = 0,
     total: u32 = 0,
 
-    /// Adds a row image by the content it names and its media.
     pub fn addPart(self: *Images, reference: @import("input_parts.zig").ContentReference, media: @import("input_media.zig").Metadata) void {
         self.add(.{ .digest = reference.digest, .media = media });
     }
@@ -105,22 +95,16 @@ pub const row_capacity = 32 * 1024;
 pub const entry_capacity = 512;
 pub const byte_capacity = 65 * 1024;
 pub const Tools = feed_tools.State(Key);
-/// Open tool rows (one owner of the open-set type: tool_fold.Folds).
 pub const Opened = Tools.Opened;
 pub const OpenParts = Tools.OpenParts;
 
 pub const RetryOffer = @import("session_work.zig").RetryOffer;
 
-/// A click on a fold: a group's header toggles the group, a step row toggles that step's detail.
 pub const FoldHit = union(enum) { group: Key, step: Key };
-/// A message the feed can reveal, as the window holds it.
 pub const Said = struct {
     kind: viewport.Said,
-    /// "HH:MM": a sent message's concealed time, or an answer's acceptance time; null when the window holds none.
     time: ?[5]u8,
-    /// Whether the window holds all of its text: a collapsed message holds only its first lines.
     whole: bool,
-    /// Its text in the window's document, without the trailing newlines.
     from: usize,
     to: usize,
 };
@@ -129,7 +113,6 @@ pub const MessageNote = struct { key: [36]u8, say: Say };
 pub const Presentation = struct {
     retry: ?RetryOffer = null,
     message_note: ?MessageNote = null,
-    /// Whether the terminal draws the Unicode fold glyphs (ASCII stand-ins otherwise).
     unicode: bool = true,
 };
 
@@ -153,8 +136,6 @@ const NoteLine = struct {
 const retry_separator = " · ";
 const retry_suffix = retry_separator ++ keymap.retry_hint;
 
-/// Identifies a decoration cell by its backing text, even when the conversation quotes the same hint.
-/// A separator belongs to the decoration but does not activate retry.
 pub fn retryCell(cell: vaxis.Cell) ?enum { separator, hint } {
     const at = @intFromPtr(cell.char.grapheme.ptr);
     const start = @intFromPtr(retry_suffix.ptr);
@@ -162,44 +143,29 @@ pub fn retryCell(cell: vaxis.Cell) ?enum { separator, hint } {
     return if (at - start < retry_separator.len) .separator else .hint;
 }
 
-/// Fold text drawn in place of an entry's first line. Built at draw time from the window's facts; never stored.
 const FoldDoc = viewport.Sized(512, true);
-/// The longest step heading a step row can substitute; a longer heading draws its own text.
 const step_heading_limit = 200;
-/// Spaces that right-align a step row's duration; a wider gap drops the duration.
 const fold_pad: [256]u8 = @splat(' ');
-/// Cells a step row's marker takes before its heading ("  › ").
 const marker_cells = 4;
 
-/// Transcript text a substitute line copied: its `len` bytes at `at` are the window document's bytes at `source`.
 const Copied = struct { at: usize, source: usize, len: usize };
 
-/// A line drawn in place of an entry's first line. Only its `copied` span is transcript text; the rest is decoration.
 const FoldLine = struct { doc: FoldDoc, copied: ?Copied = null };
 
-/// Where an entry sits in a run of steps.
 const Role = union(enum) {
     plain,
-    /// The run's first member. A closed run draws its header in place of this row; an open run draws the header above this step.
     first: struct { group: tool_fold.Group, open: bool },
-    /// A later member of an open run; `last` marks the run's final member.
     member: struct { last: bool },
-    /// A later member of a closed run: its rows are hidden. Carries the run's first index.
     hidden: usize,
-    /// A later piece of a long item, drawn on from the piece above it: under its tool's words in an open run.
     piece: struct { in_run: bool, last: bool },
 };
 
-/// What an entry draws: its own text up to `shown_end` (its offset when hidden), a header drawn above its first
-/// line, the substitute for its first line, and the gap after its last shown line.
 const Fold = struct {
     shown_end: usize,
     gap: u1 = 0,
     prefix: ?FoldDoc = null,
     first: ?FoldLine = null,
-    /// Cells the entry's later lines start right of the window's edge: a step's open parts sit under its tool's words.
     inset: u16 = 0,
-    /// The line `prefix` and `first` draw on when it is not the entry's first: a later piece's carried heading.
     lead: ?usize = null,
 
     fn leads(fold: *const Fold, entry: Window.Stored, offset: usize) bool {
@@ -224,7 +190,6 @@ pub const Window = struct {
         pieces: u32 = 1,
         head: u32 = 0,
 
-        /// Where the entry's shown text ends: before the lines a later piece carries for its pin.
         fn shownEnd(entry: Stored) usize {
             return entry.offset + entry.length - entry.head;
         }
@@ -234,7 +199,6 @@ pub const Window = struct {
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
-    /// What the person opened and unfolded; the window draws from it.
     tools: Tools = .{},
     at_start: bool = false,
     at_end: bool = false,
@@ -250,7 +214,6 @@ pub const Window = struct {
 
     pub const Error = error{WindowFull};
 
-    /// Each image digest the held rows keep, in row order.
     pub const HeldImages = struct {
         entries: []const Stored,
         row: usize = 0,
@@ -270,8 +233,6 @@ pub const Window = struct {
         }
     };
 
-    /// The images of the held row whose text holds document `offset`, or null when no held row holds it. A tool row's
-    /// tile band sits on a line inside its text, after the step's header line.
     pub fn imagesAt(self: *const Window, offset: usize) ?Images {
         for (self.entries[0..self.count]) |entry| {
             if (offset >= entry.offset and offset < entry.offset + entry.length) return entry.images;
@@ -289,7 +250,6 @@ pub const Window = struct {
 
     pub const Settled = struct { complete: bool, low: ?Key, high: ?Key, at_start: bool, at_end: bool };
 
-    /// Records the edges a staged page reached; an incomplete page keeps the edge of the last entry it stored.
     pub fn settle(self: *Window, direction: enum { backward, forward }, opening: bool, page: Settled) void {
         if (direction == .backward) {
             self.low = if (page.complete) page.low else if (self.count != 0) self.entries[0].key else self.low;
@@ -306,7 +266,6 @@ pub const Window = struct {
         }
     }
 
-    /// Replaces the resident page while preserving opened tool state.
     pub fn beginReveal(self: *Window) void {
         self.trim(self.count, 0);
         self.low = null;
@@ -316,7 +275,6 @@ pub const Window = struct {
         self.forward_partial = false;
     }
 
-    /// A reveal fills around its target, so both edges belong to the new page.
     pub fn settleReveal(self: *Window, page: Settled, started_at_start: bool) void {
         self.low = if (page.complete) page.low else if (self.count != 0) self.entries[0].key else null;
         self.at_start = page.complete and started_at_start;
@@ -341,20 +299,17 @@ pub const Window = struct {
         try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
     }
 
-    /// The first resident row of the item `key` names, whichever of its pieces it holds.
     fn firstOfItem(self: *const Window, key: Key) ?usize {
         for (self.entries[0..self.count], 0..) |entry, index| if (entry.key.item().order(key.item()) == .eq) return index;
         return null;
     }
 
-    /// Whether the window's last row is a piece of a long item with more pieces after it.
     pub fn highContinues(self: *const Window) bool {
         if (self.count == 0) return false;
         const last = self.entries[self.count - 1];
         return last.key.piece + 1 < last.pieces;
     }
 
-    /// Whether the window's first row is a later piece of a long item.
     pub fn lowContinued(self: *const Window) bool {
         return self.count != 0 and self.entries[0].key.piece != 0;
     }
@@ -371,7 +326,6 @@ pub const Window = struct {
         return null;
     }
 
-    /// Whether an empty entry still stands for the message with this key (its answer has not arrived).
     pub fn holdsPlaceholder(self: *const Window, message_key: [36]u8) bool {
         for (self.entries[0..self.count]) |entry| {
             const key = entry.message_key orelse continue;
@@ -380,30 +334,23 @@ pub const Window = struct {
         return false;
     }
 
-    /// Opens or closes tool row `key`, or one part of it: how the row shows after.
-    pub fn toggle(self: *const Window, key: Key, part: ?tool_fold.Side) error{OpenToolsFull}!Shown {
+    pub fn toggle(self: *const Window, key: Key, part: ?tool_fold.Side) error{ OpenRowsFull, OpenPartsFull }!Shown {
         if (part) |side| return .{ .open = true, .parts = try self.tools.partToggle(key, side) };
         return .{ .open = try self.tools.toolToggle(key), .parts = self.tools.partsOf(key) };
     }
 
     pub const Shown = struct { open: bool, parts: tool_fold.Parts };
 
-    /// The tool rows the person opened, which a read renders with their detail, and the parts of them opened whole.
     pub fn openTools(self: *const Window) struct { rows: Opened, parts: OpenParts } {
         return .{ .rows = self.tools.openRows(), .parts = self.tools.openParts() };
     }
 
-    /// Records the open state of a tool row and replaces its text when the row is resident; returns its index then.
-    /// A row that is not resident records the state and returns null. A text that does not fit leaves the state unchanged.
-    /// `images` replace the row's too: an opened tool row shows its output's images, a closed one none.
-    /// `messages` are the marks in the new text that open or close something in place, as an appended row's are.
-    /// A row whose new text is the first of several `pieces` drops every row after it, so its later pieces load below it
-    /// as you scroll; any row shows its item's other pieces no longer. A row whose first piece left the window takes
-    /// the place of its first piece the window holds.
-    pub fn showTool(self: *Window, key: Key, open: bool, parts: tool_fold.Parts, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!?usize {
+    pub fn showTool(self: *Window, key: Key, open: bool, parts: tool_fold.Parts, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) (Error || error{ OpenRowsFull, OpenPartsFull })!?usize {
+        var tools = self.tools;
+        try tools.setOpen(key, open);
+        try tools.setParts(key, parts);
         const index = self.firstOfItem(key) orelse {
-            self.tools.setOpen(key, open);
-            self.tools.setParts(key, parts);
+            self.tools = tools;
             return null;
         };
         var end = index + 1;
@@ -419,8 +366,7 @@ pub const Window = struct {
             self.high = key;
             self.at_end = false;
         }
-        self.tools.setOpen(key, open);
-        self.tools.setParts(key, parts);
+        self.tools = tools;
         return index;
     }
 
@@ -490,9 +436,6 @@ pub const Window = struct {
         return self.dimensions[0 .. self.count + 1];
     }
 
-    /// The entries as a Feed measures them under `presentation`, tail included. Every reader of the Feed anchor measures
-    /// through here, so an anchor on an entry this presentation folds away first moves to its run's header (line 0,
-    /// row 0): the view stays on the run instead of jumping past it.
     pub fn anchored(self: *Window, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) []const Feed.Entry {
         if (anchor.anchor == .at) if (self.indexOf(anchor.anchor.at.key)) |index| if (self.foldedInto(index)) |head| {
             anchor.anchor = .{ .at = .{ .key = self.entries[head].key } };
@@ -500,7 +443,6 @@ pub const Window = struct {
         return self.layoutEntriesWith(layout, presentation);
     }
 
-    /// The first entry of the closed run that hides entry `index`, if one does.
     fn foldedInto(self: *const Window, index: usize) ?usize {
         return switch (self.roleOf(index)) {
             .hidden => |head| head,
@@ -508,8 +450,6 @@ pub const Window = struct {
         };
     }
 
-    /// Reserves the tail's rows: one blank row under a last sent message or answer, then the tail's height.
-    /// Returns the gap so the caller can place the tail below it; the reveal draws in that row.
     pub fn placeTail(self: *Window, height: u16) u1 {
         const gap: u1 = if (self.count != 0 and self.sayingKind(self.entries[self.count - 1]) != null) 1 else 0;
         self.tail_rows = @as(u32, gap) + height;
@@ -522,7 +462,6 @@ pub const Window = struct {
         var index = self.indexOf(first.key) orelse return .{ .first = self.count };
         var at = first.offset;
         var anchor_row = row;
-        // A hidden line anchors to the run's header, line 0, row 0.
         if (self.foldedInto(index)) |head| {
             index = head;
             at = 0;
@@ -546,7 +485,6 @@ pub const Window = struct {
         return .{ .first = index, .line = line, .row = @min(at_row, self.lineRows(entry, &fold, layout, offset, presentation) + gap -| 1), .pad = pad };
     }
 
-    /// The entry-and-offset point at the top of a visible range, or the tail when the range starts at it.
     pub fn topOf(self: *const Window, visible: Feed.Visible) ?Point {
         if (visible.first < self.count) {
             const entry = self.entries[visible.first];
@@ -558,7 +496,6 @@ pub const Window = struct {
         return null;
     }
 
-    /// Rows of the line at `offset`: a fold's header and substitute on the entry's first line, else the line's own rows.
     pub fn lineRows(self: *const Window, entry: Stored, fold: *const Fold, layout: viewport.Layout, offset: usize, presentation: Presentation) u16 {
         var rows: u16 = 0;
         const leads = fold.leads(entry, offset);
@@ -596,7 +533,6 @@ pub const Window = struct {
         var line = offset;
         while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
         if (self.document.toolHeading(line)) return point.key.item();
-        // An open message's first line, where its pin stands, closes it as its heading would.
         return if (line == self.leadLine(entry) and self.openMessage(entry)) point.key.item() else null;
     }
 
@@ -614,14 +550,11 @@ pub const Window = struct {
         return null;
     }
 
-    /// The kind of message the stored entry holds, if it is a sent message or an answer: the one test that `said` and
-    /// the blank row under the last message (`placeTail`) both use.
     fn sayingKind(self: *const Window, entry: Stored) ?viewport.Said {
         if (entry.length == 0) return null;
         return self.document.saidAt(entry.offset);
     }
 
-    /// The message the entry `key` holds, if it is a sent message or an answer.
     pub fn said(self: *const Window, key: Key) ?Said {
         const entry = self.entries[self.indexOf(key) orelse return null];
         const kind = self.sayingKind(entry) orelse return null;
@@ -632,7 +565,6 @@ pub const Window = struct {
             .sent => if (self.document.sidenote(entry.offset, self.document.lineEnd(entry.offset))) |note| if (note.len == 5) {
                 time = note[0..5].*;
             },
-            // An answer carries no time in its text; the Host's acceptance stamp is its time, and 0 is no stamp.
             .answer => if (entry.at != 0) {
                 var buffer: [5]u8 = undefined;
                 if (View.clock(entry.at, &buffer)) |clock| time = clock[0..5].*;
@@ -651,23 +583,18 @@ pub const Window = struct {
     }
 
     pub fn positionAtWith(self: *const Window, visible: Feed.Visible, row: u32, layout: viewport.Layout, presentation: Presentation) ?viewport.Position {
-        // The same walk drawing reads, so a pinned row answers for the line drawn on it.
         var rows = self.rowsWith(visible, layout, presentation);
         var at: u32 = 0;
         while (rows.next()) |position| : (at += 1) if (at == row) return position;
         return null;
     }
 
-    /// Lines an opened item holds over the top of the feed while its first line is scrolled away: a sent message's first
-    /// text row, marked ▾, or an open tool's heading and the label of the part the top is inside. `clicks` is what a click
-    /// on each row acts on, as the item's own controls do: the heading, or the part's or the message's `┄` mark.
     pub const Pin = struct {
         rows: [2]viewport.Position = undefined,
         clicks: [2]Point = undefined,
         count: u2 = 0,
         mark: bool = false,
 
-        /// What a click on screen row `row` acts on, when the row is pinned.
         pub fn clickAt(pin: Pin, row: i32) ?Point {
             return if (row >= 0 and row < pin.count) pin.clicks[@intCast(row)] else null;
         }
@@ -679,20 +606,15 @@ pub const Window = struct {
         const fold = self.foldFor(visible.first, layout, presentation);
         const lead = self.leadLine(entry) orelse return .{};
         const pin = if (self.document.toolHeading(lead)) self.toolPin(visible, &fold, layout, lead) else self.messagePin(visible, lead);
-        // Pinned lines stand over the item's own rows, and at least one of its rows still shows below them.
         return if (pin.count != 0 and self.rowsLeft(visible, &fold, layout, presentation) > pin.count) pin else .{};
     }
 
-    /// The item's first line as entry `entry` holds it: its own first line, or the copy a later piece carries for its
-    /// pin, after the text it shows.
     fn leadLine(self: *const Window, entry: Stored) ?usize {
         _ = self;
         if (entry.key.piece == 0) return entry.offset;
         return if (entry.head != 0) entry.shownEnd() else null;
     }
 
-    /// An open tool's heading (its own row, past a run's header) and the label of the part the top line is inside.
-    /// A later piece starts inside the part whose label it carries.
     fn toolPin(self: *const Window, visible: Feed.Visible, fold: *const Fold, layout: viewport.Layout, heading: usize) Pin {
         const entry = self.entries[visible.first];
         if (!self.tools.isOpen(entry.key.item())) return .{};
@@ -721,8 +643,6 @@ pub const Window = struct {
         };
     }
 
-    /// A sent message opened in place: its first text row, below the bubble's top cap. A click on it closes the
-    /// message: on its `┄` mark when this piece holds it, else on the line itself, as `toolAt` reads it.
     fn messagePin(self: *const Window, visible: Feed.Visible, lead: usize) Pin {
         const entry = self.entries[visible.first];
         if (!self.openMessage(entry)) return .{};
@@ -735,12 +655,10 @@ pub const Window = struct {
         return .{ .rows = .{ .{ .offset = lead, .row = text_row }, undefined }, .clicks = .{ mark, undefined }, .count = 1, .mark = true };
     }
 
-    /// Whether `entry` holds a sent message opened in place.
     fn openMessage(self: *const Window, entry: Stored) bool {
         return entry.length != 0 and self.tools.isOpen(entry.key.item()) and self.document.saidAt(entry.offset) == .sent;
     }
 
-    /// Rows of the top entry from the top of the feed to its last shown line.
     fn rowsLeft(self: *const Window, visible: Feed.Visible, fold: *const Fold, layout: viewport.Layout, presentation: Presentation) u32 {
         const entry = self.entries[visible.first];
         var left: u32 = 0;
@@ -777,7 +695,6 @@ pub const Window = struct {
         used: ?u16 = null,
         fold: Fold = .{ .shown_end = 0 },
         fold_index: ?usize = null,
-        /// The opened item's lines held over the top rows; each stands in for the row it covers.
         pin: Pin = .{},
         pinned: u2 = 0,
 
@@ -808,7 +725,6 @@ pub const Window = struct {
                         self.row += 1;
                         return .{ .offset = self.offset, .row = @intCast(row) };
                     }
-                    // The line's rows are done; its entry's last shown line may be followed by a gap row.
                     self.offset = window.document.lineEnd(self.offset) + 1;
                     self.row = 0;
                     self.used = null;
@@ -856,8 +772,6 @@ pub const Window = struct {
         }
     }
 
-    /// Draws the pinned lines over the top rows, each as the feed draws that row; a sent message's row is marked ▾ at
-    /// its bubble's edge, which only its band reaches.
     fn drawPin(self: *const Window, pin: Pin, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
         for (pin.rows[0..pin.count], 0..) |at, row| {
             if (row >= window.height) return;
@@ -871,7 +785,6 @@ pub const Window = struct {
             for (0..line.width) |col| {
                 const cell = line.readCell(@intCast(col), 0) orelse break;
                 if (std.meta.eql(cell.style.bg, plain.bg) and cell.style.reverse == plain.reverse) continue;
-                // A bubble too narrow for its padding starts with its text: the mark never covers a character.
                 if (cell.char.grapheme.len != 0 and !std.mem.eql(u8, cell.char.grapheme, " ")) break;
                 var style = cell.style;
                 if (colour) style.fg = colours.quiet;
@@ -881,9 +794,6 @@ pub const Window = struct {
         }
     }
 
-    /// Paints the row at `position` into `cells` exactly as drawWith draws it, fold rows and decorations included.
-    /// Cells showing transcript text point into the document, so `document.cellOffset` maps each back to its byte;
-    /// fold markers, padding, durations and headers map to none. `arena` holds substitute text and outlives the cells.
     pub fn paintRow(self: *const Window, cells: []vaxis.Cell, position: viewport.Position, presentation: Presentation, arena: std.mem.Allocator) !void {
         @memset(cells, .{});
         if (cells.len == 0) return;
@@ -895,8 +805,6 @@ pub const Window = struct {
         _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, position.row), false, .{}, .{}, presentation, arena);
     }
 
-    /// Draws one line of an entry and returns its rows. A fold's header and substitute draw on the entry's first line;
-    /// otherwise the line's own text draws with its decorations.
     fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !u16 {
         var height: u16 = 0;
         const leads = fold.leads(entry, offset);
@@ -910,13 +818,10 @@ pub const Window = struct {
         return rows;
     }
 
-    /// How far a step's later lines sit in: under its words when its step row draws, at the edge when its heading is
-    /// too long for one and draws as its own.
     fn stepInset(step: ?FoldLine) u16 {
         return if (step == null) 0 else marker_cells;
     }
 
-    /// Cells the line at `offset` is drawn in from the view's edge: a step's later lines sit under its words.
     pub fn lineInset(self: *const Window, offset: usize, layout: viewport.Layout, presentation: Presentation) u16 {
         const point = self.pointAt(offset) orelse return 0;
         const index = self.indexOf(point.key).?;
@@ -924,18 +829,15 @@ pub const Window = struct {
         return if (fold.leads(self.entries[index], offset)) 0 else fold.inset;
     }
 
-    /// Carries each row's ground under the cells a line was inset by, so a band or well still spans the view.
     fn insetGround(window: vaxis.Window, top: i17, rows: u16, inset: u16) void {
         var row: i32 = @max(top, 0);
         while (row < @min(@as(i32, top) + rows, window.height)) : (row += 1) {
-            // The row's far edge: its first drawn cell may be the tool's spine, not the row's ground.
             const cell = window.readCell(window.width -| 1, @intCast(row)) orelse continue;
             const ground: vaxis.Style = .{ .bg = cell.style.bg, .reverse = cell.style.reverse };
             for (0..inset) |col| window.writeCell(@intCast(col), @intCast(row), .{ .style = ground });
         }
     }
 
-    /// Prints a substitute line held in `arena` for as long as the drawn cells, then points its copied cells at the document.
     fn printHeld(self: *const Window, comptime Doc: type, doc: Doc, copied: ?Copied, window: vaxis.Window, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, arena: ?std.mem.Allocator) !u16 {
         const held = try arena.?.create(Doc);
         held.* = doc;
@@ -944,7 +846,6 @@ pub const Window = struct {
         return rows;
     }
 
-    /// Points the cells drawn from a substitute's copied span at the document bytes they copy.
     fn adopt(self: *const Window, window: vaxis.Window, top: i17, rows: u16, line: []const u8, copied: Copied) void {
         const base = @intFromPtr(line.ptr) + copied.at;
         var row: i32 = @max(top, 0);
@@ -967,7 +868,6 @@ pub const Window = struct {
         return height + note_height;
     }
 
-    /// The gap after an entry's last shown line, derived from its fold role.
     pub fn gapAfter(self: *const Window, index: usize) u1 {
         return gapFor(self, index, self.roleOf(index));
     }
@@ -982,29 +882,24 @@ pub const Window = struct {
         };
     }
 
-    /// The gap a row takes before the next visible row when it draws as an ordinary row.
     fn gapPlain(self: *const Window, index: usize) u1 {
         if (self.entries[index].length == 0) return 0;
-        // An item's pieces read as one text.
         if (index + 1 < self.count and self.entries[index + 1].key.item().order(self.entries[index].key.item()) == .eq) return 0;
         var next = index + 1;
         while (next < self.count and self.entries[next].length == 0) : (next += 1) {}
         return @intFromBool(next < self.count and View.gap(self.entries[index].tight, self.entries[next].tight, self.document.toolRow(self.entries[index].offset) and self.document.toolRow(self.entries[next].offset)));
     }
 
-    /// The window's rows as the fold rules read them; the rules never see Stored.
     fn foldRows(self: *const Window) tool_fold.Rows {
         return .{ .context = self, .count = self.count, .rowFn = foldRowAt };
     }
 
-    /// A later piece counts as no row: the fold rules see one row per item.
     fn foldRowAt(context: *const anyopaque, index: usize) tool_fold.Row {
         const window: *const Window = @ptrCast(@alignCast(context));
         const entry = window.entries[index];
         return .{ .length = if (entry.key.piece == 0) entry.length else 0, .at = entry.at, .joins_group = entry.joins_group };
     }
 
-    /// The fold rows with entry `item` counted as its item's row: its first piece left the window.
     const ItemRows = struct {
         window: *const Window,
         item: usize,
@@ -1021,7 +916,6 @@ pub const Window = struct {
         }
     };
 
-    /// A later piece draws as its item does: hidden in a closed run, under the tool's words in an open one.
     fn pieceRole(self: *const Window, index: usize) Role {
         const head = self.firstOfItem(self.entries[index].key).?;
         const as_item: ItemRows = .{ .window = self, .item = head };
@@ -1031,7 +925,6 @@ pub const Window = struct {
         return .{ .piece = .{ .in_run = true, .last = group.last == head } };
     }
 
-    /// What a row is in a fold run, derived from the window's facts at draw time.
     fn roleOf(self: *const Window, index: usize) Role {
         const entry = self.entries[index];
         if (entry.key.piece != 0 and entry.length != 0) return self.pieceRole(index);
@@ -1043,7 +936,6 @@ pub const Window = struct {
         return .{ .member = .{ .last = index == group.last } };
     }
 
-    /// The fold an entry draws, from its role. Every line count and every draw reads this one value.
     fn foldFor(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) Fold {
         const entry = self.entries[index];
         const role = self.roleOf(index);
@@ -1053,7 +945,6 @@ pub const Window = struct {
             .plain => .{ .shown_end = end, .gap = gap },
             .hidden => .{ .shown_end = entry.offset },
             .piece => |piece| piece: {
-                // In an open run the carried heading draws as its step row, as the pin shows it.
                 const head = end;
                 const step = if (piece.in_run and entry.head != 0 and self.document.toolHeading(head)) self.stepAt(index, head, layout, presentation, false) else null;
                 break :piece .{ .shown_end = end, .gap = gap, .inset = if (piece.in_run) marker_cells else 0, .first = step, .lead = if (step != null) head else null };
@@ -1079,14 +970,12 @@ pub const Window = struct {
         };
     }
 
-    /// The group header, with the duration when it fits one row at this width.
     fn headerDoc(self: *const Window, layout: viewport.Layout, presentation: Presentation, group: tool_fold.Group, open: bool) FoldDoc {
         const timed = self.buildHeader(presentation, group, open, true);
         if (timed.lineRows(layout, 0) == 1) return timed;
         return self.buildHeader(presentation, group, open, false);
     }
 
-    /// An empty fold line laid out as the window's own lines are: the same width and quotes.
     fn foldDoc(self: *const Window) FoldDoc {
         return .{ .quotes = self.document.quotes };
     }
@@ -1102,12 +991,10 @@ pub const Window = struct {
         return doc;
     }
 
-    /// The step row that replaces a run member's first line: marker, heading, and the right-aligned duration when it fits.
     fn stepDoc(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) ?FoldLine {
         return self.stepAt(index, self.entries[index].offset, layout, presentation, true);
     }
 
-    /// The step row for the heading line at `line` of entry `index`; `timed` when the entry is the step's own row.
     fn stepAt(self: *const Window, index: usize, line: usize, layout: viewport.Layout, presentation: Presentation, timed_row: bool) ?FoldLine {
         const entry = self.entries[index];
         const start = self.document.activityTextStart(line) orelse line;
@@ -1126,8 +1013,6 @@ pub const Window = struct {
         return self.stepLine(index, line, start, end, marker, layout, false);
     }
 
-    /// The step row's heading keeps its marker, so an open step reads as an open heading wherever lines are drawn.
-    /// The duration pads to the right edge of the view the row is drawn in.
     fn stepLine(self: *const Window, index: usize, line: usize, start: usize, end: usize, marker: []const u8, layout: viewport.Layout, timed: bool) FoldLine {
         var doc = self.foldDoc();
         var seconds: [8]u8 = undefined;
@@ -1140,7 +1025,6 @@ pub const Window = struct {
         return .{ .doc = doc, .copied = .{ .at = at, .source = start, .len = end - start } };
     }
 
-    /// Whether the row at `position` draws as an open tool heading: a fold row answers for the line it draws.
     pub fn toolOpenAt(self: *const Window, position: viewport.Position, layout: viewport.Layout, presentation: Presentation) bool {
         const point = self.pointAt(position.offset) orelse return false;
         const index = self.indexOf(point.key).?;
@@ -1154,7 +1038,6 @@ pub const Window = struct {
         return self.document.toolIsOpen(position.offset);
     }
 
-    /// The fold row a click or Ctrl-O at `position` targets, if the row is a group header or a step row.
     pub fn foldAt(self: *const Window, position: viewport.Position, presentation: Presentation, layout: viewport.Layout) ?FoldHit {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.length == 0 or entry.offset != position.offset) continue;
@@ -1175,7 +1058,6 @@ pub const Window = struct {
         return null;
     }
 
-    /// Keep the exact row visible when it belongs to a folded tool group.
     pub fn openGroupContaining(self: *Window, key: Key) error{Full}!void {
         const index = self.indexOf(key) orelse return;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return;
@@ -1190,6 +1072,13 @@ pub const Window = struct {
         const index = self.indexOf(key) orelse return false;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return false;
         return self.groupOpen(self.entries[group.first].key);
+    }
+
+    pub fn closedGroupAround(self: *const Window, key: Key) ?Key {
+        const index = self.indexOf(key) orelse return null;
+        const group = tool_fold.groupAround(self.foldRows(), index) orelse return null;
+        const head = self.entries[group.first].key;
+        return if (self.groupOpen(head)) null else head;
     }
 
     pub fn toggleGroup(self: *Window, key: Key) error{Full}!void {
@@ -1207,8 +1096,6 @@ pub const Window = struct {
 
     pub const ItemStep = enum { newest, previous, next };
 
-    /// The feed item the keys move to from `from`: a drawn entry, where a closed run's header stands for its whole run.
-    /// Null when no item lies that way; an item no longer held counts as none, so the step starts at the newest.
     fn item(self: *const Window, from: ?Key, step: ItemStep) ?Key {
         const start: ?usize = if (step == .newest) null else if (from) |key| self.indexOf(key) else null;
         var index: usize = start orelse self.count;
@@ -1226,11 +1113,8 @@ pub const Window = struct {
         return null;
     }
 
-    /// Where the feed's keys stand: an item, or one long part of an open tool row.
     pub const Spot = struct { key: Key, part: ?tool_fold.Side = null };
 
-    /// The spot the keys move to from `from`: item to item, stepping through an open tool row's long parts (the ones
-    /// a mark opens) between its heading and the next item. A part no longer drawn counts as its item.
     pub fn spot(self: *const Window, from: ?Spot, step: ItemStep) ?Spot {
         const here = if (step == .newest) null else from;
         const at = here orelse return .{ .key = self.item(null, step) orelse return null };
@@ -1257,14 +1141,11 @@ pub const Window = struct {
         }
     }
 
-    /// Where the line of the mark that opens or closes part `side` of row `key` starts in the document (`┄ N more lines`
-    /// or `┄ show less`), if that part is long enough to open.
     pub fn partLine(self: *const Window, key: Key, side: tool_fold.Side) ?PartLine {
         const entry = self.entries[self.indexOf(key) orelse return null];
         var first: ?usize = null;
         for (self.targets[0..self.target_count]) |target| {
             if (target.point.key.order(key) != .eq or target.target.part != side) continue;
-            // A later piece's carried label stands where nothing draws.
             if (entry.offset + target.point.offset >= entry.shownEnd()) continue;
             first = @min(first orelse target.point.offset, target.point.offset);
         }
@@ -1273,7 +1154,6 @@ pub const Window = struct {
         return .{ .offset = line, .index = @intCast(std.mem.count(u8, self.document.bytes[entry.offset..line], "\n")) };
     }
 
-    /// Where a part's lit line starts: its byte offset in the document, and which of its entry's lines it is.
     pub const PartLine = struct { offset: usize, index: u32 };
 
     fn isItem(self: *const Window, index: usize) bool {
@@ -1284,9 +1164,8 @@ pub const Window = struct {
         };
     }
 
-    pub const Act = union(enum) { group: Key, tool: Key, message: View.Collapsed };
+    pub const Act = union(enum) { group: Key, tool: Key, message: View.Collapsed, session: [6]u8 };
 
-    /// What opening or closing item `key` acts on, and whether it is open now. A run's first item stands for the run.
     pub fn itemAct(self: *const Window, key: Key) ?struct { act: Act, open: bool } {
         const index = self.indexOf(key) orelse return null;
         const entry = self.entries[index];
@@ -1296,14 +1175,14 @@ pub const Window = struct {
             .hidden, .piece => return null,
             .plain, .member => {},
         }
-        // A sent message open in place closes as a tool row does, wherever its mark is: its text may be in pieces.
         if (self.document.toolHeading(entry.offset) or self.tools.isOpen(key)) return .{ .act = .{ .tool = key }, .open = self.tools.isOpen(key) };
         var found: ?View.Collapsed = null;
         for (self.targets[0..self.target_count]) |target| {
             if (target.point.key.order(key) == .eq) found = target.target;
         }
-        const target = found orelse return null;
-        return .{ .act = .{ .message = target }, .open = target.row and self.tools.isOpen(key) };
+        if (found) |target| return .{ .act = .{ .message = target }, .open = self.tools.isOpen(key) };
+        for (entry.offset..entry.offset + entry.length) |offset| if (self.document.sessionAt(offset)) |peer| if (peer.len == 6) return .{ .act = .{ .session = peer[0..6].* }, .open = false };
+        return null;
     }
 
     pub fn indexOf(self: *const Window, key: Key) ?usize {
@@ -1348,7 +1227,6 @@ pub const Window = struct {
         return plan(entry.text);
     }
 
-    /// Writes the incoming entries' text into the gap a splice opens in the document.
     const Fill = struct {
         incoming: []const Entry,
 
@@ -1549,7 +1427,7 @@ test "feed_window showing a tool row keeps the marks of its new text, which open
     try prepared.append("tool\n" ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ "\n");
     try prepared.prepare();
     const offset = "tool\n".len;
-    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = .output };
+    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
     _ = try window.showTool(.{ .position = 10 }, true, .{ .output = true }, Text.fromDocument(&prepared), .{}, &.{.{ .offset = offset, .target = part }}, 1);
     try testing.expectEqualDeep(part, window.messageAt(.{ .key = .{ .position = 10 }, .offset = offset }).?);
     try testing.expectEqual(tool_fold.Parts{ .output = true }, Tools.partsIn(window.openTools().parts, .{ .position = 10 }));
@@ -1634,7 +1512,6 @@ test "SUI-238 a staged page moves only the edge it read, and an incomplete page 
     };
     for (rows) |row| {
         var window: Window = .{};
-        // Pre-state: low 1, high 9, neither edge reached, forward_partial set by the forward settle.
         window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 1 }, .high = .{ .position = 9 }, .at_start = false, .at_end = false });
         window.settle(.forward, false, .{ .complete = true, .low = null, .high = .{ .position = 9 }, .at_start = false, .at_end = false });
         if (row.non_empty) try window.append(&.{ testEntry(10, "a"), .{ .key = .{ .position = 20 }, .text = .{ .bytes = "b" }, .provisional = true } });
@@ -1696,13 +1573,42 @@ test "feed_window open keys survive trimming either edge and reloading" {
     while (window.toggle(.{ .position = position }, null)) |shown| : (position += 1) {
         try testing.expect(shown.open);
         try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, shown.open, .{}, .{ .bytes = "" }, .{}, &.{}, 1));
-    } else |err| try testing.expectEqual(error.OpenToolsFull, err);
+    } else |err| try testing.expectEqual(error.OpenRowsFull, err);
     try testing.expectEqual(Opened.capacity, window.tools.openRows().count);
-    try testing.expectError(error.OpenToolsFull, window.toggle(.{ .position = position }, null));
+    try testing.expectError(error.OpenRowsFull, window.toggle(.{ .position = position }, null));
     try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
     try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 100 }, false, .{}, .{ .bytes = "" }, .{}, &.{}, 1));
     try testing.expect(!window.tools.openFull());
     try testing.expect((try window.toggle(.{ .position = position }, null)).open);
+}
+
+test "feed_window refuses showing a tool open once the open rows filled after its toggle, and keeps the row as it was" {
+    var window: Window = .{};
+    try window.append(&.{ testEntry(10, "first"), testEntry(20, "second") });
+    window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 20 }, .at_start = true, .at_end = true });
+    var position: u64 = 100;
+    while (window.tools.openRows().count + 1 < Opened.capacity) : (position += 1) try window.tools.setOpen(.{ .position = position }, true);
+    const first = try window.toggle(.{ .position = 10 }, null);
+    const second = try window.toggle(.{ .position = 20 }, null);
+    try testing.expect((try window.showTool(.{ .position = 10 }, first.open, first.parts, .{ .bytes = "first open" }, .{}, &.{}, 1)) != null);
+    try testing.expectError(error.OpenRowsFull, window.showTool(.{ .position = 20 }, second.open, second.parts, .{ .bytes = "second open" }, .{}, &.{}, 1));
+    try testing.expect(!toolIsOpen(&window, .{ .position = 20 }));
+    try testing.expectEqualStrings("second\n", window.text(.{ .position = 20 }).bytes);
+}
+
+test "feed_window names the parts cap when an open row's part is refused while the open rows are full" {
+    var window: Window = .{};
+    try window.append(&.{testEntry(10, "first")});
+    window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 10 }, .at_start = true, .at_end = true });
+    try window.tools.setOpen(.{ .position = 10 }, true);
+    var position: u64 = 100;
+    while (!window.tools.openFull()) : (position += 1) try window.tools.setOpen(.{ .position = position }, true);
+    while (window.tools.openParts().count + 1 < OpenParts.capacity) : (position += 1) try window.tools.setParts(.{ .position = position }, .{ .input = true });
+    const first = try window.toggle(.{ .position = 10 }, .input);
+    const other = try window.toggle(.{ .position = 20 }, .input);
+    try window.tools.setParts(.{ .position = 20 }, other.parts);
+    try testing.expectError(error.OpenPartsFull, window.showTool(.{ .position = 10 }, first.open, first.parts, .{ .bytes = "first input" }, .{}, &.{}, 1));
+    try testing.expectEqualStrings("first\n", window.text(.{ .position = 10 }).bytes);
 }
 
 fn toolIsOpen(window: *const Window, key: Key) bool {
@@ -1711,8 +1617,6 @@ fn toolIsOpen(window: *const Window, key: Key) bool {
 }
 
 test "feed_window showTool leaves the open state unchanged when the text does not fit" {
-    // Two resident entries near row_capacity fill most of the byte budget; a tool row
-    // whose expanded text would overflow byte_capacity must be refused and stay closed.
     var window: Window = .{};
     var large_a: [31744]u8 = undefined;
     var large_b: [31744]u8 = undefined;
@@ -2117,7 +2021,7 @@ test "feed_window target capacity admits whole entries atomically across trim re
     window.* = .{};
     var prepared: viewport.Sized(1024, true) = .{};
     var targets: [16]MessageTarget = undefined;
-    const reference: View.Collapsed = .{ .position = 1, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false };
+    const reference: View.Collapsed = .{ .position = 1, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } } };
     for (&targets, 0..) |*target, index| {
         target.* = .{ .offset = index * "┄\n".len, .target = reference };
         try prepared.append(View.Mark.summary ++ "┄" ++ View.Mark.reset ++ "\n");
@@ -2408,7 +2312,6 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try edit.append(fold.heading_marker);
     try edit.append("Edit b.zig\n");
     try edit.prepare();
-    // Seconds: the first step counts from the user row (110 - 100), the failed one 5s, the last 45s; the group 60s.
     const entries = [_]Entry{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
         .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
@@ -2431,32 +2334,27 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expectEqualStrings("✓ 3 steps · 1m", screen.row(1, &storage));
     try testing.expectEqualStrings("assistant", screen.row(2, &storage));
 
-    // Clicking the header (or Ctrl-O on it) opens the group: one row per step, each with its own duration when it fits.
     try window.toggleGroup(.{ .position = 20 });
     try testing.expect(window.groupOpen(.{ .position = 20 }));
     try window.drawWith(.{ .first = 0 }, screen.window(42, 7), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", screen.row(0, &storage));
     try testing.expectEqualStrings("▾ 3 steps · 1m", screen.row(1, &storage));
-    // A 42-cell view: 4 + 35 cells of heading and the 3-cell duration are 42, leaving no space before the duration,
-    // so this row has no duration.
     try testing.expectEqualStrings("  › Read the project configuration file", screen.row(2, &storage));
     const run = screen.row(3, &storage);
-    try testing.expectEqual(@as(usize, 42), try std.unicode.utf8CountCodepoints(run)); // cells: the marker and the duration are single-width
+    try testing.expectEqual(@as(usize, 42), try std.unicode.utf8CountCodepoints(run));
     try testing.expect(std.mem.startsWith(u8, run, "  › Run zig build "));
     try testing.expect(std.mem.endsWith(u8, run, " 5s"));
     const edited = screen.row(4, &storage);
-    try testing.expectEqual(@as(usize, 42), try std.unicode.utf8CountCodepoints(edited)); // cells: the marker and the duration are single-width
+    try testing.expectEqual(@as(usize, 42), try std.unicode.utf8CountCodepoints(edited));
     try testing.expect(std.mem.startsWith(u8, edited, "  › Edit b.zig "));
     try testing.expect(std.mem.endsWith(u8, edited, " 45s"));
     try testing.expectEqualStrings("assistant", screen.row(5, &storage));
 
-    // Narrow enough that the header loses its duration but keeps the count.
     var narrow: TestScreen = .{};
     try window.drawWith(.{ .first = 0 }, narrow.window(12, 3), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", narrow.row(0, &storage));
     try testing.expectEqualStrings("▾ 3 steps", narrow.row(1, &storage));
 
-    // Wide enough for every step's duration: each one ends in the last cell of the 84-cell view, and the header keeps its text.
     var wide: TestScreen = .{};
     try window.drawWith(.{ .first = 0 }, wide.window(84, 6), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("▾ 3 steps · 1m", wide.row(1, &storage));
@@ -2467,7 +2365,6 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expectEqual(@as(usize, 84), try std.unicode.utf8CountCodepoints(wide_run));
     try testing.expect(std.mem.endsWith(u8, wide_run, " 5s"));
 
-    // The live run, with nothing after it yet, folds as soon as it has two steps, and a new step joins its row.
     var live: Window = .{};
     try live.append(entries[0..3]);
     _ = live.heights(.{ .width = 40, .method = .unicode });
@@ -2515,12 +2412,11 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             var window: Window = .{};
             try window.append(&entries);
             if (group_open) try window.toggleGroup(.{ .position = 20 });
-            if (step_open) window.tools.setOpen(.{ .position = 20 }, true);
+            if (step_open) try window.tools.setOpen(.{ .position = 20 }, true);
             var total: u32 = 0;
             for (window.heightsWith(layout, presentation)) |entry| for (entry.lines) |rows| {
                 total += rows;
             };
-            // Rows.next, positionAtWith and the drawn height count the same rows.
             var counted: u32 = 0;
             var walk = window.rowsWith(.{ .first = 0 }, layout, presentation);
             while (walk.next() != null) counted += 1;
@@ -2538,7 +2434,6 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             try testing.expectEqualStrings(header, screen.row(1, &storage));
             try testing.expectEqualStrings("assistant", screen.row(@intCast(total - 1), &storage));
             if (group_open and width == 42) {
-                // 4 + 35 cells of heading, a space and the 3-cell duration is 43, one over the view, so the row has no duration.
                 try testing.expectEqualStrings(if (step_open) "  ▾ Read the project configuration file" else "  › Read the project configuration file", screen.row(2, &storage));
             }
             if (group_open and width == 84) {
@@ -2562,7 +2457,6 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
     var edit_open: viewport.Sized(256, true) = .{};
     try edit_open.append(fold.heading_marker ++ "Edit b.zig\n" ++ fold.output_marker ++ "    edited\n");
     try edit_open.prepare();
-    // A view is exactly as wide as its column, so the step row and its open band span the whole view.
     const widths = [_]u16{ 20, 40, 48, 84, 90, 100, 140, 160 };
     const colours: viewport.Colours = .{ .quiet = .{ .rgb = .{ 120, 120, 120 } }, .band = .{ .rgb = .{ 30, 30, 50 } }, .selection = .{ .rgb = .{ 48, 55, 79 } } };
     const edit_key: Key = .{ .position = 30 };
@@ -2581,11 +2475,10 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
             .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
-        if (step_open) window.tools.setOpen(edit_key, true);
-        // The same heading as an ordinary row, not in a run: the band an open heading draws.
+        if (step_open) try window.tools.setOpen(edit_key, true);
         var plain: Window = .{};
         try plain.append(&.{.{ .key = edit_key, .text = edit, .tight = true }});
-        if (step_open) plain.tools.setOpen(edit_key, true);
+        if (step_open) try plain.tools.setOpen(edit_key, true);
 
         var screen: vaxis.Screen = .{ .width = width, .height = 8, .width_method = .unicode, .buf = cells[0 .. @as(usize, width) * 8] };
         const target: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 8, .screen = &screen };
@@ -2602,14 +2495,12 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
         while (walk.next()) |position| : (row += 1) {
             const at = position orelse continue;
             if (at.offset == window.entries[window.indexOf(edit_key).?].offset and at.row == 0) step_row = row;
-            // Only the step row reads as an open heading; the header above the run never does.
             try testing.expectEqual(step_open and at.offset == window.entries[window.indexOf(edit_key).?].offset, window.toolOpenAt(at, layout, .{}));
         }
         const step = step_row.?;
         var line: TestScreen = .{ .screen = screen };
         const shown = line.row(step, &storage);
         try testing.expect(std.mem.startsWith(u8, shown, if (step_open) "  ▾ Edit b.zig " else "  › Edit b.zig "));
-        // The duration's last cell is the view's last cell.
         try testing.expectEqualStrings("15s", shown[shown.len - 3 ..]);
         try testing.expectEqualStrings("s", screen.readCell(width - 1, step).?.char.grapheme);
         for (0..width) |col| {
@@ -2619,12 +2510,10 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
             try testing.expectEqual(colour and step_open, std.meta.eql(drawn, colours.selection));
         }
         try testing.expectEqual(step_open, plain.toolOpenAt(.{ .offset = 0 }, layout, .{}));
-        // An open step's output sits under the step's words, its ground carried to the view's edge.
         if (step_open and width >= 20) {
             try testing.expectEqualStrings("        edited", line.row(step + 1, &storage));
             const ground = screen.readCell(width - 1, step + 1).?.style.bg;
             for (0..marker_cells) |col| try testing.expectEqual(ground, screen.readCell(@intCast(col), step + 1).?.style.bg);
-            // The tool's spine is the output's own first cell, under the step's words.
             try testing.expectEqual(if (colour) colours.selection else ground, screen.readCell(marker_cells, step + 1).?.style.bg);
         }
     };
@@ -2649,7 +2538,6 @@ test "feed_window group fold key survives trimming the rows above it" {
     var window: Window = .{};
     try window.append(&entries);
     try window.toggleGroup(.{ .position = 20 });
-    // Dropping the user row leaves the group's first step on top; its key is unchanged, so it stays open.
     window.trim(1, 0);
     try testing.expect(window.groupOpen(.{ .position = 20 }));
     const layout: viewport.Layout = .{ .width = 48, .method = .unicode };
@@ -2658,14 +2546,12 @@ test "feed_window group fold key survives trimming the rows above it" {
     for (window.heightsWith(layout, presentation)) |entry| for (entry.lines) |rows| {
         total += rows;
     };
-    // Header and first step (2 rows), second step (1 row), assistant (1 row).
     try testing.expectEqual(@as(u32, 4), total);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var storage: [128]u8 = undefined;
     var screen: TestScreen = .{};
     try window.drawWith(.{ .first = 0 }, screen.window(48, @intCast(total)), false, .{}, .{}, presentation, arena.allocator());
-    // Top-edge group: its duration runs from its first step, 115 - 110 = 5s.
     try testing.expectEqualStrings("▾ 2 steps · 5s", screen.row(0, &storage));
     try testing.expectEqualStrings("assistant", screen.row(3, &storage));
 }
@@ -2689,7 +2575,6 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
     };
     const answer: Entry = .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 };
     const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
-    // Each pin: the first step's heading and output, a later step's heading and output, and the last step.
     const pins = [_]Feed.Pin{
         .{ .key = .{ .position = 20 } },
         .{ .key = .{ .position = 20 }, .line = 1 },
@@ -2833,7 +2718,6 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
             return .{ .position = position };
         }
     }.key;
-    // Closed run: its first step stands for the run, and the hidden step is never an item.
     const Step = struct { from: ?u64, step: Window.ItemStep, to: ?u64 };
     for ([_]Step{
         .{ .from = null, .step = .newest, .to = 50 },
@@ -2856,23 +2740,20 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     try testing.expectEqualDeep(Window.Act{ .tool = at(50) }, window.itemAct(at(50)).?.act);
     try testing.expect(!window.itemAct(at(50)).?.open);
     try testing.expectEqual(null, window.itemAct(at(40)));
-    // Open run: every step is an item, the run's first step still folds it, a later step opens its own output.
     try window.toggleGroup(at(20));
     try testing.expectEqual(@as(?u64, 30), window.item(at(20), .next).?.position);
     try testing.expect(window.itemAct(at(20)).?.open);
     try testing.expectEqualDeep(Window.Act{ .tool = at(30) }, window.itemAct(at(30)).?.act);
     _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&lone), .{}, &.{}, 1);
     try testing.expect(window.itemAct(at(50)).?.open);
-    // An open tool row's long parts are spots between its heading and the next item; a short part is not.
     var parted: viewport.Sized(256, true) = .{};
     try parted.append(fold.heading_marker ++ "Edit b.zig\n" ++ "▸ Input\n" ++ "▸ Output\n");
     try parted.prepare();
-    // Offsets count in the prepared text, which no longer holds the heading marker.
     const input_at = std.mem.indexOf(u8, Text.fromDocument(&parted).bytes, "▸ Input").?;
     const output_at = std.mem.indexOf(u8, Text.fromDocument(&parted).bytes, "▸ Output").?;
     const part = struct {
         fn of(side: tool_fold.Side) View.Collapsed {
-            return .{ .position = 50, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = side };
+            return .{ .position = 50, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = side };
         }
     }.of;
     const Spot = Window.Spot;
@@ -2890,7 +2771,6 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
         .{ .from = .{ .key = at(50) }, .step = .previous, .to = .{ .key = at(40) } },
     }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
     try testing.expectEqual(window.entries[window.indexOf(at(50)).?].offset + output_at, window.partLine(at(50), .output).?.offset);
-    // Only the output is long: the keys skip the input, and come back up from the next item onto the output.
     _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, both[1..], 1);
     try window.append(&.{.{ .key = at(60), .text = .{ .bytes = "after\n" }, .at = 190 }});
     for ([_]SpotStep{
@@ -2898,7 +2778,6 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
         .{ .from = .{ .key = at(50), .part = .output }, .step = .previous, .to = .{ .key = at(50) } },
         .{ .from = .{ .key = at(50), .part = .output }, .step = .next, .to = .{ .key = at(60) } },
         .{ .from = .{ .key = at(60) }, .step = .previous, .to = .{ .key = at(50), .part = .output } },
-        // A part no longer drawn counts as its item.
         .{ .from = .{ .key = at(50), .part = .input }, .step = .next, .to = .{ .key = at(50), .part = .output } },
     }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
 }
@@ -2936,14 +2815,12 @@ test "feed_window pins an open tool's heading and part label over the top rows o
     try prepared.append(fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n" ++ out ++ "  one\n" ++ out ++ "  two\n" ++ out ++ "  three\n" ++ out ++ "  four\n" ++ out ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less\n");
     try prepared.prepare();
     const mark = std.mem.indexOf(u8, prepared.text(), "┄").?;
-    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = .output };
+    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
     _ = try window.showTool(key, true, .{ .output = true }, Text.fromDocument(&prepared), .{}, &.{.{ .offset = mark, .target = part }}, 1);
     const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
     _ = window.heights(layout);
     const text = window.document.text();
-    // The label still on top: nothing of the part has passed it, so nothing is pinned.
     try testing.expectEqual(@as(u2, 0), window.rowsWith(.{ .first = 0, .line = 1 }, layout, .{}).pin.count);
-    // Inside the part: the heading and the label stand over the two rows they cover, and the walk carries on below.
     var rows = window.rowsWith(.{ .first = 0, .line = 3 }, layout, .{});
     try testing.expectEqual(@as(u2, 2), rows.pin.count);
     try testing.expectEqual(window.entries[0].offset, rows.next().?.?.offset);
@@ -2951,7 +2828,6 @@ test "feed_window pins an open tool's heading and part label over the top rows o
     try testing.expect(std.mem.indexOf(u8, text[label..window.document.lineEnd(label)], "Output") != null);
     const below = rows.next().?.?.offset;
     try testing.expect(std.mem.indexOf(u8, text[below..window.document.lineEnd(below)], "four") != null);
-    // A click on the heading acts on the tool; one on the label acts on the part's mark.
     try testing.expectEqual(@as(?Key, key), window.toolAt(rows.pin.clicks[0]));
     try testing.expectEqualDeep(part, window.messageAt(rows.pin.clicks[1]).?);
 
@@ -2974,12 +2850,11 @@ test "feed_window pins a sent message opened in place by its first line, marked 
     try prepared.append(TerminalText.user_message_on ++ "first\nsecond\nthird\nfourth\n" ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less" ++ TerminalText.user_message_off ++ "\n");
     try prepared.prepare();
     const mark = std.mem.indexOf(u8, prepared.text(), "┄").?;
-    const target: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = true };
+    const target: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } } };
     try window.append(&.{.{ .key = key, .text = Text.fromDocument(&prepared), .messages = &.{.{ .offset = mark, .target = target }} }});
-    window.tools.setOpen(key, true);
+    try window.tools.setOpen(key, true);
     const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
     _ = window.heights(layout);
-    // The first line's text row (below the bubble's top cap) on top: nothing is pinned.
     try testing.expectEqual(@as(u2, 0), window.rowsWith(.{ .first = 0, .line = 0, .row = 1 }, layout, .{}).pin.count);
     var rows = window.rowsWith(.{ .first = 0, .line = 2 }, layout, .{});
     try testing.expectEqual(@as(u2, 1), rows.pin.count);
@@ -3015,20 +2890,17 @@ test "feed_window pins the first step of an open run by its own heading row, bel
         .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&edit), .tight = true, .at = 125, .joins_group = true },
     });
     try window.toggleGroup(read_key);
-    window.tools.setOpen(read_key, true);
+    try window.tools.setOpen(read_key, true);
     const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
     _ = window.heights(layout);
     const top: Feed.Visible = .{ .first = 1, .line = 3 };
     var rows = window.rowsWith(top, layout, .{});
     try testing.expectEqual(@as(u2, 2), rows.pin.count);
-    // Row 0 of the run's first line is the run's header; the pinned heading is the step's own row below it.
     try testing.expectEqual(viewport.Position{ .offset = window.entries[1].offset, .row = 1 }, rows.next().?.?);
     try testing.expect(window.toolOpenAt(rows.pin.rows[0], layout, .{}));
-    // Hit tests read the same rows as drawing.
     var drawn = window.rowsWith(top, layout, .{});
     var row: u32 = 0;
     while (drawn.next()) |position| : (row += 1) try testing.expectEqualDeep(position, window.positionAtWith(top, row, layout, .{}));
-    // The top at the last line leaves no row of the step below a pin: nothing is pinned.
     try testing.expectEqual(@as(u2, 0), window.rowsWith(.{ .first = 1, .line = 5 }, layout, .{}).pin.count);
 }
 
@@ -3051,13 +2923,11 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         try prepared.prepare();
         var window: Window = .{};
         try window.append(&.{.{ .key = .{ .position = 10, .piece = 1 }, .text = Text.fromDocument(&prepared), .pieces = 3, .head_lines = @intCast(case.pinned.len) }});
-        window.tools.setOpen(item, true);
+        try window.tools.setOpen(item, true);
         const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
-        // Only the piece's own four lines take rows.
         try testing.expectEqual(@as(usize, 4), window.heights(layout)[0].lines.len);
         const rows = window.rowsWith(.{ .first = 0, .line = 1 }, layout, .{});
         try testing.expectEqual(@as(u2, @intCast(case.pinned.len)), rows.pin.count);
-        // A click on the carried first line acts on the item.
         try testing.expectEqual(@as(?Key, item), window.toolAt(rows.pin.clicks[0]));
 
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3068,7 +2938,6 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         for (case.pinned, 0..) |words, row| try testing.expect(std.mem.indexOf(u8, screen.row(@intCast(row), &storage), words) != null);
         const below = screen.row(@intCast(case.pinned.len), &storage);
         try testing.expect(std.mem.indexOf(u8, below, if (case.pinned.len == 2) "eight" else "seven") != null);
-        // Pinned lines stand over the rows they cover; the carried lines never draw in the piece's own flow.
         for (case.pinned.len + 1..6) |row| try testing.expect(std.mem.indexOf(u8, screen.row(@intCast(row), &storage), case.pinned[0]) == null);
     }
 }

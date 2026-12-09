@@ -1,6 +1,3 @@
-//! Plain values a chat read takes and gives back: the rows it renders, its image parts, what a
-//! copy did, and the calls and files the read runs through.
-
 const std = @import("std");
 const client = @import("client.zig");
 const protocol = @import("protocol.zig");
@@ -30,15 +27,12 @@ pub const RenderedRow = struct {
     at: u64 = 0,
     joins_group: bool = false,
     images: RowImages = .{},
-    /// How many pieces the item's text was cut into; the row holds piece `key.piece`.
     pieces: u32 = 1,
-    /// Lines at the end of a later piece's text that carry the item's lines for its pin.
     head_lines: u2 = 0,
 };
 
 pub const max_row_images = feed_window.max_row_images;
 
-/// One image part of a sent message: where its bytes are read from and what they are. Holds no borrowed bytes.
 pub const RowImage = struct {
     owner: content_value.Owner,
     ordinal: u32,
@@ -50,7 +44,6 @@ pub const RowImage = struct {
     }
 };
 
-/// A sent message's first `max_row_images` image parts in part order, and how many image parts it has in all.
 pub const RowImages = struct {
     shown: [max_row_images]RowImage = undefined,
     count: u8 = 0,
@@ -60,7 +53,6 @@ pub const RowImages = struct {
         return self.shown[0..self.count];
     }
 
-    /// The images as the feed window keeps them: digest and media, and the total.
     pub fn resident(self: *const RowImages) feed_window.Images {
         var images: feed_window.Images = .{ .total = self.total };
         for (self.slice()) |image| images.addPart(image.reference, image.media);
@@ -89,12 +81,9 @@ pub const Files = struct {
     details: std.Io.File,
     actions: [2]std.Io.File,
     parts: std.Io.File,
-    /// Where a long row is rendered whole and cut into pieces; without it a long row is cut with a notice.
     pieces: ?std.Io.File = null,
 };
 
 pub const Target = union(enum) {
-    message: View.Collapsed,
-    /// One tool row read again: open or closed, and which of its parts show whole.
     tool: struct { key: Key, open: bool, parts: @import("tool_fold.zig").Parts = .{} },
 };

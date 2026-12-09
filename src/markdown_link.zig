@@ -3,7 +3,6 @@ const Code = @import("MarkdownCode.zig");
 
 pub const Input = struct {
     byte: u8,
-    /// Bounded lookahead beginning at byte, when the rest of the input is available.
     suffix: ?[]const u8 = null,
 };
 
@@ -71,10 +70,8 @@ pub const Parser = struct {
                             .root => return .reject,
                             .nested => |kind| kind,
                         };
-                        // Earlier destination bytes cannot be reinterpreted as label delimiters.
                         if (tail.saw_delimiter or (kind == .image and self.label.settlePending(.invalid_image, self.kind))) return .reject;
                         self.phase = .label;
-                        // The byte that failed the nested destination can still be label syntax.
                     },
                 }
             },
@@ -193,7 +190,6 @@ const Destination = struct {
     escaped: bool = false,
     title_close: u8 = 0,
 
-    /// Offsets refer to the caller's bounded candidate. The closing `)` is not in the range.
     fn push(self: *Destination, offset: u16, byte: u8) Result {
         if (self.phase == .opener) {
             if (byte != '(') return .reject;
@@ -283,7 +279,6 @@ pub fn inlineAt(bytes: []const u8) ?InlineLink {
     return null;
 }
 
-/// Return the destination or null if decoding needs more scratch. Keep raw available for literal fallback.
 pub fn decode(raw: []const u8, scratch: []u8) ?[]const u8 {
     if (std.mem.indexOfAny(u8, raw, "\\&") == null) return raw;
     var read: usize = 0;

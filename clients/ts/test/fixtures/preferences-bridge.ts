@@ -43,9 +43,6 @@ await configureWitness<{ binary: string; settings: HostSettings; workspace: stri
 			assert.equal(retained.session.permission_mode, "ask");
 		}
 	}
-	// Child authority is checked after Host defaults and preferences are resolved.
-	// The parent has the Host-supported max model; each child supplies a model
-	// while its provider and Workspace inherit from the parent.
 	const parent = await rui.sessions.create({ workspace, connection: "openai", model: "gpt-5.5", permissionMode: "ask" },
 		{ idempotencyKey: "preferences:parent" });
 	for (const [suffix, childPreferences] of [["omitted", undefined], ["bypass", preferences]] as const) {

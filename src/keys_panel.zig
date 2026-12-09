@@ -8,10 +8,6 @@ const tui_keys = @import("tui_keys.zig");
 const view = @import("overview_view.zig");
 const Dialog = @import("Dialog.zig");
 
-/// The Keys page rows: the shared keys, then each screen's letter keys under the screen's heading.
-/// A heading sits in the meaning column with an empty key, so the key column stays as wide as the keys themselves.
-/// Spacers give every heading a row of its own in the two-column flow, so a heading never sits beside a key. Headings
-/// and spacers are not selectable.
 pub const fields: []const Panel.Field = blk: {
     var rows: []const Panel.Field = &.{};
     for (keymap.list) |row| rows = rows ++ [_]Panel.Field{.{ .label = row.key, .value = row.meaning }};
@@ -29,7 +25,6 @@ pub const fields: []const Panel.Field = blk: {
     break :blk rows;
 };
 
-/// The full dialog palette, so the keys list's selection, hover and quiet tints match the dialog's.
 pub fn panel(caps: Caps) Panel.KeyList {
     const look: Dialog.Look = .of(caps);
     return .{
@@ -125,7 +120,6 @@ test "Keys panel aligns strong keys and plain meanings over every width through 
         var reference = panel(.{});
         const surface = try reference.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(room), .height = room_height }, .cell_size = .{} });
         const columns: usize = if (room >= left_width + 2 + right_width) 2 else 1;
-        // The list is as large as its rows: as wide as its columns and as tall as its rows, within the room.
         const natural: usize = if (columns == 2) left_width + 2 + right_width else 1 + @max(key_widths[0], key_widths[1]) + 3 + @max(value_widths[0], value_widths[1]);
         try std.testing.expectEqual(@as(usize, @min(room, natural)), surface.size.width);
         try std.testing.expectEqual(@as(usize, @min(room_height, (fields.len + columns - 1) / columns)), surface.size.height);
@@ -160,7 +154,6 @@ test "Keys panel aligns strong keys and plain meanings over every width through 
     };
 }
 
-/// Test support: keeps each pick, as the settings core does, for the test to pass back down.
 const Picks = struct {
     selected: usize = 0,
 

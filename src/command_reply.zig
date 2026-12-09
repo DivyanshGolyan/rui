@@ -171,7 +171,6 @@ pub const PermissionDecisionReply = union(enum) {
 };
 
 pub const MessageObservation = struct {
-    /// The Message's input, or `.unavailable` when a database team deleted it (#2371).
     content: content_value.Available,
     queue: ?AcceptedMessageQueue = null,
     admitted_at: u64 = 0,
@@ -198,7 +197,6 @@ pub const AcceptedMessageQueue = struct {
         processing: AttemptBinding,
         completed: struct {
             binding: AttemptBinding,
-            /// Null when a database team deleted the answer (#2371).
             answer: ?ContentReference,
         },
         cancelled: struct {
@@ -306,8 +304,6 @@ const ObjectField = struct {
 
 const ReadField = *const fn (*anyopaque, *const ParseInput, usize) anyerror!void;
 
-// Shapes own the typed assignment and the field policy. Reading keys,
-// rejecting duplicates and skipping extensions is the same for every shape.
 noinline fn parseObject(value: *anyopaque, input: *const ParseInput, fields: []const ObjectField, seen: []bool, read: ReadField) anyerror!void {
     if (try input.source.next() != .object_begin) return error.UnexpectedToken;
     while (true) {
