@@ -504,22 +504,23 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .tick => {
             try self.pumpLine(ctx);
             try self.pumpSearch(ctx);
-            if (self.state.pointerOver() and (!self.root.listVisible() or !self.root.input.onMain())) {
+            if (self.state.pointerLeft(self.root.listVisible(), self.root.input.onMain())) {
                 self.app_sessions.forgetPosition();
                 try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = false } }));
                 ctx.redraw = true;
             }
             if (self.signInIsFirstRun()) return;
-            if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
-                .focused = self.root.input.listFocused() and self.root.input.onMain(),
-                .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
+            try self.appNext(ctx, try self.event(.{ .list_settled = .{
+                .focused = self.root.input.listFocused(),
+                .on_main = self.root.input.onMain(),
+                .searching = self.search.presentation() != null,
+                .pasting = self.root.input.inPaste(),
+                .click_clock_ms = self.animationMs(),
             } }));
             while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames.count()) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
             }
-            const revision = self.state.revision();
-            const host_state = self.hostState();
-            const host_before = self.host;
+            const before = self.tickSeen();
             if (self.root.session != null) {
                 if (self.state.upgrading()) try self.appUpgrade(ctx) else {
                     _ = try service(self);
@@ -552,7 +553,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            if (self.state.revision() != revision or self.hostState() != host_state or self.host.startChanged(host_before) or self.wantsFrame()) ctx.redraw = true;
+            if (host_facts.Changed.of(before, self.tickSeen()) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
         },
@@ -2143,12 +2144,12 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             }
         },
         .defaults => |change| {
-            const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
-            const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
+            const save = view.DefaultsWrite.of(outcome, self.state.hasLeft());
+            const next = if (save.saved) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
-            const ended = try self.event(.{ .defaults_written = if (outcome) |_| true else |_| false });
+            const ended = try self.event(.{ .defaults_written = save.written });
             std.debug.assert(ended == null);
-            outcome catch |err| if (self.state.hasLeft()) return err;
+            if (save.departure) |err| return err;
         },
     }
     return null;
@@ -2404,6 +2405,10 @@ fn hostLine(state: HostState) struct { mark: marks.Mark, words: []const u8 } {
 
 fn hostState(self: *const Self) HostState {
     return self.host.shown(self.state.upgrading(), self.hostStarting());
+}
+
+fn tickSeen(self: *const Self) host_facts.Changed {
+    return self.host.seen(self.state.revision(), self.state.upgrading(), self.hostStarting());
 }
 
 fn hostHeld(raw: *anyopaque) bool {
