@@ -242,6 +242,10 @@ test "an opened chat of any tool profile, active or archived, in ask mode starts
     };
 }
 
+fn scanAnswersOwedRead(self: *const Self, phase: ReadPhase, feed_read: feed_reads.Read) bool {
+    return phase == .activity and feed_read == .scan and !self.pace.sweeping();
+}
+
 fn piecesRoom(self: *Self) ?reads.Env.Pieced {
     const file = self.files.pieces orelse return null;
     return .{ .file = file, .cache = &self.pieces };
@@ -274,7 +278,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         job.request.feed_read = self.reading.opening.feedRead(phase == .activity);
         job.request.feed_page = FeedPolicy.request(job.request.feed_read, self.feedState());
     }
-    if (phase == .activity and job.request.feed_read == .scan and !self.pace.sweeping()) {
+    if (self.scanAnswersOwedRead(phase, job.request.feed_read)) {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
@@ -1292,10 +1296,10 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, t
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
-        .tiles = .{
+        .tiles = if (tiles_shown == 0) null else .{
             .shown = tiles_shown,
             .selected = self.tiles.selected(tiles_shown),
-            .first_line = tiles_shown != 0 and self.input.editor().onFirstLine(),
+            .first_line = self.input.editor().onFirstLine(),
             .menu_pick = self.menu.drawnPick() != null,
         },
     };
@@ -2954,7 +2958,12 @@ fn busy(self: *const Self) session_upgrade.Busy {
 
 fn quiesceUpgrade(self: *Self) !void {
     std.debug.assert(!self.inspectionQueued());
-    defer self.after_upgrade.update(.{ .quiesced = .{ .addressed = self.session.len != 0 } });
+    const settled = self.settleOldWork();
+    self.after_upgrade.update(.{ .quiesced = .{ .addressed = self.session.len != 0 } });
+    return settled;
+}
+
+fn settleOldWork(self: *Self) !void {
     _ = self.submission.send(.quiesce) catch unreachable;
     const end = try self.submission.advance();
     if (end != .absent) {

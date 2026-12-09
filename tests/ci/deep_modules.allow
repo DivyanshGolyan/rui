@@ -100,7 +100,7 @@ shell-decision Overview.run 73
 shell-decision Overview.sweepImages 11
 shell-decision SessionFrontend.afterInput 14
 shell-decision SessionFrontend.appKey 19
-shell-decision SessionFrontend.freeze 15
+shell-decision SessionFrontend.freeze 13
 shell-decision SessionFrontend.runLine 12
 shell-decision SessionFrontend.settle 13
 shell-decision SessionFrontend.settleReader 84
