@@ -525,15 +525,16 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     const pending = row.provisional;
     if (toggled != null and toggled.?.key.order(key) != .eq) return null;
     const open = if (toggled) |one| one.open else job.request.opened.has(key);
+    const parts = if (toggled) |one| one.parts else feed_window.Tools.partsIn(job.request.parts, key);
     var capture: RowCapture = .{
         .task = task,
         .file = job.env.files.inspection,
         .start = offset,
         .row = &row,
         .watch_key = job.request.local_message_key,
-        .cap_target = capTarget(item, open),
+        .cap_target = capTarget(item, open, parts),
     };
-    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = if (toggled) |one| one.parts else feed_window.Tools.partsIn(job.request.parts, key) } else .closed, job.request.tiles);
+    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = parts } else .closed, job.request.tiles);
     row.provisional = pending;
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
@@ -583,15 +584,21 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
     };
 }
 
-/// Where a row cut at the row limit ends in the mark that opens it whole: an answer, or a sent message opened in place.
-fn capTarget(item: *const activity_facts.Item, open: bool) ?View.Collapsed {
+/// Where a row cut at the row limit ends in the mark that opens it whole: an answer, a sent message opened in place, or
+/// an open tool row's opened part (its output first, else its input).
+fn capTarget(item: *const activity_facts.Item, open: bool, parts: tool_fold.Parts) ?View.Collapsed {
+    var at: Key = .{ .position = item.position, .ordinal = item.ordinal };
     const content = switch (item.value) {
         .assistant => |answer| answer.content,
         .user, .received => |message| if (open) message.content else return null,
+        .tool_result => |result| if (!open) return null else if (parts.output) result.content else if (parts.input) input: {
+            at = .{ .position = result.call, .ordinal = 0 };
+            break :input result.input;
+        } else return null,
         else => return null,
     };
     return switch (content) {
-        .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
+        .value => |value| .{ .position = at.position, .ordinal = at.ordinal, .row = false, .content = value },
         .unavailable => null,
     };
 }
@@ -3365,6 +3372,36 @@ test "an open tool row shows its input and its output as parts, each whole when 
         // The output's mark opens or closes that part of this row in place.
         if (case.open) try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Shown.reference(output) }, .row = false, .part = .output }, row.collapsed_targets[0]);
     }
+}
+
+test "an open tool part cut at the row limit ends in a mark that opens it on its own page" {
+    const input = "{\"cmd\":\"seq\"}";
+    const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 4096);
+    defer std.testing.allocator.free(output);
+    for (output, 0..) |*byte, at| byte.* = if (at % 64 == 63) '\n' else 'x';
+    const Ref = struct {
+        fn of(bytes: []const u8) content_value.Reference {
+            var hash = protocol.contentHasher();
+            hash.update(bytes);
+            return .{ .length = bytes.len, .digest = hash.finalResult() };
+        }
+    };
+    const line = try protocol.ToolLine.plain("Print many lines");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = Ref.of(input) } }, .final = false } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = Ref.of(output) } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 2 }, .call = 1, .input = .{ .value = .{ .text = Ref.of(input) } } } } },
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
+    var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
+    var tools: feed_window.Tools = .{};
+    tools.setOpen(.{ .position = 2, .ordinal = 1 }, true);
+    tools.setParts(.{ .position = 2, .ordinal = 1 }, .{ .output = true });
+    job.request.opened = tools.openRows();
+    job.request.parts = tools.openParts();
+    try host.read(&job);
+    const row = job.result.rows[1];
+    try std.testing.expect(row.length <= feed_window.row_capacity);
+    try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) }, .row = false }, row.collapsed_targets[row.collapsed_count - 1]);
 }
 
 test "peer activity joins settled work through the feed scan" {
