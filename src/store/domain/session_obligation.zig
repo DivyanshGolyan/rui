@@ -53,7 +53,7 @@ fn queuedInputSql(comptime session: []const u8) []const u8 {
 /// The admitted time behind the Session's earliest publication it has not taken: the first input of the Turn the
 /// publication's Action or ending belongs to.
 fn publicationSql(comptime session: []const u8) []const u8 {
-    return "(SELECT min(m.admitted_at) FROM session_forward f @index(session_forward_feed) " ++
+    return "(SELECT min(m.admitted_at) FROM session_link f @index(session_link_feed) " ++
         "LEFT JOIN action_operation a ON f.kind=1 AND a.action_id=f.source_id " ++
         "LEFT JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
         "JOIN turn t ON t.turn_id=CASE WHEN f.kind=2 THEN f.source_id ELSE op.turn_id END " ++
@@ -63,7 +63,7 @@ fn publicationSql(comptime session: []const u8) []const u8 {
 
 /// The admitted time behind the earliest Message a child still owes the Session.
 fn owedMessageSql(comptime session: []const u8) []const u8 {
-    return "(SELECT min(m.admitted_at) FROM session_forward f @index(session_forward_owed_message) " ++
+    return "(SELECT min(m.admitted_at) FROM session_link f @index(session_link_owed_message) " ++
         "JOIN turn t ON t.turn_id=f.source_id JOIN admission m ON m.admission_id=t.first_admission_id " ++
         "WHERE f.target_ref=" ++ session ++ " AND f.message_delivered=0 AND " ++ session_link.forwardPresent("f") ++ ")";
 }

@@ -7,10 +7,15 @@ from release_numbers import (ZIG_STRING, format_source, git, main_base, migratio
 
 ROOT = Path(__file__).resolve().parents[2]
 SIDE_TABLE_ONLY = ("command", "model_call", "tool_record", "admission")
+# The stamp columns are a fact of every table (catalog.zig's stamp_columns), so no side table can hold them.
+STAMP_COLUMNS = frozenset(re.findall(r'"(\w+)"', re.search(r"pub const stamp_columns = \[_\]\[\]const u8\{([^}]*)\}",
+                                                           (ROOT / "src/store/catalog.zig").read_text())[1]))
 ALTER = re.compile(r"ALTER TABLE (\w+) ", re.IGNORECASE)
 RENAME = re.compile(r"ALTER TABLE \w+ RENAME TO ", re.IGNORECASE)
 MYSQL_RENAME = re.compile(r"RENAME TABLE (\w+) TO ", re.IGNORECASE)
 ADD_COLUMN = re.compile(r"\bADD\s+(?:COLUMN\b|\()", re.IGNORECASE)
+ADDED_NAME = re.compile(r"\bADD\s+COLUMN\s+(\w+)", re.IGNORECASE)
+CLAUSE = re.compile(r"\b(?:ADD|DROP|MODIFY|CHANGE|ALTER\s+COLUMN|RENAME)\b", re.IGNORECASE)
 CREATE = re.compile(r"CREATE TABLE (\w+)\s*\(", re.IGNORECASE)
 INSERT = re.compile(r"INSERT INTO (\w+)\s*\(([^)]*)\)\s*SELECT", re.IGNORECASE)
 COLUMN_LINE = re.compile(r"^\s*(\w+)\s+\w+", re.MULTILINE)
@@ -38,6 +43,12 @@ def added_to(sql):
     return match[1] if match and ADD_COLUMN.search(sql) else None
 
 
+def adds_only_stamps(sql):
+    clauses = CLAUSE.findall(sql)
+    names = ADDED_NAME.findall(sql)
+    return len(names) == len(clauses) and all(name.lower() in STAMP_COLUMNS for name in names)
+
+
 def created_columns(sql):
     match = CREATE.match(sql)
     if match is None:
@@ -59,7 +70,7 @@ def side_table_violations(steps, base=None):
             texts = [sql for sql in statements(step, dialect) if sql not in old[dialect]]
             for sql in texts:
                 table = added_to(sql)
-                if table in SIDE_TABLE_ONLY:
+                if table in SIDE_TABLE_ONLY and not adds_only_stamps(sql):
                     found.append((start, dialect, table))
                 rename = MYSQL_RENAME.match(sql)
                 if dialect == "mysql" and rename and rename[1] in SIDE_TABLE_ONLY:

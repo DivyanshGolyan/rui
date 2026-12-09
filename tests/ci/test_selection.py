@@ -3012,6 +3012,42 @@ class MysqlTestModulesTest(unittest.TestCase):
                              sorted({"store.domain.tool_offer.", "store.tests.tool_set.", *MYSQL_ALWAYS}))
             self.assertEqual(mysql_test_modules([], root), sorted(MYSQL_ALWAYS))
 
+    def test_the_store_plan_tests_run_on_mysql_whatever_store_source_changed(self):
+        from select_tests import mysql_test_modules
+        for path in ("src/store/schema.zig", "src/store/domain/action.zig", "src/store/rsql_table.zig"):
+            with self.subTest(path=path):
+                self.assertIn("store.archive_tests.", mysql_test_modules([path]))
+
+
+class StoreLiveMysqlLegTest(unittest.TestCase):
+    """A code change to a Store source runs the PR's live MySQL 8.4 Store leg, which holds the plan tests."""
+
+    def selection(self, path, contents=None):
+        return select([path], "review", AVAILABLE, contents=contents, reach=fixture_reach.load("none"))
+
+    def test_store_sources_without_a_migration_step_or_a_mysql_leg_still_run_live_mysql(self):
+        for path in ("src/store/domain/action.zig", "src/store/domain/report.zig", "src/store/rsql.zig",
+                     "src/store/rsql_table.zig", "src/store/schema.zig"):
+            with self.subTest(path=path):
+                result = self.selection(path, {path: ("", "pub const probe = 1;\n")})
+                self.assertTrue(result["mysql_migration"])
+                self.assertIn("test-store", result["fast_targets"])
+                self.assertIn("store.archive_tests.", result["mysql_tests"])
+
+    def test_a_comment_or_store_test_edit_alone_runs_no_live_mysql_leg(self):
+        cases = (("src/store/domain/report.zig", ("pub const a = 1;\n", "// a note\npub const a = 1;\n")),
+                 ("src/store/sqlite_tests/report.zig", ("", 'test "sqlite only" {}')))
+        for path, contents in cases:
+            with self.subTest(path=path):
+                self.assertFalse(self.selection(path, {path: contents})["mysql_migration"])
+
+    def test_a_change_outside_the_store_runs_no_live_mysql_leg(self):
+        for path in ("src/renderer.zig", "src/store/wire/pg.zig"):
+            with self.subTest(path=path):
+                result = self.selection(path, {path: ("", "pub const probe = 1;\n")})
+                self.assertFalse(result["mysql_migration"])
+                self.assertEqual(result["mysql_tests"], [])
+
 
 class UnitHarnessSelectionTest(unittest.TestCase):
     def test_live_mysql_timings_select_only_store_on_the_pr(self):
