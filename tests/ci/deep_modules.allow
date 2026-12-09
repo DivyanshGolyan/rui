@@ -236,13 +236,12 @@ shell-decision server_replies.Replies.submitMessageInput 15
 shell-decision server_replies.renderModelRefresh 12
 shell-decision server_reply.Reply.advance 22
 shell-decision server_timer.Calls.admit 13
-shell-decision session_reads.RowCapture.write 16
 shell-decision session_reads.collectImages 11
 shell-decision session_reads.copyAnswer 17
 shell-decision session_reads.inspectPage 12
 shell-decision session_reads.recall 16
 shell-decision session_reads.reveal 14
-shell-decision session_reads.scanAt 43
+shell-decision session_reads.scanAt 42
 shell-decision session_reads.scanWorker 20
 shell-decision session_reads.writeMessagePage 11
 shell-decision session_skills.eachReference 25
