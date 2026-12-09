@@ -7099,6 +7099,25 @@ const UnusedArchiveCommand = struct {
     }
 };
 
+test "Ctrl-X stops at once beside a typed slash archive, and Enter then archives" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
+    held.self.lender = overview.lender();
+    held.self.line.read = .{ .revision = 1, .end = 1 };
+    held.self.live.work.state = .{ .working = .{ .since = 1 } };
+    held.self.live.work.actions.stop = true;
+    try held.keys("/archive\x18");
+    try std.testing.expectEqual(@as(usize, 1), overview.stops);
+    try std.testing.expectEqual(@as(usize, 0), overview.archives);
+    try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 1), overview.archives);
+    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
+}
+
 test "conversation slash archive archives a busy Session at once and consumes only its submitted command" {
     for ([_]bool{ false, true }) |completion| {
         const held = try HeldFrontend.withEmptySkills();
