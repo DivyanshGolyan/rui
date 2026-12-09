@@ -564,10 +564,6 @@ def main():
                 "paused": False, "capabilities": {"bash": True, "connections": []},
             }).encode()
             valid_body = noncanonical.replace(b'"active_capacity": "01"', b'"active_capacity": "1"')
-            # Each malformed head is client.zig's "upgrade Host observation headers preserve strict framing
-            # and the current wire"; each malformed or ambiguous body is protocol_reply.zig's Host information
-            # tables. One reply per way readHostInfo reads incompatible: a refused head, a body past the
-            # bound, a 503 without the unavailable envelope, and a refused body.
             for response in (
                 (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(valid_body)}\r\n"
                  f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nTransfer-Encoding: chunked\r\n\r\n").encode() + valid_body,

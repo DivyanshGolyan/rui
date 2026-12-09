@@ -229,7 +229,6 @@ class CheckTest(unittest.TestCase):
         self.commit("field-leak T.x\ntangle a,b\n")
         self.base()
         grown = "field-leak T.x\nfield-leak T.y\ntangle a,b\n"
-        # Plumbing that names a lint, and a comment in the rule file, rewrite no rule.
         (rules / "Allow.zig").write_text('const d = .{ .lint = .tangle };\nconst e = 2;\n')
         (rules / "FieldLeak.zig").write_text("// stricter now\nconst rule = 1;\n")
         run_git(self.root, "add", "-A")
