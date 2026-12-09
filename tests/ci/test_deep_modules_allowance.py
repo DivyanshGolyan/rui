@@ -110,9 +110,13 @@ class GrowthTest(unittest.TestCase):
         self.assertTrue(any(failure.startswith("field-leak") for failure in failures))
         self.assertTrue(any(failure.startswith("tangle") for failure in failures))
 
-    def test_comments_blank_lines_and_duplicates_do_not_count(self):
-        self.assertEqual(allowance.entries("# header\n\ntangle a,b\n  tangle a,b  \n"), {("tangle", "a,b")})
-        self.assertEqual(allowance.growth("tangle a,b\n", "# c\n\ntangle a,b\ntangle a,b\n"), [])
+    def test_comments_and_blank_lines_do_not_count(self):
+        self.assertEqual(allowance.entries("# header\n\ntangle a,b\n  \n"), {("tangle", "a,b")})
+        self.assertEqual(allowance.growth("tangle a,b\n", "# c\n\ntangle a,b\n"), [])
+
+    def test_a_repeated_entry_names_its_second_line(self):
+        with self.assertRaisesRegex(ValueError, r"deep_modules\.allow:3: `tangle a,b` is already listed"):
+            allowance.entries("tangle a,b\n# c\n  tangle a,b  \n")
 
     def test_invalid_entry_names_its_line(self):
         with self.assertRaisesRegex(ValueError, r"deep_modules\.allow:2: expected"):
@@ -194,6 +198,22 @@ class ShellRootTest(unittest.TestCase):
         failures = allowance.growth(self.BASE, self.BASE.replace("r.s 70", "r.s 71"), known)
         self.assertEqual(len(failures), 2)
         self.assertIn("shell-root r.s: grew past trusted main (70 -> 71)", failures[0])
+
+    def test_a_finding_is_listed_once_whatever_its_kind_or_count(self):
+        for text in ("shell-root a.f 70 wires\nshell-decision a.f 90\n",
+                     "shell-decision a.f 90\nshell-root a.f 70 wires\n",
+                     "shell-decision a.f 70\nshell-decision a.f 90\n",
+                     "shell-root a.f 70 wires\nshell-root a.f 60 starts\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, r":2: `shell-decision a\.f` is already listed"):
+                allowance.measured(text)
+        self.assertEqual(allowance.measured("shell-root a.f 70 wires\nshell-decision a.g 90\n"),
+                         {("shell-root", "a.f"): 70, ("shell-decision", "a.g"): 90})
+
+    def test_a_debt_line_may_not_grow_a_root_under_its_key(self):
+        trusted = "shell-root a.f 70 wires\nshell-decision b.g 90\nshell-decision c.h 15\n"
+        current = "shell-root a.f 70 wires\nshell-decision a.f 90\nshell-decision c.h 15\n"
+        with self.assertRaisesRegex(ValueError, r":2: `shell-decision a\.f` is already listed"):
+            allowance.growth(trusted, current, allowance.lint_names(ROOT_KNOWN))
 
     def test_a_rewritten_shell_decision_rule_rewrites_the_roots_too(self):
         owned = allowance.RULE_FILES["ShellDecision.zig"]

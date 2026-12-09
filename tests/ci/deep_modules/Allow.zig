@@ -33,27 +33,21 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Parsed {
         const lint = Lint.parse(line[0..split]) orelse return .{ .invalid = number };
         const rest = std.mem.trim(u8, line[split + 1 ..], " \t");
         if (rest.len == 0) return .{ .invalid = number };
-        if (lint == .@"shell-root") {
-            try list.append(a, root(rest) orelse return .{ .invalid = number });
-            continue;
-        }
-        if (!lint.measured()) {
-            try list.append(a, .{ .lint = lint, .key = rest });
-            continue;
-        }
-        const last = std.mem.lastIndexOfScalar(u8, rest, ' ') orelse return .{ .invalid = number };
-        const key = std.mem.trimEnd(u8, rest[0..last], " \t");
-        const measure = count(rest[last + 1 ..]) orelse return .{ .invalid = number };
-        try list.append(a, .{ .lint = lint, .key = key, .measure = measure });
+        const entry = entryOf(lint, rest) orelse return .{ .invalid = number };
+        for (list.items) |other| if (sameEntry(other, entry)) return .{ .invalid = number };
+        try list.append(a, entry);
     }
     std.mem.sort(Entry, list.items, {}, lessThan);
-    var kept: usize = 0;
-    for (list.items) |entry| {
-        if (kept > 0 and sameEntry(list.items[kept - 1], entry)) continue;
-        list.items[kept] = entry;
-        kept += 1;
-    }
-    return .{ .entries = .{ .entries = list.items[0..kept] } };
+    return .{ .entries = .{ .entries = list.items } };
+}
+
+fn entryOf(lint: Lint, rest: []const u8) ?Entry {
+    if (lint == .@"shell-root") return root(rest);
+    if (!lint.measured()) return .{ .lint = lint, .key = rest };
+    const last = std.mem.lastIndexOfScalar(u8, rest, ' ') orelse return null;
+    const key = std.mem.trimEnd(u8, rest[0..last], " \t");
+    const measure = count(rest[last + 1 ..]) orelse return null;
+    return .{ .lint = lint, .key = key, .measure = measure };
 }
 
 fn root(rest: []const u8) ?Entry {
@@ -202,11 +196,11 @@ fn anyDiagnosticAllowed(entry: Entry, current: []const Diagnostic) bool {
 }
 
 fn sameEntry(a: Entry, b: Entry) bool {
-    return a.lint == b.lint and std.mem.eql(u8, a.key, b.key);
+    return finding(a.lint) == finding(b.lint) and std.mem.eql(u8, a.key, b.key);
 }
 
 fn lessThan(_: void, a: Entry, b: Entry) bool {
-    if (a.lint != b.lint) return @backingInt(a.lint) < @backingInt(b.lint);
+    if (finding(a.lint) != finding(b.lint)) return @backingInt(finding(a.lint)) < @backingInt(finding(b.lint));
     return std.mem.lessThan(u8, a.key, b.key);
 }
 
@@ -228,7 +222,7 @@ fn mustParse(a: Allocator, text: []const u8) !AllowList {
     };
 }
 
-test "parse reads entries sorted, once each, and skips comments and blank lines" {
+test "parse reads entries sorted and skips comments and blank lines" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const list = try mustParse(arena.allocator(),
@@ -237,7 +231,6 @@ test "parse reads entries sorted, once each, and skips comments and blank lines"
         \\tangle b,c
         \\field-leak T.x
         \\  module-cycle a,b
-        \\tangle b,c
         \\
     );
     const want = [_]Entry{
@@ -449,11 +442,29 @@ test "write carries each root's reason by key, lowers its count, and never makes
     }
     const text = try write(a, &current, previous);
     const want_text = header ++
+        "shell-root m.f 14 wires the host\n" ++
         "shell-decision m.g 15\n" ++
-        "shell-decision m.h 12\n" ++
-        "shell-root m.f 14 wires the host\n";
+        "shell-decision m.h 12\n";
     try std.testing.expectEqualStrings(want_text, text);
     const list = try mustParse(a, text);
-    try std.testing.expectEqualStrings("wires the host", list.entries[2].reason.?);
+    try std.testing.expectEqualStrings("wires the host", list.entries[0].reason.?);
     try std.testing.expectEqualStrings(want_text, try write(a, &current, list));
+}
+
+test "parse refuses a second entry for the same finding, whatever its kind or count" {
+    const Row = struct { text: []const u8, line: usize };
+    const rows = [_]Row{
+        .{ .text = "shell-root a.f 70 wires\nshell-decision a.f 90\n", .line = 2 },
+        .{ .text = "shell-decision a.f 90\nshell-root a.f 70 wires\n", .line = 2 },
+        .{ .text = "shell-decision a.f 70\n# c\nshell-decision a.f 90\n", .line = 3 },
+        .{ .text = "shell-decision a.f 70\nshell-decision a.f 70\n", .line = 2 },
+        .{ .text = "shell-root a.f 70 wires\nshell-root a.f 60 starts\n", .line = 2 },
+        .{ .text = "tangle b,c\nfield-leak T.x\ntangle b,c\n", .line = 3 },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (rows) |row| try std.testing.expectEqual(row.line, (try parse(a, row.text)).invalid);
+    const kept = try mustParse(a, "shell-root a.f 70 wires\nshell-decision a.g 90\nfield-leak a.f\n");
+    try std.testing.expectEqual(@as(usize, 3), kept.entries.len);
 }

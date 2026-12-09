@@ -28,10 +28,15 @@ MEASURED = ("shell-decision", "shell-root")
 REASONED = ("shell-root",)
 
 
+def finding(lint):
+    return "shell-decision" if lint in REASONED else lint
+
+
 def measured(text):
     """Each measured entry's allowed size, by (lint, key). A file written before sizes were recorded has none; once
     any measured entry carries one, every measured entry must (the same `[0-9]+` grammar the lint reads)."""
     found = {}
+    seen = set()
     unsized = []
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -53,6 +58,9 @@ def measured(text):
                 rest, size = key.strip(), int(last)
             else:
                 unsized.append(number)
+        if (finding(lint), rest) in seen:
+            raise ValueError(f"{ALLOWANCE}:{number}: `{finding(lint)} {rest}` is already listed; one entry per finding")
+        seen.add((finding(lint), rest))
         found[(lint, rest)] = size
     if unsized and any(size is not None for size in found.values()):
         raise ValueError(f"{ALLOWANCE}:{unsized[0]}: expected `<lint> <key> <count>` with a decimal count")

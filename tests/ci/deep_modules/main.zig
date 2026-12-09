@@ -106,7 +106,7 @@ const Run = struct {
     fn readAllow(self: *Run, path: []const u8, text: []const u8) Error!Allow.AllowList {
         return switch (try Allow.parse(self.arena, text)) {
             .entries => |list| list,
-            .invalid => |line| self.fail("{s}:{d}: expected `<lint> <key>`, `<lint> <key> <count>` for shell-decision, or `shell-root <key> <count> <reason>`", .{ path, line }),
+            .invalid => |line| self.fail("{s}:{d}: expected `<lint> <key>`, `<lint> <key> <count>` for shell-decision, or `shell-root <key> <count> <reason>`, one entry per finding", .{ path, line }),
         };
     }
 };
