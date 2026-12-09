@@ -738,8 +738,7 @@ pub const Store = struct {
         self.loss().rewind_pending = false;
         if (!self.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
-            self.loss().redo.store(false, .release);
-            self.fenced.store(true, .release);
+            fenceNow(self);
             return;
         }
         stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
@@ -755,8 +754,7 @@ pub const Store = struct {
         values.ready.distrust();
         loadIdentities(self, .full) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
-            self.loss().redo.store(false, .release);
-            self.fenced.store(true, .release);
+            fenceNow(self);
             return;
         };
         self.syncer().giveUpAsked();
@@ -3297,8 +3295,14 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
         self.loss().redo.store(true, .release);
         return err;
     }
-    self.fenced.store(true, .release);
+    fenceNow(self);
     return err;
+}
+
+/// The one place a Store fences: no redo is pending once nothing more is saved.
+fn fenceNow(self: *Store) void {
+    self.loss().redo.store(false, .release);
+    self.fenced.store(true, .release);
 }
 
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {
