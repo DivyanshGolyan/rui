@@ -79,7 +79,7 @@ pub const ActivityPage = struct {
         const Reasoning = struct { operation: JsonString(20), part: JsonEnum(Fact.ReasoningPart), content: JsonAvailableContent };
         const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20), tools: ?struct { sha256: JsonString(64), count: JsonString(20) } };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
-        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
+        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation, call: JsonString(20), input: JsonAvailableContent }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
@@ -183,7 +183,7 @@ pub const ActivityPage = struct {
                 },
                 .tool_result => |result| {
                     if (result.presentation.value.publication_position != fact.position) return error.InvalidActivityPage;
-                    fact.value = .{ .tool_result = .{ .content = result.content.value, .presentation = result.presentation.value } };
+                    fact.value = .{ .tool_result = .{ .content = result.content.value, .presentation = result.presentation.value, .call = try id(result.call, false), .input = result.input.value } };
                 },
                 .hosted_call => |call| {
                     if (call.presentation.value.publication_position != fact.position or call.presentation.value.line == null) return error.InvalidActivityPage;
@@ -2526,7 +2526,7 @@ test "canonical presentation typed ingress owns escaped labels and closed facts"
         .position = index + 1,
         .ordinal = 1,
         .at = std.math.maxInt(i64) - index,
-        .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } }, .presentation = .{ .line = maximum.value.value.line, .sign = .finished, .code = .succeeded, .publication_position = index + 1 } } },
+        .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } }, .presentation = .{ .line = maximum.value.value.line, .sign = .finished, .code = .succeeded, .publication_position = index + 1 }, .call = 1, .input = .unavailable } },
     };
     facts.aggregates.?.call_activity = .{ .total = std.math.maxInt(i64), .count = protocol.CallActivity.max_entries };
     for (&facts.aggregates.?.call_activity.entries, 0..) |*entry, index| entry.* = .{
@@ -2963,7 +2963,7 @@ test "a tool result, instruction, skill, AGENTS.md, reasoning or compaction summ
     for ([_]content_value.Available{ .{ .value = .{ .text = reference } }, .unavailable, .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .action = 1 } } } } }) |content| {
         skill.content = content;
         for ([_]protocol.ActivityItem.Value{
-            .{ .tool_result = .{ .content = content, .presentation = presentation } },
+            .{ .tool_result = .{ .content = content, .presentation = presentation, .call = 1, .input = .unavailable } },
             .{ .instruction = .{ .turn = 2, .revision = 3, .content = content } },
             .{ .skill = skill },
             .{ .agents_md = .{ .turn = 2, .content = content } },

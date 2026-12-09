@@ -1405,7 +1405,7 @@ test "SUI-125 tool headings show each outcome without exit fields" {
             try expected.feed(case[1][glyph_end..]);
             try expected.feed("\n");
             try std.testing.expectEqualStrings(expected.bytes[0..expected.length], row_text.visible(sink.bytes[0..sink.length]));
-            try std.testing.expectEqual(case[0] == .succeeded, tight(.{ .tool_result = .{ .content = .{ .value = .{ .text = .{ .length = 0, .digest = @splat(0) } } }, .presentation = presentation } }));
+            try std.testing.expectEqual(case[0] == .succeeded, tight(.{ .tool_result = .{ .content = .{ .value = .{ .text = .{ .length = 0, .digest = @splat(0) } } }, .presentation = presentation, .call = 1, .input = .unavailable } }));
             try std.testing.expectEqual(case[0] == .succeeded, tight(.{ .hosted_call = .{ .presentation = presentation, .action = .{ .kind = .search } } }));
         }
     }
