@@ -47,6 +47,7 @@ def cases():
         leaf_task: [answer("Leaf complete")],
         sibling_task: [answer("Sibling complete")],
         "peer": [answer("Completion received")],
+        "restore middle": [answer("Middle restored")],
     })
     with world("tree-counts", replies, call_ceiling=4) as w:
         root = w.session("--label", "Rollup parent", "--permission-mode", "bypass", "--tools", "start_agent")
@@ -80,4 +81,8 @@ def cases():
             rerendered, = [entry for entry in delta["sessions"] if entry["reference"] == root]
             removed, = [entry for entry in delta["sessions"] if entry["reference"] == middle]
             assert rerendered["descendant_count"] == count and removed["archive_state"] == "archived", delta
-    print("overview tree counts: an archive re-sends the creator with its active and archived descendant counts", flush=True)
+        archived = listing()["since"]
+        send(w, middle, "restore middle")
+        wait_for(lambda: listing("--since", archived)["sessions"], "the restore re-sends the creator",
+                 ready=lambda rows: any(entry["reference"] == root and entry["descendant_count"] == "3" for entry in rows))
+    print("overview tree counts: an archive re-sends the creator with its active and archived descendant counts, and a restore re-sends it whole", flush=True)
