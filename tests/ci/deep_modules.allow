@@ -225,7 +225,6 @@ shell-decision server_execution.advanceBash
 shell-decision server_execution.advanceCredentialWork
 shell-decision server_execution.cancelSupersededTransfers
 shell-decision server_execution.completeSuccessfulTransfer
-shell-decision server_execution.completeTransfer
 shell-decision server_execution.executionMain
 shell-decision server_execution.launchPreparedRequest
 shell-decision server_execution.runMessageAgent
