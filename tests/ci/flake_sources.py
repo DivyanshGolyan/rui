@@ -23,7 +23,7 @@ RULES = ('fixed_sleep', 'unsignaled_poll', 'flake_masking', 'test_double', 'unfe
 # can't tell when the TUI has handled it. Each of these helpers waits for text on screen instead of the TUI's settled
 # report (#3153).
 SCREEN_WAITS = frozenset(('keyed_frame', 'read_terminal', 'command_frame', 'overview_frame', 'await_screen', 'next_frame',
-                          'open_new_chat', 'model_choice_frame', 'chat_info_frame', 'panel_frame', 'frames_until'))
+                          'open_new_chat', 'model_choice_frame', 'chat_info_frame', 'panel_frame'))
 
 
 def target(path):
