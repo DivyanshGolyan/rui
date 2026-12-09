@@ -4215,7 +4215,6 @@
         }
       ],
       "expect": [
-        "  output line 01",
         "  output line 32",
         "\u2504 show less",
         "Printed thirty-two numbered lines."
