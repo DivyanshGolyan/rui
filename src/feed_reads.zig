@@ -677,7 +677,9 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
         var pace: P.Pace = .{};
         for (case.events) |event| pace.update(event);
         try std.testing.expectEqual(case.next_ns, pace.next_ns);
-        inline for ([_]Pacing{ .own, .linked, .owed }) |pacing| try std.testing.expectEqual(@field(case.due, @tagName(pacing)), pace.due(pacing));
+        try std.testing.expectEqual(case.due.own, pace.due(.own));
+        try std.testing.expectEqual(case.due.linked, pace.due(.linked));
+        try std.testing.expectEqual(case.due.owed, pace.due(.owed));
         try std.testing.expectEqual(case.at.end != null, pace.sweeping());
         const at = pace.at();
         try std.testing.expectEqual(case.at.position, at.position);

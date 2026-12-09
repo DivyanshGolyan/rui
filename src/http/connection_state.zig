@@ -57,8 +57,9 @@ test "EXR-116 an h2 connection moves through its lifecycle only by its table" {
         try std.testing.expect(listed);
     }
     for (rows) |row| {
-        inline for (comptime std.enums.values(State)) |from| {
-            try std.testing.expectEqual(@field(row.to, @tagName(from)), next(from, row.event));
+        const to = std.enums.EnumArray(State, ?State).initDefault(@as(?State, null), row.to);
+        for (std.enums.values(State)) |from| {
+            try std.testing.expectEqual(to.get(from), next(from, row.event));
         }
     }
 }
@@ -72,8 +73,9 @@ test "EXR-123 a session report moves the lifecycle by one table: SETTINGS readie
         .{ .report = .{ .settings = true, .drain = true }, .to = .{ .awaiting_settings = .draining, .ready = .draining } },
     };
     for (rows) |row| {
-        inline for (comptime std.enums.values(State)) |from| {
-            try std.testing.expectEqual(@field(row.to, @tagName(from)) orelse from, afterReport(from, row.report));
+        const to = std.enums.EnumArray(State, ?State).initDefault(@as(?State, null), row.to);
+        for (std.enums.values(State)) |from| {
+            try std.testing.expectEqual(to.get(from) orelse from, afterReport(from, row.report));
         }
     }
 }
