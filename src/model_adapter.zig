@@ -739,7 +739,7 @@ pub const Preparation = struct {
         after_declaration: Stage = .history,
         allowance: Allowance = .{ .bytes = 0, .items = 0, .bytes_left = 0, .items_left = 0 },
         span: ?MemoSpan = null,
-        prefix_check: ?PrefixCheck = null,
+        prefix_check: ?prefix_seal.Check = null,
         memo_write: ?history_memo.Write = null,
     };
 
@@ -755,18 +755,6 @@ pub const Preparation = struct {
         start: u64,
         source: MemoSource = .rebuild,
         next: ?history_memo.Memo = null,
-    };
-
-    const PrefixCheck = struct {
-        start: u64,
-        length: u64,
-        full_length: u64,
-        hashed: u64 = 0,
-        hasher: prefix_seal.Sha256 = .init(.{}),
-        bound: ?store.PrefixSeal,
-        record: bool,
-        anchor: ?u64,
-        admission_position: u64,
     };
 
     const MemoSource = union(enum) {
@@ -1555,22 +1543,10 @@ pub const Preparation = struct {
         const next = span.next orelse return;
         if (span.source == .rebuild) {
             const stored = try self.page.prefixSeal();
-            var bound = if (stored) |held| if (held.binds(next.key.anchor, next.admission_position)) held else null else null;
-            const later = if (stored) |held| held.anchor == next.key.anchor and held.admission_position > next.admission_position else false;
-            if (bound) |held| if (held.span_length > next.length) {
-                reportDrift();
-                bound = null;
-            };
-            const record = if (bound) |held| next.length >= 2 * held.span_length and next.length != 0 else !later;
-            if (!later) self.state.prefix_check = .{
-                .start = span.start,
-                .length = if (record) next.length else bound.?.span_length,
-                .full_length = next.length,
-                .bound = bound,
-                .record = record,
-                .anchor = next.key.anchor,
-                .admission_position = next.admission_position,
-            };
+            if (prefix_seal.Check.plan(span.start, stored, .{ .anchor = next.key.anchor, .admission_position = next.admission_position, .length = next.length })) |planned| {
+                if (planned.drift) reportDrift();
+                self.state.prefix_check = planned.check;
+            }
         }
         const memos = self.state.memos orelse return;
         const prefix: ?*const history_memo.Prefix = switch (span.source) {
@@ -1584,40 +1560,21 @@ pub const Preparation = struct {
     fn advancePrefixCheck(self: *Preparation, bytes_left: *usize) !bool {
         const check = &self.state.prefix_check.?;
         while (true) {
-            if (check.bound) |bound| if (check.hashed == bound.span_length) {
-                var at_seal = check.hasher;
-                if (!std.mem.eql(u8, &at_seal.finalResult(), &bound.digest)) {
-                    reportDrift();
-                    check.record = true;
-                    check.length = check.full_length;
-                }
-                check.bound = null;
-            };
-            if (check.hashed == check.length) break;
+            if (check.compare()) reportDrift();
+            if (check.done()) break;
             if (bytes_left.* == 0) return false;
-            const limit = if (check.bound) |bound| bound.span_length else check.length;
-            const count: usize = @intCast(@min(bytes_left.*, self.memo_window.len, limit - check.hashed));
+            const count: usize = @intCast(@min(bytes_left.*, self.memo_window.len, check.wanted()));
             const window = self.memo_window[0..count];
             if (try self.readonly.readPositionalAll(self.writer.io, window, check.start + check.hashed) != count)
                 return error.RequestSealFailed;
-            check.hasher.update(window);
             if (self.state.memo_write) |*write| {
                 std.debug.assert(write.written == check.hashed);
                 history_memo.Table.appendChunk(self.writer.io, write, window) catch self.abandonMemoWrite();
             }
-            check.hashed += count;
+            check.take(window);
             bytes_left.* -= count;
         }
-        if (check.record) {
-            var hasher = check.hasher;
-            const next: store.PrefixSeal = .{
-                .anchor = check.anchor,
-                .admission_position = check.admission_position,
-                .span_length = check.length,
-                .digest = hasher.finalResult(),
-            };
-            try self.page.recordPrefixSeal(&next);
-        }
+        if (check.seal()) |next| try self.page.recordPrefixSeal(&next);
         self.state.prefix_check = null;
         return true;
     }

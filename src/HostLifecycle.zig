@@ -381,6 +381,12 @@ fn arguments(allocator: std.mem.Allocator, binary: []const u8, request: host_sta
     return argv.toOwnedSlice(allocator);
 }
 
+/// A finished child run as the activation core reads it; the refusal is parsed only from a failure.
+fn childRun(allocator: std.mem.Allocator, result: process.Result) !activation.Run {
+    const succeeded = result.term.success();
+    return .{ .succeeded = succeeded, .refusal = if (succeeded) null else try refusal(allocator, result), .stdout = result.stdout };
+}
+
 fn refusal(allocator: std.mem.Allocator, result: process.Result) !?start_report.Failure {
     for ([_][]const u8{ result.stdout, result.stderr }) |bytes| {
         var start: usize = 0;
@@ -558,12 +564,7 @@ const ActivationDriver = struct {
                     return;
                 };
                 self.checked = result;
-                facts.check = if (!result.term.success())
-                    (if (try refusal(self.private, result)) |failure| .{ .refused = failure } else .untyped)
-                else if (settings_handoff.accept(result.stdout)) |_|
-                    .{ .ok = settings_handoff.digest(result.stdout) }
-                else |_|
-                    .bad_frame;
+                facts.check = .of(try childRun(self.private, result));
             },
             .reobserve => facts.before_stop = if (client.observeHostForUpgrade(self.private, self.init.io, self.request.dir, null)) |value| reobserved: {
                 self.current = value;
@@ -591,9 +592,7 @@ const ActivationDriver = struct {
                 start_context.input = self.checked.?.stdout;
                 const started = try process.runIn(self.private, self.init.io, start_argv, null, 8192, .fromSeconds(300), start_context);
                 defer process.dispose(self.private, started);
-                facts.start = if (started.term.success())
-                    .started
-                else if (try refusal(self.private, started)) |failure| .{ .refused = failure } else .untyped;
+                facts.start = .of(try childRun(self.private, started));
             },
             .verify => {
                 Progress.send(self.progress, .verifying);
