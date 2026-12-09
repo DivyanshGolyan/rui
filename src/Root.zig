@@ -14,7 +14,7 @@ const Self = @This();
 const focus_place = @import("focus_place.zig");
 
 pub const list_width = 40;
-pub const split_at = 100;
+pub const split_at = app_input.split_at;
 const list_min_width = 24;
 const chat_min_width = 48;
 
@@ -136,7 +136,7 @@ pub const Link = struct {
     /// Whether the chat pane is the one the root shows as main at its current width.
     pub fn sessionMain(self: Link) bool {
         const shown = self.root();
-        return app_input.mainPane(shown.input, shown.session != null, shown.size.width >= split_at) == .session;
+        return app_input.mainPane(shown.input, shown.session != null, app_input.sideBySide(shown.size.width)) == .session;
     }
 
     pub fn listVisible(self: Link) bool {
@@ -166,7 +166,7 @@ const Layout = app_input.Layout;
 
 fn chooseLayout(self: *const Self) Layout {
     std.debug.assert(!self.input.signInOpen() or self.sign_in != null);
-    return app_input.layout(self.input, self.session != null, self.size.width >= split_at);
+    return app_input.layout(self.input, self.session != null, app_input.sideBySide(self.size.width));
 }
 
 fn closeMainPresentation(self: *Self) void {
@@ -254,7 +254,7 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
     const session_open = self.session != null;
     var frame = self.focus_frame;
     frame.markModal(if (self.focusOwner()) |owner| if (owner.modal) |modal| modal(owner.context) else frame.isModal() else false);
-    if (!self.input.settingsOpen()) return .{ .session_open = session_open, .wide = self.size.width >= split_at, .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
+    if (!self.input.settingsOpen()) return .{ .session_open = session_open, .wide = app_input.sideBySide(self.size.width), .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
     const page = &self.settings_page;
     return .{ .session_open = session_open, .settings = .{
         .reference_open = page.referenceShown(),
@@ -575,7 +575,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const signing = self.input.signInOpen();
     const covering = !self.input.onMain();
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
-    const wide = size.width >= split_at;
+    const wide = app_input.sideBySide(size.width);
     const layout = app_input.drawnLayout(self.input, self.session != null, wide);
     const pane = switch (layout.pane) {
         .overview => self.overview,
@@ -690,7 +690,7 @@ test "App root keeps the overview whole and places the list beside an open child
             const surface = try root.widget().draw(ctx);
             try std.testing.expectEqual(size, surface.size);
             const layout = surface.children[0].surface;
-            if (active and size.width >= split_at and size.height > 0) {
+            if (active and app_input.sideBySide(size.width) and size.height > 0) {
                 try std.testing.expectEqual(@as(usize, 3), layout.children.len);
                 try std.testing.expect(layout.children[0].surface.widget.eql(list.widget()));
                 try std.testing.expectEqual(vxfw.RelativePoint{ .row = 0, .col = 0 }, layout.children[0].origin);
@@ -700,7 +700,7 @@ test "App root keeps the overview whole and places the list beside an open child
                 try std.testing.expectEqual(vxfw.RelativePoint{ .row = 0, .col = 41 }, layout.children[2].origin);
                 try std.testing.expectEqual(size.width - 41, layout.children[2].surface.size.width);
                 try std.testing.expect(layout.children[2].surface.widget.eql(if (active) opened.widget() else whole.widget()));
-            } else if (!active or size.width < split_at) {
+            } else if (!active or !app_input.sideBySide(size.width)) {
                 try std.testing.expect(layout.widget.eql(if (active) opened.widget() else whole.widget()));
                 try std.testing.expectEqual(size.width, layout.size.width);
             }
