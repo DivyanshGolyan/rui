@@ -203,9 +203,9 @@ fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (key.matches(keymap.letter(.up), .{})) return .up;
     if (key.matches(keymap.letter(.down), .{})) return .down;
     if (key.matches(keymap.letter(.restart), .{})) return .restart;
-    for (self.connection_toolbar.targets) |target| {
-        if (target.index >= self.drawn.actions.len) continue;
-        const action = self.drawn.actions[target.index];
+    // A dimmed action's letter is still the page's: it does nothing now rather than leaving Settings to type into the
+    // chat, and editorAction reads the live selection, so a letter pressed before the next frame acts on what is selected.
+    for (self.drawn.actions) |action| {
         if (key.matches(action.shortcut(), .{})) return actionKey(action);
     }
     return null;
@@ -2119,4 +2119,11 @@ test "Connection draft Test settlement preserves the current form ticket" {
     try std.testing.expectEqual(@as(?u64, null), page.requests.check);
     try std.testing.expectEqualStrings("No model list to check. Enter a model ID manually.", draftCheckWords(.{ .observed = .unlisted }).?);
     try std.testing.expectEqualStrings("Model list request rejected (401 or 403).", draftCheckWords(.{ .observed = .{ .failed = .unauthorized } }).?);
+}
+
+test "a dimmed Connections action's letter stays with the page instead of closing Settings" {
+    var page: Self = .{ .shown = .{ .open = .connections } };
+    page.drawn.actions = &.{ .add, .edit, .remove };
+    // With no saved row selected Edit and Remove are dimmed, yet their letters are the page's, as Add's is.
+    for ([_]EditorAction{ .add, .edit, .remove }) |action| try std.testing.expect(page.takesKey(.{ .codepoint = action.shortcut(), .text = &.{} }));
 }
