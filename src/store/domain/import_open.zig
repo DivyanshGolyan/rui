@@ -3,7 +3,8 @@
 //! settlement resolves it; then each call's result resolves that call (import_result.zig). The
 //! commit that finishes the item counts it: the first after which none of its calls waits on a
 //! result, so the settlement when no call was kept, or else the result of its last call. The Session's unsealed import keeps the scheduler off the Operation and its
-//! calls between commits.
+//! calls between commits. The Operation keeps the item's ordinal in `model_call.import_ordinal`,
+//! which says both which item wrote it and that an import did.
 //!
 //! After a crash the importer re-sends the item at `next_ordinal` from its start, and each commit
 //! answers what already landed. Before the settlement commits, this opening answers the Operation
@@ -68,7 +69,7 @@ pub const OpenImported = struct {
             .operation_id = operation.get(),
             .attempt_ordinal = (found.unresolved_attempt orelse return error.CorruptStore).get(),
         } } };
-        const opened = try model_admission.queueImportedOpen(r, found, t.input.tool_set_id) orelse return .{ .done = .{ .refused = .nothing_to_answer } };
+        const opened = try model_admission.queueImportedOpen(r, found, t.input.tool_set_id, t.input.step.ordinal) orelse return .{ .done = .{ .refused = .nothing_to_answer } };
         if (found.open_turn == null) t.input.step.queueTurn(r, found.session, opened.binding.turn_id);
         t.binding = opened.binding;
         return .commit;

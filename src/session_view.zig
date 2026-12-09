@@ -1543,7 +1543,7 @@ test "turn and agent ending marks use their table tones" {
         "\x1b[39m▪\x1b[39m Agent 9f8e7d stopped\n", row_text.visible(out.buffered()));
 }
 
-test "an unreachable or retried-out ending shows the whole report stored with its turn, escaped" {
+test "an unreachable, retried-out or refused ending shows the whole report stored with its turn, escaped" {
     const Report = @import("failure_report.zig").Report;
     const Sink = struct {
         out: *std.Io.Writer,
@@ -1561,6 +1561,8 @@ test "an unreachable or retried-out ending shows the whole report stored with it
     combined.code.text.set("server_is_overloaded") catch unreachable;
     var cut: Report = .ofMessage("Try again la");
     cut.message.cut = true;
+    var refused: Report = .ofMessage("`input[3]` did not match any supported type");
+    refused.code.text.set("invalid_request_error") catch unreachable;
     // The chat's current connection (openai) never appears: the stored report names the connection that failed.
     try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &.ofMessage("codex: connection refused"), false);
     try workEnded(&sink, .failed, "provider_transport_permanent", null, &.ofMessage("certificate not trusted"), false);
@@ -1570,6 +1572,8 @@ test "an unreachable or retried-out ending shows the whole report stored with it
     try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &cut, false);
     try workEnded(&sink, .failed, "provider_quota", openai, &.ofMessage("ignored words"), false);
     try workEnded(&sink, .failed, "provider_transport_permanent", openai, &.ofMessage("bad\x1b[2Jtext"), false);
+    try workEnded(&sink, .failed, "provider_http_400", openai, &refused, false);
+    try workEnded(&sink, .failed, "provider_http_400", openai, &.empty, false);
     try std.testing.expectEqualStrings("× Retries ran out · codex: connection refused\n" ++
         "× Provider unreachable · certificate not trusted\n" ++
         "× Provider unreachable\n" ++
@@ -1577,7 +1581,9 @@ test "an unreachable or retried-out ending shows the whole report stored with it
         "× Retries ran out · server_is_overloaded: Try again later.\n" ++
         "× Retries ran out · Try again la…\n" ++
         "× Out of quota · Settings\n" ++
-        "× Provider unreachable · bad\\x1b[2Jtext\n", row_text.visible(out.buffered()));
+        "× Provider unreachable · bad\\x1b[2Jtext\n" ++
+        "× Provider refused the request · invalid_request_error: `input[3]` did not match any supported type\n" ++
+        "× Provider refused the request\n", row_text.visible(out.buffered()));
 }
 
 test "an ending's place is quiet and joined after its words" {
