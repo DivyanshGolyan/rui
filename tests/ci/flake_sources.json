@@ -246,10 +246,6 @@
     "screen_wait": 1,
     "unfenced_keys": 1
   },
-  "tests/integration/fresh_tool_profile_cases.py": {
-    "screen_wait": 2,
-    "unfenced_keys": 1
-  },
   "tests/integration/host_allocator_test.py": {
     "test_double": 1
   },

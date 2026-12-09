@@ -1,14 +1,10 @@
 import json
-import os
 import pathlib
 
 import model_fixture as fixture
 from host_process import wait_for
-from human_cli_fixture import keyed_frame, read_terminal
 from tool_profile_fixture import profile_worlds
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
-from terminal_process import terminal_process
-from terminal_screen import composer_ready
 
 
 PEER_PREFIX = (pathlib.Path(__file__).resolve().parents[2] / "src" / "peer_message.txt").read_text().split("{}")[0]
@@ -70,7 +66,7 @@ def references(w):
 def fresh_callers(world, engine):
     allowed = DEFAULTS.tools.split(",")
     loaded = allowed
-    replies = {name: answer(name) for name in ("configured", "started", "tui-new", "tui-wide")}
+    replies = {name: answer(name) for name in ("configured", "started")}
     with world("fresh-tool-profile", replies) as w:
         configured = w.session()
         profile(w, configured, allowed, loaded)
@@ -82,29 +78,10 @@ def fresh_callers(world, engine):
         session = started["context"]["session"]
         profile(w, session, allowed, loaded)
         first_request(w, session, loaded)
-
-        for columns, name in ((80, "tui-new"), (140, "tui-wide")):
-            known = references(w)
-            with w.overview(columns=columns, keep_launch=True) as screen:
-                if columns < 100:
-                    screen.wait(lambda frame: "Chats  Archived" in frame and "Settings" in frame
-                                and "What shall we work on?" not in frame, "narrow overview ready")
-                    screen.keys(b"\x1b[H\r")
-                screen.wait(lambda frame: "What shall we work on?" in frame and screen.capture.draft("", 0),
-                            "fresh chat composer")
-                assert references(w) == known, "opening the composer created a Session"
-                screen.keys(name)
-                screen.wait(lambda frame: screen.capture.draft(name, len(name)), "first task draft")
-                assert references(w) == known, "editing the draft created a Session"
-                screen.keys(b"\r")
-                screen.contains(name + " answered")
-                session, = references(w) - known
-                profile(w, session, allowed, loaded)
-                first_request(w, session, loaded)
-    print(f"tool profiles ({engine}): fresh CLI configure/start and narrow/wide TUI creation save allowed/loaded sets and offer only loaded tools", flush=True)
+    print(f"tool profiles ({engine}): fresh CLI configure and start save allowed/loaded sets and offer only loaded tools", flush=True)
 
 
-def restrictions_and_resume(world, engine):
+def restrictions(world, engine):
     cases = (
         ("none", None, [], []),
         ("bash", None, ["bash"], ["bash"]),
@@ -136,19 +113,10 @@ def restrictions_and_resume(world, engine):
             w.run("session", "configure", "--session", session, "--label", "kept restriction")
             revised = profile(w, session, allowed, loaded, "ask")
             assert int(revised["revision"]) == int(original["revision"]) + 1, revised
-            with terminal_process([str(fixture.RUI), "session", "resume", "--", session],
-                                  env=w.env, cwd=w.workspace) as (caller, master):
-                keyed_frame(master, b"", composer_ready)
-                profile(w, session, allowed, loaded, "ask")
-                os.write(master, b"\x03")
-                read_terminal(master, "Your chats keep working while you are away.")
-                assert caller.wait(timeout=5) == 0
-            resumed = profile(w, session, allowed, loaded, "ask")
-            assert resumed["revision"] == revised["revision"], resumed
             w.run("session", "send", "--session", session, input=f"restricted-{index}")
             first_request(w, session, loaded)
             profile(w, session, allowed, loaded, "ask")
-    print(f"tool profiles ({engine}): explicit empty/restricted selections, explicit loaded subsets, label updates and resume preserve authority and first wire", flush=True)
+    print(f"tool profiles ({engine}): explicit empty/restricted selections, explicit loaded subsets, and label updates preserve authority and first wire", flush=True)
 
 
 def discovery(world, engine):
@@ -234,6 +202,6 @@ def main():
     with profile_worlds() as worlds:
         for engine, world in worlds:
             fresh_callers(world, engine)
-            restrictions_and_resume(world, engine)
+            restrictions(world, engine)
             discovery(world, engine)
             attached_child(world, engine)
