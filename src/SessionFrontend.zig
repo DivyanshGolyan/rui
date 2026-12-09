@@ -3562,13 +3562,20 @@ fn toggleGroup(self: *Self, key: feed_window.Key) void {
     };
 }
 
+fn openFullNotice(full: error{ OpenRowsFull, OpenPartsFull }) []const u8 {
+    return switch (full) {
+        error.OpenRowsFull => "64 rows are open; close one to open another.",
+        error.OpenPartsFull => "64 parts are open; close one to open another.",
+    };
+}
+
 fn toggleTool(self: *Self, key: feed_window.Key) void {
     self.toggleRow(key, null, "Opening tool output…");
 }
 
 fn toggleRow(self: *Self, key: feed_window.Key, part: ?tool_fold.Side, opening: []const u8) void {
-    const shown = self.screen.feed.toggle(key, part) catch {
-        self.notice.update(.{ .post = Say.attention(if (part == null) "64 rows are open; close one to open another." else "64 parts are open; close one to open another.") });
+    const shown = self.screen.feed.toggle(key, part) catch |full| {
+        self.notice.update(.{ .post = Say.attention(openFullNotice(full)) });
         return;
     };
     _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = shown.open, .parts = shown.parts } }, .asked = self.pageAsked() } });
@@ -4049,9 +4056,12 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
             const index = shown orelse return;
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
-        } else |_| {}
+        } else |err| switch (err) {
+            error.OpenRowsFull, error.OpenPartsFull => |full| return self.notice.update(.{ .post = Say.attention(openFullNotice(full)) }),
+            error.WindowFull => {},
+        }
         const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
-        if (trim.drop_front == 0 and trim.drop_back == 0) {
+        if (trim.dropsNothing()) {
             self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
             break;
         }
@@ -4066,7 +4076,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
         if (inserted) |_| return true else |_| {}
         var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (backward) trim.drop_front = 0 else trim.drop_back = 0;
-        if (trim.drop_front == 0 and trim.drop_back == 0) {
+        if (trim.dropsNothing()) {
             if (backward or window.count == 0 or !self.screen.anchor.following()) return false;
             trim.drop_front = 1;
         }
@@ -4160,7 +4170,7 @@ test "a landed reveal selects its row and opens a closed tool row or a collapsed
             .{ .key = 50, .text = "plain answer\n" },
             .{ .key = 70, .text = peer_summary, .target = peer_long },
         }, true, true);
-        if (case.open_before) held.screen.feed.tools.setOpen(.{ .position = case.landed.? }, true);
+        if (case.open_before) try held.screen.feed.tools.setOpen(.{ .position = case.landed.? }, true);
         const before = held.self.app_content.selectedSpot();
         held.self.landOn(if (case.landed) |at| .{ .position = at } else null, case.near);
         if (case.landed) |at| {
@@ -9485,7 +9495,7 @@ test "SessionFrontend feed reload keeps a message opened in place open and repla
     _ = try held.draw();
     held.self.openCollapsed(target);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 40 }, .open = true } }, held.self.asks.queued.ready.target);
-    held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
+    try held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
     try fixture.page(.fill_above, &.{.{ .key = 40, .text = summary, .target = target }}, true, false);
@@ -9839,7 +9849,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expect(!window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     var position: u64 = 100;
-    while (!window.tools.openFull()) : (position += 1) window.tools.setOpen(.{ .position = position }, true);
+    while (!window.tools.openFull()) : (position += 1) try window.tools.setOpen(.{ .position = position }, true);
     try Step.enter(held, key);
     try std.testing.expect(self.asks.queued == .none);
     try std.testing.expect(!window.tools.isOpen(key));
