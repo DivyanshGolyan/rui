@@ -125,10 +125,11 @@ def main():
         assert begun == {"import_id": import_id, "next_ordinal": "0", "sealed": False}, begun
         assert begin(socket_path, store, session)[1] == begun, "a repeated begin answers the same import"
 
-        # What this Host does not read or land yet is refused by name, and nothing lands.
+        # What this Host does not read or cannot land is refused by name, and nothing lands.
         assert refusal(begin(socket_path, store, session, transcript_version="2")) == "unsupported_transcript_version"
         assert refusal(begin(socket_path, store, session, source={**SOURCE, "system": ""})) == "invalid_source"
-        assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"head","first_kept":0}')) == "head_unsupported"
+        # A head summarises input, so one with nothing before it has nothing to summarise.
+        assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"head","first_kept":0}')) == "head_before_input"
         assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"user"')) == "malformed"
         assert refusal(land(socket_path, store, session, import_id, 0,
                             '{"kind":"user","parts":[{"kind":"image","media_type":"image/gif","data":"R0lG"}]}')) == "unsupported_image"

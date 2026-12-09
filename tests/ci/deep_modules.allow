@@ -80,7 +80,6 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
-shell-decision FeedView.mouse
 shell-decision HostLifecycle.ActivationDriver.perform
 shell-decision HostLifecycle.observe
 shell-decision HostLifecycle.proveDraftCheckContext
@@ -91,7 +90,6 @@ shell-decision Installation.extract
 shell-decision Installation.publishWithCleanup
 shell-decision ModelLists.publishGeneration
 shell-decision Overview.appEvent
-shell-decision Overview.appSessionLeft
 shell-decision Overview.deliver
 shell-decision Overview.drawPart
 shell-decision Overview.finishApp
@@ -102,7 +100,6 @@ shell-decision Overview.pumpSearch
 shell-decision Overview.sweepImages
 shell-decision SessionFrontend.applyReader
 shell-decision SessionFrontend.freeze
-shell-decision SessionFrontend.perform
 shell-decision SessionFrontend.serviceSkills
 shell-decision SessionFrontend.settle
 shell-decision SessionFrontend.settleReader
@@ -110,7 +107,6 @@ shell-decision SessionFrontend.showStaged
 shell-decision SessionFrontend.update
 shell-decision SignIn.activateDrawnWithFault
 shell-decision SignIn.event
-shell-decision SignIn.freeze
 shell-decision SignIn.settle
 shell-decision TestObservation.init
 shell-decision UpgradeJob.writeReport

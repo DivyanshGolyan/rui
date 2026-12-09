@@ -2159,4 +2159,13 @@ pub const steps = [_]Step{
             "ALTER TABLE model_call ADD COLUMN import_ordinal BIGINT AFTER updated_at",
         },
     },
+    .{
+        // The index an imported head's floor read takes to the Operation one import item wrote (#2081).
+        .sqlite = &.{
+            "CREATE INDEX model_call_import_ordinal ON model_call(session_ref,import_ordinal)",
+        },
+        .mysql = &.{
+            "CREATE INDEX model_call_import_ordinal ON model_call(session_ref,import_ordinal)",
+        },
+    },
 };

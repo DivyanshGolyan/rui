@@ -180,18 +180,6 @@ export function readConversation(storage: PiStorage, conversationId: number, opt
 }
 
 /**
- * `item` as the Host can land it today, or undefined when nothing of it has a door. The hub says
- * more than the Store holds: `src/server_import.zig` refuses a context `head`
- * (`head_unsupported`), which is counted under its own name. The reader still yields it, so a Host
- * that grows a door needs no new reader.
- */
-export function landable(item: TranscriptItem, skipped: PiSkipped): TranscriptItem | undefined {
-	if (item.kind !== "head") return item;
-	skipped.head += 1;
-	return undefined;
-}
-
-/**
  * Imports one conversation into its Session and seals it. Undefined when `storage` holds no such
  * conversation, which is the answer a lazy open gives for an unknown id.
  *
@@ -219,20 +207,13 @@ export async function importConversation(
 	const imported = await host.importHistory({
 		session: session.id,
 		source: sourceOf(namespace, conversationId, options.version ?? piDurableVersion()),
-		items: landableItems(read.items, read.skipped),
+		items: read.items,
 		...(signal === undefined ? {} : { signal }),
 	});
 	return {
 		conversationId, namespace, session: session.id, importId: imported.importId, sealed: imported.sealed,
 		sent: imported.sent, landed: imported.landed, droppedReasoning: imported.droppedReasoning, skipped: read.skipped,
 	};
-}
-
-async function* landableItems(items: AsyncIterable<TranscriptItem>, skipped: PiSkipped): AsyncGenerator<TranscriptItem> {
-	for await (const item of items) {
-		const landed = landable(item, skipped);
-		if (landed !== undefined) yield landed;
-	}
 }
 
 /**

@@ -135,6 +135,8 @@ pub const Facts = struct {
     has_effort: bool = false,
     saving: bool = false,
     draft_empty: bool = true,
+    /// The draft holds text; an image alone is not typing, so Tab beside a drawn row moves focus.
+    text_typed: bool = false,
     /// The draft shows a sent message that no edit has changed yet.
     recalled: bool = false,
     /// The slash menu is open, so Up and Down move it.
@@ -325,7 +327,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
     }
-    if (input.key == .intent and input.key.intent == .next and !input.pasted and state.focus.field == .input and (slash_menu.Tab{ .row = facts.shown_row, .typed = !facts.draft_empty, .asking = state.consent != null }).takes()) return .take_row;
+    if (input.key == .intent and input.key.intent == .next and !input.pasted and state.focus.field == .input and (slash_menu.Tab{ .row = facts.shown_row, .typed = facts.text_typed, .asking = state.consent != null }).takes()) return .take_row;
     const tab_reverse: ?bool = if (input.key == .intent) switch (input.key.intent) {
         .next => false,
         .previous => true,
@@ -498,6 +500,7 @@ test "Up, Down and Escape are decided once for every route: browse, keep their m
 
         const facts: Facts = .{
             .draft_empty = cell.draft == .empty,
+            .text_typed = cell.draft != .empty,
             .recalled = cell.draft == .recalled,
             .browsing = cell.draft == .recalled or cell.draft == .stashed,
             .menu_open = cell.overlay == .menu,
@@ -674,6 +677,7 @@ test "every key Root hands the Session means one thing in each Session state" {
                 },
                 .has_effort = true,
                 .draft_empty = setup != .shown_row,
+                .text_typed = setup == .shown_row,
                 .caret_at_start = setup != .shown_row,
                 .host_startable = setup == .host_held,
                 .shown_row = setup == .shown_row,
@@ -829,6 +833,7 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         try std.testing.expectEqualDeep(case.expected, step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (case.consent != null) &consent else null }, .{
             .info_open = case.info,
             .draft_empty = case.empty,
+            .text_typed = !case.empty,
             .choice = case.choice,
             .has_effort = true,
             .shown_row = true,
@@ -971,5 +976,15 @@ test "while the feed's items have the keys, arrows and Enter act on them, Escape
             .edits => try std.testing.expect(take == .edit),
         }
         try std.testing.expectEqual(case.after, focus.field);
+    }
+}
+
+test "Tab takes a drawn row only over typed text, and an image alone in the draft leaves Tab to move focus" {
+    for ([_]bool{ false, true }) |text| {
+        var focus_owner: @import("app_input.zig").State = .{ .field = .input };
+        var footer_state: session_chrome.Footer = .{};
+        const facts: Facts = .{ .draft_empty = false, .text_typed = text, .shown_row = true, .has_effort = true };
+        const take = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = null }, facts, namedKey(.next, null));
+        try std.testing.expectEqual(text, take == .take_row);
     }
 }
