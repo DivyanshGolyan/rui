@@ -379,85 +379,19 @@ fn read(
         .assistant_response => .assistant_response,
         .compaction => .compaction,
     });
-    var position: usize = if (std.mem.startsWith(u8, capture, "\xef\xbb\xbf")) 3 else 0;
-    var lines: u8 = 0;
-    var first_line: []const u8 = "";
-    var staged_start: u64 = 0;
-    var raw_start: u64 = 0;
-    var whole_start: u64 = 0;
-    const limit = events.len;
-    while (position < capture.len) {
-        rejection.* = .{ .byte_offset = position };
-        const line_start = position;
-        const line_end = lineEnd(capture, position);
-        position = line_end;
-        if (position < capture.len) {
-            position += 1;
-            if (capture[line_end] == '\r' and position < capture.len and capture[position] == '\n') position += 1;
-        }
-        const line = capture[line_start..line_end];
-        if (line.len == 0) {
-            if (lines == 0) continue;
-            var normalized: codec_abi.Normalized = .{};
-            if (lines == 1) {
-                if (first_line.len == 0) return error.EmptySseData;
-                codecs.normalize(stream, &storage.scratch, first_line, &normalized);
-                if (whole_start == event_data.length and normalized.whole and !normalized.discard and wholeVerbatim(&normalized, first_line.len)) {
-                    if (event_data.length + first_line.len > limit) return error.EventDataScratchExhausted;
-                    try event_data.charge(first_line.len);
-                    switch (try grammar.event(stream, &storage.scratch, first_line, whole_start, raw_start)) {
-                        .referenced => try event_data.writeCharged("", first_line),
-                        .unreferenced => event_data.uncharge(first_line.len),
-                    }
-                    whole_start = event_data.length;
-                    lines = 0;
-                    continue;
-                }
-                if (normalized.discard) try event_data.truncate(whole_start);
-                try appendFragments(event_data, limit, first_line, &normalized);
-            } else {
-                const staged = events[@intCast(staged_start)..@intCast(event_data.length)];
-                codecs.normalize(stream, &storage.scratch, staged, &normalized);
-                if (normalized.discard) {
-                    if (wholeVerbatim(&normalized, staged.len)) {
-                        try event_data.shiftDown(whole_start, staged_start);
-                    } else {
-                        if (copiesStaged(&normalized)) return error.UnsupportedNormalizedLayout;
-                        try event_data.truncate(whole_start);
-                        try appendFragments(event_data, limit, staged, &normalized);
-                    }
-                } else if (!wholeVerbatim(&normalized, staged.len)) {
-                    if (whole_start != staged_start) return error.UnsupportedNormalizedLayout;
-                    whole_start = event_data.length;
-                    try appendFragments(event_data, limit, staged, &normalized);
-                }
-            }
-            if (normalized.whole) {
-                _ = try grammar.event(stream, &storage.scratch, events[@intCast(whole_start)..@intCast(event_data.length)], whole_start, raw_start);
-                whole_start = event_data.length;
-            }
-            lines = 0;
-            continue;
-        }
-        if (std.mem.eql(u8, line, "data") or std.mem.startsWith(u8, line, "data:")) {
-            var skip: usize = @min(line.len, "data:".len);
-            if (line.len > skip and line[skip] == ' ') skip += 1;
-            if (lines == 0) {
-                first_line = line[skip..];
-                raw_start = line_start + skip;
-            } else {
-                if (lines == 1) {
-                    staged_start = event_data.length;
-                    if (first_line.len != 0) try event_data.append(false, first_line);
-                }
-                try event_data.append(true, line[skip..]);
-            }
-            lines = @min(lines + 1, 2);
+    var sse: SseEvents = .{ .scratch = &storage.scratch, .stream = stream, .grammar = grammar, .event_data = event_data, .events = events };
+    var lines: SseLines = .init(capture);
+    while (lines.next()) |line| {
+        rejection.* = .{ .byte_offset = line.start };
+        switch (line.kind) {
+            .blank => try sse.end(),
+            .data => |data| try sse.data(data.payload, data.start),
+            .other => {},
         }
     }
-    if (lines != 0) return error.IncompleteSseEvent;
+    if (sse.lines != 0) return error.IncompleteSseEvent;
     if (codecs.finish(stream)) |reason| return reasonError(reason);
-    if (whole_start != event_data.length) return error.IncompleteSseEvent;
+    if (sse.whole_start != event_data.length) return error.IncompleteSseEvent;
     try event_data.seal();
     validated.source_length = event_data.length;
     validated.item_count = grammar.item_count;
@@ -466,6 +400,154 @@ fn read(
     validated.answer_length = grammar.answer.length;
     validated.answer_digest = grammar.answer.digest;
 }
+
+/// The lines of a captured server-sent event stream: a blank line ends an event, a `data` field carries part of
+/// it, and every other field is ignored. A leading byte order mark is skipped; lines end at CR, LF or CRLF.
+const SseLines = struct {
+    bytes: []const u8,
+    position: usize,
+
+    const Line = struct { start: usize, kind: Kind };
+    const Kind = union(enum) {
+        blank,
+        /// The field's value, one leading space dropped, and where it starts in the capture.
+        data: struct { payload: []const u8, start: u64 },
+        other,
+    };
+
+    fn init(bytes: []const u8) SseLines {
+        return .{ .bytes = bytes, .position = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) 3 else 0 };
+    }
+
+    fn next(self: *SseLines) ?Line {
+        if (self.position >= self.bytes.len) return null;
+        const start = self.position;
+        const end = lineEnd(self.bytes, start);
+        self.position = end;
+        if (self.position < self.bytes.len) {
+            self.position += 1;
+            if (self.bytes[end] == '\r' and self.position < self.bytes.len and self.bytes[self.position] == '\n') self.position += 1;
+        }
+        const line = self.bytes[start..end];
+        if (line.len == 0) return .{ .start = start, .kind = .blank };
+        if (!std.mem.eql(u8, line, "data") and !std.mem.startsWith(u8, line, "data:")) return .{ .start = start, .kind = .other };
+        var skip: usize = @min(line.len, "data:".len);
+        if (line.len > skip and line[skip] == ' ') skip += 1;
+        return .{ .start = start, .kind = .{ .data = .{ .payload = line[skip..], .start = start + skip } } };
+    }
+};
+
+test "server-sent event lines: a byte order mark, every line ending, data with and without its space, other fields" {
+    const Want = union(enum) { blank, data: []const u8, other };
+    const Case = struct { bytes: []const u8, want: []const Want };
+    const cases = [_]Case{
+        .{ .bytes = "", .want = &.{} },
+        .{ .bytes = "\xef\xbb\xbfdata: a\n\n", .want = &.{ .{ .data = "a" }, .blank } },
+        .{ .bytes = "data:a\r\ndata:  b\r\rdata\n", .want = &.{ .{ .data = "a" }, .{ .data = " b" }, .blank, .{ .data = "" } } },
+        .{ .bytes = "event: x\ndatum: y\n: comment\ndata", .want = &.{ .other, .other, .other, .{ .data = "" } } },
+        .{ .bytes = "\r\n\n", .want = &.{ .blank, .blank } },
+    };
+    for (cases) |case| {
+        var lines: SseLines = .init(case.bytes);
+        for (case.want) |want| {
+            const line = lines.next().?;
+            switch (want) {
+                .blank => try std.testing.expect(line.kind == .blank),
+                .other => try std.testing.expect(line.kind == .other),
+                .data => |payload| {
+                    try std.testing.expectEqualStrings(payload, line.kind.data.payload);
+                    try std.testing.expectEqualStrings(payload, case.bytes[@intCast(line.kind.data.start)..][0..payload.len]);
+                },
+            }
+        }
+        try std.testing.expect(lines.next() == null);
+    }
+}
+
+/// Assembles each event's data lines in the event data file and hands whole events to the grammar. A one-line event
+/// is kept as it lies in the capture when it is already whole; a longer one is staged, then normalized in place.
+const SseEvents = struct {
+    scratch: *codecs.InterpretScratch,
+    stream: *codecs.Stream,
+    grammar: *Grammar,
+    event_data: *EventData,
+    events: []const u8,
+    lines: u8 = 0,
+    first_line: []const u8 = "",
+    staged_start: u64 = 0,
+    raw_start: u64 = 0,
+    whole_start: u64 = 0,
+
+    fn data(self: *SseEvents, payload: []const u8, start: u64) !void {
+        if (self.lines == 0) {
+            self.first_line = payload;
+            self.raw_start = start;
+        } else {
+            if (self.lines == 1) {
+                self.staged_start = self.event_data.length;
+                if (self.first_line.len != 0) try self.event_data.append(false, self.first_line);
+            }
+            try self.event_data.append(true, payload);
+        }
+        self.lines = @min(self.lines + 1, 2);
+    }
+
+    /// A blank line ends the event, if any data came.
+    fn end(self: *SseEvents) !void {
+        if (self.lines == 0) return;
+        var normalized: codec_abi.Normalized = .{};
+        if (self.lines == 1) {
+            if (try self.single(&normalized)) return;
+        } else try self.staged(&normalized);
+        if (normalized.whole) {
+            _ = try self.grammar.event(self.stream, self.scratch, self.events[@intCast(self.whole_start)..@intCast(self.event_data.length)], self.whole_start, self.raw_start);
+            self.whole_start = self.event_data.length;
+        }
+        self.lines = 0;
+    }
+
+    /// A one-line event. Returns true when the line was whole as it stands and the grammar has taken it.
+    fn single(self: *SseEvents, normalized: *codec_abi.Normalized) !bool {
+        if (self.first_line.len == 0) return error.EmptySseData;
+        codecs.normalize(self.stream, self.scratch, self.first_line, normalized);
+        if (self.whole_start == self.event_data.length and normalized.whole and !normalized.discard and wholeVerbatim(normalized, self.first_line.len)) {
+            try self.verbatim();
+            return true;
+        }
+        if (normalized.discard) try self.event_data.truncate(self.whole_start);
+        try appendFragments(self.event_data, self.events.len, self.first_line, normalized);
+        return false;
+    }
+
+    /// A whole one-line event goes to the grammar from the capture; its bytes are kept only if the grammar refers to them.
+    fn verbatim(self: *SseEvents) !void {
+        const line = self.first_line;
+        if (self.event_data.length + line.len > self.events.len) return error.EventDataScratchExhausted;
+        try self.event_data.charge(line.len);
+        switch (try self.grammar.event(self.stream, self.scratch, line, self.whole_start, self.raw_start)) {
+            .referenced => try self.event_data.writeCharged("", line),
+            .unreferenced => self.event_data.uncharge(line.len),
+        }
+        self.whole_start = self.event_data.length;
+        self.lines = 0;
+    }
+
+    /// A multi-line event, staged after the whole events so far, normalized in place.
+    fn staged(self: *SseEvents, normalized: *codec_abi.Normalized) !void {
+        const staged_bytes = self.events[@intCast(self.staged_start)..@intCast(self.event_data.length)];
+        codecs.normalize(self.stream, self.scratch, staged_bytes, normalized);
+        if (normalized.discard) {
+            if (wholeVerbatim(normalized, staged_bytes.len)) return self.event_data.shiftDown(self.whole_start, self.staged_start);
+            if (copiesStaged(normalized)) return error.UnsupportedNormalizedLayout;
+            try self.event_data.truncate(self.whole_start);
+            return appendFragments(self.event_data, self.events.len, staged_bytes, normalized);
+        }
+        if (wholeVerbatim(normalized, staged_bytes.len)) return;
+        if (self.whole_start != self.staged_start) return error.UnsupportedNormalizedLayout;
+        self.whole_start = self.event_data.length;
+        try appendFragments(self.event_data, self.events.len, staged_bytes, normalized);
+    }
+};
 
 /// The index of the first CR or LF at or after `start`, or `bytes.len`.
 fn lineEnd(bytes: []const u8, start: usize) usize {
