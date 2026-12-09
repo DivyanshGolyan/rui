@@ -1904,10 +1904,18 @@ const ItemShape = struct {
     }
 };
 
+test "a web search takes at most the hosted target cap" {
+    var shape: ItemShape = .{ .item = .{ .tag = .item, .kind = .web_search_call, .start = 0, .length = 0 }, .text_length = 0, .part_count = 0 };
+    const target: OutputMetadataRecord = .{ .tag = .target, .kind = .web_search_call, .start = 0, .length = 0 };
+    try std.testing.expectEqual(ItemShape.Import.none, try shape.accept(.{ .tag = .action, .kind = .web_search_call, .start = 0, .length = 0 }, 0));
+    for (0..codec_abi.max_hosted_targets) |_| try std.testing.expectEqual(ItemShape.Import.target, try shape.accept(target, 0));
+    try std.testing.expectError(error.CorruptOutputMetadata, shape.accept(target, 0));
+}
+
 test "an output item's records arrive in its shape: parts close with their bags, then the item bag, then a message's text" {
     const R = OutputMetadataRecord;
     const Step = struct { record: R, import: ?ItemShape.Import };
-    const Case = struct { kind: output_format.OutputItemKind, steps: []const Step, finished: bool };
+    const Case = struct { kind: output_format.OutputItemKind, steps: []const Step, finished: bool, text_length: u64 = 0, part_count: u64 = 0 };
     const part = struct {
         fn of(kind: output_format.OutputItemKind, part_kind: output_format.PartKind, length: u64) R {
             return .{ .tag = .part, .kind = kind, .start = 0, .length = 0, .part_kind = part_kind, .decoded_length = length };
@@ -1990,10 +1998,25 @@ test "an output item's records arrive in its shape: parts close with their bags,
         .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = part.tagged(.reasoning, .usage), .import = null }} },
         // Every record must name the item's own kind and ordinal.
         .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = part.bag(.message, .item), .import = null }} },
+        .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = .{ .tag = .extras, .kind = .reasoning, .ordinal = 1, .start = 0, .length = 0 }, .import = null }} },
+        // Resumed after a pause: the text counted before it carries on, and part ordinals continue from the saved count.
+        .{ .kind = .message, .finished = true, .text_length = 4, .part_count = 2, .steps = &.{
+            .{ .record = part.of(.message, .output_text, 3), .import = .none },
+            .{ .record = part.bag(.message, .part), .import = .part_bag },
+            .{ .record = part.bag(.message, .item), .import = .item_bag },
+            .{ .record = part.text(7), .import = .message_text },
+        } },
+        .{ .kind = .message, .finished = false, .text_length = 4, .steps = &.{
+            .{ .record = part.of(.message, .output_text, 3), .import = .none },
+            .{ .record = part.bag(.message, .part), .import = .part_bag },
+            .{ .record = part.bag(.message, .item), .import = .item_bag },
+            .{ .record = part.text(3), .import = null },
+        } },
     };
     for (cases, 0..) |case, number| {
         errdefer std.debug.print("case {d}\n", .{number});
-        var shape: ItemShape = .{ .item = .{ .tag = .item, .kind = case.kind, .start = 0, .length = 0 }, .text_length = 0, .part_count = 0 };
+        var shape: ItemShape = .{ .item = .{ .tag = .item, .kind = case.kind, .start = 0, .length = 0 }, .text_length = case.text_length, .part_count = case.part_count };
+        var next_part = case.part_count;
         var refused = false;
         for (case.steps, 0..) |step, id| {
             const want = step.import orelse {
@@ -2006,6 +2029,11 @@ test "an output item's records arrive in its shape: parts close with their bags,
             if (import != .none) {
                 const closed = shape.took(import, id + 100);
                 try std.testing.expectEqual(import == .part_bag, closed != null);
+                if (closed) |row| {
+                    try std.testing.expectEqual(next_part, row.ordinal);
+                    try std.testing.expectEqual(@as(u64, id + 100), row.extras);
+                    next_part += 1;
+                }
             }
         }
         if (refused) continue;
