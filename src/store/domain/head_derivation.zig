@@ -1,0 +1,53 @@
+const std = @import("std");
+const rsql = @import("../rsql.zig");
+const store_core = @import("../Store.zig");
+const transition = @import("../transition.zig");
+const change_ring = @import("../../change_ring.zig");
+const session_head = @import("../../session_head.zig");
+
+const per_access = change_ring.Touched.max;
+
+const unchecked = rsql.Read(.{
+    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s WHERE s.session_ref>?1 AND (s.head IS NULL OR s.head<>?2 OR " ++
+        "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_code IS NULL)) ORDER BY s.session_ref LIMIT " ++
+        std.fmt.comptimePrint("{d}", .{per_access}),
+    .Args = struct { after: []const u8, idle: rsql.Bytes },
+    .Row = struct { session: rsql.SessionHead },
+    .cardinality = .each,
+});
+
+pub const CheckHeads = struct {
+    pub const rounds = transition.rounds(.{ .unchecked = .{.always} });
+    pub const round_budget = 2;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = .unchecked;
+    pub const Input = struct { after: []const u8 };
+    pub const Result = ?change_ring.Id;
+    pub const Ordinary = store_core.Ordinary.none;
+    pub const Guards = error{};
+    pub const Declined = error{};
+
+    input: Input,
+    sessions: [per_access]rsql.SessionHead = undefined,
+    count: usize = 0,
+
+    pub fn step(t: *CheckHeads, r: *transition.Round(CheckHeads), ran: ?rounds.At) !transition.Next(CheckHeads) {
+        if (ran == null) {
+            r.readEach(unchecked, .{ .after = t.input.after, .idle = .{ .bytes = &session_head.encoding.idle_bytes } }, per_access, t);
+            return .{ .round = .unchecked };
+        }
+        if (t.count == 0) return .{ .done = null };
+        for (t.sessions[0..t.count]) |session| (try r.positions(session)).check();
+        return .commit;
+    }
+
+    pub fn visit(t: *CheckHeads, row: *const unchecked.Row) bool {
+        t.sessions[t.count] = row.session;
+        t.count += 1;
+        return true;
+    }
+
+    pub fn committed(t: *const CheckHeads) Result {
+        return if (t.count == per_access) t.sessions[t.count - 1].ref else null;
+    }
+};

@@ -117,12 +117,14 @@ pub const Claim = union(enum) {
     underived,
     folded: Folded,
     forgotten,
+    derived: Head,
+    checking: Head,
 
     pub const Folded = struct { stored: Head, state: Head };
 
-    pub const Change = union(enum) { stated: Event, forget };
+    pub const Change = union(enum) { stated: Event, forget, check, derived: Head };
 
-    pub const Write = union(enum) { keep, set: Head, forget };
+    pub const Write = union(enum) { keep, set: Head, derive };
 
     pub fn of(read: bool, stored: ?Head) Claim {
         if (!read) return .unread;
@@ -132,20 +134,39 @@ pub const Claim = union(enum) {
 
     pub fn after(claim: Claim, change: Change) Claim {
         return switch (change) {
+            .derived => |head| switch (claim) {
+                .checking => |stored| .{ .folded = .{ .stored = stored, .state = head } },
+                else => .{ .derived = head },
+            },
+            .check => switch (claim) {
+                .folded => |folded| .{ .checking = folded.stored },
+                else => claim,
+            },
             .forget => if (claim == .underived) .underived else .forgotten,
             .stated => |event| switch (claim) {
                 .unread => .unread_moved,
                 .folded => |folded| .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } },
-                .unread_moved, .underived, .forgotten => claim,
+                .derived => |head| .{ .derived = transition(head, event) },
+                .unread_moved, .underived, .forgotten, .checking => claim,
             },
         };
     }
 
+    pub fn unfolded(claims: []const Claim, places: []usize) usize {
+        var count: usize = 0;
+        for (claims, 0..) |claim, at| if (claim.write() == .derive) {
+            places[count] = at;
+            count += 1;
+        };
+        return count;
+    }
+
     pub fn write(claim: Claim) Write {
         return switch (claim) {
-            .unread, .underived => .keep,
-            .unread_moved, .forgotten => .forget,
+            .unread => .keep,
+            .unread_moved, .underived, .forgotten, .checking => .derive,
             .folded => |folded| if (std.meta.eql(folded.state, folded.stored)) .keep else .{ .set = folded.state },
+            .derived => |head| .{ .set = head },
         };
     }
 };
@@ -355,21 +376,42 @@ test "a stop that selects the open Turn marks it selected" {
     try std.testing.expect(transition(openHead(), .{ .turn_selected = .{ .turn = 5 } }).turn.?.facts.selected);
 }
 
-test "a claim folds what its writes state into the head it read, and forgets a head it cannot fold" {
+test "a claim folds what its writes state into the head it read, and derives a head it cannot fold" {
     const opened = openHead();
     const stated: Claim.Change = .{ .stated = .turn_closed };
+    const derived: Claim.Change = .{ .derived = opened };
     const Case = struct { claim: Claim, changes: []const Claim.Change, write: Claim.Write };
     const cases = [_]Case{
         .{ .claim = .of(false, null), .changes = &.{}, .write = .keep },
-        .{ .claim = .of(false, null), .changes = &.{stated}, .write = .forget },
-        .{ .claim = .of(true, null), .changes = &.{ stated, .forget }, .write = .keep },
+        .{ .claim = .of(false, null), .changes = &.{stated}, .write = .derive },
+        .{ .claim = .of(true, null), .changes = &.{}, .write = .derive },
+        .{ .claim = .of(true, null), .changes = &.{ stated, .forget }, .write = .derive },
         .{ .claim = .of(true, opened), .changes = &.{}, .write = .keep },
         .{ .claim = .of(true, opened), .changes = &.{stated}, .write = .{ .set = .idle } },
         .{ .claim = .of(true, opened), .changes = &.{ stated, .{ .stated = .{ .turn_selected = .{ .turn = 7 } } } }, .write = .{ .set = .idle } },
         .{ .claim = .of(true, .idle), .changes = &.{.{ .stated = .turn_closed }}, .write = .keep },
-        .{ .claim = .of(true, opened), .changes = &.{.forget}, .write = .forget },
-        .{ .claim = .of(false, null), .changes = &.{ .forget, stated }, .write = .forget },
+        .{ .claim = .of(true, opened), .changes = &.{.forget}, .write = .derive },
+        .{ .claim = .of(false, null), .changes = &.{ .forget, stated }, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{ .forget, derived }, .write = .{ .set = opened } },
+        .{ .claim = .of(true, null), .changes = &.{ derived, stated }, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, opened), .changes = &.{.check}, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{ .check, stated, derived }, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{ .check, .{ .derived = .idle } }, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, null), .changes = &.{.check}, .write = .derive },
     };
+    var claims: [cases.len]Claim = undefined;
+    for (cases, &claims) |case, *claim| {
+        claim.* = case.claim;
+        for (case.changes) |change| claim.* = claim.after(change);
+    }
+    var places: [cases.len]usize = undefined;
+    const unfolded = Claim.unfolded(&claims, &places);
+    var expected: usize = 0;
+    for (cases, 0..) |case, at| if (case.write == .derive) {
+        try std.testing.expectEqual(at, places[expected]);
+        expected += 1;
+    };
+    try std.testing.expectEqual(expected, unfolded);
     for (cases) |case| {
         var claim = case.claim;
         for (case.changes) |change| claim = claim.after(change);

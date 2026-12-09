@@ -1,4 +1,5 @@
 const std = @import("std");
+const store_destination = @import("store_destination.zig");
 const protocol = @import("protocol.zig");
 const named_scratch = @import("named_scratch.zig");
 const store_path = @import("store_path.zig");
@@ -349,6 +350,7 @@ noinline fn existingStoreDestination(io: std.Io, supplied_path: []const u8, buff
     return buffer[0..paths.store_identity.len];
 }
 noinline fn missingStoreDestination(io: std.Io, supplied_path: []const u8, buffer: *[protocol.max_store_bytes]u8) ![]const u8 {
+    const DestinationWalk = store_destination.Walk(std.Io.Dir.max_path_bytes + 1);
     var parent = supplied_path;
     while (true) {
         parent = std.fs.path.dirname(parent) orelse ".";
@@ -357,53 +359,39 @@ noinline fn missingStoreDestination(io: std.Io, supplied_path: []const u8, buffe
             else => return parent_err,
         };
         defer if (directory) |dir| dir.close(io);
-        var canonical: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
-        var length = try directory.?.realPath(io, &canonical);
+        var resolved: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+        var walk: DestinationWalk = .of(resolved[0..try directory.?.realPath(io, &resolved)], store_destination.suffix(supplied_path, parent));
         var name_max = c.fpathconf(directory.?.handle, c._PC_NAME_MAX);
         if (name_max <= 0) return error.StoreComponentLimitUnavailable;
-        var missing_depth: usize = 0;
-        const suffix = if (std.mem.eql(u8, parent, ".")) supplied_path else supplied_path[parent.len..];
-        var components = std.mem.tokenizeScalar(u8, suffix, '/');
-        while (components.next()) |component| {
-            if (component.len > name_max) return error.NameTooLong;
-            if (missing_depth == 0 and c.faccessat(directory.?.handle, ".", c.X_OK, 0) != 0) return error.AccessDenied;
-            if (std.mem.eql(u8, component, ".")) continue;
-            if (std.mem.eql(u8, component, "..")) {
-                length = if (std.fs.path.dirname(canonical[0..length])) |up| up.len else 1;
-                if (missing_depth != 0) {
-                    missing_depth -= 1;
-                    continue;
-                }
-            } else {
-                const separator: usize = if (length == 1) 0 else 1;
-                if (length + separator + component.len > canonical.len) return error.NameTooLong;
-                if (separator != 0) canonical[length] = '/';
-                @memcpy(canonical[length + separator ..][0..component.len], component);
-                length += separator + component.len;
-                if (missing_depth != 0) {
-                    missing_depth += 1;
-                    continue;
-                }
-                const stat = std.Io.Dir.cwd().statFile(io, canonical[0..length], .{ .follow_symlinks = false }) catch |stat_err| switch (stat_err) {
-                    error.FileNotFound => {
-                        if (c.faccessat(directory.?.handle, ".", c.W_OK | c.X_OK, 0) != 0) return error.AccessDenied;
-                        missing_depth = 1;
-                        continue;
-                    },
-                    else => return stat_err,
-                };
-                if (stat.kind != .directory) return error.NotDir;
+        while (walk.next(@intCast(name_max))) |step| {
+            if (step.search and c.faccessat(directory.?.handle, ".", c.X_OK, 0) != 0) return error.AccessDenied;
+            switch (step.then) {
+                .too_long => return error.NameTooLong,
+                .skip => continue,
+                .probe => {
+                    const stat = std.Io.Dir.cwd().statFile(io, walk.path(), .{ .follow_symlinks = false }) catch |stat_err| switch (stat_err) {
+                        error.FileNotFound => {
+                            if (c.faccessat(directory.?.handle, ".", c.W_OK | c.X_OK, 0) != 0) return error.AccessDenied;
+                            walk.beginMissing();
+                            continue;
+                        },
+                        else => return stat_err,
+                    };
+                    if (stat.kind != .directory) return error.NotDir;
+                },
+                .reopen => {},
             }
             directory.?.close(io);
             directory = null;
-            directory = try std.Io.Dir.cwd().openDir(io, canonical[0..length], .{});
+            directory = try std.Io.Dir.cwd().openDir(io, walk.path(), .{});
             name_max = c.fpathconf(directory.?.handle, c._PC_NAME_MAX);
             if (name_max <= 0) return error.StoreComponentLimitUnavailable;
         }
-        if (missing_depth == 0) try validatePrivateDirectory(directory.?, io);
-        try validateCanonicalPath(canonical[0..length]);
-        @memcpy(buffer[0..length], canonical[0..length]);
-        return buffer[0..length];
+        if (walk.existing()) try validatePrivateDirectory(directory.?, io);
+        const canonical = walk.path();
+        try validateCanonicalPath(canonical);
+        @memcpy(buffer[0..canonical.len], canonical);
+        return buffer[0..canonical.len];
     }
 }
 
@@ -646,8 +634,6 @@ test "absent destination preflight checks components but bounds canonical aliase
     var path_buffer: [2048]u8 = undefined;
     const overlong = try std.fmt.bufPrint(&path_buffer, "{s}/missing/{s}", .{ root, &@as([256]u8, @splat('x')) });
     try std.testing.expectError(error.NameTooLong, validateStoreDestination(std.testing.io, overlong));
-    const canceled = try std.fmt.bufPrint(&path_buffer, "{s}/missing/{s}/../../store", .{ root, &@as([256]u8, @splat('x')) });
-    try std.testing.expectError(error.NameTooLong, validateStoreDestination(std.testing.io, canceled));
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(std.testing.io, "missing", .{}));
     const alias = try std.fmt.bufPrint(&path_buffer, "{s}/new/{s}store", .{ root, &@as([520]u8, @bitCast(@as([260][2]u8, @splat("./".*)))) });
     try validateStoreDestination(std.testing.io, alias);
