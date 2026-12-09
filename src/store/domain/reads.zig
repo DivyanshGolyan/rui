@@ -772,8 +772,12 @@ const PresentationRead = struct {
     count: RowCount = .{},
 
     fn init(operation: u64, ordinal: u64, publication_position: ?u64, out: *tool_presentation.ToolPresentation) PresentationRead {
-        out.* = .{ .line = null, .code = .unresolved, .sign = .active, .publication_position = publication_position };
+        out.* = unread(publication_position);
         return .{ .operation = operation, .ordinal = ordinal, .out = out };
+    }
+
+    fn unread(publication_position: ?u64) tool_presentation.ToolPresentation {
+        return .{ .line = null, .code = .unresolved, .sign = .active, .publication_position = publication_position };
     }
 
     fn queue(read: *PresentationRead, a: *ReadAccess) void {
@@ -1014,7 +1018,6 @@ pub noinline fn activityPage(a: *ReadAccess, request: *const activity_read.Activ
     try readItems(page.items.len, a, session_ref, end, at[0..page.count], page.items[0..page.count], &calls, null);
     if (missing != null) return error.CorruptStore;
     if (request.kinds.eql(.full)) {
-        calls.presentAscending();
         aggregates.queued = waiting.queued;
         if (waiting.queued.count != 0) aggregates.queued.newest_content = try content_parts.publicAvailable(try waiting.newest, .{ .message = waiting.queued.newest_admission });
     } else page.aggregates = null;
@@ -1248,23 +1251,25 @@ const CallRows = struct {
         activity.total += 1;
         if (activity.count < activity.entries.len) {
             const entry = &activity.entries[activity.count];
-            entry.* = .{ .operation = operation, .ordinal = row.call_ordinal, .presentation = undefined };
-            rows.presentations[activity.count] = .init(operation, row.call_ordinal, optionalPositive(row.position), &entry.presentation);
+            entry.* = .{ .operation = operation, .ordinal = row.call_ordinal, .presentation = PresentationRead.unread(optionalPositive(row.position)) };
             activity.count += 1;
         }
         return true;
     }
 
     /// Rows arrive newest first, so `visit` keeps the newest calls; the page presents them ascending.
-    /// Call after every read finished: `presentations` point into the entries this reverses.
     fn presentAscending(rows: *CallRows) void {
-        std.mem.reverse(activity_facts.CallActivity.Entry, rows.activity.entries[0..rows.activity.count]);
+        const kept = rows.activity.entries[0..rows.activity.count];
+        std.mem.reverse(activity_facts.CallActivity.Entry, kept);
+        for (kept, rows.presentations[0..kept.len]) |*entry, *presentation|
+            presentation.* = .init(entry.operation, entry.ordinal, entry.presentation.publication_position, &entry.presentation);
     }
 
     fn queue(rows: *CallRows, a: *ReadAccess, round: u8) bool {
         const kept = rows.presentations[0..rows.activity.count];
         switch (round) {
             1 => {
+                rows.presentAscending();
                 if (rows.operation_count > max_operations)
                     a.readEach(call_outcomes, rows.args, std.math.maxInt(u64), &rows.check)
                 else for (rows.operations[0..rows.operation_count]) |operation|

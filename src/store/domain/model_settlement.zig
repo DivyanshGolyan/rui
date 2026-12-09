@@ -1047,13 +1047,6 @@ pub const Batch = struct {
         return null;
     }
 
-    fn cutFirst(batch: *Batch, boundary: ?PartBoundary, cut: *?u64) void {
-        if (batch.digest_count != 0) return;
-        const at = boundary orelse return;
-        batch.identity_count = at.identities;
-        cut.* = at.offset;
-    }
-
     fn add(batch: *Batch, value: content_domain.Import) bool {
         if (batch.find(&value) != null) return true;
         if (batch.identity_count == batch_identities) return false;
@@ -1143,14 +1136,10 @@ fn recordImport(record: *const OutputMetadataRecord) ?content_domain.Import {
 }
 
 noinline fn collectItems(batch: *Batch, output: *const ValidatedOutput, io: std.Io, start: u64, resuming: bool, cut: *?u64) void {
-    batch.reset(.items, start);
-    cut.* = null;
+    var units: ItemUnits = .start(batch, start, resuming, output.answer_length, output.answer_item_ordinal);
+    defer cut.* = units.cut;
     var reader = OutputMetadataReader.init(io, output.metadata) catch |err| return batch.stop(err, start);
     reader.offset = start;
-    var unit_start = start;
-    var unit_identities = batch.identity_count;
-    var unfit = false;
-    var boundary: ?PartBoundary = null;
     while (true) {
         const record_start = reader.offset;
         const record = (reader.next() catch |err| return batch.stop(err, record_start)) orelse {
@@ -1158,41 +1147,70 @@ noinline fn collectItems(batch: *Batch, output: *const ValidatedOutput, io: std.
             batch.last = true;
             return;
         };
+        batch.end = units.take(&record, reader.offset) orelse continue;
+        return;
+    }
+}
+
+const ItemUnits = struct {
+    batch: *Batch,
+    empty_answer: ?u64,
+    resuming: bool,
+    unit_start: u64,
+    unit_identities: u16,
+    unfit: bool,
+    boundary: ?PartBoundary,
+    cut: ?u64,
+
+    fn start(batch: *Batch, offset: u64, resuming: bool, answer_length: u64, answer_item_ordinal: ?u64) ItemUnits {
+        batch.reset(.items, offset);
+        return .{
+            .batch = batch,
+            .empty_answer = if (answer_length == 0) answer_item_ordinal else null,
+            .resuming = resuming,
+            .unit_start = offset,
+            .unit_identities = batch.identity_count,
+            .unfit = false,
+            .boundary = null,
+            .cut = null,
+        };
+    }
+
+    fn take(units: *ItemUnits, record: *const OutputMetadataRecord, after: u64) ?u64 {
+        const batch = units.batch;
         if (record.tag == .item or record.tag == .usage) {
-            if (record.tag == .item and !unfit and output.answer_length == 0 and output.answer_item_ordinal == record.ordinal and
-                !batch.add(content_domain.empty_content))
-            {
-                unfit = true;
-                batch.cutFirst(boundary, cut);
+            if (record.tag == .item and !units.unfit and units.empty_answer == record.ordinal and !batch.add(content_domain.empty_content)) units.markUnfit();
+            if (units.unfit and batch.digest_count != 0) {
+                batch.identity_count = units.unit_identities;
+                return units.unit_start;
             }
-            if (unfit and batch.digest_count != 0) {
-                batch.identity_count = unit_identities;
-                batch.end = unit_start;
-                return;
-            }
-            if (record.tag == .item and !resuming) {
+            if (record.tag == .item and !units.resuming) {
                 batch.ids.digests[batch.digest_count] = record.id_digest;
                 batch.digest_count += 1;
             }
-            unit_start = reader.offset;
-            unit_identities = batch.identity_count;
-            if (unfit or resuming or batch.digest_count == batch_items) {
-                batch.end = reader.offset;
-                return;
-            }
-            continue;
+            units.unit_start = after;
+            units.unit_identities = batch.identity_count;
+            return if (units.unfit or units.resuming or batch.digest_count == batch_items) after else null;
         }
-        if (record.tag == .name or record.tag == .call_id or record.tag == .arguments) continue;
-        const value = recordImport(&record) orelse continue;
-        if (unfit) continue;
+        if (record.tag == .name or record.tag == .call_id or record.tag == .arguments) return null;
+        const value = recordImport(record) orelse return null;
+        if (units.unfit) return null;
         if (!batch.add(value)) {
-            unfit = true;
-            batch.cutFirst(boundary, cut);
-            continue;
+            units.markUnfit();
+            return null;
         }
-        if (record.tag == .extras and record.scope == .part) boundary = .{ .offset = reader.offset, .identities = batch.identity_count };
+        if (record.tag == .extras and record.scope == .part) units.boundary = .{ .offset = after, .identities = batch.identity_count };
+        return null;
     }
-}
+
+    fn markUnfit(units: *ItemUnits) void {
+        units.unfit = true;
+        if (units.batch.digest_count != 0) return;
+        const at = units.boundary orelse return;
+        units.batch.identity_count = at.identities;
+        units.cut = at.offset;
+    }
+};
 
 const PartBoundary = struct { offset: u64, identities: u16 };
 
@@ -1892,6 +1910,85 @@ const ItemShape = struct {
         };
     }
 };
+
+test "an item batch closes at a whole unit: when it is full, resuming, or a unit does not fit" {
+    const R = OutputMetadataRecord;
+    const record = struct {
+        fn part(n: u8) R {
+            return .{ .tag = .part, .kind = .reasoning, .start = 0, .length = 0, .part_kind = .summary_text, .part_array = .summary, .decoded_length = n, .content_digest = @splat(n) };
+        }
+        fn opaquePart(n: u8) R {
+            return .{ .tag = .part, .kind = .reasoning, .start = 0, .length = 0, .part_kind = .opaque_block, .part_array = .summary, .decoded_length = n, .content_digest = @splat(n) };
+        }
+        fn bag(n: u8, scope: output_format.BagScope) R {
+            return .{ .tag = .extras, .kind = .reasoning, .start = 0, .length = 0, .scope = scope, .decoded_length = n, .content_digest = @splat(n) };
+        }
+        fn item(ordinal: u64) R {
+            return .{ .tag = .item, .kind = .reasoning, .ordinal = ordinal, .start = 0, .length = 0, .id_digest = @splat(@intCast(ordinal + 1)) };
+        }
+        fn field(tag: output_format.OutputRecordTag, n: u8) R {
+            return .{ .tag = tag, .kind = .function_call, .start = 0, .length = 0, .decoded_length = n, .content_digest = @splat(n) };
+        }
+        const usage: R = .{ .tag = .usage, .start = 0, .length = 0, .usage = .{ .uncached = 0, .cache_read = 0, .cache_write = 0, .output = 0 } };
+    };
+    const Step = struct { record: R, closes: ?u64 = null };
+    const Case = struct {
+        prefill: u16 = 0,
+        resuming: bool = false,
+        answer_length: u64 = 1,
+        answer_item_ordinal: ?u64 = null,
+        steps: []const Step,
+        identities: u16,
+        digests: u8,
+        cut: ?u64 = null,
+    };
+    const cases = [_]Case{
+        .{ .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.bag(2, .part) }, .{ .record = record.bag(3, .item) }, .{ .record = record.item(0) }, .{ .record = record.usage } }, .identities = 3, .digests = 1 },
+        .{ .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.part(1) }, .{ .record = record.opaquePart(2) }, .{ .record = record.item(0) } }, .identities = 1, .digests = 1 },
+        .{ .steps = &.{ .{ .record = record.field(.name, 1) }, .{ .record = record.field(.call_id, 2) }, .{ .record = record.field(.arguments, 3) }, .{ .record = record.item(0) } }, .identities = 0, .digests = 1 },
+        .{ .resuming = true, .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.item(0), .closes = 20 } }, .identities = 1, .digests = 0 },
+        .{ .resuming = true, .steps = &.{.{ .record = record.usage, .closes = 10 }}, .identities = 0, .digests = 0 },
+        .{ .prefill = batch_identities - 1, .steps = &.{ .{ .record = record.item(0) }, .{ .record = record.part(1) }, .{ .record = record.part(2) }, .{ .record = record.part(3) }, .{ .record = record.item(1), .closes = 10 } }, .identities = batch_identities - 1, .digests = 1 },
+        .{ .prefill = batch_identities - 1, .steps = &.{ .{ .record = record.item(0) }, .{ .record = record.part(1) }, .{ .record = record.part(2) }, .{ .record = record.usage, .closes = 10 } }, .identities = batch_identities - 1, .digests = 1 },
+        .{ .prefill = batch_identities - 2, .steps = &.{ .{ .record = record.item(0) }, .{ .record = record.part(1) }, .{ .record = record.bag(2, .part) }, .{ .record = record.part(3) }, .{ .record = record.item(1), .closes = 10 } }, .identities = batch_identities - 2, .digests = 1 },
+        .{ .prefill = batch_identities - 2, .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.bag(2, .part) }, .{ .record = record.part(3) }, .{ .record = record.part(4) }, .{ .record = record.item(0), .closes = 50 } }, .identities = batch_identities, .digests = 1, .cut = 20 },
+        .{ .prefill = batch_identities - 2, .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.bag(2, .item) }, .{ .record = record.part(3) }, .{ .record = record.item(0), .closes = 40 } }, .identities = batch_identities, .digests = 1 },
+        .{ .prefill = batch_identities - 1, .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.part(2) }, .{ .record = record.item(0), .closes = 30 } }, .identities = batch_identities, .digests = 1 },
+        .{ .prefill = batch_identities - 1, .resuming = true, .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.part(2) }, .{ .record = record.item(0), .closes = 30 } }, .identities = batch_identities, .digests = 0 },
+        .{ .prefill = batch_identities, .answer_length = 0, .answer_item_ordinal = 0, .steps = &.{.{ .record = record.item(0), .closes = 10 }}, .identities = batch_identities, .digests = 1 },
+        .{ .prefill = batch_identities, .answer_length = 0, .answer_item_ordinal = 0, .steps = &.{ .{ .record = record.item(1) }, .{ .record = record.item(0), .closes = 10 } }, .identities = batch_identities, .digests = 1 },
+        .{ .prefill = batch_identities, .answer_length = 1, .answer_item_ordinal = 0, .steps = &.{ .{ .record = record.item(0) }, .{ .record = record.item(1) } }, .identities = batch_identities, .digests = 2 },
+        .{ .answer_length = 0, .answer_item_ordinal = 0, .steps = &.{ .{ .record = record.item(0) }, .{ .record = record.item(1) } }, .identities = 1, .digests = 2 },
+        .{ .answer_length = 0, .answer_item_ordinal = null, .steps = &.{.{ .record = record.item(0) }}, .identities = 0, .digests = 1 },
+    };
+    const batch = try std.testing.allocator.create(Batch);
+    defer std.testing.allocator.destroy(batch);
+    for (cases, 0..) |case, at| {
+        errdefer std.debug.print("case {d}\n", .{at});
+        var units: ItemUnits = .start(batch, 0, case.resuming, case.answer_length, case.answer_item_ordinal);
+        for (0..case.prefill) |index| {
+            var digest: [32]u8 = @splat(0xff);
+            std.mem.writeInt(u16, digest[0..2], @intCast(index), .little);
+            try std.testing.expect(batch.add(.{ .digest = digest, .length = 1, .private = false }));
+        }
+        units.unit_identities = batch.identity_count;
+        for (case.steps, 1..) |step, index| try std.testing.expectEqual(step.closes, units.take(&step.record, 10 * index));
+        try std.testing.expectEqual(case.identities, batch.identity_count);
+        try std.testing.expectEqual(case.digests, batch.digest_count);
+        try std.testing.expectEqual(case.cut, units.cut);
+    }
+}
+
+test "an item batch closes at its item limit" {
+    const batch = try std.testing.allocator.create(Batch);
+    defer std.testing.allocator.destroy(batch);
+    var units: ItemUnits = .start(batch, 7, false, 1, null);
+    for (1..batch_items + 1) |index| {
+        const item: OutputMetadataRecord = .{ .tag = .item, .kind = .message, .ordinal = index, .start = 0, .length = 0 };
+        try std.testing.expectEqual(if (index == batch_items) @as(?u64, index) else null, units.take(&item, index));
+    }
+    try std.testing.expectEqual(@as(u8, batch_items), batch.digest_count);
+}
 
 test "a call's name and call id, in either order, close with arguments of the same function call item" {
     const R = OutputMetadataRecord;
