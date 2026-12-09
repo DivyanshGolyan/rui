@@ -4,7 +4,7 @@ The **+** mark at the right end of the tab row opens a terminal-local composer w
 
 ## Sub-features
 
-First-send creation, historical empty Sessions and list visibility are covered by [overview_clicks_cases.py](../../../../tests/integration/overview_clicks_cases.py) and the tests in [overview_view.zig](../../../../src/overview_view.zig).
+First-send creation, historical empty Sessions and list visibility are covered by the tests in [Overview.zig](../../../../src/Overview.zig), [SessionSubmission.zig](../../../../src/SessionSubmission.zig) and [overview_view.zig](../../../../src/overview_view.zig).
 
 ## How to get to it (user POV)
 
