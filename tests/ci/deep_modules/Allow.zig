@@ -39,7 +39,9 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Parsed {
         }
         const last = std.mem.lastIndexOfScalar(u8, rest, ' ') orelse return .{ .invalid = number };
         const key = std.mem.trimEnd(u8, rest[0..last], " \t");
-        const measure = std.fmt.parseInt(usize, rest[last + 1 ..], 10) catch return .{ .invalid = number };
+        const digits = rest[last + 1 ..];
+        for (digits) |byte| if (!std.ascii.isDigit(byte)) return .{ .invalid = number };
+        const measure = std.fmt.parseInt(usize, digits, 10) catch return .{ .invalid = number };
         try list.append(a, .{ .lint = lint, .key = key, .measure = measure });
     }
     std.mem.sort(Entry, list.items, {}, lessThan);
@@ -280,7 +282,7 @@ test "a shell-decision entry allows its finding up to its count, and asks to be 
         if (row.lower) |now| try std.testing.expectEqual(now, verdict.lower[0].now);
         try std.testing.expectEqual(@intFromBool(std.mem.indexOf(u8, row.allowed, "a.g") != null), verdict.stale.len);
     }
-    for ([_][]const u8{ "shell-decision a.f\n", "shell-decision a.f x\n", "shell-decision a.f -1\n", "shell-decision 20\n" }) |text| {
+    for ([_][]const u8{ "shell-decision a.f\n", "shell-decision a.f x\n", "shell-decision a.f -1\n", "shell-decision 20\n", "shell-decision a.f +5\n", "shell-decision a.f 1_0\n", "shell-decision a.f \u{b2}\n", "shell-decision a.f 99999999999999999999999\n" }) |text| {
         try std.testing.expectEqual(@as(usize, 1), (try parse(a, text)).invalid);
     }
     const parsed = try mustParse(a, "field-leak T.x 3\n");

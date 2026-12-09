@@ -26,8 +26,10 @@ MEASURED = ("shell-decision",)
 
 
 def measured(text):
-    """Each measured entry's allowed size, by (lint, key). An entry written before sizes were recorded has none."""
+    """Each measured entry's allowed size, by (lint, key). A file written before sizes were recorded has none; once
+    any measured entry carries one, every measured entry must (the same `[0-9]+` grammar the lint reads)."""
     found = {}
+    unsized = []
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -39,9 +41,13 @@ def measured(text):
         size = None
         if lint in MEASURED:
             key, _, last = rest.rpartition(" ")
-            if key and last.isdigit():
+            if key.strip() and re.fullmatch(r"[0-9]+", last):
                 rest, size = key.strip(), int(last)
+            else:
+                unsized.append(number)
         found[(lint, rest)] = size
+    if unsized and any(size is not None for size in found.values()):
+        raise ValueError(f"{ALLOWANCE}:{unsized[0]}: expected `<lint> <key> <count>` with a decimal count")
     return found
 
 

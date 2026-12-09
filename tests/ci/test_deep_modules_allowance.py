@@ -45,6 +45,11 @@ class MeasureTest(unittest.TestCase):
         grown = "shell-decision a.f 40\nshell-decision b.g 15\n"
         self.assertEqual(allowance.growth(self.BASE, grown, rewritten={"shell-decision"}), [])
 
+    def test_a_count_in_another_form_is_refused_once_sizes_are_recorded(self):
+        for count in ("+30", "3_0", "\u00b2", "x", ""):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                allowance.growth(self.BASE, f"shell-decision a.f {count}\nshell-decision b.g 15\n")
+
     def test_sizes_do_not_change_the_entry_key(self):
         self.assertEqual(allowance.entries(self.BASE), {("shell-decision", "a.f"), ("shell-decision", "b.g")})
         self.assertEqual(allowance.entries("tangle a,b 3\n"), {("tangle", "a,b 3")})
