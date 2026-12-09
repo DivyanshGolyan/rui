@@ -25,7 +25,8 @@ The Host transfers that history over three doors (`/v1/history-import-begin`, `-
 An item carries no key of its own: its step, the import and the ordinal, is the key. A reader resumes only through begin: the item at `next_ordinal` lands only what is still missing, and an item before it answers `not_next`.
 An imported `instructions` item is the Session's own next instructions revision, so the last one landed is its system prompt, and each reaches the model at the next Operation in the order native Rui gives a pending configuration; while the import runs, an ordinary configure of that Session is refused `session_importing` too.
 An imported `head` item is one compaction of the Session's own: its summary becomes the base of the history above the item it keeps from, so the next request starts at the newest imported summary exactly as it would after a compaction Rui ran itself (#2081).
-A head binds no input, so it joins the Session's open Turn or opens one pinned to the import's newest admission; a head before the Session has taken any admission has nothing to pin a Turn to and answers `head_before_input`.
+A head binds only the input its summary replaced, the Messages that landed before the item it keeps from, which it places below its own floor as the Operation that answered them would have; it leaves every Message it keeps queued for the item after it.
+So a head joins the Session's open Turn, or opens one over the input it binds, or one pinned to the import's newest admission when it binds none; a head before the Session has taken any admission has nothing to pin a Turn to and answers `head_before_input`.
 The Host reads `transcript/1` alone, and refuses by the name of the rule that refused it.
 `parent` is a Session ID relation, never a revisioned setting (D178).
 Message admission validates the command and immutable content without provider I/O; acceptance guarantees valid canonical Conversation input if later selected.

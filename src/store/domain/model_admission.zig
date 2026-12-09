@@ -72,7 +72,7 @@ fn queuedInput(comptime message: []const u8) rules.Expr {
         .stopped = action_domain.sessionStopped(rules.of("{m}.session_ref", .{ .m = message }), rules.of("{m}.admission_id<=source_stop.admission_cutoff", .{ .m = message })),
     });
 }
-const queued_input_sql = rules.render(queuedInput("m"));
+pub const queued_input_sql = rules.render(queuedInput("m"));
 // A retry that starts with compaction still owes its first response to the saved Conversation.
 const takes_later_input_sql = "NOT EXISTS(SELECT 1 FROM admission initial WHERE initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref AND initial.retry_turn_id IS NOT NULL " ++
     "AND active.continuation_operation_id=active.operation_id AND NOT EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
@@ -1124,8 +1124,8 @@ pub const imported_opening = rsql.Read(.{
         "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
         "(SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
         "(SELECT count(*) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
-        // The newest admission of any standing, which is what a head pins its own Turn to: it binds none, so the
-        // admission an earlier Turn already took is the only one it can name.
+        // The newest admission of any standing, which is what a head pins its own Turn to when it binds no input of
+        // its own: the admission an earlier Turn already took is then the only one it can name.
         "(SELECT max(m.admission_id) FROM admission m @index(admission_session_id) WHERE m.session_ref=s.session_ref) AS last_admission," ++
         "(SELECT count(*) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
@@ -1172,9 +1172,21 @@ pub const imported_opening = rsql.Read(.{
 });
 
 /// What one imported item opens: an assistant item's Operation, which answers the Session's queued
-/// input, or a head's compaction, which answers nothing and floors the history at `head`, the
-/// position below the first row the item it keeps from wrote (null keeps the whole history).
-pub const ImportedPurpose = union(enum) { assistant, head: ?u64 };
+/// input, or a head's compaction, which answers none of it.
+pub const ImportedPurpose = union(enum) { assistant, head: Head };
+
+/// One head's compaction, as `import_open.headCompaction` reads it: the queued input the source's
+/// summary replaced, which the head places below its own position so `floor` covers it, and that
+/// floor itself, the position below the first row the head keeps (null keeps the whole history).
+pub const Head = struct {
+    /// Queued Messages the summary replaced, oldest first, up to `cutoff`.
+    covered: u64 = 0,
+    /// The newest covered admission; null when the head covers no queued input.
+    cutoff: ?u64 = null,
+    /// The context captures of the covered Messages, which are placed with them.
+    skills: u64 = 0,
+    floor: ?u64,
+};
 
 /// The Turn window one imported item's Operation opens over: the input it binds, and the Turn's
 /// own first admission and cutoff.
@@ -1182,8 +1194,9 @@ const ImportedWindow = struct { first: u64, cutoff: u64, bound: u64 };
 
 /// Open an imported item's Operation under `tool_set_id`, the imported records named after its
 /// calls. An assistant item's takes the Session's queued input into the open Turn or into a new
-/// one; a head's compaction binds and projects nothing, as a native compaction's opening does, and
-/// joins the open Turn or opens one pinned to the import's newest admission.
+/// one; a head's compaction takes only the input its summary replaced, which is what a native
+/// compaction leaves below its floor, and joins the open Turn or opens one pinned to the input it
+/// takes, or to the import's newest admission when it takes none.
 /// Null when the Session has nothing for the item to open over: for an assistant item no queued
 /// input and no open Turn that may continue, for a head no admission at all to pin its Turn.
 pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64, import_ordinal: u64, purpose: ImportedPurpose) !?Opened {
@@ -1194,7 +1207,14 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .cutoff = if (facts.last_queued) |last| last.get() else (facts.open_cutoff orelse return error.CorruptStore).get(),
             .bound = facts.queued,
         },
-        .head => if (facts.open_turn != null) .{
+        // The covered input opens the head's window, as queued input opens an assistant item's;
+        // with none covered the head answers nothing, so it takes the open Turn's own window, or
+        // the newest admission, which is all a Turn needs to be pinned to.
+        .head => |head| if (head.cutoff) |cutoff| .{
+            .first = (facts.first_queued orelse return error.CorruptStore).get(),
+            .cutoff = cutoff,
+            .bound = head.covered,
+        } else if (facts.open_turn != null) .{
             .first = (facts.open_first orelse return error.CorruptStore).get(),
             .cutoff = (facts.open_cutoff orelse return error.CorruptStore).get(),
             .bound = 0,
@@ -1212,10 +1232,15 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
         .first_admission = window.first,
         .cutoff = window.cutoff,
         .bound = window.bound,
-        .project = binds,
-        // A compaction projects no pending input of its own, so a head leaves the Session's
-        // Messages, skills, AGENTS.md captures and instructions revisions for the item after it.
-        .skills = if (binds) facts.skills else 0,
+        // An import never retries, so everything it binds becomes conversation entries. A
+        // compaction projects no pending input but the Messages its summary replaced, so a head
+        // leaves the Session's AGENTS.md captures and instructions revisions, and every Message it
+        // keeps, for the item after it.
+        .project = true,
+        .skills = switch (purpose) {
+            .assistant => facts.skills,
+            .head => |head| head.skills,
+        },
         .agents_md = if (binds) facts.agents_md else 0,
         .instructions = if (binds) facts.instructions else 0,
         .operation = .{
@@ -1226,7 +1251,7 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .reasoning_effort = null,
             .history_floor = switch (purpose) {
                 .assistant => null,
-                .head => |floor| floor,
+                .head => |head| head.floor,
             },
             .history_level = null,
             .history_dropped = null,

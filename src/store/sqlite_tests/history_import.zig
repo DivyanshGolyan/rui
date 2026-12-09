@@ -1050,3 +1050,104 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
 test "the request after an imported head reads the history that head left, with the Session's instructions and tools still declared" {
     try store_testing.forEachEngine(theRequestAfterAnImportedHeadStartsAtItsSummary);
 }
+
+/// One case of what an imported head covers: the Messages the source left unanswered between its
+/// one answered turn and its head, the head's own `first_kept`, and the page the Session's next
+/// request reads once the import is sealed. Item 0 is the answered Message and item 1 its answer,
+/// so `queued` starts at item 2 and the head's own ordinal is `2 + queued.len`.
+const HeadCase = struct {
+    name: []const u8,
+    queued: []const []const u8,
+    first_kept: u64,
+    page: []const u8,
+};
+
+/// How much of `session`'s input still waits for a Turn.
+fn queuedInput(storage: *Store, session: []const u8) !u64 {
+    return store_testing.queryU64(storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{session});
+}
+
+/// How many of `case.queued` the head's summary replaced: the ones that landed before `first_kept`.
+fn coveredBy(case: HeadCase) u64 {
+    if (case.first_kept < 2) return 0;
+    return @min(case.first_kept - 2, case.queued.len);
+}
+
+fn headsCoverTheMessagesTheirSummaryReplaced(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+    const empty = try emptyImportedSet(&storage);
+    const answer = ";message{\"id\":\"m\"}|content.output_text=we got going";
+    const summary = ";message{\"id\":\"m\"}|content.output_text=earlier: we got going";
+    const kept_page = ";first" ++ summary ++ ";kept;and now?";
+
+    // The head's whole domain: the item it keeps from is placed already or still queued, with
+    // none, one or several queued Messages before it, and a source's reset heads the head itself.
+    const cases = [_]HeadCase{
+        .{ .name = "placed", .queued = &.{}, .first_kept = 0, .page = ";first" ++ answer ++ summary ++ ";and now?" },
+        .{ .name = "nothing", .queued = &.{}, .first_kept = 2, .page = ";first" ++ summary ++ ";and now?" },
+        .{ .name = "queued", .queued = &.{"kept"}, .first_kept = 2, .page = kept_page },
+        .{ .name = "one", .queued = &.{ "replaced", "kept" }, .first_kept = 3, .page = kept_page },
+        .{ .name = "several", .queued = &.{ "early", "later", "kept" }, .first_kept = 4, .page = kept_page },
+        .{ .name = "reset", .queued = &.{ "early", "later" }, .first_kept = 4, .page = ";first" ++ summary ++ ";and now?" },
+    };
+    inline for (cases) |item| {
+        const covered = coveredBy(item);
+        const head_ordinal = 2 + item.queued.len;
+        const session = try configure(&storage, "import-cover-" ++ item.name);
+        const s = session.slice();
+        const import = try begun(try storage.beginHistoryImport(s, .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/cover-" ++ item.name }, 1, .{}));
+        const id = import.import_id;
+        var key: [history_import.Step.max_key_bytes]u8 = undefined;
+
+        // One answered turn, so the Session holds a Message a floor never drops and an answer one does.
+        var first = try importedMessage(&tmp, "import-cover-" ++ item.name ++ "-0", stepAt(id, 0).key(&key), s, "first");
+        defer first.removeTemporaryContent(std.testing.io) catch unreachable;
+        try std.testing.expect((try storage.appendImportedMessage(&first, null, stepAt(id, 0), .{})) == .accepted);
+        const answered = (try storage.openImportedOperation(s, stepAt(id, 1), tools, .{})).opened;
+        try settleSummary(&storage, &tmp, answered, "import-cover-" ++ item.name ++ "-answer", "we got going", importedItem(s, id, 1, 0));
+
+        // Then the Messages the source never answered, which stay queued until an item takes them.
+        inline for (item.queued, 0..) |text, index| {
+            var unanswered = try importedMessage(&tmp, "import-cover-" ++ item.name ++ "-q" ++ std.fmt.comptimePrint("{d}", .{index}), stepAt(id, 2 + index).key(&key), s, text);
+            defer unanswered.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect((try storage.appendImportedMessage(&unanswered, null, stepAt(id, 2 + index), .{})) == .accepted);
+        }
+        try std.testing.expectEqual(@as(u64, item.queued.len), try queuedInput(&storage, s));
+
+        const head = (try storage.openImportedHead(s, stepAt(id, head_ordinal), empty, item.first_kept, .{})).opened;
+        try settleSummary(&storage, &tmp, head, "import-cover-" ++ item.name ++ "-summary", "earlier: we got going", importedItem(s, id, head_ordinal, 0));
+
+        // Every Message the summary replaced is in the chat, in the head's own Turn and at or
+        // below its floor; every Message the head keeps is still queued for the item after it.
+        const floor = try store_testing.queryU64(&storage, "SELECT coalesce(history_floor,0) FROM model_call WHERE operation_id=?1", .{head.operation_id});
+        if (item.first_kept != 0) try std.testing.expectEqual(floor, try store_testing.queryU64(
+            &storage,
+            "SELECT admission_position-1 FROM model_call WHERE operation_id=?1",
+            .{head.operation_id},
+        ));
+        try std.testing.expectEqual(covered, try store_testing.queryU64(
+            &storage,
+            "SELECT count(*) FROM conversation_entry e WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.turn_id=?2 AND e.session_position<=?3",
+            .{ s, head.turn_id, floor },
+        ));
+        try std.testing.expectEqual(@as(u64, item.queued.len) - covered, try queuedInput(&storage, s));
+
+        // So the request after the import reads the summary, the Messages above the floor and the
+        // first Message a floor never drops, and never a Message the source summarised away.
+        try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(id, head_ordinal + 1, .{}));
+        try store_testing.submitTestMessage(&storage, &tmp, "import-cover-" ++ item.name ++ "-live", "import-cover-" ++ item.name ++ "-live", s, "and now?");
+        const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        var rendered: [8192]u8 = undefined;
+        try std.testing.expectEqualStrings(item.page, try fixtures.renderTestingRequest(&storage, next, &rendered));
+    }
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "an imported head covers the Messages its summary replaced and keeps the ones above its floor" {
+    try store_testing.forEachEngine(headsCoverTheMessagesTheirSummaryReplaced);
+}

@@ -1788,8 +1788,8 @@ pub const Store = struct {
 
     /// Open the compaction of a head item of import `step.import_id`, floored below the first row
     /// the item `first_kept` wrote, or answer the one a crash left open. The settlement that lands
-    /// its summary makes that summary the base of the history above the floor; see
-    /// `import_open.OpenImported`.
+    /// its summary makes that summary the base of the history above the floor, and the opening
+    /// places the Messages that summary replaced below it; see `import_open.OpenImported`.
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
         return self.queue().write(openImportedHeadHeld, .{ self, session, step, tool_set_id, first_kept, faults });
     }
