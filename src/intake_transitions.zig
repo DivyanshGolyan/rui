@@ -1,4 +1,5 @@
 const std = @import("std");
+const protocol = @import("protocol.zig");
 
 /// Intake's state tables. Each type's `next` is the one decision table for its
 /// state: it takes what happened and returns the state it leads to, or null
@@ -6,6 +7,52 @@ const std = @import("std");
 /// the Intake that owns them.
 pub const Exchange = struct {
     pub const State = enum { header, body, ready, working, reply, retired, closed };
+
+    /// How the Host refuses an exchange that failed before its work ran: the HTTP status, the error
+    /// type the reply names, and its stable code.
+    pub const Refusal = struct {
+        status: u16,
+        kind: protocol.ErrorType,
+        code: []const u8,
+
+        /// Which surface the exchange asked for, where that changes a too-large refusal's code.
+        pub const Asked = enum { discovery, publish, search, other };
+
+        pub fn of(err: anyerror, asked: Asked) Refusal {
+            return switch (err) {
+                error.ClientCapacity => busy("ordinary_capacity_exhausted"),
+                error.ControlCapacity => busy("control_capacity_exhausted"),
+                error.DiscoveryCapacity => busy("discovery_capacity_exhausted"),
+                error.LinesFull => busy("line_capacity_exhausted"),
+                error.HostStopping => busy("host_stopping"),
+                error.OutOfMemory => busy(@errorName(err)),
+                error.HostInstanceChanged => invocation(409, "host_instance_changed"),
+                error.CanonicalStoreFailure => invocation(500, "canonical_store_failure"),
+                error.RequestIdentityExhausted => invocation(500, "request_identity_exhausted"),
+                error.ScratchCapacityExhausted => invocation(507, @errorName(err)),
+                error.EnvironmentTooLarge => invocation(413, "environment_too_large"),
+                error.UnsupportedControl => .{ .status = 501, .kind = .unsupported, .code = "control_surface_enters_in_later_slice" },
+                error.RequestTooLarge => invocation(400, switch (asked) {
+                    .discovery => "DiscoveryRequestTooLarge",
+                    .publish, .search => "too_large",
+                    .other => "control_request_too_large",
+                }),
+                error.ContentTooLarge => invocation(400, if (asked == .publish) "too_large" else @errorName(err)),
+                error.EnvironmentRequired => invocation(400, "environment_required"),
+                error.InvalidEnvironment => invocation(400, "invalid_environment"),
+                error.InvalidSince => invocation(400, "invalid_since"),
+                else => invocation(400, @errorName(err)),
+            };
+        }
+
+        fn busy(code: []const u8) Refusal {
+            return .{ .status = 503, .kind = .busy, .code = code };
+        }
+
+        fn invocation(status: u16, code: []const u8) Refusal {
+            return .{ .status = status, .kind = .invocation_error, .code = code };
+        }
+    };
 
     /// What happened to an exchange. `next` decides the state it leads to.
     pub const Event = union(enum) {
@@ -245,5 +292,42 @@ test "intake admits each class until its own share is full, and never refuses a 
         var load: Admission = .{};
         for (row.open) |class| load.count(class);
         try std.testing.expectEqual(row.want, load.refusal(row.class, row.capacity));
+    }
+}
+
+test "a refused exchange names its status, error type and code by its failure and the surface it asked" {
+    const Case = struct { err: anyerror, asked: Exchange.Refusal.Asked = .other, status: u16, kind: protocol.ErrorType, code: []const u8 };
+    const cases = [_]Case{
+        .{ .err = error.ClientCapacity, .status = 503, .kind = .busy, .code = "ordinary_capacity_exhausted" },
+        .{ .err = error.ControlCapacity, .status = 503, .kind = .busy, .code = "control_capacity_exhausted" },
+        .{ .err = error.DiscoveryCapacity, .status = 503, .kind = .busy, .code = "discovery_capacity_exhausted" },
+        .{ .err = error.LinesFull, .status = 503, .kind = .busy, .code = "line_capacity_exhausted" },
+        .{ .err = error.HostStopping, .status = 503, .kind = .busy, .code = "host_stopping" },
+        .{ .err = error.OutOfMemory, .status = 503, .kind = .busy, .code = "OutOfMemory" },
+        .{ .err = error.HostInstanceChanged, .status = 409, .kind = .invocation_error, .code = "host_instance_changed" },
+        .{ .err = error.CanonicalStoreFailure, .status = 500, .kind = .invocation_error, .code = "canonical_store_failure" },
+        .{ .err = error.RequestIdentityExhausted, .status = 500, .kind = .invocation_error, .code = "request_identity_exhausted" },
+        .{ .err = error.ScratchCapacityExhausted, .status = 507, .kind = .invocation_error, .code = "ScratchCapacityExhausted" },
+        .{ .err = error.EnvironmentTooLarge, .status = 413, .kind = .invocation_error, .code = "environment_too_large" },
+        .{ .err = error.UnsupportedControl, .status = 501, .kind = .unsupported, .code = "control_surface_enters_in_later_slice" },
+        .{ .err = error.RequestTooLarge, .asked = .discovery, .status = 400, .kind = .invocation_error, .code = "DiscoveryRequestTooLarge" },
+        .{ .err = error.RequestTooLarge, .asked = .publish, .status = 400, .kind = .invocation_error, .code = "too_large" },
+        .{ .err = error.RequestTooLarge, .asked = .search, .status = 400, .kind = .invocation_error, .code = "too_large" },
+        .{ .err = error.RequestTooLarge, .status = 400, .kind = .invocation_error, .code = "control_request_too_large" },
+        .{ .err = error.ContentTooLarge, .asked = .publish, .status = 400, .kind = .invocation_error, .code = "too_large" },
+        .{ .err = error.ContentTooLarge, .asked = .search, .status = 400, .kind = .invocation_error, .code = "ContentTooLarge" },
+        .{ .err = error.ContentTooLarge, .asked = .discovery, .status = 400, .kind = .invocation_error, .code = "ContentTooLarge" },
+        .{ .err = error.EnvironmentRequired, .status = 400, .kind = .invocation_error, .code = "environment_required" },
+        .{ .err = error.InvalidEnvironment, .status = 400, .kind = .invocation_error, .code = "invalid_environment" },
+        .{ .err = error.InvalidSince, .status = 400, .kind = .invocation_error, .code = "invalid_since" },
+        // Any other failure is the client's request: 400 with the failure's own name.
+        .{ .err = error.InvalidHeader, .status = 400, .kind = .invocation_error, .code = "InvalidHeader" },
+        .{ .err = error.TransferInactive, .asked = .discovery, .status = 400, .kind = .invocation_error, .code = "TransferInactive" },
+    };
+    for (cases) |case| {
+        const refusal: Exchange.Refusal = .of(case.err, case.asked);
+        try std.testing.expectEqual(case.status, refusal.status);
+        try std.testing.expectEqual(case.kind, refusal.kind);
+        try std.testing.expectEqualStrings(case.code, refusal.code);
     }
 }
