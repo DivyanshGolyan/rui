@@ -1726,7 +1726,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     };
     var text: PartText = .{ .heading = headingWords(&item) };
     try text.read(reads, &display, side);
-    if (text.shape == .arguments and text.length == 0) return;
+    if (text.empty()) return;
     const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .part = side };
     try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);
@@ -1757,7 +1757,23 @@ const PartText = struct {
     shape: Shape = .stored,
     small: SmallPart = .{},
 
-    const Shape = enum { stored, arguments, printed };
+    const Shape = enum {
+        stored,
+        arguments,
+        printed,
+
+        fn of(side: tool_fold.Side, shaped: bool) Shape {
+            if (!shaped) return .stored;
+            return switch (side) {
+                .input => .arguments,
+                .output => .printed,
+            };
+        }
+    };
+
+    fn empty(self: *const PartText) bool {
+        return self.shape == .arguments and self.length == 0;
+    }
 
     fn read(self: *PartText, reads: client.SessionReads, display: *const value_reads.Display, side: tool_fold.Side) !void {
         var measure: Measure = .{};
@@ -1768,8 +1784,8 @@ const PartText = struct {
                 break :shaped true;
             },
         };
-        self.shape = if (!shaped) .stored else if (side == .input) .arguments else .printed;
-        if (!shaped) {
+        self.shape = .of(side, shaped);
+        if (self.shape == .stored) {
             self.length = display.length;
             if (self.length <= collapse_bytes) try self.pass(reads, display, &self.small);
             return;
@@ -1803,6 +1819,23 @@ const PartText = struct {
         }
     }
 };
+
+test "a tool part shows arguments for a shaped input, printed lines for a shaped output, stored bytes otherwise, and hides only empty arguments" {
+    const Row = struct { side: tool_fold.Side, shaped: bool, length: usize, shape: PartText.Shape, empty: bool };
+    for ([_]Row{
+        .{ .side = .input, .shaped = true, .length = 0, .shape = .arguments, .empty = true },
+        .{ .side = .input, .shaped = true, .length = 1, .shape = .arguments, .empty = false },
+        .{ .side = .input, .shaped = false, .length = 0, .shape = .stored, .empty = false },
+        .{ .side = .input, .shaped = false, .length = 4, .shape = .stored, .empty = false },
+        .{ .side = .output, .shaped = true, .length = 0, .shape = .printed, .empty = false },
+        .{ .side = .output, .shaped = true, .length = 4, .shape = .printed, .empty = false },
+        .{ .side = .output, .shaped = false, .length = 0, .shape = .stored, .empty = false },
+    }) |row| {
+        const text: PartText = .{ .shape = .of(row.side, row.shaped), .length = row.length };
+        try std.testing.expectEqual(row.shape, text.shape);
+        try std.testing.expectEqual(row.empty, text.empty());
+    }
+}
 
 const Measure = struct {
     count: usize = 0,
@@ -2068,7 +2101,7 @@ fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protoc
         };
         for (page.facts.items[0..page.facts.count]) |item| {
             var value = item.value.admission;
-            if (stop.value.stop.reach(value) != .excluded or !visibleMessage(value)) continue;
+            if (!stop.value.stop.lists(value)) continue;
             value.state = .excluded;
             if (wrote) try sink.feed("\n");
             wrote = true;

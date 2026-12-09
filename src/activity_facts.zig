@@ -178,6 +178,10 @@ pub const Item = struct {
             return if (message.state == .queued) .excluded else .settled;
         }
 
+        pub fn lists(self: Stop, message: Message) bool {
+            return self.reach(message) == .excluded and message.origin.personFacing();
+        }
+
         pub const Reach = enum { after, excluded, settled };
     };
     pub const ApprovalRequested = struct {
@@ -351,5 +355,24 @@ test "a stop excludes the messages still queued by its cutoff, and a settled one
     for (rows) |row| {
         const message: Item.Message = .{ .admission = row.admission, .key = .{}, .turn = null, .state = row.state, .content = .unavailable, .admitted_at = 0 };
         try std.testing.expectEqual(row.reach, stop.reach(message));
+    }
+}
+
+test "a stop lists only the messages it excluded that a person can see" {
+    const stop: Item.Stop = .{ .key = .{}, .turn = null, .cutoff = 5, .completion = .completed };
+    const named: NamedPeer = .{ .session = .{} };
+    const Row = struct { admission: u64, state: @FieldType(Item.Message, "state"), origin: Item.Origin, lists: bool };
+    for ([_]Row{
+        .{ .admission = 5, .state = .queued, .origin = .person, .lists = true },
+        .{ .admission = 5, .state = .queued, .origin = .{ .peer = named }, .lists = true },
+        .{ .admission = 5, .state = .queued, .origin = .server_event, .lists = true },
+        .{ .admission = 5, .state = .queued, .origin = .{ .action = 3 }, .lists = false },
+        .{ .admission = 5, .state = .applied, .origin = .person, .lists = false },
+        .{ .admission = 4, .state = .excluded, .origin = .person, .lists = false },
+        .{ .admission = 6, .state = .queued, .origin = .person, .lists = false },
+        .{ .admission = 6, .state = .queued, .origin = .{ .action = 3 }, .lists = false },
+    }) |row| {
+        const message: Item.Message = .{ .admission = row.admission, .key = .{}, .turn = null, .state = row.state, .content = .unavailable, .admitted_at = 0, .origin = row.origin };
+        try std.testing.expectEqual(row.lists, stop.lists(message));
     }
 }

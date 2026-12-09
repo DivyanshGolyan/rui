@@ -43,26 +43,16 @@ pub fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []
     }
     var buffers: [2][4096]u8 = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&buffers));
-    var closed = [2]bool{ false, options.discard_stderr };
-    var tally: rules.Tally = .{ .output = output };
-    while (!closed[0] or !closed[1]) {
+    var streams: rules.Streams = .init(output, options.discard_stderr);
+    while (streams.open()) {
         try checkHelper(io, deadline, cancel, clock);
         var progressed = false;
         for ([_]?std.posix.fd_t{ child.stdout.?.handle, if (child.stderr) |file| file.handle else null }, 0..) |maybe_fd, i| {
-            if (closed[i]) continue;
+            const stream: rules.Tally.Stream = @fromBackingInt(@intCast(i));
+            if (streams.ended(stream)) continue;
             const fd = maybe_fd orelse continue;
             const n = std.c.read(fd, &buffers[i], buffers[i].len);
-            if (n < 0) {
-                const e = std.posix.errno(n);
-                if (e == .AGAIN or e == .INTR) continue;
-                return error.InputOutput;
-            }
-            if (n == 0) {
-                closed[i] = true;
-                continue;
-            }
-            progressed = true;
-            try tally.take(@fromBackingInt(@intCast(i)), buffers[i][0..@intCast(n)]);
+            if (try streams.read(stream, n, std.posix.errno(n), &buffers[i])) progressed = true;
         }
         if (!progressed) try std.Io.sleep(io, .fromMilliseconds(5), .awake);
     }
@@ -91,5 +81,5 @@ pub fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []
         }
         try std.Io.sleep(io, .fromMilliseconds(5), .awake);
     }
-    return tally.used;
+    return streams.tally.used;
 }
