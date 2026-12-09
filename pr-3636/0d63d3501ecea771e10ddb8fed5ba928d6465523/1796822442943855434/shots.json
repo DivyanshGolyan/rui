@@ -1,0 +1,28 @@
+[
+  {
+    "name": "message-open-in-place",
+    "size": "140x40",
+    "files": {
+      "png": "message-open-in-place@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0d63d3501ecea771e10ddb8fed5ba928d6465523",
+    "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
+    "cells_sha256": "fd52d2f1bf4bd83437c0c2f6b9d5b01b41ec0277323c2217ff3e8b72b8ac681d"
+  },
+  {
+    "name": "tool-output-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-output-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0d63d3501ecea771e10ddb8fed5ba928d6465523",
+    "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+    "cells_sha256": "75d36d2e81a14332d8a685d6c3a2f64070e1c091c1d580ca6149e0f118a8321a"
+  }
+]
