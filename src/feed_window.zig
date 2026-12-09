@@ -1067,10 +1067,14 @@ pub const Window = struct {
         if (!self.groupOpen(head)) try self.toggleGroup(head);
     }
 
-    pub fn groupOpenContaining(self: *const Window, key: Key) bool {
-        const index = self.indexOf(key) orelse return false;
-        const group = tool_fold.groupAround(self.foldRows(), index) orelse return false;
-        return self.groupOpen(self.entries[group.first].key);
+    pub fn openGroupAt(self: *const Window, anchor: Feed.Anchor) ?Key {
+        const key = switch (anchor) {
+            .end => return null,
+            .at => |at| at.key,
+        };
+        const index = self.indexOf(key) orelse return null;
+        const group = tool_fold.groupAround(self.foldRows(), index) orelse return null;
+        return if (self.groupOpen(self.entries[group.first].key)) key else null;
     }
 
     pub fn closedGroupAround(self: *const Window, key: Key) ?Key {
@@ -2654,9 +2658,35 @@ test "an open Activity group follows its growing head without spending fold slot
         const head: Key = .{ .position = previous.position - 1 };
         try window.prepend(&.{.{ .key = head, .text = .{ .bytes = "earlier\n" }, .joins_group = true }});
         try window.openGroupContaining(target);
-        try testing.expect(window.groupOpenContaining(target));
+        try testing.expectEqual(@as(?Key, target), window.openGroupAt(.{ .at = .{ .key = target } }));
         try testing.expect(!window.groupOpen(previous));
         try testing.expect(window.groupOpen(head));
+    }
+}
+
+test "a staged page keeps open only the group its anchored row sits in while that group is open" {
+    var window: Window = .{};
+    const head: Key = .{ .position = 10 };
+    const member: Key = .{ .position = 11 };
+    const alone: Key = .{ .position = 12 };
+    try window.append(&.{
+        .{ .key = head, .text = .{ .bytes = "head\n" }, .joins_group = true },
+        .{ .key = member, .text = .{ .bytes = "member\n" }, .joins_group = true },
+        .{ .key = alone, .text = .{ .bytes = "alone\n" } },
+    });
+    const Case = struct { name: []const u8, anchor: Feed.Anchor, open: bool, want: ?Key };
+    const cases = [_]Case{
+        .{ .name = "following the end keeps nothing open", .anchor = .end, .open = true, .want = null },
+        .{ .name = "a pin in an open group keeps it open", .anchor = .{ .at = .{ .key = member, .line = 2 } }, .open = true, .want = member },
+        .{ .name = "a pin on an open group's head keeps it open", .anchor = .{ .at = .{ .key = head } }, .open = true, .want = head },
+        .{ .name = "a pin in a closed group keeps nothing open", .anchor = .{ .at = .{ .key = member } }, .open = false, .want = null },
+        .{ .name = "a pin outside any group keeps nothing open", .anchor = .{ .at = .{ .key = alone } }, .open = true, .want = null },
+        .{ .name = "a pin on a row the window no longer holds keeps nothing open", .anchor = .{ .at = .{ .key = .{ .position = 99 } } }, .open = true, .want = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        if (window.groupOpen(head) != case.open) try window.toggleGroup(head);
+        try testing.expectEqual(case.want, window.openGroupAt(case.anchor));
     }
 }
 

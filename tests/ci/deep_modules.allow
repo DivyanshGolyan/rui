@@ -90,9 +90,9 @@ shell-decision Installation.inspectBuild 12
 shell-decision Installation.prepareWithReporter 27
 shell-decision Installation.publishWithReporter 21
 shell-decision ModelLists.publishGeneration 12
-shell-decision Overview.appEvent 84
+shell-decision Overview.appEvent 77
 shell-decision Overview.appNext 18
-shell-decision Overview.deliver 38
+shell-decision Overview.deliver 35
 shell-decision Overview.drawPart 20
 shell-decision Overview.printFailure 11
 shell-decision Overview.restoreRelaunch 11
@@ -103,8 +103,8 @@ shell-decision SessionFrontend.appKey 19
 shell-decision SessionFrontend.freeze 15
 shell-decision SessionFrontend.runLine 12
 shell-decision SessionFrontend.settle 13
-shell-decision SessionFrontend.settleReader 79
-shell-decision SessionFrontend.updateReaderPresentation 60
+shell-decision SessionFrontend.settleReader 66
+shell-decision SessionFrontend.updateReaderPresentation 44
 shell-decision SessionFrontend.writeDeparture 16
 shell-decision SignIn.activateDrawn 33
 shell-decision SignIn.event 16
