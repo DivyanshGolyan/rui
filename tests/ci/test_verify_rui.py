@@ -2407,13 +2407,15 @@ while True:
     def test_comma_sizes_at_both_levels_execute_two_sizes_and_cli_sizes_pick_among_a_states_own(self):
         scenario = {"sizes": "100x30,46x30", "states": [
             {"name": "default", "open": "overview", "steps": []},
-            {"name": "pinned", "open": "overview", "steps": [], "sizes": "100x30"},
+            {"name": "pinned", "open": "overview", "steps": [], "sizes": "46x30,100x30"},
         ]}
         # A run's --sizes replaces the scenario's sizes but only picks among a state's own; a pinned state
         # sharing none of them keeps its own, as CI captures every state at 140x40 and 46x30.
-        cases = ((None, [(100, 30), (46, 30)], [(100, 30)]),
-                 ("90x20,50x15", [(90, 20), (50, 15)], [(100, 30)]),
-                 ("46x30,100x30", [(46, 30), (100, 30)], [(100, 30)]))
+        # The pinned state keeps its own order: it launches at its first size whatever order --sizes names.
+        cases = ((None, [(100, 30), (46, 30)], [(46, 30), (100, 30)]),
+                 ("90x20,50x15", [(90, 20), (50, 15)], [(46, 30), (100, 30)]),
+                 ("100x30,46x30", [(100, 30), (46, 30)], [(46, 30), (100, 30)]),
+                 ("100x30,90x20", [(100, 30), (90, 20)], [(100, 30)]))
         for override, default, pinned in cases:
             with self.subTest(override=override):
                 calls, records = self.run_frames_scenario(scenario, override)
