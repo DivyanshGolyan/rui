@@ -3164,7 +3164,7 @@ fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
         state.archived.refresh = null;
         return readArchived(state, effects, from);
     }
-    const screen = @max(@as(usize, state.size.height), 1);
+    const screen = screenRows(state);
     const margin = @max(screen, archived_page_rows);
     var focus = archivedFocus(state);
     if (focus.first > 3 * margin) {
@@ -3219,7 +3219,7 @@ fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
     var first: ?usize = null;
     var last: usize = 0;
     var line = span.first;
-    while (line < span.end and line < Lines.count(state)) : (line += 1) {
+    while (line < span.end and line - span.first < max_view_rows and line < Lines.count(state)) : (line += 1) {
         const entry = Lines.kind(state, line) orelse break;
         if (entry != .row) continue;
         first = first orelse entry.row;
@@ -3278,6 +3278,16 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
 
 /// The overview holds at most this many active chats; the Host keeps the rest (#2442).
 pub const max_rows = 1024;
+/// The most screen rows the overview reads around the person by: a taller terminal shows
+/// "more" lines past them rather than holding more chats.
+const max_screen_rows = 256;
+/// The most rows of a view the overview pages by; a terminal taller than this pages by its top
+/// rows only.
+const max_view_rows = 1024;
+
+fn screenRows(state: *const State) usize {
+    return std.math.clamp(@as(usize, state.size.height), 1, max_screen_rows);
+}
 /// How many chats the overview remembers what it showed of (their status, what the person saw),
 /// held or not.
 const max_seen = 4 * max_rows;
@@ -3453,7 +3463,7 @@ fn rosterPages(state: *State, effects: *Effects) void {
     if (state.archive != .active or state.walk.phase != .idle or !(state.older or state.newer)) return;
     const order = state.order.items;
     if (order.len == 0) return;
-    const screen = @max(@as(usize, state.size.height), 1);
+    const screen = screenRows(state);
     const focus = archivedFocus(state);
     const half = max_rows / 2;
     const next: Slice = if (state.older and order.len -| focus.end <= screen)
@@ -8272,8 +8282,12 @@ fn hostPage(host: []const Listed, cursor: session_list.ArchivedCursor, rows: []L
 }
 
 fn serveWindowWith(comptime size: usize, state: *State, host: []const Listed, first: Effects) !void {
+    return serveWindowRounds(size, 8, state, host, first);
+}
+
+fn serveWindowRounds(comptime size: usize, rounds: usize, state: *State, host: []const Listed, first: Effects) !void {
     var effects = first;
-    for (0..8) |_| {
+    for (0..rounds) |_| {
         var next: Effects = .{};
         var served = false;
         for (effects.slice()) |effect| switch (effect) {
@@ -9143,6 +9157,41 @@ fn wheelRows(state: *State, host: []const Listed, top_ref: *Reference, down: boo
     const asked = try step(state, .{ .viewport = .{ .first = next, .end = next + 10 } });
     try serveWindowWith(archived_page_rows, state, host, asked);
     return countReads(asked);
+}
+
+test "archived window stays bounded on a terminal taller than the rows it reads around the person" {
+    const total = 12 * max_screen_rows;
+    const refs = try std.testing.allocator.alloc([6]u8, total);
+    defer std.testing.allocator.free(refs);
+    const host = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(host);
+    for (refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "t{d:0>5}", .{at}) catch unreachable;
+    for (0..total) |index| {
+        const key: u64 = total - index;
+        host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
+    }
+    var state = try opened(&.{});
+    defer state.deinit();
+    // Taller than the view the overview pages by, and scrolled with views that fill it.
+    const height = 2 * max_view_rows;
+    state.size = .{ .width = 80, .height = height };
+    var effects: Effects = .{};
+    try changeArchiveView(&state, .archived, &effects);
+    try serveWindowRounds(window_test_page, 64, &state, host, effects);
+    const bound = max_view_rows + 6 * max_screen_rows + 2 * window_test_page;
+    var most: usize = 0;
+    var top: Reference = state.rows.items[state.order.items[0]].reference;
+    for (0..total / 64 + 8) |_| {
+        const at = position(&state, top) orelse return error.TestExpectedEqual;
+        const next = @min(at + 64, state.order.items.len -| 1);
+        top = state.rows.items[state.order.items[next]].reference;
+        const line = Lines.lineOf(&state, next);
+        const asked = try step(&state, .{ .viewport = .{ .first = line, .end = line + height } });
+        try serveWindowRounds(window_test_page, 64, &state, host, asked);
+        most = @max(most, heldArchived(&state));
+    }
+    try std.testing.expect(!state.archived.more_below);
+    try std.testing.expect(most <= bound);
 }
 
 test "archived window: a long wheel scroll after a selection holds the shown rows, not every row from the selection down" {
