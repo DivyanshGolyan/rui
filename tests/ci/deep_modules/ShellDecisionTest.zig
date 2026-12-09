@@ -127,8 +127,30 @@ test "try, unreachable and passing an error on decide nothing; a switch counts o
         // The same nine ifs, then two handled failures: past the limit.
         "pub fn handles(io: std.Io, n: u8) !u8 {\n" ++ ten["    if (n == 1) return 1;\n".len..] ++
         "\n    const a = (try get(io)) orelse 0;\n" ++
-        "    const b = get(io) catch null;\n" ++
+        "    const b = get(io) catch |err| if (err == error.Overflow) 1 else 2;\n" ++
         "    _ = .{ a, b };\n    return 0;\n}\n");
+}
+
+test "a catch that only names the failure as its own fact decides nothing; a fallback value or more still counts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "const std = @import(\"std\");\n" ++
+        "pub fn go() void {}\n" ++
+        "fn get(io: std.Io) !u8 {\n    _ = io;\n    return 1;\n}\n" ++
+        "fn fallback() u8 {\n    return 0;\n}\n";
+    // Ten ifs, then failures named by enum literals: stays at the limit.
+    try expectKeys(arena.allocator(), &.{}, head ++
+        "pub fn names(io: std.Io, n: u8) !u8 {\n" ++ ten ++
+        "\n    const a = get(io) catch .unreadable;\n" ++
+        "    const b = get(io) catch .failed;\n" ++
+        "    _ = .{ a, b };\n    return 0;\n}\n");
+    // Ten ifs, then one handler of each other shape: each passes the limit.
+    const handlers = [_][]const u8{ "null", "false", "true", "0", "\"none\"", "'x'", "fallback()", "|err| @intFromError(err)", "|err| if (err == error.Overflow) 1 else 2", "(.unreadable)", "undefined" };
+    for (handlers) |handler| {
+        errdefer std.debug.print("handler: {s}\n", .{handler});
+        const source = try std.fmt.allocPrint(arena.allocator(), "{s}pub fn handles(io: std.Io, n: u8) !u8 {{\n{s}\n    const a = get(io) catch {s};\n    _ = a;\n    return 0;\n}}\n", .{ head, ten, handler });
+        try expectKeys(arena.allocator(), &.{"shell.handles"}, source);
+    }
 }
 
 test "a function only test code runs is not flagged" {
