@@ -2,6 +2,7 @@ const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const tool_fold = @import("tool_fold.zig");
 const tool_input = @import("tool_input.zig");
+const bash_display = @import("bash_display.zig");
 const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const protocol = @import("protocol.zig");
@@ -1681,7 +1682,7 @@ const FeedActivity = struct {
 /// One part of an open tool row: a label, then its text the way a sent message shows (a short part whole,
 /// a long one its first lines and the mark that opens it in place), each line in the row's output band.
 fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At, item: protocol.ActivityItem, side: tool_fold.Side, shown: content_value.Available, whole: bool, tiles: bool, sink: anytype) !void {
-    var lines: PartLines(@TypeOf(sink)) = .{ .sink = sink };
+    var lines: PartLines(@TypeOf(sink)) = .{ .sink = sink, .side = side };
     const value = switch (shown) {
         .value => |value| value,
         // A part a database team deleted opens to say so (#2371).
@@ -1695,7 +1696,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
         .display => |display| display,
         .failure => |failure| return reads.failRead(failure),
     };
-    var text: PartText = .{};
+    var text: PartText = .{ .heading = headingWords(&item) };
     try text.read(reads, &display, side);
     const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .row = false, .part = side };
@@ -1711,7 +1712,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
 
 /// A part's label line in the row's output band: `▸`/`▾` and the mark that opens or closes it when the part is long.
 fn partLabel(sink: anytype, side: tool_fold.Side, mark: ?struct { target: Collapsed, whole: bool }) !void {
-    try sink.feed(tool_fold.output_marker);
+    try sink.feed(side.marker());
     if (mark) |long| {
         try writeCollapsed(sink, long.target, Mark.summary ++ (if (long.whole) "▾ " else "▸ ") ++ Mark.reset);
     } else try sink.feed("  ");
@@ -1726,14 +1727,23 @@ fn partLabel(sink: anytype, side: tool_fold.Side, mark: ?struct { target: Collap
 /// A part's text: its length, and a short part's bytes, read once to learn whether it shows whole. A call's arguments
 /// read as `key: value` lines when they are a JSON object, else as sent.
 const PartText = struct {
+    /// The words the row's heading shows, which the input leaves out where a member repeats them.
+    heading: []const u8 = "",
     length: usize = 0,
-    flat: bool = false,
+    shape: Shape = .stored,
     small: SmallPart = .{},
 
+    /// How the stored text shows: as stored, a call's arguments as `key: value` lines, or a Bash result as what the
+    /// command printed.
+    const Shape = enum { stored, arguments, printed };
+
     fn read(self: *PartText, reads: client.SessionReads, display: *const value_reads.Display, side: tool_fold.Side) !void {
-        const flat = if (side == .input) try flatLength(reads, display) else null;
-        self.flat = flat != null;
-        self.length = flat orelse display.length;
+        const shaped = switch (side) {
+            .input => try flatLength(reads, display, self.heading),
+            .output => try printedLength(reads, display),
+        };
+        self.shape = if (shaped == null) .stored else if (side == .input) .arguments else .printed;
+        self.length = shaped orelse display.length;
         if (self.length <= collapse_bytes) try self.pass(reads, display, &self.small);
     }
 
@@ -1747,17 +1757,35 @@ const PartText = struct {
         try self.pass(reads, display, target);
     }
 
-    /// Streams the text into `target`, as `key: value` lines when flat.
+    /// Streams the text into `target` in its shape.
     fn pass(self: *const PartText, reads: client.SessionReads, display: *const value_reads.Display, target: anytype) !void {
-        if (!self.flat) return stream(reads, display, target);
-        var lines: tool_input.Lines(@TypeOf(target)) = .{ .sink = target };
-        try stream(reads, display, &lines);
-        try lines.finish();
+        switch (self.shape) {
+            .stored => try stream(reads, display, target),
+            .arguments => {
+                var lines: tool_input.Lines(@TypeOf(target)) = .{ .sink = target, .heading = self.heading };
+                try stream(reads, display, &lines);
+                try lines.finish();
+            },
+            .printed => {
+                var lines: bash_display.Lines(@TypeOf(target)) = .{ .sink = target };
+                try stream(reads, display, &lines);
+                try lines.finish();
+            },
+        }
     }
 };
 
+/// How long a tool's output is once a Bash result shows only what the command printed.
+fn printedLength(reads: client.SessionReads, display: *const value_reads.Display) !?usize {
+    var count: tool_input.Count = .{};
+    var lines: bash_display.Lines(*tool_input.Count) = .{ .sink = &count };
+    try stream(reads, display, &lines);
+    try lines.finish();
+    return count.bytes;
+}
+
 /// How long a tool input is once shown as `key: value` lines, or null when it is not a JSON object and shows as sent.
-fn flatLength(reads: client.SessionReads, display: *const value_reads.Display) !?usize {
+fn flatLength(reads: client.SessionReads, display: *const value_reads.Display, heading: []const u8) !?usize {
     const Probe = struct {
         lines: tool_input.Lines(*tool_input.Count),
         refused: bool = false,
@@ -1770,11 +1798,21 @@ fn flatLength(reads: client.SessionReads, display: *const value_reads.Display) !
         }
     };
     var count: tool_input.Count = .{};
-    var probe: Probe = .{ .lines = .{ .sink = &count } };
+    var probe: Probe = .{ .lines = .{ .sink = &count, .heading = heading } };
     try stream(reads, display, &probe);
     if (probe.refused) return null;
     probe.lines.finish() catch return null;
     return count.bytes;
+}
+
+/// The plain words of a tool row's heading; none when the line links a chat, since a description never reads so.
+fn headingWords(item: *const protocol.ActivityItem) []const u8 {
+    const result = switch (item.value) {
+        .tool_result => |*result| result,
+        else => return "",
+    };
+    const line = if (result.presentation.line) |*line| line else return "";
+    return if (line.link == null) line.words.slice() else "";
 }
 
 /// A short part's bytes.
@@ -1789,12 +1827,12 @@ const SmallPart = struct {
     }
 };
 
-/// Starts every line of a tool part in the row's output band, indented to the tool's words. Line ends wait for
+/// Starts every line of a tool part with its part's mark (the input's band or the output's well), indented to the tool's words. Line ends wait for
 /// the next text, so the newlines that end a part's text and the one before its closing mark make one line end.
 fn PartLines(comptime Sink: type) type {
     return struct {
-        const prefix = tool_fold.output_marker ++ "  ";
         sink: Sink,
+        side: tool_fold.Side,
         line_start: bool = true,
         pending: usize = 0,
 
@@ -1819,13 +1857,14 @@ fn PartLines(comptime Sink: type) type {
 
         fn start(self: *@This()) !void {
             if (!self.line_start) return;
-            try self.sink.feed(prefix);
+            try self.sink.feed(self.side.marker());
+            try self.sink.feed("  ");
             self.line_start = false;
         }
 
         fn flush(self: *@This(), count: usize) !void {
             for (0..count) |_| {
-                if (self.line_start) try self.sink.feed(tool_fold.output_marker);
+                if (self.line_start) try self.sink.feed(self.side.marker());
                 try self.sink.feed("\n");
                 self.line_start = true;
             }

@@ -127,6 +127,7 @@ pub fn colours(caps: Caps) viewport.Colours {
         .failure = failure.fg,
         .band = of(caps, .{ .background = .bar }).bg,
         .user_band = of(caps, .{ .background = .user_message }).bg,
+        .well = of(caps, .{ .background = .well }).bg,
         .no_depth = caps.depth == .none,
         .selection = of(caps, .{ .background = .selection }).bg,
     };
@@ -156,6 +157,7 @@ pub fn of(caps: Caps, role: view.Style) vaxis.Style {
         .selection => .selection,
         .hover => .hover,
         .band => .alert,
+        .well => .well,
     };
     const fg: theme.Color = switch (role.colour) {
         .strong => theme.text(mode, depth, .strong, background),
@@ -285,7 +287,7 @@ test "widget indexed colours use nearest xterm entries and decided pins" {
             const direct = of(.{ .background = terminal }, role);
             const indexed = of(.{ .depth = .indexed, .background = terminal }, role);
             const expected_fg: u8 = if (terminal != null and colour == .attention) 58 else if (terminal != null and colour == .rule) 180 else if (terminal == null and ground == .selection and (colour == .quiet or colour == .mark)) 249 else Check.nearest(direct.fg.rgb);
-            const expected_bg: u8 = if (terminal == null and ground == .selection) 238 else Check.nearest(direct.bg.rgb);
+            const expected_bg: u8 = if (terminal == null and ground == .selection) 238 else if (terminal != null and ground == .well) 230 else Check.nearest(direct.bg.rgb);
             try std.testing.expectEqual(vaxis.Color{ .index = expected_fg }, indexed.fg);
             try std.testing.expectEqual(vaxis.Color{ .index = expected_bg }, indexed.bg);
         };

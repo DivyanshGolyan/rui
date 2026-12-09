@@ -1,13 +1,17 @@
 //! A tool call's arguments as people read them: a flat JSON object becomes one `key: value` line per member, with
 //! string values unescaped (so a command's newlines are real lines) and any other value left as its JSON text. A member
-//! set to null is left out, since it says the tool took its default.
+//! set to null is left out, since it says the tool took its default, and so is a string member that only repeats the
+//! tool's line (a call's description), which the row's heading already shows.
 //! Anything that is not a JSON object is refused, so the caller shows the arguments as they were sent.
 const std = @import("std");
+const saved_label = @import("saved_label.zig");
 
 pub const Error = error{NotObject};
 
 /// Longer keys are not arguments a person wrote: the input shows as sent.
 const max_key = 128;
+/// A description longer than this is not the heading's words, which a description's first 200 bytes make.
+const max_held = 1024;
 
 /// Streams `key: value` lines into `Sink` (anything with `feed([]const u8)`), a piece of JSON at a time.
 pub fn Lines(comptime Sink: type) type {
@@ -15,6 +19,8 @@ pub fn Lines(comptime Sink: type) type {
         const Self = @This();
 
         sink: Sink,
+        /// The words the row's heading shows; a string member saying the same is left out.
+        heading: []const u8 = "",
         state: State = .start,
         /// Inside a string: the escape being read, if any.
         escape: Escape = .none,
@@ -36,8 +42,12 @@ pub fn Lines(comptime Sink: type) type {
         key_length: usize = 0,
         /// The current raw value is `null`: its member is left out.
         skip: bool = false,
+        /// A string value held while it may still repeat the heading; once it cannot, it was written out.
+        held: [max_held]u8 = undefined,
+        held_length: usize = 0,
+        released: bool = false,
 
-        const State = enum { start, members, key, colon, value, string, raw, after, done };
+        const State = enum { start, members, key, colon, value, held, string, raw, after, done };
         const Escape = enum { none, backslash, unicode };
 
         pub fn feed(self: *Self, bytes: []const u8) !void {
@@ -74,18 +84,23 @@ pub fn Lines(comptime Sink: type) type {
                 .value => if (!space(c)) {
                     if (c == ',' or c == '}' or c == ']' or c == ':') return Error.NotObject;
                     self.skip = c == 'n';
-                    if (!self.skip) {
-                        if (self.members != 0) try self.sink.feed("\n");
-                        self.members += 1;
-                        try self.sink.feed(self.key[0..self.key_length]);
-                        try self.sink.feed(": ");
+                    if (c == '"' and self.heading.len != 0) {
+                        self.held_length = 0;
+                        self.released = false;
+                        self.state = .held;
+                        return;
                     }
+                    if (!self.skip) try self.begin();
                     if (c == '"') {
                         self.state = .string;
                     } else {
                         self.depth = 0;
                         self.state = (try self.rawByte(c)) orelse .raw;
                     }
+                },
+                .held => if (try self.stringByte(c)) {
+                    if (!self.released and !self.repeatsHeading()) try self.release();
+                    self.state = .after;
                 },
                 .string => if (try self.stringByte(c)) {
                     self.state = .after;
@@ -213,12 +228,43 @@ pub fn Lines(comptime Sink: type) type {
             try self.out(buffer[0..length]);
         }
 
-        /// Unescaped string bytes: a key's go to the held key, a value's to the sink.
+        /// Unescaped string bytes: a key's go to the held key, a held value's are held, any other's go to the sink.
         fn out(self: *Self, bytes: []const u8) !void {
-            if (self.state != .key) return self.sink.feed(bytes);
-            if (bytes.len > max_key - self.key_length) return Error.NotObject;
-            @memcpy(self.key[self.key_length..][0..bytes.len], bytes);
-            self.key_length += bytes.len;
+            switch (self.state) {
+                .key => {
+                    if (bytes.len > max_key - self.key_length) return Error.NotObject;
+                    @memcpy(self.key[self.key_length..][0..bytes.len], bytes);
+                    self.key_length += bytes.len;
+                },
+                .held => {
+                    if (!self.released and bytes.len > max_held - self.held_length) try self.release();
+                    if (self.released) return self.sink.feed(bytes);
+                    @memcpy(self.held[self.held_length..][0..bytes.len], bytes);
+                    self.held_length += bytes.len;
+                },
+                else => try self.sink.feed(bytes),
+            }
+        }
+
+        /// Starts writing the current member: a line break after the last one, then its key.
+        fn begin(self: *Self) !void {
+            if (self.members != 0) try self.sink.feed("\n");
+            self.members += 1;
+            try self.sink.feed(self.key[0..self.key_length]);
+            try self.sink.feed(": ");
+        }
+
+        /// Writes the held value's member and what was held; the rest of the value then goes straight out.
+        fn release(self: *Self) !void {
+            try self.begin();
+            try self.sink.feed(self.held[0..self.held_length]);
+            self.released = true;
+        }
+
+        /// Whether the held value says what the heading says, as the heading reads a description.
+        fn repeatsHeading(self: *const Self) bool {
+            const words = saved_label.readWords(saved_label.max_bytes, self.held[0..self.held_length]) orelse return false;
+            return std.mem.eql(u8, words.slice(), self.heading);
         }
     };
 }
@@ -236,10 +282,9 @@ pub const Count = struct {
     }
 };
 
-const testing = std.testing;
 
 const Collect = struct {
-    buffer: [256]u8 = undefined,
+    buffer: [2048]u8 = undefined,
     length: usize = 0,
 
     pub fn feed(self: *Collect, bytes: []const u8) !void {
@@ -279,14 +324,36 @@ test "tool input shows a flat object as key: value lines, at every split, and re
             break :shown collect.buffer[0..collect.length];
         };
         errdefer std.debug.print("json={s} split={d} shown={?s}\n", .{ case.json, split, shown });
-        if (case.lines) |lines| try testing.expectEqualStrings(lines, shown.?) else try testing.expectEqual(@as(?[]const u8, null), shown);
+        if (case.lines) |lines| try std.testing.expectEqualStrings(lines, shown.?) else try std.testing.expectEqual(@as(?[]const u8, null), shown);
         if (case.lines) |lines| {
             var count: Lines(*Count) = .{ .sink = undefined };
             var counted: Count = .{};
             count.sink = &counted;
             try count.feed(case.json);
             try count.finish();
-            try testing.expectEqual(lines.len, counted.bytes);
+            try std.testing.expectEqual(lines.len, counted.bytes);
         }
+    };
+}
+
+test "tool input leaves out a string member that repeats the heading, as the heading reads it" {
+    const cases = [_]struct { json: []const u8, lines: ?[]const u8 }{
+        .{ .json = "{\"cmd\":\"ls\",\"description\":\"List  the\\nfiles \"}", .lines = "cmd: ls" },
+        .{ .json = "{\"rui_call_description\":\"List the files\",\"q\":\"x\"}", .lines = "q: x" },
+        .{ .json = "{\"cmd\":\"List the files\"}", .lines = null },
+        .{ .json = "{\"description\":\"List other files\"}", .lines = "description: List other files" },
+        .{ .json = "{\"cmd\":\"ls\",\"note\":\"" ++ @as([1500]u8, @splat('a')) ++ "\"}", .lines = "cmd: ls\nnote: " ++ @as([1500]u8, @splat('a')) },
+    };
+    for (cases) |case| for (0..case.json.len + 1) |split| {
+        var collect: Collect = .{};
+        var out: Lines(*Collect) = .{ .sink = &collect, .heading = "List the files" };
+        const shown: ?[]const u8 = shown: {
+            out.feed(case.json[0..split]) catch break :shown null;
+            out.feed(case.json[split..]) catch break :shown null;
+            out.finish() catch break :shown null;
+            break :shown collect.buffer[0..collect.length];
+        };
+        errdefer std.debug.print("json={s} split={d} shown={?s}\n", .{ case.json, split, shown });
+        if (case.lines) |lines| try std.testing.expectEqualStrings(lines, shown.?) else try std.testing.expectEqual(@as(?[]const u8, null), shown);
     };
 }
