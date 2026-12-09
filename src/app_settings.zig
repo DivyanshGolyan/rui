@@ -915,11 +915,12 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const offers_restart = backend != null and backend.?.restart_host != null;
     const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
     // The notice line stays, empty, whenever the page can change anything, so a passing notice never grows the dialog.
+    const shown_notice = notice orelse if (offers_add or offers_restart) @as(?[]const u8, "") else null;
     const all = self.connection_rows.withTail(fields, .{
         .add = offers_add,
         .restart = offers_restart,
         .host = self.hostLine(),
-        .notice = notice orelse if (offers_add or offers_restart) @as(?[]const u8, "") else null,
+        .notice = shown_notice,
     }, caps.unicode);
     var per_connection: [Button.per_connection.len]Panel.KeyList.Control = undefined;
     var add: [1]Panel.KeyList.Control = undefined;
@@ -937,7 +938,8 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         count += 1;
     }
     if (self.connection_rows.restart_row) |row| {
-        rows[count] = .{ .row = row, .col = 3, .controls = controlsOf(&.{.restart}, live, &restart) };
+        // Restart Host keeps what it reports, the Host line under it, in view with it.
+        rows[count] = .{ .row = row, .col = 3, .controls = controlsOf(&.{.restart}, live, &restart), .through = row + 1 };
         count += 1;
     }
     self.reference_list.present(.{
@@ -947,6 +949,8 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         .style = keys.style,
         .strong = keys.strong,
         .buttons = if (count > 0) .{ .rows = rows[0..count], .focused = self.shown.button, .userdata = self, .pressed = clickButton } else null,
+        // The notice is the list's last line; it stays on screen however far the connections scroll.
+        .pin_last = shown_notice != null,
     }, self.pickable());
     // The page ends where the list ends, so the dialog's box is no larger than what it shows.
     var surface = try self.reference_list.widget().draw(ctx);

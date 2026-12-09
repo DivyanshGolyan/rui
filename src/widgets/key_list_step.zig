@@ -27,6 +27,12 @@ pub fn settle(shape: Shape, at: Position) Position {
     return moveTo(shape, .{ .selected = selected, .row_offset = clampOffset(shape, at.row_offset) }, selected, false);
 }
 
+/// Brings rows the keyboard is on (a button under or after the selection) into view without moving the selection; rows
+/// taller than the viewport show from their top.
+pub fn keep(shape: Shape, at: Position, rows: Block) Position {
+    return .{ .selected = at.selected, .row_offset = clampOffset(shape, reveal(shape, rows, at.row_offset, false)) };
+}
+
 pub fn next(shape: Shape, at: Position, event: Event) Position {
     const settled = settle(shape, at);
     if (shape.blocks.len == 0) return switch (event) {
@@ -208,6 +214,21 @@ test "SUI-204 a plain list scrolls one row at a time and one screenful a page, k
         try std.testing.expectEqual(@min(viewport, rows -| viewport), paged.row_offset);
         try std.testing.expectEqual(@as(usize, 0), next(shape, .{}, .{ .page = -1 }).row_offset);
     };
+}
+
+test "kept rows come into view wherever the list was scrolled, from above or below, and the selection never moves" {
+    var blocks: [6]Block = undefined;
+    const rows = stack(&blocks, blocks.len, 3);
+    const shape: Shape = .{ .blocks = &blocks, .total_rows = rows + 4, .viewport_height = 7 };
+    for (0..most(shape) + 1) |offset| {
+        for ([_]Block{ .{ .first = 0, .end = 1 }, .{ .first = 5, .end = 6 }, .{ .first = rows + 1, .end = rows + 4 }, .{ .first = 2, .end = 12 } }) |kept| {
+            const at = keep(shape, .{ .selected = 2, .row_offset = offset }, kept);
+            try std.testing.expectEqual(@as(usize, 2), at.selected);
+            try std.testing.expect(at.row_offset <= most(shape));
+            try std.testing.expect(overlaps(shape, kept, at.row_offset));
+            if (!oversized(shape, kept)) try std.testing.expect(kept.first >= at.row_offset and kept.end <= at.row_offset + shape.viewport_height);
+        }
+    }
 }
 
 test "SUI-205 settling is idempotent over the domain, and a press selects the pressed block in view" {
