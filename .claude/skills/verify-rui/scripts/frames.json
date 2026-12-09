@@ -4250,14 +4250,14 @@
           ]
         },
         {
-          "wait": "2998 more lines"
+          "wait": "output line 0002"
         },
         {
           "gone": "Opening tool output…"
         },
         {
           "mouse": {
-            "at": "2998 more lines",
+            "at": "┄",
             "do": "click"
           }
         },
