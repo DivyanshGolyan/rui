@@ -5,8 +5,11 @@ from host_process import wait_for
 from overview_fixture import world
 from terminal_screen import overview_selected
 from overview_groups_cases import Replies, answer, send, wait_state
-from overview_keyboard_cases import ALT_LEFT, ALT_RIGHT, FIRST_ROW
 from product_defaults import compaction_trigger, start_effort
+
+ALT_LEFT = b"\x1b[1;3D"
+ALT_RIGHT = b"\x1b[1;3C"
+FIRST_ROW = b"\x1b[H\x1b[1;2B\x1b[1;2B"
 
 
 def row(frame, label):

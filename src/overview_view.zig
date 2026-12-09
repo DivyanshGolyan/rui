@@ -5752,6 +5752,23 @@ test "SUI-101 creator tree folding and expansion" {
     try creatorHiddenOpenCase();
 }
 
+test "a tree key folds or expands only the list in front and unpasted, and never opens, replaces or reselects a chat" {
+    for ([_]bool{ false, true }) |under| for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |folded| for ([_]Action{ .collapse_tree, .expand_tree }) |action| {
+        var state = try opened(&.{
+            session("a1b2c3", .{ .working = ago(10) }, .{ .label = "A", .descendant_count = 1 }),
+            session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = "a1b2c3".* }),
+        });
+        defer testRelease(&state);
+        selectCursor(&state, .{ .row = "a1b2c3".* });
+        if (folded) _ = try press(&state, .collapse_tree);
+        const selected = state.cursor.selected;
+        try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .{ .action = action }, .under = under, .pasted = pasted, .wide = wide } }));
+        const now_folded = if (under or pasted) folded else action == .collapse_tree;
+        try expectOrder(&state, if (now_folded) &.{"A"} else &.{ "A", "Child" });
+        try std.testing.expectEqual(selected, state.cursor.selected);
+    };
+}
+
 test "the person folds at most as many chats as the overview holds, forgetting the oldest fold of a chat it no longer holds" {
     const root = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Root", .subtree_state_change_at = test_now_s - 1, .descendant_count = 1 });
     const leaf = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = "a1b2c3".* });
@@ -6962,11 +6979,12 @@ test "a first line with no answer is asked for again by the next listing" {
 }
 
 test "Host facts change only the counts line, and a row from before a restart still says working" {
-    var state = try opened(&.{
+    const listed = [_]Listed{
         session("k7m2qx", .{ .working = ago(40) }, .{ .label = "Admitted before the restart" }),
         session("h8q2mz", .{ .working = ago(5) }, .{ .label = "Admitted after it" }),
         session("d4e5f6", .{ .pending = ago(5) }, .{ .label = "Waiting for a slot" }),
-    });
+    };
+    var state = try opened(&listed);
     defer testRelease(&state);
     const before = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(before);
@@ -6977,6 +6995,20 @@ test "Host facts change only the counts line, and a row from before a restart st
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings(before[std.mem.indexOf(u8, before, tab_row_80).?..], after[std.mem.indexOf(u8, after, tab_row_80).?..]);
     try std.testing.expect(std.mem.indexOf(u8, after, " ◜ Admitted before the restart") != null);
+    // Reads that find nothing new change no presentation, so they ask for no frame; a change does.
+    var quiet = try opened(&listed);
+    defer testRelease(&quiet);
+    const facts: Host = .{ .instance = testToken(1).instance, .started_at = test_now_s - 20, .slots = 2, .slots_in_use = 2 };
+    _ = try step(&quiet, .{ .host = facts });
+    _ = try step(&quiet, .{ .memory = .{ .rui = 38 * mib, .tools = null } });
+    _ = try refresh(&quiet, .changed, testToken(2), &listed);
+    const revision = quiet.presentation_revision;
+    _ = try step(&quiet, .{ .host = facts });
+    _ = try step(&quiet, .{ .memory = .{ .rui = 38 * mib, .tools = null } });
+    _ = try refresh(&quiet, .changed, testToken(3), &listed);
+    try std.testing.expectEqual(revision, quiet.presentation_revision);
+    _ = try refresh(&quiet, .changed, testToken(4), &.{session("k7m2qx", .{ .finished = ago(1) }, .{ .label = "Admitted before the restart", .turn = 1 })});
+    try std.testing.expect(quiet.presentation_revision != revision);
 }
 
 test "a row from another Workspace keeps its title at every width" {
@@ -7108,6 +7140,11 @@ test "listings give each Session one program status record that follows its chan
         .{ .reference = "b4n8wd".*, .name = "Busy", .status = .done },
         .{ .reference = "z9y8x7".*, .name = "New", .status = .failed },
     }, sentRecords(&state, &records));
+    // A changed Label alone renames the record, though the work did not change.
+    _ = try refresh(&state, .changed, testToken(7), &.{session("b4n8wd", .{ .finished = ago(0) }, .{ .label = "Lane four", .turn = 3 })});
+    try expectRecords(&.{.{ .reference = "b4n8wd".*, .name = "Lane four", .status = .done }}, sentRecords(&state, &records));
+    _ = try refresh(&state, .changed, testToken(8), &.{session("b4n8wd", .{ .finished = ago(0) }, .{ .label = "Lane four", .turn = 3 })});
+    try std.testing.expect(state.statusesSettled());
 }
 
 test "statuses are owed while any is unsettled, and after a shown status until it is cleared" {
@@ -13219,4 +13256,112 @@ test "scrolling the mouse to the end of the held chats pages too" {
     const lines = Lines.count(&state);
     _ = try step(&state, .{ .viewport = .{ .first = lines - 10, .end = lines } });
     try std.testing.expect(state.band == .below);
+}
+
+test "a later Turn's finish the open chat read first is still a done record when the next listing shows it" {
+    const ref = "k7m2qx".*;
+    var state = try opened(&.{session(&ref, .{ .finished = ago(0) }, .{ .label = "Lane", .turn = 1 })});
+    defer testRelease(&state);
+    var records: [8]StatusRecord = undefined;
+    // A finish the first listing already shows is old news: no record.
+    try expectRecords(&.{}, sentRecords(&state, &records));
+    // The chat is open, and its conversation reads Turn 2's finish before any listing does: no record yet.
+    _ = try step(&state, .{ .conversation = ref });
+    _ = sentRecords(&state, &records);
+    _ = try step(&state, .{ .observed = .{ .reference = ref, .read_version = testToken(2), .work = fixtureWork(.{ .state = .{ .finished = ago(0) }, .turn = 2, .operation = 2 }), .opening = false } });
+    try expectRecords(&.{}, sentRecords(&state, &records));
+    // The next listing shows that finish: it is a done record.
+    _ = try refresh(&state, .changed, testToken(3), &.{session(&ref, .{ .finished = ago(0) }, .{ .label = "Lane", .turn = 2 })});
+    try expectRecords(&.{.{ .reference = ref, .name = "Lane", .status = .done }}, sentRecords(&state, &records));
+}
+
+test "a stop asked for but not yet answered says on departure that the chat was not stopped" {
+    const ref = "k7m2qx".*;
+    var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{})});
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = ref };
+    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
+    var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer departure.deinit();
+    try writeDeparture(&state, null, &departure.writer);
+    try std.testing.expectEqualStrings("rui: k7m2qx was not stopped.\n", departure.written());
+}
+
+test "a click on the list's needs-you edge opens the next chat that needs the person" {
+    var state = try opened(&.{
+        session("a1b2c3", .{ .idle = ago(10) }, .{ .label = "Rests" }),
+        session("w4w4w4", .{ .approval = ago(20) }, .{ .label = "Waits", .turn = 1, .first_action = 3 }),
+    });
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = "a1b2c3".* };
+    const effects = try step(&state, .{ .clicked = .{ .target = .next_question } });
+    try expectSelected(&state, "w4w4w4");
+    try std.testing.expect(hasEffect(effects, .open));
+    for (effects.slice()) |effect| if (effect == .open) try std.testing.expectEqualStrings("w4w4w4", &effect.open);
+}
+
+test "Settings and Sign-in may save defaults only while the overview is here and no Upgrade holds it" {
+    const unchanged: upgrade_status.Run = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } };
+    const Case = struct { left: bool = false, upgrade: session_upgrade.Upgrade = .{}, admits: bool };
+    for ([_]Case{
+        .{ .admits = true },
+        .{ .left = true, .admits = false },
+        .{ .upgrade = .{ .run = .checking }, .admits = false },
+        .{ .upgrade = .{ .run = .cancelling }, .admits = false },
+        .{ .upgrade = .{ .run = unchanged }, .admits = true },
+        .{ .upgrade = .{ .run = unchanged, .after = .reobserving }, .admits = false },
+        .{ .upgrade = .{ .after = .blocked }, .admits = false },
+    }, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        state.upgrade = case.upgrade;
+        if (case.left) _ = try step(&state, .leave);
+        try std.testing.expectEqual(case.admits, admitsDefaultsEdit(&state));
+    }
+}
+
+test "SUI-138 Archived membership follows whichever Host read is newer, the window's or the walk's" {
+    const archived_row = struct {
+        fn of(ref: *const [6]u8, seq: u64) Listed {
+            return session(ref, .{ .stopped = .{ .since = test_now_s - 60, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = seq });
+        }
+    }.of;
+    // The window read after the walk's page saw the chat active: the chat stays archived.
+    {
+        const target = "b4n8wd".*;
+        var state = try opened(&.{session(&target, .{ .approval = ago(1800) }, .{ .turn = 7, .first_action = 42 })});
+        defer testRelease(&state);
+        try std.testing.expect(hasEffect(try tickPast(&state, state.now_ms + list_interval_ms), .list));
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session(&target, .{ .approval = ago(1800) }, .{ .read_version = testToken(10), .turn = 7, .first_action = 42 })}, .answer = null } } });
+        var effects: Effects = .{};
+        try changeArchiveView(&state, .archived, &effects);
+        const read = effects.slice()[0].read_archived;
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(11), .rows = &.{archived_row(&target, 42)}, .first = 42, .last = 42, .more_above = false, .more_below = false } } });
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = testToken(10) } } } });
+        const row = state.find(target).?;
+        try std.testing.expectEqual(ArchiveState.archived, row.archive_state);
+        try std.testing.expectEqual(@as(?u64, 42), row.archive_seq);
+        try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
+    }
+    // The walk read the chat restored after the window saw it archived: the chat is active again.
+    {
+        const target = "z00000".*;
+        const other = "x00000".*;
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        try std.testing.expect(hasEffect(try tickPast(&state, state.now_ms + list_interval_ms), .list));
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session("a00000", .{ .idle = ago(1) }, .{ .read_version = testToken(10) })}, .answer = null } } });
+        var effects: Effects = .{};
+        try changeArchiveView(&state, .archived, &effects);
+        const read = effects.slice()[0].read_archived;
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(10), .rows = &.{ archived_row(&target, 42), archived_row(&other, 41) }, .first = 42, .last = 41, .more_above = false, .more_below = false } } });
+        try std.testing.expectEqual(@as(usize, 2), state.order.items.len);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session(&target, .{ .idle = ago(1) }, .{ .read_version = testToken(11) })}, .answer = .{ .delta = .changed, .since = testToken(10) } } } });
+        try std.testing.expectEqual(ArchiveState.active, state.find(target).?.archive_state);
+        try std.testing.expectEqual(@as(?u64, null), state.find(target).?.archive_seq);
+        try std.testing.expectEqual(ArchiveState.archived, state.find(other).?.archive_state);
+        try std.testing.expectEqual(@as(?u64, 41), state.find(other).?.archive_seq);
+        try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
+    }
 }

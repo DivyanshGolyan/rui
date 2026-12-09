@@ -63,9 +63,10 @@ pub const Connection = struct {
     sent_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
+    /// The one statement every message opens with, re-sent so no message relies on the one before it.
     settings: []const u8,
-    settings_count: u8,
-    settings_due: u8,
+    /// Whether the sent message's settings OK is still to come.
+    settings_due: bool,
     context: ?tls.Context,
     session: ?tls.Session,
     tls_active: bool,
@@ -100,8 +101,7 @@ pub const Connection = struct {
         self.stream_left = null;
         self.batch_limit = batch_bytes;
         self.settings = "";
-        self.settings_count = 0;
-        self.settings_due = 0;
+        self.settings_due = false;
         self.session = null;
         self.tls_active = false;
         self.cipher_len = 0;
@@ -158,10 +158,10 @@ pub const Connection = struct {
                     self.login_sent = true;
                 },
                 .start_tls => |n| try self.startTls(n),
-                .ok => if (self.settings_due != 0) {
-                    self.settings_due -= 1;
+                .ok => if (self.settings_due) {
+                    self.settings_due = false;
                 } else return event,
-                else => if (self.settings_due != 0) return error.ConnectionLost else return event,
+                else => if (self.settings_due) return error.ConnectionLost else return event,
             } else if (step.consumed == 0) try self.fill();
         }
     }
@@ -170,10 +170,9 @@ pub const Connection = struct {
         return (prefix_len + self.batch_limit) -| @max(self.writer.end, self.headLen());
     }
 
-    pub fn useSettings(self: *Connection, settings: []const u8, count: u8) void {
+    pub fn useSettings(self: *Connection, settings: []const u8) void {
         std.debug.assert(self.writer.end == 0 and settings.len < self.batch_limit);
         self.settings = settings;
-        self.settings_count = count;
     }
 
     fn headLen(self: *const Connection) usize {
@@ -233,7 +232,7 @@ pub const Connection = struct {
         self.writer.end = 0;
         self.send_buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
         self.queries += 1;
-        self.settings_due = self.settings_count;
+        self.settings_due = self.settings.len != 0;
         try self.transmit(self.send_buffer[0..end]);
     }
 
@@ -243,7 +242,7 @@ pub const Connection = struct {
         const len = self.settings.len + text_len;
         self.send_buffer[0..prefix_len].* = try self.client.query(len);
         self.queries += 1;
-        self.settings_due = self.settings_count;
+        self.settings_due = self.settings.len != 0;
         @memcpy(self.send_buffer[prefix_len..][0..self.settings.len], self.settings);
         self.writer.end = self.headLen();
         self.stream_left = prefix_len + len;
