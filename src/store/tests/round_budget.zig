@@ -82,6 +82,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/content_parts.zig"),
         @embedFile("../domain/public_parts.zig"),
         @embedFile("../domain/find_tools.zig"),
+        @embedFile("../domain/head_derivation.zig"),
         @embedFile("../domain/historical.zig"),
         @embedFile("../domain/history_floor.zig"),
         @embedFile("../domain/model_admission.zig"),
