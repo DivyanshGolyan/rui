@@ -1,0 +1,15 @@
+[
+  {
+    "name": "search-lands-tool",
+    "size": "140x40",
+    "files": {
+      "png": "search-lands-tool@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "60ab3a83d8a4a23b732b4109bc39ea2138b2af8b",
+    "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+    "cells_sha256": "634906c50c3f1dd6e5fa2b5f73882edb05bc40d6a51dd2dbfb6b718cb0749d68"
+  }
+]
