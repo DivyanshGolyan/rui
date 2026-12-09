@@ -426,6 +426,32 @@ class FramesTest(unittest.TestCase):
             ], "steps": [{"text": "/help"}, {"keys": ["Enter"]}, {"wait": "Keys", "timeout": 2}]},
         ]}
 
+    def test_deleted_content_sql_prepares_against_the_current_store_schema(self):
+        # A Store table rename once broke this SQL unseen, and the frame that failed left every later frame without a Host.
+        import codecs
+        import sqlite3
+        table = (SCRIPT.parents[4] / "src/store/rsql_table.zig").read_text()
+        literal = re.search(r'pub const sqlite_ddl = "((?:[^"\\]|\\.)*)";', table).group(1)
+        with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            database.executescript(codecs.decode(literal, "unicode_escape"))
+            for name, sql in vars(self.helper["DELETED_CONTENT_SQL"]).items():
+                with self.subTest(name):
+                    database.execute("EXPLAIN " + sql, (None,) * sql.count("?"))
+
+    def test_deleting_content_restarts_the_host_when_the_delete_fails(self):
+        helper = runpy.run_path(str(SCRIPT))
+        calls = []
+        def fail(*_):
+            raise helper["FrameFailure"]("no such Message")
+        run = types.SimpleNamespace(frame_served="served")
+        delete = helper["delete_message_content"]
+        delete.__globals__.update(stop_host=lambda _: calls.append("stop"), launch_host=lambda _: calls.append("launch"),
+                                  delete_stopped_content=fail)
+        with self.assertRaisesRegex(helper["FrameFailure"], "no such Message"):
+            delete(run, "abcdef", [9])
+        self.assertEqual(calls, ["stop", "launch"])
+        self.assertIsNone(run.frame_served)
+
     def test_tool_image_state_seeds_its_picture_and_opens_the_read_row(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         state = {entry["name"]: entry for entry in scenario["states"]}["chat-tool-image"]
