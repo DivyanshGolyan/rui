@@ -307,6 +307,11 @@ connection_failures: @import("connection_receipts.zig") = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
+/// The fixed memory the overview core's lists live in, lent to `state` at its init.
+storage: *view.Storage,
+/// The Host's model menu as last installed: a runtime cache beside the core, which knows only
+/// its facts and moves `models.revision` when an answer's menu replaces it.
+models_menu: model_picker.Menu = .{},
 search: overview_search.Search = .{},
 /// The search box's text, edited by the chat box's editor; bound to `search_bytes` when search opens.
 search_editor: @import("DraftEditor.zig") = .init(&.{}),
@@ -1598,6 +1603,8 @@ pub fn printFailure(err: anyerror, store: []const u8, session: ?view.Reference, 
 fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operations, interrupted: *client.Cancellation) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
+    const storage: *view.Storage = try .create(init.gpa);
+    errdefer storage.destroy(init.gpa);
     self.* = .{
         .init = init,
         .memory_override = process_memory.testOverride(init.environ_map.get("RUI_TEST_MEMORY_BYTES")),
@@ -1605,6 +1612,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .hooks = hooks,
         .ops = ops,
         .state = undefined,
+        .storage = storage,
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
@@ -1619,8 +1627,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_settings_line = .{ .props = .{ .caps = self.caps }, .userdata = self, .on_click = appClick };
     self.app_sessions.present(.{ .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick }, .on_pointer = .{ .userdata = self, .moved = appPointer } });
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
-    try self.state.init(init.gpa, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
-    errdefer self.state.deinit();
+    self.state.init(storage, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
     self.state.search = &self.search;
     if (options.launch) |launch| self.host.apply(.{ .launched = launch });
     return self;
@@ -1828,7 +1835,8 @@ fn destroy(self: *Self) void {
     for (self.commands.queued()) |job| job.deinit(self.init.gpa);
     self.closeLine();
     if (self.scratch) |file| file.close(self.init.io);
-    self.state.deinit();
+    self.storage.destroy(self.init.gpa);
+    self.models_menu.deinit(self.init.gpa);
     self.answer.deinit(self.init.gpa);
     self.init.gpa.destroy(self);
 }
@@ -1839,6 +1847,23 @@ const Next = union(enum) { leave, open: struct { reference: view.Reference, brow
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
+}
+
+/// Hands the core a model list answer's menu.
+fn menuRead(self: *Self, menu: model_picker.Menu) error{OutOfMemory}!?Next {
+    var owned = menu;
+    return self.menuAnswered(.{ .models = .{ .menu = .of(&owned) } }, &owned);
+}
+
+/// Sends the core an event carrying a menu's facts, then keeps the menu exactly when the core
+/// installed it (its revision moved), else frees it.
+fn menuAnswered(self: *Self, value: view.Event, menu: *model_picker.Menu) error{OutOfMemory}!?Next {
+    const before = view.models(&self.state).revision;
+    defer if (view.models(&self.state).revision != before) {
+        self.models_menu.deinit(self.init.gpa);
+        self.models_menu = menu.*;
+    } else menu.deinit(self.init.gpa);
+    return self.event(value);
 }
 
 const EventResult = struct { next: ?Next = null, intent_admission: view.IntentAdmission = .refused };
@@ -2097,18 +2122,19 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 outcome catch |err| return self.event(.{ .models = .failed(err) });
                 const menu = answer.menu.value;
                 answer.* = .none;
-                return self.event(.{ .models = .{ .menu = menu } });
+                return self.menuRead(menu);
             },
             .refresh => |issued| {
                 const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
+                var menu: model_picker.Menu = if (outcome) |_| answer.model_refresh.menu else |_| .{};
                 const reply: ?view.ModelRefreshAnswer = if (outcome) |_| .{
                     .ticket = .{ .instance = answer.model_refresh.ticket.instance, .generation = answer.model_refresh.ticket.generation },
                     .status = answer.model_refresh.status,
                     .cause = answer.model_refresh.cause,
-                    .menu = answer.model_refresh.menu,
+                    .menu = .of(&menu),
                 } else |_| null;
                 answer.* = .none;
-                return self.event(.{ .model_refresh = .{ .work = issued, .at_ns = now, .reply = reply } });
+                return self.menuAnswered(.{ .model_refresh = .{ .work = issued, .at_ns = now, .reply = reply } }, &menu);
             },
         },
         .saved_connections => {
@@ -2274,7 +2300,7 @@ fn memoryValue(raw: *anyopaque) ?view.Memory {
 fn modelsSnapshot(raw: *anyopaque) @import("model_choice.zig").Snapshot {
     const self: *Self = @ptrCast(@alignCast(raw));
     const shown = view.models(&self.state);
-    return .{ .menu = shown.menu, .revision = shown.revision, .ready = shown.ready, .limited = shown.limited };
+    return .{ .menu = if (shown.shows_menu) &self.models_menu else null, .revision = shown.revision, .ready = shown.ready, .limited = shown.limited };
 }
 
 fn chatReads(raw: *anyopaque) view.ChatReads {
@@ -6011,7 +6037,7 @@ test "new connection checks supersede pending refreshes and expiry preserves the
     defer rig.close();
     Stub.requests = 0;
     const overview = rig.overview;
-    _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}) } });
+    _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}));
     const account = @import("connection.zig").Name.parse("work").?;
     view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
@@ -6023,14 +6049,14 @@ test "new connection checks supersede pending refreshes and expiry preserves the
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 2), Stub.requests);
-    try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
+    try std.testing.expectEqualStrings("last-good", overview.models_menu.entries[0].id);
     view.checkConnection(&overview.state, account);
     view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 3), Stub.requests);
-    try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
+    try std.testing.expectEqualStrings("last-good", overview.models_menu.entries[0].id);
 }
 
 test "model refresh worker installs a successful reply" {
@@ -6049,14 +6075,14 @@ test "model refresh worker installs a successful reply" {
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
+    _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}));
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
     view.checkConnection(&overview.state, @import("connection.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
-    try std.testing.expectEqualStrings("old", view.models(&overview.state).menu.?.entries[0].id);
+    try std.testing.expectEqualStrings("old", overview.models_menu.entries[0].id);
     const Observation = struct {
         fn started(current: *Self) !bool {
             try current.dispatch(.all);
@@ -6066,7 +6092,7 @@ test "model refresh worker installs a successful reply" {
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Observation.started);
     try rig.answered();
     _ = try overview.complete();
-    try std.testing.expectEqualStrings("fresh", view.models(&overview.state).menu.?.entries[0].id);
+    try std.testing.expectEqualStrings("fresh", overview.models_menu.entries[0].id);
 }
 
 test "Settings' check of a connection runs the model refresh and reads back why it failed, for that connection alone" {
@@ -8073,20 +8099,20 @@ test "App settings Model borrow rebinds on every Overview menu replacement and e
         const rig = try openOverview();
         defer rig.close();
         const overview = rig.overview;
-        try std.testing.expect(try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "future-chat\ngpt-5.5\n" } } }}) } }) == null);
+        try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "future-chat\ngpt-5.5\n" } } }})) == null);
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.root.openSettings(&ctx);
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(page.model_choice.state.active);
-        try std.testing.expectEqual(view.models(&overview.state).menu.?, page.model_choice.menu);
+        try std.testing.expectEqual(@as(?*const model_picker.Menu, &overview.models_menu), page.model_choice.menu);
         try std.testing.expect(try overview.event(.{ .models = .unanswered }) == null);
         try std.testing.expect(page.model_choice.state.active);
         if (release) {
             try std.testing.expect(try overview.event(.leave) == null);
         } else {
-            try std.testing.expect(try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }}) } }) == null);
+            try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }})) == null);
         }
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(!page.hasChoice());
@@ -8156,10 +8182,10 @@ fn sui4ModelFilter() !void {
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.model_lists);
         _ = try overview.event(.{ .input = .{ .key = .{ .action = .first } } });
-        try std.testing.expect(try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{
+        try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{
             .{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
             .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
-        }) } }) == null);
+        })) == null);
         try std.testing.expect(try rig.press("kept draft") == null);
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
@@ -8167,7 +8193,7 @@ fn sui4ModelFilter() !void {
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(page.model_choice.state.active);
-        try std.testing.expectEqual(view.models(&overview.state).menu.?, page.model_choice.menu);
+        try std.testing.expectEqual(@as(?*const model_picker.Menu, &overview.models_menu), page.model_choice.menu);
         try app_events.send(&ctx, id, overview.root.widget(), page.widget());
         var filtered = try rig.shown(width, 24);
         defer filtered.deinit();
