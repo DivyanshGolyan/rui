@@ -412,6 +412,7 @@ test {
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
     _ = @import("slot_table.zig");
+    _ = @import("guarded.zig");
     _ = @import("history_memo.zig");
     _ = @import("named_scratch.zig");
     _ = @import("prefix_seal.zig");
