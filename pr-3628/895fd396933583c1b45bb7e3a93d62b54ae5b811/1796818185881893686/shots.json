@@ -1,0 +1,80 @@
+[
+  {
+    "name": "feed-keys-part",
+    "size": "140x40",
+    "files": {
+      "png": "feed-keys-part@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "895fd396933583c1b45bb7e3a93d62b54ae5b811",
+    "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose \u2504 line is lit; Enter opens the output in place.",
+    "cells_sha256": "e7029bf76ead598bb2f677257083df083ae7afcfede71d9f2135ad3c395e0f57"
+  },
+  {
+    "name": "feed-keys-part",
+    "size": "46x30",
+    "files": {
+      "png": "feed-keys-part@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "895fd396933583c1b45bb7e3a93d62b54ae5b811",
+    "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose \u2504 line is lit; Enter opens the output in place.",
+    "cells_sha256": "28ecad99a812e986f218926dd5ff67ead96f5f15b7f41574769142f9d376d1eb"
+  },
+  {
+    "name": "tool-open-long",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open-long@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "895fd396933583c1b45bb7e3a93d62b54ae5b811",
+    "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+    "cells_sha256": "cc20afefb5bb152de81b774303aebe7c1d2132dcdc49214ca7df8b642bbf1679"
+  },
+  {
+    "name": "tool-open-long",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open-long@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "895fd396933583c1b45bb7e3a93d62b54ae5b811",
+    "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+    "cells_sha256": "3891a0b25f48194b440ef6ed9904c521ae3fcaf6a83563fb4c943891f95ef82d"
+  },
+  {
+    "name": "tool-output-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-output-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "895fd396933583c1b45bb7e3a93d62b54ae5b811",
+    "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+    "cells_sha256": "1c6649c3a8368331d48c8776c73d56439c54001731b21e7f5bf90a6f32d62164"
+  },
+  {
+    "name": "tool-output-open",
+    "size": "46x30",
+    "files": {
+      "png": "tool-output-open@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "895fd396933583c1b45bb7e3a93d62b54ae5b811",
+    "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+    "cells_sha256": "1f41d53b12e16eef1cef7204775ebac0962330358cdb37fcdcf9d88102b3b665"
+  }
+]
