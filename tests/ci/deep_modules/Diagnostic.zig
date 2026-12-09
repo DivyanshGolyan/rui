@@ -21,6 +21,12 @@ pub const Lint = enum {
         return std.meta.stringToEnum(Lint, text);
     }
 
+    /// A measured lint's findings carry a number (shell-decision: the decisions made), and its allow
+    /// entries record it, so an allowed finding may shrink but never grow.
+    pub fn measured(lint: Lint) bool {
+        return lint == .@"shell-decision";
+    }
+
     /// The question that leads to a real fix, printed once per lint that has a new finding.
     pub fn help(lint: Lint) []const u8 {
         return switch (lint) {
@@ -77,6 +83,8 @@ pub const Diagnostic = struct {
     location: ?Location,
     notes: []const []const u8,
     picture: Picture,
+    /// The finding's size, for a measured lint.
+    measure: ?usize = null,
 };
 
 pub fn listed(w: *std.Io.Writer, names: []const []const u8) std.Io.Writer.Error!void {

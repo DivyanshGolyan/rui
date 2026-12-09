@@ -148,6 +148,74 @@ fn executionPopulation(calls: usize) !ExecutionPopulation {
     };
 }
 
+/// What the Host holds besides its running calls, and the descriptors other owners (MCP servers) add to execution.
+pub const Needs = struct {
+    inherited: usize,
+    line_capacity: usize,
+    ordinary_exchanges: usize,
+    control_exchanges: usize,
+    transport: Transport,
+    authentication_configured: bool,
+    os_tag: std.Target.Os.Tag,
+    extra_execution: usize = 0,
+
+    pub fn requirement(needs: Needs, calls: usize) !Requirement {
+        var result = try calculate(needs.inherited, calls, needs.line_capacity, needs.ordinary_exchanges, needs.control_exchanges, needs.transport, needs.authentication_configured, needs.os_tag);
+        result.execution = try add(result.execution, needs.extra_execution);
+        result.total = try add(result.total, needs.extra_execution);
+        return result;
+    }
+};
+
+/// How many calls the Host runs under its descriptor soft limit, and what that many need; or, when not even one
+/// call fits, what one call needs. A test ceiling (0 holds every call) lowers the calls but never below the
+/// descriptors one call needs.
+pub const Plan = union(enum) {
+    serving: struct { calls: usize, requirement: Requirement },
+    short: Requirement,
+};
+
+pub fn plan(needs: Needs, soft_limit: usize, call_ceiling: ?usize) !Plan {
+    const one = try needs.requirement(1);
+    const fitted = fitCalls(one.total - try callDescriptors(1), soft_limit) catch return .{ .short = one };
+    const calls = if (call_ceiling) |ceiling| @min(ceiling, fitted) else fitted;
+    return .{ .serving = .{ .calls = calls, .requirement = try needs.requirement(@max(calls, 1)) } };
+}
+
+test "the Host runs the most calls that fit, a test ceiling lowers them, and a limit below one call is short" {
+    const needs: Needs = .{ .inherited = 3, .line_capacity = 32, .ordinary_exchanges = 10, .control_exchanges = 3, .transport = .requests, .authentication_configured = false, .os_tag = .linux, .extra_execution = 7 };
+    const one = try needs.requirement(1);
+    const bare = try calculate(3, 1, 32, 10, 3, .requests, false, .linux);
+    try std.testing.expectEqual(bare.execution + 7, one.execution);
+    try std.testing.expectEqual(bare.total + 7, one.total);
+    const reserve = one.total - try callDescriptors(1);
+    const ten = (try needs.requirement(10)).total;
+    const Row = struct { limit: usize, ceiling: ?usize, calls: ?usize };
+    for ([_]Row{
+        .{ .limit = one.total - 1, .ceiling = null, .calls = null },
+        .{ .limit = one.total - 1, .ceiling = 0, .calls = null },
+        .{ .limit = 0, .ceiling = null, .calls = null },
+        .{ .limit = one.total, .ceiling = null, .calls = 1 },
+        .{ .limit = one.total, .ceiling = 5, .calls = 1 },
+        .{ .limit = one.total, .ceiling = 0, .calls = 0 },
+        .{ .limit = ten, .ceiling = null, .calls = 10 },
+        .{ .limit = ten + 1, .ceiling = null, .calls = try fitCalls(reserve, ten + 1) },
+        .{ .limit = ten, .ceiling = 4, .calls = 4 },
+        .{ .limit = ten, .ceiling = 0, .calls = 0 },
+        .{ .limit = ten, .ceiling = 50, .calls = 10 },
+    }) |row| switch (try plan(needs, row.limit, row.ceiling)) {
+        .short => |short| {
+            try std.testing.expectEqual(null, row.calls);
+            try std.testing.expectEqual(one, short);
+        },
+        .serving => |serving| {
+            try std.testing.expectEqual(row.calls.?, serving.calls);
+            try std.testing.expectEqual(try needs.requirement(@max(serving.calls, 1)), serving.requirement);
+            try std.testing.expect(serving.requirement.total <= row.limit);
+        },
+    };
+}
+
 pub fn validate(requirement: usize, soft_limit: ?usize) !void {
     if (soft_limit) |limit| {
         if (requirement > limit) return error.DescriptorCapacityInsufficient;
