@@ -2140,6 +2140,12 @@ const CaptureRouting = struct {
         defer std.crypto.secureZero(u8, &bytes);
         const text = @import("private_file.zig").readAt(io, parent, route_name, &bytes) catch return error.InvalidRequestRecord;
         @import("private_file.zig").validateDirectory(io, parent) catch return error.InvalidRequestRecord;
+        return parse(text);
+    }
+
+    /// A saved routing file's text: this format, and exactly one absolute place, a Host directory or a
+    /// runtime hint, that fits its bound.
+    fn parse(text: []const u8) error{InvalidRequestRecord}!CaptureRouting {
         const Fields = struct { format: u8, host_directory: []const u8, runtime_hint: []const u8 };
         var storage: [2048]u8 = undefined;
         defer std.crypto.secureZero(u8, &storage);
@@ -2153,6 +2159,32 @@ const CaptureRouting = struct {
         return result;
     }
 };
+
+test "a capture's routing file names exactly one absolute place in this format" {
+    const long = "/" ++ @as([CaptureRouting.Path.max_bytes]u8, @splat('a'));
+    const Row = struct { text: []const u8, host: ?[]const u8 = null, runtime: ?[]const u8 = null };
+    for ([_]Row{
+        .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"\"}", .host = "/h/rui", .runtime = "" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"/run/user/1\"}", .host = "", .runtime = "/run/user/1" },
+        .{ .text = "{\"format\":2,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"/run/user/1\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"h/rui\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"run/user/1\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"" ++ long ++ "\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"\",\"extra\":1}" },
+        .{ .text = "not json" },
+        .{ .text = "" },
+    }) |row| {
+        const got = CaptureRouting.parse(row.text);
+        if (row.host) |host| {
+            const routing = try got;
+            try std.testing.expectEqualStrings(host, routing.host_directory.slice());
+            try std.testing.expectEqualStrings(row.runtime.?, routing.runtime_hint.slice());
+        } else try std.testing.expectError(error.InvalidRequestRecord, got);
+    }
+}
 
 /// Evidence for a caller that must reopen the exact capture, including fields
 /// omitted from MutationTarget and the separately saved Host placement.
