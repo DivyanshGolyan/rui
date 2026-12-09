@@ -1,4 +1,3 @@
-"""Run two compatible acceptance groups on one hosted Linux worker."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -54,8 +53,6 @@ def init(environment, *command):
     child = subprocess.Popen(command, env=env, start_new_session=True)
     for signum in early:
         forward(signum, None)
-    # Several process fixtures verify that a terminated process group actually
-    # disappears. Reap orphaned children while the named fixture runs.
     while True:
         pid, status = os.waitpid(-1, 0)
         if pid == child.pid:
@@ -125,7 +122,6 @@ def report(pending, summary_path):
         try:
             code, output, summary = worker.result()
         except OSError:
-            # Failure to establish a lane is still a failed named gate.
             code, output, summary = 1, traceback.format_exc(), None
         print(f'::group::{name}: {shlex.join(command)}', flush=True)
         print(output, end='', flush=True)

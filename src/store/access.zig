@@ -490,13 +490,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             const commits = a.bindCommit();
             if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;
-            if (commits) {
-                if (a.store.engine.settleCommit()) |_| {
-                    if (a.failure) |err| if (err == error.CommitOutcomeUnknown) {
-                        a.failure = null;
-                    };
-                } else |err| a.failure = err;
-            }
+            if (commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;
         }
 

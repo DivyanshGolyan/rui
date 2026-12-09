@@ -7,7 +7,6 @@ from release_numbers import (ZIG_STRING, format_source, git, main_base, migratio
 
 ROOT = Path(__file__).resolve().parents[2]
 SIDE_TABLE_ONLY = ("command", "tool_record", "admission")
-# The stamp columns are a fact of every table (catalog.zig's stamp_columns), so no side table can hold them.
 STAMP_COLUMNS = frozenset(re.findall(r'"(\w+)"', re.search(r"pub const stamp_columns = \[_\]\[\]const u8\{([^}]*)\}",
                                                            (ROOT / "src/store/catalog.zig").read_text())[1]))
 ALTER = re.compile(r"ALTER TABLE (\w+) ", re.IGNORECASE)

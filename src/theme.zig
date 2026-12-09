@@ -11,7 +11,6 @@ const Palette = struct {
     ground: Rgb,
     selvedge: Rgb,
     selection: Rgb,
-    /// What a tool sent back sits in a well set apart from the tool's band.
     well: Rgb,
     strong: Rgb,
     body: Rgb,
@@ -150,7 +149,6 @@ const indexed = blk: {
     for (std.enums.values(Mode)) |mode| {
         const table = tables.getPtr(mode);
         for (std.enums.values(Background)) |ground| {
-            // The light well's nearest entry is the ground's own 255; 230 keeps it apart without the terminal's own white.
             table.backgrounds.set(ground, if (mode == .dark and ground == .selection) 238 else if (mode == .light and ground == .well) 230 else nearestIndex(background(mode, .direct, ground).direct));
             var colours = std.enums.EnumArray(Text, u8).initUndefined();
             for (std.enums.values(Text)) |role| {
@@ -158,7 +156,6 @@ const indexed = blk: {
             }
             table.texts.set(ground, colours);
         }
-        // The nearest entry to the light thread's tan, 181, reads pink; 180 keeps it tan.
         table.thread = if (mode == .light) 180 else nearestIndex(palette(mode).thread);
     }
     break :blk tables;

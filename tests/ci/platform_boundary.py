@@ -248,13 +248,12 @@ def self_executable_violations(root=ROOT):
     return found
 
 
-# The variables src/terminal.zig's Environment reads, plus the ones it reads through its `known` table.
 TERMINAL_OWNER = "src/terminal.zig"
 TERMINAL_VARIABLES = ("TERM", "LC_ALL", "LC_CTYPE", "LANG", "NO_COLOR", "COLORTERM", "WT_SESSION", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
 
 
 def terminal_environment_violations(root=ROOT):
-    from caller_errors import lex, production  # select_tests.py imports this module in copies that omit caller_errors
+    from caller_errors import lex, production
     found = []
     for file in sorted(root.glob("src/**/*.zig")):
         path = file.relative_to(root).as_posix()

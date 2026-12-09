@@ -167,8 +167,6 @@ def missing_assistant_entries():
         {"type": "response.completed", "response": {"id": "synthetic-certificates", "model": "gpt-6-luna",
          "status": "completed", "output": items}}])
     failures = []
-    # Each damage is an input to the Store's certificate check and each route is a read path that
-    # reaches it; every damage and every route runs once, not their product.
     for fault, route in (("commentary", "exact"), ("final", "activity"), ("cross-operation", "full")):
         with tempfile.TemporaryDirectory(prefix="rui-message-certificates-") as root:
             state = canonical_fixture_root(root)
@@ -215,7 +213,6 @@ def missing_assistant_entries():
                 if not damaged:
                     failures.append((fault, route, head, body))
                 else:
-                    # A damaged Session answers its own reads and leaves the Host serving (#3338).
                     assert process.poll() is None, "a damaged Session's read shut down the Host"
                     assert f.read_result(store, "first") == b"Selected answer"
             except BaseException:

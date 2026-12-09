@@ -9,7 +9,6 @@ pub const PerConnection = struct {
     tables: connection_names.NameArray(TurnStates) = .{},
     usage: ?*ConnectionUsage = null,
 
-    /// The tables start with no entry storage; `extend` gives each one its entries as the run's call regions grow.
     pub fn init(self: *PerConnection, names: []const connection.Name, usage: ?*ConnectionUsage) void {
         std.debug.assert(names.len <= connection.max_served);
         self.tables = .{};
@@ -17,13 +16,11 @@ pub const PerConnection = struct {
         for (names) |name| self.tables.set(name, .{}) catch unreachable;
     }
 
-    /// Gives the table at `index` (its place in the names given to `init`) its entry storage.
     pub fn extend(self: *PerConnection, index: usize, entries: []TurnStates.Entry) void {
         std.debug.assert(index < self.tables.len);
         self.tables.values[index].extend(entries);
     }
 
-    /// The entries every table can hold: the smallest across tables, or `maxInt` when no names are served.
     pub fn capacity(self: *const PerConnection) usize {
         var smallest: usize = std.math.maxInt(usize);
         for (self.tables.values[0..self.tables.len]) |table| smallest = @min(smallest, table.entries().len);
@@ -50,8 +47,6 @@ pub const PerConnection = struct {
         return .{ .epoch = replayed.epoch, .value = replayed.value };
     }
 
-    /// The epoch a request outside a Turn (a usage read) runs under: the same owner rule a Turn's replay applies. Called
-    /// through the sink, under the reactor's lock.
     fn bindFor(context: *anyopaque, served: connection.Name, owner: TurnStates.Owner) u64 {
         const self: *PerConnection = @ptrCast(@alignCast(context));
         const epoch = self.get(served).bind(owner);
@@ -65,25 +60,16 @@ pub const PerConnection = struct {
     }
 };
 
-/// One served name's Turn values. The first `held` entries of `entries` hold values and the rest are free, so a
-/// capture takes the next free entry, and once full it reuses the least recently used one in place. Storage only
-/// grows, and an entry keeps its index, so `index` and the list links never need fixing up after a growth.
 pub const TurnStates = struct {
-    /// Storage never moves; only its length grows. The run thread publishes a longer length after the new pages are
-    /// mapped, and the transport thread reads it under the reactor's lock, so the two never race on the slice.
     storage: [*]Entry = undefined,
     length: std.atomic.Value(usize) = .init(0),
-    /// Set and read on the run thread only.
     based: bool = false,
-    /// Turn id to the index of its entry.
     index: std.AutoHashMapUnmanaged(u64, u32) = .{},
     held: usize = 0,
-    /// Least recently used first. A replay or a capture makes its entry the newest.
     oldest: ?u32 = null,
     newest: ?u32 = null,
     owner: ?Owner = null,
     epoch: u64 = 0,
-    /// Counts the entries read through `entryAt`, so a test can check what one lookup touched.
     touches: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
     pub const Owner = provider.RoutingOwner;
@@ -101,9 +87,6 @@ pub const TurnStates = struct {
         value: []const u8,
     };
 
-    /// Gives the table its storage. Storage only grows: the new slice starts with the old one, so entries keep their indices.
-    /// The first call fixes the storage's base; the Host makes it before the transport thread starts
-    /// (`executionMain`), so later calls only publish a longer length and the base is never written again.
     pub fn extend(self: *TurnStates, grown: []Entry) void {
         if (self.based) {
             std.debug.assert(grown.ptr == self.storage);
@@ -130,7 +113,6 @@ pub const TurnStates = struct {
         return .{ .epoch = self.epoch, .value = self.entryAt(index).held.?.value };
     }
 
-    /// A new owner drops the previous owner's values and starts the next epoch; the same owner keeps its epoch.
     pub fn bind(self: *TurnStates, owner: Owner) u64 {
         if (self.owner == null or !std.mem.eql(u8, &self.owner.?, &owner)) {
             self.dropAll();
@@ -162,7 +144,6 @@ pub const TurnStates = struct {
         self.* = undefined;
     }
 
-    /// The next free entry while the prefix has room; otherwise the least recently used entry, whose value is dropped.
     fn claim(self: *TurnStates) u32 {
         if (self.held < self.entries().len) {
             const slot: u32 = @intCast(self.held);
@@ -177,7 +158,6 @@ pub const TurnStates = struct {
         return victim;
     }
 
-    /// Frees every held value by walking the list, so the cost follows the held entries, not the storage.
     fn dropAll(self: *TurnStates) void {
         var cursor = self.oldest;
         while (cursor) |index| {
@@ -192,7 +172,6 @@ pub const TurnStates = struct {
         self.newest = null;
     }
 
-    /// The index of the entry holding `turn_id`. A hit reads that one entry; a miss reads none.
     fn find(self: *TurnStates, turn_id: u64) ?u32 {
         const index = self.index.get(turn_id) orelse return null;
         std.debug.assert(self.entryAt(index).held.?.turn_id == turn_id);
@@ -413,8 +392,6 @@ fn valueOf(buf: []u8, id: u64) []const u8 {
     return std.fmt.bufPrint(buf, "t{d}", .{id}) catch unreachable;
 }
 
-/// Checks ids 0..hi+1: those in lo..hi other than `skip` must replay their `valueOf` value, every other id must replay "".
-/// A hit makes its entry the newest, so callers check ids in the order the LRU list should keep.
 fn expectHeldRange(states: *TurnStates, owner: TurnStates.Owner, lo: u64, hi: u64, skip: ?u64, buf: []u8) !void {
     for (0..hi + 2) |n| {
         const id: u64 = n;
@@ -438,24 +415,20 @@ test "turn state LRU domain: capture, replay, bind and eviction hold for every c
         defer states.deinit();
         var buf: [16]u8 = undefined;
 
-        // Start with one entry, then grow to the capacity under test; the first entry keeps its index.
         states.extend(storage[0..1]);
         const first = states.replay(0, account).epoch;
         states.capture(0, first, "t0");
         states.extend(storage[0..capacity]);
 
-        // Captures past the capacity evict the least recently used value, so ids 0..2 go and ids 3..capacity+2 stay.
         for (1..capacity + 3) |n| states.capture(@intCast(n), first, valueOf(&buf, n));
         try expectHeldRange(&states, account, 3, capacity + 2, null, &buf);
 
-        // A replay makes its entry the newest, so the next capture evicts the next oldest value instead.
         try std.testing.expectEqualStrings("t3", states.replay(3, account).value);
         const next_id: u64 = capacity + 3;
         states.capture(next_id, first, valueOf(&buf, next_id));
         const victim: u64 = if (capacity == 1) 3 else 4;
         try expectHeldRange(&states, account, 3, next_id, victim, &buf);
 
-        // A new owner drops every held value and starts the next epoch; the same owner keeps that epoch.
         const next = states.bind(other);
         try std.testing.expect(next != first);
         try std.testing.expectEqual(@as(usize, 0), states.held);

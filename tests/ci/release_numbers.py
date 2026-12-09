@@ -8,7 +8,6 @@ STEPS_OWNER = "src/store/migrations.zig"
 SCHEMA_SOURCES = (SCHEMA, STEPS_OWNER, "src/store/catalog.zig")
 STEPS = re.compile(r"^pub const steps = \[_\]Step\{", re.MULTILINE)
 BASELINE = re.compile(r"^pub const baseline: u32 = (\d+);$", re.MULTILINE)
-# Before the steps moved to migrations.zig, schema.zig declared the number and numbered each step by hand.
 EARLIER_VERSION = re.compile(r"^pub const schema_version: u32 = (\d+);$", re.MULTILINE)
 EARLIER_MIGRATIONS = re.compile(r"^pub const migrations = \[_\]Migration\{", re.MULTILINE)
 EARLIER_FROM = re.compile(r"\.from\s*=\s*(\d+),?")
@@ -37,9 +36,6 @@ def main_base(root):
 
 
 def stack_bases(root):
-    """The commits a PR's own changes start from: every merge base with the branch it stacks on, named by
-    GITHUB_BASE_REF (CI sets it; set it by hand to push a stacked PR), else main's merge base. A stack that merged
-    main on both levels has several merge bases."""
     base_ref = os.environ.get("GITHUB_BASE_REF")
     if base_ref and base_ref != "main":
         return git(root, "merge-base", "--all", "HEAD", f"origin/{base_ref}").split()
@@ -53,8 +49,6 @@ def has_file(root, revision, path):
 
 
 def format_source(root, revision=None):
-    """The text that declares the Store format at `revision` (the working tree when None): migrations.zig, or
-    schema.zig at a revision from before the steps moved there."""
     for path in (STEPS_OWNER, SCHEMA, "src/store.zig"):
         if revision is None and (root / path).exists():
             return (root / path).read_text()
@@ -64,7 +58,6 @@ def format_source(root, revision=None):
 
 
 def schema_version(source):
-    """The Store format `source` (format_source's text) reaches: one step per format past the baseline."""
     if STEPS.search(source):
         return int(BASELINE.search(source)[1]) + len(migration_steps(source))
     match = EARLIER_VERSION.search(source)
@@ -74,7 +67,6 @@ def schema_version(source):
 
 
 def migration_steps(source):
-    """Each step's text without layout or comments, keyed by the format it moves a Store from."""
     if match := STEPS.search(source):
         baseline = int(BASELINE.search(source)[1])
         return {baseline + position: text for position, text in enumerate(step_texts(source, match.end()))}

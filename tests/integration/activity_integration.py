@@ -77,9 +77,7 @@ def mock_reply(path, store, mode, body, advertised=None, ok=False):
 
 def main():
     global SESSION
-    # How many of the newest calls awaiting presentation a page carries, read from the client's own CallActivity.
     CALL_ACTIVITY_ENTRIES = int(subprocess.run([str(CALLER), "limits"], capture_output=True, check=True, timeout=10).stdout)
-    # Two calls more than a page carries, so the oldest fall outside it; the permission-pending call comes last so it stays inside.
     CALLS = [("unknown", f"rejected-{i}", TEXT if i == 1 else "{}") for i in range(1, CALL_ACTIVITY_ENTRIES + 2)]
     CALLS += [("bash", "exact-call", '{"cmd":"exit 0","timeout_ms":null,"description":"Exit with success"}')]
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -248,8 +246,6 @@ def main():
             assert history(store, stopped_end)[1] == stopped, "restart changed fixed activity"
             stop_process(process)
             process = None
-            # Each damage is an input to the Session's damage check and each read is a path to it; each
-            # runs once, not their product.
             for corrupt, position, ordinal, mode in (("UPDATE turn SET outcome_position=NULL WHERE outcome_code IS NOT NULL", pending[0]["position"], 0, "page"),
                     ("UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1000 WHERE item_kind=3 AND operation_id=(SELECT min(operation_id) FROM model_output_item WHERE item_kind=3)", results[0]["position"], results[0]["ordinal"], "content")):
                 with sqlite3.connect(store / "rui.sqlite3") as db:
@@ -257,7 +253,6 @@ def main():
                     db.execute(corrupt)
                 process, fields = start_host(store, provider)
                 args = ("null", int(position)-1, "null", "forward") if mode == "page" else (position, ordinal)
-                # A damaged Session answers its own reads and leaves the Host serving (#3338).
                 caller(store, mode, *args, ok=False)
                 assert command("session", "list", "--store", store), "the Host stopped serving after a damaged Session's read"
                 assert process.poll() is None, "a damaged Session's read shut down the Host"

@@ -1,13 +1,8 @@
-//! The Store's migration steps, oldest first. A Store at format F has applied the first F - baseline steps, so
-//! a step's format number is its position: a format change appends one step at the end. Main's steps never
-//! change once a release has shipped them (tests/ci/test_store_schema_version.py).
-
 pub const Step = struct {
     sqlite: []const [:0]const u8,
     mysql: []const [:0]const u8,
 };
 
-/// The oldest Store format a build migrates.
 pub const baseline: u32 = 51;
 
 pub const steps = [_]Step{
@@ -766,8 +761,6 @@ pub const steps = [_]Step{
             "ALTER TABLE turn ADD COLUMN turn_outcome_unpositioned_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN outcome_position IS NULL THEN session_ref END) STORED AFTER turn_unpositioned_lead, ADD INDEX turn_outcome_unpositioned(turn_outcome_unpositioned_lead)",
         },
     },
-    // A Session whose first Message came from another Session was started by it (Divyansh,
-    // 2026-11-20): saved creation before format 88 named a creator only from explicit parent input.
     .{
         .sqlite = &.{
             "UPDATE session SET creator_ref=(SELECT opening.sender_session_ref FROM message_admission opening WHERE opening.admission_id=(SELECT MIN(m.admission_id) FROM message_admission m WHERE m.session_ref=session.session_ref)) WHERE creator_ref IS NULL AND EXISTS(SELECT 1 FROM message_admission opening WHERE opening.admission_id=(SELECT MIN(m.admission_id) FROM message_admission m WHERE m.session_ref=session.session_ref) AND opening.sender_session_ref IS NOT NULL AND opening.sender_session_ref<>session.session_ref)",
@@ -776,10 +769,6 @@ pub const steps = [_]Step{
             "UPDATE session SET creator_ref=(SELECT opening.sender_session_ref FROM message_admission opening WHERE opening.admission_id=(SELECT MIN(m.admission_id) FROM message_admission m WHERE m.session_ref=session.session_ref)) WHERE creator_ref IS NULL AND EXISTS(SELECT 1 FROM message_admission opening WHERE opening.admission_id=(SELECT MIN(m.admission_id) FROM message_admission m WHERE m.session_ref=session.session_ref) AND opening.sender_session_ref IS NOT NULL AND opening.sender_session_ref<>session.session_ref)",
         },
     },
-    // A new Session's refusal names every missing setting (#937): a saved `missing_settings`
-    // rejection keeps the set beside its code. Earlier saved refusals did not record which settings
-    // were missing, so the step deletes them rather than invent a set (Divyansh, 2026-11-23: no
-    // adoption to preserve); their keys become fresh.
     .{
         .sqlite = &.{
             "DELETE FROM sent_rejection WHERE command_key IN (SELECT command_key FROM core_command WHERE accepted=0 AND code='incomplete_initial_configuration')",
@@ -796,10 +785,6 @@ pub const steps = [_]Step{
             "ALTER TABLE core_command ADD COLUMN missing_settings BIGINT AFTER command_seq, ADD CHECK(missing_settings IS NULL AND code<>'missing_settings' OR missing_settings IS NOT NULL AND code='missing_settings' AND missing_settings BETWEEN 1 AND 7)",
         },
     },
-    // Each MCP tool keeps the name its server listed beside the offered name: a tool whose listed name
-    // clashes is offered as `<server>__<name>` (offered.zig), and a call sends the listed name. The column
-    // holds a remote name only when it differs from the offered name; empty means the offered name, so
-    // every row saved before this step keeps its meaning and its digest.
     .{
         .sqlite = &.{
             "ALTER TABLE tool_record RENAME TO tool_record_89",
@@ -814,11 +799,6 @@ pub const steps = [_]Step{
             "ALTER TABLE tool_record ADD CHECK(OCTET_LENGTH(remote_name)<=64 AND (NOT REGEXP_LIKE(remote_name,'[^A-Za-z0-9_-]','c')))",
         },
     },
-    // The most output tokens a model takes freezes on its Operation beside its context window: the
-    // saved-or-shipped catalog's `limit.output` (model_fact), read once at admission, so a retry sends the
-    // bytes its first Attempt did after the catalog changes. An Operation admitted before this format
-    // took the product default: the shipped catalog stated no output limit, so its request sent that
-    // value (model_capability.outputLimit), and the backfill keeps it.
     .{
         .sqlite = &.{
             "ALTER TABLE model_fact RENAME TO model_fact_90",
@@ -832,10 +812,6 @@ pub const steps = [_]Step{
             "ALTER TABLE model_operation ADD COLUMN output_limit BIGINT NOT NULL DEFAULT 32000 AFTER context_window, ADD CHECK(output_limit BETWEEN 0 AND 4294967295)",
         },
     },
-    // Client tools (app owner): a Session declares app records with a replay policy and a wait limit. Every
-    // existing row takes the zero policy, so its meaning and digest are unchanged; the owner value and the
-    // policy columns are new, and the unique key includes the policy so two declarations differing only in it
-    // are two records.
     .{
         .sqlite = &.{
             "ALTER TABLE tool_record RENAME TO tool_record_90",
@@ -862,9 +838,6 @@ pub const steps = [_]Step{
             "ALTER TABLE tool_record ADD CHECK(replay<>'unsafe' OR restart_limit=0)",
         },
     },
-    // The codec that wrote a revision's bags moves from the Session to each revision, so an Operation's
-    // Binding reads its frozen revision (replay_binding.Binding). Every existing revision takes its
-    // Session's codec: a Session never changes codec, since a provider change is refused before a Turn.
     .{
         .sqlite = &.{
             "ALTER TABLE session_revision RENAME TO session_revision_before_93",
@@ -890,15 +863,10 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
-            // Declarations and lanes: a Session names the app records it declares (NULL: none) and the lane it runs on
-            // (itself for a root, its parent's for a child). Each existing Session takes the lane of its root, derived
-            // from parent_ref by one recursive read.
             "ALTER TABLE session ADD COLUMN app_tool_set_id INTEGER REFERENCES tool_set(tool_set_id) CHECK(app_tool_set_id IS NULL OR app_tool_set_id>0)",
             "ALTER TABLE session ADD COLUMN app_lane TEXT REFERENCES session(session_ref) CHECK(app_lane IS NULL OR length(CAST(app_lane AS BLOB))=6)",
-            // A revision keeps the declaration its configure set, so the revision history reads like tool_set_id.
             "ALTER TABLE session_revision ADD COLUMN app_tool_set_id INTEGER REFERENCES tool_set(tool_set_id) CHECK(app_tool_set_id IS NULL OR app_tool_set_id>0)",
             "WITH RECURSIVE lanes(child,root) AS (SELECT session_ref,session_ref FROM session WHERE parent_ref IS NULL UNION ALL SELECT s.session_ref,l.root FROM session s JOIN lanes l ON s.parent_ref=l.child) UPDATE session SET app_lane=(SELECT root FROM lanes WHERE child=session.session_ref)",
-            // The field CHECK is generated from revision_fields, so the app_tools tag rebuilds session_change.
             "ALTER TABLE session_change RENAME TO session_change_before_94",
             "CREATE TABLE session_change(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n revision INTEGER NOT NULL CHECK(revision>1),\n field TEXT NOT NULL CHECK((field='provider' OR field='model' OR field='instructions' OR field='tools' OR field='loaded_tools' OR field='permission_mode' OR field='output_schema' OR field='compaction_trigger' OR field='output_reservation' OR field='reasoning_effort' OR field='label' OR field='reasoning_effort_refused' OR field='app_tools')),\n changed_at INTEGER NOT NULL CHECK(changed_at>0),\n provider_text TEXT CHECK(provider_text IS NULL OR length(CAST(provider_text AS BLOB))<=520),\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field),\n FOREIGN KEY(session_ref,revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(refused_operation_id,session_ref,revision) REFERENCES model_operation(operation_id,session_ref,effort_source_revision),\n CHECK((field='reasoning_effort_refused')=(provider_text IS NOT NULL)),\n CHECK((field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
             "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id FROM session_change_before_94",
@@ -916,9 +884,6 @@ pub const steps = [_]Step{
             "DEALLOCATE PREPARE rui_field_check",
         },
     },
-    // A tool's row says what the call did once it resolves: the words around one Session it names, and whether it
-    // handed work on. Calls resolved before format 95 keep their call line; a delivered Message or a started agent
-    // takes its outcome line from the command that admitted it (Divyansh, 2026-11-25).
     .{
         .sqlite = &.{
             "ALTER TABLE action_operation ADD COLUMN outcome_text TEXT CHECK(outcome_text IS NULL OR length(CAST(outcome_text AS BLOB))<=200)",
@@ -934,9 +899,6 @@ pub const steps = [_]Step{
             "UPDATE action_operation SET outcome_text='Started ',outcome_link_at=8,outcome_link_session=(SELECT c.target FROM core_command c WHERE c.command_key=CONCAT('rui.core/start_agent/',action_operation.action_id)),outcome_completion=1 WHERE resolution_code='succeeded' AND EXISTS(SELECT 1 FROM core_command c WHERE c.command_key=CONCAT('rui.core/start_agent/',action_operation.action_id))",
         },
     },
-    // A hosted web search keeps the facts its provider reported (the action, each target, the pattern) and no sentence: a reader
-    // derives the line when it reads. A search saved before format 96 kept only its sentence, so it reads as an action of none
-    // with no targets, and its line is "Search the web" (Divyansh, 2026-11-25, #2282 open question 4).
     .{
         .sqlite = &.{
             "ALTER TABLE model_output_item RENAME TO model_output_item_before_96",
@@ -962,10 +924,6 @@ pub const steps = [_]Step{
             "CREATE TABLE hosted_target(\n operation_id BIGINT NOT NULL,\n item_ordinal BIGINT NOT NULL,\n target_ordinal BIGINT NOT NULL,\n content_id BIGINT NOT NULL,\n PRIMARY KEY(operation_id,item_ordinal,target_ordinal),\n FOREIGN KEY(operation_id,item_ordinal) REFERENCES model_output_item(operation_id,item_ordinal),\n FOREIGN KEY(content_id) REFERENCES content(content_id),\n CHECK(target_ordinal>=0)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
-    // A peer send is one record, the tool row of the call that made it (#2269): the sender-side record goes. A Message no
-    // longer takes a position in its sender's feed, so `sender_position`, its unique index and the table of refusals saved
-    // beside it are dropped; `sender_session_ref` still names the sender. A saved sender position was only the order of that
-    // sender's own record, which Activity no longer draws (Divyansh, 2026-11-25).
     .{
         .sqlite = &.{
             "DROP TABLE sent_rejection",
@@ -990,10 +948,6 @@ pub const steps = [_]Step{
             "ALTER TABLE message_admission ADD INDEX sender_session_ref(sender_session_ref), DROP INDEX message_admission_sent, DROP COLUMN sender_position",
         },
     },
-    // A tool call keeps what the model said about it (a label) and the Session it named (a subject), and no line: a reader derives
-    // the line when it reads, so renaming a peer changes the row that names it. A row saved before 98 keeps its words where SQL can
-    // tell them apart: the saved line of any call that is not a built-in with fixed words (Bash, MCP) becomes its label, and the
-    // Session ID in a saved "Message <id>" or "Read <id>'s transcript" becomes its subject. An app call saved no line and keeps none.
     .{
         .sqlite = &.{
             "ALTER TABLE model_tool_call RENAME TO model_tool_call_before_98",
@@ -1014,10 +968,6 @@ pub const steps = [_]Step{
             "SET @rui_call_ddl=NULL",
         },
     },
-    // A Turn that ended in a provider failure keeps the failure as a code and a message, each with a flag that says it was cut,
-    // in the Turn's own row; `outcome_content_id` is the answer of a completed Turn and nothing else. The line saved before
-    // format 99 ("code: message", and "…" where a part was cut) becomes the message with no code, and a "…" at its end becomes the cut flag instead,
-    // because a saved line cannot be split back into its parts (Divyansh, 2026-11-28, #2282 W6).
     .{
         .sqlite = &.{
             "ALTER TABLE turn ADD COLUMN outcome_report_code TEXT CHECK(outcome_report_code IS NULL OR length(CAST(outcome_report_code AS BLOB)) BETWEEN 1 AND 256)",
@@ -1248,11 +1198,6 @@ pub const steps = [_]Step{
         },
         .mysql = &.{"DO 0"},
     },
-    // A refused effort change keeps the provider's report as a code and a message with cut flags in a side table, as a failed Turn
-    // does since 99. The table has no CHECK or FOREIGN KEY, so it reads the same in the strict and the plain form of a SQLite Store.
-    // `session_change.provider_text` stays for a later format to drop (a drop ships a release after its replacement): new refusals
-    // write '' there, and the line saved before 101 becomes the message with no code, where a "…" at its end becomes the cut flag
-    // instead (#2282 W7).
     .{
         .sqlite = &.{
             "CREATE TABLE session_change_report(\n session_ref TEXT NOT NULL,\n position INTEGER NOT NULL,\n ordinal INTEGER NOT NULL,\n report_code TEXT,\n report_message TEXT,\n report_code_cut INTEGER NOT NULL DEFAULT 0,\n report_message_cut INTEGER NOT NULL DEFAULT 0,\n PRIMARY KEY(session_ref,position,ordinal)\n) STRICT, WITHOUT ROWID",
@@ -1263,7 +1208,6 @@ pub const steps = [_]Step{
             "INSERT INTO session_change_report(session_ref,position,ordinal,report_message,report_message_cut) SELECT session_ref,position,ordinal,CONVERT(CASE WHEN OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 THEN SUBSTRING(CAST(provider_text AS BINARY),1,OCTET_LENGTH(provider_text)-3) ELSE CAST(provider_text AS BINARY) END USING utf8mb4),OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 FROM session_change WHERE provider_text IS NOT NULL AND OCTET_LENGTH(provider_text)>0",
         },
     },
-    // MySQL reaches the plain form: each CHECK and FOREIGN KEY is dropped by the name MySQL gave it, and the index MySQL made for each foreign key stays. SQLite reached it at 100.
     .{
         .sqlite = &.{},
         .mysql = &.{
@@ -1388,9 +1332,6 @@ pub const steps = [_]Step{
             "SET @rui_plain=NULL,@rui_plain_gcml=NULL",
         },
     },
-    // AGENTS.md files a Session captured wait in agents_md_capture until the next assistant-response request projects each as a
-    // Conversation entry naming its capture (`source_capture_sequence`). Plain SQLite Stores check exact table SQL, so the column
-    // rebuilds conversation_entry.
     .{
         .sqlite = &.{
             "CREATE TABLE agents_md_capture(\n session_ref TEXT NOT NULL,\n sequence INTEGER NOT NULL,\n directory TEXT NOT NULL,\n directory_digest BLOB NOT NULL,\n content_id INTEGER NOT NULL,\n source_admission_id INTEGER NOT NULL,\n recorded_at INTEGER NOT NULL,\n PRIMARY KEY(session_ref,sequence)\n) STRICT, WITHOUT ROWID",
@@ -1409,8 +1350,6 @@ pub const steps = [_]Step{
             "ALTER TABLE conversation_entry ADD COLUMN source_capture_sequence BIGINT AFTER recorded_at, ADD UNIQUE(session_ref,source_capture_sequence)",
         },
     },
-    // A capture belongs to its Session, not to the door that found it: a Bash call's capture has no Message to name, and
-    // nothing read source_admission_id. SQLite keeps exact table SQL, so the column's removal rebuilds the table.
     .{
         .sqlite = &.{
             "ALTER TABLE agents_md_capture RENAME TO agents_md_capture_before_104",
@@ -1478,9 +1417,7 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
-            // Host-written compaction instructions (#1650) are a Session setting kept beside the revision it belongs to.
             "CREATE TABLE session_compaction_instructions(\n session_ref TEXT NOT NULL,\n revision INTEGER NOT NULL,\n content_id INTEGER,\n PRIMARY KEY(session_ref,revision)\n) STRICT, WITHOUT ROWID",
-            // A strict Store's field CHECK is generated from revision_fields, so the new tag rebuilds session_change.
             "ALTER TABLE session_change RENAME TO session_change_before_110",
             "CREATE TABLE session_change(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n revision INTEGER NOT NULL CHECK(revision>1),\n field TEXT NOT NULL CHECK((field='provider' OR field='model' OR field='instructions' OR field='tools' OR field='loaded_tools' OR field='permission_mode' OR field='output_schema' OR field='compaction_trigger' OR field='output_reservation' OR field='reasoning_effort' OR field='label' OR field='reasoning_effort_refused' OR field='app_tools' OR field='compaction_instructions')),\n changed_at INTEGER NOT NULL CHECK(changed_at>0),\n provider_text TEXT CHECK(provider_text IS NULL OR length(CAST(provider_text AS BLOB))<=520),\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field),\n FOREIGN KEY(session_ref,revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(refused_operation_id,session_ref,revision) REFERENCES model_operation(operation_id,session_ref,effort_source_revision),\n CHECK((field='reasoning_effort_refused')=(provider_text IS NOT NULL)),\n CHECK((field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
             "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id FROM session_change_before_110",
@@ -1499,7 +1436,6 @@ pub const steps = [_]Step{
             "ALTER TABLE model_output_item ADD COLUMN model_output_reasoning_history_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN item_kind=1 THEN session_ref END) STORED AFTER model_output_compaction_history_lead, ADD INDEX model_output_reasoning_history(model_output_reasoning_history_lead,session_position)",
         },
     },
-    // An app call waits as a row: its wait limit, and the time it expires once it is ready (null while it waits for approval).
     .{
         .sqlite = &.{
             "CREATE TABLE app_call(\n action_id INTEGER PRIMARY KEY NOT NULL,\n wait_ms INTEGER NOT NULL,\n wait_until INTEGER\n) STRICT, WITHOUT ROWID",
@@ -1510,8 +1446,6 @@ pub const steps = [_]Step{
             "CREATE INDEX app_call_due ON app_call(wait_until,action_id)",
         },
     },
-    // An imported call keeps the tool its source named under the imported owner. SQLite keeps exact table SQL, so a strict
-    // Store rebuilds tool_record to take the wider owner CHECK; a plain one copies it unchanged. MySQL Stores are plain.
     .{
         .sqlite = &.{
             "ALTER TABLE tool_record RENAME TO tool_record_before_imported",
@@ -1524,8 +1458,6 @@ pub const steps = [_]Step{
             "CREATE TABLE history_import_turn(\n turn_id BIGINT NOT NULL,\n import_id BIGINT NOT NULL,\n PRIMARY KEY(turn_id),\n KEY(import_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
-    // identity_mark keeps the highest identity ever issued for each identity column. The step creates it empty: the
-    // Host's open writes its row from each table's highest row (identity_mark_seed).
     .{
         .sqlite = &.{
             "CREATE TABLE identity_mark(\n slot INTEGER PRIMARY KEY NOT NULL,\n turn_id INTEGER NOT NULL,\n operation_id INTEGER NOT NULL,\n action_id INTEGER NOT NULL,\n content_id INTEGER NOT NULL,\n created_seq INTEGER NOT NULL,\n command_seq INTEGER NOT NULL,\n admission_id INTEGER NOT NULL,\n tool_record_id INTEGER NOT NULL,\n tool_set_id INTEGER NOT NULL,\n forward_id INTEGER NOT NULL\n) STRICT",
@@ -1536,9 +1468,7 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
-            // The app's Session metadata (#1654) is a Session setting kept beside the revision it belongs to.
             "CREATE TABLE session_metadata(\n session_ref TEXT NOT NULL,\n revision INTEGER NOT NULL,\n content_id INTEGER,\n PRIMARY KEY(session_ref,revision)\n) STRICT, WITHOUT ROWID",
-            // A strict Store's field CHECK is generated from revision_fields, so the new tag rebuilds session_change.
             "ALTER TABLE session_change RENAME TO session_change_before_115",
             "CREATE TABLE session_change(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n revision INTEGER NOT NULL CHECK(revision>1),\n field TEXT NOT NULL CHECK((field='provider' OR field='model' OR field='instructions' OR field='tools' OR field='loaded_tools' OR field='permission_mode' OR field='output_schema' OR field='compaction_trigger' OR field='output_reservation' OR field='reasoning_effort' OR field='label' OR field='reasoning_effort_refused' OR field='app_tools' OR field='compaction_instructions' OR field='metadata')),\n changed_at INTEGER NOT NULL CHECK(changed_at>0),\n provider_text TEXT CHECK(provider_text IS NULL OR length(CAST(provider_text AS BLOB))<=520),\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field),\n FOREIGN KEY(session_ref,revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(refused_operation_id,session_ref,revision) REFERENCES model_operation(operation_id,session_ref,effort_source_revision),\n CHECK((field='reasoning_effort_refused')=(provider_text IS NOT NULL)),\n CHECK((field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
             "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id FROM session_change_before_115",
@@ -1549,8 +1479,6 @@ pub const steps = [_]Step{
             "CREATE TABLE session_metadata(\n session_ref VARCHAR(6) NOT NULL,\n revision BIGINT NOT NULL,\n content_id BIGINT,\n PRIMARY KEY(session_ref,revision),\n KEY(content_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
-    // A replay-safe app call keeps the restarts it has left, so a cut-off claim is offered again; null for an unsafe one.
-    // Both engines check a table's exact SQL against a fresh Store, so the column rebuilds app_call.
     .{
         .sqlite = &.{
             "ALTER TABLE app_call RENAME TO app_call_before_restarts",
@@ -1567,10 +1495,6 @@ pub const steps = [_]Step{
             "DROP TABLE app_call_before_restarts",
         },
     },
-    // One store row replaces the Store's six single-row tables (#2369): store_meta's format and identity, store_owner's
-    // fence (MySQL), identity_mark, model_catalog_source, host_tool_set and corpus_checkpoint (SQLite). Each mark is the
-    // higher of identity_mark's and its table's highest row, as identity_mark may still be empty. A MySQL Store that no
-    // Host opened lacks its id, and takes a new one and its database name as open would; SQLite refuses one as before.
     .{
         .sqlite = &.{
             "CREATE TABLE store(\n slot INTEGER PRIMARY KEY NOT NULL,\n format INTEGER NOT NULL,\n store_id TEXT NOT NULL,\n store_selector TEXT NOT NULL,\n epoch INTEGER NOT NULL,\n commit_seq INTEGER NOT NULL,\n turn_id_mark INTEGER NOT NULL,\n operation_id_mark INTEGER NOT NULL,\n action_id_mark INTEGER NOT NULL,\n content_id_mark INTEGER NOT NULL,\n created_seq_mark INTEGER NOT NULL,\n command_seq_mark INTEGER NOT NULL,\n admission_id_mark INTEGER NOT NULL,\n tool_record_id_mark INTEGER NOT NULL,\n tool_set_id_mark INTEGER NOT NULL,\n forward_id_mark INTEGER NOT NULL,\n host_tool_set_id INTEGER,\n catalog_etag TEXT,\n catalog_generation INTEGER,\n catalog_fetched_at INTEGER,\n corpus_generation TEXT,\n corpus_indexed INTEGER,\n corpus_initial INTEGER,\n corpus_field INTEGER,\n corpus_byte_offset INTEGER,\n corpus_chunk INTEGER,\n corpus_skipping INTEGER\n) STRICT",
@@ -1587,11 +1511,6 @@ pub const steps = [_]Step{
             "DROP TABLE store_meta,store_owner,identity_mark,host_tool_set,model_catalog_source",
         },
     },
-    // One command row per idempotent request (#2369): core_command, its six per-kind argument tables and session_stop fold
-    // into it, and an accepted action_stop request without a final Resolution is itself the Action's selection, so
-    // action_stop keeps only the stops one Action sends another. The ids a request names become integers, a u64 past the
-    // integer range as its two's complement. A strict SQLite Store spells the referenced table in each reference, so it
-    // rebuilds the tables that reference command; a plain one copies them unchanged. MySQL Stores are plain.
     .{
         .sqlite = &.{
             "CREATE TABLE command(\n command_key TEXT NOT NULL UNIQUE CHECK(length(CAST(command_key AS BLOB))<=128),\n kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 10),\n target TEXT NOT NULL CHECK(length(CAST(target AS BLOB))<=128),\n input_digest BLOB NOT NULL CHECK(length(input_digest)=32),\n primary_content_id INTEGER REFERENCES content(content_id),\n secondary_content_id INTEGER REFERENCES content(content_id),\n accepted INTEGER NOT NULL CHECK(accepted IN (0,1)),\n code TEXT NOT NULL CHECK(length(CAST(code AS BLOB))<=96),\n revision INTEGER NOT NULL CHECK(revision>=0),\n created INTEGER NOT NULL CHECK(created IN (0,1)),\n command_seq INTEGER PRIMARY KEY NOT NULL CHECK(command_seq>0),\n missing_settings INTEGER CHECK(missing_settings IS NULL AND code<>'missing_settings' OR missing_settings IS NOT NULL AND code='missing_settings' AND missing_settings BETWEEN 1 AND 7),\n turn_id INTEGER,\n operation_id INTEGER,\n action_id INTEGER,\n decision TEXT CHECK(decision IS NULL OR decision IN ('allow_once','deny')),\n archived INTEGER CHECK(archived IS NULL OR archived IN (0,1)),\n pinned INTEGER CHECK(pinned IS NULL OR pinned IN (0,1)),\n selection TEXT CHECK(selection IS NULL OR selection IN ('background','final')),\n selection_position INTEGER CHECK(selection_position>0),\n resolution_position INTEGER CHECK(resolution_position>0),\n session_ref TEXT REFERENCES session(session_ref),\n selected_turn_id INTEGER REFERENCES turn(turn_id),\n stop_position INTEGER CHECK(stop_position>0),\n admission_cutoff INTEGER CHECK(admission_cutoff IS NULL OR admission_cutoff>=0),\n action_cutoff INTEGER CHECK(action_cutoff IS NULL OR action_cutoff>=0),\n stopped_at INTEGER CHECK(stopped_at IS NULL OR stopped_at>0),\n parent_caused INTEGER CHECK(parent_caused IS NULL OR parent_caused IN (0,1)),\n CHECK((selection IS NULL)=(selection_position IS NULL)),\n CHECK((session_ref IS NULL AND selected_turn_id IS NULL AND stop_position IS NULL AND admission_cutoff IS NULL AND action_cutoff IS NULL AND stopped_at IS NULL AND parent_caused IS NULL) OR (session_ref IS NOT NULL AND admission_cutoff IS NOT NULL AND action_cutoff IS NOT NULL AND stopped_at IS NOT NULL AND parent_caused IS NOT NULL))\n) STRICT",
@@ -1680,14 +1599,6 @@ pub const steps = [_]Step{
             "ALTER TABLE action_stop DROP COLUMN source_command_key, MODIFY source_action_id BIGINT NOT NULL",
         },
     },
-    // One admission row per input demand (#2369): session_admission and message_admission fold into it, a Message's
-    // source, content and position as nullable columns a retry leaves empty, so admission ids stay the stop and Turn
-    // cutoffs they were. message_skill and agents_md_capture fold into context_capture, one row per captured skill or
-    // AGENTS.md file under a capture sequence its Session's two kinds share; a migrated skill takes a sequence after its
-    // Session's AGENTS.md captures and its Message's admission time. An admission with neither a Message nor a retry,
-    // and a skill whose Message is gone, lost their meaning when a database team deleted a row, and are dropped. A
-    // strict SQLite Store spells the referenced table in each reference, so it rebuilds turn, action_value and
-    // conversation_entry; a plain one copies them unchanged. MySQL Stores are plain.
     .{
         .sqlite = &.{
             "CREATE TABLE admission(\n admission_id INTEGER PRIMARY KEY NOT NULL CHECK(admission_id>0),\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n command_key TEXT NOT NULL UNIQUE REFERENCES command(command_key),\n turn_id INTEGER REFERENCES turn(turn_id),\n admitted_at INTEGER NOT NULL CHECK(admitted_at>0),\n retry_turn_id INTEGER UNIQUE REFERENCES turn(turn_id),\n source_kind INTEGER CHECK(source_kind IS NULL OR source_kind BETWEEN 1 AND 5),\n content_id INTEGER REFERENCES content(content_id),\n admission_position INTEGER CHECK(admission_position>0),\n sender_session_ref TEXT REFERENCES session(session_ref),\n source_action_id INTEGER UNIQUE REFERENCES action_operation(action_id),\n UNIQUE(admission_id,source_kind),\n CHECK((retry_turn_id IS NULL)=(source_kind IS NOT NULL)),\n CHECK((source_kind IS NULL)=(content_id IS NULL)),\n CHECK(source_action_id IS NULL OR sender_session_ref IS NULL),\n CHECK((source_kind IS NULL AND admission_position IS NULL AND sender_session_ref IS NULL AND source_action_id IS NULL) OR (source_kind=1 AND sender_session_ref IS NULL AND source_action_id IS NULL) OR (source_kind=2 AND sender_session_ref IS NOT NULL) OR (source_kind=3 AND source_action_id IS NOT NULL) OR (source_kind IN (4,5) AND sender_session_ref IS NULL))\n) STRICT",
@@ -1748,14 +1659,6 @@ pub const steps = [_]Step{
             "DROP TABLE message_skill,agents_md_capture,message_admission,session_admission",
         },
     },
-    // The Session and settings fold (#2369). session_revision becomes the only owner of each revision's settings: it takes
-    // the compaction instructions and metadata in effect at each revision (the latest row at or before it), the settings
-    // a revision changed as one bit per revision tag with the change's Activity position and time, and the effort
-    // refusal of its revision's Operation with that refusal's position and time. The writer gives one revision's change
-    // rows one position and time, numbered lowest tag first, so the bits give back each row's ordinal. session takes its
-    // pin command, its compaction choice and its history import; turn marks an imported Turn. A row of an old table
-    // whose Session or revision a database team deleted has no owner left and is dropped with its table. SQLite
-    // rebuilds the three tables; MySQL Stores are plain and add nullable columns.
     .{
         .sqlite = &.{
             "ALTER TABLE session RENAME TO session_before_120",
@@ -1816,14 +1719,6 @@ pub const steps = [_]Step{
             "DROP TABLE session_pin,session_compaction_choice,history_import_turn,history_import,session_change,session_compaction_instructions,session_metadata",
         },
     },
-    // Format 121 folds the model call's tables into one owner each (#2369): model_operation becomes model_call and
-    // takes the effort refusal's provider report, model_tool_call's columns move onto the kind-3 model_output_item
-    // they belong to, a hosted call's targets become part array 3 of its item, and a Session's skills catalog becomes
-    // the content row its announcing conversation_entry names, and the newest such entry names the catalog offered
-    // now; a catalog that announced nothing kept no entry to carry it and reads as empty. The step drops
-    // model_tool_call, hosted_target, session_skill_catalog and session_change_report in the same step, which the
-    // #2369 exception to [Schema-change rules](../../docs/contracts/store.md) allows. SQLite rebuilds every table whose
-    // foreign key text named a renamed or dropped table, because migration runs with legacy_alter_table=ON.
     .{
         .sqlite = &.{
             "ALTER TABLE model_operation RENAME TO model_operation_before_121",
@@ -1912,7 +1807,6 @@ pub const steps = [_]Step{
             "PREPARE rui_fold FROM @rui_fold",
             "EXECUTE rui_fold",
             "ALTER TABLE conversation_entry DROP COLUMN source_catalog_position",
-            // A fresh Store names the capture key session_ref_3; one that held the dropped catalog key named it later.
             "SET @rui_fold=COALESCE((SELECT CONCAT('ALTER TABLE conversation_entry RENAME INDEX `',REPLACE(INDEX_NAME,'`','``'),'` TO session_ref_3') FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='conversation_entry' AND COLUMN_NAME='source_capture_sequence' AND SEQ_IN_INDEX=2 AND INDEX_NAME<>'session_ref_3' LIMIT 1),'DO 0')",
             "PREPARE rui_fold FROM @rui_fold",
             "EXECUTE rui_fold",
@@ -1927,8 +1821,6 @@ pub const steps = [_]Step{
             "DROP TABLE model_operation,model_tool_call,hosted_target,session_skill_catalog,session_change_report",
         },
     },
-    // An app call's wait and a server's task for an Action are columns of the Action itself (#2369 P6), not side tables
-    // keyed by its id: both have at most one row per Action and are read only beside it.
     .{
         .sqlite = &.{
             "ALTER TABLE action_operation RENAME TO action_operation_before_122",
@@ -1960,8 +1852,6 @@ pub const steps = [_]Step{
             "DROP TABLE app_call,action_task",
         },
     },
-    // A forward to the parent and a stop owed to it are both links from a child Session to its parent (#2369 P6):
-    // one table, told apart by `kind`. Owed stops take link ids after every issued forward id.
     .{
         .sqlite = &.{
             "ALTER TABLE store RENAME TO store_before_123",
@@ -2150,8 +2040,6 @@ pub const steps = [_]Step{
         },
     },
     .{
-        // The import item that wrote an Operation (#2081), NULL on every Operation a live admission opened: nullable
-        // with no CHECK, no key and no foreign key, so MySQL adds it in place (Store rule 4).
         .sqlite = &.{
             "ALTER TABLE model_call ADD COLUMN import_ordinal INTEGER",
         },
@@ -2160,7 +2048,6 @@ pub const steps = [_]Step{
         },
     },
     .{
-        // The index an imported head's floor read takes to the Operation one import item wrote (#2081).
         .sqlite = &.{
             "CREATE INDEX model_call_import_ordinal ON model_call(session_ref,import_ordinal)",
         },
