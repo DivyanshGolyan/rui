@@ -155,6 +155,8 @@ skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
 after_upgrade: session_upgrade.Chat = .{},
 job: Job = .{},
+/// The last long item the reader rendered, cut into pieces in `files.pieces`: a runtime cache beside the feed.
+pieces: reads.Env.Pieces = .{},
 pace: FeedPolicy.Pace = .{},
 /// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
 answering_read: ?host_link.Ticket = null,
@@ -251,11 +253,17 @@ test "an opened chat of any tool profile, active or archived, in ask mode starts
     };
 }
 
+/// Where the reader cuts a long item into pieces, when this chat has a pieces file.
+fn piecesRoom(self: *Self) ?reads.Env.Pieced {
+    const file = self.files.pieces orelse return null;
+    return .{ .file = file, .cache = &self.pieces };
+}
+
 fn freeze(self: *Self, phase: ReadPhase) *Job {
     std.debug.assert(self.reader.thread == null);
 
     self.job = .{
-        .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
+        .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null, .pieces = self.piecesRoom() },
         .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openTools().rows, .parts = self.screen.feed.openTools().parts },
     };
 
@@ -3150,7 +3158,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
                 const job = self.freeze(if (feed.read == .fill_above or feed.read == .fill_below) .fill else .activity);
                 job.request.feed_read = feed.read;
                 job.request.feed_page = feed.page;
-                try self.launch(job, reads.scan);
+                try self.launch(job, feedReader(feed.page));
             },
         },
     };
@@ -3718,6 +3726,8 @@ fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) Feed
         .scan = self.pace.scanCycle(),
         .window_provisional = screen.feed.firstProvisional(),
         .window_continuing = screen.feed.forward_partial,
+        .high_continues = screen.feed.highContinues(),
+        .low_continued = screen.feed.lowContinued(),
         .selection_held = self.app_content.selectionHeld(),
         .fills = self.reading.fills,
         .choice_open = screen.consent != null or self.app_consent.asking(),
@@ -4018,7 +4028,7 @@ fn showStaged(self: *Self) !?Attached {
     const window = &self.screen.feed;
     const result = &self.job.result;
     const rows = result.shownRows();
-    const landing = try FeedPolicy.land(read, page, self.job.request.reveal, .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional() }, rows);
+    const landing = try FeedPolicy.land(read, page, self.job.request.reveal, .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional(), .high_continues = window.highContinues() }, rows);
     if (landing == .stale) return null;
     if (read == .scan) self.unseen.update(.{ .scanned = .{ .rows = result.new_rows, .following = self.screen.anchor.following() } });
     const stage = switch (landing) {
@@ -4052,7 +4062,7 @@ fn showStaged(self: *Self) !?Attached {
         const row = &rows[at_step.index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident() };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident(), .pieces = row.pieces, .head_lines = row.head_lines };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
@@ -4111,6 +4121,25 @@ fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Doc
 }
 
 /// The marks in a read row's text, in order, paired with what each opens or closes in place.
+/// The reader for a feed page: a piece page reads the pieces cache, any other the Host.
+fn feedReader(page: ?FeedPolicy.Page) Task.Run {
+    const pieced = page orelse return reads.scan;
+    return if (pieced.piece) reads.nextPiece else reads.scan;
+}
+
+/// A row that opens into `pieces` drops the rows below it, so a feed that follows its end stops where it stands.
+fn holdPlace(self: *Self, pieces: u32) void {
+    if (pieces < 2 or !self.screen.anchor.following()) return;
+    const shown = self.screen.feed.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation());
+    const at = self.screen.anchor.visible(shown, self.screen.height);
+    if (at.first < shown.len) self.screen.anchor.apply(.{ .pin = .{ .key = shown[at.first].key, .line = at.line, .row = at.row } });
+}
+
+/// An anchor on a row that left the window moves to row `key`.
+fn pinIfGone(self: *Self, key: feed_window.Key) void {
+    if (self.screen.anchor.anchor == .at and self.screen.feed.indexOf(self.screen.anchor.anchor.at.key) == null) self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+}
+
 fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
     var count: usize = 0;
     var at: usize = 0;
@@ -4129,9 +4158,11 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
     defer self.init.gpa.destroy(document);
     const row = &self.job.result.shownRows()[0];
     try self.stagedRow(row, document);
+    self.holdPlace(row.pieces);
+    defer self.pinIfGone(key);
     while (true) {
         var targets: [16]feed_window.MessageTarget = undefined;
-        if (window.showTool(key, open, parts, feed_window.Text.fromDocument(document), row.images.resident(), rowTargets(row, document, &targets))) |shown| {
+        if (window.showTool(key, open, parts, feed_window.Text.fromDocument(document), row.images.resident(), rowTargets(row, document, &targets), row.pieces)) |shown| {
             const index = shown orelse return;
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;

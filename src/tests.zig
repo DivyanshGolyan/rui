@@ -228,6 +228,7 @@ test {
     _ = @import("SessionFrontend.zig");
     _ = @import("Overview.zig");
     _ = @import("session_reads.zig");
+    _ = @import("feed_pieces.zig");
     _ = @import("SessionScreen.zig");
     _ = @import("session_view.zig");
     _ = @import("value_reads.zig");

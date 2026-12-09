@@ -4227,6 +4227,78 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
+    {
+      "name": "tool-output-pieces",
+      "open": "Tool output pieces",
+      "cast": [
+        {
+          "label": "Tool output pieces",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Show huge tool output."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Printed three thousand numbered lines."
+        },
+        {
+          "keys": [
+            "C-o"
+          ]
+        },
+        {
+          "wait": "output line 0002"
+        },
+        {
+          "gone": "Opening tool output…"
+        },
+        {
+          "mouse": {
+            "at": "┄",
+            "do": "click"
+          }
+        },
+        {
+          "wait": "output line 0010"
+        },
+        {
+          "gone": "Opening tool output…"
+        },
+        {
+          "keys": [
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn",
+            "PgDn"
+          ]
+        },
+        {
+          "sleep": 1.0
+        }
+      ],
+      "expect": [
+        "Print three thousand lines",
+        "▾ Output"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "note": "A 3,000-line output opens whole and reads in pieces as you scroll; deep inside it the tool's heading and the Output label stay pinned on top",
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
 
     {
       "name": "tool-open-nocolor",

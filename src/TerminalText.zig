@@ -20,6 +20,8 @@ pub const session_link = @import("session_id.zig").link_prefix;
 
 pub const user_message_on = "\x1b[202m";
 pub const user_message_off = "\x1b[203m";
+/// Continues a sent message in a text cut from it: no top edge, unlike `user_message_on`.
+pub const user_message_resume = "\x1b[207m";
 
 pub const tiles_on = "\x1b[206m";
 

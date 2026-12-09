@@ -1210,8 +1210,7 @@ noinline fn collectCalls(batch: *Batch, output: *const ValidatedOutput, io: std.
     batch.reset(.calls, start);
     var reader = OutputMetadataReader.init(io, output.metadata) catch |err| return batch.stop(err, start);
     reader.offset = start;
-    var name: ?OutputMetadataRecord = null;
-    var call_id: ?OutputMetadataRecord = null;
+    var shape: CallShape = .{};
     while (true) {
         const record_start = reader.offset;
         const record = (reader.next() catch |err| return batch.stop(err, record_start)) orelse {
@@ -1219,41 +1218,32 @@ noinline fn collectCalls(batch: *Batch, output: *const ValidatedOutput, io: std.
             batch.last = true;
             return;
         };
-        switch (record.tag) {
-            .name => name = record,
-            .call_id => call_id = record,
-            .arguments => {
-                const name_record = name orelse return batch.stop(null, record_start);
-                const call_id_record = call_id orelse return batch.stop(null, record_start);
-                for ([_]*const OutputMetadataRecord{ &name_record, &call_id_record, &record }) |field| {
-                    const fits = batch.add(recordImport(field).?);
+        const fields = (shape.accept(record) catch return batch.stop(null, record_start)) orelse continue;
+        const name_record, const call_id_record, _ = fields;
+        for (&fields) |*field| {
+            const fits = batch.add(recordImport(field).?);
+            std.debug.assert(fits);
+        }
+        if (inspectOutputCall(io, output.source, name_record, record, offered)) |facts| {
+            const provisional = facts.tool == null and !facts.removed;
+            if (provisional) {
+                batch.history_needed = true;
+                const fits = batch.add(.ofBytes(tool_defs.removed_tool_result, false));
+                std.debug.assert(fits);
+            }
+            if (tool_defs.classifyCall(&facts)) |code| {
+                var buffer: [192]u8 = undefined;
+                if (rejectionText(io, output, code, &facts, name_record, &buffer)) |text| {
+                    const fits = batch.add(.ofBytes(text, false));
                     std.debug.assert(fits);
-                }
-                if (inspectOutputCall(io, output.source, name_record, record, offered)) |facts| {
-                    const provisional = facts.tool == null and !facts.removed;
-                    if (provisional) {
-                        batch.history_needed = true;
-                        const fits = batch.add(.ofBytes(tool_defs.removed_tool_result, false));
-                        std.debug.assert(fits);
-                    }
-                    if (tool_defs.classifyCall(&facts)) |code| {
-                        var buffer: [192]u8 = undefined;
-                        if (rejectionText(io, output, code, &facts, name_record, &buffer)) |text| {
-                            const fits = batch.add(.ofBytes(text, false));
-                            std.debug.assert(fits);
-                        } else |_| {}
-                    }
                 } else |_| {}
-                batch.ids.digests[batch.digest_count] = call_id_record.content_digest;
-                batch.digest_count += 1;
-                name = null;
-                call_id = null;
-                if (batch.digest_count == batch_items) {
-                    batch.end = reader.offset;
-                    return;
-                }
-            },
-            else => {},
+            }
+        } else |_| {}
+        batch.ids.digests[batch.digest_count] = call_id_record.content_digest;
+        batch.digest_count += 1;
+        if (batch.digest_count == batch_items) {
+            batch.end = reader.offset;
+            return;
         }
     }
 }
@@ -1688,34 +1678,21 @@ const Settlement = struct {
     noinline fn writeCalls(s: *Settlement, a: anytype, batch: *Batch) !void {
         var reader = try OutputMetadataReader.init(s.io, s.output.metadata);
         reader.offset = batch.start;
-        var name_record: ?OutputMetadataRecord = null;
-        var call_id_record: ?OutputMetadataRecord = null;
+        var shape: CallShape = .{};
         var index: u8 = 0;
         while (reader.offset < batch.end) {
             const record = try reader.next() orelse break;
-            switch (record.tag) {
-                .name => name_record = record,
-                .call_id => call_id_record = record,
-                .arguments => {
-                    const name = name_record orelse return error.CorruptOutputMetadata;
-                    const call_id = call_id_record orelse return error.CorruptOutputMetadata;
-                    if (name.ordinal != record.ordinal or call_id.ordinal != record.ordinal or record.kind != .function_call)
-                        return error.CorruptOutputMetadata;
-                    while (s.call_item != null and s.call_item.?.ordinal < record.ordinal) s.call_item = try s.call_items.nextItem();
-                    const owner = s.call_item orelse return error.CorruptOutputMetadata;
-                    if (owner.ordinal != record.ordinal or owner.kind != .function_call) return error.CorruptOutputMetadata;
-                    if (index == batch.digest_count) return error.CorruptOutputMetadata;
-                    try s.importCall(a, batch, index, .{ name, call_id, record });
-                    name_record = null;
-                    call_id_record = null;
-                    index += 1;
-                    s.imported_calls += 1;
-                },
-                else => {},
-            }
+            const fields = try shape.accept(record) orelse continue;
+            while (s.call_item != null and s.call_item.?.ordinal < record.ordinal) s.call_item = try s.call_items.nextItem();
+            const owner = s.call_item orelse return error.CorruptOutputMetadata;
+            if (owner.ordinal != record.ordinal or owner.kind != .function_call) return error.CorruptOutputMetadata;
+            if (index == batch.digest_count) return error.CorruptOutputMetadata;
+            try s.importCall(a, batch, index, fields);
+            index += 1;
+            s.imported_calls += 1;
         }
         if (batch.stopped) |err| return err;
-        if (batch.last and (name_record != null or call_id_record != null)) return error.CorruptOutputMetadata;
+        if (batch.last and !shape.whole()) return error.CorruptOutputMetadata;
     }
 
     fn importCall(s: *Settlement, a: anytype, batch: *Batch, index: u8, fields: [3]OutputMetadataRecord) !void {
@@ -1768,8 +1745,7 @@ const Settlement = struct {
         });
         if (rejection_code != null) return;
         const tool = &call_facts.tool.?;
-        // An imported call already ran, or was lost, in its source: nothing here asks before it.
-        const authorized = tool.runner() == .core or tool.runner() == .imported or s.settling.permission_mode;
+        const authorized = !tool.runner().asksFirst() or s.settling.permission_mode;
         const action_id = try a.identity(.action_id);
         a.write(insert_action, .{
             .action_id = action_id,
@@ -1783,6 +1759,41 @@ const Settlement = struct {
         });
         if (tool.owner == .app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, tool.name, authorized);
         if (!authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
+    }
+};
+
+/// Which metadata records make up a function call: its name and call id, in either order, then its
+/// arguments, all three of one function call item. It decides and remembers; the reader streams the records.
+const CallShape = struct {
+    name: ?OutputMetadataRecord = null,
+    call_id: ?OutputMetadataRecord = null,
+
+    /// A call's name, call id and arguments records, in that order.
+    const Fields = [3]OutputMetadataRecord;
+
+    /// Takes the next record; returns the call's fields once its arguments close it.
+    fn accept(self: *CallShape, record: OutputMetadataRecord) error{CorruptOutputMetadata}!?Fields {
+        switch (record.tag) {
+            .name => self.name = record,
+            .call_id => self.call_id = record,
+            .arguments => {
+                const fields: Fields = .{
+                    self.name orelse return error.CorruptOutputMetadata,
+                    self.call_id orelse return error.CorruptOutputMetadata,
+                    record,
+                };
+                for (fields) |field| if (field.ordinal != record.ordinal or field.kind != .function_call) return error.CorruptOutputMetadata;
+                self.* = .{};
+                return fields;
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    /// Whether no name or call id still waits for its arguments.
+    fn whole(self: CallShape) bool {
+        return self.name == null and self.call_id == null;
     }
 };
 
@@ -1907,6 +1918,55 @@ const ItemShape = struct {
         };
     }
 };
+
+test "a call's name and call id, in either order, close with arguments of the same function call item" {
+    const R = OutputMetadataRecord;
+    const field = struct {
+        fn of(tag: output_format.OutputRecordTag, ordinal: u64) R {
+            return .{ .tag = tag, .kind = .function_call, .ordinal = ordinal, .start = ordinal, .length = 0 };
+        }
+        fn kinded(tag: output_format.OutputRecordTag, kind: output_format.OutputItemKind) R {
+            return .{ .tag = tag, .kind = kind, .start = 0, .length = 0 };
+        }
+    };
+    const Outcome = enum { waits, closes, corrupt };
+    const Step = struct { record: R, outcome: Outcome };
+    const Case = struct { steps: []const Step, whole: bool };
+    const cases = [_]Case{
+        .{ .whole = true, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .closes } } },
+        .{ .whole = true, .steps = &.{ .{ .record = field.of(.call_id, 2), .outcome = .waits }, .{ .record = field.of(.name, 2), .outcome = .waits }, .{ .record = field.of(.arguments, 2), .outcome = .closes } } },
+        // Records outside a call pass by and leave the waiting fields as they were.
+        .{ .whole = true, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.kinded(.item, .function_call), .outcome = .waits }, .{ .record = field.kinded(.extras, .function_call), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .closes } } },
+        .{ .whole = true, .steps = &.{} },
+        .{ .whole = false, .steps = &.{.{ .record = field.of(.name, 0), .outcome = .waits }} },
+        .{ .whole = false, .steps = &.{.{ .record = field.of(.call_id, 0), .outcome = .waits }} },
+        .{ .whole = false, .steps = &.{.{ .record = field.of(.arguments, 0), .outcome = .corrupt }} },
+        .{ .whole = false, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
+        .{ .whole = false, .steps = &.{ .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
+        .{ .whole = false, .steps = &.{ .{ .record = field.of(.name, 1), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
+        .{ .whole = false, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.of(.call_id, 1), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
+        .{ .whole = false, .steps = &.{ .{ .record = field.kinded(.name, .message), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
+        .{ .whole = false, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.kinded(.call_id, .message), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
+        .{ .whole = false, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.kinded(.arguments, .message), .outcome = .corrupt } } },
+        // A closed call's fields never serve the next call.
+        .{ .whole = true, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .closes }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
+    };
+    for (cases, 0..) |case, at| {
+        errdefer std.debug.print("case {d}\n", .{at});
+        var shape: CallShape = .{};
+        for (case.steps) |step| switch (step.outcome) {
+            .corrupt => try std.testing.expectError(error.CorruptOutputMetadata, shape.accept(step.record)),
+            .waits => try std.testing.expectEqual(null, try shape.accept(step.record)),
+            .closes => {
+                const fields = (try shape.accept(step.record)).?;
+                try std.testing.expectEqual(.name, fields[0].tag);
+                try std.testing.expectEqual(.call_id, fields[1].tag);
+                try std.testing.expectEqual(step.record, fields[2]);
+            },
+        };
+        if (case.steps.len == 0 or case.steps[case.steps.len - 1].outcome != .corrupt) try std.testing.expectEqual(case.whole, shape.whole());
+    }
+}
 
 test "a web search takes at most the hosted target cap" {
     var shape: ItemShape = .{ .item = .{ .tag = .item, .kind = .web_search_call, .start = 0, .length = 0 }, .text_length = 0, .part_count = 0 };

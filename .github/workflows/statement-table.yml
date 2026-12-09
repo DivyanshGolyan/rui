@@ -5,8 +5,8 @@ name: Statement table
 # key's build code, from Promote's daily run (which catches inputs outside these paths) and by hand.
 # When the table differs from what a collect build renders, it force-pushes the regenerated file to the
 # one branch statement-table/main, opens a PR from it if none is open, and arms auto-merge, so it lands on
-# green with no person. It pushes with the STATEMENT_TABLE_TOKEN secret, a fine-grained token with Contents
-# and Pull requests write: events from github.token start no workflows, so its PR would get no CI. An entry whose key
+# green with no person. It pushes with the STATEMENT_TABLE_TOKEN secret, a fine-grained token with Contents,
+# Pull requests and Workflows write (release.yml creates releases with it too): events from github.token start no workflows, so its PR would get no CI. An entry whose key
 # still holds but whose rendering changed means a key misses an input: the job fails instead.
 on:
   push:
