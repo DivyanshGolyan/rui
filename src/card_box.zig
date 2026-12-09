@@ -22,6 +22,8 @@ pub fn box(surface: vaxis.vxfw.Surface, caps: Caps, lit: bool) void {
     surface.writeCell(width - 1, last, widget_style.frame(caps, .bottom_right, lit));
 }
 
+pub const label_inset = 2;
+
 pub fn edge(surface: vaxis.vxfw.Surface, row: u16, caps: Caps, lit: bool) void {
     const width = surface.size.width;
     if (row >= surface.size.height) return;
