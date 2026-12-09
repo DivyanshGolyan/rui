@@ -88,8 +88,9 @@ pub const Browser = struct {
         }
     }
 
-    pub fn fail(browser: *Browser, failure: core.Failure) void {
-        browser.failure = failure;
+    /// Records how the worker's browser sign-in failed, in the page's words.
+    pub fn fail(browser: *Browser, failure: plan_login.Failure) void {
+        browser.failure = failureOf(failure);
     }
 
     /// Bytes typed after the last confirmed line.
@@ -103,6 +104,23 @@ pub const Browser = struct {
         browser.overflow = false;
     }
 };
+
+/// The page's failure for how the browser sign-in failed.
+fn failureOf(failure: plan_login.Failure) core.Failure {
+    return switch (failure) {
+        .invalid_host_id => .host_id,
+        .refused => .denied,
+        .timed_out => .expired,
+        .no_answer_source => .login,
+        .callback => .answer,
+        .unreachable_service => .unreachable_service,
+        .exchange => |cause| switch (cause) {
+            .plan_scope_missing => .plan,
+            .code_refused => .denied,
+            .not_for_this_sign_in, .unreadable => .answer,
+        },
+    };
+}
 
 test "Sign-in paste source moves confirmed lines across reads, keeps typing, and wipes what it moved" {
     const mapped = try @import("os/pages.zig").Mapped(Browser).map();
@@ -147,4 +165,29 @@ test "Sign-in paste source moves confirmed lines across reads, keeps typing, and
     try std.testing.expectEqual(@as(usize, 0), browser.len);
     try std.testing.expectEqual(@as(?usize, null), browser.take(&buffer));
     for (browser.entry) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+}
+
+test "a browser sign-in failure reads as expiry, denial, plan scope, an unusable answer or Host id, or no service" {
+    const Row = struct { plan_login.Failure, core.Failure };
+    const rows = [_]Row{
+        .{ .{ .invalid_host_id = "damaged" }, .host_id },
+        .{ .{ .refused = "access_denied" }, .denied },
+        .{ .timed_out, .expired },
+        .{ .no_answer_source, .login },
+        .{ .{ .callback = .state_mismatch }, .answer },
+        .{ .{ .callback = .client_id_mismatch }, .answer },
+        .{ .{ .callback = .missing_client_id }, .answer },
+        .{ .{ .callback = .damaged }, .answer },
+        .{ .{ .unreachable_service = "connection refused" }, .unreachable_service },
+        .{ .{ .exchange = .plan_scope_missing }, .plan },
+        .{ .{ .exchange = .code_refused }, .denied },
+        .{ .{ .exchange = .not_for_this_sign_in }, .answer },
+        .{ .{ .exchange = .unreadable }, .answer },
+    };
+    var covered: std.EnumSet(std.meta.Tag(plan_login.Failure)) = .empty;
+    for (rows) |row| {
+        covered.insert(std.meta.activeTag(row[0]));
+        try std.testing.expectEqual(row[1], failureOf(row[0]));
+    }
+    try std.testing.expect(covered.eql(.full));
 }

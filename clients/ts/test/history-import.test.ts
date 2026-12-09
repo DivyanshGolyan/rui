@@ -127,7 +127,7 @@ test("an async item source is read one item at a time", async () => {
 });
 
 test("a refused item rejects with the name of the rule that refused it", async () => {
-	const refusal = JSON.stringify({ version: WIRE_VERSION, type: "invocation_error", code: "head_unsupported" });
+	const refusal = JSON.stringify({ version: WIRE_VERSION, type: "invocation_error", code: "head_before_input" });
 	const scripted = await openScripted([
 		{ kind: "reply", status: 200, body: begun("0") },
 		{ kind: "reply", status: 409, body: refusal },
@@ -137,7 +137,7 @@ test("a refused item rejects with the name of the rule that refused it", async (
 			session: "abc123", source: SOURCE, items: [{ kind: "head", first_kept: 0 }],
 		}));
 		assert.ok(failure instanceof RuiRequestError, String(failure));
-		assert.equal(failure.code, "head_unsupported");
+		assert.equal(failure.code, "head_before_input");
 		assert.equal(failure.type, "invocation_error");
 	} finally {
 		await scripted.close();

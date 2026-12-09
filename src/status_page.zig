@@ -84,14 +84,6 @@ pub const Work = struct {
     }
 };
 
-pub fn archiveBadge(state: ArchiveState) ?[]const u8 {
-    return switch (state) {
-        .active => null,
-        .archiving => ArchiveState.archiving.badge(),
-        .archived => comptime ArchiveState.archived.badge().? ++ " · /unarchive",
-    };
-}
-
 pub fn writeAction(action: u64, out: *std.Io.Writer) !void {
     try out.print(indent ++ "Action requiring attention: {d}\n", .{action});
 }
@@ -130,10 +122,7 @@ pub fn sample(session: *Session) void {
     session.model.set(product_defaults.recommended_model) catch unreachable;
 }
 
-test "archive badges name pending and completed archive independently of work" {
-    try std.testing.expect(archiveBadge(.active) == null);
-    try std.testing.expectEqualStrings("Stopping and archiving", archiveBadge(.archiving).?);
-    try std.testing.expectEqualStrings("Archived · /unarchive", archiveBadge(.archived).?);
+test "Session inspection equality includes the archive state independently of work" {
     var session: Session = undefined;
     sample(&session);
     var other = session;

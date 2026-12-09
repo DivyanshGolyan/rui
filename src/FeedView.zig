@@ -668,154 +668,190 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
         return;
     };
     if (value.type == .press) _ = self.cancelQuote();
-    if (self.tile_press) |pressed| switch (value.type) {
+    if (try self.tilePressed(ctx, handler, value, at)) return;
+    if (try self.retryPressed(ctx, handler, value, at)) return;
+    switch (value.type) {
+        .press => try self.pressAt(ctx, handler, value, at),
+        .drag => try self.dragAt(ctx, at),
+        .release => try self.releaseAt(ctx, handler, value, at),
+        .motion => {},
+    }
+}
+
+/// A pointer event while an image tile is pressed: a release on the same cell opens the image, and any
+/// move or other press lets the tile go. Returns whether the event was taken.
+fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !bool {
+    const pressed = self.tile_press orelse return false;
+    switch (value.type) {
         .drag => {
             self.tile_press = null;
             ctx.consumeEvent();
-            return;
+            return true;
         },
         .release => {
             self.tile_press = null;
             ctx.consumeEvent();
-            if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return;
+            if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return true;
             if (handler.on_image) |open| try open(handler.userdata, ctx, pressed.opened);
-            return;
+            return true;
         },
         .press => self.tile_press = null,
         .motion => {},
-    };
-    if (self.retry_press) |pressed| switch (value.type) {
+    }
+    return false;
+}
+
+/// A pointer event while a retry link is pressed: a left release on the same link retries it, and any
+/// move or other press lets the link go. Returns whether the event was taken.
+fn retryPressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !bool {
+    const pressed = self.retry_press orelse return false;
+    switch (value.type) {
         .drag => {
             self.retry_press = null;
             ctx.consumeEvent();
-            return;
+            return true;
         },
         .release => {
             self.retry_press = null;
             ctx.consumeEvent();
-            if (!buttonOf(value).left or !std.meta.eql(at, pressed.cell)) return;
-            const hit = self.retryAt(at) orelse return;
-            if (hit != .link or hit.link != pressed.offer) return;
+            if (!buttonOf(value).left or !std.meta.eql(at, pressed.cell)) return true;
+            const hit = self.retryAt(at) orelse return true;
+            if (hit != .link or hit.link != pressed.offer) return true;
             if (handler.on_retry) |retry| try retry(handler.userdata, ctx, hit.link);
-            return;
+            return true;
         },
         .press => self.retry_press = null,
         .motion => {},
-    };
-    switch (value.type) {
-        .press => {
-            if (value.button != .left) return;
-            var purpose: Purpose = .copy;
-            if (value.mods.alt and !value.mods.shift and !value.mods.ctrl) {
-                const quote = handler.quote orelse {
-                    ctx.consumeEvent();
-                    return;
-                };
-                const target = quote.begin(handler.userdata) orelse {
-                    ctx.consumeEvent();
-                    return;
-                };
-                if (!std.meta.eql(self.drawn.quote, self.quoteFrame())) {
-                    ctx.consumeEvent();
-                    return;
-                }
-                purpose = .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
-            }
-            if (purpose == .copy and handler.on_image != null) if (self.tileAt(at)) |opened| {
-                self.reveal.interrupt();
-                self.tile_press = .{ .cell = at, .opened = opened };
-                ctx.consumeEvent();
-                return;
-            };
-            if (purpose == .copy and handler.on_retry != null) if (self.retryAt(at)) |hit| {
-                self.reveal.interrupt();
-                if (hit == .link) self.retry_press = .{ .cell = at, .offer = hit.link };
-                ctx.consumeEvent();
-                return;
-            };
-            const spot = try self.spotAt(ctx.alloc, at) orelse {
-                self.reveal.interrupt();
-                return;
-            };
-            self.selection = .begin(purpose, buttonOf(value), std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot, self.linkHit(at));
-            ctx.consumeEvent();
-        },
-        .drag => {
-            const held = if (self.selection) |*selection| selection else return;
-            switch (held.drag(at)) {
-                .ignore => return,
-                .start => self.reveal.interrupt(),
-                .update => {},
-                .consume => {
-                    ctx.consumeEvent();
-                    return;
-                },
-            }
-            const head = try self.spotAt(ctx.alloc, at) orelse return;
-            held.reached(head, self.drawn.first, self.drawn.row, at.row, self.drawn.height, nowMs(ctx.io));
-            ctx.consumeAndRedraw();
-        },
-        .release => {
-            var held = self.selection orelse return;
-            const finished = held.release(at, buttonOf(value), self.linkHit(at));
-            self.selection = null;
-            ctx.consumeAndRedraw();
-            if (finished == .none) return;
-            if (finished == .copy) held.follow(try self.spotAt(ctx.alloc, at) orelse held.head);
-            const anchor = self.resolved(held.anchor) orelse {
-                self.reveal.interrupt();
-                return;
-            };
-            const head = self.resolved(held.head) orelse {
-                self.reveal.interrupt();
-                return;
-            };
-            const click = switch (finished) {
-                .none => return,
-                .click => |click| click,
-                .link => |target| {
-                    self.reveal.interrupt();
-                    const point = target orelse return;
-                    const offset = self.window.offsetOf(point) orelse return;
-                    const uri = self.window.document.assistantWebLinkAt(offset) orelse return;
-                    if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
-                    return;
-                },
-                .copy => {
-                    self.reveal.interrupt();
-                    const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
-                    if (held.quoted()) |quoted| {
-                        switch (result) {
-                            .text => |text| {
-                                defer ctx.alloc.free(text.bytes);
-                                if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, quoted.target, text.bytes);
-                            },
-                            .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
-                            .nothing => {},
-                        }
-                        return;
-                    }
-                    if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
-                    var buffer: [64]u8 = undefined;
-                    if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
-                    return;
-                },
-            };
-            const reveal = self.revealAt(at, if (click.plain) held.anchor.start.key else null);
-            const copied = try self.revealEvent(ctx, reveal, nowMs(ctx.io));
-            if (reveal == .copy or copied) return;
-            if (selecting.opens(&self.window.document, anchor)) |peer| {
-                if (handler.on_open) |open| try open(handler.userdata, ctx, peer);
-                return;
-            }
-            if (self.rowPosition(@intCast(at.row))) |position| if (self.foldHit(position)) |hit| {
-                if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit);
-                return;
-            };
-            if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, held.anchor.start);
-        },
-        .motion => {},
     }
+    return false;
+}
+
+fn pressAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !void {
+    if (value.button != .left) return;
+    const purpose = self.pressPurpose(handler, value) orelse {
+        ctx.consumeEvent();
+        return;
+    };
+    if (purpose == .copy and self.pressControl(handler, at)) {
+        ctx.consumeEvent();
+        return;
+    }
+    const spot = try self.spotAt(ctx.alloc, at) orelse {
+        self.reveal.interrupt();
+        return;
+    };
+    self.selection = .begin(purpose, buttonOf(value), std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot, self.linkHit(at));
+    ctx.consumeEvent();
+}
+
+/// What a left press starts: Alt alone quotes into the draft when the draft can take one and the
+/// drawn quote frame is current; otherwise a copy. Null when an Alt press can start nothing.
+fn pressPurpose(self: *Self, handler: Handler, value: vaxis.Mouse) ?Purpose {
+    if (!value.mods.alt or value.mods.shift or value.mods.ctrl) return .copy;
+    const quote = handler.quote orelse return null;
+    const target = quote.begin(handler.userdata) orelse return null;
+    if (!std.meta.eql(self.drawn.quote, self.quoteFrame())) return null;
+    return .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
+}
+
+/// A copy press on an image tile or a retry link holds that control until release. Returns whether
+/// the press landed on one.
+fn pressControl(self: *Self, handler: Handler, at: Cell) bool {
+    if (handler.on_image != null) if (self.tileAt(at)) |opened| {
+        self.reveal.interrupt();
+        self.tile_press = .{ .cell = at, .opened = opened };
+        return true;
+    };
+    if (handler.on_retry != null) if (self.retryAt(at)) |hit| {
+        self.reveal.interrupt();
+        if (hit == .link) self.retry_press = .{ .cell = at, .offer = hit.link };
+        return true;
+    };
+    return false;
+}
+
+fn dragAt(self: *Self, ctx: *vxfw.EventContext, at: Cell) !void {
+    const held = if (self.selection) |*selection| selection else return;
+    switch (held.drag(at)) {
+        .ignore => return,
+        .start => self.reveal.interrupt(),
+        .update => {},
+        .consume => {
+            ctx.consumeEvent();
+            return;
+        },
+    }
+    const head = try self.spotAt(ctx.alloc, at) orelse return;
+    held.reached(head, self.drawn.first, self.drawn.row, at.row, self.drawn.height, nowMs(ctx.io));
+    ctx.consumeAndRedraw();
+}
+
+fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !void {
+    var held = self.selection orelse return;
+    const finished = held.release(at, buttonOf(value), self.linkHit(at));
+    self.selection = null;
+    ctx.consumeAndRedraw();
+    if (finished == .none) return;
+    if (finished == .copy) held.follow(try self.spotAt(ctx.alloc, at) orelse held.head);
+    const anchor = self.resolved(held.anchor) orelse {
+        self.reveal.interrupt();
+        return;
+    };
+    const head = self.resolved(held.head) orelse {
+        self.reveal.interrupt();
+        return;
+    };
+    switch (finished) {
+        .none => {},
+        .click => |click| try self.releaseClick(ctx, handler, held, anchor, at, click.plain),
+        .link => |target| try self.releaseLink(ctx, handler, target),
+        .copy => try self.releaseCopy(ctx, handler, held, anchor, head),
+    }
+}
+
+/// A released press on a web link opens the link the press started on.
+fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?Selection.LinkTarget) !void {
+    self.reveal.interrupt();
+    const point = target orelse return;
+    const offset = self.window.offsetOf(point) orelse return;
+    const uri = self.window.document.assistantWebLinkAt(offset) orelse return;
+    if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
+}
+
+/// A finished drag copies the range to the clipboard, or into the draft when the press quoted.
+fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
+    self.reveal.interrupt();
+    const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
+    if (held.quoted()) |quoted| {
+        switch (result) {
+            .text => |text| {
+                defer ctx.alloc.free(text.bytes);
+                if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, quoted.target, text.bytes);
+            },
+            .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
+            .nothing => {},
+        }
+        return;
+    }
+    if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
+    var buffer: [64]u8 = undefined;
+    if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
+}
+
+/// A click without a drag: reveal what sits under it, else open the peer chat, fold the row, or report the click.
+fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, at: Cell, plain: bool) !void {
+    const reveal = self.revealAt(at, if (plain) held.anchor.start.key else null);
+    const copied = try self.revealEvent(ctx, reveal, nowMs(ctx.io));
+    if (reveal == .copy or copied) return;
+    if (selecting.opens(&self.window.document, anchor)) |peer| {
+        if (handler.on_open) |open| try open(handler.userdata, ctx, peer);
+        return;
+    }
+    if (self.rowPosition(@intCast(at.row))) |position| if (self.foldHit(position)) |hit| {
+        if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit);
+        return;
+    };
+    if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, held.anchor.start);
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

@@ -8,13 +8,9 @@
  *
  * The checks run against a real Host (`RUI_BINARY`), because what they check is the Host's: the
  * records the Session reads back, the context its next model call carries, and the counts the
- * import reported. The Host's own refusals are part of the expectation: it has no Store door yet for
- * a context `head` or an image part (`src/server_import.zig`), so the suite expects a note to land
- * nothing and an image to be counted, not carried.
- *
- * The one check that cannot pass yet, that the model's context starts at the newest compaction
- * summary, is here as a `todo` case rather than left out, so the suite names the behavior the Store
- * doors will bring.
+ * import reported. The Host's own refusals are part of the expectation: a record of a kind no
+ * `transcript/1` item carries lands nothing (`src/server_import.zig`), so the suite expects each
+ * one to be counted, not carried.
  */
 
 import assert from "node:assert/strict";
@@ -188,7 +184,7 @@ const CASES: readonly ConformanceCase[] = [
 			{ kind: "answer", text: "Here it is." },
 		],
 	},
-	{ id: "CFM-2", title: "a reset note and a compaction note are counted, and cost the rest of the history nothing", script: NOTES },
+	{ id: "CFM-2", title: "a reset note and a compaction note each land their summary, and cost the rest of the history nothing", script: NOTES },
 	{
 		id: "CFM-3",
 		title: "an image in a user turn and in a tool result lands beside its text, and the model is shown it",
@@ -227,7 +223,7 @@ const CASES: readonly ConformanceCase[] = [
 	},
 ];
 
-/** Registers every case against `spoke`, plus the pending case the Store doors will bring. */
+/** Registers every case against `spoke`, plus the case that reads one script for its own head. */
 export function runConformance<History extends SourceHistory>(spoke: ConformanceSpoke<History>): void {
 	for (const { id, title, script } of CASES) {
 		test(`${id} ${spoke.name}: ${title}`, { skip, timeout: 240_000 }, async (t) => {
@@ -262,12 +258,8 @@ export function runConformance<History extends SourceHistory>(spoke: Conformance
 		});
 	}
 
-	test(`CFM-7 ${spoke.name}: the model's context starts at the newest compaction summary`, {
+	test(`CFM-7 ${spoke.name}: a compacted history replays as one Rui compacted itself, from the newest summary's own floor`, {
 		skip,
-		// The hub says a context `head`, and `src/server_import.zig` refuses one with
-		// `head_unsupported` until the Store has a door for it (#2081), so the newest summary never
-		// lands and the context still starts at the first item. The check stays, named and run.
-		todo: "the Host refuses a head item until the Store has a door for one (head_unsupported)",
 		timeout: 240_000,
 	}, async (t) => {
 		await withHost(t, async (host, provider) => {
@@ -295,15 +287,15 @@ function total(counts: Readonly<Record<string, number>>): number {
 	return Object.values(counts).reduce((sum, count) => sum + count, 0);
 }
 
-/** Items the Host has a door for today: an ask and an answer each land one, and a note and a
- * custom record land none. */
+/** Items the Host has a door for: an ask, an answer and a note each land one, and a custom record
+ * lands none. */
 function itemsOf(script: Script): number {
-	return script.filter((event) => event.kind === "ask" || event.kind === "answer").length;
+	return script.filter((event) => event.kind !== "custom").length;
 }
 
-/** Records no item carries, so a run must count each one: a note's head and a custom kind. */
+/** Records no item carries, so a run must count each one: a custom kind. */
 function droppedOf(script: Script): number {
-	return script.filter((event) => event.kind === "note" || event.kind === "custom").length;
+	return script.filter((event) => event.kind === "custom").length;
 }
 
 /** Reasoning another provider wrote, which the Host drops from what it lands. */
@@ -335,10 +327,11 @@ function outcomeOf(call: SourceCall): string {
 	return call.result.failed === true ? "failed" : "succeeded";
 }
 
-/** The context the script's events give the model, in order. A note gives none today, and the
- * pending case says what it will give. */
+/** The context the script's events give the model, in order: from the newest note's summary when
+ * the script holds one, since a note says where the model's context starts, and every event
+ * otherwise. */
 function contextOf(script: Script): Row[] {
-	return script.flatMap(contextRowsOf);
+	return newestNote(script) === -1 ? script.flatMap(contextRowsOf) : fromNewestNote(script);
 }
 
 function contextRowsOf(event: SourceEvent): Row[] {
@@ -375,15 +368,35 @@ function lostOf(script: Script): ReadonlySet<string> {
 	return lost;
 }
 
-/** The context the newest note says the model starts from: its summary, then the events it keeps.
- * A note of its own keeps nothing, because the summary is what it left in place of them. */
+/** Where the newest note sits in `script`, or -1 when it holds none. */
+function newestNote(script: Script): number {
+	return script.reduce((newest, event, index) => event.kind === "note" ? index : newest, -1);
+}
+
+/**
+ * The context the newest note leaves the model, in the order Rui replays a compaction's: each row
+ * at the position it holds, so the note's summary stands as the model's own answer where the note
+ * itself sits, and every event after it replays whole.
+ *
+ * Below the summary only what the user sent replays: the Messages the note's floor kept, and the
+ * Session's first Message, which Rui pins whatever the floor. The model's own output there is what
+ * the summary stands in place of, so a kept answer's text, calls and results are left out even
+ * above the floor. An older note leaves nothing at all, because only the newest is the base a
+ * request replays.
+ */
 function fromNewestNote(script: Script): Row[] {
-	const at = script.reduce((newest, event, index) => event.kind === "note" ? index : newest, -1);
+	const at = newestNote(script);
 	const note = script[at];
-	assert.ok(note !== undefined && note.kind === "note", "the pending case's script holds a note");
+	assert.ok(note !== undefined && note.kind === "note", "the case's script holds a note");
 	const keeps = note.keeps ?? at;
-	const kept = script.filter((event, index) => index >= keeps && event.kind !== "note");
-	return [["user", note.summary], ...kept.flatMap(contextRowsOf)];
+	const firstAsk = script.findIndex((event) => event.kind === "ask");
+	return script.flatMap((event, index): Row[] => {
+		if (index === at) return [["assistant", note.summary]];
+		if (event.kind === "note" || event.kind === "custom") return [];
+		if (index > at) return contextRowsOf(event);
+		if (event.kind !== "ask") return [];
+		return index >= keeps || index === firstAsk ? contextRowsOf(event) : [];
+	});
 }
 
 /** Every call in the model's context that no result answers, and every result that answers no
