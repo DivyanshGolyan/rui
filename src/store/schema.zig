@@ -2548,7 +2548,6 @@ fn isStampIndex(comptime index: Index) bool {
     return false;
 }
 
-/// The index over the column goes first, because SQLite refuses to drop a column an index still names.
 pub const drop_import_ordinal_for_testing: []const u8 = "DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
 
 pub const unstamp_for_testing = blk: {
