@@ -6,7 +6,7 @@ pub const retry_poll_interval_ns: u64 = std.time.ns_per_s;
 
 pub const Admission = enum { no_work, retry_later, progress, admitted };
 pub const DeadlineRead = struct { generation: u64, next: ?u64 };
-pub const PendingModelAdmission = enum { message, tool_continuation };
+pub const PendingModelAdmission = @import("admission_rule.zig").Lane;
 const Kind = enum { bash, retry, message, tool_continuation };
 
 pub const Allowance = struct {

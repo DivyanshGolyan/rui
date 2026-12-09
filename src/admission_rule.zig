@@ -3,6 +3,15 @@ const readiness_rule = @import("readiness_rule.zig");
 
 pub const Kind = enum { message, open_turn_message, tool_continuation };
 
+pub const Lane = enum { message, tool_continuation };
+
+pub fn lane(kind: Kind) Lane {
+    return switch (kind) {
+        .message, .open_turn_message => .message,
+        .tool_continuation => .tool_continuation,
+    };
+}
+
 pub const Facts = struct {
     importing: bool,
     owed: bool,
@@ -93,7 +102,7 @@ pub fn heldByPause(kind: ?Kind, turns_paused: bool) bool {
 
 pub fn gate(requested: Kind, preparation: Preparation, turns_paused: bool) Gate {
     if (preparation.pending) if (preparation.kind) |kind| {
-        if ((kind == .tool_continuation) != (requested == .tool_continuation)) return .yield;
+        if (lane(kind) != lane(requested)) return .yield;
         if (heldByPause(kind, turns_paused)) return .drop;
         if (!preparation.ready) return .wait;
     };
@@ -180,6 +189,17 @@ test "a continuation takes the open Turn's own input range, unless input waits f
     try std.testing.expectEqual(@as(?Selection, continued), select(.tool_continuation, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.message, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.tool_continuation, picking(turn, &.{queued(9, 0)})));
+}
+
+test "a plain or open-Turn message shares the message lane, and a tool continuation has its own" {
+    const Row = struct { kind: Kind, lane: Lane };
+    const rows = [_]Row{
+        .{ .kind = .message, .lane = .message },
+        .{ .kind = .open_turn_message, .lane = .message },
+        .{ .kind = .tool_continuation, .lane = .tool_continuation },
+    };
+    try std.testing.expectEqual(std.enums.values(Kind).len, rows.len);
+    for (rows) |row| try std.testing.expectEqual(row.lane, lane(row.kind));
 }
 
 test "a pending model preparation gates admission: another kind yields, a paused Host drops a plain message, an unready one waits, and a ready one admits its own kind" {

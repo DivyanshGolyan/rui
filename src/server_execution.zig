@@ -1544,10 +1544,7 @@ const NativeTurn = struct {
     pub fn pendingModelAdmission(self: *const NativeTurn) ?execution_turn.PendingModelAdmission {
         const preparation = &self.workspace.model_admission;
         if (!preparation.pending()) return null;
-        return switch (preparation.kind.?) {
-            .message, .open_turn_message => .message,
-            .tool_continuation => .tool_continuation,
-        };
+        return admission_rule.lane(preparation.kind.?);
     }
 
     pub noinline fn advanceModelAdmission(self: *NativeTurn) bool {
