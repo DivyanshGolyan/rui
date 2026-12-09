@@ -345,6 +345,7 @@ def tree_uncommon_texts(candidates):
 CLI_GRAMMAR = ("src/cli_grammar.zig", "src/cli_option_names.zig", "src/serve_grammar.zig")
 
 UPGRADE_PATHS = (UPGRADE, "src/installation_path.zig", "src/TerminalEditor.zig", "src/Installation.zig", "src/release_candidate.zig",
+                 "src/installation_admission.zig", "src/release_archive.zig",
                  "src/HostLifecycle.zig", "src/host_activation.zig", "src/host_identity.zig",
                  "src/host_identity.c", "src/stderr.zig", "src/host_launch.c",
                  "src/cli.zig", "src/cli_args.zig", *CLI_GRAMMAR, "src/client.zig", "src/slash_commands.zig",
@@ -355,10 +356,12 @@ INSTALLER_PATHS = ("tests/integration/installer_integration.py", "tests/ci/fake_
                    "tests/ci/test_install.py", "tests/ci/test_installer_boundary.py", "tests/ci/test_release.py",
                    "tests/ci/release.py", "tests/ci/release_publication.py", "tests/ci/git_command.py", "tests/ci/test_release_publication.py", "tests/ci/release_numbers.py", "tests/ci/qualification.py",
                    "src/Installation.zig", "src/installation_path.zig", "src/release_candidate.zig",
+                   "src/installation_admission.zig", "src/release_archive.zig",
                    "src/cli.zig", "src/cli_args.zig", *CLI_GRAMMAR, *SCHEMA_SOURCES,
                    "src/fetch_dependencies.sh", "release/*", "install.sh", "build.zig", "build.zig.zon")
 
 UPGRADE_CHECK_PATHS = (UPGRADE, "src/Installation.zig", "src/installation_path.zig", "src/release_candidate.zig",
+                       "src/installation_admission.zig", "src/release_archive.zig",
                        "src/HostLifecycle.zig", "src/host_activation.zig", "src/host_identity.*", "src/host_launch.c",
                        "src/host_endpoint.zig", "src/host_restart_all.zig",
                        "src/store/migration_*", "install.sh", "release/*", "build.zig", "build.zig.zon",

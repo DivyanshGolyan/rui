@@ -7,6 +7,8 @@ const command_reply = @import("../../command_reply.zig");
 const command_input = @import("../../command_input.zig");
 const configuration_defaults = @import("../../configuration_defaults.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
+const configure_shape = @import("../../configure_shape.zig");
+const configuration_apply = @import("../../configuration_apply.zig");
 const workspace_path = @import("../../workspace_path.zig");
 const provider_route = @import("../../provider_route.zig");
 const required_settings = @import("../../required_settings.zig");
@@ -54,19 +56,6 @@ pub const ConfigureReply = command_reply.ConfigureReply;
 
 fn requestedNames(requested: anytype) *const command_input.ToolsField {
     return if (@TypeOf(requested.tools) == *const command_input.ToolsField) requested.tools else &requested.tools;
-}
-
-fn toolsRejection(host_tool_set: *const tool_defs.HostToolSet, served: *const provider_route.Served, provider: connection.Name, tools: *const command_input.ToolsField) ?configuration_admission.Rejection {
-    var names = tools.iterator();
-    while (names.next()) |name| {
-        switch (host_tool_set.resolve(name)) {
-            .found => |index| if (host_tool_set.records[index].owner == .provider and !served.runsTool(provider.slice(), name)) return .provider_tool_missing,
-            .app => {},
-            .unknown_tool => return .unknown_tool,
-            .mcp_server_unavailable => return .mcp_server_unavailable,
-        }
-    }
-    return null;
 }
 
 pub fn missingToolMessage(host_tool_set: *const tool_defs.HostToolSet, code: anytype, tools: *const command_input.ToolsField) ?tool_defs.HostToolSet.MissingTool {
@@ -121,6 +110,10 @@ pub const CurrentConfiguration = struct {
     metadata_id: ?i64 = null,
     previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
 
+    pub fn savedConnection(self: *const CurrentConfiguration) configuration_admission.SavedConnection {
+        return .{ .provider = self.provider, .codec = self.codec };
+    }
+
     pub fn checkForReport(self: *CurrentConfiguration) error{CorruptStore}!void {
         try checkSaved(self);
         self.label = saved_label.labelWords(self.label);
@@ -158,31 +151,12 @@ pub const ConfigurationUpdatePlan = union(enum) {
         instructions: ConfigurationContentAction,
         output_schema: OutputSchemaAction,
         compaction_instructions: OutputSchemaAction,
-        metadata: OutputSchemaAction,
+        metadata: configuration_apply.MetadataAction,
     },
 };
 
-fn configurationTokens(field: anytype, previous: ?u64, allow_zero: bool) !?u64 {
-    if (field.state == .omitted) return previous;
-    if (field.state == .explicit_null) return null;
-    if (field.state != .value) return error.InvalidTokenHeuristic;
-    const value = try tokenCount(field.value.slice(), allow_zero);
-    if (value > std.math.maxInt(i64)) return error.InvalidTokenHeuristic;
-    return value;
-}
-
-fn tokenCount(text: []const u8, allow_zero: bool) !u64 {
-    const value = std.fmt.parseInt(u64, text, 10) catch return error.InvalidTokenHeuristic;
-    if (!allow_zero and value == 0) return error.InvalidTokenHeuristic;
-    for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidTokenHeuristic;
-    return value;
-}
-
-pub fn switchRejection(existing: *const CurrentConfiguration, requested: connection.Name, served: *const provider_route.Served) ?configuration_admission.Rejection {
-    if (requested.eql(existing.provider)) return null;
-    const codec = served.codecOf(requested.slice()) orelse return .connection_unserved;
-    return if (codec == existing.codec) null else .connection_wire_differs;
-}
+const configurationTokens = configuration_admission.configurationTokens;
+const tokenCount = configuration_admission.tokenCount;
 
 pub fn configurationBeforeWorkspace(
     selected_facts: []const model_catalog.Entry,
@@ -242,6 +216,7 @@ pub fn planConfigurationUpdate(
     current: ?*const CurrentConfiguration,
     requested: anytype,
     workspace_matches: ?bool,
+    inherits_parent: bool,
     next: *CurrentConfiguration,
 ) ConfigurationUpdatePlan {
     const created = current == null;
@@ -291,11 +266,7 @@ pub fn planConfigurationUpdate(
             .explicit_null => .clear,
             .omitted => if (created) .clear else .preserve,
         },
-        .metadata = switch (requested.metadata.state) {
-            .value => .import_requested,
-            .explicit_null => .clear,
-            .omitted => if (created) .clear else .preserve,
-        },
+        .metadata = configuration_apply.metadataAction(created, inherits_parent, requested.metadata.state),
     } };
 }
 
@@ -458,7 +429,7 @@ pub fn inheritParent(configuration: *const content_custody.Configuration, reads:
     if (!reads.parent_found.get()) return .unknown_session;
     if (reads.inherited.importing) return .session_importing;
     if (reads.parent_checked) return if (reads.parent_failure) |failure| failure.code else null;
-    if (modelRejection(&configuration.model)) |code| return code;
+    if (configure_shape.modelRejection(&configuration.model)) |code| return code;
     if (configuration.model.state != .value) return null;
     const failure: ?ParentFailure = refusal: {
         if (configuration.workspace.state != .omitted) break :refusal .{ .code = .parent_workspace_forbidden };
@@ -535,6 +506,20 @@ pub const ConfigurationReads = struct {
     parent_apps: Bounded(tool_set.max_app_names_bytes) = .{},
     fresh: struct { row: fresh_selection_read.Row = undefined, found: store_access.Found = .missing, checked: bool = false } = .{},
 
+    pub fn servesProvider(reads: *const ConfigurationReads, served: *const provider_route.Served, configuration: *const content_custody.Configuration) bool {
+        const saved: ?connection.Name = if (reads.found.get())
+            reads.next.provider
+        else if (reads.inherits_parent and reads.parent_found.get())
+            reads.inherited.provider
+        else
+            null;
+        const provider = if (configuration.provider.state == .value)
+            connection.Name.parse(configuration.provider.value.slice()) orelse return true
+        else
+            saved orelse required_settings.resolveProvider(null, served) orelse return true;
+        return served.route(provider.slice()) != .unserved;
+    }
+
     pub fn missingTool(reads: *const ConfigurationReads, code: anytype) ?tool_defs.HostToolSet.MissingTool {
         return missingToolMessage(&reads.lane_tools, code, reads.configuration.tools);
     }
@@ -543,6 +528,47 @@ pub const ConfigurationReads = struct {
         return if (configuration.instructions.state == .value) &reads.instructions else &reads.empty;
     }
 };
+
+test "a model-requiring command names its requested connection, else its saved Session's, else its found parent's, else the Host's one" {
+    const all = provider_route.builtIns(.endpoint);
+    const none: provider_route.Served = .{};
+    const Case = struct { requested: ?[]const u8 = null, saved: ?[]const u8 = null, parent: ?[]const u8 = null, parent_found: bool = true, served: ?*const provider_route.Served = null, want: bool };
+    const cases = [_]Case{
+        .{ .requested = "openai", .want = true },
+        .{ .requested = "ghost", .want = false },
+        .{ .requested = "not a name", .want = true },
+        .{ .requested = "openai", .saved = "ghost", .want = true },
+        .{ .requested = "ghost", .saved = "codex", .want = false },
+        .{ .saved = "codex", .want = true },
+        .{ .saved = "ghost", .want = false },
+        .{ .saved = "codex", .parent = "ghost", .want = true },
+        .{ .saved = "ghost", .parent = "codex", .want = false },
+        .{ .parent = "codex", .want = true },
+        .{ .parent = "ghost", .want = false },
+        .{ .parent = "ghost", .parent_found = false, .want = true },
+        .{ .parent = "ghost", .parent_found = false, .served = &none, .want = false },
+        .{ .want = true },
+        .{ .served = &none, .want = false },
+    };
+    for (cases) |case| {
+        var reads: ConfigurationReads = .{ .next = .{} };
+        if (case.saved) |name| {
+            reads.found = .found;
+            reads.next.provider = connection.Name.parse(name).?;
+        }
+        if (case.parent) |name| {
+            reads.inherits_parent = true;
+            reads.parent_found = if (case.parent_found) .found else .missing;
+            reads.inherited.provider = connection.Name.parse(name).?;
+        }
+        var configuration: content_custody.Configuration = .{};
+        if (case.requested) |name| {
+            configuration.provider.state = .value;
+            try configuration.provider.value.set(name);
+        }
+        try std.testing.expectEqual(case.want, reads.servesProvider(case.served orelse &all, &configuration));
+    }
+}
 
 pub fn compactsWith(codec: provider_name.Codec, host_compacts: bool) bool {
     return host_compacts or codecs.compacts(codec);
@@ -852,9 +878,7 @@ fn readCreation(a: anytype, reads: *ConfigurationReads) void {
     a.read(creation_facts, .{ .digest = reads.workspace_digest, .workspace = reads.next.workspace.slice(), .session = &reads.reference }, &reads.creation);
 }
 
-pub fn targetRejection(session: []const u8) ?configuration_admission.Rejection {
-    return if (session.len != 0 and !session_id.valid(session)) .invalid_session_reference else null;
-}
+pub const targetRejection = configure_shape.targetRejection;
 
 pub const ValidatedConfiguration = struct {
     content_actions: @FieldType(ConfigurationUpdatePlan, "update"),
@@ -898,7 +922,7 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
         .model => return validateModel(a, request, reads),
         .saved_tools => {
             try savedNames(reads);
-            if (reads.switching) if (toolsRejection(&reads.lane_tools, request.served, connection.Name.parse(reads.configuration.provider.value.slice()).?, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
+            if (reads.switching) if (configuration_admission.toolsRejection(&reads.lane_tools, request.served, connection.Name.parse(reads.configuration.provider.value.slice()).?, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
             if (reads.configuration.loaded_tools.state != .value) return finishValidation(request, reads);
             reads.step.validating.tools = &reads.saved_tools;
             return loadedNames(a, request, reads);
@@ -915,26 +939,6 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
         },
         .loaded => return finishValidation(request, reads),
     }
-}
-
-fn modelRejection(model: *const command_input.OptionalBounded(model_capability.max_model_bytes)) ?configuration_admission.Rejection {
-    return switch (model.state) {
-        .omitted => null,
-        .explicit_null => .invalid_model,
-        .value => if (model.value.len == 0) .invalid_model else null,
-    };
-}
-
-test "a null or empty model is invalid and an omitted one is left to the missing-settings check" {
-    const Model = command_input.OptionalBounded(model_capability.max_model_bytes);
-    var model: Model = .{};
-    try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), modelRejection(&model));
-    model.state = .explicit_null;
-    try std.testing.expectEqual(configuration_admission.Rejection.invalid_model, modelRejection(&model).?);
-    model.state = .value;
-    try std.testing.expectEqual(configuration_admission.Rejection.invalid_model, modelRejection(&model).?);
-    try model.value.set("model-a");
-    try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), modelRejection(&model));
 }
 
 test "a saved configuration for a report reads its label as one line and fails without an instructions id" {
@@ -1023,14 +1027,13 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
     const session = request.session;
     const configuration = &reads.configuration;
     const creating = session.len == 0;
-    if (targetRejection(session)) |code| return .{ .rejected = code };
-    if (!creating and request.configuration.preferences != null) return .{ .rejected = .preferences_on_update };
-    if (configuration.permission_mode.state == .value and
-        std.meta.stringToEnum(cli_value.PermissionMode, configuration.permission_mode.value.slice()) == null)
-    {
-        return .{ .rejected = .unsupported_permission_mode };
-    }
-    if (modelRejection(configuration.model)) |rejection| return .{ .rejected = rejection };
+    const shape: configure_shape.Shape = .{
+        .session = session,
+        .preferences = request.configuration.preferences != null,
+        .permission_mode = configuration.permission_mode,
+        .model = configuration.model,
+    };
+    if (configure_shape.shapeRejection(shape)) |rejection| return .{ .rejected = rejection };
     if (configuration.output_schema.state == .value) {
         const valid = if (configuration.output_schema.borrowedBytes()) |bytes|
             try model_settlement_domain.validateJsonBytes(bytes)
@@ -1041,15 +1044,13 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
 
     if (reads.pair) |*rows| content_domain.foundPair(rows, reads.instructionsValue(request.configuration), &reads.output_schema);
     const next = &reads.next;
-    if (!creating and !reads.found.get()) {
-        return .{ .rejected = .unknown_session };
-    }
     if (reads.found.get()) try checkSaved(next);
-    if (!creating and configuration.parent.state != .omitted) return .{ .rejected = .parent_on_update };
+    const target: configure_shape.Target = .{ .creating = creating, .found = reads.found.get(), .parent = configuration.parent.state != .omitted };
+    if (configure_shape.targetSessionRejection(target)) |rejection| return .{ .rejected = rejection };
     reads.lane = .{};
     if (!namesLaneTool(request.tools.host_tool_set, configuration.tools)) return validateLane(a, request, reads);
-    const lane = if (creating) (if (reads.parent_lane.len != 0) reads.parent_lane.slice() else null) else if (next.app_lane) |*ref| ref.slice() else null;
-    if (lane) |ref| reads.lane.queue(a, ref);
+    const app_lane: ?[]const u8 = if (next.app_lane) |*ref| ref.slice() else null;
+    if (configure_shape.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref);
     return .{ .round = .lane };
 }
 
@@ -1115,17 +1116,19 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     const v = &reads.step.validating;
     const next = &reads.next;
     const current_configuration: ?*const CurrentConfiguration = if (reads.found.get()) next else null;
-    if (configuration.compaction_trigger.state == .value) _ = tokenCount(configuration.compaction_trigger.value.slice(), false) catch return .{ .rejected = .invalid_compaction_trigger };
-    _ = configurationTokens(configuration.output_reservation, null, true) catch return .{ .rejected = .invalid_output_reservation };
-    const provider = if (configuration.provider.state == .value)
-        connection.Name.parse(configuration.provider.value.slice()) orelse return .{ .rejected = .unknown_connection }
-    else if (current_configuration) |existing| existing.provider else v.creation_provider.?;
+    const provider = switch (configuration_admission.chooseProvider(.{
+        .compaction_trigger = configuration.compaction_trigger,
+        .output_reservation = configuration.output_reservation,
+        .provider = configuration.provider,
+        .tools = configuration.tools,
+    }, if (current_configuration) |existing| existing.savedConnection() else null, v.creation_provider, request.served, &reads.lane_tools)) {
+        .rejected => |rejection| return .{ .rejected = rejection },
+        .chosen => |chosen| provider: {
+            reads.switching = chosen.switching;
+            break :provider chosen.provider;
+        },
+    };
     const model = if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice();
-    if (current_configuration) |existing| {
-        if (switchRejection(existing, provider, request.served)) |rejection| return .{ .rejected = rejection };
-        reads.switching = !provider.eql(existing.provider);
-    }
-    if (configuration.tools.state == .value) if (toolsRejection(&reads.lane_tools, request.served, provider, requestedNames(configuration))) |rejection| return .{ .rejected = rejection };
     reads.compaction_choice_before = if (reads.compaction_choice.found == .found) reads.compaction_choice.row.default_derived else null;
     reads.defaults = configuration_defaults.resolve(v.model.facts(), .{
         .creating = creating,
@@ -1160,20 +1163,20 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         next.provider = provider_value;
         next.codec = request.served.codecOf(provider_value.slice()) orelse return .{ .rejected = .connection_unserved };
     }
-    v.workspace_matches = if (creating and reads.inherits_parent) inherited: {
-        validateWorkspace(io, next.workspace.slice(), &next.workspace) catch return .{ .rejected = .invalid_workspace };
-        reads.workspace_digest = store_core.workspaceDigest(next.workspace.slice());
-        break :inherited null;
-    } else if (configuration.workspace.state == .value) matches: {
-        if (reads.found.get()) {
-            break :matches sameWorkspace(io, configuration.workspace.value.slice(), next.workspace.slice()) catch {
-                return .{ .rejected = .invalid_workspace };
-            };
-        }
-        validateWorkspace(io, configuration.workspace.value.slice(), &next.workspace) catch return .{ .rejected = .invalid_workspace };
-        reads.workspace_digest = store_core.workspaceDigest(next.workspace.slice());
-        break :matches true;
-    } else null;
+    v.workspace_matches = switch (configuration_admission.workspaceCheck(creating, reads.inherits_parent, configuration.workspace.state, reads.found.get())) {
+        .keep => null,
+        .adopt_inherited => inherited: {
+            validateWorkspace(io, next.workspace.slice(), &next.workspace) catch return .{ .rejected = .invalid_workspace };
+            reads.workspace_digest = store_core.workspaceDigest(next.workspace.slice());
+            break :inherited null;
+        },
+        .compare => sameWorkspace(io, configuration.workspace.value.slice(), next.workspace.slice()) catch return .{ .rejected = .invalid_workspace },
+        .adopt_requested => adopted: {
+            validateWorkspace(io, configuration.workspace.value.slice(), &next.workspace) catch return .{ .rejected = .invalid_workspace };
+            reads.workspace_digest = store_core.workspaceDigest(next.workspace.slice());
+            break :adopted true;
+        },
+    };
 
     return loadedTools(a, request, reads);
 }
@@ -1188,6 +1191,7 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
         current_configuration,
         configuration,
         reads.step.validating.workspace_matches,
+        reads.inherits_parent,
         next,
     )) {
         .rejected => |rejection| return .{ .rejected = rejection },
@@ -1423,19 +1427,29 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
     switch (content_actions.metadata) {
         .preserve => {},
         .import_requested => next.metadata_id = @intCast(try content_domain.importSealed(a, io, configuration.metadata, &reads.metadata, faults)),
-        .clear => next.metadata_id = if (creating and reads.inherits_parent and configuration.metadata.state == .omitted) reads.inherited.metadata_id else null,
+        .clear => next.metadata_id = null,
+        .inherit_parent => next.metadata_id = reads.inherited.metadata_id,
     }
-    const app_set = if (reads.apps.declaration != null) reads.apps.set_id orelse 0 else reads.lane.set;
-    if (creating or configuration.tools.state == .value) {
+    const writes = configuration_apply.toolSetWrites(.{
+        .creating = creating,
+        .tools = configuration.tools.state,
+        .loaded_tools = configuration.loaded_tools.state,
+        .app_tools = request.configuration.app_tools.state,
+        .loaded_selected = reads.loaded_tools != null,
+        .declares_apps = reads.apps.declaration != null,
+        .declared_set = reads.apps.set_id,
+        .lane_set = reads.lane.set,
+    });
+    if (writes.tools) {
         const tools = &(reads.tools orelse return error.CorruptStore);
-        next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, app_set);
+        next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, writes.app_set);
     }
-    if (reads.loaded_tools) |*loaded| {
-        next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id, app_set);
-    } else if (creating or configuration.loaded_tools.state == .value or configuration.tools.state == .value) {
-        next.loaded_tool_set_id = null;
+    switch (writes.loaded) {
+        .select => next.loaded_tool_set_id = try tool_set.finishSelection(a, &reads.loaded_tools.?, next.tool_set_id, writes.app_set),
+        .clear => next.loaded_tool_set_id = null,
+        .keep => {},
     }
-    if (request.configuration.app_tools.state != .omitted) next.app_tool_set_id = reads.apps.set_id;
+    if (writes.app_tools) next.app_tool_set_id = reads.apps.set_id;
     if (created) {
         std.debug.assert(next.revision == 1);
         reads.step.applying.created_seq = try a.identity(.created_seq);
@@ -1500,14 +1514,6 @@ fn accept(reads: *ConfigurationReads, head: rsql.SessionHead, target: []const u8
     applied.instructions_updated = created or reads.configuration.instructions.state == .value;
     applied.changes = if (reads.validated.before) |*saved| saved.changed(&reads.next) else .empty;
     applied.beside = &reads.next;
-}
-
-pub fn servesProviderOf(served: anytype, configuration: ?*const content_custody.Configuration, saved: ?connection.Name) bool {
-    const provider = if (configuration != null and configuration.?.provider.state == .value)
-        connection.Name.parse(configuration.?.provider.value.slice()) orelse return true
-    else
-        saved orelse (if (configuration != null) required_settings.resolveProvider(null, served) orelse return true else return true);
-    return served.route(provider.slice()) != .unserved;
 }
 
 pub noinline fn queueConfiguredCommand(

@@ -236,6 +236,17 @@ pub const Change = struct {
     },
 };
 
+pub const Credential = enum { discovery, token };
+
+pub fn credentialFailure(credential: Credential, err: anyerror) error{Cancelled}!Outcome {
+    if (err == error.Cancelled) return error.Cancelled;
+    if (err == error.GhUnavailable) return .gh_unavailable;
+    return switch (credential) {
+        .discovery => .account_discovery_failed,
+        .token => .account_unavailable,
+    };
+}
+
 pub const max_retry_seconds: i64 = 3600;
 pub const max_failures = 5;
 
@@ -284,7 +295,24 @@ pub const Watch = struct {
 
     const Status = struct { id: u64, created_at: i64, state: CommitState };
 
-    pub const Fault = enum { revoked, inaccessible, budget_exhausted, rate_limited, transient };
+    pub const Fault = enum {
+        revoked,
+        inaccessible,
+        budget_exhausted,
+        rate_limited,
+        transient,
+
+        pub fn of(err: anyerror) error{Cancelled}!Fault {
+            return switch (err) {
+                error.Cancelled => error.Cancelled,
+                error.AuthenticationFailed, error.IdentityMismatch => .revoked,
+                error.AccessDenied => .inaccessible,
+                error.RequestBudgetExhausted => .budget_exhausted,
+                error.RateLimited => .rate_limited,
+                else => .transient,
+            };
+        }
+    };
     pub const Report = enum { delivered, held, deferred, unavailable };
 
     pub const Event = union(enum) {
@@ -827,6 +855,41 @@ test "PRW-63 an account choice lists the sorted logins or asks for authenticatio
     var buffer: [max_resolution_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("{\"outcome\":\"auth_required\",\"host\":\"github.com\"}", try encodeAccountChoice(&buffer, &.{}));
     try std.testing.expectEqualStrings("{\"outcome\":\"account_required\",\"host\":\"github.com\",\"usernames\":[\"alice\",\"bob_2\"]}", try encodeAccountChoice(&buffer, &.{ "alice", "bob_2" }));
+}
+
+test "a gh that cannot run ends either credential step as gh_unavailable, a cancel passes on, and any other failure names the step" {
+    const Row = struct { credential: Credential, err: anyerror, outcome: error{Cancelled}!Outcome };
+    const rows = [_]Row{
+        .{ .credential = .discovery, .err = error.GhUnavailable, .outcome = .gh_unavailable },
+        .{ .credential = .token, .err = error.GhUnavailable, .outcome = .gh_unavailable },
+        .{ .credential = .discovery, .err = error.Cancelled, .outcome = error.Cancelled },
+        .{ .credential = .token, .err = error.Cancelled, .outcome = error.Cancelled },
+        .{ .credential = .discovery, .err = error.AccountDiscoveryFailed, .outcome = .account_discovery_failed },
+        .{ .credential = .discovery, .err = error.GhFailed, .outcome = .account_discovery_failed },
+        .{ .credential = .discovery, .err = error.Timeout, .outcome = .account_discovery_failed },
+        .{ .credential = .token, .err = error.InvalidToken, .outcome = .account_unavailable },
+        .{ .credential = .token, .err = error.GhFailed, .outcome = .account_unavailable },
+        .{ .credential = .token, .err = error.Timeout, .outcome = .account_unavailable },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.outcome, credentialFailure(row.credential, row.err));
+}
+
+test "a failed poll names its fault: rejected credentials are revoked, a denied pull request is inaccessible, and anything unknown is transient" {
+    const Row = struct { err: anyerror, fault: error{Cancelled}!Watch.Fault };
+    const rows = [_]Row{
+        .{ .err = error.Cancelled, .fault = error.Cancelled },
+        .{ .err = error.AuthenticationFailed, .fault = .revoked },
+        .{ .err = error.IdentityMismatch, .fault = .revoked },
+        .{ .err = error.AccessDenied, .fault = .inaccessible },
+        .{ .err = error.RequestBudgetExhausted, .fault = .budget_exhausted },
+        .{ .err = error.RateLimited, .fault = .rate_limited },
+        .{ .err = error.RequestFailed, .fault = .transient },
+        .{ .err = error.InvalidPage, .fault = .transient },
+        .{ .err = error.InvalidResponse, .fault = .transient },
+        .{ .err = error.OutOfMemory, .fault = .transient },
+        .{ .err = error.Timeout, .fault = .transient },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.fault, Watch.Fault.of(row.err));
 }
 
 fn sample(head: Digest, lifecycle: Lifecycle, checks: []const ObservedCheck, coverage: Coverage) Watch.Event {

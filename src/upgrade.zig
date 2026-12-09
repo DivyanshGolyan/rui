@@ -82,7 +82,7 @@ pub const Check = struct {
     pub fn facts(self: *const Check, mode: upgrade_run.Mode, resumed: bool) upgrade_run.Facts {
         return .{
             .mode = mode,
-            .selection = .{ .ok = selectionOf(self.selected) },
+            .selection = .{ .ok = self.selected.fact() },
             .release = .{ .ok = versionOf(self.candidate.version) },
             .census = .{ .ok = self.hosts.entries.len },
             .resumed = resumed,
@@ -129,19 +129,7 @@ pub const Result = struct {
     }
 };
 
-fn selectionOf(selected: Installation.Selection) upgrade_run.Selection {
-    return switch (selected) {
-        .absent => .absent,
-        .ineligible => .ineligible,
-        .source => .source,
-        .unknown_managed => .unknown_managed,
-        .released => |value| .{ .released = versionOf(value.version) },
-    };
-}
-
-pub fn versionOf(version: release.Version) upgrade_run.Version {
-    return .{ .schema = version.schema, .patch = version.patch };
-}
+pub const versionOf = Installation.versionFact;
 
 fn publishedOf(installation: Installation.InstallationOutcome) upgrade_run.Published {
     return .{ .changed = installation == .installed, .selected = versionOf(installation.receipt().selected_version.?) };
@@ -203,7 +191,7 @@ pub fn check(init: std.process.Init, allocator: std.mem.Allocator, store: []cons
     while (true) switch (upgrade_run.next(facts)) {
         .inspect_selection => {
             selected = try Installation.inspectCancellable(allocator, init.io, home, cancellation);
-            facts.selection = .{ .ok = selectionOf(selected.?) };
+            facts.selection = .{ .ok = selected.?.fact() };
         },
         .release => {
             candidate = try fetchRelease(init, allocator, cancellation, diagnostic);

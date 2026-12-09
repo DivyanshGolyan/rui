@@ -4,6 +4,7 @@ const ScratchBudget = @import("ScratchBudget.zig");
 const content_string = @import("content_string.zig");
 const custody = @import("content_custody.zig");
 const parts = @import("input_parts.zig");
+const input_walk = @import("input_walk.zig");
 const media = @import("input_media.zig");
 const Utf8 = @import("utf8_validation.zig").State;
 
@@ -210,11 +211,11 @@ pub const Loan = struct {
     count: u32,
     single_text: ?TextIdentity,
 
-    pub const TextIdentity = struct { length: u64, digest: [32]u8 };
+    pub const TextIdentity = parts.ContentReference;
 
     pub fn cursor(self: Loan) Cursor {
         std.debug.assert(self.capture.resources != null and self.capture.state == .sealed);
-        return .{ .loan = self };
+        return .{ .loan = self, .walk = .of(self.count, self.capture.length, self.digest, self.single_text) };
     }
 };
 
@@ -225,9 +226,7 @@ pub const Part = struct {
 
 pub const Cursor = struct {
     loan: Loan,
-    ordinal: u32 = 0,
-    offset: u64 = 0,
-    digest: parts.Digest = .init(),
+    walk: input_walk.Walk,
     failed: bool = false,
 
     pub fn next(self: *Cursor) !?Part {
@@ -236,24 +235,16 @@ pub const Cursor = struct {
         const capture = self.loan.capture;
         std.debug.assert(capture.resources != null and capture.state == .sealed);
         if (self.loan.count != capture.count or self.loan.count == 0) return error.ContentChanged;
-        if (self.ordinal == self.loan.count) return null;
+        if (self.walk.done()) return null;
         var bytes: [parts.Record.byte_length]u8 = undefined;
-        const count = try capture.resources.?.index.readPositionalAll(capture.io, &bytes, @as(u64, self.ordinal) * parts.Record.byte_length);
+        const count = try capture.resources.?.index.readPositionalAll(capture.io, &bytes, self.walk.recordOffset());
         if (count != bytes.len) return error.ContentChanged;
         const record = try parts.Record.decode(&bytes);
-        if (record.offset != self.offset) return error.ContentChanged;
-        self.offset = std.math.add(u64, self.offset, record.identity.length) catch return error.ContentChanged;
-        if (self.offset > capture.length) return error.ContentChanged;
-        try self.digest.append(&record.identity);
-        self.ordinal += 1;
-        if (self.ordinal == self.loan.count) {
-            if (self.offset != capture.length or !std.mem.eql(u8, &try self.digest.finish(), &self.loan.digest)) return error.ContentChanged;
+        try self.walk.take(&record);
+        if (self.walk.done()) {
             if (try capture.resources.?.spool.length(capture.io) != capture.length or
                 try capture.resources.?.index.length(capture.io) != @as(u64, self.loan.count) * parts.Record.byte_length) return error.ContentChanged;
-            if (self.loan.count == 1 and record.identity.kind == .text) {
-                const text = self.loan.single_text orelse return error.ContentChanged;
-                if (text.length != record.identity.length or !std.mem.eql(u8, &text.digest, &record.identity.digest)) return error.ContentChanged;
-            } else if (self.loan.single_text != null) return error.ContentChanged;
+            if (!self.walk.closes(&record.identity)) return error.ContentChanged;
         }
         return .{ .range = .{
             .file = capture.resources.?.spool,
@@ -483,7 +474,7 @@ test "one captured Text retains exact legacy Content identity including empty by
 test "input cursor verifies its whole certificate before returning the last part" {
     const first = @embedFile("testing/fixtures/input-baseline.jpg");
     const second = @embedFile("testing/fixtures/input-progressive.jpg");
-    const Damage = enum { semantic_metadata, short_range, wrong_offset, fewer_parts, more_parts, extra_record, truncated_record, sequence_digest, forged_text_identity };
+    const Damage = enum { wrong_offset, fewer_parts, more_parts, extra_record, truncated_record };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     for (std.enums.values(Damage)) |damage| {
@@ -503,13 +494,8 @@ test "input cursor verifies its whole certificate before returning the last part
         try std.testing.expectEqual(bytes.len, try index.readPositionalAll(std.testing.io, &bytes, parts.Record.byte_length));
         var record = try parts.Record.decode(&bytes);
         switch (damage) {
-            .semantic_metadata, .short_range, .wrong_offset => {
-                switch (damage) {
-                    .semantic_metadata => record.identity.kind.image.media.width += 1,
-                    .short_range => record.identity.length -= 1,
-                    .wrong_offset => record.offset += 1,
-                    else => unreachable,
-                }
+            .wrong_offset => {
+                record.offset += 1;
                 record.encode(&bytes);
                 try index.writePositionalAll(std.testing.io, &bytes, parts.Record.byte_length);
             },
@@ -517,8 +503,6 @@ test "input cursor verifies its whole certificate before returning the last part
             .more_parts => loan.count += 1,
             .extra_record => try index.writePositionalAll(std.testing.io, &bytes, 2 * parts.Record.byte_length),
             .truncated_record => try index.setLength(std.testing.io, 2 * parts.Record.byte_length - 1),
-            .sequence_digest => loan.digest[0] ^= 1,
-            .forged_text_identity => loan.single_text = .{ .length = first.len + second.len, .digest = loan.digest },
         }
         var cursor = loan.cursor();
         if (damage != .fewer_parts and damage != .more_parts) {

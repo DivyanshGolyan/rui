@@ -530,6 +530,73 @@ pub fn leafMatches(pattern: []const u8, setting: []const u8) bool {
     return b.next() == null;
 }
 
+pub fn pathLeaf(setting: []const u8) ?Leaf {
+    for (leaves) |leaf| if (std.mem.eql(u8, leaf.kind, "path") and leafMatches(leaf.pattern, setting)) return leaf;
+    return null;
+}
+
+pub fn unsetSample(setting: []const u8, saved: ?[]const u8) []const u8 {
+    const bytes = saved orelse {
+        for (leaves) |leaf| if (leafMatches(leaf.pattern, setting)) return leaf.sample_text;
+        return "null";
+    };
+    return if (pathLeaf(setting)) |leaf| leaf.sample_text else bytes;
+}
+
+pub fn supersededStoreKind(setting: []const u8, saved: std.json.Value, complete: std.json.Value) ?[]const u8 {
+    if (!std.mem.startsWith(u8, setting, "store.")) return null;
+    const selected = complete.object.get("store").?;
+    const old = saved.object.get("store") orelse return null;
+    if (old != .object) return null;
+    for (old.object.keys()) |kind| if (!selected.object.contains(kind)) return kind;
+    return null;
+}
+
+test "unsetting a setting checks it with its path leaf's sample once saved, else the saved value, the leaf's sample, or null" {
+    var path_leaf: ?Leaf = null;
+    var plain_leaf: ?Leaf = null;
+    for (leaves) |leaf| {
+        if (std.mem.indexOfScalar(u8, leaf.pattern, '*') != null) continue;
+        if (path_leaf == null and std.mem.eql(u8, leaf.kind, "path")) path_leaf = leaf;
+        if (plain_leaf == null and !std.mem.eql(u8, leaf.kind, "path")) plain_leaf = leaf;
+    }
+    const p = path_leaf.?;
+    const t = plain_leaf.?;
+    const Row = struct { setting: []const u8, saved: ?[]const u8, want: []const u8 };
+    for ([_]Row{
+        .{ .setting = p.pattern, .saved = "\"/saved/file\"", .want = p.sample_text },
+        .{ .setting = p.pattern, .saved = null, .want = p.sample_text },
+        .{ .setting = t.pattern, .saved = "\"saved\"", .want = "\"saved\"" },
+        .{ .setting = t.pattern, .saved = null, .want = t.sample_text },
+        .{ .setting = "nowhere.at.all", .saved = "1", .want = "1" },
+        .{ .setting = "nowhere.at.all", .saved = null, .want = "null" },
+    }) |row| try std.testing.expectEqualStrings(row.want, unsetSample(row.setting, row.saved));
+    try std.testing.expectEqualStrings(p.pattern, pathLeaf(p.pattern).?.pattern);
+    try std.testing.expectEqual(null, pathLeaf(t.pattern));
+    try std.testing.expectEqual(null, pathLeaf("nowhere.at.all"));
+}
+
+test "a store edit drops the first saved store kind the chosen store no longer has, and nothing else" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const Row = struct { setting: []const u8, saved: []const u8, complete: []const u8, want: ?[]const u8 };
+    for ([_]Row{
+        .{ .setting = "store.mysql.url", .saved = "{\"store\":{\"sqlite\":{}}}", .complete = "{\"store\":{\"mysql\":{}}}", .want = "sqlite" },
+        .{ .setting = "store.mysql.url", .saved = "{\"store\":{\"mysql\":{},\"sqlite\":{}}}", .complete = "{\"store\":{\"mysql\":{}}}", .want = "sqlite" },
+        .{ .setting = "store.mysql.url", .saved = "{\"store\":{\"mysql\":{}}}", .complete = "{\"store\":{\"mysql\":{}}}", .want = null },
+        .{ .setting = "store.mysql.url", .saved = "{}", .complete = "{\"store\":{\"mysql\":{}}}", .want = null },
+        .{ .setting = "store.mysql.url", .saved = "{\"store\":null}", .complete = "{\"store\":{\"mysql\":{}}}", .want = null },
+        .{ .setting = "store", .saved = "{\"store\":{\"sqlite\":{}}}", .complete = "{\"store\":{\"mysql\":{}}}", .want = null },
+        .{ .setting = "execution.paused", .saved = "{\"store\":{\"sqlite\":{}}}", .complete = "{\"store\":{\"mysql\":{}}}", .want = null },
+    }) |row| {
+        const saved = try std.json.parseFromSliceLeaky(std.json.Value, gpa, row.saved, .{});
+        const complete = try std.json.parseFromSliceLeaky(std.json.Value, gpa, row.complete, .{});
+        const found = supersededStoreKind(row.setting, saved, complete);
+        if (row.want) |kind| try std.testing.expectEqualStrings(kind, found.?) else try std.testing.expectEqual(null, found);
+    }
+}
+
 pub const RelativeFile = struct { setting: []const u8, prefix: []const u8, file: []const u8 };
 
 pub fn relativeFile(assignment: []const u8) ?RelativeFile {

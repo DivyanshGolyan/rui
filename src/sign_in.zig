@@ -46,6 +46,10 @@ pub const Failure = enum {
         };
     }
 
+    pub fn hostDown(default_failed: bool) Failure {
+        return if (default_failed) .defaults_and_host else .host;
+    }
+
     pub fn words(self: Failure) []const u8 {
         return switch (self) {
             .expired => "ChatGPT sign-in expired. Retry or choose another method.",

@@ -237,6 +237,7 @@ pub const RequestPage = struct {
     output_parts: ?OutputPartCursor = null,
     compound_inputs: bool = false,
     message_cursor: ?Mapped(content_parts.Cursor) = null,
+    validated: Validated = .{},
 
     pub const ToolsAhead = enum { none, declared, all };
 
@@ -863,10 +864,16 @@ pub const Start = struct {
 
 pub const Resume = struct {
     after_position: u64,
+    validated: Validated = .{},
     group_cursor: u64,
     keys: Keys,
     tool_set: u64,
     tools: RequestPage.ToolsAhead,
+};
+
+pub const Validated = struct {
+    from: u64 = 0,
+    before: u64 = 0,
 };
 
 const ReadAhead = struct {
@@ -923,6 +930,7 @@ pub const SettingsRead = struct {
         std.debug.assert(read.first);
         const remembered = start.remembered orelse return;
         const from = remembered.of(remembered.context, session) orelse return;
+        read.view.validated = from.validated;
         read.ahead = .{ .from = from };
         read.admission_position = admission_position;
     }
@@ -938,7 +946,7 @@ pub const SettingsRead = struct {
         reads_domain.readRow(a, historical_settings, .{ .operation = view.binding.operation_id }, read);
         if (read.first) {
             a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &read.boundary);
-            a.readEach(first_output_sources, .{ .operation = view.binding.operation_id }, output_source_page, &read.sources);
+            a.readEach(first_output_sources, .{ .operation = view.binding.operation_id, .validated_from = view.validated.from, .validated_before = view.validated.before }, output_source_page, &read.sources);
         }
         if (read.ahead) |*ahead| ahead.queue(a, view, read.admission_position);
     }
@@ -1165,7 +1173,7 @@ pub const RecordSeal = struct {
 
 pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
     return "(SELECT selected.operation_id FROM model_call selected @index(model_call_compaction_bases) " ++
-        "WHERE selected.session_ref=" ++ session ++ " AND selected.purpose=1 AND " ++
+        "WHERE selected.session_ref=" ++ session ++ " AND @seek(selected, model_call_compaction_bases, " ++ session ++ ") AND selected.purpose=1 AND " ++
         store_schema.resolutionIs("selected.resolution_code", .compacted) ++ " AND selected.admission_position<" ++ boundary ++
         " ORDER BY selected.admission_position DESC LIMIT 1)";
 }
@@ -1260,9 +1268,9 @@ const first_output_sources = rsql.Read(.{
         "FROM model_call current WHERE current.operation_id=?1) " ++
         "SELECT " ++ outputSourceColumns("bounds.boundary") ++
         "FROM bounds JOIN model_call source @index(model_call_context_history) ON source.session_ref=bounds.session_ref " ++
-        "WHERE source.admission_position>=bounds.frontier AND source.admission_position<bounds.boundary AND " ++
+        "WHERE source.admission_position>=CASE WHEN bounds.frontier>=?2 THEN max(bounds.frontier,?3) ELSE bounds.frontier END AND source.admission_position<bounds.boundary AND " ++
         store_schema.oneOf("source.resolution_code", &accepted_resolutions) ++ " " ++ output_source_order,
-    .Args = struct { operation: u64 },
+    .Args = struct { operation: u64, validated_from: u64, validated_before: u64 },
     .Row = OutputSourceRow,
     .cardinality = .each,
 });

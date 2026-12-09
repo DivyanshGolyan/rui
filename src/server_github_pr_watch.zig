@@ -97,10 +97,7 @@ const Worker = struct {
         const environment = self.environment orelse return self.end(.{ .outcome = .gh_unavailable });
         var login_buffer: [descriptor.max_login_bytes]u8 = undefined;
         const login = (try self.bindAccount(environment, &login_buffer)) orelse return;
-        var secret = transport.token(self.allocator, self.io, environment, login, self.stepDeadline(), &self.cancel, self.gh) catch |err| {
-            if (err == error.Cancelled) return error.Cancelled;
-            return self.end(.{ .outcome = if (err == error.GhUnavailable) .gh_unavailable else .account_unavailable });
-        };
+        var secret = transport.token(self.allocator, self.io, environment, login, self.stepDeadline(), &self.cancel, self.gh) catch |err| return self.end(.{ .outcome = try watch.credentialFailure(.token, err) });
         defer secret.deinit(self.allocator);
         return self.poll(login, &secret);
     }
@@ -108,8 +105,7 @@ const Worker = struct {
     fn bindAccount(self: *Worker, environment: *const std.process.Environ.Map, buffer: *[descriptor.max_login_bytes]u8) error{Cancelled}!?[]const u8 {
         if (self.account) |*explicit| return explicit.slice();
         var accounts = transport.discover(self.allocator, self.io, environment, self.stepDeadline(), &self.cancel, self.gh) catch |err| {
-            if (err == error.Cancelled) return error.Cancelled;
-            self.end(.{ .outcome = if (err == error.GhUnavailable) .gh_unavailable else .account_discovery_failed });
+            self.end(.{ .outcome = try watch.credentialFailure(.discovery, err) });
             return null;
         };
         defer accounts.deinit(self.allocator);
@@ -166,14 +162,7 @@ const Worker = struct {
         if (self.expired()) return self.watch_state.step(.expired);
         var hint: ?i64 = null;
         var observed = self.fetchOnce(secret, login, pr, &hint) catch |err| return self.watch_state.step(.{ .failed = .{
-            .fault = switch (err) {
-                error.Cancelled => return error.Cancelled,
-                error.AuthenticationFailed, error.IdentityMismatch => .revoked,
-                error.AccessDenied => .inaccessible,
-                error.RequestBudgetExhausted => .budget_exhausted,
-                error.RateLimited => .rate_limited,
-                else => .transient,
-            },
+            .fault = try .of(err),
             .retry_at = hint,
             .seen_at = @intCast(std.Io.Clock.real.now(self.io).toSeconds()),
             .remaining_ms = self.remainingMs(),
@@ -254,20 +243,16 @@ const Active = struct {
     thread: ?std.Thread = null,
     stopping: bool = false,
 
-    const Opening = union(enum) { active: *Active, refused, none };
+    const Opening = union(enum) { active: *Active, answer: Admission };
 
     fn open(parts: action_attempt.Parts, results: tool_result.Results, call: store.ReadyAction, deadline_ms: u64) Opening {
-        const active = results.allocator.create(Active) catch return .refused;
+        const active = results.allocator.create(Active) catch return .{ .answer = .retry_later };
         active.* = .{ .store = parts.store };
         active.attempt = switch (action_attempt.admit(parts, call, deadline_ms, labels)) {
             .attempt => |attempt| attempt,
-            .busy, .refused => {
+            .declined => |declined| {
                 results.allocator.destroy(active);
-                return .refused;
-            },
-            .none, .unattached => {
-                results.allocator.destroy(active);
-                return .none;
+                return .{ .answer = declined.answer(.hosted_call) };
             },
         };
         return .{ .active = active };
@@ -425,8 +410,7 @@ pub const Calls = struct {
         } else return .retry_later;
         const active = switch (Active.open(parts, results, call, self.limits.deadline_ms)) {
             .active => |active| active,
-            .refused => return .retry_later,
-            .none => return .admitted,
+            .answer => |answer| return answer,
         };
         if (self.budget == null) self.budget = pressure.Budget.initEvery(results.io, @intCast(self.limits.request_interval_ms * std.time.ns_per_ms));
         active.begin(parts, results, .{
