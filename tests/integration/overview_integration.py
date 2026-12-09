@@ -3,7 +3,7 @@ import sys
 
 import host_process
 
-GROUPS = ("smoke", "groups", "counts", "clicks", "keyboard", "tree_counts")
+GROUPS = ("smoke", "groups", "counts", "clicks", "tree_counts")
 
 
 def smoke():

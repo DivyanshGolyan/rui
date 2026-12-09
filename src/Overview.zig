@@ -772,6 +772,23 @@ fn listKey(input: vxfw.Event, delivery: @import("app_input.zig").Effects.Deliver
     };
 }
 
+test "every Option-arrow encoding folds and expands the list's tree, and neither does inside a paste" {
+    const Delivery = @import("app_input.zig").Effects.Delivery;
+    for ([_]struct { bytes: []const u8, action: view.Action }{
+        .{ .bytes = "\x1b[1;3D", .action = .collapse_tree },
+        .{ .bytes = "\x1b[1;3:1D", .action = .collapse_tree },
+        .{ .bytes = "\x1bb", .action = .collapse_tree },
+        .{ .bytes = "\x1b[1;3C", .action = .expand_tree },
+        .{ .bytes = "\x1b[1;3:1C", .action = .expand_tree },
+        .{ .bytes = "\x1bf", .action = .expand_tree },
+    }) |case| {
+        var events: app_events.Events = .init(case.bytes);
+        const input = events.next().?;
+        try std.testing.expectEqual(view.Input{ .action = case.action }, listKey(input, Delivery{ .under = .main, .pasted = false }));
+        try std.testing.expectEqual(view.Input.ignored, listKey(input, Delivery{ .under = .main, .pasted = true }));
+    }
+}
+
 fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (!over) self.app_sessions.forgetPosition();
