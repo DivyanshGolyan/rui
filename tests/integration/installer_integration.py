@@ -683,9 +683,8 @@ class SourceInstallerTest(NativeInstallerCase):
         shutil.copy2(ROOT / "install.sh", self.repo / "install.sh")
         (self.repo / "release").mkdir()
         shutil.copy2(ROOT / "release/publish.sh", self.repo / "release/publish.sh")
-        (self.repo / "src/store").mkdir(parents=True)
+        (self.repo / "src").mkdir()
         shutil.copy2(ROOT / "src/fetch_dependencies.sh", self.repo / "src/fetch_dependencies.sh")
-        (self.repo / "src/store/migrations.zig").write_text("pub const baseline: u32 = 40;\npub const steps = [_]Step{};\n")
         self.manifest = '.{\n    .minimum_zig_version = "0.17.0",\n    .dependencies = .{\n'
         for name in ("openssl", "sqlite", "nghttp2", "utf8proc"):
             self.manifest += f'''        .{name} = .{{
@@ -768,26 +767,14 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"fixture archive")
         self.assertEqual([path.read_text() for path in sentinels], ["keep"] * 3)
         self.assertEqual((self.repo / "build.zig.zon").read_text(), self.manifest)
 
-    def test_source_install_reads_the_store_format_from_the_checkout(self):
-        source = (ROOT / "src/store/migrations.zig").read_text()
-        (self.repo / "src/store/migrations.zig").write_text(source)
-        supported = release.schema_version(source)
+    def test_source_install_reports_the_built_binary_store_format(self):
+        supported = 41
         fake_rui.saved_work(self.home, supported - 1)
         script = installer_command("rui unreleased (0000000)", str(supported), "GENERATION")
         result = self.install(TEST_RUI_SCRIPT=script, TEST_MINIMUM_SCHEMA=str(supported - 1))
         self.assertEqual(self.report(result)[1:2], [
             f"Your defaults-selected SQLite Store uses format {supported - 1}. Host startup can back it up and migrate it "
             f"to format {supported}; installing alone does not migrate it. MySQL schema changes remain operator-owned."])
-
-    def test_missing_schema_declaration_refuses_before_building(self):
-        (self.bin / "rui").write_text("previous rui")
-        (self.repo / "src/store/migrations.zig").write_text("const baseline = 40;\n")
-        result = self.install()
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("src/store/migrations.zig declares no Store format. No installation changed.", result.stderr)
-        self.assertNotIn("Building", result.stdout)
-        self.assertEqual((self.bin / "rui").read_text(), "previous rui")
-        self.assertFalse((self.home / ".local/lib/rui").exists())
 
     def test_update_over_a_build_with_the_retired_evaluator_leaves_it_untouched(self):
         earlier = self.home / ".local/lib/rui/install.earlier/bin"

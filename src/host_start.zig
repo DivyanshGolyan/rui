@@ -82,16 +82,6 @@ fn remove(root: *std.json.Value, path: []const u8) void {
     } else _ = root.object.swapRemove(head);
 }
 
-fn matches(pattern: []const u8, path: []const u8) bool {
-    var a = std.mem.splitScalar(u8, pattern, '.');
-    var b = std.mem.splitScalar(u8, path, '.');
-    while (a.next()) |part| {
-        const concrete = b.next() orelse return false;
-        if (!std.mem.eql(u8, part, "*") and !std.mem.eql(u8, part, concrete)) return false;
-    }
-    return b.next() == null;
-}
-
 fn input(init: std.process.Init, settings: *hs.Settings, path: []const u8, value: []const u8, failure: *start_report.Failure) !void {
     if (!std.mem.startsWith(u8, value, "@")) return assign(settings, init.gpa, path, value, failure);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
@@ -105,7 +95,7 @@ fn input(init: std.process.Init, settings: *hs.Settings, path: []const u8, value
     }
     const json = try parse(gpa, bytes, failure);
     for (hs.leaves) |leaf| {
-        if (std.mem.eql(u8, leaf.kind, "path") and matches(leaf.pattern, path)) {
+        if (std.mem.eql(u8, leaf.kind, "path") and hs.leafMatches(leaf.pattern, path)) {
             try assign(settings, init.gpa, path, leaf.sample_text, failure);
             const dot = std.mem.lastIndexOfScalar(u8, path, '.').?;
             var child: std.json.Value = .{ .object = .{} };
@@ -272,14 +262,14 @@ fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, v
         const all = try complete(gpa, settings, failure);
         if (lookup(all, path)) |existing| {
             var sample = try encoded(gpa, existing);
-            for (hs.leaves) |leaf| if (std.mem.eql(u8, leaf.kind, "path") and matches(leaf.pattern, path)) {
+            for (hs.leaves) |leaf| if (std.mem.eql(u8, leaf.kind, "path") and hs.leafMatches(leaf.pattern, path)) {
                 sample = try gpa.dupe(u8, leaf.sample_text);
                 break;
             };
             try assign(settings, init.gpa, path, sample, failure);
         } else {
             var sample: []const u8 = "null";
-            for (hs.leaves) |leaf| if (matches(leaf.pattern, path)) {
+            for (hs.leaves) |leaf| if (hs.leafMatches(leaf.pattern, path)) {
                 sample = leaf.sample_text;
                 break;
             };
@@ -3023,7 +3013,7 @@ pub const Cwd = struct {
 pub fn anchorTyped(gpa: std.mem.Allocator, cwd: *Cwd, request: Spawn, failure: *start_report.Failure) !Spawn {
     var anchored = request;
     if (request.settings_file) |file| {
-        if (!std.mem.eql(u8, file, "-") and !std.fs.path.isAbsolute(file)) anchored.settings_file = try std.fs.path.join(gpa, &.{ try cwdBase(cwd, "settings", failure), file });
+        if (hs.relativeDocument(file)) anchored.settings_file = try std.fs.path.join(gpa, &.{ try cwdBase(cwd, "settings", failure), file });
     }
     const assignments = try gpa.alloc([]const u8, request.assignments.len);
     for (request.assignments, assignments) |assignment, *out| out.* = try anchorAssignment(gpa, cwd, assignment, failure);
@@ -3040,21 +3030,8 @@ fn cwdBase(cwd: *Cwd, leaf: []const u8, failure: *start_report.Failure) error{Se
 }
 
 fn anchorAssignment(gpa: std.mem.Allocator, cwd: *Cwd, assignment: []const u8, failure: *start_report.Failure) ![]const u8 {
-    const equals = std.mem.indexOfScalar(u8, assignment, '=') orelse return assignment;
-    const path = assignment[0..equals];
-    const value = assignment[equals + 1 ..];
-    if (std.mem.startsWith(u8, value, "@")) {
-        if (value.len == 1 or std.fs.path.isAbsolute(value[1..])) return assignment;
-        return std.fmt.allocPrint(gpa, "{s}=@{s}", .{ path, try std.fs.path.join(gpa, &.{ try cwdBase(cwd, path, failure), value[1..] }) });
-    }
-    for (hs.leaves) |leaf| if (matches(leaf.pattern, path)) {
-        if (std.mem.eql(u8, leaf.kind, "path") and value.len != 0 and !std.fs.path.isAbsolute(value))
-            return std.fmt.allocPrint(gpa, "{s}={s}", .{ path, try std.fs.path.join(gpa, &.{ try cwdBase(cwd, path, failure), value }) });
-        if (leaf.secret and std.mem.startsWith(u8, value, "file:") and value.len > "file:".len and !std.fs.path.isAbsolute(value["file:".len..]))
-            return std.fmt.allocPrint(gpa, "{s}=file:{s}", .{ path, try std.fs.path.join(gpa, &.{ try cwdBase(cwd, path, failure), value["file:".len..] }) });
-        break;
-    };
-    return assignment;
+    const named = hs.relativeFile(assignment) orelse return assignment;
+    return std.fmt.allocPrint(gpa, "{s}={s}{s}", .{ named.setting, named.prefix, try std.fs.path.join(gpa, &.{ try cwdBase(cwd, named.setting, failure), named.file }) });
 }
 
 fn readDetachedAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, source: ?*?[]u8) !ProviderIntent {

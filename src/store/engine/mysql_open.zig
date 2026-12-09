@@ -4,7 +4,6 @@ const rows = @import("../mysql_row.zig");
 const literal = @import("../mysql_literal.zig");
 const schema = @import("../schema.zig");
 const store_path = @import("../../store_path.zig");
-const validStoreId = @import("../../store_id.zig").valid;
 const Bounded = @import("../../bounded.zig").Bounded;
 const policy = @import("mysql_refusal.zig");
 
@@ -38,10 +37,7 @@ const session_settings = schema.mysql_session ++ ";";
 
 pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []const u8) !State {
     errdefer closeOwned(conn);
-    // The database name is also MySQL's connection-owned lock name.
-    // GET_LOCK accepts at most 64 characters; do not truncate and collide.
-    if (options.database.len == 0 or options.database.len > 64) return error.WrongStoreIdentity;
-    if (selector.len > store_path.max_bytes or !std.unicode.utf8ValidateSlice(selector)) return error.WrongStoreIdentity;
+    if (policy.namesRefusal(options.database, selector)) |failure| return failure;
     conn.useSettings(session_settings);
     const w = conn.batch();
     try w.writeAll(facts_sql ++ ";SELECT GET_LOCK(");
@@ -51,9 +47,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     const facts = try one(FactsRow, conn);
     const lock = try one(struct { acquired: ?u64 }, conn);
     if (!facts.database.eql(options.database)) return error.WrongStoreIdentity;
-    const acquired = lock.acquired orelse return error.StoreConnectionLost;
-    if (acquired == 0) return error.StoreLocked;
-    if (acquired != 1) return error.CorruptStore;
+    if (policy.lockRefusal(lock.acquired)) |failure| return failure;
     conn.limitBatch(facts.max_allowed_packet);
     if (refusal(&facts)) |failure| return failure;
 
@@ -65,13 +59,11 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     while (try nextRow(conn)) {
         var row: StoreRow = undefined;
         rows.decodeRow(StoreRow, &store_columns, conn, &row) catch |err| return if (err == error.CorruptStore) error.WrongStoreIdentity else err;
-        const format = std.fmt.parseInt(i64, row.format.slice(), 10) catch return error.MalformedStoreFormat;
-        const found = std.math.cast(u32, format) orelse return if (format < 0) error.MalformedStoreFormat else error.StoreSchemaAhead;
-        if (options.found_schema_version) |out| out.* = found;
-        if (found < schema.schema_version) return error.StoreSchemaBehind;
-        if (found > schema.schema_version) return error.StoreSchemaAhead;
-        if (!row.store_selector.eql(selector)) return error.WrongStoreIdentity;
-        if (!validStoreId(row.store_id.slice())) return error.WrongStoreIdentity;
+        const format = policy.storeRow(.{ .format = row.format.slice(), .store_id = row.store_id.slice(), .selector_matches = row.store_selector.eql(selector) }, schema.schema_version);
+        if (options.found_schema_version) |out| if (format.found) |found| {
+            out.* = found;
+        };
+        if (format.refusal) |failure| return failure;
         store_id = row.store_id.slice()[0..store_id.len].*;
         found_row = true;
     }
@@ -108,9 +100,11 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
 fn olderFormat(conn: *wire.Connection, options: Options) anyerror {
     try conn.query("SELECT meta_value FROM store_meta WHERE meta_key='format'");
     const row = one(struct { value: Bounded(32) }, conn) catch |err| return if (err == error.CorruptStore) error.StoreSchemaMissing else err;
-    const found = std.fmt.parseInt(u32, row.value.slice(), 10) catch return error.MalformedStoreFormat;
-    if (options.found_schema_version) |out| out.* = found;
-    return if (found < schema.schema_version) error.StoreSchemaBehind else error.StoreSchemaMissing;
+    const format = policy.metaFormat(row.value.slice(), schema.schema_version);
+    if (options.found_schema_version) |out| if (format.found) |found| {
+        out.* = found;
+    };
+    return format.refusal;
 }
 
 const facts_sql = "SELECT @@version,@@version_comment,@@global.read_only,@@global.super_read_only,@@global.innodb_flush_log_at_trx_commit,@@global.sync_binlog,@@global.log_bin,@@global.binlog_format,@@global.innodb_doublewrite,@@max_allowed_packet,DATABASE(),CONNECTION_ID()";
@@ -177,9 +171,7 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
     try conn.sendBatch();
     const lock = try one(struct { max_allowed_packet: u64, connection_id: u64, acquired: ?u64 }, conn);
     const owner = try one(struct { epoch: u64, commit_seq: u64 }, conn);
-    const acquired = lock.acquired orelse return error.StoreConnectionLost;
-    if (acquired == 0) return error.StoreLocked;
-    if (acquired != 1) return error.CorruptStore;
+    if (policy.lockRefusal(lock.acquired)) |failure| return failure;
     conn.limitBatch(lock.max_allowed_packet);
     return .{ .epoch = owner.epoch, .commit_seq = owner.commit_seq, .connection_id = lock.connection_id };
 }

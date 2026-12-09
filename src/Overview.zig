@@ -2128,16 +2128,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.connection_failures.record(edit.receipt, result.answered.failed);
             } else self.connection_failures.release(edit.receipt);
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
-            if (self.state.hasLeft()) switch (result) {
-                .failed => |problem| return problem.cause,
-                .unconfirmed => |uncertain| return uncertain.original,
-                .answered => |published| switch (published) {
-                    .committed, .unchanged => {},
-                    .conflict, .reserved => return error.ConnectionSettingsChanged,
-                    .failed => |problem| return problem.cause,
-                    .unconfirmed => |uncertain| return uncertain.cause,
-                },
-            };
+            if (self.state.hasLeft()) if (result.departureError()) |err| return err;
         },
         .restart => {
             if (outcome) |_| {
@@ -3477,6 +3468,28 @@ test "a canonical Store failure in a listing ends the overview" {
     defer rig.close();
     try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expectError(error.CanonicalStoreFailure, rig.settle());
+}
+
+test "a line whose watch set cannot be sent closes and reports the line closed" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "line", .data = "" });
+    const file = try tmp.dir.openFile(std.testing.io, "line", .{ .mode = .read_only });
+    const ticket: host_link.Ticket = .{ .slot = .line, .epoch = 7 };
+    overview.line = .{ .socket = file.handle };
+    overview.line_ticket = ticket;
+    overview.runLink(.{ .send_watch = .all });
+    try std.testing.expect(overview.line == null);
+    try std.testing.expectEqual(ticket, overview.line_lost.?);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try overview.pumpLine(&ctx);
+    try std.testing.expect(overview.line_lost == null);
 }
 
 test "a refused first line answers its row, and a canonical Store failure ends the overview" {

@@ -88,7 +88,38 @@ pub const Result = union(enum) {
     answered: host.ConnectionPublication,
     failed: EditError,
     unconfirmed: struct { original: anyerror, readback: union(enum) { answered: host.ConnectionPublication, failed: EditError } },
+
+    pub fn departureError(self: Result) ?anyerror {
+        return switch (self) {
+            .failed => |problem| problem.cause,
+            .unconfirmed => |uncertain| uncertain.original,
+            .answered => |published| switch (published) {
+                .committed, .unchanged => null,
+                .conflict, .reserved => error.ConnectionSettingsChanged,
+                .failed => |problem| problem.cause,
+                .unconfirmed => |uncertain| uncertain.cause,
+            },
+        };
+    }
 };
+
+test "an edit that finishes after departure ends the app with its own cause, or none once it committed" {
+    const check: host.PublicationCheck = .{ .name = connection.Name.parse("gateway").?, .expected = .retired };
+    const Row = struct { result: Result, departure: ?anyerror };
+    const rows = [_]Row{
+        .{ .result = .{ .answered = .unchanged }, .departure = null },
+        .{ .result = .{ .answered = .{ .committed = check } }, .departure = null },
+        .{ .result = .{ .answered = .{ .conflict = null } }, .departure = error.ConnectionSettingsChanged },
+        .{ .result = .{ .answered = .{ .conflict = @splat(4) } }, .departure = error.ConnectionSettingsChanged },
+        .{ .result = .{ .answered = .reserved }, .departure = error.ConnectionSettingsChanged },
+        .{ .result = .{ .answered = .{ .unconfirmed = .{ .check = check, .cause = error.InputOutput } } }, .departure = error.InputOutput },
+        .{ .result = .{ .answered = .{ .failed = .{ .cause = error.AccessDenied } } }, .departure = error.AccessDenied },
+        .{ .result = .{ .failed = .{ .cause = error.SettingsInvalid } }, .departure = error.SettingsInvalid },
+        .{ .result = .{ .unconfirmed = .{ .original = error.BrokenPipe, .readback = .{ .answered = .{ .committed = check } } } }, .departure = error.BrokenPipe },
+        .{ .result = .{ .unconfirmed = .{ .original = error.BrokenPipe, .readback = .{ .failed = .{ .cause = error.AccessDenied } } } }, .departure = error.BrokenPipe },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.departure, row.result.departureError());
+}
 
 fn cloneCredential(a: std.mem.Allocator, credential: host.CredentialEdit) !host.CredentialEdit {
     return switch (credential) {

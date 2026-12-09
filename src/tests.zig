@@ -229,6 +229,7 @@ test {
     _ = @import("SessionSubmission.zig");
     _ = @import("SessionFrontend.zig");
     _ = @import("Overview.zig");
+    _ = @import("command_wait.zig");
     _ = @import("session_reads.zig");
     _ = @import("feed_pieces.zig");
     _ = @import("SessionScreen.zig");

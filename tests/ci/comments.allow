@@ -326,7 +326,6 @@ src/github_observation.zig 1f655dd8b901
 src/github_observation.zig 4d128c83f1ff
 src/github_observation.zig b160bac0c390
 src/github_observation.zig c60b00ecfeef
-src/github_observation_fetch.zig 212c54313028
 src/github_rest_link.zig 0814beb5aac6
 src/github_workflow_attempt.zig b37af8e4c6b2
 src/heap_unfilled.zig d74a033478ff
@@ -551,7 +550,6 @@ src/store/engine/Sqlite.zig c50648ff76e4
 src/store/engine/Sqlite.zig d8c31c52d519
 src/store/engine/Sqlite.zig f1fdfe199268
 src/store/engine/Sqlite.zig ff06cc1ff2f7
-src/store/engine/mysql_open.zig fb9ac1baf4c7
 src/store/engine_contract.zig 00356aff68a8
 src/store/engine_contract.zig 0511ad1776e1
 src/store/engine_contract.zig 091bbef2372b
@@ -632,14 +630,12 @@ src/store/syncer.zig b3081e7ab810
 src/store/syncer.zig b43b46761ebb
 src/store/syncer.zig bdf462fd8fd5
 src/store/syncer.zig bf6810109a46
-src/store/syncer.zig cc02a3265880
 src/store/syncer.zig d39c33062fa7
 src/store/syncer.zig d836dc937a59
 src/store/syncer.zig da795e44fddd
 src/store/syncer.zig dd45c2a6d7d5
 src/store/syncer.zig e1647701e5c0
 src/store/syncer.zig e683e95532ab
-src/store/syncer.zig e7ec6b76220c
 src/store/wire/mysql.zig 2b5b8ff3acb5
 src/store/wire/mysql_connection.zig 05020bcca46d
 src/store/wire/mysql_connection.zig 061f50f5e562
