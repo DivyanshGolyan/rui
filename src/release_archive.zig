@@ -1,7 +1,5 @@
 const std = @import("std");
 
-pub const Kind = enum { directory, sym_link, file };
-
 pub const max_total_bytes = 1024 * 1024 * 1024;
 pub const max_entries = 4096;
 
@@ -23,14 +21,18 @@ pub const Placement = union(enum) {
     file: struct { path: []const u8, parent: ?[]const u8, permissions: u16 },
 };
 
-pub fn place(root: []const u8, name: []const u8, kind: Kind, mode: u32) error{UnsafeReleaseArchive}!Placement {
+pub fn place(root: []const u8, name: []const u8, kind: std.tar.FileKind, mode: u32) error{UnsafeReleaseArchive}!Placement {
     if (kind == .file and name.len == root.len + 2 and std.mem.startsWith(u8, name, "._") and std.mem.eql(u8, name[2..], root)) return .skip;
     const relative = try relativeEntry(name, root);
-    if (kind == .sym_link) return error.UnsafeReleaseArchive;
-    if (relative.len == 0) return if (kind == .directory) .skip else error.UnsafeReleaseArchive;
-    if (kind == .directory) return .{ .directory = relative };
-    const parent = if (std.mem.lastIndexOfScalar(u8, relative, '/')) |slash| relative[0..slash] else null;
-    return .{ .file = .{ .path = relative, .parent = parent, .permissions = if (mode & 0o111 != 0) 0o700 else 0o600 } };
+    switch (kind) {
+        .sym_link => return error.UnsafeReleaseArchive,
+        .directory => return if (relative.len == 0) .skip else .{ .directory = relative },
+        .file => {
+            if (relative.len == 0) return error.UnsafeReleaseArchive;
+            const parent = if (std.mem.lastIndexOfScalar(u8, relative, '/')) |slash| relative[0..slash] else null;
+            return .{ .file = .{ .path = relative, .parent = parent, .permissions = if (mode & 0o111 != 0) 0o700 else 0o600 } };
+        },
+    }
 }
 
 fn relativeEntry(name: []const u8, root: []const u8) error{UnsafeReleaseArchive}![]const u8 {
@@ -49,7 +51,7 @@ fn relativeEntry(name: []const u8, root: []const u8) error{UnsafeReleaseArchive}
 test "release archive entries cannot leave their single root" {
     const root = "rui-0.56.0";
     const Expected = union(enum) { skip, directory: []const u8, file: struct { path: []const u8, parent: ?[]const u8, permissions: u16 }, unsafe };
-    const cases = [_]struct { name: []const u8, kind: Kind, mode: u32 = 0o644, expected: Expected }{
+    const cases = [_]struct { name: []const u8, kind: std.tar.FileKind, mode: u32 = 0o644, expected: Expected }{
         .{ .name = "rui-0.56.0/bin/rui", .kind = .file, .mode = 0o755, .expected = .{ .file = .{ .path = "bin/rui", .parent = "bin", .permissions = 0o700 } } },
         .{ .name = "rui-0.56.0/bin/rui", .kind = .file, .mode = 0o100, .expected = .{ .file = .{ .path = "bin/rui", .parent = "bin", .permissions = 0o700 } } },
         .{ .name = "rui-0.56.0/bin/rui", .kind = .file, .mode = 0o001, .expected = .{ .file = .{ .path = "bin/rui", .parent = "bin", .permissions = 0o700 } } },

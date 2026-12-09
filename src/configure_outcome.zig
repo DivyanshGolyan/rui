@@ -77,11 +77,6 @@ pub fn of(original: Original, answer: Answer) Outcome {
     };
 }
 
-pub fn admitted(answer: Answer) ?bool {
-    const settled = answer catch return null;
-    return settled.result == .accepted;
-}
-
 pub fn verdict(admission: ?bool) []const u8 {
     const accepted = admission orelse return "not confirmed; do not replace uncertain work";
     return if (accepted) "accepted; do not resubmit it" else "rejected";
@@ -126,7 +121,7 @@ test "a configure saves when accepted, fails when refused or never sent, and sta
     }
 }
 
-test "a configure reply settles its outcome, and only an answer says whether the Host admitted it" {
+test "a configure reply settles its outcome" {
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
     const original: Original = .{ .key = key, .store = try .from("/store-a") };
     const choice: Choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high };
@@ -139,15 +134,15 @@ test "a configure reply settles its outcome, and only an answer says whether the
         }
     };
     const Expected = union(enum) { accepted_choice, accepted_plain, rejected, unconfirmed };
-    const cases = [_]struct { answer: Answer, outcome: Expected, admitted: ?bool }{
-        .{ .answer = configured.accepted(choice), .outcome = .accepted_choice, .admitted = true },
-        .{ .answer = configured.accepted(null), .outcome = .accepted_plain, .admitted = true },
-        .{ .answer = configured.answer(.{ .rejected = try .from("model_unavailable") }), .outcome = .rejected, .admitted = false },
-        .{ .answer = configured.answer(.conflict), .outcome = .unconfirmed, .admitted = false },
-        .{ .answer = error.CanonicalStoreFailure, .outcome = .unconfirmed, .admitted = null },
-        .{ .answer = error.HostInvocationFailed, .outcome = .unconfirmed, .admitted = null },
-        .{ .answer = error.InvalidResponse, .outcome = .unconfirmed, .admitted = null },
-        .{ .answer = error.RequestBindingMismatch, .outcome = .unconfirmed, .admitted = null },
+    const cases = [_]struct { answer: Answer, outcome: Expected }{
+        .{ .answer = configured.accepted(choice), .outcome = .accepted_choice },
+        .{ .answer = configured.accepted(null), .outcome = .accepted_plain },
+        .{ .answer = configured.answer(.{ .rejected = try .from("model_unavailable") }), .outcome = .rejected },
+        .{ .answer = configured.answer(.conflict), .outcome = .unconfirmed },
+        .{ .answer = error.CanonicalStoreFailure, .outcome = .unconfirmed },
+        .{ .answer = error.HostInvocationFailed, .outcome = .unconfirmed },
+        .{ .answer = error.InvalidResponse, .outcome = .unconfirmed },
+        .{ .answer = error.RequestBindingMismatch, .outcome = .unconfirmed },
     };
     for (cases) |case| {
         const outcome = of(original, case.answer);
@@ -165,7 +160,6 @@ test "a configure reply settles its outcome, and only an answer says whether the
                 try std.testing.expect(outcome.unconfirmed.store.eql("/store-a"));
             },
         }
-        try std.testing.expectEqual(case.admitted, admitted(case.answer));
     }
 }
 

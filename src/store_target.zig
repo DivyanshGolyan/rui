@@ -28,8 +28,10 @@ pub const Step = union(enum) {
         source: Source,
         must_exist: bool,
     },
-    refused: union(enum) { invalid_address, home_required, preferences: anyerror },
+    refused: Refusal,
 };
+
+pub const Refusal = union(enum) { invalid_address, home_required, preferences: anyerror };
 
 pub fn next(sources: Sources) Step {
     if (sources.explicit == null) {
@@ -86,9 +88,7 @@ fn expectSelected(expected_path: ?[]const u8, expected_source: Source, expected_
     }
 }
 
-const Refusal = std.meta.Tag(@FieldType(Step, "refused"));
-
-fn expectRefusal(expected: Refusal, actual: Step) !void {
+fn expectRefusal(expected: std.meta.Tag(Refusal), actual: Step) !void {
     switch (actual) {
         .refused => |refused| try std.testing.expectEqual(expected, std.meta.activeTag(refused)),
         else => return error.ExpectedRefusal,

@@ -378,7 +378,7 @@ fn extract(allocator: Allocator, io: std.Io, destination: []const u8, root: []co
     while (try iterator.next()) |entry| {
         try process.check(cancellation);
         budget = try budget.after(entry.size);
-        const file = switch (try release_archive.place(root, entry.name, std.meta.stringToEnum(release_archive.Kind, @tagName(entry.kind)).?, entry.mode)) {
+        const file = switch (try release_archive.place(root, entry.name, entry.kind, entry.mode)) {
             .skip => continue,
             .directory => |relative| {
                 try directory.createDirPath(io, relative);

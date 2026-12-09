@@ -129,7 +129,7 @@ shell-decision cli.prepareOverviewUsing 19
 shell-decision cli.runUpgrade 14
 shell-decision cli.saveApiKey 15
 shell-decision cli.searchSessions 16
-shell-decision cli.selectedStore 14
+shell-decision cli.selectedStore 13
 shell-decision cli.sessionCommandWithOutcome 32
 shell-decision cli.sessionRequests 20
 shell-decision cli.sessions 16

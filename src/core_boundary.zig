@@ -26,6 +26,7 @@ const allowed_std_exact = [_][]const u8{
     "std.Io.net.Ip4Address.parse",
     "std.Io.net.Ip6Address.parse",
     "std.Io.net.HostName.max_len",
+    "std.tar.FileKind",
 };
 
 const value_modules = [_][]const u8{ "terminal_unicode", "terminal_width", "url", "mysql_limits", "build_options", "http1", "wire_identity" };
@@ -320,6 +321,7 @@ test "pure standard leaves do not grant sibling I/O or child namespaces" {
     inline for (.{
         "std.posix.PATH_MAX",          "std.fs.path.isAbsolute",      "std.Io.net.Ip6Address.parse",
         "std.Io.net.Ip4Address.parse", "std.Io.net.HostName.max_len", "std.hash.Wyhash.hash",
+        "std.tar.FileKind",
     }) |path| {
         try std.testing.expectEqual(@as(?Violation, null), check("const value = " ++ path ++ ";", &.{}));
         try std.testing.expect(check("const value = " ++ path ++ ".effect;", &.{}) != null);

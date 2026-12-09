@@ -883,7 +883,7 @@ noinline fn runUpgrade(init: std.process.Init, request: cli_invocation.Upgrade) 
             .given => |given| given,
             .home_default => try preferences.defaultStore(home, &fallback),
         },
-        .refused => |refused| return preferenceFailure(refused.preferences),
+        .refused => |refused| return storeRefusal(refused),
     };
     try validateStoreSpelling(store);
     holdStore(store);
@@ -993,11 +993,15 @@ fn selectedStore(init: std.process.Init, explicit: ?[]const u8, buffer: []u8) ![
             };
             return rememberStore(init, path, selected.must_exist);
         },
-        .refused => |refused| return switch (refused) {
-            .invalid_address => error.InvalidRuiAddress,
-            .home_required => homeRequired("without --store the Store comes from saved defaults or HOME/.local/share/rui/store"),
-            .preferences => |err| preferenceFailure(err),
-        },
+        .refused => |refused| return storeRefusal(refused),
+    };
+}
+
+fn storeRefusal(refused: store_target.Refusal) anyerror {
+    return switch (refused) {
+        .invalid_address => error.InvalidRuiAddress,
+        .home_required => homeRequired("without --store the Store comes from saved defaults or HOME/.local/share/rui/store"),
+        .preferences => |err| preferenceFailure(err),
     };
 }
 
@@ -2654,7 +2658,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
         return err;
     };
     if (observed) |outcome| outcome.* = configure_outcome.of(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, reply.answer);
-    if (tells_person) admitted = configure_outcome.admitted(reply.answer);
+    if (tells_person) admitted = @import("mutation_answer.zig").admitted(reply.answer);
     writeMutationReply(io, reply, if (tells_person) .interactive_configuration else .json, replay) catch |err| {
         if (tells_person and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
         return err;

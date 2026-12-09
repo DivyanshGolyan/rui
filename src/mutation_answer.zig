@@ -204,6 +204,11 @@ pub const InvocationDiagnostic = struct {
 
 pub const Error = error{ CanonicalStoreFailure, HostInvocationFailed, InvalidResponse, RequestBindingMismatch };
 
+pub fn admitted(answer: Error!Answer) ?bool {
+    const settled = answer catch return null;
+    return settled.result == .accepted;
+}
+
 pub fn decode(comptime protocol: type, comptime command_reply: type, allocator: std.mem.Allocator, body: []const u8, status: u16, session: []const u8, target: Target, diagnostic: *?InvocationDiagnostic, resolved_session: *Bounded(max_session_bytes)) Error!Answer {
     const command_spec = @import("command_spec.zig");
     @setEvalBranchQuota(200_000);
@@ -963,4 +968,19 @@ test "a read failure writes the Host's type and code as escaped line text, and k
     try std.testing.expect(failure.fenced());
     failure.status = 500;
     try std.testing.expect(!failure.fenced());
+}
+
+test "only an answer says whether the Host admitted a mutation" {
+    const cases = [_]struct { answer: Error!Answer, admitted: ?bool }{
+        .{ .answer = .{ .result = .{ .accepted = .{ .configure = .{ .revision = 4, .created = false } } }, .replayed = false }, .admitted = true },
+        .{ .answer = .{ .result = .{ .accepted = .model_interruption }, .replayed = true }, .admitted = true },
+        .{ .answer = .{ .result = .{ .accepted = .{ .action_stop = null } }, .replayed = false }, .admitted = true },
+        .{ .answer = .{ .result = .{ .rejected = try .from("model_unavailable") }, .replayed = false }, .admitted = false },
+        .{ .answer = .{ .result = .conflict, .replayed = false }, .admitted = false },
+        .{ .answer = error.CanonicalStoreFailure, .admitted = null },
+        .{ .answer = error.HostInvocationFailed, .admitted = null },
+        .{ .answer = error.InvalidResponse, .admitted = null },
+        .{ .answer = error.RequestBindingMismatch, .admitted = null },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.admitted, admitted(case.answer));
 }
