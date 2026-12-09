@@ -14,7 +14,7 @@ const platform = (name: string, file = `/x/${name}.tgz`) => ({ file, name, versi
 test("platform packages publish before the client, whatever the tarballs are called", () => {
 	const order = publicationOrder([client(["ruicode-b", "ruicode-a"]), platform("ruicode-b", "/x/renamed.tgz"), platform("ruicode-a")], "1.2.3");
 	assert.deepEqual(order.map((m: { name: string }) => m.name), ["ruicode-a", "ruicode-b", "ruicode"]);
-	assert.equal(order[1].file, "/x/renamed.tgz");
+	assert.equal(order[1]?.file, "/x/renamed.tgz");
 });
 
 test("an added platform is published with no change to the plan", () => {
