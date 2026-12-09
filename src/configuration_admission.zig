@@ -50,7 +50,92 @@ pub const Rejection = enum {
 
 const std = @import("std");
 const tool = @import("built_in_tool.zig");
-const ToolsField = @import("command_input.zig").ToolsField;
+const command_input = @import("command_input.zig");
+const connection = @import("connection.zig");
+const provider_name = @import("provider_name.zig");
+const provider_route = @import("provider_route.zig");
+const tool_record = @import("tool_record.zig");
+const ToolsField = command_input.ToolsField;
+
+pub const TokenError = error{InvalidTokenHeuristic};
+
+pub fn tokenCount(text: []const u8, allow_zero: bool) TokenError!u64 {
+    const value = std.fmt.parseInt(u64, text, 10) catch return error.InvalidTokenHeuristic;
+    if (!allow_zero and value == 0) return error.InvalidTokenHeuristic;
+    for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidTokenHeuristic;
+    return value;
+}
+
+pub fn configurationTokens(field: anytype, previous: ?u64, allow_zero: bool) TokenError!?u64 {
+    if (field.state == .omitted) return previous;
+    if (field.state == .explicit_null) return null;
+    if (field.state != .value) return error.InvalidTokenHeuristic;
+    const value = try tokenCount(field.value.slice(), allow_zero);
+    if (value > std.math.maxInt(i64)) return error.InvalidTokenHeuristic;
+    return value;
+}
+
+pub const SavedConnection = struct { provider: connection.Name, codec: provider_name.Codec };
+
+fn switchRejection(saved: SavedConnection, requested: connection.Name, served: *const provider_route.Served) ?Rejection {
+    if (requested.eql(saved.provider)) return null;
+    const codec = served.codecOf(requested.slice()) orelse return .connection_unserved;
+    return if (codec == saved.codec) null else .connection_wire_differs;
+}
+
+pub fn toolsRejection(host_tool_set: *const tool_record.HostToolSet, served: *const provider_route.Served, provider: connection.Name, tools: *const ToolsField) ?Rejection {
+    var names = tools.iterator();
+    while (names.next()) |name| {
+        switch (host_tool_set.resolve(name)) {
+            .found => |index| if (host_tool_set.records[index].owner == .provider and !served.runsTool(provider.slice(), name)) return .provider_tool_missing,
+            .app => {},
+            .unknown_tool => return .unknown_tool,
+            .mcp_server_unavailable => return .mcp_server_unavailable,
+        }
+    }
+    return null;
+}
+
+pub const WorkspaceCheck = enum { keep, adopt_inherited, adopt_requested, compare };
+
+pub fn workspaceCheck(creating: bool, inherits_parent: bool, requested: command_input.FieldState, saved: bool) WorkspaceCheck {
+    if (creating and inherits_parent) return .adopt_inherited;
+    if (requested != .value) return .keep;
+    return if (saved) .compare else .adopt_requested;
+}
+
+pub const ProviderRequest = struct {
+    compaction_trigger: *const command_input.OptionalBounded(20),
+    output_reservation: *const command_input.OptionalBounded(20),
+    provider: *const command_input.OptionalBounded(command_input.max_connection_bytes),
+    tools: *const ToolsField,
+};
+
+pub const ProviderChoice = union(enum) {
+    rejected: Rejection,
+    chosen: struct { provider: connection.Name, switching: bool },
+};
+
+pub fn chooseProvider(
+    requested: ProviderRequest,
+    saved: ?SavedConnection,
+    creation: ?connection.Name,
+    served: *const provider_route.Served,
+    lane_tools: *const tool_record.HostToolSet,
+) ProviderChoice {
+    if (requested.compaction_trigger.state == .value) _ = tokenCount(requested.compaction_trigger.value.slice(), false) catch return .{ .rejected = .invalid_compaction_trigger };
+    _ = configurationTokens(requested.output_reservation, null, true) catch return .{ .rejected = .invalid_output_reservation };
+    const provider = if (requested.provider.state == .value)
+        connection.Name.parse(requested.provider.value.slice()) orelse return .{ .rejected = .unknown_connection }
+    else if (saved) |existing| existing.provider else creation.?;
+    var switching = false;
+    if (saved) |existing| {
+        if (switchRejection(existing, provider, served)) |rejection| return .{ .rejected = rejection };
+        switching = !provider.eql(existing.provider);
+    }
+    if (requested.tools.state == .value) if (toolsRejection(lane_tools, served, provider, requested.tools)) |rejection| return .{ .rejected = rejection };
+    return .{ .chosen = .{ .provider = provider, .switching = switching } };
+}
 
 pub const ToolEdit = struct {
     allowed: ToolsField = .{ .state = .value },
@@ -165,4 +250,156 @@ test "tool picker adds allowed builtins without widening loaded intent" {
         try std.testing.expectEqualStrings(case.want_allowed, edited.allowed.names.slice());
         try std.testing.expect(edited.loaded.eql(&loaded));
     }
+}
+
+test "a configuration's token fields admit decimal counts within the Store's integer and refuse every other spelling" {
+    const Tokens = command_input.OptionalBounded(20);
+    const cases = [_]struct { state: command_input.FieldState, text: []const u8 = "", allow_zero: bool, want: TokenError!?u64 }{
+        .{ .state = .omitted, .allow_zero = false, .want = 7 },
+        .{ .state = .explicit_null, .allow_zero = false, .want = null },
+        .{ .state = .value, .text = "12", .allow_zero = false, .want = 12 },
+        .{ .state = .value, .text = "0", .allow_zero = true, .want = 0 },
+        .{ .state = .value, .text = "0", .allow_zero = false, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "+5", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "5x", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "", .allow_zero = false, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "-1", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "+1", .allow_zero = false, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "1.5", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "1_000", .allow_zero = false, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "1_000", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = " 1", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "\u{0661}", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "9223372036854775808", .allow_zero = false, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "9223372036854775807", .allow_zero = true, .want = 9223372036854775807 },
+        .{ .state = .value, .text = "9223372036854775808", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+        .{ .state = .value, .text = "18446744073709551616", .allow_zero = true, .want = error.InvalidTokenHeuristic },
+    };
+    for (cases) |case| {
+        var field: Tokens = .{ .state = case.state };
+        try field.value.set(case.text);
+        try std.testing.expectEqual(case.want, configurationTokens(&field, 7, case.allow_zero));
+    }
+}
+
+test "a Session switches only to a served connection of its own wire format, over every pair of built-in names" {
+    var served = provider_route.builtIns(.endpoint);
+    try served.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
+    const names = [_][]const u8{ "codex", "chatgpt", "openai", "work", "ghost" };
+    for (names) |from| for (names) |to| {
+        const from_codec = served.codecOf(from) orelse continue;
+        const saved: SavedConnection = .{ .provider = connection.Name.parse(from).?, .codec = from_codec };
+        const expected: ?Rejection = if (std.mem.eql(u8, from, to)) null else if (served.codecOf(to)) |codec|
+            (if (codec == from_codec) null else .connection_wire_differs)
+        else
+            .connection_unserved;
+        try std.testing.expectEqual(expected, switchRejection(saved, connection.Name.parse(to).?, &served));
+    };
+    const gone: SavedConnection = .{ .provider = connection.Name.parse("retired").?, .codec = .@"openai-responses/3" };
+    try std.testing.expectEqual(@as(?Rejection, null), switchRejection(gone, connection.Name.parse("work").?, &served));
+    const chat: SavedConnection = .{ .provider = connection.Name.parse("chatgpt").?, .codec = .@"openai-responses/3" };
+    try std.testing.expectEqual(@as(?Rejection, null), switchRejection(chat, connection.Name.parse("work").?, &served));
+}
+
+test "a configuration chooses its connection after its token fields, and refuses a switch or a tool that connection cannot take" {
+    var served = provider_route.builtIns(.endpoint);
+    try served.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
+    try served.put(.{ .name = connection.Name.parse("plain").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = false });
+    const host = tool_record.built_in_tool_set;
+    var servers = host;
+    servers.configured_servers = &.{"docs"};
+    const codex: SavedConnection = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/2" };
+    const chatgpt: SavedConnection = .{ .provider = connection.Name.parse("chatgpt").?, .codec = .@"openai-responses/3" };
+    const Want = union(enum) { rejected: Rejection, chosen: struct { []const u8, bool } };
+    const Case = struct {
+        trigger: ?[]const u8 = null,
+        reservation: ?[]const u8 = null,
+        provider: ?[]const u8 = null,
+        saved: ?SavedConnection = null,
+        creation: ?[]const u8 = null,
+        tools: ?[]const []const u8 = null,
+        lane: *const tool_record.HostToolSet = &host,
+        want: Want,
+    };
+    const cases = [_]Case{
+        .{ .creation = "codex", .want = .{ .chosen = .{ "codex", false } } },
+        .{ .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .saved = codex, .creation = "openai", .want = .{ .chosen = .{ "codex", false } } },
+        .{ .provider = "openai", .creation = "codex", .want = .{ .chosen = .{ "openai", false } } },
+        .{ .provider = "openai", .saved = codex, .want = .{ .chosen = .{ "openai", true } } },
+        .{ .provider = "codex", .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .provider = "work", .saved = chatgpt, .want = .{ .chosen = .{ "work", true } } },
+        .{ .provider = "chatgpt", .saved = codex, .want = .{ .rejected = .connection_wire_differs } },
+        .{ .provider = "ghost", .saved = codex, .want = .{ .rejected = .connection_unserved } },
+        .{ .provider = "ghost", .creation = "codex", .want = .{ .chosen = .{ "ghost", false } } },
+        .{ .provider = "not a name", .saved = codex, .want = .{ .rejected = .unknown_connection } },
+        .{ .trigger = "1000", .reservation = "0", .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .trigger = "0", .provider = "not a name", .saved = codex, .want = .{ .rejected = .invalid_compaction_trigger } },
+        .{ .trigger = "ten", .saved = codex, .want = .{ .rejected = .invalid_compaction_trigger } },
+        .{ .trigger = "9223372036854775808", .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .reservation = "-1", .provider = "not a name", .saved = codex, .want = .{ .rejected = .invalid_output_reservation } },
+        .{ .reservation = "9223372036854775808", .saved = codex, .want = .{ .rejected = .invalid_output_reservation } },
+        .{ .trigger = "0", .reservation = "x", .saved = codex, .want = .{ .rejected = .invalid_compaction_trigger } },
+        .{ .tools = &.{}, .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .tools = &.{ "bash", "web_search" }, .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .tools = &.{"web_search"}, .provider = "plain", .creation = "codex", .want = .{ .rejected = .provider_tool_missing } },
+        .{ .tools = &.{"web_search"}, .provider = "work", .saved = chatgpt, .want = .{ .chosen = .{ "work", true } } },
+        .{ .tools = &.{"lookup"}, .saved = codex, .want = .{ .rejected = .unknown_tool } },
+        .{ .tools = &.{ "bash", "lookup" }, .saved = codex, .want = .{ .rejected = .unknown_tool } },
+        .{ .tools = &.{ "bash", "lookup" }, .saved = codex, .lane = &servers, .want = .{ .rejected = .mcp_server_unavailable } },
+        .{ .tools = &.{"lookup"}, .provider = "chatgpt", .saved = codex, .want = .{ .rejected = .connection_wire_differs } },
+    };
+    for (cases) |case| {
+        var trigger: command_input.OptionalBounded(20) = .{};
+        if (case.trigger) |text| {
+            trigger.state = .value;
+            try trigger.value.set(text);
+        }
+        var reservation: command_input.OptionalBounded(20) = .{};
+        if (case.reservation) |text| {
+            reservation.state = .value;
+            try reservation.value.set(text);
+        }
+        var provider: command_input.OptionalBounded(command_input.max_connection_bytes) = .{};
+        if (case.provider) |text| {
+            provider.state = .value;
+            try provider.value.set(text);
+        }
+        const tools: ToolsField = if (case.tools) |names| try .of(names) else .{};
+        const creation = if (case.creation) |text| connection.Name.parse(text).? else null;
+        const got = chooseProvider(.{ .compaction_trigger = &trigger, .output_reservation = &reservation, .provider = &provider, .tools = &tools }, case.saved, creation, &served, case.lane);
+        switch (case.want) {
+            .rejected => |code| try std.testing.expectEqual(code, got.rejected),
+            .chosen => |chosen| {
+                try std.testing.expectEqualStrings(chosen[0], got.chosen.provider.slice());
+                try std.testing.expectEqual(chosen[1], got.chosen.switching);
+            },
+        }
+    }
+}
+
+test "a child adopts its parent's Workspace, a saved Session compares a requested one, and a new Session adopts it" {
+    for (std.enums.values(command_input.FieldState)) |requested| for ([_]bool{ false, true }) |saved| {
+        try std.testing.expectEqual(WorkspaceCheck.adopt_inherited, workspaceCheck(true, true, requested, saved));
+        if (requested == .value) continue;
+        for ([_]bool{ false, true }) |inherits_parent| {
+            try std.testing.expectEqual(WorkspaceCheck.keep, workspaceCheck(false, inherits_parent, requested, saved));
+            try std.testing.expectEqual(WorkspaceCheck.keep, workspaceCheck(true, false, requested, saved));
+        }
+    };
+    const rows = [_]struct { bool, bool, command_input.FieldState, bool, WorkspaceCheck }{
+        .{ true, true, .value, false, .adopt_inherited },
+        .{ true, true, .omitted, false, .adopt_inherited },
+        .{ true, false, .value, false, .adopt_requested },
+        .{ true, false, .omitted, false, .keep },
+        .{ false, false, .value, true, .compare },
+        .{ false, false, .explicit_null, true, .keep },
+        .{ false, true, .value, true, .compare },
+        .{ false, false, .omitted, true, .keep },
+        .{ false, false, .value, false, .adopt_requested },
+        .{ false, true, .value, false, .adopt_requested },
+        .{ true, false, .value, true, .compare },
+    };
+    for (rows) |row| try std.testing.expectEqual(row[4], workspaceCheck(row[0], row[1], row[2], row[3]));
 }

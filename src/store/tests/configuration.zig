@@ -185,9 +185,6 @@ test "configure refuses a tool name the tool set lacks and a provider tool its p
             const Case = struct { names: []const []const u8, expected: ?protocol.ConfigurationRejection };
             for ([_]Case{
                 .{ .names = &.{ "bash", "web_search" }, .expected = null },
-                .{ .names = &.{}, .expected = null },
-                .{ .names = &.{"edit"}, .expected = .unknown_tool },
-                .{ .names = &.{ "bash", "edit" }, .expected = .unknown_tool },
                 .{ .names = &.{"code_interpreter"}, .expected = .provider_tool_missing },
             }, 0..) |tool_case, index| {
                 var key_buffer: [32]u8 = undefined;
@@ -275,31 +272,6 @@ test "Store configuration requires Workspace and model and, on a Host serving se
             try std.testing.expectEqual(changed.accepted.revision, activity.items[0].value.session_changed.revision);
         }
     }.run);
-}
-
-test "a Session switches only to a served connection of its own wire format, over every pair of built-in names" {
-    var served = protocol.servedBuiltIns(.endpoint);
-    try served.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
-    const names = [_][]const u8{ "codex", "chatgpt", "openai", "work", "ghost" };
-    for (names) |from| for (names) |to| {
-        const from_codec = served.codecOf(from) orelse continue;
-        var existing: CurrentConfiguration = .{};
-        existing.provider = connection.Name.parse(from).?;
-        existing.codec = from_codec;
-        const expected: ?configuration_admission.Rejection = if (std.mem.eql(u8, from, to)) null else if (served.codecOf(to)) |codec|
-            (if (codec == from_codec) null else .connection_wire_differs)
-        else
-            .connection_unserved;
-        try std.testing.expectEqual(expected, configuration_domain.switchRejection(&existing, connection.Name.parse(to).?, &served));
-    };
-    var gone: CurrentConfiguration = .{};
-    gone.provider = connection.Name.parse("retired").?;
-    gone.codec = .@"openai-responses/3";
-    try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), configuration_domain.switchRejection(&gone, connection.Name.parse("work").?, &served));
-    var chat: CurrentConfiguration = .{};
-    chat.provider = connection.Name.parse("chatgpt").?;
-    chat.codec = .@"openai-responses/3";
-    try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), configuration_domain.switchRejection(&chat, connection.Name.parse("work").?, &served));
 }
 
 test "a Session moves to another account of its wire format, records the change, and refuses another wire format" {
@@ -1130,7 +1102,7 @@ test "configuration planning preserves sparse defaults and rejection precedence"
         };
         const current: ?*const CurrentConfiguration = if (case.created) null else &existing;
         var next = if (current) |value| value.* else CurrentConfiguration{};
-        const plan = configuration_domain.planConfigurationUpdate(current, &requested, workspace_matches, &next);
+        const plan = configuration_domain.planConfigurationUpdate(current, &requested, workspace_matches, false, &next);
 
         if (case.expected_rejection) |expected| {
             std.testing.expect(plan == .rejected) catch |err| {

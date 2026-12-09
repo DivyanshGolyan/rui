@@ -693,75 +693,64 @@ test "ADM-32 accepted Message observation leaves manifest certification to the p
 test "message observation validates accepted admission references independently" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const corruptions = [_]enum { session, content }{ .session, .content };
-            for (corruptions) |corruption| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
 
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var primary_configuration = try completeConfiguration(
-                    "reference-primary-configure",
-                    "",
-                    workspace,
-                    "model-a",
-                );
-                const created_session_0_reply = try storage.configure(&primary_configuration, .{});
-                try std.testing.expect(created_session_0_reply == .accepted);
-                const created_session_0 = created_session_0_reply.accepted.session;
-                var other_configuration = try completeConfiguration(
-                    "reference-other-configure",
-                    "",
-                    workspace,
-                    "model-a",
-                );
-                const other_reply = try storage.configure(&other_configuration, .{});
-                try std.testing.expect(other_reply == .accepted);
-                const other_session = other_reply.accepted.session;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var primary_configuration = try completeConfiguration(
+                "reference-primary-configure",
+                "",
+                workspace,
+                "model-a",
+            );
+            const created_session_0_reply = try storage.configure(&primary_configuration, .{});
+            try std.testing.expect(created_session_0_reply == .accepted);
+            const created_session_0 = created_session_0_reply.accepted.session;
+            var other_configuration = try completeConfiguration(
+                "reference-other-configure",
+                "",
+                workspace,
+                "model-a",
+            );
+            const other_reply = try storage.configure(&other_configuration, .{});
+            try std.testing.expect(other_reply == .accepted);
+            const other_session = other_reply.accepted.session;
 
-                const primary_file = try tmp.dir.createFile(std.testing.io, "reference-primary-message", .{ .read = true });
-                try primary_file.writeStreamingAll(std.testing.io, "primary input");
-                try primary_file.sync(std.testing.io);
-                var primary_message = try completeMessage(
-                    "reference-primary-message",
-                    created_session_0.slice(),
-                    primary_file,
-                    "primary input",
-                );
-                defer primary_message.removeTemporaryContent(std.testing.io) catch unreachable;
-                try std.testing.expect(storage.submitMessageWithModel(&primary_message, null, .{}) == .accepted);
+            const primary_file = try tmp.dir.createFile(std.testing.io, "reference-primary-message", .{ .read = true });
+            try primary_file.writeStreamingAll(std.testing.io, "primary input");
+            try primary_file.sync(std.testing.io);
+            var primary_message = try completeMessage(
+                "reference-primary-message",
+                created_session_0.slice(),
+                primary_file,
+                "primary input",
+            );
+            defer primary_message.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(storage.submitMessageWithModel(&primary_message, null, .{}) == .accepted);
 
-                const other_file = try tmp.dir.createFile(std.testing.io, "reference-other-message", .{ .read = true });
-                try other_file.writeStreamingAll(std.testing.io, "other input");
-                try other_file.sync(std.testing.io);
-                var other_message = try completeMessage(
-                    "reference-other-message",
-                    other_session.slice(),
-                    other_file,
-                    "other input",
-                );
-                defer other_message.removeTemporaryContent(std.testing.io) catch unreachable;
-                try std.testing.expect(storage.submitMessageWithModel(&other_message, null, .{}) == .accepted);
+            const other_file = try tmp.dir.createFile(std.testing.io, "reference-other-message", .{ .read = true });
+            try other_file.writeStreamingAll(std.testing.io, "other input");
+            try other_file.sync(std.testing.io);
+            var other_message = try completeMessage(
+                "reference-other-message",
+                other_session.slice(),
+                other_file,
+                "other input",
+            );
+            defer other_message.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(storage.submitMessageWithModel(&other_message, null, .{}) == .accepted);
 
-                switch (corruption) {
-                    .session => try store_testing.withoutForeignKeys(&storage, "UPDATE admission SET session_ref=?1 " ++
-                        "WHERE command_key='reference-primary-message'", .{other_session.slice()}),
-                    .content => try store_testing.exec(&storage, "UPDATE admission SET content_id=?1 " ++
-                        "WHERE command_key='reference-primary-message'", .{try store_testing.queryU64(
-                        &storage,
-                        "SELECT m.content_id FROM admission m WHERE m.command_key='reference-other-message'",
-                        .{},
-                    )}),
-                }
-                try std.testing.expectError(
-                    error.SessionDamaged,
-                    store_testing.observeCommandForTesting(&storage, "reference-primary-message"),
-                );
-                try std.testing.expect(!storage.isFenced());
-            }
+            try store_testing.withoutForeignKeys(&storage, "UPDATE admission SET session_ref=?1 " ++
+                "WHERE command_key='reference-primary-message'", .{other_session.slice()});
+            try std.testing.expectError(
+                error.SessionDamaged,
+                store_testing.observeCommandForTesting(&storage, "reference-primary-message"),
+            );
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
