@@ -81,6 +81,7 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
+shallow-module turn_policy
 shell-decision HostLifecycle.activate 44
 shell-decision HostLifecycle.checkDraftConnection 32
 shell-decision HostLifecycle.observe 17
