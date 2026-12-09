@@ -446,6 +446,92 @@ test "positional I/O errors retain provenance across the whole domain" {
     }
 }
 
+/// Client cores still holding an allocator in a public type: each one's shell should lend it memory
+/// instead. Shrink-only; the test below fails on an entry that no longer holds one.
+const allocating_client_cores = [_][]const u8{ "connection.zig", "host_settings.zig" };
+
+// A client core is any core a shell imports. None of their public types holds an allocator, so a
+// client on any host embeds them with memory it chose (the overview's storage, say).
+test "client cores hold no allocator" {
+    inline for (cores) |core| {
+        const client = importedByShell(core[0]);
+        const allowed = comptime for (allocating_client_cores) |name| {
+            if (std.mem.eql(u8, name, core[0])) break true;
+        } else false;
+        const held = comptime publicAllocator(core[1]);
+        if (client and !allowed) if (held) |path| {
+            std.debug.print("{s}: {s} holds an allocator; the shell lends the core its memory instead\n", .{ core[0], path[1..] });
+            return error.CoreHoldsAllocator;
+        };
+        if (allowed and (!client or held == null)) {
+            std.debug.print("{s} no longer holds an allocator for a shell; remove it from allocating_client_cores\n", .{core[0]});
+            return error.StaleAllowance;
+        }
+    }
+}
+
+fn importedByShell(comptime path: []const u8) bool {
+    inline for (shell_paths) |shell| {
+        if (std.mem.indexOf(u8, @embedFile(shell), "@import(\"" ++ path ++ "\")") != null) return true;
+    }
+    return false;
+}
+
+/// The `shells` names, read from this file's text: naming the tuple itself would compile the shells,
+/// whose modules this portable build does not wire.
+const shell_paths = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const source = @embedFile("logic_tests.zig");
+    const start = std.mem.indexOf(u8, source, "const shells = .{").?;
+    var rest: []const u8 = source[start .. start + std.mem.indexOf(u8, source[start..], "\n};").?];
+    var names: []const []const u8 = &.{};
+    while (std.mem.indexOf(u8, rest, ".{ \"")) |at| {
+        rest = rest[at + 4 ..];
+        const close = std.mem.indexOfScalar(u8, rest, '"').?;
+        names = names ++ .{rest[0..close]};
+        rest = rest[close..];
+    }
+    break :blk names;
+};
+
+fn publicAllocator(comptime module: type) ?[]const u8 {
+    @setEvalBranchQuota(1_000_000);
+    var seen: []const type = &.{};
+    return allocatorIn(module, &seen);
+}
+
+/// The public types declared inside `T`, which a client can name even when no field holds one.
+/// Only the core's own types: a library type a field names (`std.Io.Writer`) keeps its own decls.
+fn declaredAllocator(comptime T: type, comptime names: []const [:0]const u8, comptime seen: *[]const type) ?[]const u8 {
+    if (!std.mem.startsWith(u8, @typeName(T), @typeName(seen.*[0]))) return null;
+    for (names) |name| {
+        const value = @field(T, name);
+        if (@TypeOf(value) != type) continue;
+        if (allocatorIn(value, seen)) |path| return "." ++ name ++ path;
+    }
+    return null;
+}
+
+fn allocatorIn(comptime T: type, comptime seen: *[]const type) ?[]const u8 {
+    if (T == std.mem.Allocator) return "";
+    for (seen.*) |known| if (known == T) return null;
+    seen.* = seen.* ++ .{T};
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| for (info.field_names, info.field_types) |name, field| {
+            if (allocatorIn(field, seen)) |path| break "." ++ name ++ path;
+        } else declaredAllocator(T, info.decl_names, seen),
+        .@"union" => |info| for (info.field_names, info.field_types) |name, field| {
+            if (allocatorIn(field, seen)) |path| break "." ++ name ++ path;
+        } else declaredAllocator(T, info.decl_names, seen),
+        .@"enum" => |info| declaredAllocator(T, info.decl_names, seen),
+        .optional => |info| allocatorIn(info.child, seen),
+        .array => |info| allocatorIn(info.child, seen),
+        .pointer => |info| allocatorIn(info.child, seen),
+        .error_union => |info| allocatorIn(info.payload, seen),
+        else => null,
+    };
+}
+
 test "functional cores stay within the core boundary" {
     var previous: ?[]const u8 = null;
     inline for (cores) |core| {
@@ -588,8 +674,9 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expectEqual(@as(?u64, null), delegated.from_person_at);
 
     var state: overview_view.State = undefined;
-    try state.init(std.testing.allocator, .{ .home = "/home/d" });
-    defer state.deinit();
+    const storage: *overview_view.Storage = try .create(std.testing.allocator);
+    defer storage.destroy(std.testing.allocator);
+    state.init(storage, .{ .home = "/home/d" });
     try overview_view.testPolling(&state, 1_792_925_500_000, .{ .instance = page.since.instance, .started_at = 1_792_925_000, .slots = 2, .slots_in_use = 0 });
     _ = try overview_view.step(&state, .{ .list = .{ .page = read } });
     var full: protocol_reply.SessionListPage = .{ .count = 1, .delta = .full, .since = .{ .instance = @splat(9), .generation = 3 }, .next = null };
@@ -709,24 +796,22 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
         var initial_ns: [runs]u64 = undefined;
         var listing_ns: [runs]u64 = undefined;
         var render_ns: [runs]u64 = undefined;
-        var merge_allocations: usize = 0;
         var render_allocations: usize = 0;
         for (0..runs) |run| {
             var list: GroupedList = .{};
             var counting: CountingAllocator = .{ .child = std.heap.smp_allocator };
             var state: overview_view.State = undefined;
-            try state.init(counting.allocator(), .{ .home = "/home/d" });
-            defer state.deinit();
+            const storage: *overview_view.Storage = try .create(std.heap.smp_allocator);
+            defer storage.destroy(std.heap.smp_allocator);
+            state.init(storage, .{ .home = "/home/d" });
             try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
             benchmarkRows(rows, now_s, 0);
             initial_ns[run] = try listAll(&state, rows, 1);
             _ = try overview_view.step(&state, .{ .tick = (now_s + 1) * 1000 });
             benchmarkRows(rows, now_s, run + 1);
-            counting.count = 0;
             const listing_start = nanosecondsNow();
             merge_ns[run] = try listAll(&state, rows, 2);
             listing_ns[run] = nanosecondsNow() - listing_start;
-            merge_allocations = @max(merge_allocations, counting.count);
             try std.testing.expectEqual(@min(@as(usize, total), overview_view.max_rows), state.rows.items.len);
 
             _ = try overview_view.step(&state, .{ .layout = .{ .size = .{ .width = 200, .height = 60 } } });
@@ -755,7 +840,7 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
         std.mem.sortUnstable(u64, &merge_ns, {}, std.sort.asc(u64));
         std.mem.sortUnstable(u64, &listing_ns, {}, std.sort.asc(u64));
         std.mem.sortUnstable(u64, &render_ns, {}, std.sort.asc(u64));
-        std.debug.print("overview benchmark, {d} rows: merging step {d}us median ({d}-{d}); whole listing {d}us median ({d}-{d}), {d} allocations; frame rows 200x60 {d}us median ({d}-{d}), {d} allocations\n", .{
+        std.debug.print("overview benchmark, {d} rows: merging step {d}us median ({d}-{d}); whole listing {d}us median ({d}-{d}); frame rows 200x60 {d}us median ({d}-{d}), {d} allocations\n", .{
             total,
             merge_ns[runs / 2] / 1000,
             merge_ns[0] / 1000,
@@ -763,13 +848,11 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             listing_ns[runs / 2] / 1000,
             listing_ns[0] / 1000,
             listing_ns[runs - 1] / 1000,
-            merge_allocations,
             render_ns[runs / 2] / 1000,
             render_ns[0] / 1000,
             render_ns[runs - 1] / 1000,
             render_allocations,
         });
-        try std.testing.expect(merge_allocations <= total);
         try std.testing.expect(render_allocations <= total);
     }
 }

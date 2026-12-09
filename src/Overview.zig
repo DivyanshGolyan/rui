@@ -307,6 +307,8 @@ connection_failures: @import("connection_receipts.zig") = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
+/// The fixed memory the overview core's lists live in, lent to `state` at its init.
+storage: *view.Storage,
 /// The Host's model menu as last installed: a runtime cache beside the core, which knows only
 /// its facts and moves `models.revision` when an answer's menu replaces it.
 models_menu: model_picker.Menu = .{},
@@ -1601,6 +1603,8 @@ pub fn printFailure(err: anyerror, store: []const u8, session: ?view.Reference, 
 fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operations, interrupted: *client.Cancellation) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
+    const storage: *view.Storage = try .create(init.gpa);
+    errdefer storage.destroy(init.gpa);
     self.* = .{
         .init = init,
         .memory_override = process_memory.testOverride(init.environ_map.get("RUI_TEST_MEMORY_BYTES")),
@@ -1608,6 +1612,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .hooks = hooks,
         .ops = ops,
         .state = undefined,
+        .storage = storage,
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
@@ -1622,8 +1627,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_settings_line = .{ .props = .{ .caps = self.caps }, .userdata = self, .on_click = appClick };
     self.app_sessions.present(.{ .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick }, .on_pointer = .{ .userdata = self, .moved = appPointer } });
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
-    try self.state.init(init.gpa, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
-    errdefer self.state.deinit();
+    self.state.init(storage, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
     self.state.search = &self.search;
     if (options.launch) |launch| self.host.apply(.{ .launched = launch });
     return self;
@@ -1831,7 +1835,7 @@ fn destroy(self: *Self) void {
     for (self.commands.queued()) |job| job.deinit(self.init.gpa);
     self.closeLine();
     if (self.scratch) |file| file.close(self.init.io);
-    self.state.deinit();
+    self.storage.destroy(self.init.gpa);
     self.models_menu.deinit(self.init.gpa);
     self.answer.deinit(self.init.gpa);
     self.init.gpa.destroy(self);
