@@ -49,6 +49,19 @@ pub const Pipe = union(enum) {
     reading,
     tail: u64,
     closed: PipeClose,
+
+    pub const Ask = struct { wanted: usize, poll_first: bool };
+
+    /// One read's ask of an open pipe with a `window`-byte buffer: a reading pipe wants a full window, a tail
+    /// only what it still owes. A tail that owes bytes reads without polling (they are already queued).
+    pub fn ask(pipe: Pipe, window: usize) Ask {
+        const wanted: usize = switch (pipe) {
+            .reading => window,
+            .tail => |owed| @intCast(@min(owed, window)),
+            .closed => unreachable,
+        };
+        return .{ .wanted = wanted, .poll_first = !(pipe == .tail and wanted != 0) };
+    }
 };
 
 pub const Stream = enum(u1) { stdout, stderr };
@@ -59,7 +72,37 @@ pub const PipeRead = union(enum) {
     bytes: u64,
     end,
     failed: CaptureFailure,
+
+    /// What a one-byte probe read of `count` bytes means when the read budget gave no room for `wanted`:
+    /// end of file, bytes when nothing was wanted (a paid tail checking for more), else the budget ran out.
+    pub fn probed(count: usize, wanted: usize) PipeRead {
+        if (count == 0) return .end;
+        if (wanted != 0) return .{ .failed = .exhausted };
+        return .{ .bytes = count };
+    }
 };
+
+test "a pipe read asks for a window while reading, only what a tail owes, and polls unless a tail owes bytes" {
+    const Row = struct { pipe: Pipe, wanted: usize, poll_first: bool };
+    for ([_]Row{
+        .{ .pipe = .reading, .wanted = 64, .poll_first = true },
+        .{ .pipe = .{ .tail = 10 }, .wanted = 10, .poll_first = false },
+        .{ .pipe = .{ .tail = 64 }, .wanted = 64, .poll_first = false },
+        .{ .pipe = .{ .tail = 1000 }, .wanted = 64, .poll_first = false },
+        .{ .pipe = .{ .tail = 0 }, .wanted = 0, .poll_first = true },
+    }) |row| try std.testing.expectEqual(Pipe.Ask{ .wanted = row.wanted, .poll_first = row.poll_first }, row.pipe.ask(64));
+}
+
+test "a probe read without budget is end at zero bytes, bytes when nothing was wanted, else an exhausted budget" {
+    const Row = struct { count: usize, wanted: usize, read: PipeRead };
+    for ([_]Row{
+        .{ .count = 0, .wanted = 0, .read = .end },
+        .{ .count = 0, .wanted = 64, .read = .end },
+        .{ .count = 1, .wanted = 0, .read = .{ .bytes = 1 } },
+        .{ .count = 1, .wanted = 64, .read = .{ .failed = .exhausted } },
+        .{ .count = 1, .wanted = 1, .read = .{ .failed = .exhausted } },
+    }) |row| try std.testing.expectEqual(row.read, PipeRead.probed(row.count, row.wanted));
+}
 
 pub const Expiry = struct {
     deadline: Timestamp,

@@ -206,15 +206,53 @@ fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {
         try writer.writeAll("\n");
         try upgrade.writeResult(writer, result);
     }
-    if (self.result == null and !upgrade_run.failedBeyondCancel(self.facts()) and std.meta.activeTag(self.ending()) == .cancelled) {
-        try writer.writeAll("\nUpgrade cancelled; nothing changed.\n");
-    } else if (self.failure) |err| {
-        try writer.print("\nUpgrade {s} failed: {s}\n", .{ if (self.life.operation() == .check) "check" else "installation", failureWords(err) });
-        try self.download.write(writer);
-        if (self.life.operation() == .install and self.result == null) try writer.writeAll("No completed installation receipt; inspect the selected command and Host before retrying.\n");
+    switch (self.closing()) {
+        .none => {},
+        .cancelled => try writer.writeAll("\nUpgrade cancelled; nothing changed.\n"),
+        .failed => |failed| {
+            try writer.print("\nUpgrade {s} failed: {s}\n", .{ @as([]const u8, switch (failed.operation) {
+                .check => "check",
+                .install => "installation",
+            }), failureWords(failed.err) });
+            try self.download.write(writer);
+            if (failed.unreceipted) try writer.writeAll("No completed installation receipt; inspect the selected command and Host before retrying.\n");
+        },
     }
     try self.cleanup.write(writer);
     if (self.outcome == .incompatible) try writer.writeAll("\nThis client cannot safely resume Host requests. Keep the draft and recovery handles; use the selected Rui in a new terminal. Do not resend indeterminate work.\n");
+}
+
+/// The paragraph that closes a finished run's report: a cancellation that changed nothing wins over a failure.
+const Closing = union(enum) {
+    none,
+    cancelled,
+    failed: struct { operation: Operation, err: anyerror, unreceipted: bool },
+};
+
+fn closing(self: *const Self) Closing {
+    if (self.result == null and !upgrade_run.failedBeyondCancel(self.facts()) and std.meta.activeTag(self.ending()) == .cancelled) return .cancelled;
+    const err = self.failure orelse return .none;
+    const operation = self.life.operation();
+    return .{ .failed = .{ .operation = operation, .err = err, .unreceipted = operation == .install and self.result == null } };
+}
+
+test "a finished run's report closes on a clean cancellation, else on its failure, and names a missing install receipt" {
+    const Row = struct { operation: Operation, cancelling: bool = false, failure: ?anyerror = null, result: bool = false, want: Closing };
+    for ([_]Row{
+        .{ .operation = .check, .want = .none },
+        .{ .operation = .install, .result = true, .want = .none },
+        .{ .operation = .check, .cancelling = true, .want = .cancelled },
+        .{ .operation = .install, .cancelling = true, .want = .cancelled },
+        .{ .operation = .install, .cancelling = true, .failure = error.Cancelled, .want = .cancelled },
+        .{ .operation = .install, .cancelling = true, .result = true, .want = .none },
+        .{ .operation = .check, .cancelling = true, .failure = error.ReleaseDownloadFailed, .want = .{ .failed = .{ .operation = .check, .err = error.ReleaseDownloadFailed, .unreceipted = false } } },
+        .{ .operation = .check, .failure = error.InvalidReleaseVersion, .want = .{ .failed = .{ .operation = .check, .err = error.InvalidReleaseVersion, .unreceipted = false } } },
+        .{ .operation = .install, .failure = error.ReleaseChecksumMismatch, .want = .{ .failed = .{ .operation = .install, .err = error.ReleaseChecksumMismatch, .unreceipted = true } } },
+        .{ .operation = .install, .failure = error.ReleaseChecksumMismatch, .result = true, .want = .{ .failed = .{ .operation = .install, .err = error.ReleaseChecksumMismatch, .unreceipted = false } } },
+    }) |row| {
+        const job: Self = .{ .life = .{ .stage = .{ .finished = row.operation }, .cancelling = row.cancelling }, .failure = row.failure, .result = if (row.result) test_result else null };
+        try std.testing.expectEqualDeep(row.want, job.closing());
+    }
 }
 
 fn failureWords(err: anyerror) []const u8 {

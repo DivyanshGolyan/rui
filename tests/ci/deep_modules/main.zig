@@ -149,11 +149,12 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
     if (options.allow) |path| {
         allowed = switch (try Allow.parse(arena, try run.readText(path))) {
             .entries => |list| list,
-            .invalid => |line| return run.fail("{s}:{d}: expected `<lint> <key>`", .{ path, line }),
+            .invalid => |line| return run.fail("{s}:{d}: expected `<lint> <key>`, or `<lint> <key> <count>` for shell-decision", .{ path, line }),
         };
     }
     const verdict = try Allow.judge(arena, diagnostics, allowed);
     const stale: []const Allow.Entry = if (scope == null) verdict.stale else &.{};
+    const lower: []const Allow.Lowered = if (scope == null) verdict.lower else &.{};
 
     var printed: usize = 0;
     var new_lints: std.EnumSet(Diagnostic.Lint) = .empty;
@@ -165,10 +166,12 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
         if (isListed(verdict.new, d)) new_lints.insert(d.lint);
     }
     try Report.advice(out, new_lints);
-    if (printed > 0 and stale.len > 0) try out.writeAll("\n");
+    if (printed > 0 and stale.len + lower.len > 0) try out.writeAll("\n");
     for (stale) |entry| try out.print("remove stale allowance: {s} {s}\n", .{ entry.lint.name(), entry.key });
+    for (lower) |lowered| try out.print("lower allowance: {s} {s} {d} -> {d}\n", .{ lowered.entry.lint.name(), lowered.entry.key, lowered.entry.measure.?, lowered.now });
     try Report.summary(out, verdict.new.len, diagnostics.len - verdict.new.len, stale.len);
-    const clean = verdict.new.len == 0 and stale.len == 0;
+    try Report.excess(out, diagnostics);
+    const clean = verdict.new.len == 0 and stale.len == 0 and lower.len == 0;
     return if (clean) 0 else 1;
 }
 
