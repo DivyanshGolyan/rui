@@ -217,6 +217,7 @@ pub const Ingress = struct {
                 },
                 error.NeedPartEnd => {
                     const capture = if (self.parts_capture) |*value| value else return error.InvalidMessage;
+                    // The capture names its own refusal of this input (`InputCapture.zig`).
                     if (self.part_image) {
                         capture.endImage(self.part_format orelse return error.InvalidMessage) catch |failure| return partRefusal(failure);
                     } else capture.end() catch |failure| return partRefusal(failure);
@@ -300,6 +301,7 @@ pub fn pollExchange(io: std.Io, fd: std.posix.fd_t, events: i16, deadline: ?i128
         if (remaining <= 0) return error.ExchangeDeadlineExceeded;
         const milliseconds: c_int = @intCast(@min(60_000, @divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
         var descriptors = [_]std.c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+        // Recompute after EINTR rather than retrying the original timeout.
         const result = std.c.poll(&descriptors, descriptors.len, milliseconds);
         switch (std.posix.errno(result)) {
             .SUCCESS => if (result > 0) {
@@ -362,7 +364,9 @@ const PartSink = struct {
     }
 };
 
+/// What this door answers for a fault of its parts capture: the capture owns which of its faults
 /// refuse the caller's own input, and under what name (`InputCapture.fault`). Any other
+/// fault keeps its own name.
 fn partRefusal(err: anyerror) anyerror {
     return switch (@import("InputCapture.zig").fault(err)) {
         .caller => |refused| refused,
@@ -657,6 +661,7 @@ test "sealed capture keeps its file open after the capture's deinit" {
         .retained_scratch = &retained,
         .scratch_budget = .{ .used = &used, .limit = 16 },
     }, 1, "\"abc\"");
+    // captureForTest's deinit ran after seal: custody moved, so the open file and its charge survive.
     try std.testing.expectEqual(@as(u64, 3), try field.file.?.length(io));
     try std.testing.expectEqual(@as(u64, 3), used.load(.acquire));
     try field.removeTemporaryContent(io);

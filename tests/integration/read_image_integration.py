@@ -153,6 +153,8 @@ def prove_case(root, name):
         else:
             wait(lambda: fixture.completed_observation(store, "message", deadline=deadline), "model continuation after tool outcome")
             assert fixture.read_result(store, "message", deadline=deadline) == b"continued"
+        # A background read runs after its Message already completed with the receipt, so only its own
+        # Resolution says the read happened.
         report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
         actions = report["full"]["actions"]
         assert len(actions) == 1, report

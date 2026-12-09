@@ -94,31 +94,44 @@ pub const skill_schema = "{\"type\":\"object\",\"properties\":{\"operation\":{\"
 pub const bash_max_command_bytes: usize = 120 * 1024;
 pub const bash_max_stdin_bytes: usize = bash_max_command_bytes;
 
+/// `imported`: a tool named by history Rui imported (#2081); its calls arrive already resolved and never run.
 pub const Owner = enum {
     rui,
     provider,
     mcp,
     app,
+    /// A call an imported history made under its source's tool. Rui never offers, declares or runs it.
     imported,
 
+    /// Whether a request may offer or declare a record of this owner. The one owner of that rule: `sql.offered`
+    /// reads it, so the Store's offer, declaration and settlement reads cannot disagree.
     pub fn offered(self: Owner) bool {
         return self != .imported;
     }
 };
 
+/// How the Host may repeat an app call after a restart. Only `safe` may be repeated; `unsafe` is reported
+/// as "may have run" and never re-run (design U6, cut-off).
 pub const Replay = enum { unsafe, safe };
 
+/// Policy an app record carries. Only `owner = app` uses it; every other record holds the zero policy,
+/// so no other digest or row changes. All three fields are part of the record digest.
 pub const AppPolicy = struct {
     replay: Replay = .unsafe,
+    /// Restarts a safe call may take before it fails with `restart_limit`. Ignored unless `replay` is safe.
     restart_limit: u8 = default_app_restart_limit,
+    /// Milliseconds an unclaimed call waits from the moment it is ready before it fails.
     wait_ms: u32 = default_app_wait_ms,
 
+    /// The policy as the Store keeps it and the digest hashes it. An unsafe call is never repeated, so
+    /// its restart limit is 0 whatever the declaration said: the digest does not depend on it.
     pub fn canonical(self: AppPolicy) AppPolicy {
         var policy = self;
         if (self.replay == .unsafe) policy.restart_limit = 0;
         return policy;
     }
 
+    /// Whether the bounds the Store's CHECKs enforce hold for this policy.
     pub fn valid(self: AppPolicy) bool {
         return self.restart_limit <= max_app_restart_limit and self.wait_ms >= min_app_wait_ms and self.wait_ms <= max_app_wait_ms;
     }
@@ -133,33 +146,42 @@ pub const max_app_wait_ms: u32 = 3_600_000;
 pub const max_server_bytes = tool_name.max_bytes;
 
 pub const Record = struct {
+    /// The offered name: the model's name for the tool and the key every Session reads.
     name: []const u8,
+    /// The name the owning server listed, read through `remoteName`. Empty means the offered name,
+    /// which is every built-in and every unprefixed MCP tool; only a prefixed MCP tool differs (offered.zig).
     remote_name: []const u8 = "",
     description: []const u8 = "",
     input_schema: []const u8 = "",
     owner: Owner,
     server: []const u8 = "",
+    /// Set only on `owner = app`; the zero policy on every other owner.
     app: AppPolicy = .{},
 
     pub fn runner(self: *const Record) Runner {
         return Runner.of(self);
     }
 
+    /// The one reader of the remote name: the name a server listed, which a tools/call sends.
     pub fn remoteName(self: *const Record) []const u8 {
         return remoteNameOf(self.name, self.remote_name);
     }
 
+    /// The remote name as the Store keeps it: empty when it is the offered name.
     pub fn storedRemoteName(self: *const Record) []const u8 {
         return if (std.mem.eql(u8, self.remoteName(), self.name)) "" else self.remote_name;
     }
 };
 
+/// The rule behind `Record.remoteName`, for a row that holds the offered name and its stored remote name.
 pub fn remoteNameOf(name: []const u8, remote_name: []const u8) []const u8 {
     return if (remote_name.len == 0) name else remote_name;
 }
 
 pub const Text = enum { description, input_schema };
 
+/// What a record offers in place of a text a database team deleted (#2371): no description, and the
+/// least schema a model accepts, or none for a provider tool, which never has one.
 pub fn unavailable(owner: Owner, text: Text) []const u8 {
     return switch (text) {
         .description => "",
@@ -167,6 +189,8 @@ pub fn unavailable(owner: Owner, text: Text) []const u8 {
     };
 }
 
+/// A stored text's digest, or its stand-in's when the text was deleted, so every reader rebuilds the
+/// same identity a record read through `unavailable` has.
 pub fn storedDigest(owner: Owner, text: Text, digest: ?[32]u8) [32]u8 {
     return digest orelse content_string.digest(unavailable(owner, text));
 }
@@ -189,17 +213,22 @@ pub fn recordDigest(member: *const Record) [32]u8 {
 
 pub const RecordIdentity = struct {
     name: []const u8,
+    /// Empty or equal to `name` for every record but a prefixed MCP tool; see `Record.remote_name`.
     remote_name: []const u8,
     owner: Owner,
     server: []const u8,
     description: [32]u8,
     input_schema: [32]u8,
+    /// Non-null exactly for `owner = app`, which joins the identity under its own tag; see `Record.app`.
+    /// Required, so every caller that rebuilds an identity from stored rows states its policy.
     app: ?AppPolicy,
 
     pub fn digest(self: *const RecordIdentity) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hashField(&hash, "rui/tool-record/v1");
         hashField(&hash, self.name);
+        // A remote name joins the identity only when it differs from the offered name, under its own tag,
+        // so every record without one keeps the digest it had before remote names existed.
         if (self.remote_name.len != 0 and !std.mem.eql(u8, self.remote_name, self.name)) {
             hashField(&hash, "rui/tool-record/remote-name");
             hashField(&hash, self.remote_name);
@@ -251,12 +280,18 @@ pub const HostToolSet = struct {
     digests: []const [32]u8,
 
     configured_servers: []const []const u8 = &.{},
+    /// The lane's app records, sorted by name, when the set is a lane's view of the Host set plus its declared app tools
+    /// (`configuration.zig` builds it); empty for the Host's own set.
     apps: []const Record = &.{},
     app_digests: []const [32]u8 = &.{},
 
+    /// `found` is a Host record, `app` a lane's app record; a name the Host set has is never `app`.
     pub const Resolution = union(enum) { found: usize, app: usize, unknown_tool, mcp_server_unavailable };
     pub const max_refusal_message_bytes = 768;
 
+    /// A missing tool's refusal. It records which configured servers had no tools
+    /// instead of borrowing the set, because a later save may free that set;
+    /// `configured_servers` must outlive it (the Host's settings own those names).
     pub const MissingTool = struct {
         name: Bounded(tool_name.max_bytes) = .{},
         empty: std.bit_set.IntegerBitSet(max_servers) = .empty,
@@ -274,6 +309,7 @@ pub const HostToolSet = struct {
         }
     };
 
+    /// At most this many configured servers; host settings caps MCP servers below it.
     pub const max_servers = 16;
 
     pub fn missingTool(self: *const HostToolSet, name: []const u8) MissingTool {
@@ -363,6 +399,8 @@ pub fn validServer(each: *const Record) bool {
     return if (each.owner == .mcp) tool_name.valid(each.server) else each.server.len == 0;
 }
 
+/// Empty or the offered name for a built-in. An MCP tool's remote name is the name its server listed,
+/// valid as a tool name, and its offered name is that name or `<server>__<remote name>`.
 pub fn validRemoteName(each: *const Record) bool {
     if (each.remote_name.len == 0 or std.mem.eql(u8, each.name, each.remote_name)) return true;
     if (each.owner != .mcp or !tool_name.valid(each.remote_name)) return false;
@@ -373,6 +411,7 @@ pub fn validRemoteName(each: *const Record) bool {
         std.mem.endsWith(u8, each.name, each.remote_name);
 }
 
+/// Joins a server name and a listed name into the offered name of a tool whose listed name clashes.
 pub const prefix_separator = "__";
 
 pub const max_host_tool_records = 1024;
@@ -467,6 +506,7 @@ pub const read_image_record: Record = .{
     .input_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096}},\"required\":[\"path\"],\"additionalProperties\":false}",
 };
 
+/// Largest result excerpt allowance used by any supported runner.
 pub const max_result_excerpt_bytes: u32 = 20_000;
 
 pub const Profile = struct { excerpt_bytes: u32, retain: bool };
@@ -482,6 +522,9 @@ pub const Runner = enum {
     timer,
     imported,
 
+    /// A tool Rui does not run itself (an MCP server's or the app's): its arguments must be one JSON object,
+    /// and its call's line is the saved words of the description argument Rui adds to an MCP
+    /// tool's schema, or else its name.
     pub fn takesForeignArguments(self: Runner) bool {
         return switch (self) {
             .mcp, .app => true,
@@ -489,6 +532,8 @@ pub const Runner = enum {
         };
     }
 
+    /// Whether a call to the tool waits for the person's approval when the session asks before acting.
+    /// Core tools never ask, and an imported call already ran, or was lost, in its source.
     pub fn asksFirst(self: Runner) bool {
         return switch (self) {
             .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
@@ -496,14 +541,17 @@ pub const Runner = enum {
         };
     }
 
+    /// The offer comes from the frozen tool set of the model operation.
     pub fn resultProfile(self: Runner, bash_offered: bool) Profile {
         return switch (self) {
             .bash => .{ .excerpt_bytes = max_result_excerpt_bytes, .retain = true },
             .mcp => .{ .excerpt_bytes = 10_000, .retain = bash_offered },
             .read_image, .timer => .{ .excerpt_bytes = 0, .retain = false },
             .github_pr_watch => .{ .excerpt_bytes = 10_000, .retain = true },
-            .core => .{ .excerpt_bytes = 0, .retain = false },
+            .core => .{ .excerpt_bytes = 0, .retain = false }, // Core pagers own their already-shaped windows.
+            // An app result is model-facing text from the app, shaped like an MCP result.
             .app => .{ .excerpt_bytes = 10_000, .retain = bash_offered },
+            // An imported result is the source's own text, saved whole when it was imported.
             .imported => .{ .excerpt_bytes = 10_000, .retain = true },
             .provider => unreachable,
         };
@@ -540,6 +588,7 @@ pub const Runner = enum {
             .timer => "The Host stopped while this timer was running. The timer was not automatically restarted.",
             .mcp => @import("mcp_action_text.zig").indeterminate,
             .app => "The Host stopped while this app call was running. The app may have run it; it was not automatically repeated.",
+            // An imported call's result says what the source recorded, including a call it lost.
             .imported => "The source of this imported history stopped before this call returned. Rui did not run it.",
             .core, .provider => unreachable,
         };
@@ -551,6 +600,9 @@ pub const Runner = enum {
     }
 };
 
+/// The one owner of runner derivation. An owner listed here fixes its runner; any other record takes
+/// the runner of its built-in name, and a name that is not built-in runs as Bash. `Runner.of` and the
+/// SQL in `sql` below both read these tables, so a runner cannot be derived one way in Zig and another in SQL.
 pub const owner_runners = [_]struct { owner: Owner, runner: Runner }{
     .{ .owner = .mcp, .runner = .mcp },
     .{ .owner = .provider, .runner = .provider },
@@ -570,9 +622,14 @@ pub fn builtInRunner(name: []const u8) Runner {
     return default_runner;
 }
 
+/// Built-in names that no longer exist. A tool set saved before a removal may still hold the record, so the Store
+/// never offers, lists or resolves one: a Session keeps its saved set and its next offer is rebuilt without the name.
 pub const retired_names = [_][]const u8{"read_action"};
 
+/// SQL predicates over a tool row's `owner` and `name` expressions, generated from the tables above.
+/// A built-in name derives the runner only on a row whose owner has no owner rule, as `Runner.of` does.
 pub const sql = struct {
+    /// True exactly when the row is a retired built-in ([retired_names]): rui-owned, with one of those names.
     pub fn retired(comptime owner: []const u8, comptime name: []const u8) []const u8 {
         comptime {
             var list: []const u8 = "";
@@ -581,6 +638,7 @@ pub const sql = struct {
         }
     }
 
+    /// True when `owner` is one a request may offer or declare ([Owner.offered]).
     pub fn offered(comptime owner: []const u8) []const u8 {
         comptime {
             @setEvalBranchQuota(200_000);
@@ -593,6 +651,7 @@ pub const sql = struct {
         }
     }
 
+    /// `owner` names an owner with no owner rule, so the row's built-in name decides its runner.
     fn nameRuledOwner(comptime owner: []const u8) []const u8 {
         comptime {
             @setEvalBranchQuota(200_000);
@@ -617,6 +676,7 @@ pub const sql = struct {
         }
     }
 
+    /// True when the row's owner has no owner rule and its name is a built-in whose row derives `runner`.
     pub fn builtInTest(comptime owner: []const u8, comptime name: []const u8, comptime runner: Runner) []const u8 {
         comptime {
             @setEvalBranchQuota(200_000);
@@ -630,6 +690,8 @@ pub const sql = struct {
         }
     }
 
+    /// True exactly when `Runner.of` returns `runner` for the row. Bash, the runner of a name that is not
+    /// built-in, is the complement of every other runner.
     pub fn runnerTest(comptime owner: []const u8, comptime name: []const u8, comptime runner: Runner) []const u8 {
         comptime {
             @setEvalBranchQuota(200_000);
@@ -643,6 +705,7 @@ pub const sql = struct {
         }
     }
 
+    /// True exactly when `Runner.of` returns any runner other than Bash.
     pub fn notDefaultTest(comptime owner: []const u8, comptime name: []const u8) []const u8 {
         comptime {
             @setEvalBranchQuota(200_000);
@@ -655,6 +718,7 @@ pub const sql = struct {
         }
     }
 
+    /// The runner of the row, exactly as `Runner.of`: a CASE with one arm per runner and Bash for the rest.
     pub fn runnerOf(comptime owner: []const u8, comptime name: []const u8) []const u8 {
         comptime {
             @setEvalBranchQuota(200_000);
@@ -668,6 +732,7 @@ pub const sql = struct {
     }
 };
 
+/// The runner of a rui-owned name that is not built-in, and the SQL CASE's fallback.
 pub const default_runner: Runner = .bash;
 
 pub const BuiltInRow = struct { record: *const Record, runner: Runner };
@@ -719,6 +784,7 @@ const built_in_digests = blk: {
     break :blk out;
 };
 
+/// Select a matching snapshot for each record, computing the digest when one is absent or stale.
 pub fn selectDigests(records: []const Record, snapshots: anytype, out: [][32]u8) void {
     std.debug.assert(records.len == out.len);
     for (records, out, 0..) |*each, *digest, index| {
@@ -730,6 +796,8 @@ pub fn selectDigests(records: []const Record, snapshots: anytype, out: [][32]u8)
     }
 }
 
+// A snapshot serves only the exact record it was generated from. A changed record is hashed
+// normally, so an out-of-date snapshot cannot change a tool's persistent identity.
 fn sameRecord(a: *const Record, b: anytype) bool {
     return std.mem.eql(u8, @tagName(a.owner), @tagName(b.owner)) and a.storedRemoteName().len == 0 and
         std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.server, b.server) and
@@ -748,6 +816,7 @@ pub const Offered = struct {
     rui: []const u8 = "",
     mcp: []const u8 = "",
     apps: []const u8 = "",
+    /// Names an imported history's calls used; only an imported Operation's set holds them.
     imported: []const u8 = "",
     historical_digests: []const [32]u8 = &.{},
     withdrawn: []const bool = &.{},
@@ -864,6 +933,7 @@ test "a remote name joins a digest only when it differs from the offered name" {
 fn expectAppPolicyDigests() !void {
     const base: Record = .{ .name = "ask", .owner = .app, .input_schema = "{}", .app = .{} };
     const base_digest = recordDigest(&base);
+    // The default app record's digest is pinned: a change to canonical() or to the app policy tag fails here.
     const default_app_pinned = [32]u8{
         0x2B, 0xA9, 0x41, 0xA8, 0x68, 0x77, 0x99, 0xED, 0x64, 0xC2, 0xA8, 0x0B, 0xD4, 0x9D, 0x0E, 0x0A,
         0x2F, 0xAD, 0x46, 0xC1, 0xAC, 0xAE, 0xED, 0x39, 0x3E, 0x09, 0x13, 0x6D, 0x3F, 0xAE, 0x2C, 0xCD,
@@ -883,6 +953,7 @@ fn expectAppPolicyDigests() !void {
     }
     for (digests, 0..) |first, index| for (digests[index + 1 ..]) |second| try std.testing.expect(!std.mem.eql(u8, &first, &second));
 
+    // Only app records read the policy: a non-app record ignores a stray policy, and its digest is pinned.
     var built_in: Record = .{ .name = "bash", .owner = .rui, .input_schema = "{}" };
     const plain = recordDigest(&built_in);
     built_in.app = .{ .replay = .safe, .restart_limit = 9, .wait_ms = 5_000 };
@@ -893,6 +964,7 @@ fn expectAppPolicyDigests() !void {
     };
     try std.testing.expectEqualSlices(u8, &pinned, &plain);
 
+    // An unsafe call is never repeated, so its digest does not depend on the restart limit it declared.
     const unsafe: Record = .{ .name = "ask", .owner = .app, .input_schema = "{}", .app = .{ .replay = .unsafe, .restart_limit = 0, .wait_ms = default_app_wait_ms } };
     const unsafe_digest = recordDigest(&unsafe);
     for ([_]u8{ 1, default_app_restart_limit, max_app_restart_limit }) |limit| {
@@ -905,6 +977,8 @@ fn expectAppPolicyDigests() !void {
     try std.testing.expect(!(AppPolicy{ .wait_ms = min_app_wait_ms - 1 }).valid());
 }
 
+// SH-160: a name the Host set lacks resolves to the lane's app record, and a name the Host set has resolves to its
+// Host record, even when an app record declares the same name.
 test "SH-160 an app record resolves after the Host set, and a Host record of the same name wins" {
     const policy: AppPolicy = .{ .replay = .unsafe, .restart_limit = 0, .wait_ms = default_app_wait_ms };
     const host_records = [_]Record{.{ .name = "bash", .owner = .rui, .input_schema = "{}" }};
@@ -979,7 +1053,7 @@ test "only core tools and imported calls run without asking first" {
 test "all result profiles fit the shared excerpt maximum" {
     inline for (std.meta.tags(Runner)) |runner| {
         switch (runner) {
-            .provider => {},
+            .provider => {}, // Provider calls do not use the Result route.
             .bash, .mcp, .app, .imported, .read_image, .github_pr_watch, .timer, .core => {
                 for ([_]bool{ false, true }) |offer| {
                     try std.testing.expect(runner.resultProfile(offer).excerpt_bytes <= max_result_excerpt_bytes);
@@ -989,12 +1063,19 @@ test "all result profiles fit the shared excerpt maximum" {
     }
 }
 
+/// The app tools a lane root declares: one JSON array document, validated in this one place.
+/// Every Store and Host path that accepts `appTools` calls `app_tools.parse`; no other path reads the document.
+/// It lives with the records it builds, so the declaration adds no module beside the record owner.
 pub const app_tools = struct {
     const shape = @import("tool_schema.zig");
 
+    /// Declared records per lane root. The Store's round budget for one configure is sized to this.
     pub const max_records = tool_name.max_app_records;
+    /// The largest document `parse` accepts; a larger one is refused by name before it is read.
     pub const max_document_bytes = 64 * 1024;
+    /// Bytes the parse may use for the document copy, the JSON tree and the saved text of one declaration.
     pub const arena_bytes = 512 * 1024;
+    /// A declared set's names joined by commas: the widest text a reader of one declaration takes.
     pub const max_names_bytes = max_records * tool_name.max_bytes + max_records - 1;
 
     pub const Refusal = enum {
@@ -1006,7 +1087,9 @@ pub const app_tools = struct {
         invalid_app_tool_policy,
     };
 
+    /// A declaration that passed every check. Its slices point into the arena `parse` was given.
     pub const Declaration = struct {
+        /// Sorted by name, which `HostToolSet` requires for `find` and `valid`.
         records: []Record,
         digests: [][32]u8,
 
@@ -1019,6 +1102,8 @@ pub const app_tools = struct {
 
     const member_names = [_][]const u8{ "name", "description", "input_schema", "replay", "restart_limit", "wait_ms" };
 
+    /// Validates `bytes` as a declaration. `arena` owns every slice the result points to and must outlive it.
+    /// An arena that runs out is a refusal by size, never a partial declaration.
     pub fn parse(arena: std.mem.Allocator, bytes: []const u8) Parsed {
         if (bytes.len > max_document_bytes) return .{ .refused = .app_tools_too_large };
         return parseInArena(arena, bytes) catch |err| switch (err) {
@@ -1097,10 +1182,13 @@ pub const app_tools = struct {
 
     fn integerOf(comptime Int: type, value: ?std.json.Value, default: Int) ParseError!Int {
         const found = value orelse return default;
+        // Numbers stay as their written text so a schema keeps its exact values; a policy integer is plain digits.
         if (found != .number_string) return error.InvalidAppToolPolicy;
         return std.fmt.parseInt(Int, found.number_string, 10) catch error.InvalidAppToolPolicy;
     }
 
+    // SH-143: an input schema keeps every number exactly as written (integer, decimal and exponent forms), so its text
+    // and record digest never depend on floating-point rounding; policy integers accept only plain digits.
     test "SH-143 app tools keep schema numbers exactly as written" {
         const arena_memory = try std.testing.allocator.alloc(u8, arena_bytes);
         defer std.testing.allocator.free(arena_memory);
@@ -1119,6 +1207,7 @@ pub const app_tools = struct {
             try std.testing.expect(parsed == .declared);
             try std.testing.expectEqualStrings(schema, parsed.declared.records[0].input_schema);
             digest.* = parsed.declared.digests[0];
+            // The same text declared again keeps the same digest, so a repeated declaration deduplicates.
             var again: std.heap.FixedBufferAllocator = .init(arena_memory[arena_bytes / 2 ..]);
             const reparsed = parse(again.allocator(), text);
             try std.testing.expectEqualSlices(u8, digest, &reparsed.declared.digests[0]);
@@ -1133,6 +1222,8 @@ pub const app_tools = struct {
         }
     }
 
+    // SH-143: the declaration validator accepts one well-formed list of records and names the refusal of every other
+    // document, over the whole domain of names, policies, sizes and counts.
     test "SH-143 app tools validate one declaration with named refusals over its domain" {
         const arena_memory = try std.testing.allocator.alloc(u8, arena_bytes);
         defer std.testing.allocator.free(arena_memory);
@@ -1165,6 +1256,7 @@ pub const app_tools = struct {
                 .refused => |refusal| try std.testing.expectEqual(case.want.?, refusal),
             }
         }
+        // The policy keeps its stated safe values; an unsafe call keeps restart_limit 0 (AppPolicy.canonical).
         var fixed: std.heap.FixedBufferAllocator = .init(arena_memory);
         const safe = parse(fixed.allocator(), cases[2].document).declared;
         try std.testing.expectEqual(Replay.safe, safe.records[0].app.replay);
@@ -1174,6 +1266,7 @@ pub const app_tools = struct {
         const unsafe = parse(defaults.allocator(), "[" ++ ok ++ "]").declared;
         try std.testing.expectEqual(Replay.unsafe, unsafe.records[0].app.replay);
         try std.testing.expectEqual(@as(u8, 0), unsafe.records[0].app.canonical().restart_limit);
+        // Size: a document over the cap is refused before it is read, and an arena too small is refused by size.
         const too_long = try std.testing.allocator.alloc(u8, max_document_bytes + 1);
         defer std.testing.allocator.free(too_long);
         @memset(too_long, ' ');
