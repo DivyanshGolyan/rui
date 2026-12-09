@@ -2902,7 +2902,7 @@ test "capped stop row reports the exact excluded identity without changing its p
     try std.testing.expectEqual(@as(?[36]u8, @as([36]u8, @splat('K'))), capture.excluded_key);
 }
 
-test "session_reads stopped collapsed Messages retain their exact ordered identities up to the metadata bound" {
+test "session_reads messages a stop excluded show whole inside its row, with no mark to open" {
     const text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen";
     for ([_]usize{ 3, 15, 16, 17 }) |count| {
         var tail: [18]FakeHost.Tail = undefined;
@@ -2920,18 +2920,10 @@ test "session_reads stopped collapsed Messages retain their exact ordered identi
         try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
         const row = &job.result.rows[0];
         try std.testing.expectEqual(@as(?[36]u8, @as([36]u8, @splat('K'))), row.excluded_key);
-        try std.testing.expectEqual(@min(count, 16), row.collapsed_count);
-        try std.testing.expectEqual(@min(count, 16) + @intFromBool(count > 16), std.mem.count(u8, host.shown, "┄"));
+        try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "┄"));
+        try std.testing.expectEqual(count, std.mem.count(u8, host.shown, "thirteen"));
         try std.testing.expectEqual(@as(u64, count + 1), row.key.position);
-        var document: Viewport.Sized(feed_window.row_capacity, true) = .{};
-        try document.append(host.shown);
-        try document.prepare();
-        try std.testing.expectEqual(@min(count, 16) + @intFromBool(count > 16), document.collapsed(0, document.length).count);
-        if (count > 16) try std.testing.expect(std.mem.endsWith(u8, document.text(), "┄ 1 more summary\n"));
-        for (row.collapsed_targets[0..row.collapsed_count], 1..) |target, position| {
-            try std.testing.expectEqual(@as(u64, position), target.position);
-            try std.testing.expectEqual(View.Collapsed{ .position = position, .ordinal = 0, .content = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } }, target);
-        }
     }
 }
 

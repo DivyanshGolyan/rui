@@ -4395,7 +4395,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
         try std.testing.expectEqual(cause, settled.failure(.final_exit, cause).?);
     try self.presentReadDiagnostic();
     try std.testing.expect(self.reading.diagnostic.owing() == null);
-    try say_text.expect("! Message unavailable. HTTP 503; type: busy; code: host_busy\\x1b\\n", self.notice.pending().?);
+    try say_text.expect("! Tool output unavailable. HTTP 503; type: busy; code: host_busy\\x1b\\n", self.notice.pending().?);
 }
 
 fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
@@ -9906,6 +9906,12 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     const key: feed_window.Key = .{ .position = 1, .ordinal = 1 };
     const window = &held.screen.feed;
     const Step = struct {
+        /// Enter on the tool row, with the keys in the feed (Shift+Tab from the chat box puts them there).
+        fn enter(frontend: *HeldFrontend, row_key: feed_window.Key) !void {
+            if (frontend.self.app_hooks.root.input().mainField() != .feed) try frontend.keys("\x1b[Z");
+            frontend.self.app_content.select(.{ .key = row_key });
+            try frontend.keys("\r");
+        }
         fn open(frontend: *Self, server: *std.Io.net.Server, page: []const u8, tool_extra: ?[]const u8, text_extra: []const u8) !void {
             _ = try frontend.update(.allow_margin);
             try FakeHost.respond(server, "/v1/activity-page", "application/json", "", page);
@@ -9935,8 +9941,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     try appClick(self, &ctx, .{ .key = key, .offset = 0 });
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
     self.dropOpenRequest();
-    self.app_content.select(.{ .key = key });
-    _ = self.feedKey(.toggle);
+    try Step.enter(held, key);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
     try std.testing.expect(!window.tools.isOpen(key));
     const resident = try std.testing.allocator.dupe(u8, window.text(key).bytes);
@@ -9946,8 +9951,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = &corrupt });
     try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expectEqualStrings(resident, window.text(key).bytes);
-    self.app_content.select(.{ .key = key });
-    _ = self.feedKey(.toggle);
+    try Step.enter(held, key);
     try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = saved });
     try std.testing.expect(window.tools.isOpen(key));
     try std.testing.expect(window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
@@ -9962,14 +9966,12 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     self.reading.opening.owed = true;
     try Step.open(self, &listener, opening.buffered(), saved_extra, answer_extra);
     try std.testing.expectEqualStrings(opened, try held.shown());
-    self.app_content.select(.{ .key = key });
-    _ = self.feedKey(.toggle);
+    try Step.enter(held, key);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = false } }, self.asks.queued.ready.target);
     try Step.toggle(self, &listener, row.buffered(), null);
     try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expectEqualStrings(closed, try held.shown());
-    self.app_content.select(.{ .key = key });
-    _ = self.feedKey(.toggle);
+    try Step.enter(held, key);
     _ = try self.update(.allow_margin);
     try self.beginMessage(.{ .message = self.input.submitText("sent while the row was read") });
     _ = self.submission.send(.cancel) catch unreachable;
@@ -9985,8 +9987,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     try std.testing.expect(!window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     var position: u64 = 100;
     while (!window.tools.openFull()) : (position += 1) window.tools.setOpen(.{ .position = position }, true);
-    self.app_content.select(.{ .key = key });
-    _ = self.feedKey(.toggle);
+    try Step.enter(held, key);
     try std.testing.expect(self.asks.queued == .none);
     try std.testing.expect(!window.tools.isOpen(key));
 }
