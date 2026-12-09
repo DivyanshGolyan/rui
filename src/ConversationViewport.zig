@@ -174,6 +174,136 @@ const Link = enum {
     }
 };
 
+/// What an SGR escape does beyond the style it leaves: a sent message's first or last byte, or its tile band.
+const CodeEffect = enum { none, user_start, user_end, tiles };
+
+/// The one table of Rui's display escapes: how escape `code` changes `style`.
+fn applyCode(style: *RetainedStyle, code: []const u8) CodeEffect {
+    const eql = std.mem.eql;
+    if (eql(u8, code, TerminalText.user_message_on)) {
+        style.* |= user_message_bit;
+        return .user_start;
+    }
+    if (eql(u8, code, TerminalText.user_message_resume)) {
+        style.* |= user_message_bit;
+        return .none;
+    }
+    if (eql(u8, code, TerminalText.user_message_off)) {
+        style.* &= ~user_message_bit;
+        return .user_end;
+    }
+    if (eql(u8, code, TerminalText.tiles_on)) return .tiles;
+    style.* = if (eql(u8, code, TerminalText.leader_on))
+        style.* | leader_bit
+    else if (eql(u8, code, TerminalText.quoted_leader_on))
+        style.* | leader_bit | quoted_bit
+    else if (eql(u8, code, TerminalText.leader_off))
+        style.* & ~(leader_bit | quoted_bit)
+    else if (eql(u8, code, TerminalText.full_width_on))
+        style.* | full_width_bit
+    else if (eql(u8, code, TerminalText.full_width_off))
+        style.* & ~full_width_bit
+    else if (eql(u8, code, TerminalText.body_on))
+        style.* | body_bit
+    else if (eql(u8, code, TerminalText.body_off))
+        style.* & ~(body_bit | full_width_bit)
+    else if (eql(u8, code, "\x1b[0m"))
+        style.* & (body_bit | user_message_bit | full_width_bit)
+    else if (eql(u8, code, "\x1b[1m"))
+        style.* | 1
+    else if (eql(u8, code, "\x1b[3m"))
+        style.* | 2
+    else if (eql(u8, code, "\x1b[4m"))
+        style.* | 4
+    else if (eql(u8, code, "\x1b[2m"))
+        style.* | user_bit
+    else if (eql(u8, code, "\x1b[2;8m"))
+        style.* | user_bit | summary_bit
+    else if (eql(u8, code, "\x1b[8m"))
+        (style.* & ~user_bit) | summary_bit
+    else if (eql(u8, code, "\x1b[39m"))
+        style.* & ~foreground_mask
+    else
+        (style.* & ~foreground_mask) | (@as(RetainedStyle, colourIndex(code)) << 3);
+    return .none;
+}
+
+fn colourIndex(code: []const u8) u8 {
+    for (colour_codes, 1..) |known, index| if (std.mem.eql(u8, code, known)) return @intCast(index);
+    unreachable;
+}
+
+/// Foreground escapes by colour index, from 1: attention, quiet, failure, user, code.
+const colour_codes = [_][]const u8{ "\x1b[33m", "\x1b[90m", "\x1b[91m", "\x1b[94m", "\x1b[40m" };
+
+/// The styles an escape stream leaves open, so a text cut from it can start again looking the same.
+/// A sent message resumes without its top edge: the cut falls inside it.
+pub const Resume = struct {
+    style: RetainedStyle = 0,
+    control: [8]u8 = undefined,
+    control_length: usize = 0,
+    link: Link = .none,
+    address_empty: bool = true,
+
+    /// The longest `escapes` result.
+    pub const escapes_capacity = 64;
+
+    pub fn feed(self: *Resume, bytes: []const u8) void {
+        for (bytes) |byte| {
+            if (self.control_length == 0 and byte != 0x1b) {
+                if (self.link == .address) self.address_empty = false;
+                continue;
+            }
+            if (self.control_length == self.control.len) {
+                self.control_length = 0;
+                continue;
+            }
+            self.control[self.control_length] = byte;
+            self.control_length += 1;
+            const code = self.control[0..self.control_length];
+            if (byte == 'm') {
+                _ = applyCode(&self.style, code);
+            } else if (std.mem.eql(u8, code, TerminalText.link_open)) {
+                self.link = self.link.next(.open);
+                self.address_empty = true;
+            } else if (std.mem.eql(u8, code, TerminalText.link_end)) {
+                self.link = self.link.next(.{ .close = .{ .empty = self.address_empty } });
+            } else continue;
+            self.control_length = 0;
+        }
+    }
+
+    /// Whether the stream may be cut here: outside an escape and outside a link.
+    pub fn atBoundary(self: *const Resume) bool {
+        return self.control_length == 0 and self.link == .none;
+    }
+
+    /// The escapes that open this style again on a fresh text.
+    pub fn escapes(self: *const Resume, buffer: *[escapes_capacity]u8) []const u8 {
+        var out: std.Io.Writer = .fixed(buffer);
+        const style = self.style;
+        const flags = [_]struct { bit: RetainedStyle, code: []const u8 }{
+            .{ .bit = body_bit, .code = TerminalText.body_on },
+            .{ .bit = full_width_bit, .code = TerminalText.full_width_on },
+            .{ .bit = user_message_bit, .code = TerminalText.user_message_resume },
+            .{ .bit = 1, .code = "\x1b[1m" },
+            .{ .bit = 2, .code = "\x1b[3m" },
+            .{ .bit = 4, .code = "\x1b[4m" },
+        };
+        for (flags) |flag| if (style & flag.bit != 0) out.writeAll(flag.code) catch unreachable;
+        if (style & leader_bit != 0) out.writeAll(if (style & quoted_bit != 0) TerminalText.quoted_leader_on else TerminalText.leader_on) catch unreachable;
+        out.writeAll(switch (style & (user_bit | summary_bit)) {
+            0 => "",
+            user_bit => "\x1b[2m",
+            summary_bit => "\x1b[8m",
+            else => "\x1b[2;8m",
+        }) catch unreachable;
+        const index = foregroundIndex(style);
+        if (index != 0) out.writeAll(colour_codes[index - 1]) catch unreachable;
+        return out.buffered();
+    }
+};
+
 pub fn Sized(comptime limit: usize, comptime styled: bool) type {
     return struct {
         const Self = @This();
@@ -241,26 +371,15 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     self.control[self.control_length] = byte;
                     self.control_length += 1;
                     if (byte == 'm') {
-                        const code = self.control[0..self.control_length];
-                        if (std.mem.eql(u8, code, TerminalText.user_message_on)) {
-                            self.style |= user_message_bit;
-                            self.user_start_pending = true;
-                        } else if (std.mem.eql(u8, code, TerminalText.user_message_off)) {
-                            if (self.length != 0 and !self.user_start_pending and self.styles[self.length - 1] & user_message_bit != 0) self.styles[self.length - 1] |= user_end_bit;
-                            self.style &= ~user_message_bit;
-                            self.user_start_pending = false;
-                            self.tiles_pending = false;
-                        } else if (std.mem.eql(u8, code, TerminalText.tiles_on)) {
-                            self.tiles_pending = true;
-                        } else if (std.mem.eql(u8, code, TerminalText.leader_on)) {
-                            self.style |= leader_bit;
-                        } else if (std.mem.eql(u8, code, TerminalText.quoted_leader_on)) {
-                            self.style |= leader_bit | quoted_bit;
-                        } else if (std.mem.eql(u8, code, TerminalText.leader_off)) {
-                            self.style &= ~(leader_bit | quoted_bit);
-                        } else if (std.mem.eql(u8, code, TerminalText.full_width_on)) self.style |= full_width_bit else if (std.mem.eql(u8, code, TerminalText.full_width_off)) self.style &= ~full_width_bit else if (std.mem.eql(u8, code, TerminalText.body_on)) self.style |= body_bit else if (std.mem.eql(u8, code, TerminalText.body_off)) self.style &= ~(body_bit | full_width_bit) else if (std.mem.eql(u8, code, "\x1b[0m")) self.style &= body_bit | user_message_bit | full_width_bit else if (std.mem.eql(u8, code, "\x1b[1m")) self.style |= 1 else if (std.mem.eql(u8, code, "\x1b[3m")) self.style |= 2 else if (std.mem.eql(u8, code, "\x1b[4m")) self.style |= 4 else if (std.mem.eql(u8, code, "\x1b[2m")) self.style |= user_bit else if (std.mem.eql(u8, code, "\x1b[2;8m")) self.style |= user_bit | summary_bit else if (std.mem.eql(u8, code, "\x1b[8m")) self.style = (self.style & ~user_bit) | summary_bit else if (std.mem.eql(u8, code, "\x1b[39m")) self.style &= ~foreground_mask else {
-                            const colour_index: u8 = if (std.mem.eql(u8, code, "\x1b[33m")) 1 else if (std.mem.eql(u8, code, "\x1b[90m")) 2 else if (std.mem.eql(u8, code, "\x1b[91m")) 3 else if (std.mem.eql(u8, code, "\x1b[94m")) 4 else if (std.mem.eql(u8, code, "\x1b[40m")) code_index else unreachable;
-                            self.style = (self.style & ~foreground_mask) | (@as(RetainedStyle, colour_index) << 3);
+                        switch (applyCode(&self.style, self.control[0..self.control_length])) {
+                            .none => {},
+                            .user_start => self.user_start_pending = true,
+                            .user_end => {
+                                if (self.length != 0 and !self.user_start_pending and self.styles[self.length - 1] & user_message_bit != 0) self.styles[self.length - 1] |= user_end_bit;
+                                self.user_start_pending = false;
+                                self.tiles_pending = false;
+                            },
+                            .tiles => self.tiles_pending = true,
                         }
                         self.control_length = 0;
                     } else if (std.mem.eql(u8, self.control[0..self.control_length], TerminalText.link_open)) {
@@ -1231,6 +1350,32 @@ fn lead(comptime glyph: []const u8) []const u8 {
 
 fn lead_quoted(comptime glyph: []const u8) []const u8 {
     return TerminalText.quoted_leader_on ++ glyph ++ TerminalText.leader_off;
+}
+
+test "a text cut at any line end and resumed with Resume's escapes styles its rest as the whole text does" {
+    const T = TerminalText;
+    const stream = T.user_message_on ++ T.body_on ++ "sent \x1b[1mbold\nstill bold\x1b[0m plain\n" ++ T.body_off ++ T.user_message_off ++
+        T.body_on ++ T.leader_on ++ "\x1b[33mlead\nnext\x1b[39m\n" ++ T.leader_off ++ T.quoted_leader_on ++ "\x1b[2mquiet\n\x1b[8mnote\n" ++
+        T.link_open ++ "https://x" ++ T.link_end ++ "link" ++ T.link_close ++ "\n" ++ T.full_width_on ++ "\x1b[40mcode\n\x1b[3m\x1b[4mlast\n";
+    var whole: Sized(1024, true) = .{};
+    try whole.append(stream);
+    var tracker: Resume = .{};
+    var cuts: usize = 0;
+    for (stream, 0..) |byte, at| {
+        tracker.feed(stream[at .. at + 1]);
+        if (byte != '\n' or !tracker.atBoundary()) continue;
+        var buffer: [Resume.escapes_capacity]u8 = undefined;
+        var cut: Sized(1024, true) = .{};
+        try cut.append(tracker.escapes(&buffer));
+        try cut.append(stream[at + 1 ..]);
+        cuts += 1;
+        const rest = cut.text();
+        const tail = whole.text()[whole.text().len - rest.len ..];
+        try std.testing.expectEqualStrings(tail, rest);
+        for (cut.styles[0..rest.len], whole.styles[whole.text().len - rest.len ..][0..rest.len]) |got, want|
+            try std.testing.expectEqual(want & ~user_start_bit, got);
+    }
+    try std.testing.expectEqual(9, cuts);
 }
 
 test "an Action's wrapped description, command and stdin rows carry a wrap mark, so none passes for a field or a new line" {

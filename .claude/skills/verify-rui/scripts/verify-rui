@@ -474,6 +474,8 @@ def fixture_summary(text, n, tool_count, answers="echo"):
         return "Sent the fixture reply."
     if answers == "realistic" and "long tool output" in text:
         return "Printed thirty-two numbered lines."
+    if answers == "realistic" and "huge tool output" in text:
+        return "Printed three thousand numbered lines."
     if answers == "realistic":
         return "The project has a README and an empty `src` folder. Two of the three commands failed: `exit 127` (command not found) and the usage check, which printed `unknown option --help`."
     return f"Fixture tool summary {n}: {tool_count} tool results for {json.dumps(text)}."
@@ -593,6 +595,9 @@ def fixture_main(args):
                     bash(f"c{n}a", "ls", "List project files"),
                     bash(f"c{n}b", "exit 127", "Fail with exit 127"),
                     bash(f"c{n}c", "printf 'usage: example\\nunknown option --help\\n' >&2; exit 1", "Fail with an excerpt")])
+            elif user_text and "huge tool output" in user_text:
+                kind = "huge-tool-output"
+                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "seq -f 'output line %04g' 1 3000", "Print three thousand lines")])
             elif user_text and "long tool output" in user_text:
                 kind = "long-tool-output"
                 command = "printf 'output line %02d\\n' " + " ".join(str(n) for n in range(1, 33))
