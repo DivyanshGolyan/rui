@@ -68,15 +68,17 @@ jobs:
         env:
           # Creating the release creates its tag at the qualified SHA. When main has since merged a workflow
           # change, GitHub counts that new tag as a workflow edit and refuses github.token (HTTP 403 "Resource
-          # not accessible by integration"), so publication uses STATEMENT_TABLE_TOKEN, which holds Workflows write.
-          GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
+          # not accessible by integration"), so the publish call alone uses RELEASE_TOKEN (STATEMENT_TABLE_TOKEN,
+          # which holds Workflows write). Everything else here keeps github.token.
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
           ARTIFACT_RUN: ${{ inputs.artifact-run || github.run_id }}
           VERSION: ${{ inputs.version }}
           SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error::STATEMENT_TABLE_TOKEN is missing; see the comment on this step's GH_TOKEN" >&2
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "::error::STATEMENT_TABLE_TOKEN is missing; see the comment on this step's RELEASE_TOKEN" >&2
             exit 1
           fi
           for delay in 10 30 ''; do
@@ -125,7 +127,7 @@ jobs:
               printf '### Host memory\n\nNot measured: the qualification tier uploaded no table for this release; its log in the promotion run says why.\n'
             fi
           } > notes.md
-          python3 -B tests/ci/release.py publish "$VERSION" "$SHA" dist notes.md
+          GH_TOKEN="$RELEASE_TOKEN" python3 -B tests/ci/release.py publish "$VERSION" "$SHA" dist notes.md
   npm_publish:
     # Publishes the npm tarballs after the GitHub release; scripts/publish.mjs reads their manifests
     # and orders dependencies first. npm trusted publishing (OIDC) authenticates it: each package
