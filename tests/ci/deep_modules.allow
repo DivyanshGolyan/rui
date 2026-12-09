@@ -266,7 +266,6 @@ shell-decision store/domain/model_settlement.collectCalls
 shell-decision store/domain/model_settlement.collectItems
 shell-decision store/domain/model_settlement.streamBag
 shell-decision store/domain/reads.activityPage
-shell-decision store/domain/session_report_read.readCurrent
 shell-decision store/engine/Mysql.bind
 shell-decision store/engine/Mysql.control
 shell-decision store/engine/Mysql.sendPass
