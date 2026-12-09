@@ -457,7 +457,7 @@ class FramesTest(unittest.TestCase):
         state = {entry["name"]: entry for entry in scenario["states"]}["chat-tool-image"]
         self.assertEqual(state["cast"][0]["image"], "design/checkout.png")
         self.assertEqual(state["cast"][0]["mode"], "bypass")
-        self.assertIn({"mouse": {"at": "Read an image", "do": "click"}}, state["steps"])
+        self.assertIn({"mouse": {"at": "✓ Read an image", "do": "click"}}, state["steps"])
         for image, message in (("/etc/checkout.png", "relative"), ("design/../../checkout.png", "relative")):
             data = self.scenario()
             data["states"][1]["cast"][0]["image"] = image
@@ -1614,7 +1614,7 @@ while True:
             with self.subTest(state=name):
                 self.assertIn(name, states)
                 state = states[name]
-                clicked = "Print thirty-two lines" if name == "tool-open-long" else "Fail with an excerpt"
+                clicked = "✓ Print thirty-two lines" if name == "tool-open-long" else "› × Fail with an excerpt"
                 self.assertIn({"mouse": {"at": clicked, "do": "click"}}, state["steps"])
                 self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
                 if name != "tool-open-long":
@@ -1631,7 +1631,7 @@ while True:
         self.assertEqual(states["tool-open-nocolor"]["env"], {"NO_COLOR": "1"})
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
-        self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
+        self.assertIn({"mouse": {"at": "› ✓ List project files", "do": "click"}}, states["tool-open-two"]["steps"])
         self.assertIn("▸ Output", states["tool-open-long"]["expect"])
         self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
@@ -1696,16 +1696,16 @@ while True:
         self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
         self.assertEqual(state["steps"][:14], [
             {"wait": "The project has a README"},
-            {"mouse": {"at": "3 steps", "do": "click"}},
+            {"mouse": {"at": "✓ 3 steps", "do": "click"}},
             {"wait": "✓ List project files"},
-            {"mouse": {"at": "Fail with an excerpt", "do": "click"}},
+            {"mouse": {"at": "› × Fail with an excerpt", "do": "click"}},
             {"wait": "  usage: example"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"]},
             {"wait": "  unknown option --help"},
             {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
-            {"mouse": {"at": "List project files", "do": "click"}},
+            {"mouse": {"at": "› ✓ List project files", "do": "click"}},
             {"wait": "  README.md"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},
