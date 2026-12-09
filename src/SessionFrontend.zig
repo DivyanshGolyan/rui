@@ -3617,6 +3617,18 @@ fn expand(self: *Self) !?[session_id.bytes]u8 {
     return null;
 }
 
+/// A revealed row is the feed's selected item, opened in place when it opens there: a tool row or a long sent message.
+fn landOn(self: *Self, key: feed_window.Key) void {
+    self.app_content.select(.{ .key = key });
+    const item = self.screen.feed.itemAct(key) orelse return;
+    if (item.open) return;
+    switch (item.act) {
+        .group => {},
+        .tool => |tool| self.toggleTool(tool),
+        .message => |target| if (target.row) self.openCollapsed(target),
+    }
+}
+
 /// A key on the feed's items: move to the item or tool part before or after the one the keys are on (the newest item
 /// when none is), or open or close that item or part in place.
 fn feedKey(self: *Self, key: session_keys.FeedKey) void {
@@ -3970,7 +3982,10 @@ fn settleReader(self: *Self) !void {
         .reveal => |reveal| {
             if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
             if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
-                if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else _ = try self.showStaged();
+                if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else {
+                    _ = try self.showStaged();
+                    if (self.job.result.landed) |key| self.landOn(key);
+                }
             }
             if (reveal.unavailable) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
         },
@@ -4022,7 +4037,7 @@ fn showStaged(self: *Self) !?Attached {
     const window = &self.screen.feed;
     const result = &self.job.result;
     const rows = result.shownRows();
-    const landing = try FeedPolicy.land(read, page, self.job.request.reveal, .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional(), .high_continues = window.highContinues() }, rows);
+    const landing = try FeedPolicy.land(read, page, self.job.result.landed orelse self.job.request.reveal, .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional(), .high_continues = window.highContinues() }, rows);
     if (landing == .stale) return null;
     if (read == .scan) self.unseen.update(.{ .scanned = .{ .rows = result.new_rows, .following = self.screen.anchor.following() } });
     const stage = switch (landing) {
@@ -4198,6 +4213,36 @@ test "Activity reveal pins the exact row and preserves the draft" {
     self.revealActivity(.{ .position = 10 });
     try self.scroll(false, 1);
     try std.testing.expect(self.asks.reveal == .none);
+}
+
+test "Activity reveal of a call lands on its tool row: pinned, selected and opened in place" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const page = try held.tmp.dir.createFile(std.testing.io, "call-reveal-page", .{ .read = true });
+    defer page.close(std.testing.io);
+    self.files.inspection = page;
+    try seedFeed(held.screen, "old");
+    const heading = tool_fold.heading_marker ++ "✓ List files\n";
+    try page.writePositionalAll(std.testing.io, "before\n" ++ heading, 0);
+    const call: feed_window.Key = .{ .position = 20 };
+    const result: feed_window.Key = .{ .position = 21, .ordinal = 1 };
+    self.job = .{ .request = .{ .reveal = call, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.request.feed_read = .fill_below;
+    self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = 7, .tight = false, .provisional = false };
+    self.job.result.rows[1] = .{ .key = result, .offset = 7, .length = heading.len, .tight = false, .provisional = false };
+    self.job.result.row_count = 2;
+    self.job.result.low = .{ .position = 10 };
+    self.job.result.high = result;
+    self.job.result.landed = result;
+    _ = try self.showStaged();
+    try std.testing.expectEqualDeep(feed_window.Feed.Anchor{ .at = .{ .key = result } }, held.screen.anchor.anchor);
+    self.landOn(result);
+    try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = result }, self.app_content.selectedSpot().?);
+    // The open waits for the tool's read; until then the ask is queued.
+    const asked = self.asks.queued.ready.target.tool;
+    try std.testing.expectEqual(result, asked.key);
+    try std.testing.expect(asked.open);
 }
 
 test "Activity reveal retains the exact folded row while surrounding rows exceed the window" {

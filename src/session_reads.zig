@@ -327,13 +327,33 @@ pub fn readTitleHint(raw: *anyopaque, task: *Task) !void {
     };
 }
 
-/// Resolve the target through public Activity before replacing any visible rows.
+/// Resolve the target through public Activity before replacing any visible rows. A target the feed shows as a row
+/// lands there; a call lands on the tool row of its result; anything else opens its exact content on its own page.
 pub fn reveal(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const requests = task.requests();
     const key = job.request.reveal.?;
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
+    const landing = try landAt(job, task, reads, key);
+    const row = switch (landing) {
+        .landed => return,
+        .call => try resultOf(reads, key),
+        .page => null,
+    };
+    if (row) |result| if (try landAt(job, task, reads, result) == .landed) return;
+    // Calls, queued admissions and non-rendered rows have their own exact public content.
+    try job.env.files.scratch.setLength(task.io, 0);
+    var staging: ContentStaging = .{ .io = task.io, .file = job.env.files.scratch };
+    if (try reads.readActivityContent(key.position, key.ordinal, null, &staging)) |failure| return reads.failRead(failure);
+    try writeMessagePage(task.io, job.env.files.scratch, staging.offset, staging.newlines + @intFromBool(staging.last != '\n'), staging.last, key, job.env.store, job.env.session, job.env.files.inspection);
+    job.result.reveal_detail = true;
+}
+
+const Landing = enum { landed, call, page };
+
+/// Reads the feed page that holds `key` when the feed shows it as a row.
+fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !Landing {
     const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
@@ -345,23 +365,33 @@ pub fn reveal(raw: *anyopaque, task: *Task) !void {
     };
     if (exact.facts.count != 1 or exact.facts.items[0].position != key.position or exact.facts.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
     const item = exact.facts.items[0];
+    if (item.value == .call) return .call;
     const conversational = activity_read.roleOf(std.meta.activeTag(item.value)) == .conversation and !(item.value == .admission and item.value.admission.state == .queued);
-    if (conversational) {
-        const start: ?Key = if (!previous.facts.more) null else blk: {
-            const first = previous.facts.items[previous.facts.count - 1];
-            break :blk .{ .position = first.position, .ordinal = first.ordinal };
-        };
-        const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
-        job.request.feed_page = plan;
-        try scanAt(job, task, reads, plan);
-        for (job.result.shownRows()) |row| if (row.key.order(key) == .eq) return;
+    if (!conversational) return .page;
+    const start: ?Key = if (!previous.facts.more) null else blk: {
+        const first = previous.facts.items[previous.facts.count - 1];
+        break :blk .{ .position = first.position, .ordinal = first.ordinal };
+    };
+    const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
+    job.request.feed_page = plan;
+    try scanAt(job, task, reads, plan);
+    for (job.result.shownRows()) |row| if (row.key.order(key) == .eq) {
+        job.result.landed = key;
+        return .landed;
+    };
+    return .page;
+}
+
+/// The tool result that answers call `call`, when it follows within one page.
+fn resultOf(reads: client.SessionReads, call: Key) !?Key {
+    const after = switch (try reads.activityPage(.{ .position = call.position, .ordinal = call.ordinal, .kinds = .initMany(&.{.tool_result}) })) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
+    };
+    for (after.facts.items[0..after.facts.count]) |item| {
+        if (item.value == .tool_result and item.value.tool_result.call == call.position) return .{ .position = item.position, .ordinal = item.ordinal };
     }
-    // Calls, queued admissions and non-rendered rows have their own exact public content.
-    try job.env.files.scratch.setLength(task.io, 0);
-    var staging: ContentStaging = .{ .io = task.io, .file = job.env.files.scratch };
-    if (try reads.readActivityContent(key.position, key.ordinal, null, &staging)) |failure| return reads.failRead(failure);
-    try writeMessagePage(task.io, job.env.files.scratch, staging.offset, staging.newlines + @intFromBool(staging.last != '\n'), staging.last, key, job.env.store, job.env.session, job.env.files.inspection);
-    job.result.reveal_detail = true;
+    return null;
 }
 
 const ContentStaging = struct {
@@ -1491,7 +1521,8 @@ const FakeHost = struct {
     fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
         var facts: protocol.ActivityFacts = .{ .end = end, .direction = direction };
         var next: ?Row = if (ordinal) |at|
-            (if (direction == .backward and at > 0) .{ .position = position } else step(.{ .position = position, .ordinal = at }, end, direction))
+            // A backward page holds the row at `position` only when its ordinal is before the cursor's.
+            (if (direction == .backward and at > 0 and position <= end and self.item(.{ .position = position }, end).ordinal < at) .{ .position = position } else step(.{ .position = position, .ordinal = at }, end, direction))
         else switch (direction) {
             .forward => step(.{ .position = position }, end, direction),
             .backward => if (position != 0) step(.{ .position = position }, end, direction) else if (end >= 1) .{ .position = end } else null,
@@ -2873,7 +2904,9 @@ test "Activity reveal opens exact call and queued admission content" {
             var task: Task = .{ .io = io };
             try reveal(&job, &task);
             try std.testing.expect(job.result.reveal_detail);
-            try std.testing.expectEqual(@as(usize, 2), host.pages);
+            try std.testing.expect(job.result.landed == null);
+            // A call also looks one page on for the result that answers it.
+            try std.testing.expectEqual(@as(usize, if (host.tail[0].value == .call) 3 else 2), host.pages);
             try std.testing.expectEqual(@as(usize, 1), host.contents);
             var shown: [1024]u8 = undefined;
             const page = shown[0..try display.readPositionalAll(io, &shown, 0)];
@@ -2888,6 +2921,35 @@ test "Activity reveal opens exact call and queued admission content" {
         var action: Action = .{};
         try host.withHost(&action);
     }
+}
+
+test "Activity reveal of a call lands on the tool row of the result that answers it" {
+    const Action = struct {
+        pub fn run(_: *@This(), _: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
+            const io = std.testing.io;
+            const scratch = try dir.createFile(io, "reveal-scratch", .{ .read = true });
+            defer scratch.close(io);
+            const display = try dir.createFile(io, "display", .{ .read = true });
+            defer display.close(io);
+            var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .files = .{ .scratch = scratch, .action = display, .inspection = display, .details = display, .actions = .{ display, display }, .parts = display } }, .request = .{ .reveal = .{ .position = 1 } } };
+            var task: Task = .{ .io = io };
+            try reveal(&job, &task);
+            try std.testing.expect(!job.result.reveal_detail);
+            const landed = job.result.landed.?;
+            try std.testing.expectEqual(@as(u64, 2), landed.position);
+            var shown = false;
+            for (job.result.shownRows()) |row| shown = shown or row.key.order(landed) == .eq;
+            try std.testing.expect(shown);
+        }
+    };
+    const line = try protocol.ToolLine.plain("List files");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .call = .{ .position = 1, .operation = 1, .turn = 1, .call_ordinal = 0, .action = 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = FakeHost.content() } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 2 }, .call = 1, .input = .unavailable } } },
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
+    var action: Action = .{};
+    try host.withHost(&action);
 }
 
 test "session_reads row caps never split UTF-8 scalars or presentation controls" {

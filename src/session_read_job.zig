@@ -146,6 +146,8 @@ pub const Job = struct {
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
         reveal_detail: bool = false,
+        /// The feed row a reveal landed on: the target itself, or the tool row that answers a call.
+        landed: ?Key = null,
         command_stderr_restored: bool = false,
         configure: @import("configure_outcome.zig").Completion = .{},
         configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Resolved = undefined,
