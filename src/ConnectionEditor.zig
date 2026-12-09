@@ -356,7 +356,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     const subtitle: ?[]const u8 = if (self.form.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
         failure.message.slice()
-    else if (removing) @as(?[]const u8, "Chats stay readable. This route stops serving after the saved change is applied.") else switch (self.form.check) {
+    else if (removing) @as(?[]const u8, "Chats stay readable. The Host restarts to stop serving it.") else switch (self.form.check) {
         .idle => try self.requestPreview(ctx),
         .pending => "Testing connection…",
         .finished => |message| message,
