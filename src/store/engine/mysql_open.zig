@@ -34,11 +34,7 @@ const FactsRow = struct {
     connection_id: u64,
 };
 
-const session_settings = blk: {
-    var all: []const u8 = "";
-    for (schema.mysql_session) |sql| all = all ++ sql ++ ";";
-    break :blk all;
-};
+const session_settings = schema.mysql_session ++ ";";
 
 pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []const u8) !State {
     errdefer closeOwned(conn);
@@ -46,7 +42,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     // GET_LOCK accepts at most 64 characters; do not truncate and collide.
     if (options.database.len == 0 or options.database.len > 64) return error.WrongStoreIdentity;
     if (selector.len > store_path.max_bytes or !std.unicode.utf8ValidateSlice(selector)) return error.WrongStoreIdentity;
-    conn.useSettings(session_settings, schema.mysql_session.len);
+    conn.useSettings(session_settings);
     const w = conn.batch();
     try w.writeAll(facts_sql ++ ";SELECT GET_LOCK(");
     try text(w, options.database);
@@ -155,7 +151,7 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
         releaseLock(conn);
         conn.disconnect();
     }
-    conn.useSettings(session_settings, schema.mysql_session.len);
+    conn.useSettings(session_settings);
     var w = conn.batch();
     try w.writeAll(facts_sql ++ ";SELECT IS_USED_LOCK(");
     try text(w, database);
