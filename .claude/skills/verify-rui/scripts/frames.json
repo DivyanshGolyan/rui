@@ -5572,7 +5572,7 @@
     },
     {
       "name": "settings-connections",
-      "note": "Settings Connections reference: each served connection, its sign-in and usage rows; the fixture's endpoint route has no readable usage so it reads no usage limits to show",
+      "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
       "open": "overview",
       "steps": [
         {
@@ -5612,12 +5612,12 @@
           ]
         },
         {
-          "wait": "no usage limits to show"
+          "wait": "Restart Host"
         }
       ],
       "expect": [
         "codex",
-        "no usage limits to show"
+        "Restart Host"
       ],
       "absent": [
         "Browsing",
@@ -5635,7 +5635,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage limits to show"},
+        {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Add custom endpoint"}
@@ -5653,7 +5653,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage limits to show"},
+        {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Add custom endpoint"},
@@ -5672,7 +5672,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage limits to show"},
+        {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Add custom endpoint"},
@@ -5695,7 +5695,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage limits to show"},
+        {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
@@ -5715,7 +5715,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage limits to show"},
+        {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
@@ -5743,7 +5743,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage limits to show"},
+        {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
@@ -5811,7 +5811,7 @@
           ]
         },
         {
-          "wait": "no usage limits to show"
+          "wait": "Restart Host"
         },
         {"keys": ["Enter"]},
         {
@@ -5876,7 +5876,7 @@
           ]
         },
         {
-          "wait": "no usage limits to show"
+          "wait": "Restart Host"
         },
         {
           "wait": "Restart Host"

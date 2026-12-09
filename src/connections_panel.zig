@@ -138,16 +138,8 @@ pub const Rows = struct {
             }
         }
         if (checkText(note.check, unicode)) |said| rows.add("", "{s}", .{said});
-        const reading = fact.usage orelse {
-            // Only a device-code sign-in reports usage windows; a browser sign-in sends no usage headers, and an API
-            // key or a plain endpoint bills per use with no window to show.
-            rows.add("", "{s}", .{switch (fact.route) {
-                .chatgpt_device => "no usage seen yet",
-                .chatgpt_plan => "no usage for browser sign-ins",
-                .key_file, .endpoint, .unserved => "no usage limits to show",
-            }});
-            return;
-        };
+        // Only a connection that reports usage windows shows any; the others say nothing about usage.
+        const reading = fact.usage orelse return;
         var age_bytes: [32]u8 = undefined;
         var age: std.Io.Writer = .fixed(&age_bytes);
         writeAge(&age, now -| reading.observed_at) catch {};
@@ -299,17 +291,14 @@ test "SUI-183 the Connections reference draws each connection as a block with it
         "|        resets in 7 m",
         "|",
         "home||ChatGPT",
-        "|no usage for browser sign-ins",
         "|",
         "lab||ChatGPT (device code)",
-        "|no usage seen yet",
         "|",
         "odd||ChatGPT (device code)",
         "|updated just now",
         "|90-minute  ░░░░░░░░░░  3% used",
         "|",
         "team||API key",
-        "|no usage limits to show",
     };
     var rows: Rows = .{};
     const shown = buildServed(&rows, &facts, &.{}, now, true);
@@ -329,16 +318,16 @@ test "SUI-183 the Connections blocks cover each connection's rows in served orde
     try std.testing.expectEqual(@as(usize, 0), rows.blocks().len);
     facts[0] = served("a0", "ChatGPT", .chatgpt_plan, null);
     _ = buildServed(&rows, facts[0..1], &.{}, now, true);
-    try std.testing.expectEqualSlices(Panel.Block, &.{.{ .first = 0, .end = 2 }}, rows.blocks());
+    try std.testing.expectEqualSlices(Panel.Block, &.{.{ .first = 0, .end = 1 }}, rows.blocks());
     for ([_]usize{ 3, connection.max_served }) |count| {
         for (served_name[0..count], 0..) |name, index| facts[index] = served(name, "ChatGPT", .chatgpt_plan, null);
         const shown = buildServed(&rows, facts[0..count], &.{}, now, true);
         const blocks = rows.blocks();
         try std.testing.expectEqual(count, blocks.len);
-        try std.testing.expectEqual(count * 2 + (count - 1), shown.len);
+        try std.testing.expectEqual(count + (count - 1), shown.len);
         for (blocks, 0..) |block, index| {
-            try std.testing.expectEqual(index * 3, block.first);
-            try std.testing.expectEqual(index * 3 + 2, block.end);
+            try std.testing.expectEqual(index * 2, block.first);
+            try std.testing.expectEqual(index * 2 + 1, block.end);
             try std.testing.expectEqualStrings(served_name[index], shown[block.first].label);
         }
     }
@@ -387,10 +376,10 @@ test "SUI-250 a check row sits under the connection it asked about, says what to
     var buffer: [128]u8 = undefined;
     for (cases) |case| {
         const shown = buildServed(&rows, &facts, &.{ .{ .check = case.check }, .{} }, now, true);
-        // Name, check, usage line; a blank row; then the unchecked connection's two rows.
-        try std.testing.expectEqual(@as(usize, 6), shown.len);
+        // Name, check; a blank row; then the unchecked connection's name row.
+        try std.testing.expectEqual(@as(usize, 4), shown.len);
         try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
-        try std.testing.expectEqualSlices(Panel.Block, &.{ .{ .first = 0, .end = 3 }, .{ .first = 4, .end = 6 } }, rows.blocks());
+        try std.testing.expectEqualSlices(Panel.Block, &.{ .{ .first = 0, .end = 2 }, .{ .first = 3, .end = 4 } }, rows.blocks());
         for ([_]bool{ true, false }) |unicode| {
             for (buildServed(&rows, &facts, &.{ .{}, .{ .check = case.check } }, now, unicode)) |field| {
                 if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
@@ -398,8 +387,8 @@ test "SUI-250 a check row sits under the connection it asked about, says what to
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 5), buildServed(&rows, &facts, &.{}, now, true).len);
-    try std.testing.expectEqual(@as(usize, 5), buildServed(&rows, &facts, &.{ .{}, .{} }, now, true).len);
+    try std.testing.expectEqual(@as(usize, 3), buildServed(&rows, &facts, &.{}, now, true).len);
+    try std.testing.expectEqual(@as(usize, 3), buildServed(&rows, &facts, &.{ .{}, .{} }, now, true).len);
 }
 
 test "SUI-254 the Host's group sits under every connection after a blank row, its lines at the names' edge, and fits the narrowest dialog for every outcome the restart reports" {

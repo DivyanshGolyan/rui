@@ -2084,7 +2084,7 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
         if (read != null) {
             try std.testing.expect(std.mem.indexOf(u8, text, "work") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "resets in 1 d 0 h") != null);
-            try std.testing.expect(std.mem.indexOf(u8, text, "no usage for browser sign-ins") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "no usage") == null);
         } else try std.testing.expect(std.mem.indexOf(u8, text, "the Host cannot be read") != null);
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.shown.referenceOpen());
