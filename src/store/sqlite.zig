@@ -6,7 +6,7 @@ const isBounded = @import("../bounded.zig").isBounded;
 const model_capability = @import("../model_capability.zig");
 const provider_name = @import("../provider_name.zig");
 const rsql = @import("rsql.zig");
-const isBlob = rsql.isBlob;
+const sqlite_cell = @import("sqlite_cell.zig");
 const store_schema = @import("schema.zig");
 const change_ring = @import("../change_ring.zig");
 pub const c = @import("sqlite");
@@ -281,7 +281,7 @@ pub fn readText(statement: *c.sqlite3_stmt, index: c_int, destination: anytype) 
     try destination.set(try columnText(statement, index));
 }
 
-fn columnText(statement: *c.sqlite3_stmt, index: c_int) ![]const u8 {
+pub fn columnText(statement: *c.sqlite3_stmt, index: c_int) ![]const u8 {
     const length = c.sqlite3_column_bytes(statement, index);
     if (length < 0) return error.CorruptStore;
     if (length == 0) return "";
@@ -396,73 +396,19 @@ pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row) erro
     comptime var column: c_int = 0;
     const info = @typeInfo(Row).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
-        decodeValue(Field, statement, column, &@field(row, name)) catch return error.CorruptStore;
-        column += if (Field == rsql.SessionHead) 3 else 1;
+        var cells: [sqlite_cell.width(Field)]sqlite_cell.Cell = undefined;
+        for (&cells, 0..) |*cell, offset| cell.* = try readCell(statement, column + @as(c_int, @intCast(offset)));
+        try sqlite_cell.decode(Field, &cells, &@field(row, name));
+        column += cells.len;
     }
 }
 
-fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out: *T) !void {
-    if (T == rsql.SessionHead) {
-        const ref = try columnText(statement, column);
-        if (ref.len != @sizeOf(@FieldType(rsql.SessionHead, "ref"))) return error.CorruptStore;
-        out.* = .{
-            .ref = ref[0..@sizeOf(@FieldType(rsql.SessionHead, "ref"))].*,
-            .workspace_key = .of(try readPositive(statement, column + 1)),
-            .next_position = .of(try readPositive(statement, column + 2)),
-        };
-        return;
-    }
-    if (T == rsql.Positive) {
-        out.* = .of(try readPositive(statement, column));
-        return;
-    }
-    if (comptime isBounded(T)) return out.set(try columnText(statement, column));
-    if (T == connection.Name) {
-        out.* = connection.Name.parse(try columnText(statement, column)) orelse return error.CorruptStore;
-        return;
-    }
-    if (comptime isBlob(T)) {
-        if (c.sqlite3_column_type(statement, column) != c.SQLITE_BLOB) return error.CorruptStore;
-        const bytes = columnBytes(statement, column);
-        if (bytes.len > T.blob_capacity) return error.CorruptStore;
-        @memcpy(out.bytes[0..bytes.len], bytes);
-        out.len = @intCast(bytes.len);
-        return;
-    }
-    switch (@typeInfo(T)) {
-        .pointer => |pointer| {
-            comptime std.debug.assert(pointer.size == .one);
-            try decodeValue(pointer.child, statement, column, out.*);
-        },
-        .optional => |optional| {
-            if (c.sqlite3_column_type(statement, column) == c.SQLITE_NULL) {
-                out.* = null;
-            } else if (comptime isBounded(optional.child) or isBlob(optional.child)) {
-                out.* = optional.child{ .len = 0 };
-                try decodeValue(optional.child, statement, column, &out.*.?);
-            } else {
-                var present: optional.child = undefined;
-                try decodeValue(optional.child, statement, column, &present);
-                out.* = present;
-            }
-        },
-        .bool => out.* = switch (try readCount(statement, column)) {
-            0 => false,
-            1 => true,
-            else => return error.CorruptStore,
-        },
-        .int => |info| out.* = if (info.signedness == .signed) signed: {
-            if (c.sqlite3_column_type(statement, column) != c.SQLITE_INTEGER) return error.CorruptStore;
-            break :signed std.math.cast(T, c.sqlite3_column_int64(statement, column)) orelse return error.CorruptStore;
-        } else std.math.cast(T, try readCount(statement, column)) orelse return error.CorruptStore,
-        .@"enum" => out.* = std.meta.stringToEnum(T, try columnText(statement, column)) orelse return error.CorruptStore,
-        .array => |array| {
-            comptime std.debug.assert(array.child == u8);
-            if (c.sqlite3_column_type(statement, column) != c.SQLITE_BLOB) return error.CorruptStore;
-            const bytes = columnBytes(statement, column);
-            if (bytes.len != array.len) return error.CorruptStore;
-            @memcpy(out, bytes);
-        },
-        else => @compileError("rsql: " ++ @typeName(T) ++ " is not a typed statement value"),
-    }
+fn readCell(statement: *c.sqlite3_stmt, column: c_int) error{CorruptStore}!sqlite_cell.Cell {
+    return switch (c.sqlite3_column_type(statement, column)) {
+        c.SQLITE_INTEGER => .{ .integer = c.sqlite3_column_int64(statement, column) },
+        c.SQLITE_FLOAT => .{ .real = try columnText(statement, column) },
+        c.SQLITE_TEXT => .{ .text = try columnText(statement, column) },
+        c.SQLITE_BLOB => .{ .blob = columnBytes(statement, column) },
+        else => .null,
+    };
 }

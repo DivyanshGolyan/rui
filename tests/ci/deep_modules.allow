@@ -84,7 +84,6 @@ shallow-module tool_record
 shell-decision HostLifecycle.activate 44
 shell-decision HostLifecycle.checkDraftConnection 32
 shell-decision HostLifecycle.observe 17
-shell-decision InputCapture.Cursor.next 20
 shell-decision InputCapture.finishPart 14
 shell-decision Installation.inspectBuild 12
 shell-decision Installation.prepareWithReporter 27
@@ -193,7 +192,7 @@ shell-decision output_decode.classify 12
 shell-decision output_decode.interpret 14
 shell-decision output_format.OutputMetadataWriter.append 25
 shell-decision platform.StoreLease.observe 12
-shell-decision platform.missingStoreDestination 24
+shell-decision platform.missingStoreDestination 15
 shell-decision preferences.saveWithSync 31
 shell-decision process_capture.helperWithClock 34
 shell-decision provider.Reactor.initWithProxy 11
@@ -251,7 +250,7 @@ shell-decision store/Store.commitWithSurvey 29
 shell-decision store/access.Access.commit 27
 shell-decision store/access.Access.passWith 19
 shell-decision store/access.Access.queueStatement 12
-shell-decision store/domain/action.SettleAttempt.step 21
+shell-decision store/domain/action.SettleAttempt.step 12
 shell-decision store/domain/command.Configure.decide 17
 shell-decision store/domain/command.SubmitMessage.decide 28
 shell-decision store/domain/command.SubmitMessage.step 18
@@ -260,7 +259,7 @@ shell-decision store/domain/configuration.applyContent 24
 shell-decision store/domain/configuration.applyStep 15
 shell-decision store/domain/configuration.validateLane 24
 shell-decision store/domain/configuration.validateModel 25
-shell-decision store/domain/configuration.validateStep 26
+shell-decision store/domain/configuration.validateStep 16
 shell-decision store/domain/content.importRangeSlot 12
 shell-decision store/domain/history_floor.Preparation.step 15
 shell-decision store/domain/model_admission.AdmitModel.step 43
@@ -286,10 +285,9 @@ shell-decision store/engine/Sqlite.searchCorpus 49
 shell-decision store/engine/mysql_open.open 35
 shell-decision store/mysql_testing.acquireDatabase 12
 shell-decision store/queue.Queue.drain 17
-shell-decision store/schema.openExisting 31
-shell-decision store/schema.validateCurrent 26
+shell-decision store/schema.openExisting 29
+shell-decision store/schema.validateCurrent 14
 shell-decision store/sqlite.bindArgs 17
-shell-decision store/sqlite.decodeRow 24
 shell-decision store/testing.ReplyDigest.finish 20
 shell-decision store/tests.renderTestingRequest 18
 shell-decision testing/pause_socket.Adapter.run 14

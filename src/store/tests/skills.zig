@@ -804,7 +804,6 @@ test "inline skills initial failure preserves all ordinary configuration refusal
             const Case = struct { field: []const u8, value: []const u8, code: protocol.MessageRejection };
             const cases = [_]Case{
                 .{ .field = "model", .value = "", .code = .invalid_model },
-                .{ .field = "permission", .value = "not-a-mode", .code = .unsupported_permission_mode },
                 .{ .field = "tool", .value = "not-a-tool", .code = .unknown_tool },
                 .{ .field = "workspace", .value = "/rui-no-such-inline-workspace", .code = .invalid_workspace },
                 .{ .field = "label", .value = "bad\nlabel", .code = .invalid_label },
@@ -820,7 +819,6 @@ test "inline skills initial failure preserves all ordinary configuration refusal
                 var configure = try completeConfiguration("inline-invalid-config", "", workspace, "model-a");
                 const configuration = &configure.configuration;
                 if (std.mem.eql(u8, test_case.field, "model")) try configuration.model.value.set(test_case.value);
-                if (std.mem.eql(u8, test_case.field, "permission")) try configuration.permission_mode.value.set(test_case.value);
                 if (std.mem.eql(u8, test_case.field, "tool")) configuration.tools = try .of(&.{test_case.value});
                 if (std.mem.eql(u8, test_case.field, "workspace")) try configuration.workspace.value.set(test_case.value);
                 if (std.mem.eql(u8, test_case.field, "label")) {

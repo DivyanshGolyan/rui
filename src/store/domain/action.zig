@@ -1,6 +1,7 @@
 const std = @import("std");
 pub const Capacity = @import("../../execution.zig").DispatchCapacity;
 const attempt = @import("../../attempt.zig");
+const attempt_settlement = @import("../../attempt_settlement.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const turn_ending = @import("../../turn_ending.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
@@ -944,18 +945,21 @@ pub const SettleAttempt = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         switch (at) {
             .facts => {
-                if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
-                if (found.runner == .app) {
-                    const claimant = t.input.claimant orelse return error.StaleActionAttemptBinding;
-                    const held = found.sender_handle orelse return error.StaleActionAttemptBinding;
-                    if (!std.mem.eql(u8, held.slice(), claimant)) return error.StaleActionAttemptBinding;
-                } else if (t.input.claimant != null) return error.StaleActionAttemptBinding;
-                const stopped = found.direct_stop or (found.stopped and found.runner != tool_defs.Runner.mcp);
-                t.code = if (stopped) .cancelled else t.input.code;
-                if (stopped) {
-                    t.kept = false;
-                    const text = if (found.runner) |runner| (if (found.direct_stop) "Action was stopped." else runner.stoppedText(t.input.code, t.input.result)) else "Action was stopped.";
-                    t.input.saving.* = try .init(.{ .text = .{ .slice = text } });
+                const facts: attempt_settlement.Facts = .{
+                    .turn_id = found.turn_id.get(),
+                    .runner = found.runner,
+                    .held = if (found.sender_handle) |*held| held.slice() else null,
+                    .stopped = found.stopped,
+                    .direct_stop = found.direct_stop,
+                };
+                const claimant: ?[]const u8 = if (t.input.claimant) |handle| handle else null;
+                switch (try attempt_settlement.settle(facts, binding.turn_id, claimant, t.input.result)) {
+                    .as_reported => t.code = t.input.code,
+                    .stopped => |text| {
+                        t.code = .cancelled;
+                        t.kept = false;
+                        t.input.saving.* = try .init(.{ .text = .{ .slice = text } });
+                    },
                 }
                 if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
                 if (found.stopped) r.read(turn_domain.stopped_turn, .{ .turn_id = binding.turn_id, .resolving_action_id = binding.action_id }, &t.completion);

@@ -457,7 +457,7 @@ pub fn inheritParent(configuration: *const content_custody.Configuration, reads:
     if (!reads.parent_found.get()) return .unknown_session;
     if (reads.inherited.importing) return .session_importing;
     if (reads.parent_checked) return if (reads.parent_failure) |failure| failure.code else null;
-    if (modelRejection(&configuration.model)) |code| return code;
+    if (configuration_admission.modelRejection(&configuration.model)) |code| return code;
     if (configuration.model.state != .value) return null;
     const failure: ?ParentFailure = refusal: {
         if (configuration.workspace.state != .omitted) break :refusal .{ .code = .parent_workspace_forbidden };
@@ -849,9 +849,7 @@ fn readCreation(a: anytype, reads: *ConfigurationReads) void {
     a.read(creation_facts, .{ .digest = reads.workspace_digest, .workspace = reads.next.workspace.slice(), .session = &reads.reference }, &reads.creation);
 }
 
-pub fn targetRejection(session: []const u8) ?configuration_admission.Rejection {
-    return if (session.len != 0 and !session_id.valid(session)) .invalid_session_reference else null;
-}
+pub const targetRejection = configuration_admission.targetRejection;
 
 pub const ValidatedConfiguration = struct {
     content_actions: @FieldType(ConfigurationUpdatePlan, "update"),
@@ -912,26 +910,6 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
         },
         .loaded => return finishValidation(request, reads),
     }
-}
-
-fn modelRejection(model: *const command_input.OptionalBounded(model_capability.max_model_bytes)) ?configuration_admission.Rejection {
-    return switch (model.state) {
-        .omitted => null,
-        .explicit_null => .invalid_model,
-        .value => if (model.value.len == 0) .invalid_model else null,
-    };
-}
-
-test "a null or empty model is invalid and an omitted one is left to the missing-settings check" {
-    const Model = command_input.OptionalBounded(model_capability.max_model_bytes);
-    var model: Model = .{};
-    try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), modelRejection(&model));
-    model.state = .explicit_null;
-    try std.testing.expectEqual(configuration_admission.Rejection.invalid_model, modelRejection(&model).?);
-    model.state = .value;
-    try std.testing.expectEqual(configuration_admission.Rejection.invalid_model, modelRejection(&model).?);
-    try model.value.set("model-a");
-    try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), modelRejection(&model));
 }
 
 test "a saved configuration for a report reads its label as one line and fails without an instructions id" {
@@ -1020,14 +998,13 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
     const session = request.session;
     const configuration = &reads.configuration;
     const creating = session.len == 0;
-    if (targetRejection(session)) |code| return .{ .rejected = code };
-    if (!creating and request.configuration.preferences != null) return .{ .rejected = .preferences_on_update };
-    if (configuration.permission_mode.state == .value and
-        std.meta.stringToEnum(cli_value.PermissionMode, configuration.permission_mode.value.slice()) == null)
-    {
-        return .{ .rejected = .unsupported_permission_mode };
-    }
-    if (modelRejection(configuration.model)) |rejection| return .{ .rejected = rejection };
+    const shape: configuration_admission.Shape = .{
+        .session = session,
+        .preferences = request.configuration.preferences != null,
+        .permission_mode = configuration.permission_mode,
+        .model = configuration.model,
+    };
+    if (configuration_admission.shapeRejection(shape)) |rejection| return .{ .rejected = rejection };
     if (configuration.output_schema.state == .value) {
         const valid = if (configuration.output_schema.borrowedBytes()) |bytes|
             try model_settlement_domain.validateJsonBytes(bytes)
@@ -1038,15 +1015,13 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
 
     if (reads.pair) |*rows| content_domain.foundPair(rows, reads.instructionsValue(request.configuration), &reads.output_schema);
     const next = &reads.next;
-    if (!creating and !reads.found.get()) {
-        return .{ .rejected = .unknown_session };
-    }
     if (reads.found.get()) try checkSaved(next);
-    if (!creating and configuration.parent.state != .omitted) return .{ .rejected = .parent_on_update };
+    const target: configuration_admission.Target = .{ .creating = creating, .found = reads.found.get(), .parent = configuration.parent.state != .omitted };
+    if (configuration_admission.targetSessionRejection(target)) |rejection| return .{ .rejected = rejection };
     reads.lane = .{};
     if (!namesLaneTool(request.tools.host_tool_set, configuration.tools)) return validateLane(a, request, reads);
-    const lane = if (creating) (if (reads.parent_lane.len != 0) reads.parent_lane.slice() else null) else if (next.app_lane) |*ref| ref.slice() else null;
-    if (lane) |ref| reads.lane.queue(a, ref);
+    const app_lane: ?[]const u8 = if (next.app_lane) |*ref| ref.slice() else null;
+    if (configuration_admission.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref);
     return .{ .round = .lane };
 }
 
