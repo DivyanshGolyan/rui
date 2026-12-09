@@ -35,7 +35,7 @@ One MySQL server must be the one writer: multi-primary topologies, where `GET_LO
 Every message sets its own session settings and relies on none left by an earlier one.
 Row counts are checked inside the message, so COMMIT never saves past a wrong count.
 A failed post-commit survey read fences, and the commit stands.
-While the execution loop holds more than one Session's work, its Accesses share one transaction per pass, and a launch's durability ticket waits for that pass's COMMIT: no model request, tool launch or client reply happens before the facts it depends on commit.
+While the execution loop holds more than one Session's work, its Accesses share one transaction across the passes that keep finding work, at most 16 (so a lost transaction loses at most 16 model responses), and a launch's durability ticket waits for that transaction's COMMIT: no model request, tool launch or client reply happens before the facts it depends on commit.
 A connection lost with writes unsaved, outside a rerun the queue can still make, reconnects instead of fencing when the owner row is unchanged: the unsaved transaction is given up, the loop drops every launch and preparation it built on it, and dispatch redoes that work from the Store, at least once, so a model call may be sent again; an owner row that moved still fences.
 MySQL DDL, backup and forward migration stay operator-owned.
 The Store id survives a restore to a differently named database; restoring under another name means updating the saved selector.

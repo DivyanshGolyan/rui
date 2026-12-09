@@ -1159,8 +1159,8 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .fenced = false,
         };
         run.shared.lifecycle.resetDispatchWake();
-        // With one Session's work or none in custody, nothing else in the pass would share a
-        // group, so each Access commits with its writes and a launch need not wait for the pass.
+        // With one Session's work or none in custody, nothing else would share a group, so each
+        // Access commits with its writes and a launch need not wait for the group to close.
         run.shared.store.passAlone(run.slots.occupied <= 1);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
@@ -1414,6 +1414,10 @@ const NativeTurn = struct {
     /// the dispatch survey riding its COMMIT, and lands the tickets this pass's launches parked
     /// on, so they start at the next pass. False when the Store fenced; a lost connection is
     /// redone at the next pass's start instead.
+    pub fn executionEnding(self: *const NativeTurn) bool {
+        return self.run.shared.lifecycle.executionEnding();
+    }
+
     pub fn closePass(self: *NativeTurn) bool {
         self.run.shared.store.closeGroup() catch |err| {
             if (self.run.shared.store.redoPending()) return true;
