@@ -1507,7 +1507,7 @@ pub const SessionListPage = struct {
         value: Row,
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !JsonRow {
-            const Wire = struct {
+            const RowWire = struct {
                 read_version: JsonString(protocol.SinceToken.max_bytes),
                 archive_state: JsonEnum(protocol.SessionArchiveState),
                 pin_order: ?JsonString(20),
@@ -1532,7 +1532,7 @@ pub const SessionListPage = struct {
                 work: struct { state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions },
                 peers: struct { from_person_at: ?JsonString(20) },
             };
-            const wire = try std.json.innerParse(Wire, allocator, source, options);
+            const wire = try std.json.innerParse(RowWire, allocator, source, options);
             return .{ .value = decode(wire) catch return error.InvalidCharacter };
         }
 
@@ -1590,23 +1590,23 @@ pub const SessionListPage = struct {
     since: protocol.SinceToken = .{ .instance = @splat(0), .generation = 0 },
     next: ?SessionListCursor = null,
 
+    const Rows = JsonArray(JsonRow, protocol.session_list_page_size);
+    const Wire = struct {
+        version: JsonString(8),
+        type: JsonString(32),
+        sessions: Rows,
+        delta: JsonEnum(protocol.ListDelta),
+        since: JsonString(protocol.SinceToken.max_bytes),
+        next: ?struct {
+            after: ?JsonString(20) = null,
+            ceiling: ?JsonString(20) = null,
+            through: ?JsonString(20) = null,
+            after_reference: ?JsonString(protocol.max_session_bytes) = null,
+        },
+    };
     pub fn read(io: std.Io, file: std.Io.File, bytes: u64, workspace: ?[]const u8, cursor: SessionListCursor) !SessionListPage {
         if (bytes == 0 or bytes > protocol.session_list_reply.max_bytes) return error.InvalidSessionPage;
         cursor.validate() catch return error.InvalidSessionPage;
-        const Rows = JsonArray(JsonRow, protocol.session_list_page_size);
-        const Wire = struct {
-            version: JsonString(8),
-            type: JsonString(32),
-            sessions: Rows,
-            delta: JsonEnum(protocol.ListDelta),
-            since: JsonString(protocol.SinceToken.max_bytes),
-            next: ?struct {
-                after: ?JsonString(20) = null,
-                ceiling: ?JsonString(20) = null,
-                through: ?JsonString(20) = null,
-                after_reference: ?JsonString(protocol.max_session_bytes) = null,
-            },
-        };
         var input_buffer: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
         var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
@@ -1616,6 +1616,10 @@ pub const SessionListPage = struct {
         defer reader.deinit();
         const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &reader, .{ .ignore_unknown_fields = true }) catch return error.InvalidSessionPage;
         if (body.remaining != .nothing) return error.InvalidSessionPage;
+        return judge(wire, workspace, cursor);
+    }
+    /// The page the Host answered for `cursor`, or InvalidSessionPage when it breaks the list's paging rules.
+    fn judge(wire: Wire, workspace: ?[]const u8, cursor: SessionListCursor) error{InvalidSessionPage}!SessionListPage {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_list")) return error.InvalidSessionPage;
         var result: SessionListPage = .{
             .count = wire.sessions.count,
@@ -1700,21 +1704,21 @@ pub const ArchivedWindowPage = struct {
     more_above: bool = false,
     more_below: bool = false,
 
+    const Wire = struct {
+        version: JsonString(8),
+        type: JsonString(32),
+        sessions: Rows,
+        delta: JsonEnum(protocol.ListDelta),
+        since: JsonString(protocol.SinceToken.max_bytes),
+        next: ?struct {
+            first: ?JsonString(20) = null,
+            last: ?JsonString(20) = null,
+            more_above: bool,
+            more_below: bool,
+        },
+    };
     pub fn read(io: std.Io, file: std.Io.File, bytes: u64, window: session_list.ArchivedWindow) !ArchivedWindowPage {
         if (bytes == 0 or bytes > protocol.session_list_reply.max_bytes) return error.InvalidSessionPage;
-        const Wire = struct {
-            version: JsonString(8),
-            type: JsonString(32),
-            sessions: Rows,
-            delta: JsonEnum(protocol.ListDelta),
-            since: JsonString(protocol.SinceToken.max_bytes),
-            next: ?struct {
-                first: ?JsonString(20) = null,
-                last: ?JsonString(20) = null,
-                more_above: bool,
-                more_below: bool,
-            },
-        };
         var input_buffer: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
         var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
@@ -1724,6 +1728,10 @@ pub const ArchivedWindowPage = struct {
         defer reader.deinit();
         const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &reader, .{ .ignore_unknown_fields = true }) catch return error.InvalidSessionPage;
         if (body.remaining != .nothing) return error.InvalidSessionPage;
+        return judge(wire, window);
+    }
+    /// The archived rows the Host answered for `window`, or InvalidSessionPage when they leave its order or bounds.
+    fn judge(wire: Wire, window: session_list.ArchivedWindow) !ArchivedWindowPage {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_list")) return error.InvalidSessionPage;
         if (wire.delta.value != .window) return error.InvalidSessionPage;
         const next = wire.next orelse return error.InvalidSessionPage;
@@ -5642,18 +5650,18 @@ pub const SessionSearchReply = union(enum) {
     page: @import("session_search.zig").Page,
     failure: ReadFailure,
 
+    const search = @import("session_search.zig");
+    const Highlight = struct { offset: JsonString(20), length: JsonString(20) };
+    const Witness = struct { field: JsonEnum(search.Field), part: ?JsonString(20), byte_offset: JsonString(20), snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1) };
+    const Hit = struct { session: JsonString(protocol.session_id_bytes), position: JsonString(20), ordinal: JsonString(20), kind: JsonEnum(search.Kind), session_label: ?JsonString(protocol.max_label_bytes), archived: bool, snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1), witnesses: JsonArray(Witness, search.max_terms) };
+    const Wire = struct { version: JsonString(8), type: JsonString(32), status: JsonEnum(@FieldType(search.Page, "status")), hits: JsonArray(Hit, search.max_hits), next: ?JsonString(search.max_cursor_bytes), catching_up: bool };
     pub fn decode(io: std.Io, file: std.Io.File, reply: ReportReply) !SessionSearchReply {
-        const search = @import("session_search.zig");
         const wire_reply = @import("session_search_reply.zig");
         const bytes = switch (reply) {
             .command => |command| return .{ .failure = try decodeReadFailure(command, false) },
             .report => |report| report.bytes,
         };
         if (bytes == 0 or bytes > wire_reply.max_bytes) return error.InvalidSessionSearch;
-        const Highlight = struct { offset: JsonString(20), length: JsonString(20) };
-        const Witness = struct { field: JsonEnum(search.Field), part: ?JsonString(20), byte_offset: JsonString(20), snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1) };
-        const Hit = struct { session: JsonString(protocol.session_id_bytes), position: JsonString(20), ordinal: JsonString(20), kind: JsonEnum(search.Kind), session_label: ?JsonString(protocol.max_label_bytes), archived: bool, snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1), witnesses: JsonArray(Witness, search.max_terms) };
-        const Wire = struct { version: JsonString(8), type: JsonString(32), status: JsonEnum(@FieldType(search.Page, "status")), hits: JsonArray(Hit, search.max_hits), next: ?JsonString(search.max_cursor_bytes), catching_up: bool };
         var input_buffer: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
         var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
@@ -5662,7 +5670,12 @@ pub const SessionSearchReply = union(enum) {
         var reader = std.json.Reader.init(fixed.allocator(), &body.interface);
         defer reader.deinit();
         const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &reader, .{}) catch return error.InvalidSessionSearch;
-        if (body.remaining != .nothing or !wire.version.eql(protocol.wire_version) or !wire.type.eql("session_search")) return error.InvalidSessionSearch;
+        if (body.remaining != .nothing) return error.InvalidSessionSearch;
+        return .{ .page = try judge(wire) };
+    }
+    /// The hits the Host answered, or InvalidSessionSearch when a highlight or witness does not fit its snippet.
+    fn judge(wire: Wire) !search.Page {
+        if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_search")) return error.InvalidSessionSearch;
         var page: search.Page = undefined;
         page.reset(wire.status.value);
         page.catching_up = wire.catching_up;
@@ -5694,7 +5707,7 @@ pub const SessionSearchReply = union(enum) {
             if (!hit.snippet.eql(first.snippet.slice()) or try decimalId(hit.highlights.values[0].offset, true) != first.highlights[0].offset or try decimalId(hit.highlights.values[0].length, false) != first.highlights[0].length) return error.InvalidSessionSearch;
         }
         page.count = @intCast(wire.hits.count);
-        return .{ .page = page };
+        return page;
     }
 };
 

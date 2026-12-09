@@ -207,9 +207,6 @@ shell-decision platform.StoreLease.observe
 shell-decision platform.missingStoreDestination
 shell-decision preferences.saveWithSync
 shell-decision process_capture.helperWithClock
-shell-decision protocol_reply.ArchivedWindowPage.read
-shell-decision protocol_reply.SessionListPage.read
-shell-decision protocol_reply.SessionSearchReply.decode
 shell-decision provider.Reactor.initWithProxy
 shell-decision provider.Reactor.observe
 shell-decision providers.Headers.initDevice
