@@ -335,8 +335,8 @@
     "screen_wait": 6
   },
   "tests/integration/session_chrome_cases.py": {
-    "screen_wait": 5,
-    "unfenced_keys": 8
+    "screen_wait": 1,
+    "unfenced_keys": 4
   },
   "tests/integration/session_list_release_proof.py": {
     "test_double": 2

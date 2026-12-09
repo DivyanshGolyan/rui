@@ -250,7 +250,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             // A Host-written summary is the one message of its compaction Operation (#1650).
             " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_compaction_bases) " ++
             "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
-            "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWrittenSql("o") ++
+            "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o") ++
             " AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++ order,
         "SELECT position,ordinal,kind,id FROM setting_changes" ++
             " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_compaction_history) " ++
@@ -1391,7 +1391,7 @@ test "a changed-fields mask names its settings lowest tag first, and no mask nam
 
 const compaction_row = rsql.Read(.{
     .sql = "SELECT coalesce(o.history_dropped,0) AS dropped,o.resolved_at," ++
-        "CASE WHEN " ++ compaction_writer.hostWrittenSql("o") ++ " THEN (SELECT summary.message_content_id FROM model_output_item summary WHERE summary.operation_id=o.operation_id AND summary.item_kind=2) END AS summary_id " ++
+        "CASE WHEN " ++ compaction_writer.hostWroteSql("o") ++ " THEN (SELECT summary.message_content_id FROM model_output_item summary WHERE summary.operation_id=o.operation_id AND summary.item_kind=2) END AS summary_id " ++
         "FROM model_call o WHERE o.operation_id=?1 AND o.session_ref=?2 AND o.purpose=1 AND " ++
         store_schema.resolutionIs("o.resolution_code", .compacted),
     .Args = struct { operation: u64, session: []const u8 },

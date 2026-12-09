@@ -6,7 +6,9 @@ const keymap = @import("keymap.zig");
 pub fn event(editor: *Editor, input: vaxis.vxfw.Event, pasting: bool, failure: *?[]const u8) Editor.KeyOutcome {
     const outcome = editor.appEvent(keymap.every, input, pasting);
     switch (outcome) {
-        .refused => failure.* = " · text couldn't be entered",
+        .refused => |why| if (why.told()) {
+            failure.* = " · text couldn't be entered";
+        },
         .append, .redraw, .submit => failure.* = null,
         else => {},
     }
@@ -67,7 +69,7 @@ test "Panel editor refusal domain keeps usable text and caret then edits and sub
             .edit_rejected, .paste_edit_rejected => .edit_rejected,
             .unbound => .unbound,
         }), outcome.refused);
-        try std.testing.expectEqualStrings(" · text couldn't be entered", failure.?);
+        if (fault == .unbound) try std.testing.expectEqual(@as(?[]const u8, null), failure) else try std.testing.expectEqualStrings(" · text couldn't be entered", failure.?);
         try std.testing.expectEqualStrings(retained[0..length], editor.text());
         try std.testing.expectEqual(caret, editor.cursor());
         try std.testing.expectEqual(@as(?keymap.Refusal, null), editor.rejected);

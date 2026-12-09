@@ -3632,7 +3632,7 @@ fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts
             },
             .clear => self.input.discardDraft(),
         },
-        .refused => |why| if (why != .unbound) {
+        .refused => |why| if (why.told()) {
             self.notice.update(.{ .post = refusedNotice(why) });
         },
         .none, .append, .redraw, .submit => {},
