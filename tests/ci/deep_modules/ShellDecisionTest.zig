@@ -63,7 +63,7 @@ fn expectKeys(arena: Allocator, want: []const []const u8, shell: []const u8) !vo
     for (want, keys.items) |expected, actual| try testing.expectEqualStrings(expected, actual);
 }
 
-test "a function past the limit is flagged only when it does I/O, directly or through a call" {
+test "a function past the limit is flagged only when it does I/O, directly or through a call it makes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try expectKeys(arena.allocator(), &.{ "shell.calls", "shell.direct", "shell.posix", "shell.sqlite" }, "const std = @import(\"std\");\n" ++
@@ -78,6 +78,9 @@ test "a function past the limit is flagged only when it does I/O, directly or th
         // I/O through a first-party call.
         "fn write(io: std.Io) void {\n    _ = io;\n}\n" ++
         "pub fn calls(n: u8) u8 {\n    write(undefined);\n" ++ eleven ++ "\n    return 0;\n}\n" ++
+        // Naming an I/O function as a value (a handler, a callback) does not run it: not flagged.
+        "const Handler = struct { on: *const fn (std.Io) void };\n" ++
+        "pub fn names(n: u8) u8 {\n    const handler: Handler = .{ .on = write };\n    _ = handler;\n" ++ eleven ++ "\n    return 0;\n}\n" ++
         // An operating-system namespace.
         "pub fn posix(n: u8) u8 {\n    _ = std.posix.getpid();\n" ++ eleven ++ "\n    return 0;\n}\n" ++
         // A C function.

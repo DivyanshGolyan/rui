@@ -73,11 +73,19 @@ fn doesIo(arena: Allocator, sources: *const Sources, items: *const Items.Items, 
             if (reasons[@backingInt(reference.holder)] != null) continue;
             if (items.get(reference.holder).kind != .function) continue;
             if (reasons[@backingInt(reference.item)] == null) continue;
+            if (!calls(sources, reference)) continue;
             reasons[@backingInt(reference.holder)] = .{ .calls = reference.item };
             changed = true;
         }
     }
     return reasons;
+}
+
+/// Whether `reference` calls its function: naming a function as a value (a widget's handler, a
+/// callback) does not run it, so it carries no I/O to the function that names it.
+fn calls(sources: *const Sources, reference: References.Reference) bool {
+    const ast = &sources.files[@backingInt(reference.file)].ast;
+    return reference.token + 1 < ast.tokens.len and ast.tokenTag(reference.token + 1) == .l_paren;
 }
 
 /// Whether the file declares `c` as something other than a Zig file: a translated C module.
