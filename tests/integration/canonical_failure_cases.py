@@ -357,6 +357,7 @@ def interactive_cases(state, binding=False, null_code=False):
                     assert len(proxy.exchanges) == 1 and proxy.mutations == [("/v1/message", accepted_request)]
                     proxy.rewrite = None
                     proxy.route = route
+                    # The chat reads only when its Session changes, so a Label change starts the fatal read.
                     relabeled = invoke(home, "session", "configure", "--store", store, "--session", session, "--label", "fatal read")
                     assert relabeled.returncode == 0, relabeled
                 if binding and line is not None:
@@ -685,7 +686,7 @@ def store_read_cases(state):
         fixture.wait_for(lambda: host.poll() is not None, "canonical read fault fences the Host")
         assert host.returncode == 1, host.returncode
         failure = host.stderr.read()
-        assert re.search(rb"dispatch fenced after (result observation failure: ResultReadFailed|[a-z ]+ failure: StoreFenced)\n", failure), failure
+        assert b"dispatch fenced after result observation failure: ResultReadFailed" in failure, failure
     finally:
         fixture.stop_host(host)
     print("canonical Store read: step fault fences the Host instead of reporting result_not_found", flush=True)

@@ -1,3 +1,24 @@
+//! `shell-decision`: a function that does I/O and also makes many decisions.
+//!
+//! Functional core, imperative shell: the code that touches the world (files, sockets, the Store,
+//! threads, the clock) should have few paths, so a handful of integration tests cover it, and the
+//! decisions belong in pure functions that take values and return values. A function does I/O
+//! when it names an `io` value, a `std` namespace that reaches the operating system, or a C
+//! function, or when it calls or names a first-party function that does. Its decisions are its `if`s,
+//! `while`s, `switch`es, `orelse`s, `catch`es, `and`s and `or`s. A `switch` counts once, since it
+//! carries out a decision its operand already holds. `try`, `catch unreachable`, `orelse
+//! unreachable` and a `catch |e| return e` that passes the error on unchanged decide nothing. Nor
+//! does a `catch` whose handler is only an enum literal, such as `read() catch .unreadable`: it
+//! names the failure as a fact for a core to judge, which is the shell's job, since an error cannot
+//! reach a core as a value any other way. A handler of `null`, `false`, `0` or a string still
+//! counts: it stands in a value the success path can give, so the shell picks the fallback.
+//! A handler, a `catch` or the `else |err|` arm of an `if`, also decides nothing when every outcome
+//! passes the captured error on or names one and the same enum literal (`if (err ==
+//! error.OutOfMemory) return err else .unreadable`); one that picks between two facts still counts,
+//! since that choice is a core's. An `if (comptime ...)` and a `while (true)` decide nothing either:
+//! the build decides the first, and the second only repeats, leaving its exits to the `if`s and
+//! `switch`es that take them.
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -11,10 +32,13 @@ const TestCode = @import("TestCode.zig");
 const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 
+/// The most decisions a function that does I/O may make.
 pub const most_decisions = 10;
 
+/// `std` namespaces that reach the operating system.
 const system = [_][]const u8{ "std.posix", "std.os", "std.c", "std.process", "std.Thread", "std.net", "std.time", "std.fs", "std.Io" };
 
+/// Plain values inside those namespaces, which cores may use too (src/core_boundary.zig).
 const values = [_][]const u8{
     "std.Io.Writer",               "std.Io.Reader",               "std.Io.Timestamp",          "std.Io.Clock.Timestamp",
     "std.Io.Duration",             "std.Io.Limit",                "std.Io.Dir.max_path_bytes", "std.Io.net.HostName.max_len",
@@ -23,6 +47,7 @@ const values = [_][]const u8{
     "std.time.epoch",
 };
 
+/// Why a function counts as doing I/O: what it names itself, or the first-party function it calls.
 const Reason = union(enum) { names: []const u8, calls: ItemId };
 
 pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
@@ -32,7 +57,7 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     const helpers = try foldedHelpers(arena, sources, items, refs, reasons, test_functions);
     const own = try arena.alloc(usize, items.list.len);
     for (items.list, own, 0..) |item, *slot, index| {
-        slot.* = if (reasons[index] == null) 0 else decisions(&sources.files[@backingInt(item.file)].ast, bodies.nodes[index]);
+        slot.* = if (reasons[index] == null) 0 else try decisions(arena, &sources.files[@backingInt(item.file)].ast, bodies.nodes[index]);
     }
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
     for (items.list, reasons, 0..) |item, reason, index| {
@@ -48,8 +73,14 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     return found.items;
 }
 
+/// Each I/O function's single-use I/O helpers: a function that does I/O and that exactly one other
+/// production function in its own file calls (and so does I/O too) is part of that caller. Splitting a shell into
+/// helpers only it calls moves no decision out of the shell, so the helpers' decisions count as the
+/// caller's, and a helper is not reported on its own.
 const Helpers = struct {
+    /// The caller a function folds into, or null when it stands on its own.
     into: []?ItemId,
+    /// The helpers that fold into each function.
     of: []std.ArrayList(ItemId),
 };
 
@@ -61,6 +92,8 @@ fn foldedHelpers(arena: Allocator, sources: *const Sources, items: *const Items.
         const holder = @backingInt(reference.holder);
         const callee = @backingInt(reference.item);
         if (holder == callee or test_functions[holder]) continue;
+        // A function named as a value (a handler table, a callback) or handed a case by a dispatch is an
+        // operation of its own, whoever else calls it.
         if (items.get(reference.holder).kind != .function or !calls(sources, reference) or dispatches(sources, reference)) {
             callers[callee] = .many;
             continue;
@@ -91,6 +124,8 @@ fn foldedHelpers(arena: Allocator, sources: *const Sources, items: *const Items.
     return helpers;
 }
 
+/// Helpers that only call each other, with no caller outside the circle, would all fold away and none
+/// be reported: the circle's lowest function stands on its own and the others fold into it.
 fn breakCycles(into: []?ItemId) void {
     for (into, 0..) |_, start| {
         var at: usize = start;
@@ -108,6 +143,7 @@ fn breakCycles(into: []?ItemId) void {
     }
 }
 
+/// A function's decisions with those of every helper folded into it, listing the helpers in `folded`.
 fn total(arena: Allocator, helpers: *const Helpers, own: []const usize, function: ItemId, folded: *std.ArrayList(ItemId)) Allocator.Error!usize {
     var count = own[@backingInt(function)];
     for (helpers.of[@backingInt(function)].items) |helper| {
@@ -118,6 +154,7 @@ fn total(arena: Allocator, helpers: *const Helpers, own: []const usize, function
     return count;
 }
 
+/// Each function's reason for doing I/O, or null when it does none that this tool can see.
 fn doesIo(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]?Reason {
     const reasons = try arena.alloc(?Reason, items.list.len);
     for (items.list, reasons) |item, *slot| {
@@ -141,14 +178,19 @@ fn doesIo(arena: Allocator, sources: *const Sources, items: *const Items.Items, 
     return reasons;
 }
 
+/// Whether `reference` calls its function: naming a function as a value (a widget's handler, a
+/// callback) does not run it, so it carries no I/O to the function that names it.
 fn calls(sources: *const Sources, reference: References.Reference) bool {
     const ast = &sources.files[@backingInt(reference.file)].ast;
     const at = reference.token;
     if (at + 1 < ast.tokens.len and ast.tokenTag(at + 1) == .l_paren) return true;
+    // `@call(.modifier, f, args)` calls `f` too.
     return at >= 5 and ast.tokenTag(at - 1) == .comma and ast.tokenTag(at - 3) == .period and
         ast.tokenTag(at - 4) == .l_paren and ast.tokenTag(at - 5) == .builtin and std.mem.eql(u8, ast.tokenSlice(at - 5), "@call");
 }
 
+/// Whether `reference` is the whole of a switch prong (`.tag => |x| try handler(...)`): a dispatch hands
+/// each case to its own handler, which stands on its own rather than folding into the dispatcher.
 fn dispatches(sources: *const Sources, reference: References.Reference) bool {
     const ast = &sources.files[@backingInt(reference.file)].ast;
     var at = reference.token;
@@ -163,6 +205,7 @@ fn dispatches(sources: *const Sources, reference: References.Reference) bool {
     return false;
 }
 
+/// Whether the file declares `c` as something other than a Zig file: a translated C module.
 fn bindsC(ast: *const Ast, items: *const Items.Items, file: Sources.FileId) bool {
     const found = Items.lookup(items, items.files[@backingInt(file)], "c") orelse return false;
     const decl = ast.fullVarDecl(items.get(found).decl) orelse return false;
@@ -170,6 +213,9 @@ fn bindsC(ast: *const Ast, items: *const Items.Items, file: Sources.FileId) bool
     return std.mem.indexOf(u8, ast.getNodeSource(init), ".zig\"") == null;
 }
 
+/// The first thing in `decl`'s text that does I/O: an `io` value, a `std` namespace that reaches
+/// the operating system, a non-value `std.Io` declaration, or, when the file binds `c` to a
+/// translated C module, a call to a C function (`c.name(`).
 pub fn namesIo(ast: *const Ast, decl: Ast.Node.Index, binds_c: bool) ?[]const u8 {
     const last = ast.lastToken(decl);
     var token = ast.firstToken(decl);
@@ -190,6 +236,7 @@ pub fn namesIo(ast: *const Ast, decl: Ast.Node.Index, binds_c: bool) ?[]const u8
     return null;
 }
 
+/// The dotted name that starts at `token`, such as `std.Io.Dir.cwd`, cut to fit `buffer`.
 fn dotted(ast: *const Ast, token: Ast.TokenIndex, last: Ast.TokenIndex, buffer: []u8) []const u8 {
     var len: usize = 0;
     var at = token;
@@ -213,27 +260,128 @@ fn startsWithAny(list: []const []const u8, text: []const u8) bool {
     return false;
 }
 
-pub fn decisions(ast: *const Ast, nodes: []const Ast.Node.Index) usize {
+/// The decisions among a function's body nodes.
+pub fn decisions(arena: Allocator, ast: *const Ast, nodes: []const Ast.Node.Index) Allocator.Error!usize {
+    // Subtrees that decide nothing: a comptime condition and a handler that only passes on or names a fact.
+    var free: std.ArrayList(Ast.Node.Index) = .empty;
+    for (nodes) |node| if (freeRegion(ast, node)) |region| try free.append(arena, region);
     var count: usize = 0;
     for (nodes) |node| {
+        if (insideAny(ast, node, free.items)) continue;
         count += switch (ast.nodeTag(node)) {
-            .if_simple, .@"if", .while_simple, .while_cont, .@"while", .@"switch", .switch_comma, .bool_and, .bool_or => 1,
+            .if_simple, .@"if" => @intFromBool(freeRegion(ast, node) == null),
+            .while_simple, .while_cont, .@"while" => @intFromBool(!forever(ast, node)),
+            .@"switch", .switch_comma, .bool_and, .bool_or => 1,
             .@"orelse" => @intFromBool(!isUnreachable(ast, ast.nodeData(node).node_and_node[1])),
-            .@"catch" => @intFromBool(!passesOn(ast, node) and !namesFact(ast, ast.nodeData(node).node_and_node[1])),
+            .@"catch" => @intFromBool(!passesOn(ast, node) and freeRegion(ast, node) == null),
             else => 0,
         };
     }
     return count;
 }
 
+/// The subtree under `node` that decides nothing, when `node` is an `if (comptime ...)` (its condition), an
+/// `if` whose `else |err|` arm only passes on or names one fact (that arm), or such a `catch` (its handler).
+fn freeRegion(ast: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
+    switch (ast.nodeTag(node)) {
+        .if_simple, .@"if" => {
+            const full = ast.fullIf(node).?;
+            if (ast.nodeTag(full.ast.cond_expr) == .@"comptime") return full.ast.cond_expr;
+            const err = full.error_token orelse return null;
+            const arm = full.ast.else_expr.unwrap() orelse return null;
+            return if (handlesAsFact(ast, arm, ast.tokenSlice(err))) arm else null;
+        },
+        .@"catch" => {
+            const handler = ast.nodeData(node).node_and_node[1];
+            const pipe = ast.nodeMainToken(node) + 1;
+            const capture = if (ast.tokenTag(pipe) == .pipe) ast.tokenSlice(pipe + 1) else "";
+            return if (handlesAsFact(ast, handler, capture)) handler else null;
+        },
+        else => return null,
+    }
+}
+
+/// Whether `node` lies inside one of the `regions`, by the tokens each spans.
+fn insideAny(ast: *const Ast, node: Ast.Node.Index, regions: []const Ast.Node.Index) bool {
+    const first = ast.firstToken(node);
+    const last = ast.lastToken(node);
+    for (regions) |region| {
+        if (first >= ast.firstToken(region) and last <= ast.lastToken(region)) return true;
+    }
+    return false;
+}
+
+/// `while (true)`: the loop picks nothing; whatever ends it counts where it does.
+fn forever(ast: *const Ast, node: Ast.Node.Index) bool {
+    const cond = ast.fullWhile(node).?.ast.cond_expr;
+    return ast.nodeTag(cond) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(cond)), "true");
+}
+
+/// A handler whose every outcome passes the captured error on or names one and the same enum literal, and
+/// names at least one: the failure becomes that fact, and the errors it passes on are not handled here.
+fn handlesAsFact(ast: *const Ast, handler: Ast.Node.Index, capture: []const u8) bool {
+    var fact: ?[]const u8 = null;
+    return outcomes(ast, handler, capture, &fact) and fact != null;
+}
+
+/// Whether each outcome of `node` returns `capture` or is the enum literal `fact` (set by the first one).
+fn outcomes(ast: *const Ast, node: Ast.Node.Index, capture: []const u8, fact: *?[]const u8) bool {
+    switch (ast.nodeTag(node)) {
+        .enum_literal => {
+            const name = ast.tokenSlice(ast.nodeMainToken(node));
+            if (fact.*) |named| return std.mem.eql(u8, named, name);
+            fact.* = name;
+            return true;
+        },
+        .@"return" => {
+            const operand = ast.nodeData(node).opt_node.unwrap() orelse return false;
+            return capture.len != 0 and isCapture(ast, operand, capture);
+        },
+        .if_simple, .@"if" => {
+            const full = ast.fullIf(node).?;
+            if (full.payload_token != null or full.error_token != null or !asksWhich(ast, full.ast.cond_expr, capture)) return false;
+            const otherwise = full.ast.else_expr.unwrap() orelse return false;
+            return outcomes(ast, full.ast.then_expr, capture, fact) and outcomes(ast, otherwise, capture, fact);
+        },
+        .@"switch", .switch_comma => {
+            const full = ast.fullSwitch(node).?;
+            if (!isCapture(ast, full.ast.condition, capture)) return false;
+            for (full.ast.cases) |case| {
+                const prong = ast.fullSwitchCase(case).?;
+                if (prong.payload_token != null) return false;
+                for (prong.ast.values) |value| if (ast.nodeTag(value) != .error_value) return false;
+                if (!outcomes(ast, prong.ast.target_expr, capture, fact)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// A condition that only asks which error was caught: `err == error.X`, joined by `or`.
+fn asksWhich(ast: *const Ast, node: Ast.Node.Index, capture: []const u8) bool {
+    switch (ast.nodeTag(node)) {
+        .bool_or => {
+            const sides = ast.nodeData(node).node_and_node;
+            return asksWhich(ast, sides[0], capture) and asksWhich(ast, sides[1], capture);
+        },
+        .equal_equal => {
+            const sides = ast.nodeData(node).node_and_node;
+            return isCapture(ast, sides[0], capture) and ast.nodeTag(sides[1]) == .error_value;
+        },
+        else => return false,
+    }
+}
+
+fn isCapture(ast: *const Ast, node: Ast.Node.Index, capture: []const u8) bool {
+    return capture.len != 0 and ast.nodeTag(node) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), capture);
+}
+
 fn isUnreachable(ast: *const Ast, node: Ast.Node.Index) bool {
     return ast.nodeTag(node) == .unreachable_literal;
 }
 
-fn namesFact(ast: *const Ast, handler: Ast.Node.Index) bool {
-    return ast.nodeTag(handler) == .enum_literal;
-}
-
+/// `catch unreachable`, or `catch |e| return e`: the error is not handled here.
 fn passesOn(ast: *const Ast, node: Ast.Node.Index) bool {
     const handler = ast.nodeData(node).node_and_node[1];
     if (isUnreachable(ast, handler)) return true;

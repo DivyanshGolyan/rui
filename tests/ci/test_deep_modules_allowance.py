@@ -241,6 +241,46 @@ class CheckTest(unittest.TestCase):
         self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b,c\n")
         self.assertEqual(len(allowance.check(self.root)[2]), 1)
 
+    def test_check_refuses_a_rule_change_that_also_changes_the_measured_code(self):
+        rules = self.root / allowance.RULES
+        rules.mkdir(parents=True, exist_ok=True)
+        (rules / "ShellDecision.zig").write_text("const rule = 1;\n")
+        source = self.root / allowance.SOURCES / "a.zig"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("fn f() void {}\n")
+        run_git(self.root, "add", "-A")
+        self.commit("shell-decision a.f 20\n")
+        self.base()
+        # Code alone, and a rule alone, each pass.
+        source.write_text("fn f() void { g(); }\n")
+        run_git(self.root, "add", "-A")
+        self.commit("shell-decision a.f 20\n")
+        self.assertEqual(allowance.check(self.root)[2], [])
+        source.write_text("fn f() void {}\n")
+        (rules / "ShellDecision.zig").write_text("const rule = 2;\n")
+        run_git(self.root, "add", "-A")
+        self.commit("shell-decision a.f 25\n")
+        self.assertEqual(allowance.check(self.root)[2], [])
+        # Both at once is refused, even when no count grows, and names the lint and the file.
+        source.write_text("fn f() void { g(); }\n")
+        run_git(self.root, "add", "-A")
+        self.commit("shell-decision a.f 20\n")
+        failures = allowance.check(self.root)[2]
+        self.assertEqual(len(failures), 1)
+        self.assertIn("shell-decision", failures[0])
+        self.assertIn("src/a.zig", failures[0])
+        # A comment in the rule file rewrites no rule, so code may change beside it.
+        (rules / "ShellDecision.zig").write_text("// clearer now\nconst rule = 1;\n")
+        run_git(self.root, "add", "-A")
+        self.commit("shell-decision a.f 20\n")
+        self.assertEqual(allowance.check(self.root)[2], [])
+
+    def test_a_mixed_change_names_at_most_three_files(self):
+        failure = allowance.mixed({"tangle"}, ["src/a.zig", "src/b.zig", "src/c.zig", "src/d.zig", "src/e.zig"])[0]
+        self.assertIn("src/c.zig and 2 more", failure)
+        self.assertEqual(allowance.mixed(set(), ["src/a.zig"]), [])
+        self.assertEqual(allowance.mixed({"tangle"}, []), [])
+
     def test_check_bootstraps_when_the_file_is_absent_at_the_merge_base(self):
         self.commit(None)
         self.base()
