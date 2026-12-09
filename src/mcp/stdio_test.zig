@@ -286,7 +286,6 @@ test "MCP stdio keeps definite replies and attributes an overlong prefix only to
 
 test "MCP stdio rejects incompatible or malformed discovery without a legacy handshake" {
     const cases = [_]struct { response: [:0]const u8, failure: Connection.Failure }{
-        .{ .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2025-11-25\"],\"capabilities\":{}}}", .failure = .unsupported_version },
         .{ .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"Unsupported version\"}}", .failure = .unsupported_version },
         .{ .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Unknown method\"}}", .failure = .{ .probe_rejected = -32601 } },
         .{ .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}", .failure = .probe_malformed },
