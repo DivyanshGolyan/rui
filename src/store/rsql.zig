@@ -284,16 +284,17 @@ pub const HeadsRead = struct {
     refs: [capacity]change_ring.Id = undefined,
     states: [capacity]?session_head.Head = undefined,
     count: u8 = 0,
+    oldest: u8 = 0,
 
     pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, state: ?session_head.Head) void {
         for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
             place.* = state;
             return;
         };
-        if (heads.count == capacity) return;
-        heads.refs[heads.count] = ref.*;
-        heads.states[heads.count] = state;
-        heads.count += 1;
+        const at = if (heads.count < capacity) heads.count else heads.oldest;
+        heads.refs[at] = ref.*;
+        heads.states[at] = state;
+        if (heads.count < capacity) heads.count += 1 else heads.oldest = (heads.oldest + 1) % capacity;
     }
 
     pub fn find(heads: *const HeadsRead, ref: *const change_ring.Id) ?Found {
@@ -4375,4 +4376,16 @@ test "a real-column index keeps its SQLite spelling and does not add MySQL slots
     try std.testing.expectEqualStrings("SELECT revision FROM session_revision INDEXED BY session_revision_instructions WHERE session_ref=?1 AND instructions_content_id=?2", S.sql);
     try std.testing.expectEqualStrings("SELECT revision FROM session_revision FORCE INDEX (session_revision_instructions) WHERE session_ref=? AND instructions_content_id=?", comptime S.mysql.prepared());
     try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 1 } }), S.mysql.slots);
+}
+
+test "the heads a write reads keep the newest Sessions, each once" {
+    var heads: HeadsRead = .{};
+    var ids: [HeadsRead.capacity + 2]change_ring.Id = undefined;
+    for (&ids, 0..) |*id, n| _ = std.fmt.bufPrint(id, "s{d:0>5}", .{n}) catch unreachable;
+    for (&ids) |*id| heads.record(id, null);
+    heads.record(&ids[ids.len - 1], .idle);
+    try std.testing.expectEqual(@as(?HeadsRead.Found, null), heads.find(&ids[0]));
+    try std.testing.expectEqual(@as(?HeadsRead.Found, null), heads.find(&ids[1]));
+    try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = null }), heads.find(&ids[2]));
+    try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = .idle }), heads.find(&ids[ids.len - 1]));
 }

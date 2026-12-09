@@ -154,8 +154,15 @@ pub fn headOf(row: *const SessionRow) session_head.Head {
     } };
 }
 
+const oracle_facts = rsql.Read(.{
+    .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ session_facts.sql["WITH ".len..],
+    .Args = Named,
+    .Row = SessionRow,
+    .cardinality = .each,
+});
+
 const stored_heads = rsql.Read(.{
-    .sql = "SELECT session_ref,head FROM session WHERE session_ref" ++ in_batch,
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.head FROM session touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
     .Args = Named,
     .Row = struct { session_ref: Ref, head: ?rsql.Blob(session_head.encoding.max_bytes) },
     .cardinality = .each,
@@ -169,7 +176,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
 
     pub fn queue(oracle: *HeadOracle, reader: anytype, sessions: []const change_ring.Id) void {
         oracle.* = .{ .ids = sessions };
-        reader.readEach(session_facts, named(sessions), batch, oracle);
+        reader.readEach(oracle_facts, named(sessions), batch, oracle);
         reader.readEach(stored_heads, named(sessions), batch, oracle);
     }
 

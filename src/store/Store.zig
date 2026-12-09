@@ -124,6 +124,7 @@ pub const Store = struct {
     group_outlived: bool = false,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
+    testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).served;

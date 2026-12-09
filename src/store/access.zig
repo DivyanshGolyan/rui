@@ -537,7 +537,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                     },
                 }
             }
-            if (@import("builtin").is_test and mode != .single and !a.store.engine.batches()) try a.checkHeads();
+            if (@import("builtin").is_test and mode != .single and !a.store.engine.batches() and a.store.testing_head_oracle) try a.checkHeads();
             if (mode != .single and a.obligation_count != 0) {
                 try a.reconcileObligations();
             }
