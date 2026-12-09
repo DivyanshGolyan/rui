@@ -226,9 +226,16 @@ const Job = union(enum) {
     connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange) },
     restart,
 
-    /// A later Host read folds into the queued one; one host_link asked for keeps its ticket.
+    /// A later Host read folds into the queued one; one host_link asked for keeps its ticket. A later restart folds into the
+    /// queued one, which starts after the ask anyway.
     pub fn coalesce(queued: *Job, later: Job) void {
-        if (later.host) |ticket| queued.host = ticket;
+        switch (later) {
+            .host => |ticket| if (ticket) |value| {
+                queued.host = value;
+            },
+            .restart => {},
+            else => unreachable,
+        }
     }
 
     fn deinit(self: Job, gpa: std.mem.Allocator) void {
@@ -286,7 +293,7 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
     .models = .{ .class = .read },
     .defaults = .{ .class = .mutation, .saves = true },
     .move = .{ .class = .mutation, .saves = true },
-    .restart = .{ .class = .mutation, .saves = true },
+    .restart = .{ .class = .mutation, .saves = true, .coalesces = true },
     .saved_connections = .{ .class = .read },
     .connection_detail = .{ .class = .read },
     .connection_check = .{ .class = .read },
@@ -1840,8 +1847,9 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            if (overview.state.hasLeft() or overview.commands.full() or overview.queuedOrRunning(.restart) != null) return;
-            overview.queue(.restart);
+            // Queued even while one runs, so the Host that ends up serving started after every save that asked for it.
+            if (overview.state.hasLeft()) return;
+            overview.commands.add(.restart) catch return;
         }
         fn restartOf(raw: *anyopaque) AppSettings.Restart {
             const overview = owner(raw);
@@ -6614,7 +6622,9 @@ test "Connections keeps staged key cleanup instructions after a failed save on s
 
 test "Settings' restart of the Host runs off the event loop, shows running until it answers, and reports a failure on departure" {
     const Fake = struct {
+        var runs: usize = 0;
         fn restarted(_: *Self, _: client.Requests) anyerror!Restarted {
+            runs += 1;
             var out: Restarted = .{ .category = .restarted };
             out.words.set("restarted") catch unreachable;
             return out;
@@ -6630,11 +6640,24 @@ test "Settings' restart of the Host runs off the event loop, shows running until
     try std.testing.expect(backend.restart_of.?(backend.context).view == .idle);
     backend.restart_host.?(backend.context);
     try std.testing.expect(backend.restart_of.?(backend.context).view == .running);
-    // A second ask while the first runs is not queued.
+    // A second ask while the first is only queued joins it: that restart starts after the ask.
     const queued = overview.commands.queued().len;
     backend.restart_host.?(backend.context);
     try std.testing.expectEqual(queued, overview.commands.queued().len);
+    // An ask while one runs (a second save) is kept and runs once more after it, never dropped.
+    Fake.runs = 0;
+    try overview.dispatch(.all);
+    while (overview.job != .restart or overview.worker.thread == null) {
+        try std.testing.expect(overview.worker.thread != null);
+        try rig.answered();
+        _ = try rig.next(try overview.complete());
+        try overview.dispatch(.all);
+    }
+    backend.restart_host.?(backend.context);
+    backend.restart_host.?(backend.context);
+    try std.testing.expect(overview.commands.holds(.restart));
     try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 2), Fake.runs);
     const shown = backend.restart_of.?(backend.context);
     try std.testing.expect(shown.view == .done);
     try std.testing.expectEqualStrings("restarted", shown.words);
