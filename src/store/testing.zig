@@ -597,25 +597,35 @@ fn rederiveHeads(storage: *Store) !void {
     edits.left(storage.engine.totalChanges());
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const table = try tableRows(storage, arena_state.allocator(), "session");
-    const at = columnIndex(table.names, "session_ref");
-    const stored_at = columnIndex(table.names, "head");
+    const arena = arena_state.allocator();
+    const sessions = try tableRows(storage, arena, "session");
+    const turns = try tableRows(storage, arena, "turn");
+    const ref_at = columnIndex(sessions.names, "session_ref");
+    const head_at = columnIndex(sessions.names, "head");
+    const turn_ref_at = columnIndex(turns.names, "session_ref");
+    const outcome_at = columnIndex(turns.names, "outcome_code");
+    var ids: std.ArrayList(change_ring.Id) = .empty;
+    var stored: std.ArrayList(?[]const u8) = .empty;
+    for (sessions.rows) |row| {
+        const ref = row[ref_at].?;
+        const open_head = if (row[head_at]) |head| head.len > session_head.encoding.idle_bytes.len else true;
+        const open_turn = for (turns.rows) |turn| {
+            if (turn[outcome_at] == null and std.mem.eql(u8, turn[turn_ref_at].?, ref)) break true;
+        } else false;
+        if (!open_head and !open_turn) continue;
+        try ids.append(arena, ref[0..change_ring.id_bytes].*);
+        try stored.append(arena, row[head_at]);
+    }
     var start: usize = 0;
-    while (start < table.rows.len) : (start += 8) {
-        const rows = table.rows[start..@min(table.rows.len, start + 8)];
-        var ids: [8]change_ring.Id = undefined;
-        for (rows, ids[0..rows.len]) |row, *id| id.* = row[at].?[0..change_ring.id_bytes].*;
+    while (start < ids.items.len) : (start += 8) {
+        const stop = @min(ids.items.len, start + 8);
         var heads: [8]?session_head.Head = undefined;
-        store_core.deriveHeadsForTesting(storage, ids[0..rows.len], heads[0..rows.len]) catch |err| {
-            std.debug.print("DEBUG derive failed {t}\n", .{err});
-            return err;
-        };
-        for (ids[0..rows.len], heads[0..rows.len], rows) |*id, head, row| {
+        try store_core.deriveHeadsForTesting(storage, ids.items[start..stop], heads[0 .. stop - start]);
+        for (ids.items[start..stop], heads[0 .. stop - start], stored.items[start..stop]) |*id, head, was| {
             const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
-            if (row[stored_at]) |stored| if (std.mem.eql(u8, stored, bytes.slice())) continue;
+            if (was) |old| if (std.mem.eql(u8, old, bytes.slice())) continue;
             const sql = "UPDATE session SET head=?1 WHERE session_ref=?2";
             const args = .{ Blob{ .bytes = bytes.slice() }, @as([]const u8, id) };
-            std.debug.print("DEBUG head write {s}\n", .{id});
             if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
         }
     }
