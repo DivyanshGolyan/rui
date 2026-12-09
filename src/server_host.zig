@@ -283,13 +283,22 @@ pub const Lifecycle = struct {
     intake_wake: ?std.posix.fd_t = null,
     launch_mutex: std.Io.Mutex = .init,
     diagnostics: ?*HostDiagnostics = null,
+    /// The Store's redo flag (`Store.redoFlag`): set while the Store has given up a lost
+    /// connection's unsaved writes and the execution loop has not yet dropped what it built on
+    /// them. Nothing launches then, and a Store failure the loop meets is the redo's, not a fence.
+    store_redo: ?*const std.atomic.Value(bool) = null,
 
     pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t) Lifecycle {
         return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake };
     }
 
     pub fn launchAllowed(self: *const Lifecycle) bool {
-        return self.phase.load(.acquire) == .open;
+        return self.phase.load(.acquire) == .open and !self.redoing();
+    }
+
+    fn redoing(self: *const Lifecycle) bool {
+        const redo = self.store_redo orelse return false;
+        return redo.load(.acquire);
     }
 
     pub fn stopping(self: *const Lifecycle) bool {
@@ -387,12 +396,14 @@ pub const Lifecycle = struct {
     }
 
     pub fn fenceDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
+        if (self.redoing()) return;
         if (self.fence(.stopping, phase, err) == .stopping) return;
         stderr.print("rui: dispatch fenced after {s} failure: {s}\nHost cannot safely continue; wait for shutdown before restarting this Store. Use saved request handles; do not resubmit uncertain work.\n", .{ phase, @errorName(err) });
         self.wakeListener();
     }
 
     pub fn retainDispatchFence(self: *Lifecycle, phase: []const u8, err: anyerror) void {
+        if (self.redoing()) return;
         _ = self.fence(.fenced, phase, err);
         stderr.print("rui: dispatch fenced after {s} failure: {s}\nNew work is blocked; retained cleanup is still owned. Inspect saved requests; do not resubmit uncertain work.\n", .{ phase, @errorName(err) });
     }

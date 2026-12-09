@@ -87,7 +87,7 @@ pub const Queue = struct {
         return .{ .queue = self };
     }
 
-    fn defers(self: *const Queue) bool {
+    pub fn defers(self: *const Queue) bool {
         return std.Thread.getCurrentId() == self.deferring.load(.monotonic);
     }
 

@@ -674,7 +674,8 @@ pub fn appendCommit(self: *Mysql) bool {
 
 pub fn dropTail(self: *Mysql) void {
     const s = self.state;
-    std.debug.assert(s.inline_commit == .buffered and !s.long_query);
+    // The COMMIT is an Access's own, or a batch's queued ahead of the survey that rides it.
+    std.debug.assert((s.inline_commit == .buffered or s.commit_result != 0) and !s.long_query);
     s.connection.dropCommitTail();
 }
 
@@ -750,15 +751,43 @@ pub fn recover(self: *Mysql) bool {
     defer s.replaced = false;
     switch (mysql_commit.recover(commitFacts(s), s.replaced)) {
         .no => return false,
-        .reconnect => {
-            const owner = self.reconnect() catch return false;
-            if (!mysql_commit.rerunAfter(ownerOf(s.epoch, s.commit_seq), ownerOf(owner.epoch, owner.commit_seq))) {
-                s.failure = error.OwnershipLost;
-                return false;
-            }
-        },
+        .reconnect => if (!self.reconnectUnsaved()) return false,
         .rerun => {},
     }
+    self.forgetLostTransaction();
+    return true;
+}
+
+/// Whether a lost connection can be given up on rather than fenced: see `mysql_commit.rewinds`.
+pub fn rewinds(self: *const Mysql) bool {
+    return mysql_commit.rewinds(commitFacts(self.state));
+}
+
+/// Gives up the transaction a lost connection took with it, on a fresh connection that still owns
+/// the Store and on which nothing landed past our last COMMIT. False, with the failure set, when
+/// either is not so; the Store fences then.
+pub fn rewind(self: *Mysql) bool {
+    const s = self.state;
+    defer s.replaced = false;
+    if (!self.rewinds()) return false;
+    // A lost COMMIT already reconnected and found itself not saved (`settleLostCommit`).
+    if (!s.replaced and !self.reconnectUnsaved()) return false;
+    self.forgetLostTransaction();
+    return true;
+}
+
+fn reconnectUnsaved(self: *Mysql) bool {
+    const s = self.state;
+    const owner = self.reconnect() catch return false;
+    if (!mysql_commit.rerunAfter(ownerOf(s.epoch, s.commit_seq), ownerOf(owner.epoch, owner.commit_seq))) {
+        s.failure = error.OwnershipLost;
+        return false;
+    }
+    return true;
+}
+
+fn forgetLostTransaction(self: *Mysql) void {
+    const s = self.state;
     s.endTransaction();
     s.sink.close();
     s.long_query = false;
@@ -772,7 +801,7 @@ pub fn recover(self: *Mysql) bool {
     s.unguarded = false;
     s.rerunnable = false;
     s.failure = null;
-    return true;
+    s.armed = false;
 }
 
 fn reconnect(self: *Mysql) !mysql_open.Reclaimed {

@@ -213,6 +213,9 @@ pub const Group = struct {
     bytes: u64,
     /// Commits this batch has not announced yet; the Store holds them for one drain at a time.
     announcements: u8,
+    /// The execution loop holds no other Session's work, so nothing later in its pass would share
+    /// the group, and holding it would only add a COMMIT message.
+    alone: bool = false,
 };
 /// A group keeps MySQL's undo and row locks for everything it holds, and a lost group COMMIT
 /// discards all of it, so a group is bounded by the bytes it has sent: one wire batch's worth.
@@ -221,7 +224,7 @@ pub const group_bytes_cap: u64 = 4 * 1024 * 1024;
 /// one question at the two moments the transaction could close: an Access deciding whether its
 /// COMMIT rides its writes, and a drain deciding whether to hold.
 fn groups(g: Group) bool {
-    if (!g.batches or g.fenced or g.observed or g.foreign_waiting) return false;
+    if (!g.batches or g.fenced or g.observed or g.foreign_waiting or g.alone) return false;
     return g.announcements == 0 and g.bytes < group_bytes_cap;
 }
 /// Where alone an Access's writes can carry their own COMMIT: the batch's first write, with the
@@ -829,10 +832,11 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
     var inline_commits: usize = 0;
     for (std.meta.tags(Phase)) |phase| for ([_]bool{ false, true }) |sp| for ([_]bool{ false, true }) |batches|
         for ([_]bool{ false, true }) |observed| for ([_]bool{ false, true }) |foreign| for ([_]bool{ false, true }) |fenced|
-            for (byte_counts) |bytes| for ([_]u8{ 0, 1, 64 }) |announcements| for ([_]bool{ false, true }) |armed| {
+            for (byte_counts) |bytes| for ([_]u8{ 0, 1, 64 }) |announcements| for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |alone| {
                 const s: State = .{ .phase = phase, .savepoint = sp };
-                const g: Group = .{ .batches = batches, .observed = observed, .foreign_waiting = foreign, .fenced = fenced, .bytes = bytes, .announcements = announcements };
-                const wants_open = batches and !observed and !foreign and !fenced and
+                const g: Group = .{ .batches = batches, .observed = observed, .foreign_waiting = foreign, .fenced = fenced, .bytes = bytes, .announcements = announcements, .alone = alone };
+                // A loop holding one Session's work alone has nothing to share a group with.
+                const wants_open = batches and !observed and !foreign and !fenced and !alone and
                     announcements == 0 and bytes < group_bytes_cap;
                 const want_hold = phase == .open and !sp and wants_open;
                 // An Access commits with its writes unless the drain can keep its transaction
@@ -859,6 +863,11 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
     // The byte cap closes a group at the next job boundary, never mid-Access.
     try std.testing.expect(!holds(.{ .phase = .open }, groupFactsForTesting(.{ .batches = true, .bytes = group_bytes_cap })));
     try std.testing.expect(commitsWithWrites(.{ .phase = .first }, true, groupFactsForTesting(.{ .batches = true, .bytes = group_bytes_cap })));
+    // One Session's work alone commits with its writes, as it did before groups.
+    var alone = groupFactsForTesting(.{ .batches = true });
+    alone.alone = true;
+    try std.testing.expect(commitsWithWrites(.{ .phase = .first }, true, alone));
+    try std.testing.expect(!holds(.{ .phase = .open }, alone));
 }
 
 fn groupFactsForTesting(overrides: struct { batches: bool, bytes: u64 = 0 }) Group {

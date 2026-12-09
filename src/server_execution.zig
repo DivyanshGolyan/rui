@@ -1159,11 +1159,21 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .fenced = false,
         };
         run.shared.lifecycle.resetDispatchWake();
+        // With one Session's work or none in custody, nothing else in the pass would share a
+        // group, so each Access commits with its writes and a launch need not wait for the pass.
+        run.shared.store.passAlone(run.slots.occupied <= 1);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
-        // On MySQL the pass's Accesses share one transaction. It commits here at the latest, so
-        // no pass of facts outlives the pass that wrote them, whether or not this pass asked for
-        // a durability ticket.
-        run.shared.store.closeGroup() catch |err| {
+        // On MySQL the pass's Accesses share one transaction. It commits here at the latest, with
+        // the dispatch survey riding its COMMIT, and lands the tickets this pass's launches parked
+        // on, so they start at the next pass.
+        const closed = run.shared.store.closeGroup();
+        // A connection lost during the pass took its unsaved writes with it, and the Store has
+        // reconnected: drop what the pass built on them, and the next pass redoes their work.
+        if (run.shared.store.redoPending()) {
+            if (redoLostPass(run, workspace)) continue;
+            break;
+        }
+        closed catch |err| {
             run.shared.lifecycle.fenceDispatch("pass group commit", err);
             break;
         };
@@ -1185,6 +1195,46 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         if (native.fenced) break;
     }
     traceStop(run, &measurement);
+}
+
+/// Drops everything the loop holds that has not launched, because it may rest on writes a lost
+/// connection took with it: parked launches, preparations, and Bash not yet started. What did
+/// launch stays: its launch was committed first. Then the Store lets the loop in again, and dispatch
+/// redoes the dropped work from what the Store holds, as a restarted Host would: an unsettled model
+/// call goes again through retry admission, an Action admitted but not settled is recovered as
+/// uncertain, and work whose admission was lost is admitted again. False when the Store fenced.
+fn redoLostPass(run: *Run, workspace: *Workspace) bool {
+    workspace.model_admission.deinit();
+    for (run.slots.entries) |*entry| {
+        const slot = &entry.slot;
+        switch (slot.*) {
+            .model_preparing => {
+                workspace.model_preparation.cancel();
+                finishCustodyNow(run, slot);
+            },
+            .model_authenticating => |*active| active.cancelled = true,
+            .model_refreshing => |*active| active.cancelled = true,
+            .model_failure_preparing => |*active| {
+                active.deinit();
+                finishCustodyNow(run, slot);
+            },
+            .provider => |*active| if (active.awaiting_sync != 0) {
+                active.transfer.deinit();
+                finishCustodyNow(run, slot);
+            },
+            .bash_preparing => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+            .free, .bash, .bash_prepared_cleanup, .named_scratch => {},
+        }
+    }
+    // The pass's scans and keys were read from rows that may be gone; start them over, as a new
+    // loop does, so uncertain Actions and retries are scanned again.
+    workspace.turn_state = .{ .capacity_was_full = run.calls.slots.items.len == 0 };
+    run.slot_changes +%= 1;
+    run.shared.store.finishRedo() catch |err| {
+        run.shared.lifecycle.fenceDispatch("lost Store connection", err);
+        return false;
+    };
+    return true;
 }
 
 fn traceStop(run: *Run, measurement: *LifecycleMeasurement) void {
@@ -2775,7 +2825,8 @@ fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
 
 const ParkedStep = enum { launch, wait, discard };
 
-/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch.
+/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch; one
+/// whose group was lost and redone drops the launch, and the loop redoes its work.
 fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8) ParkedStep {
     const allowed = run.shared.lifecycle.launchAllowed();
     const state = run.shared.store.ticketState(ticket);
@@ -2788,7 +2839,7 @@ fn parkedStep(allowed: bool, state: store_module.TicketState) ParkedStep {
     return switch (state) {
         .durable => .launch,
         .pending => .wait,
-        .lost => .discard,
+        .lost, .redone => .discard,
     };
 }
 
@@ -2797,9 +2848,11 @@ test "a parked launch starts only while launching is allowed and its ticket is d
         .{ true, .durable, .launch },
         .{ true, .pending, .wait },
         .{ true, .lost, .discard },
+        .{ true, .redone, .discard },
         .{ false, .durable, .discard },
         .{ false, .pending, .discard },
         .{ false, .lost, .discard },
+        .{ false, .redone, .discard },
     };
     inline for (cases) |case| try std.testing.expectEqual(@as(ParkedStep, case[2]), parkedStep(case[0], case[1]));
 }

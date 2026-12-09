@@ -30,6 +30,9 @@ pub const Syncer = struct {
     done: std.atomic.Value(Ticket) = .init(0),
     failed: bool = false,
     stopping: bool = false,
+    /// Tickets in (after, through] were given up (`giveUpAsked`). Written only by the thread
+    /// holding the Store, which alone asks and reads it.
+    given_up: struct { after: Ticket = 0, through: Ticket = 0 } = .{},
     wal: std.posix.fd_t = -1,
     thread: ?std.Thread = null,
     testing_fault: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
@@ -60,6 +63,39 @@ pub const Syncer = struct {
             _ = std.c.close(wal);
         };
         return ticket;
+    }
+
+    /// Answers a ticket for writes that are not committed yet, without syncing: on MySQL the
+    /// execution loop's group is still open, and its COMMIT lands the ticket through `landAsked`.
+    /// Only the thread holding the Store asks, and only while no helper thread syncs.
+    pub fn askUncommitted(self: *Syncer, generation: u64) Ticket {
+        std.debug.assert(self.thread == null);
+        if (generation <= self.requested_generation) return self.newest();
+        return self.ask(self.requested_version, generation);
+    }
+
+    /// Lands every ticket asked so far: the writes they cover were just committed, which on an
+    /// engine with nothing to sync makes them durable.
+    pub fn landAsked(self: *Syncer) void {
+        std.debug.assert(self.thread == null);
+        const ticket, const generation = blk: {
+            self.hold();
+            defer self.mutex.unlock(self.io);
+            break :blk .{ self.requested, self.requested_generation };
+        };
+        if (ticket > self.done.raw) self.land(ticket, generation);
+    }
+
+    /// Gives up every ticket asked and not landed: the writes they waited on were lost with
+    /// their connection, so they never land, even once a later ticket does.
+    pub fn giveUpAsked(self: *Syncer) void {
+        self.hold();
+        defer self.mutex.unlock(self.io);
+        self.given_up = .{ .after = self.done.raw, .through = self.requested };
+    }
+
+    pub fn givenUp(self: *const Syncer, ticket: Ticket) bool {
+        return ticket > self.given_up.after and ticket <= self.given_up.through;
     }
 
     pub fn durable(self: *const Syncer, ticket: Ticket) bool {
@@ -269,6 +305,31 @@ test "stop syncs what is still requested" {
     syncer.stop();
     try std.testing.expect(syncer.durable(ticket));
     try std.testing.expectEqual(@as(u64, 3), recorder.generations.load(.acquire));
+}
+
+test "a ticket asked before its writes commit lands only when they do, and lands with every earlier one" {
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    const first = syncer.askUncommitted(3);
+    const second = syncer.askUncommitted(5);
+    try std.testing.expect(first < second);
+    // A second ask for writes the first already covers shares its ticket.
+    try std.testing.expectEqual(second, syncer.askUncommitted(4));
+    try std.testing.expect(!syncer.durable(first) and !syncer.durable(second));
+    syncer.landAsked();
+    try std.testing.expect(syncer.durable(first) and syncer.durable(second));
+    try std.testing.expectEqual(@as(u64, 5), recorder.generations.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), recorder.landings.load(.acquire));
+    // Nothing new was asked, so landing again lands nothing.
+    syncer.landAsked();
+    try std.testing.expectEqual(@as(u32, 1), recorder.landings.load(.acquire));
+    // Tickets whose writes were lost are given up, and stay given up once a later one lands.
+    const lost = syncer.askUncommitted(7);
+    syncer.giveUpAsked();
+    try std.testing.expect(syncer.givenUp(lost) and !syncer.givenUp(second));
+    const later = syncer.askUncommitted(9);
+    syncer.landAsked();
+    try std.testing.expect(syncer.durable(later) and syncer.givenUp(lost) and !syncer.givenUp(later));
 }
 
 test "a ticket landed inline before the thread starts is durable" {

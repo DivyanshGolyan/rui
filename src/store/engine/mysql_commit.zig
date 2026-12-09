@@ -33,6 +33,14 @@ pub fn recover(f: Facts, replaced: bool) Recover {
     return if (replaced) .rerun else .reconnect;
 }
 
+/// Whether a lost connection can be reconnected and its unsaved transaction given up instead of
+/// fencing the Store: any loss whose outcome is known to be "nothing landed past what we last
+/// saw", with a login to reconnect with. The Host then redoes the lost work from the Store.
+/// An unknown COMMIT outcome is settled first (`settle`), so it reaches here only as not saved.
+pub fn rewinds(f: Facts) bool {
+    return f.login and f.failure == .connection_lost;
+}
+
 pub fn rerunAfter(ours: Owner, theirs: Owner) bool {
     return theirs.epoch == ours.epoch and theirs.commit_seq == ours.commit_seq;
 }
@@ -126,4 +134,24 @@ test "SH-102 a lost batch runs again only while unsaved and still ours, and once
     try std.testing.expect(!second.rerunnable);
     try std.testing.expectEqual(Recover.no, recover(facts, false));
     try std.testing.expectEqual(Recover.no, recover(facts, true));
+}
+
+test "SH-203 a lost connection is given up and redone exactly when nothing past our last COMMIT can have landed" {
+    const failures = [_]?Failure{ null, .connection_lost, .commit_outcome_unknown, .ownership_lost, .other };
+    var rewound: usize = 0;
+    for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |rerunnable| for ([_]bool{ false, true }) |login| for (failures) |failure| {
+        const facts: Facts = .{ .armed = armed, .rerunnable = rerunnable, .login = login, .failure = failure };
+        const want = login and failure == .connection_lost;
+        try std.testing.expectEqual(want, rewinds(facts));
+        if (want) rewound += 1;
+        // A batch the queue can run again is run again, which a rewind never contradicts: both
+        // need a lost connection and a login, and the rerun is decided first.
+        if (defers(facts)) try std.testing.expect(rewinds(facts));
+    };
+    try std.testing.expectEqual(@as(usize, 4), rewound);
+    // Only an owner row unchanged since our last COMMIT lets the rewound transaction be redone.
+    const ours: Owner = .{ .epoch = 5, .commit_seq = 9 };
+    try std.testing.expect(rerunAfter(ours, ours));
+    try std.testing.expect(!rerunAfter(ours, .{ .epoch = 5, .commit_seq = 10 }));
+    try std.testing.expect(!rerunAfter(ours, .{ .epoch = 6, .commit_seq = 9 }));
 }

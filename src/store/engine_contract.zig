@@ -2747,7 +2747,16 @@ fn sh2_store_mysql_live_a_write_that_loses() !void {
         }
     };
     if (storage.queue().write(Twice.held, .{ &storage, 9000200 })) |_| return error.TestUnexpectedResult else |_| {}
-    try std.testing.expect(storage.isFenced());
+    // The run again lost its connection too: the write is answered lost and the Store gives the
+    // unsaved transaction up over a new connection instead of fencing, so the work can be redone.
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expect(storage.redoPending());
+    try std.testing.expectEqual(@as(u64, 2), state.testing_shape.reconnects);
+    try storage.finishRedo();
+    state.testing_drop_armed = false;
+    try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
+    try storage.queue().write(mt.insertHeld, .{ &storage, 9000200 });
+    try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
 }
 
 fn sh27_store_mysql_live_get_lock_excludes_a() !void {
@@ -3083,7 +3092,15 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
             }
             switch (closer) {
                 .pass_boundary => try storage.closeGroup(),
-                .durability_ticket => _ = try storage.durableTicket(),
+                .durability_ticket => {
+                    // The loop's launch parks on the group instead of committing it; the pass
+                    // boundary's COMMIT lands its ticket.
+                    const ticket = try storage.durableTicket();
+                    try std.testing.expectEqual(batches, storage.engine.inTransaction());
+                    try std.testing.expectEqual(if (batches) store_core.TicketState.pending else .durable, storage.ticketState(ticket));
+                    try storage.closeGroup();
+                    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
+                },
                 .settle => try storage.settle(),
             }
             try std.testing.expect(!storage.engine.inTransaction());
@@ -3102,7 +3119,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
     }
 }
 
-test "SH-201 a pass of Accesses shares one MySQL transaction, which a ticket, a settle or the pass boundary commits" {
+test "SH-201 a pass of Accesses shares one MySQL transaction, which a settle or the pass boundary commits, and which a ticket waits for" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh201_a_pass_of_accesses_shares_one_transaction(case);
@@ -3112,7 +3129,9 @@ test "SH-201 a pass of Accesses shares one MySQL transaction, which a ticket, a 
 
 fn sh202_store_mysql_live_a_lost_group_commit() !void {
     const sessions = 50;
-    for ([_]Drop{ .before_commit, .after_commit }) |drop| {
+    // A drop on the group's COMMIT, either side of it, or on a write in the middle of the group.
+    const Loss = enum { before_commit, after_commit, mid_group };
+    for (std.meta.tags(Loss)) |loss| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
@@ -3120,41 +3139,75 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
         defer storage.close() catch {};
         var root: [protocol.max_store_bytes]u8 = undefined;
         const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
-        const closed = closed: {
-            const deferral = storage.queue().deferOnThisThread();
-            defer deferral.end();
-            for (0..sessions) |n| try configureInPass(&storage, workspace, n);
-            // Every Session of the pass is in one open transaction, and its COMMIT is the one
-            // message this drop lands on.
+        const state = storage.engine.mysql.state;
+        const seq = state.commit_seq;
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        var configured: usize = 0;
+        var ticket: ?store_core.Ticket = null;
+        const closed = closed: for (0..sessions) |n| {
+            if (loss == .mid_group and n == sessions / 2) state.testing_drop = .next_pass;
+            configureInPass(&storage, workspace, n) catch |err| {
+                // The write that met the drop fails; the Store gave the group up, not itself.
+                try std.testing.expect(loss == .mid_group);
+                break :closed @as(anyerror!void, err);
+            };
+            configured += 1;
+            // The first Session's launch parks on the group's COMMIT instead of committing it.
+            if (n == 0) {
+                ticket = try storage.durableTicket();
+                try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket.?));
+                try std.testing.expect(storage.engine.inTransaction());
+            }
+        } else {
             try std.testing.expect(storage.engine.inTransaction());
-            storage.engine.mysql.state.testing_drop = drop;
-            break :closed storage.closeGroup();
+            state.testing_drop = switch (loss) {
+                .before_commit => .before_commit,
+                .after_commit => .after_commit,
+                .mid_group => unreachable,
+            };
+            break :closed @as(anyerror!void, storage.closeGroup());
         };
-        const saved = try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{});
-        // A group is one transaction, so the pass is saved whole or not at all. Nothing of it was
-        // replayable, so a pass that did not land fences instead of running again.
-        switch (drop) {
-            .before_commit => {
-                try std.testing.expectError(error.StoreFenced, closed);
-                try std.testing.expect(storage.isFenced());
-                try std.testing.expectEqual(@as(u64, 0), saved);
-            },
-            .after_commit => {
-                try closed;
-                try std.testing.expect(!storage.isFenced());
-                try std.testing.expectEqual(@as(u64, sessions), saved);
-                for (0..sessions) |n| {
-                    var key: [32]u8 = undefined;
-                    try std.testing.expect(try storage.commandExists(try std.fmt.bufPrint(&key, "pass-{d}", .{n})));
-                }
-            },
-            .none, .next_pass => unreachable,
+        try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
+        // Never a fence: the Store reconnected and still owns the Store.
+        try std.testing.expect(!storage.isFenced());
+        if (loss == .after_commit) {
+            // The COMMIT landed: every Session is saved, and the parked launch may start.
+            try closed;
+            try std.testing.expect(!storage.redoPending());
+            try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket.?));
+            try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+            try std.testing.expectEqual(@as(u64, sessions), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
+            continue;
         }
-        try std.testing.expectEqual(@as(u64, 1), storage.engine.mysql.state.testing_shape.reconnects);
+        if (closed) |_| return error.TestUnexpectedResult else |_| {}
+        try std.testing.expect(configured == @as(usize, if (loss == .mid_group) sessions / 2 else sessions));
+        // The group is gone whole: no Session of it was saved, its launch is dropped, never
+        // started, and the loop builds nothing more until it has dropped what rested on it.
+        try std.testing.expect(storage.redoPending());
+        try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket.?));
+        try std.testing.expect(!storage.engine.inTransaction());
+        try std.testing.expectError(error.StoreFenced, storage.durableTicket());
+        try std.testing.expectError(error.StoreFenced, storage.commandExists("pass-0"));
+        try storage.finishRedo();
+        try std.testing.expect(!storage.redoPending());
+        try std.testing.expectEqual(seq, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+        try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
+        // Redone from the Store: every Session's work is done again and saved.
+        for (0..sessions) |n| try configureInPass(&storage, workspace, n);
+        try storage.closeGroup();
+        try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket.?));
+        try std.testing.expectEqual(@as(u64, sessions), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
+        for (0..sessions) |n| {
+            var key: [32]u8 = undefined;
+            try std.testing.expect(try storage.commandExists(try std.fmt.bufPrint(&key, "pass-{d}", .{n})));
+        }
+        try std.testing.expect(!storage.isFenced());
+        try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
     }
 }
 
-test "SH-202 a lost group COMMIT saves the whole pass or fences, never part of it" {
+test "SH-202 a lost group COMMIT saves the whole pass or gives it up and redoes it, never fencing" {
     if (!try mt.available()) return error.SkipZigTest;
     try sh202_store_mysql_live_a_lost_group_commit();
 }
