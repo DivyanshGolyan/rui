@@ -59,19 +59,16 @@ Runs each state in `scripts/frames.json` on a plain PTY, with libghostty-vt obse
 
 ## Prove a UI PR
 
-Set `HEAD` to the PR head's full SHA and select the changed screens' states from the [feature map](features/README.md). Replace the placeholders in the block below.
+Put a line `Screens: state-a, state-b` in the PR body, with the changed screens' states from the [feature map](features/README.md). On every push of a ready PR, CI's Screens workflow builds the head, captures those states (`frames --jobs`, each state in its own run) and publishes them as the comment admission reads. Editing the line recaptures. To look before pushing:
 
 ```sh
 V=.claude/skills/verify-rui/scripts/verify-rui
 $V build "$HEAD" --pkg-dir "${ZIG_LOCAL_PKG_DIR:-$PWD/zig-pkg}"
-$V frames "$HEAD" --only <states for the changed screens> --sizes 140x40,46x30 [--record]
-$V publish DIR --pr N --all
+$V frames "$HEAD" --only <states> --sizes 140x40,46x30 [--record]
 ```
 
-- Capture the PR head only. A before build doubled every capture in the 2026-12-02 review; `--before BASE` is for diagnosing a regression.
-- Capture after the last Codex fix in `src/`. A later edit to a test inside `src/` loses admission. Admission rules are enforced by `tests/ci/pr_shape.py`.
-- Selected media totals at most 20 MB per publish.
-- Publishing needs push access and permission to dispatch the workflow. Open the PR first to get `N`; screenshot preflight and recovery are in [landing](../../../docs/agents/landing.md#publish-and-merge).
+- Capture the PR head only; `--before BASE` is for diagnosing a regression.
+- Selected media totals at most 20 MB per publish. Admission rules are enforced by `tests/ci/pr_shape.py`.
 - Show the PNGs to the requester when possible.
 
 ## Doctor

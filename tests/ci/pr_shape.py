@@ -165,29 +165,36 @@ def screens_required(changed_paths, *, base=None, graph=None) -> bool:
     return base is not None and bool(paths & revision_ui_paths(base))
 
 
+SCREENS_LINE = re.compile(r"^Screens:[ \t]*(\S[^\n]*)$", re.M)
+
+
+def named_screens(body) -> list[str]:
+    """The frames states a `Screens: a, b` line names; CI's Screens workflow captures them on every push."""
+    found = SCREENS_LINE.search("\n".join(visible_lines(body or "")))
+    return [name.strip(" `") for name in found[1].split(",") if name.strip(" `")] if found else []
+
+
+def naming_refusal(body) -> str | None:
+    if named_screens(body) or screen_evidence(body):
+        return None
+    return ("UI PRs name the frames states CI captures in a line 'Screens: state-a, state-b' (states from "
+            ".claude/skills/verify-rui/features/), or say 'No screen change: <reason>'. "
+            "Editing the PR body reruns this check.")
+
+
 def screen_refusal(body) -> str | None:
     if not screen_evidence(body):
         return ("UI PRs need a visible user-attachments image/video line or a line 'No screen change: <reason>'. "
-                "Run verify-rui frames HEAD, then verify-rui publish DIR --pr PR --all (gh 2.104.0+ and a classic PAT or gh OAuth token with push access). Editing the PR body reruns a failed screen preflight in plan, or admission when plan passed.")
+                "The Screens workflow captures the states the 'Screens:' line names on every push and reruns admission; "
+                "check its run if no screens comment appeared for this head.")
     return None
 
 
-def frames_captured(directory) -> bool:
-    return bool(directory) and os.path.isfile(os.path.join(directory, "index.html"))
-
-
-def ready_refusal(changed_paths, body, *, base=None, repo=None, number=None, frames=None,
-                  needs=None, sticky=None) -> str | None:
+def ready_refusal(changed_paths, body, *, base=None, needs=None, **_) -> str | None:
     if reason := refusal(changed_paths, body, base=base):
         return reason
-    needs, sticky = needs or screens_required, sticky or sticky_screen_evidence
-    if needs(changed_paths, base=base) and (reason := screen_refusal(body)):
-        if frames_captured(frames) or (number and sticky(repo, number)):
-            return None
-        if number:
-            return f"{reason} Screens are stale or missing for this head: re-run verify-rui publish DIR --pr {number}."
-        return (f"{reason} A PR opens with its screens already captured: run verify-rui frames before "
-                "opening and pass `open_pr.py open --frames DIR`, or state 'No screen change: <reason>'.")
+    if (needs or screens_required)(changed_paths, base=base):
+        return naming_refusal(body)
     return None
 
 
@@ -247,11 +254,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", nargs="?", default=os.environ.get("BASE"))
     parser.add_argument("--screens", action="store_true")
+    parser.add_argument("--screens-named", action="store_true", help="a UI PR names the states CI captures")
     parser.add_argument("--screens-required", choices=("true", "false"),
                         help="screen scope already determined for this exact candidate and base")
     args = parser.parse_args()
     body = live_body(os.environ.get("PR_BODY", ""))
-    if args.screens:
+    if args.screens_named:
+        reason = naming_refusal(body)
+    elif args.screens:
         reason = screen_refusal(body)
         if reason and sticky_screen_evidence():
             reason = None

@@ -22,9 +22,8 @@ A pure revert of the one merged PR that broke `main` also merges on green `admis
 Any other non-test change, including CI, build, release or other operational scripts (the rest of `tests/ci/`, workflows and `build.zig`), needs Codex clean on the new head again.
 Performance changes include A/B numbers.
 
-Screens show the PR head only, with no before capture (Divyansh, 2026-12-02). Capture and publish them as [verify-rui](../../.claude/skills/verify-rui/SKILL.md#frames) says, once the PR number exists; select states with its [feature map](../../.claude/skills/verify-rui/features/README.md).
-Publish the frames before marking the PR ready: `plan` checks screen evidence before the build and tests, and `admission` checks it again before merge.
-The workflow waits for a running screen preflight, reruns `plan` after a failed one, and reruns `admission` when only `admission` missed the evidence. A manual recovery rerun uses the same jobs; a timeout or ambiguous ready transition leaves a warning.
+Screens show the PR head only, with no before capture (Divyansh, 2026-12-02). A UI PR names its states on one line, `Screens: state-a, state-b`, chosen from the [feature map](../../.claude/skills/verify-rui/features/README.md); `plan` refuses a UI PR without that line or `No screen change:`.
+On every push of a ready PR, [the Screens workflow](../../.github/workflows/screens.yml) builds the head, captures those states beside the tests and publishes them; its comment reruns `admission` if `admission` finished first. Tests never wait for screens. `verify-rui frames` stays the way to look at a screen while working.
 Admission accepts a sticky screens comment for the current head, or for an earlier head that the current one only extends with commits touching no `src/` file, so capture after the last Codex fix.
 A change that provably draws nothing different may instead carry `No screen change: <nonempty reason>` on its own line.
 Interaction changes show the sequence with a recording or labelled before/after screenshots, stating the source revision, terminal surface and limits, keeping raw capture provenance, and excluding secrets.

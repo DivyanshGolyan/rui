@@ -1,0 +1,109 @@
+name: Screens
+# Captures the frames states a ready PR's `Screens:` line names, on every push, beside the tests:
+# one runner builds the head, captures each state in its own fresh run and publishes them through
+# verify-rui publish, whose screens-comment.yml posts the comment admission reads.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: write
+  pull-requests: read
+  actions: write
+
+# Captures restore main's build caches and never publish them.
+cache-mode: read
+
+jobs:
+  capture:
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'edited' || github.event.changes.body != null) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # On the job, so an event whose job is skipped (a title edit) never cancels a running capture.
+    concurrency:
+      group: screens-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR: ${{ github.event.pull_request.number }}
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Select the named states
+        id: select
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, 'tests/ci')
+          import pr_shape
+          event = json.load(open(os.environ['GITHUB_EVENT_PATH']))
+          states = pr_shape.named_screens(pr_shape.live_body(os.environ.get('PR_BODY', '')))
+          # An edit that only rewords the body keeps the screens already published for this head.
+          if event['action'] == 'edited' and states and pr_shape.sticky_screen_evidence():
+              states = []
+          scenario = json.load(open('.claude/skills/verify-rui/scripts/frames.json'))
+          upgrade = any(s.get('upgrade') for s in scenario['states'] if s['name'] in states)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('states=' + ','.join(states), file=output)
+              print('upgrade=' + str(upgrade).lower(), file=output)
+          print('Capturing: ' + (', '.join(states) or 'nothing'))
+          PY
+      - uses: ./.github/actions/setup
+        if: ${{ steps.select.outputs.states != '' }}
+        with:
+          targets: '["human-cli-integration"]'
+          cache-part: baseline
+          reuse-screen-observer: 'true'
+          publish-caches: 'false'
+      - name: Install Playwright with Chromium
+        if: ${{ steps.select.outputs.states != '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/node-tools"
+          npm install --prefix "$RUNNER_TEMP/node-tools" --no-audit --no-fund playwright
+          "$RUNNER_TEMP/node-tools/node_modules/.bin/playwright" install --with-deps chromium
+          echo "NODE_PATH=$RUNNER_TEMP/node-tools/node_modules" >> "$GITHUB_ENV"
+      - name: Build the head
+        if: ${{ steps.select.outputs.states != '' }}
+        env:
+          UPGRADE: ${{ steps.select.outputs.upgrade }}
+        run: |
+          set -euo pipefail
+          echo "VERIFY_RUI_CACHE=$RUNNER_TEMP/verify-rui" >> "$GITHUB_ENV"
+          export VERIFY_RUI_CACHE="$RUNNER_TEMP/verify-rui"
+          bash src/fetch_screen_dependencies.sh
+          .claude/skills/verify-rui/scripts/verify-rui build "$HEAD_SHA" --source "$GITHUB_WORKSPACE" $([ "$UPGRADE" = true ] && echo --upgrade)
+      - name: Capture the named states
+        id: frames
+        if: ${{ steps.select.outputs.states != '' }}
+        env:
+          STATES: ${{ steps.select.outputs.states }}
+          # The runner is a fresh single-use account with no other Rui Hosts.
+          VERIFY_RUI_UPGRADE_FIXTURE_USER: runner
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frames"
+          echo "out=$out" >> "$GITHUB_OUTPUT"
+          .claude/skills/verify-rui/scripts/verify-rui frames "$HEAD_SHA" --only "$STATES" \
+            --sizes 140x40,46x30 --jobs "$(nproc)" --out "$out"
+      - name: Publish the screens
+        # Only a capture where every named state passed is published, so a failed state leaves admission red.
+        if: ${{ steps.select.outputs.states != '' }}
+        env:
+          OUT: ${{ steps.frames.outputs.out }}
+          # Images go to the public rui-screens R2 bucket and are kept for good; pr-screens holds the manifests.
+          RUI_SCREENS_MEDIA_URL: ${{ vars.RUI_SCREENS_MEDIA_URL }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_SCREENS_ACCESS_KEY_ID: ${{ secrets.R2_SCREENS_ACCESS_KEY_ID }}
+          R2_SCREENS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCREENS_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          export RUI_SCREENS_REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          .claude/skills/verify-rui/scripts/verify-rui publish "$OUT" --pr "$PR" --repo "$GITHUB_REPOSITORY" --all

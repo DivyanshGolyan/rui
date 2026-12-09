@@ -1620,10 +1620,12 @@ while True:
                 self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
                 if name != "tool-open-long":
                     self.assertIn({"gone": "▸"}, state["steps"])
-                status = "  Bash succeeded. Exit code: 0." if name == "tool-open-long" else "  Bash failed. Exit code: 1."
-                label = "  stdout:" if name == "tool-open-long" else "  stderr:"
-                self.assertIn(status, state["expect"])
-                self.assertIn(label, state["expect"])
+                printed = "  output line 01" if name == "tool-open-long" else "  usage: example"
+                self.assertIn(printed, state["expect"])
+                if name != "tool-open-long":
+                    self.assertIn("  Bash failed. Exit code: 1.", state["expect"])
+                for hidden in ("  Bash succeeded. Exit code: 0.", "  stdout:", "  stderr:"):
+                    self.assertNotIn(hidden, state["expect"])
                 self.assertFalse(any(step.get("gone", "").startswith(("Bash ", "stdout:", "stderr:")) for step in state["steps"]))
                 self.assertTrue(any(text.startswith("  ") for text in state["expect"]))
                 self.assertIn({"gone": "Opening tool output…"}, state["steps"])
@@ -1634,7 +1636,7 @@ while True:
         self.assertEqual(keys.count("C-o"), 1)
         self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
         self.assertIn("▸ Output", states["tool-open-long"]["expect"])
-        self.assertIn("  ┄ 32 more lines", states["tool-open-long"]["expect"])
+        self.assertIn("  ┄ 30 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
         self.assertIn("✓ 3 steps", states["chat"]["expect"])
@@ -1700,20 +1702,20 @@ while True:
             {"mouse": {"at": "3 steps", "do": "click"}},
             {"wait": "✓ List project files"},
             {"keys": ["C-o"]},
-            {"wait": "  stderr:"},
+            {"wait": "  usage: example"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"]},
             {"wait": "  unknown option --help"},
             {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
             {"mouse": {"at": "List project files", "do": "click"}},
-            {"wait": "  Bash succeeded. Exit code: 0."},
+            {"wait": "  README.md"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},
         ])
         for text in ("✓ List project files", "  README.md", "  src",
                      "× Fail with exit 127", "× Fail with an excerpt",
-                     "  Bash succeeded. Exit code: 0.", "  stdout:", "  Bash failed. Exit code: 1.", "  stderr:",
+                     "  Bash failed. Exit code: 1.",
                      "  usage: example", "  unknown option --help"):
             self.assertIn(text, state["expect"])
 
@@ -3250,6 +3252,43 @@ os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *args])
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(calls[-1], ["api", "--method", "POST", "repos/DivyanshGolyan/rui/actions/workflows/screens-comment.yml/dispatches", "-f", "ref=main", "-f", "inputs[pr]=1549", "-f", f"inputs[head]={self.head}", "-f", f"inputs[gen]={gen}"])
             self.assertIn("actions/workflows/screens-comment.yml", result.stdout)
+
+    def test_publish_with_a_media_store_uploads_images_and_commits_only_manifests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / "frames"
+            self.comparison(out)
+            remote, log, env = self.publish_fixture(root)
+            curl = root / "bin" / "curl"
+            curl.write_text("#!" + sys.executable + "\n" + """import json, os, sys
+with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.stdin.read(), *sys.argv[1:]]) + '\\n')
+""")
+            curl.chmod(0o755)
+            account = "0123456789abcdef0123456789abcdef"
+            env.update(RUI_SCREENS_MEDIA_URL="https://pub-1.r2.dev/", R2_ACCOUNT_ID=account,
+                       R2_SCREENS_ACCESS_KEY_ID="key", R2_SCREENS_SECRET_ACCESS_KEY="secret")
+            result = self.publish_run(out, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            gen = calls[-1][-1].removeprefix("inputs[gen]=")
+            prefix = f"pr-1549/{self.head}/{gen}"
+            uploads = [call for call in calls if call[0] == "curl"]
+            self.assertTrue(uploads)
+            for call in uploads:
+                self.assertEqual(call[1], 'user = "key:secret"\n')
+                self.assertNotIn("secret", " ".join(call[2:]))
+                self.assertTrue(call[-1].startswith(f"https://{account}.r2.cloudflarestorage.com/rui-screens/{prefix}/"))
+                kind = {"png": "image/png", "gif": "image/gif"}[call[-1].rsplit(".", 1)[1]]
+                self.assertIn(f"Content-Type: {kind}", call)
+            self.assertIn(f"rui-screens/{prefix}/before/changed%40140x40.png", " ".join(c[-1] for c in uploads))
+            files = subprocess.check_output(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "pr-screens"], text=True).split()
+            self.assertEqual(sorted(files), [f"{prefix}/{name}" for name in ("diff.json", "shots-meta.json", "shots.json")])
+            meta = json.loads(subprocess.check_output(["git", "--git-dir", str(remote), "show", f"pr-screens:{prefix}/shots-meta.json"], text=True))
+            self.assertEqual(meta, {"head": self.head, "base": self.base, "media": f"https://pub-1.r2.dev/{prefix}"})
+            del env["R2_SCREENS_SECRET_ACCESS_KEY"]
+            refused = self.publish_run(out, env)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("R2_SCREENS_SECRET_ACCESS_KEY", refused.stderr)
 
     def test_publish_immutable_generations_scr_2(self):
         with tempfile.TemporaryDirectory() as directory:

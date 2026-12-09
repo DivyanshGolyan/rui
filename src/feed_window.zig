@@ -167,6 +167,8 @@ const Fold = struct {
     gap: u1 = 0,
     prefix: ?FoldDoc = null,
     first: ?FoldLine = null,
+    /// Cells the entry's later lines start right of the window's edge: a step's open parts sit under its tool's words.
+    inset: u16 = 0,
 };
 
 pub const Window = struct {
@@ -488,7 +490,9 @@ pub const Window = struct {
             if (fold.prefix) |*prefix| rows +|= prefix.lineRows(layout, 0);
             if (fold.first) |*first| return rows +| first.doc.lineRows(layout, 0);
         }
-        const source = self.document.lineRowsWithSuffix(layout, offset, self.endingSuffix(entry, offset, presentation));
+        var inset = layout;
+        if (offset != entry.offset) inset.width -|= fold.inset;
+        const source = self.document.lineRowsWithSuffix(inset, offset, self.endingSuffix(entry, offset, presentation));
         var note: NoteLine = .{};
         return rows +| source +| if (note.init(self, entry, offset, presentation)) note.document.lineRows(layout, 0) else 0;
     }
@@ -703,7 +707,33 @@ pub const Window = struct {
             if (fold.prefix) |prefix| height += try self.printHeld(FoldDoc, prefix, null, window, top, colour, plain, colours, arena);
             if (fold.first) |first| return height +| try self.printHeld(FoldDoc, first.doc, first.copied, window, top + height, colour, plain, colours, arena);
         }
-        return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena);
+        if (offset == entry.offset or fold.inset == 0) return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena);
+        const rows = try self.printOwn(window.child(.{ .x_off = fold.inset }), entry, offset, top, colour, plain, colours, presentation, arena);
+        insetGround(window, top, rows, fold.inset);
+        return rows;
+    }
+
+    /// How far a step's later lines sit in: under its words when its step row draws, at the edge when its heading is
+    /// too long for one and draws as its own.
+    fn stepInset(step: ?FoldLine) u16 {
+        return if (step == null) 0 else marker_cells;
+    }
+
+    /// Cells the line at `offset` is drawn in from the view's edge: a step's later lines sit under its words.
+    pub fn lineInset(self: *const Window, offset: usize, layout: viewport.Layout, presentation: Presentation) u16 {
+        const point = self.pointAt(offset) orelse return 0;
+        if (point.offset == 0) return 0;
+        return self.foldFor(self.indexOf(point.key).?, layout, presentation).inset;
+    }
+
+    /// Carries each row's ground under the cells a line was inset by, so a band or well still spans the view.
+    fn insetGround(window: vaxis.Window, top: i17, rows: u16, inset: u16) void {
+        var row: i32 = @max(top, 0);
+        while (row < @min(@as(i32, top) + rows, window.height)) : (row += 1) {
+            const cell = window.readCell(inset, @intCast(row)) orelse continue;
+            const ground: vaxis.Style = .{ .bg = cell.style.bg, .reverse = cell.style.reverse };
+            for (0..inset) |col| window.writeCell(@intCast(col), @intCast(row), .{ .style = ground });
+        }
     }
 
     /// Prints a substitute line held in `arena` for as long as the drawn cells, then points its copied cells at the document.
@@ -791,12 +821,19 @@ pub const Window = struct {
         return switch (role) {
             .plain => .{ .shown_end = end, .gap = gap },
             .hidden => .{ .shown_end = entry.offset },
-            .member => .{ .shown_end = end, .gap = gap, .first = self.stepDoc(index, layout, presentation) },
-            .first => |head| if (head.open) .{
-                .shown_end = end,
-                .gap = gap,
-                .prefix = self.headerDoc(layout, presentation, head.group, true),
-                .first = self.stepDoc(index, layout, presentation),
+            .member => member: {
+                const step = self.stepDoc(index, layout, presentation);
+                break :member .{ .shown_end = end, .gap = gap, .first = step, .inset = stepInset(step) };
+            },
+            .first => |head| if (head.open) open: {
+                const step = self.stepDoc(index, layout, presentation);
+                break :open .{
+                    .shown_end = end,
+                    .gap = gap,
+                    .prefix = self.headerDoc(layout, presentation, head.group, true),
+                    .first = step,
+                    .inset = stepInset(step),
+                };
             } else .{
                 .shown_end = @min(self.document.lineEnd(entry.offset) + 1, end),
                 .gap = gap,
@@ -928,7 +965,7 @@ pub const Window = struct {
 
     /// The feed item the keys move to from `from`: a drawn entry, where a closed run's header stands for its whole run.
     /// Null when no item lies that way; an item no longer held counts as none, so the step starts at the newest.
-    pub fn item(self: *const Window, from: ?Key, step: ItemStep) ?Key {
+    fn item(self: *const Window, from: ?Key, step: ItemStep) ?Key {
         const start: ?usize = if (step == .newest) null else if (from) |key| self.indexOf(key) else null;
         var index: usize = start orelse self.count;
         if (start == null or step == .previous) {
@@ -944,6 +981,54 @@ pub const Window = struct {
         }
         return null;
     }
+
+    /// Where the feed's keys stand: an item, or one long part of an open tool row.
+    pub const Spot = struct { key: Key, part: ?tool_fold.Side = null };
+
+    /// The spot the keys move to from `from`: item to item, stepping through an open tool row's long parts (the ones
+    /// a mark opens) between its heading and the next item. A part no longer drawn counts as its item.
+    pub fn spot(self: *const Window, from: ?Spot, step: ItemStep) ?Spot {
+        const here = if (step == .newest) null else from;
+        const at = here orelse return .{ .key = self.item(null, step) orelse return null };
+        if (self.indexOf(at.key) == null) return .{ .key = self.item(null, .newest) orelse return null };
+        const part = if (at.part) |side| if (self.partLine(at.key, side) != null) side else null else null;
+        switch (step) {
+            .newest => unreachable,
+            .next => {
+                for (std.enums.values(tool_fold.Side)) |side| {
+                    if (part != null and @backingInt(side) <= @backingInt(part.?)) continue;
+                    if (self.partLine(at.key, side) != null) return .{ .key = at.key, .part = side };
+                }
+                return .{ .key = self.item(at.key, .next) orelse return null };
+            },
+            .previous => {
+                if (part) |current| {
+                    if (current == .output and self.partLine(at.key, .input) != null) return .{ .key = at.key, .part = .input };
+                    return .{ .key = at.key };
+                }
+                const before = self.item(at.key, .previous) orelse return null;
+                for ([_]tool_fold.Side{ .output, .input }) |side| if (self.partLine(before, side) != null) return .{ .key = before, .part = side };
+                return .{ .key = before };
+            },
+        }
+    }
+
+    /// Where the line of the mark that opens or closes part `side` of row `key` starts in the document (`┄ N more lines`
+    /// or `┄ show less`), if that part is long enough to open.
+    pub fn partLine(self: *const Window, key: Key, side: tool_fold.Side) ?PartLine {
+        const entry = self.entries[self.indexOf(key) orelse return null];
+        var first: ?usize = null;
+        for (self.targets[0..self.target_count]) |target| {
+            if (target.point.key.order(key) != .eq or target.target.part != side) continue;
+            first = @min(first orelse target.point.offset, target.point.offset);
+        }
+        var line = entry.offset + (first orelse return null);
+        while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
+        return .{ .offset = line, .index = @intCast(std.mem.count(u8, self.document.bytes[entry.offset..line], "\n")) };
+    }
+
+    /// Where a part's lit line starts: its byte offset in the document, and which of its entry's lines it is.
+    pub const PartLine = struct { offset: usize, index: u32 };
 
     fn isItem(self: *const Window, index: usize) bool {
         return self.entries[index].length != 0 and self.roleOf(index) != .hidden;
@@ -2243,6 +2328,12 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
             try testing.expectEqual(colour and step_open, std.meta.eql(drawn, colours.selection));
         }
         try testing.expectEqual(step_open, plain.toolOpenAt(.{ .offset = 0 }, layout, .{}));
+        // An open step's output sits under the step's words, its ground carried to the view's edge.
+        if (step_open and width >= 20) {
+            try testing.expectEqualStrings("        edited", line.row(step + 1, &storage));
+            const ground = screen.readCell(marker_cells, step + 1).?.style.bg;
+            for (0..marker_cells) |col| try testing.expectEqual(ground, screen.readCell(@intCast(col), step + 1).?.style.bg);
+        }
     };
 }
 
@@ -2479,4 +2570,65 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     try testing.expectEqualDeep(Window.Act{ .tool = at(30) }, window.itemAct(at(30)).?.act);
     _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&lone), .{}, &.{});
     try testing.expect(window.itemAct(at(50)).?.open);
+    // An open tool row's long parts are spots between its heading and the next item; a short part is not.
+    var parted: viewport.Sized(256, true) = .{};
+    try parted.append(fold.heading_marker ++ "Edit b.zig\n" ++ "▸ Input\n" ++ "▸ Output\n");
+    try parted.prepare();
+    // Offsets count in the prepared text, which no longer holds the heading marker.
+    const input_at = std.mem.indexOf(u8, Text.fromDocument(&parted).bytes, "▸ Input").?;
+    const output_at = std.mem.indexOf(u8, Text.fromDocument(&parted).bytes, "▸ Output").?;
+    const part = struct {
+        fn of(side: tool_fold.Side) View.Collapsed {
+            return .{ .position = 50, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = side };
+        }
+    }.of;
+    const Spot = Window.Spot;
+    const SpotStep = struct { from: ?Spot, step: Window.ItemStep, to: ?Spot };
+    const both = [_]MessageTarget{ .{ .offset = input_at, .target = part(.input) }, .{ .offset = output_at, .target = part(.output) } };
+    _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, &both);
+    for ([_]SpotStep{
+        .{ .from = null, .step = .newest, .to = .{ .key = at(50) } },
+        .{ .from = .{ .key = at(40) }, .step = .next, .to = .{ .key = at(50) } },
+        .{ .from = .{ .key = at(50) }, .step = .next, .to = .{ .key = at(50), .part = .input } },
+        .{ .from = .{ .key = at(50), .part = .input }, .step = .next, .to = .{ .key = at(50), .part = .output } },
+        .{ .from = .{ .key = at(50), .part = .output }, .step = .next, .to = null },
+        .{ .from = .{ .key = at(50), .part = .output }, .step = .previous, .to = .{ .key = at(50), .part = .input } },
+        .{ .from = .{ .key = at(50), .part = .input }, .step = .previous, .to = .{ .key = at(50) } },
+        .{ .from = .{ .key = at(50) }, .step = .previous, .to = .{ .key = at(40) } },
+    }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
+    try testing.expectEqual(window.entries[window.indexOf(at(50)).?].offset + output_at, window.partLine(at(50), .output).?.offset);
+    // Only the output is long: the keys skip the input, and come back up from the next item onto the output.
+    _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, both[1..]);
+    try window.append(&.{.{ .key = at(60), .text = .{ .bytes = "after\n" }, .at = 190 }});
+    for ([_]SpotStep{
+        .{ .from = .{ .key = at(50) }, .step = .next, .to = .{ .key = at(50), .part = .output } },
+        .{ .from = .{ .key = at(50), .part = .output }, .step = .previous, .to = .{ .key = at(50) } },
+        .{ .from = .{ .key = at(50), .part = .output }, .step = .next, .to = .{ .key = at(60) } },
+        .{ .from = .{ .key = at(60) }, .step = .previous, .to = .{ .key = at(50), .part = .output } },
+        // A part no longer drawn counts as its item.
+        .{ .from = .{ .key = at(50), .part = .input }, .step = .next, .to = .{ .key = at(50), .part = .output } },
+    }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
+}
+
+test "feed_window a step's later lines sit under its words only when its step row draws" {
+    const fold = @import("tool_fold.zig");
+    var short: viewport.Sized(512, true) = .{};
+    try short.append(fold.heading_marker ++ "Edit b.zig\n" ++ fold.output_marker ++ "  edited\n");
+    try short.prepare();
+    var long: viewport.Sized(512, true) = .{};
+    try long.append(fold.heading_marker ++ "Edit " ++ @as([step_heading_limit]u8, @splat('b')) ++ "\n" ++ fold.output_marker ++ "  edited\n");
+    try long.prepare();
+    var window: Window = .{};
+    try window.append(&.{
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&short), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&long), .tight = true, .at = 115, .joins_group = true },
+        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&short), .tight = true, .at = 120 },
+    });
+    try window.toggleGroup(.{ .position = 20 });
+    const layout: viewport.Layout = .{ .width = 60, .method = .unicode };
+    for ([_]struct { key: u64, inset: u16 }{ .{ .key = 20, .inset = marker_cells }, .{ .key = 30, .inset = 0 }, .{ .key = 40, .inset = 0 } }) |case| {
+        const entry = window.entries[window.indexOf(.{ .position = case.key }).?];
+        try testing.expectEqual(@as(u16, 0), window.lineInset(entry.offset, layout, .{}));
+        try testing.expectEqual(case.inset, window.lineInset(window.document.lineEnd(entry.offset) + 1, layout, .{}));
+    }
 }
