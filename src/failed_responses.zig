@@ -5,10 +5,18 @@ const pages = @import("os/pages.zig");
 const protocol = @import("protocol.zig");
 const Text = @import("json_scalar.zig").Text;
 
+const record_format = @import("failed_response_record.zig");
+const Record = record_format.Record;
+const naming = @import("failed_response_name.zig");
+const NameBuffer = naming.NameBuffer;
+const nameFor = naming.nameFor;
+const parse = naming.parse;
+const Part = naming.Part;
+
 pub const directory = "diagnostics/failed-responses";
-pub const capture_cap_bytes: u64 = 16 * 1024 * 1024;
-pub const total_cap_bytes: u64 = 64 * 1024 * 1024;
-pub const max_records = 256;
+pub const capture_cap_bytes = record_format.capture_cap_bytes;
+pub const total_cap_bytes = record_format.total_cap_bytes;
+pub const max_records = record_format.max_records;
 const max_metadata_bytes = 8192;
 const copy_window_bytes = 64 * 1024;
 
@@ -26,17 +34,8 @@ const RetainScratch = struct {
     encoded: [max_metadata_bytes]u8,
 };
 
-pub const Limits = struct {
-    capture_bytes: u64 = capture_cap_bytes,
-    total_bytes: u64 = total_cap_bytes,
-    records: usize = max_records,
-};
-
-pub const Transfer = enum {
-    complete,
-    interrupted,
-    capture_failed,
-};
+pub const Limits = record_format.Limits;
+pub const Transfer = record_format.Transfer;
 
 pub const Source = struct {
     file: std.Io.File,
@@ -52,7 +51,7 @@ pub const Failure = struct {
     request_id: []const u8 = "",
 };
 
-pub const Status = enum { complete, partial, omitted };
+pub const Status = record_format.Status;
 
 pub const Retained = struct {
     sequence: u64,
@@ -84,45 +83,19 @@ pub fn exportRecord(io: std.Io, store_dir: std.Io.Dir, binding: attempt.AttemptB
     const mapped = try pages.Mapped(ExportScratch).map();
     defer mapped.unmap();
     const scratch = mapped.value;
-    var selected: ?Name = null;
+    var selection: record_format.Selection = .{ .binding = binding };
     const listing = scratch.listing.start(dir);
-    while (try listing.next(io)) |entry| {
-        const name = parse(entry.name) orelse continue;
-        if (name.part != .metadata or name.binding.operation_id != binding.operation_id or name.binding.attempt_ordinal != binding.attempt_ordinal) continue;
-        if (selected != null) return error.AmbiguousFailedResponse;
-        selected = name;
-    }
-    const record = selected orelse return error.FailedResponseNotFound;
+    while (try listing.next(io)) |entry| selection.offer(entry.name);
+    const record = try selection.chosen();
     var name_buffer: NameBuffer = undefined;
     const metadata_name = nameFor(&name_buffer, record.sequence, binding, .metadata);
     const metadata_bytes = &scratch.metadata;
     const metadata_length = try readWindow(io, dir, metadata_name, 0, metadata_bytes, null, max_metadata_bytes);
-    const Header = struct {
-        operation: Text,
-        attempt: Text,
-        turn: Text,
-        status: Status,
-        body: ?Text,
-        retained_bytes: Text,
-        retained_sha256: ?Text,
-    };
-    var arena = std.heap.FixedBufferAllocator.init(&scratch.parse_arena);
-    const metadata = std.json.parseFromSlice(Header, arena.allocator(), metadata_bytes[0..metadata_length], .{ .ignore_unknown_fields = true }) catch return error.InvalidFailedResponseRecord;
-    defer metadata.deinit();
-    const header = metadata.value;
-    if ((std.fmt.parseInt(u64, header.operation.slice, 10) catch return error.InvalidFailedResponseRecord) != binding.operation_id or
-        (std.fmt.parseInt(u64, header.attempt.slice, 10) catch return error.InvalidFailedResponseRecord) != binding.attempt_ordinal or
-        (std.fmt.parseInt(u64, header.turn.slice, 10) catch return error.InvalidFailedResponseRecord) != binding.turn_id) return error.InvalidFailedResponseRecord;
-    if (part == .metadata) return sink.append(metadata_bytes[0..metadata_length]);
-    if (header.status == .omitted) return error.FailedResponseBodyOmitted;
-    const body_name = nameFor(&name_buffer, record.sequence, binding, .body);
-    if (!std.mem.eql(u8, (header.body orelse return error.InvalidFailedResponseRecord).slice, body_name)) return error.InvalidFailedResponseRecord;
-    const length = std.fmt.parseInt(u64, header.retained_bytes.slice, 10) catch return error.InvalidFailedResponseRecord;
-    if (length > capture_cap_bytes) return error.InvalidFailedResponseRecord;
-    var expected: [32]u8 = undefined;
-    const hex = (header.retained_sha256 orelse return error.InvalidFailedResponseRecord).slice;
-    if (hex.len != 64) return error.InvalidFailedResponseRecord;
-    _ = std.fmt.hexToBytes(&expected, hex) catch return error.InvalidFailedResponseRecord;
+    const body = try record_format.judge(metadata_bytes[0..metadata_length], binding, record.sequence, part == .metadata, &scratch.parse_arena, &name_buffer) orelse
+        return sink.append(metadata_bytes[0..metadata_length]);
+    const body_name = body.name;
+    const length = body.length;
+    const expected = body.digest;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     const window = &scratch.window;
     var offset: u64 = 0;
@@ -174,12 +147,7 @@ pub fn retain(io: std.Io, dir: std.Io.Dir, limits: Limits, source: Source, failu
     const body = nameFor(&body_name, sequence, failure.binding, .body);
     var digest: [32]u8 = undefined;
     const omission: ?anyerror = if (copyBody(io, dir, sequence, failure.binding, source.file, kept, &digest, &scratch.window)) null else |err| err;
-    const status: Status = if (omission != null)
-        .omitted
-    else if (source.transfer == .complete and kept == source.length)
-        .complete
-    else
-        .partial;
+    const status: Status = .of(omission == null, source.transfer, kept, source.length);
     var writer: std.Io.Writer = .fixed(&scratch.encoded);
     encodeMetadata(&writer, .{
         .failure = failure,
@@ -198,50 +166,6 @@ pub fn retain(io: std.Io, dir: std.Io.Dir, limits: Limits, source: Source, failu
     return .{ .sequence = sequence, .status = status, .omission = omission };
 }
 
-const Part = enum { body, metadata, body_tmp, metadata_tmp };
-const NameBuffer = [96]u8;
-const suffixes = [_][]const u8{ ".body", ".json", ".body.tmp", ".json.tmp" };
-
-const Name = struct { sequence: u64, binding: attempt.AttemptBinding, part: Part };
-
-fn nameFor(buffer: *NameBuffer, sequence: u64, binding: attempt.AttemptBinding, part: Part) []const u8 {
-    return std.fmt.bufPrint(buffer, "response-{d}-{d}-{d}{s}", .{
-        sequence, binding.operation_id, binding.attempt_ordinal, suffixes[@backingInt(part)],
-    }) catch unreachable;
-}
-
-fn parse(name: []const u8) ?Name {
-    const prefix = "response-";
-    if (!std.mem.startsWith(u8, name, prefix)) return null;
-    const part: Part = for ([_]Part{ .body_tmp, .metadata_tmp, .body, .metadata }) |candidate| {
-        if (std.mem.endsWith(u8, name, suffixes[@backingInt(candidate)])) break candidate;
-    } else return null;
-    var fields = std.mem.splitScalar(u8, name[prefix.len .. name.len - suffixes[@backingInt(part)].len], '-');
-    var values: [3]u64 = undefined;
-    for (&values) |*value| value.* = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
-    if (fields.next() != null or values[0] == 0) return null;
-    const parsed: Name = .{ .sequence = values[0], .binding = .{
-        .turn_id = 0,
-        .operation_id = values[1],
-        .attempt_ordinal = values[2],
-    }, .part = part };
-    var canonical: NameBuffer = undefined;
-    if (!std.mem.eql(u8, name, nameFor(&canonical, parsed.sequence, parsed.binding, part))) return null;
-    return parsed;
-}
-
-const Record = struct { sequence: u64, binding: attempt.AttemptBinding, bytes: u64 };
-
-fn evictionCount(records: []const Record, limits: Limits, incoming: u64) usize {
-    var total: u64 = 0;
-    for (records) |record| total +|= record.bytes;
-    var evicted: usize = 0;
-    while (evicted < records.len and
-        (records.len - evicted + 1 > limits.records or total +| incoming > limits.total_bytes)) : (evicted += 1)
-        total -= records[evicted].bytes;
-    return evicted;
-}
-
 fn prune(io: std.Io, dir: std.Io.Dir, limits: Limits, incoming: u64, scratch: *RetainScratch) !u64 {
     const records = &scratch.records;
     while (true) {
@@ -250,37 +174,22 @@ fn prune(io: std.Io, dir: std.Io.Dir, limits: Limits, incoming: u64, scratch: *R
         const listing = scratch.listing.start(dir);
         while (try listing.next(io)) |entry| {
             const name = parse(entry.name) orelse continue;
-            if (name.part != .body_tmp and name.part != .metadata_tmp) continue;
+            if (!name.part.temporary()) continue;
             @memcpy(stale_buffer[0..entry.name.len], entry.name);
             stale = stale_buffer[0..entry.name.len];
             break;
         }
         try dir.deleteFile(io, stale orelse break);
     }
-    var count: usize = 0;
-    var next: u64 = 1;
+    var ledger: record_format.Ledger = .{ .records = records };
     const listing = scratch.listing.start(dir);
     while (try listing.next(io)) |entry| {
         const name = parse(entry.name) orelse continue;
         const stat = try dir.statFile(io, entry.name, .{ .follow_symlinks = false });
         if (stat.kind != .file) return error.InvalidFailedResponseRecord;
-        const record = for (records[0..count]) |*record| {
-            if (record.sequence == name.sequence) break record;
-        } else blk: {
-            if (count == records.len) return error.TooManyFailedResponseRecords;
-            records[count] = .{ .sequence = name.sequence, .binding = name.binding, .bytes = 0 };
-            count += 1;
-            break :blk &records[count - 1];
-        };
-        record.bytes +|= stat.size;
-        next = @max(next, std.math.add(u64, name.sequence, 1) catch return error.FailedResponseSequenceExhausted);
+        try ledger.add(name, stat.size);
     }
-    std.sort.heap(Record, records[0..count], {}, struct {
-        fn lessThan(_: void, left: Record, right: Record) bool {
-            return left.sequence < right.sequence;
-        }
-    }.lessThan);
-    for (records[0..evictionCount(records[0..count], limits, incoming)]) |record| {
+    for (ledger.evicted(limits, incoming)) |record| {
         for ([_]Part{ .metadata, .body }) |part| {
             var name: NameBuffer = undefined;
             dir.deleteFile(io, nameFor(&name, record.sequence, record.binding, part)) catch |err| switch (err) {
@@ -289,7 +198,7 @@ fn prune(io: std.Io, dir: std.Io.Dir, limits: Limits, incoming: u64, scratch: *R
             };
         }
     }
-    return next;
+    return ledger.next;
 }
 
 fn copyBody(
@@ -563,18 +472,4 @@ test "failed response retention evicts oldest records only and fails closed on u
     })) |_| return error.TestUnexpectedResult else |_| {}
     try testing.expectError(error.FileNotFound, dir.statFile(io, "response-7-8-1.json", .{}));
     _ = try dir.statFile(io, "response-4-4-1.body", .{});
-}
-
-test "failed response eviction is oldest first under both bounds" {
-    const records = [_]Record{
-        .{ .sequence = 1, .binding = undefined, .bytes = 10 },
-        .{ .sequence = 2, .binding = undefined, .bytes = 30 },
-        .{ .sequence = 3, .binding = undefined, .bytes = 5 },
-    };
-    try testing.expectEqual(@as(usize, 0), evictionCount(&records, .{ .total_bytes = 60, .records = 4 }, 15));
-    try testing.expectEqual(@as(usize, 1), evictionCount(&records, .{ .total_bytes = 60, .records = 4 }, 16));
-    try testing.expectEqual(@as(usize, 2), evictionCount(&records, .{ .total_bytes = 60, .records = 4 }, 46));
-    try testing.expectEqual(@as(usize, 1), evictionCount(&records, .{ .total_bytes = 60, .records = 3 }, 0));
-    try testing.expectEqual(@as(usize, 3), evictionCount(&records, .{ .total_bytes = 60, .records = 1 }, 0));
-    try testing.expectEqual(@as(usize, 0), evictionCount(&.{}, .{ .total_bytes = 60, .records = 1 }, 60));
 }
