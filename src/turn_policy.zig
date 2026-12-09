@@ -161,6 +161,26 @@ pub fn compactingBytes(facts: CompactionFacts) ?u64 {
     return std.math.cast(u64, limit);
 }
 
+pub const Pressure = enum { weighed, over };
+
+pub const Preparation = struct { matching: bool, ready: bool };
+
+pub const Weighing = union(enum) {
+    unguarded,
+    compact,
+    prepared,
+    candidate: u64,
+
+    pub fn of(purpose: Purpose, compacting: ?u64, pressure: Pressure, preparation: Preparation) Weighing {
+        if (purpose == .compaction) return .unguarded;
+        const limit = compacting orelse return .unguarded;
+        return switch (pressure) {
+            .over => .compact,
+            .weighed => if (preparation.matching and preparation.ready) .prepared else .{ .candidate = limit },
+        };
+    }
+};
+
 test "output facts do not encode the Turn continuation decision" {
     for ([_]Purpose{ .assistant_response, .compaction }) |purpose| {
         for ([_]u64{ 0, 2 }) |calls| {
@@ -334,4 +354,27 @@ test "a Host summary decodes as a response" {
     try std.testing.expectEqual(Purpose.compaction, decodedAs(.compaction, false));
     try std.testing.expectEqual(Purpose.assistant_response, decodedAs(.compaction, true));
     for ([_]bool{ false, true }) |has_instructions| try std.testing.expectEqual(Purpose.assistant_response, decodedAs(.assistant_response, has_instructions));
+}
+
+test "an admission inside the compacting band compacts when over, uses a matching ready preparation, or weighs a candidate" {
+    const none: Preparation = .{ .matching = false, .ready = false };
+    const stale: Preparation = .{ .matching = false, .ready = true };
+    const unready: Preparation = .{ .matching = true, .ready = false };
+    const ready: Preparation = .{ .matching = true, .ready = true };
+    const cases = [_]struct { purpose: Purpose, compacting: ?u64, pressure: Pressure, preparation: Preparation, expected: Weighing }{
+        .{ .purpose = .compaction, .compacting = 40, .pressure = .over, .preparation = ready, .expected = .unguarded },
+        .{ .purpose = .compaction, .compacting = 40, .pressure = .weighed, .preparation = ready, .expected = .unguarded },
+        .{ .purpose = .compaction, .compacting = null, .pressure = .weighed, .preparation = none, .expected = .unguarded },
+        .{ .purpose = .assistant_response, .compacting = null, .pressure = .over, .preparation = ready, .expected = .unguarded },
+        .{ .purpose = .assistant_response, .compacting = null, .pressure = .weighed, .preparation = none, .expected = .unguarded },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .over, .preparation = none, .expected = .compact },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .over, .preparation = ready, .expected = .compact },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = ready, .expected = .prepared },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = none, .expected = .{ .candidate = 40 } },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = stale, .expected = .{ .candidate = 40 } },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = unready, .expected = .{ .candidate = 40 } },
+        .{ .purpose = .assistant_response, .compacting = 0, .pressure = .weighed, .preparation = none, .expected = .{ .candidate = 0 } },
+        .{ .purpose = .assistant_response, .compacting = std.math.maxInt(u64), .pressure = .weighed, .preparation = none, .expected = .{ .candidate = std.math.maxInt(u64) } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.expected, Weighing.of(case.purpose, case.compacting, case.pressure, case.preparation));
 }
