@@ -626,7 +626,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         noinline fn deriveHeads(a: *Self) Error!void {
             if (comptime reads_only or mode == .single) return;
             var claims: [max_claims]session_head.Claim = undefined;
-            for (a.claims[0..a.claimed], claims[0..a.claimed]) |*positions, *claim| claim.* = positions.claim;
+            for (a.claims[0..a.claimed], claims[0..a.claimed]) |*held, *claim| claim.* = held.claim;
             var places: [max_claims]usize = undefined;
             const count = session_head.Claim.unfolded(claims[0..a.claimed], &places);
             var ids: [max_claims]change_ring.Id = undefined;
