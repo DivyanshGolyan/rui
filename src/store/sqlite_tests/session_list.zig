@@ -107,7 +107,11 @@ test "a Workspace's changed page reads only its own Sessions, however many other
         var key: [32]u8 = undefined;
         _ = try Page.configure(&storage, try std.fmt.bufPrint(&key, "scoped-other-{d}", .{index}), "", other);
     }
-    try std.testing.expect(storage.changes.covers(request.since.?.generation));
+    {
+        const changes = storage.lockChanges();
+        defer storage.unlockChanges();
+        try std.testing.expect(changes.walk(request.since.?.generation) != .forgotten);
+    }
     try std.testing.expectEqual(alone, try Page.steps(&storage, &tmp, request, &watched));
 }
 

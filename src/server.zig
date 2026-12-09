@@ -142,7 +142,7 @@ const Intake = struct {
         if (self.store.isFenced()) return error.CanonicalStoreFailure;
         if (self.lifecycle.stopping()) return error.HostStopping;
         {
-            self.store.lockChanges();
+            _ = self.store.lockChanges();
             defer self.store.unlockChanges();
             try self.lines.open(self.facts.allocator, self.facts.instance, exchange.fd, leftover, exchange.header.line_use, nowNs(self.facts.io) / std.time.ns_per_ms, self.store.settledGeneration());
         }
@@ -648,9 +648,9 @@ const Intake = struct {
         self.lines.rearm();
         if (self.lines.count == 0) return;
         if (woke) {
-            self.store.lockChanges();
+            const changes = self.store.lockChanges();
             const settled = self.store.settledGeneration();
-            self.lines.capture(self.store.changes);
+            self.lines.capture(changes);
             self.store.unlockChanges();
             self.lines.onWake(settled);
         }

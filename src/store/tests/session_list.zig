@@ -310,7 +310,11 @@ test "a since listing answers only the Sessions changed since its token, or ever
             since.since = rest.since;
             try (try TestingListing.read(&storage, &tmp, since)).expectReferences(&.{all[0]});
 
-            storage.changes.forget(storage.commit_generation.load(.acquire));
+            {
+                const changes = storage.lockChanges();
+                defer storage.unlockChanges();
+                changes.forget(storage.commit_generation.load(.acquire));
+            }
             _ = try Change.configure(&storage, &commands, &ids[0], workspace);
             for ([_]protocol.ListSessions{ since, first.next.? }) |request| {
                 const restarted = try TestingListing.read(&storage, &tmp, request);
@@ -942,7 +946,11 @@ test "a Workspace's changed page reads only its own Sessions, however many other
                 var key: [32]u8 = undefined;
                 _ = try configure(&storage, try std.fmt.bufPrint(&key, "scoped-other-{d}", .{index}), "", other);
             }
-            try std.testing.expect(storage.changes.covers(request.since.?.generation));
+            {
+                const changes = storage.lockChanges();
+                defer storage.unlockChanges();
+                try std.testing.expect(changes.walk(request.since.?.generation) != .forgotten);
+            }
             try std.testing.expectEqual(alone, try rounds(&storage, &tmp, request, &watched));
         }
 
