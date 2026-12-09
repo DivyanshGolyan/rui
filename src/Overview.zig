@@ -198,7 +198,6 @@ const DefaultsEdit = struct {
     }
 };
 
-const MoveRequest = struct { name: @import("connection_name.zig").Name, direction: @import("connection_order.zig").Direction };
 
 /// The new chat's kept creation and draft; whether one is kept is overview_view's (`prospect`).
 const Prospect = struct {
@@ -225,7 +224,6 @@ const Job = union(enum) {
     pin: view.PinRequest,
     models: ModelWork,
     defaults: DefaultsEdit,
-    move: MoveRequest,
     saved_connections,
     connection_detail: AppSettings.DetailRequest,
     connection_check: struct { ticket: u64, request: *connection_editor.Request },
@@ -265,7 +263,6 @@ const Answer = union(enum) {
     reply: Reply,
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
-    moved: @import("host_start.zig").MoveResult,
     saved_connections: ?SavedConnections,
     connection_detail: AppSettings.DetailRead,
     connection_check: AppSettings.DraftCheckOutcome,
@@ -298,7 +295,6 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
     .pin = .{ .class = .mutation },
     .models = .{ .class = .read },
     .defaults = .{ .class = .mutation, .saves = true },
-    .move = .{ .class = .mutation, .saves = true },
     .restart = .{ .class = .mutation, .saves = true, .coalesces = true },
     .saved_connections = .{ .class = .read },
     .connection_detail = .{ .class = .read },
@@ -337,7 +333,6 @@ restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
 /// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
 /// What the last finished reorder came to; a queued or running one shows as moving instead.
-last_move: ?struct { name: @import("connection_name.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
 attention: *TerminalApp.Attention = undefined,
 /// The open chat draft's image thumbnails in the terminal; none while no chat is open.
@@ -1851,11 +1846,6 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn checkConnection(raw: *anyopaque, name: @import("connection_name.zig").Name) void {
             view.checkConnection(&owner(raw).state, name);
         }
-        fn moveConnection(raw: *anyopaque, name: @import("connection_name.zig").Name, direction: @import("connection_order.zig").Direction) void {
-            const overview = owner(raw);
-            if (overview.state.hasLeft() or overview.commands.full() or overview.queuedOrRunning(.move) != null) return;
-            overview.queue(.{ .move = .{ .name = name, .direction = direction } });
-        }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
             // Queued even while one runs, so the Host that ends up serving started after every save that asked for it.
@@ -1867,17 +1857,11 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             const shown: AppSettings.RestartView = if (overview.queuedOrRunning(.restart) != null) .running else if (overview.restarted) |category| .{ .done = category } else .idle;
             return .{ .view = shown, .words = overview.restart_words.slice() };
         }
-        fn movedOf(raw: *anyopaque, name: @import("connection_name.zig").Name) ?@import("connections_panel.zig").Moved {
-            const overview = owner(raw);
-            if (overview.queuedOrRunning(.move)) |job| return if (job.move.name.eql(name)) .moving else null;
-            const last = overview.last_move orelse return null;
-            return if (last.name.eql(name)) last.what else null;
-        }
         fn connectionCheck(raw: *anyopaque, name: @import("connection_name.zig").Name) Refresh.Check {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -2100,10 +2084,6 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             const result = edit.request.execute(self.init, self.options.store);
             self.answer = .{ .connection_edit = .{ .result = result, .saved = self.readSavedConnections() } };
         },
-        .move => |request| {
-            var failure: @import("start_report.zig").Failure = undefined;
-            self.answer = .{ .moved = try @import("host_start.zig").moveSavedConnection(self.init, self.options.store, request.name.slice(), request.direction, &failure) };
-        },
     }
 }
 
@@ -2253,23 +2233,6 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.restart_words.set("could not restart the Host") catch unreachable;
                 self.restarted = .failed;
                 if (self.state.hasLeft()) return err;
-            }
-        },
-        .move => |request| {
-            const what: @import("connections_panel.zig").Moved = if (outcome) |_| switch (answer.moved) {
-                .done => |done| switch (done) {
-                    .moved => if (request.direction == .up) .up else .down,
-                    .edge => if (request.direction == .up) .first else .last,
-                    .absent => .absent,
-                },
-                .uncertain => .uncertain,
-            } else |_| .failed;
-            self.last_move = .{ .name = request.name, .what = what };
-            // Leaving ends the screen that shows the row, so the terminal says what the saved order came to.
-            if (self.state.hasLeft()) {
-                if (outcome) |_| {
-                    if (what == .uncertain) return error.SavedOrderUnconfirmed;
-                } else |err| return err;
             }
         },
         .defaults => |change| {
@@ -6573,38 +6536,6 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try std.testing.expectError(error.UpgradeUnavailable, overview.startUpgrade());
 }
 
-test "Settings' reorder of a connection runs off the event loop, shows saving until the file answers, and takes one ask at a time" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
-    var private = try tmp.dir.createDirPathOpen(std.testing.io, "store", .{ .permissions = .fromMode(0o700) });
-    defer private.close(std.testing.io);
-    var store_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const store = store_path[0..try private.realPath(std.testing.io, &store_path)];
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
-    defer rig.close();
-    const overview = rig.overview;
-    const moved = @import("connection_name.zig").Name.parse("work").?;
-    const other = @import("connection_name.zig").Name.parse("home").?;
-    const backend = overview.settingsBackend();
-    try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
-    backend.move_connection.?(backend.context, moved, .down);
-    try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .moving), backend.moved_of.?(backend.context, moved));
-    try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, other));
-    // A second ask while the first is being written is not queued: a retry of a non-idempotent move would move twice.
-    const queued = overview.commands.queued().len;
-    backend.move_connection.?(backend.context, other, .up);
-    try std.testing.expectEqual(queued, overview.commands.queued().len);
-    try std.testing.expect(try rig.settle() == null);
-    // The store has no settings document, so there is nothing to move.
-    try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .absent), backend.moved_of.?(backend.context, moved));
-    backend.move_connection.?(backend.context, other, .up);
-    try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .moving), backend.moved_of.?(backend.context, other));
-    try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
-}
-
 test "Connections keeps staged key cleanup instructions after a failed save on screen or departure" {
     for ([_]bool{ false, true }) |leaving| {
         var cancellation: client.Cancellation = .{};
@@ -6708,55 +6639,6 @@ test "Settings' restart of the Host runs off the event loop, shows running until
             try later.overview.flushSaves();
         }
         try std.testing.expect(later_backend.restart_of.?(later_backend.context).view == .done);
-    }
-}
-
-test "A reorder asked before the terminal leaves is written and reported on departure, whatever it came to" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
-    var private = try tmp.dir.createDirPathOpen(std.testing.io, "store", .{ .permissions = .fromMode(0o700) });
-    defer private.close(std.testing.io);
-    var store_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const store = store_path[0..try private.realPath(std.testing.io, &store_path)];
-    const name = @import("connection_name.zig").Name.parse("work").?;
-    const Moved = @import("connections_panel.zig").Moved;
-    // Written and settled: the store has no settings document, so the answer is "not in host.json" and nothing is reported.
-    {
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
-        defer rig.close();
-        const overview = rig.overview;
-        const backend = overview.settingsBackend();
-        backend.move_connection.?(backend.context, name, .down);
-        _ = try overview.event(.leave);
-        try overview.flushSaves();
-        try std.testing.expectEqual(@as(?Moved, .absent), backend.moved_of.?(backend.context, name));
-    }
-    // Refused by the store: the departure carries the failure.
-    {
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/nonexistent-store-for-reorder/a", .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
-        defer rig.close();
-        const overview = rig.overview;
-        const backend = overview.settingsBackend();
-        backend.move_connection.?(backend.context, name, .down);
-        _ = try overview.event(.leave);
-        try std.testing.expect(std.meta.isError(overview.flushSaves()));
-        try std.testing.expectEqual(@as(?Moved, .failed), backend.moved_of.?(backend.context, name));
-    }
-    // Published but unconfirmed: the departure says so, though no error came from the write itself.
-    {
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
-        defer rig.close();
-        const overview = rig.overview;
-        _ = try overview.event(.leave);
-        overview.job = .{ .move = .{ .name = name, .direction = .down } };
-        overview.answer = .{ .moved = .{ .uncertain = error.DirectorySyncFailed } };
-        try std.testing.expectError(error.SavedOrderUnconfirmed, overview.deliver({}));
-        try std.testing.expectEqual(@as(?Moved, .uncertain), overview.settingsBackend().moved_of.?(overview.settingsBackend().context, name));
     }
 }
 

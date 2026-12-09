@@ -14,7 +14,6 @@ const protocol = @import("protocol.zig");
 const api_key = @import("api_key.zig");
 const provider_login = @import("provider_login.zig");
 const credentials = @import("codex_credentials.zig");
-const connection_order = @import("connection_order.zig");
 const platform = @import("platform.zig");
 const stderr = @import("stderr.zig");
 
@@ -246,20 +245,6 @@ fn restorable(init: std.process.Init, directory: []const u8) bool {
 fn setRefusal(init: std.process.Init, result: *HostLaunchResult, failure: start_report.Failure, directory: []const u8) void {
     result.outcome.failed.detail = .{ .refusal = failure };
     if (failure.code == .settings_invalid) result.outcome.failed.cause.restorable = restorable(init, directory);
-}
-
-/// A move that failed after the document was published is not a move that changed nothing: a retry would move again.
-pub const MoveResult = union(enum) { done: connection_order.Outcome, uncertain: anyerror };
-
-/// Moves the saved connection `name` one place within the document's `connections` list, under the document's lock.
-pub fn moveSavedConnection(init: std.process.Init, dir: []const u8, name: []const u8, direction: connection_order.Direction, failure: *start_report.Failure) !MoveResult {
-    return moveSavedConnectionWithFault(init, dir, name, direction, failure, null);
-}
-
-fn moveSavedConnectionWithFault(init: std.process.Init, dir: []const u8, name: []const u8, direction: connection_order.Direction, failure: *start_report.Failure, fault: ?credentials.PrivateFault) !MoveResult {
-    const result = try publishConnectionChange(init, dir, .{ .move = .{ .name = name, .direction = direction } }, failure, .{ .document = fault });
-    const done = result.done;
-    return if (done.uncertain) |cause| .{ .uncertain = cause } else .{ .done = done.receipt.moved };
 }
 
 fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, value: ?[]const u8, expect: Expect, failure: *start_report.Failure, current: ?[]const u8) !?[]const u8 {
@@ -548,7 +533,6 @@ fn jsonValue(gpa: std.mem.Allocator, value: anytype, failure: *start_report.Fail
 const ConnectionIntent = union(enum) {
     named: Named,
     replace: ?[]const u8,
-    move: Move,
     guided: Guided,
     confirm_guided: *const Connection,
 
@@ -556,7 +540,6 @@ const ConnectionIntent = union(enum) {
         name: served_connection.Name,
         action: union(enum) { change: ConnectionChange, confirm: @FieldType(PublicationCheck, "expected") },
     };
-    const Move = struct { name: []const u8, direction: connection_order.Direction };
     const Guided = struct { endpoint: []const u8, key: ConnectionKey, publish: *const fn () bool };
 };
 
@@ -564,7 +547,6 @@ const ConnectionReceipt = union(enum) {
     named: PublicationCheck,
     guided: Connection,
     replaced,
-    moved: connection_order.Outcome,
 };
 
 const ConnectionResult = union(enum) {
@@ -587,9 +569,17 @@ const ConnectionPlan = union(enum) {
 const ConnectionMutation = union(enum) {
     named: ConnectionIntent.Named,
     replace: ?std.json.Value,
-    move: ConnectionIntent.Move,
     guided: ConnectionIntent.Guided,
 };
+
+fn connectionIndex(items: []const std.json.Value, name: []const u8) ?usize {
+    for (items, 0..) |item, at| {
+        if (item != .object) continue;
+        const found = item.object.get("name") orelse continue;
+        if (found == .string and std.mem.eql(u8, found.string, name)) return at;
+    }
+    return null;
+}
 
 fn replaceConnectionList(gpa: std.mem.Allocator, document: *std.json.Value, list: ?std.json.Value) !void {
     const remaining = if (list) |next| next.array.items else &.{};
@@ -597,7 +587,7 @@ fn replaceConnectionList(gpa: std.mem.Allocator, document: *std.json.Value, list
     if (lookup(document.*, "connections")) |prior| {
         for (prior.array.items) |item| {
             const name = item.object.get("name").?.string;
-            if (connection_order.indexOf(remaining, name) != null) continue;
+            if (connectionIndex(remaining, name) != null) continue;
             if (reservations == null) reservations = if (lookup(document.*, "retiredConnections")) |saved_names|
                 try saved_names.array.clone()
             else
@@ -616,15 +606,6 @@ fn connectionTransition(gpa: std.mem.Allocator, current: std.json.Value, setting
             try replaceConnectionList(gpa, &document, list);
             return .{ .write = .{ .document = document, .receipt = .replaced } };
         },
-        .move => |move| {
-            const prior = lookup(current, "connections") orelse return .{ .settled = .{ .done = .{ .receipt = .{ .moved = .absent } } } };
-            var list: std.json.Value = .{ .array = try prior.array.clone() };
-            const outcome = connection_order.move(&list.array, move.name, move.direction);
-            const receipt: ConnectionReceipt = .{ .moved = outcome };
-            if (outcome != .moved) return .{ .settled = .{ .done = .{ .receipt = receipt } } };
-            try replaceConnectionList(gpa, &document, list);
-            return .{ .write = .{ .document = document, .receipt = receipt } };
-        },
         .guided => |guide| {
             if (settings.retired_connections.contains("openai")) return .{ .settled = .reserved };
             var connection: Connection = .{};
@@ -640,7 +621,7 @@ fn connectionTransition(gpa: std.mem.Allocator, current: std.json.Value, setting
 fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settings: *const hs.Settings, intent: ConnectionIntent.Named, key_path: ?[]const u8, failure: *start_report.Failure) !ConnectionPlan {
     const name = intent.name.slice();
     const prior = lookup(document.*, "connections") orelse std.json.Value{ .array = .init(gpa) };
-    const index = connection_order.indexOf(prior.array.items, name);
+    const index = connectionIndex(prior.array.items, name);
     const revision = if (index) |i| try entryRevision(gpa, prior.array.items[i]) else null;
     const retired = settings.retired_connections.contains(name);
     const change = switch (intent.action) {
@@ -863,7 +844,6 @@ const ConnectionTransaction = struct {
                     break :next lookup(try complete(ctx.gpa, settings, ctx.failure), "connections") orelse
                         return invalid(ctx.failure, "settings", "assignment did not produce a setting");
                 } else null },
-                .move => |move| .{ .move = move },
                 .named => |named| .{ .named = named },
                 .guided => |guide| .{ .guided = guide },
                 .confirm_guided => unreachable,
@@ -1097,7 +1077,7 @@ test "a saved sign-in endpoint resolves back to exactly the admitted URL" {
 
 fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, endpoint: []const u8, key_file: []const u8, failure: *start_report.Failure) !void {
     var list: std.json.Value = .{ .array = if (lookup(document.*, "connections")) |existing| try existing.array.clone() else .init(gpa) };
-    if (connection_order.indexOf(list.array.items, "openai")) |index| _ = list.array.orderedRemove(index);
+    if (connectionIndex(list.array.items, "openai")) |index| _ = list.array.orderedRemove(index);
     try list.array.append(try parse(gpa, try openAiConnectionText(gpa, endpoint, key_file), failure));
     try replaceConnectionList(gpa, document, list);
 }
@@ -2243,44 +2223,6 @@ test "Host start explicit providers replace automatic defaults and MySQL keeps i
     try std.testing.expectEqual(start_report.Store.mysql, storeKind(settings));
 }
 
-test "moving a saved connection rewrites host.json in order, and says when it cannot" {
-    const gpa = std.testing.allocator;
-    var environment: std.process.Environ.Map = .init(gpa);
-    defer environment.deinit();
-    try environment.put("HOME", "/nonexistent-host-start-test-home");
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const init = initForTest(&arena, &environment);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var private = try tmp.dir.createDirPathOpen(init.io, "host", .{ .permissions = .fromMode(0o700) });
-    defer private.close(init.io);
-    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dir = root[0..try private.realPath(init.io, &root)];
-    var failure: start_report.Failure = undefined;
-    // No document yet: nothing to move.
-    try std.testing.expectEqual(MoveResult{ .done = .absent }, try moveSavedConnection(init, dir, "alpha", .down, &failure));
-    const entry = "{{\"name\":\"{s}\",\"label\":\"L\",\"base_url\":\"https://{s}.example/v1\",\"credential\":{{\"kind\":\"key\",\"source\":{{\"kind\":\"env\",\"name\":\"RUI_TEST_KEY\"}},\"placement\":\"bearer\"}},\"headers\":[],\"refusals\":[],\"formats\":[{{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}}],\"assign\":[],\"models\":{{\"list\":\"openai\"}}}}";
-    const list = try std.fmt.allocPrint(arena.allocator(), "[" ++ entry ++ "," ++ entry ++ "]", .{ "alpha", "alpha", "beta", "beta" });
-    try savedEdit(init, dir, "connections", list, &failure);
-    try std.testing.expectEqual(MoveResult{ .done = .moved }, try moveSavedConnection(init, dir, "alpha", .down, &failure));
-    try std.testing.expectEqual(MoveResult{ .done = .edge }, try moveSavedConnection(init, dir, "alpha", .down, &failure));
-    try std.testing.expectEqual(MoveResult{ .done = .absent }, try moveSavedConnection(init, dir, "gamma", .up, &failure));
-    var buffer: [hs.max_document_bytes + 1]u8 = undefined;
-    const target = try savedPath(init, arena.allocator(), dir);
-    const bytes = try std.Io.Dir.cwd().readFile(init.io, target, &buffer);
-    const beta = std.mem.indexOf(u8, bytes, "\"beta\"").?;
-    const alpha = std.mem.indexOf(u8, bytes, "\"alpha\"").?;
-    try std.testing.expect(beta < alpha);
-    // A failure before the document is published leaves it as it was; one after it says the move happened.
-    try std.testing.expectError(error.InjectedCredentialWriteFailure, moveSavedConnectionWithFault(init, dir, "beta", .down, &failure, .write));
-    try std.testing.expect(std.mem.indexOf(u8, try std.Io.Dir.cwd().readFile(init.io, target, &buffer), "\"beta\"").? < alpha);
-    const after_sync = try moveSavedConnectionWithFault(init, dir, "beta", .down, &failure, .directory_sync);
-    try std.testing.expect(after_sync == .uncertain);
-    const moved_bytes = try std.Io.Dir.cwd().readFile(init.io, target, &buffer);
-    try std.testing.expect(std.mem.indexOf(u8, moved_bytes, "\"alpha\"").? < std.mem.indexOf(u8, moved_bytes, "\"beta\"").?);
-}
-
 test "named settings edits preserve order and raw fields, and conflict only on the addressed entry" {
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -2318,7 +2260,6 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     const duplicate = try editSavedConnection(init, dir, beta, add, &failure);
     try std.testing.expectEqual(added.committed.expected.entry, duplicate.conflict.?);
     try savedEdit(init, dir, "execution.backgroundAfterMs", "7", &failure);
-    _ = try moveSavedConnection(init, dir, "beta", .up, &failure);
     const patch: ConnectionChange = .{ .edit = .{ .expected = alpha_revision, .patch = .{ .label = "Alpha renamed" } } };
     const edited = try editSavedConnection(init, dir, alpha, patch, &failure);
     try std.testing.expectEqual(.committed, std.meta.activeTag(edited));
@@ -2327,10 +2268,10 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     const stale_remove = try editSavedConnection(init, dir, alpha, .{ .remove = alpha_revision }, &failure);
     try std.testing.expectEqual(stale.conflict, stale_remove.conflict);
     const current = try inspectSavedConnections(init, dir, &failure);
-    try std.testing.expectEqual(beta, current.slice()[0].name);
-    try std.testing.expectEqual(added.committed.expected.entry, current.slice()[0].revision);
-    try std.testing.expectEqual(alpha, current.slice()[1].name);
-    try std.testing.expectEqualStrings("Alpha renamed", current.slice()[1].label.slice());
+    try std.testing.expectEqual(alpha, current.slice()[0].name);
+    try std.testing.expectEqualStrings("Alpha renamed", current.slice()[0].label.slice());
+    try std.testing.expectEqual(beta, current.slice()[1].name);
+    try std.testing.expectEqual(added.committed.expected.entry, current.slice()[1].revision);
     const settings = try gpa.create(hs.Settings);
     defer gpa.destroy(settings);
     settings.* = .{};
@@ -2339,7 +2280,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     try std.testing.expectEqual(@as(u64, 7), settings.execution.background_after_ms.value);
     var expected = (try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
     try put(arena.allocator(), &expected, "label", .{ .string = "Alpha renamed" });
-    try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[1]);
+    try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[0]);
 
     // The CLI can replace the whole list. An older form then conflicts with that entry.
     const cli_alpha = try std.mem.replaceOwned(u8, arena.allocator(), raw_alpha, "Alpha", "CLI Alpha");
