@@ -211,11 +211,10 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		try {
 			if (child && child.exitCode === null && child.signalCode === null) {
 				const exited = exitOf(child);
-				child.ref();
 				child.stdin?.end();
 				if (this.#launch.detached) child.kill("SIGTERM");
 				const timer = setTimeout(() => child.kill("SIGKILL"), CLOSE_GRACE_MS);
-				const exit = await exited;
+				const exit = await exitHoldingLoop(child, exited);
 				clearTimeout(timer);
 				this.emit("exit", { ...exit, restarting: false });
 			}
@@ -557,9 +556,8 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 				if (error instanceof ConnectionError) return undefined;
 				// The child is unref'd so a live Host never holds the caller's event loop. Awaiting its exit
 				// needs the loop held again, or the loop drains and this rejection never settles.
-				child.ref();
 				child.kill("SIGKILL");
-				throw new AttemptFailed(error as Error, await exited);
+				throw new AttemptFailed(error as Error, await exitHoldingLoop(child, exited));
 			});
 			if (info) {
 				child.stdout?.off("data", capture);
@@ -691,4 +689,9 @@ function exitOf(child: ChildProcess): Promise<Exit> {
 		return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
 	}
 	return new Promise((done) => child.once("exit", (code, signal) => done({ code, signal })));
+}
+
+function exitHoldingLoop(child: ChildProcess, exited: Promise<Exit>): Promise<Exit> {
+	child.ref();
+	return exited;
 }
