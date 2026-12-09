@@ -3461,10 +3461,6 @@ def frames_index(out, frames, png):
                                     'img{max-width:100%}iframe{width:100%;height:900px;border:0}</style>' + "\n".join(sections))
 
 
-def frame_capture_selected(state, selected):
-    return state["name"] in selected
-
-
 def frame_pause_owned_host(run):
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     from host_process import wait_for
@@ -3887,6 +3883,14 @@ def run_frames(args):
                 parent_paused = False
             state = {**state, **state.get("comparison", {}).get(getattr(args, "comparison_side", "after"), {}),
                      "comparison_side": getattr(args, "comparison_side", "after")}
+            if state["name"] not in selected:
+                # A state left out still leaves its chats, so each selected state opens the Store a full run gives it.
+                try:
+                    seed_cast(run, state.get("cast", []), ordered=getattr(args, "shots_fixture", False))
+                finally:
+                    if shot_clock is not None:
+                        shot_clock.reset()
+                continue
             upgrade_scope = contextlib.ExitStack()
             parent_run = run
             state_sizes = state["sizes"]
@@ -3898,7 +3902,6 @@ def run_frames(args):
             opened = False
             failure_capture = None
             first_record = len(records)
-            is_selected = frame_capture_selected(state, selected)
             try:
                 run, state, upgrade_fixture = upgrade_scope.enter_context(frame_upgrade_run(run, state, build))
                 run._shot_clock = shot_clock
@@ -3934,57 +3937,52 @@ def run_frames(args):
                 frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
             except (Exception, SystemExit) as error:
                 reason = str(error)
-                if is_selected:
-                    failed = True
-                    print(f"verify-rui: {state['name']}: {reason}", file=sys.stderr)
-                else:
-                    print(f"verify-rui: warning: {state['name']}: {reason} "
-                          "(not selected; its failure does not fail this run)", file=sys.stderr)
-                if opened and is_selected:
+                failed = True
+                print(f"verify-rui: {state['name']}: {reason}", file=sys.stderr)
+                if opened:
                     try:
                         failure_capture = capture_failure(target, state, state_sizes[0], reason)
                     except (Exception, SystemExit):
                         pass
             try:
-                if is_selected:
-                    for index, size in enumerate(state_sizes):
-                        if failure_capture and index == 0:
-                            records.append(failure_capture)
-                            continue
+                for index, size in enumerate(state_sizes):
+                    if failure_capture and index == 0:
+                        records.append(failure_capture)
+                        continue
+                    try:
+                        if index > 0:
+                            if target is None:
+                                raise FrameFailure("terminal did not launch")
+                            frame_upgrade_viewport(run, target, state)
+                            target.resize(size)
+                            frame_upgrade_viewport(run, target, state)
+                            frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
+                        capture_target = target
+                        if getattr(args, "shots_fixture", False):
+                            capture_target = argparse.Namespace(frame=target.settle_shot(allow_exit=exiting))
+                        record = frame_capture(run, capture_target, out, state, size, reason)
+                    except (Exception, SystemExit) as error:
+                        failed = True
+                        failure_reason = reason or str(error)
                         try:
-                            if index > 0:
-                                if target is None:
-                                    raise FrameFailure("terminal did not launch")
-                                frame_upgrade_viewport(run, target, state)
-                                target.resize(size)
-                                frame_upgrade_viewport(run, target, state)
-                                frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
-                            capture_target = target
-                            if getattr(args, "shots_fixture", False):
-                                capture_target = argparse.Namespace(frame=target.settle_shot(allow_exit=exiting))
-                            record = frame_capture(run, capture_target, out, state, size, reason)
-                        except (Exception, SystemExit) as error:
-                            failed = True
-                            failure_reason = reason or str(error)
-                            try:
-                                if target is None:
-                                    raise FrameFailure("terminal did not launch")
-                                record = capture_failure(target, state, size, failure_reason)
-                            except (Exception, SystemExit):
-                                record = {"name": state["name"], "size": size_name(size), "files": {}, "status": "failed", "ok": False,
-                                          "reason": failure_reason, "sha": args.sha, "note": state.get("note", "")}
-                        failed = failed or not record["ok"]
-                        if not record["ok"] and reason is None:
-                            print(f"verify-rui: {state['name']}@{record['size']}: {record['reason']}", file=sys.stderr)
-                        records.append(record)
-                    if reason is None:
-                        try:
-                            frame_upgrade_journey(run, target, state, upgrade_fixture, out, state_sizes[-1])
-                        except (Exception, SystemExit) as error:
-                            failed = True
-                            for record in records[first_record:]:
-                                record.update(ok=False, status="failed", reason=record["reason"] or f"native retry journey: {error}")
-                            print(f"verify-rui: {state['name']}: native retry journey failed: {error}", file=sys.stderr)
+                            if target is None:
+                                raise FrameFailure("terminal did not launch")
+                            record = capture_failure(target, state, size, failure_reason)
+                        except (Exception, SystemExit):
+                            record = {"name": state["name"], "size": size_name(size), "files": {}, "status": "failed", "ok": False,
+                                      "reason": failure_reason, "sha": args.sha, "note": state.get("note", "")}
+                    failed = failed or not record["ok"]
+                    if not record["ok"] and reason is None:
+                        print(f"verify-rui: {state['name']}@{record['size']}: {record['reason']}", file=sys.stderr)
+                    records.append(record)
+                if reason is None:
+                    try:
+                        frame_upgrade_journey(run, target, state, upgrade_fixture, out, state_sizes[-1])
+                    except (Exception, SystemExit) as error:
+                        failed = True
+                        for record in records[first_record:]:
+                            record.update(ok=False, status="failed", reason=record["reason"] or f"native retry journey: {error}")
+                        print(f"verify-rui: {state['name']}: native retry journey failed: {error}", file=sys.stderr)
             finally:
                 try:
                     try:
@@ -3993,14 +3991,10 @@ def run_frames(args):
                         try:
                             frame_restore_served(run)
                         except (Exception, SystemExit) as error:
-                            if is_selected:
-                                failed = True
-                                for record in records[first_record:]:
-                                    record.update(ok=False, status="failed", reason=record["reason"] or str(error))
-                                print(f"verify-rui: {state['name']}: default Host restore failed: {error}", file=sys.stderr)
-                            else:
-                                print(f"verify-rui: warning: {state['name']}: default Host restore failed: {error} "
-                                      "(not selected; its failure does not fail this run)", file=sys.stderr)
+                            failed = True
+                            for record in records[first_record:]:
+                                record.update(ok=False, status="failed", reason=record["reason"] or str(error))
+                            print(f"verify-rui: {state['name']}: default Host restore failed: {error}", file=sys.stderr)
                         if opened:
                             try:
                                 try:
@@ -4008,33 +4002,26 @@ def run_frames(args):
                                 finally:
                                     target.close()
                             except (Exception, SystemExit) as error:
-                                if is_selected:
-                                    failed = True
-                                    for record in records[first_record:]:
-                                        record.update(ok=False, status="failed", reason=record["reason"] or str(error))
-                                    print(f"verify-rui: {state['name']}: disposal failed: {error}", file=sys.stderr)
-                                else:
-                                    print(f"verify-rui: warning: {state['name']}: disposal failed: {error} "
-                                          "(not selected; its failure does not fail this run)", file=sys.stderr)
+                                failed = True
+                                for record in records[first_record:]:
+                                    record.update(ok=False, status="failed", reason=record["reason"] or str(error))
+                                print(f"verify-rui: {state['name']}: disposal failed: {error}", file=sys.stderr)
                 finally:
                     try:
                         upgrade_scope.close()
                     except (Exception, SystemExit) as error:
-                        if is_selected:
-                            failed = True
-                            for record in records[first_record:]:
-                                record.update(ok=False, status="failed", reason=record["reason"] or str(error))
+                        failed = True
+                        for record in records[first_record:]:
+                            record.update(ok=False, status="failed", reason=record["reason"] or str(error))
                         print(f"verify-rui: {state['name']}: upgrade disposal failed: {error}", file=sys.stderr)
-                        if is_selected:
-                            frames_index(out, records, False)
+                        frames_index(out, records, False)
                         raise SystemExit(1)
                     finally:
                         run = parent_run
-                        if state_started is not None and is_selected:
+                        if state_started is not None:
                             append_jsonl(out / "state-timings.jsonl", {
                                 "name": state["name"], "elapsed_ns": time.monotonic_ns() - state_started})
-                if is_selected:
-                    frames_index(out, records, False)
+                frames_index(out, records, False)
         if not args.no_png:
             movies = []
             jobs_path = out / "render-jobs.jsonl"

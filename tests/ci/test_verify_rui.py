@@ -2160,6 +2160,8 @@ while True:
 
             replacements = {"Run": lambda _path: run, "cmd_new": lambda _args: print(root),
                             "cmd_cleanup": lambda _args: None,
+                            "seed_cast": lambda _run, cast, **_kw: cast and calls.append(
+                                ("seed", [entry["label"] for entry in cast])),
                             "frame_wait": lambda _run, target, text, *a: calls.append(("wait", target.state["name"], text)),
                             "frame_ready": lambda target, state, **kw: calls.append(("ready", state["name"])), "FrameTerminal": Terminal,
                             "load_build": lambda _sha: {"screen_library": "/test/library"},
@@ -2435,15 +2437,16 @@ while True:
             self.run_frames_scenario(scenario, capture_ok=False)
         self.assertEqual(result.exception.code, 1)
 
-    def test_only_runs_predecessor_wait_but_does_not_capture_it(self):
+    def test_only_seeds_a_predecessor_chats_without_driving_it(self):
         scenario = {"sizes": ["100x30"], "states": [
-            {"name": "earlier", "open": "overview", "steps": [
-                {"text": "archive"}, {"wait": "archived"}]},
+            {"name": "earlier", "open": "overview", "cast": [
+                {"label": "Earlier chat", "workspace": "code/rui", "mode": "bypass", "messages": ["hello"]}],
+             "steps": [{"text": "archive"}, {"wait": "archived"}]},
             {"name": "chosen", "open": "overview", "steps": []},
         ]}
         calls, records = self.run_frames_scenario(scenario, only="chosen", real_steps=True)
-        self.assertLess(calls.index(("write", "earlier", b"archive")), calls.index(("wait", "earlier", "archived")))
-        self.assertLess(calls.index(("wait", "earlier", "archived")), calls.index(("ready", "earlier")))
+        self.assertEqual([call for call in calls if call[0] == "seed"], [("seed", ["Earlier chat"])])
+        self.assertFalse([call for call in calls if len(call) > 1 and call[1] == "earlier"])
         self.assertEqual([r["name"] for r in records], ["chosen"])
         self.assertEqual(len([c for c in calls if c[0] == "capture"]), 1)
 
@@ -2458,19 +2461,15 @@ while True:
                 command(args)
             self.assertIn("unknown states: bad; valid states: valid", err.getvalue())
 
-    def test_only_warns_for_failed_unselected_predecessor_and_records_selected_states(self):
+    def test_a_failing_state_fails_the_run_only_when_selected(self):
         scenario = {"sizes": ["100x30"], "states": [
             {"name": "earlier", "open": "overview", "steps": []},
             {"name": "selected", "open": "overview", "steps": []},
         ]}
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            calls, records = self.run_frames_scenario(scenario, only="selected", failing_state="earlier")
-        self.assertIn("warning: earlier: fixture state failed", err.getvalue())
-        self.assertIn("not selected; its failure does not fail this run", err.getvalue())
+        calls, records = self.run_frames_scenario(scenario, only="selected", failing_state="earlier")
         self.assertEqual([r["name"] for r in records], ["selected"])
         self.assertTrue(records[0]["ok"])
-        self.assertEqual(calls.count(("steps",)), 2)
+        self.assertEqual(calls.count(("steps",)), 1)
         for only in (None, "earlier,selected", "earlier"):
             with self.subTest(only=only), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit) as result:
