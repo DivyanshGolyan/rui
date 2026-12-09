@@ -232,7 +232,7 @@ HostHolds(h) ==
                    epoch, seq, conn, held, batch, gfrom, gto, rerun, outcome, losses>>
 
 (* `closeGroup`: a durability ticket, an outside thread's settle, the byte   *)
-(* cap or the pass boundary sends the group's COMMIT on its own.            *)
+(* cap or the loop's pass end sends the group's COMMIT on its own.         *)
 HostCommitsGroup(h) ==
     /\ pc[h] = "ready" /\ gfrom[h] # None /\ conn[h] # None
     /\ sess' = [sess EXCEPT ![conn[h]].msg =

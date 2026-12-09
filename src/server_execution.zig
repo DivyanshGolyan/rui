@@ -1145,6 +1145,12 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
     var drain: host_drain.Watch = .{};
     const index_corpus = run.shared.store.kind() == .sqlite;
     var corpus_through: ?u64 = null;
+    var held_passes: u8 = 0;
+    // A pass that held its group and then left the loop closes it here, so nothing the loop
+    // wrote waits for the Store's close.
+    defer if (held_passes != 0) {
+        _ = closePass(run, workspace);
+    };
     while (!run.shared.lifecycle.executionEnding()) {
         var native = NativeTurn{
             .run = run,
@@ -1159,15 +1165,22 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .fenced = false,
         };
         run.shared.lifecycle.resetDispatchWake();
-        // With one Session's work or none in custody, nothing else in the pass would share a
-        // group, so each Access commits with its writes and a launch need not wait for the pass.
+        // With one Session's work or none in custody, nothing else would share a group, so each
+        // Access commits with its writes and a launch need not wait for the group to close.
         run.shared.store.passAlone(run.slots.occupied <= 1);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
-        switch (closePass(run, workspace)) {
+        const ends = passEnd(.{
+            .redo_pending = run.shared.store.redoPending(),
+            .progressed = outcome == .continue_immediately and !native.fenced,
+            .ending = run.shared.lifecycle.executionEnding(),
+            .held_passes = held_passes,
+        });
+        held_passes = if (ends == .hold) held_passes + 1 else 0;
+        if (ends == .close) switch (closePass(run, workspace)) {
             .served => {},
             .redone => continue,
             .stop => break,
-        }
+        };
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
             catchUpCorpus(run.shared.store, &corpus_through);
@@ -1190,6 +1203,45 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
 
 const PassEnd = enum { served, redone, stop };
 
+/// The most loop passes one MySQL group spans. A pass serves at most one model completion, so a
+/// lost group takes at most this many model responses with it, and dispatch sends those calls again.
+pub const max_group_passes = 16;
+
+const PassFacts = struct {
+    redo_pending: bool,
+    progressed: bool,
+    ending: bool,
+    /// Passes since the group was last closed, before this one.
+    held_passes: u8,
+};
+
+/// Whether a pass leaves the Store's group open for the next pass, so many chats' steps share one
+/// COMMIT. A pass that found nothing to do closes, so a loop about to wait has committed everything
+/// it wrote and launches what parked on it; so does a Host that is ending, a lost connection being
+/// redone, and a group that spanned `max_group_passes`.
+fn passEnd(facts: PassFacts) enum { hold, close } {
+    if (facts.redo_pending or facts.ending or !facts.progressed) return .close;
+    return if (facts.held_passes + 1 < max_group_passes) .hold else .close;
+}
+
+test "a group spans passes while each makes progress, up to the cap, and closes before the loop waits, ends or redoes" {
+    const last = max_group_passes - 1;
+    const Case = struct { redo: bool = false, progressed: bool = true, ending: bool = false, held: u8 = 0, hold: bool };
+    const cases = [_]Case{
+        .{ .hold = true },
+        .{ .held = last - 1, .hold = true },
+        .{ .held = last, .hold = false },
+        .{ .progressed = false, .hold = false },
+        .{ .ending = true, .hold = false },
+        .{ .redo = true, .hold = false },
+        .{ .redo = true, .progressed = false, .ending = true, .held = last, .hold = false },
+    };
+    for (cases) |case| {
+        const got = passEnd(.{ .redo_pending = case.redo, .progressed = case.progressed, .ending = case.ending, .held_passes = case.held });
+        try std.testing.expectEqual(case.hold, got == .hold);
+    }
+}
+
 /// What the loop does once a pass's group is closed: go on; redo, because a connection lost
 /// during the pass took writes the pass built on; or stop, because the Store fenced.
 fn passEndStep(redo_pending: bool, committed: bool) enum { serve, redo, fence } {
@@ -1204,9 +1256,9 @@ test "a pass whose writes a lost connection took is redone, never fenced, and a 
     try std.testing.expectEqual(.redo, passEndStep(true, false));
 }
 
-/// On MySQL the pass's Accesses share one transaction. It commits here at the latest, with the
-/// dispatch survey riding its COMMIT, and lands the tickets this pass's launches parked on, so
-/// they start at the next pass.
+/// On MySQL the Accesses of the passes since the last close share one transaction. It commits
+/// here at the latest, with the dispatch survey riding its COMMIT, and lands the tickets their
+/// launches parked on, so they start at the next pass.
 fn closePass(run: *Run, workspace: *Workspace) PassEnd {
     const closed = run.shared.store.closeGroup();
     switch (passEndStep(run.shared.store.redoPending(), if (closed) |_| true else |_| false)) {
