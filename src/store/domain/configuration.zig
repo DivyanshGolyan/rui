@@ -552,6 +552,17 @@ pub fn compactsWith(codec: provider_name.Codec, has_instructions: bool) bool {
     return has_instructions or codecs.compacts(codec);
 }
 
+test "a Session compacts with its instructions on every codec, and without them only where the provider compacts" {
+    for (std.enums.values(provider_name.Codec)) |codec| {
+        const provider_compacts = switch (codec) {
+            .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => true,
+            .@"anthropic-messages/1", .@"open-responses/1" => false,
+        };
+        try std.testing.expect(compactsWith(codec, true));
+        try std.testing.expectEqual(provider_compacts, compactsWith(codec, false));
+    }
+}
+
 /// Whether this Session compacts at its head revision.
 pub fn compacts(current: *const CurrentConfiguration) bool {
     return compactsWith(current.codec, current.compaction_instructions_id != null);
