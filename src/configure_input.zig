@@ -65,9 +65,6 @@ pub const ConfigureInput = struct {
     }
 };
 
-/// The configure request the options name for Session `named`, or a new Session when it is null.
-/// The caller admits the model and the Label, since it reports their refusals itself, and names the
-/// content settings' files, which it finds by field name.
 pub fn fromArguments(parsed: *const cli_args.Parsed, named: ?[]const u8) error{InvalidArguments}!ConfigureInput {
     const reload_skills = parsed.has("reload-skills");
     if (reload_skills and named == null) return error.InvalidArguments;

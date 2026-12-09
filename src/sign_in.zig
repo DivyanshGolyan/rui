@@ -163,16 +163,10 @@ pub const Paste = union(enum) {
     }
 };
 pub const Effect = union(enum) { none, start: Attempt, cancel, close, copy: Code, copy_text: []const u8, open: Link, callback };
-/// What the sign-in screen does around an activation's effect, judged from the page the person leaves, the page the
-/// activation reaches, and the worker and form the screen holds.
 pub const Activation = struct {
-    /// A cancel is refused while the worker publishes: its saved result cannot be cancelled.
     refuse_cancel: bool,
-    /// A start or the API form's first opening keeps the last run's receipt before anything replaces it.
     stage_receipt: bool,
-    /// The API page maps its form on the first visit.
     open_form: bool,
-    /// Leaving the API page wipes the key typed there, unless the activation starts the run that reads it.
     wipe_key: bool,
 
     pub const Facts = struct { leaves: std.meta.Tag(Page), reaches: std.meta.Tag(Page), worker: bool, publishing: bool, form: bool };
@@ -196,11 +190,9 @@ test "an activation refuses a cancel during publication, keeps the receipt befor
         .{ .effect = .none, .facts = rest, .expected = none },
         .{ .effect = .cancel, .facts = .{ .leaves = .browser, .reaches = .stopping, .worker = true, .publishing = true, .form = false }, .expected = .{ .refuse_cancel = true, .stage_receipt = false, .open_form = false, .wipe_key = false } },
         .{ .effect = .cancel, .facts = .{ .leaves = .browser, .reaches = .stopping, .worker = true, .publishing = false, .form = false }, .expected = none },
-        // A publishing gate left with no worker refuses nothing.
         .{ .effect = .cancel, .facts = .{ .leaves = .browser, .reaches = .stopping, .worker = false, .publishing = true, .form = false }, .expected = none },
         .{ .effect = .close, .facts = .{ .leaves = .saving, .reaches = .saving, .worker = true, .publishing = true, .form = false }, .expected = none },
         .{ .effect = .start, .facts = .{ .leaves = .method, .reaches = .browser, .worker = false, .publishing = false, .form = false }, .expected = .{ .refuse_cancel = false, .stage_receipt = true, .open_form = false, .wipe_key = false } },
-        // Connect leaves the API page for saving, and the run reads the key, so the key stays.
         .{ .effect = .start, .facts = .{ .leaves = .api, .reaches = .saving, .worker = false, .publishing = false, .form = true }, .expected = .{ .refuse_cancel = false, .stage_receipt = true, .open_form = false, .wipe_key = false } },
         .{ .effect = .none, .facts = .{ .leaves = .account, .reaches = .api, .worker = false, .publishing = false, .form = false }, .expected = .{ .refuse_cancel = false, .stage_receipt = true, .open_form = true, .wipe_key = false } },
         .{ .effect = .none, .facts = .{ .leaves = .account, .reaches = .api, .worker = false, .publishing = false, .form = true }, .expected = none },

@@ -1,4 +1,3 @@
-//! What the options of `rui defaults configure` and `/setup` ask to change in the saved preferences.
 const std = @import("std");
 const cli_args = @import("cli_args.zig");
 const cli_value = @import("cli_value.zig");
@@ -6,8 +5,6 @@ const document = @import("preference_document.zig");
 
 pub const Refusal = error{InvalidArguments};
 
-/// The preference edit the options name; an option left out keeps its saved value. The grammar
-/// admits only the effort and permission choices, so those always map.
 pub fn edit(parsed: *const cli_args.Parsed) Refusal!document.Edit {
     var result: document.Edit = .{};
     if (parsed.get("store")) |store| result.store = .{ .set = store };

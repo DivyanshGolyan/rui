@@ -41,8 +41,6 @@ pub const Read = enum {
     permission,
     hint,
 
-    /// The phase the read runs in: a fill reads only to prepare the page, so its failure is a preparation failure;
-    /// an opening or a scan reads the chat's activity, whose failure is the chat's.
     pub fn phase(self: Read) ReadPhase {
         return switch (self) {
             .opening, .scan => .activity,
@@ -363,10 +361,6 @@ pub const Opening = struct {
     }
 };
 
-/// What a whole-chat page takes from the chat's Current facts, or null when it reads none. The line follows every
-/// change to the chat and every opening of the status page; the background rows follow every change and every read
-/// while their list is open; the status reads whole on opening, against what is shown while watched, and otherwise is
-/// taken plain whenever Current is read.
 pub const CurrentTake = struct {
     line: bool,
     tools: bool,
@@ -393,7 +387,6 @@ test "a whole-chat page reads Current for a stale line, the status page or the t
         .{ .asked = .{ .line_stale = false, .open_status = true, .watch_status = false, .read_tools = false }, .take = .{ .line = true, .tools = false, .status = .open } },
         .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = true, .read_tools = false }, .take = .{ .line = false, .tools = false, .status = .watch } },
         .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = false, .read_tools = true }, .take = .{ .line = false, .tools = true, .status = .take } },
-        // Opening wins over watching: an opening status read draws whole.
         .{ .asked = .{ .line_stale = false, .open_status = true, .watch_status = true, .read_tools = false }, .take = .{ .line = true, .tools = false, .status = .open } },
         .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = true, .read_tools = true }, .take = .{ .line = false, .tools = true, .status = .watch } },
         .{ .asked = .{ .line_stale = true, .open_status = false, .watch_status = true, .read_tools = true }, .take = .{ .line = true, .tools = true, .status = .watch } },

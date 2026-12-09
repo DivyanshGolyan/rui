@@ -1629,14 +1629,11 @@ test "an ending's place is quiet and joined after its words" {
     try std.testing.expectEqualStrings("× Cause · Place\n", row_text.visible(out.buffered()));
 }
 
-/// How a row reads its folds: `none` where nothing folds, else closed or open with the parts that show whole.
 pub const Fold = union(enum) {
     none,
     closed,
     open: tool_fold.Parts,
 
-    /// What a tool row draws: a row with no content to open is a bare row, marked so a click finds it; a row with
-    /// content marks its heading to fold where rows fold, and draws its Input and Output parts while open.
     pub fn toolRow(self: Fold, has_content: bool) ToolRow {
         return .{
             .marker = !has_content,

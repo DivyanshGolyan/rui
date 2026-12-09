@@ -774,8 +774,6 @@ test "store.mysql live store row failures precede ownership writes" {
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
     // A plain-form Store, as production creates, has no CHECK to stop these values.
     try run("CREATE TEMPORARY TABLE store_saved AS SELECT * FROM store;" ++ comptime storeChecks(false));
-    // mysql_refusal.storeRow's table judges every format and identity; these show a refusal writes nothing, and that
-    // a value too long for its column refuses as another Store's.
     const cases = .{
         .{ "UPDATE store SET format=1", error.StoreSchemaBehind },
         .{ "UPDATE store SET store_selector='different'", error.WrongStoreIdentity },

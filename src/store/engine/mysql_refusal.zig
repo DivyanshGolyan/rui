@@ -28,8 +28,6 @@ pub fn refusal(facts: Facts) ?StartError {
 
 pub const IdentityError = error{WrongStoreIdentity};
 
-/// The names an open asks for. The database name is also the connection-owned lock's name, and GET_LOCK
-/// takes at most 64 characters: a longer name must not be truncated into another Store's lock.
 pub fn namesRefusal(database: []const u8, selector: []const u8) ?IdentityError {
     if (database.len == 0 or database.len > 64) return error.WrongStoreIdentity;
     if (selector.len > store_path.max_bytes or !std.unicode.utf8ValidateSlice(selector)) return error.WrongStoreIdentity;
@@ -38,7 +36,6 @@ pub fn namesRefusal(database: []const u8, selector: []const u8) ?IdentityError {
 
 pub const LockError = error{ StoreConnectionLost, StoreLocked, CorruptStore };
 
-/// GET_LOCK's answer: 1 holds the lock, 0 means another connection holds it, NULL that the attempt failed.
 pub fn lockRefusal(acquired: ?u64) ?LockError {
     return switch (acquired orelse return error.StoreConnectionLost) {
         1 => null,
@@ -49,20 +46,17 @@ pub fn lockRefusal(acquired: ?u64) ?LockError {
 
 pub const FormatError = error{ MalformedStoreFormat, StoreSchemaAhead, StoreSchemaBehind, StoreSchemaMissing };
 
-/// What a Store's format says: the format found, when it is a number a build can name, and why an open refuses.
 pub const Format = struct {
     found: ?u32,
     refusal: ?(FormatError || IdentityError),
 };
 
-/// The store row an open reads, as text: a negative format must still name itself.
 pub const StoreRow = struct {
     format: []const u8,
     store_id: []const u8,
     selector_matches: bool,
 };
 
-/// Judges the store row against the build's format `current`: the format first, then the row's identity.
 pub fn storeRow(row: StoreRow, current: u32) Format {
     const format = std.fmt.parseInt(i64, row.format, 10) catch return .{ .found = null, .refusal = error.MalformedStoreFormat };
     const found = std.math.cast(u32, format) orelse
@@ -78,11 +72,8 @@ pub fn storeRow(row: StoreRow, current: u32) Format {
     return .{ .found = found, .refusal = refused };
 }
 
-/// A format kept in store_meta, which always refuses.
 pub const MetaFormat = struct { found: ?u32, refusal: FormatError };
 
-/// A Store from before the store row kept its format in store_meta: behind when its format is older than
-/// `current`, and otherwise missing the store row.
 pub fn metaFormat(text: []const u8, current: u32) MetaFormat {
     const found = std.fmt.parseInt(u32, text, 10) catch return .{ .found = null, .refusal = error.MalformedStoreFormat };
     return .{ .found = found, .refusal = if (found < current) error.StoreSchemaBehind else error.StoreSchemaMissing };
@@ -136,7 +127,6 @@ test "store.mysql a store row admits an open only at the build's format and the 
         .{ .format = "", .found = null, .refusal = error.MalformedStoreFormat },
         .{ .format = "1x", .found = null, .refusal = error.MalformedStoreFormat },
         .{ .format = "99999999999999999999", .found = null, .refusal = error.MalformedStoreFormat },
-        // The format is judged before the identity, and still reported when the identity refuses.
         .{ .format = "1", .matches = false, .found = 1, .refusal = error.StoreSchemaBehind },
         .{ .format = "140", .matches = false, .found = 140, .refusal = error.WrongStoreIdentity },
         .{ .format = "140", .store_id = "not-an-id", .found = 140, .refusal = error.WrongStoreIdentity },

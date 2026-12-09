@@ -1,19 +1,12 @@
-//! Which history floor a model admission reads before it freezes its offer. store/domain/model_admission.zig reads
-//! the floor this names.
 const std = @import("std");
 const turn_policy = @import("turn_policy.zig");
 
 pub const Read = enum {
-    /// Search below the previous compaction's floor: its summary still overflowed the context.
     deepen,
-    /// Take the floor the Session's history already holds.
     inherit,
-    /// A response reads no floor.
     none,
 };
 
-/// A compaction that follows a compaction of the same model whose Turn is still active and overflowed the context
-/// must drop more history than that one did; any other compaction keeps the Session's floor.
 pub fn of(purpose: turn_policy.Purpose, previous: ?turn_policy.Previous) Read {
     if (purpose != .compaction) return .none;
     const before = previous orelse return .inherit;
@@ -30,7 +23,6 @@ test "a compaction deepens the floor only after an active compaction that overfl
             try std.testing.expectEqual(expected, of(purpose, previous));
         };
     }
-    // The rows that name the rule outright.
     try std.testing.expectEqual(Read.deepen, of(.compaction, .{ .purpose = .compaction, .context_overflow = true, .turn_active = true, .same_input_prefix = false }));
     try std.testing.expectEqual(Read.inherit, of(.compaction, .{ .purpose = .compaction, .context_overflow = true, .turn_active = false, .same_input_prefix = false }));
     try std.testing.expectEqual(Read.inherit, of(.compaction, .{ .purpose = .compaction, .context_overflow = false, .turn_active = true, .same_input_prefix = true }));

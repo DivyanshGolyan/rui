@@ -108,8 +108,6 @@ pub const Expiry = struct {
 pub const Cutoff = struct {
     snapshot: std.enums.EnumSet(Stream),
     unconfirmed: bool,
-    /// An unconfirmed cutoff of a command someone stopped, by a stop request or its deadline, owes a
-    /// cleanup diagnostic naming its group; a shutdown or a capture failure is reported as that failure.
     owes_report: bool,
 };
 

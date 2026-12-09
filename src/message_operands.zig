@@ -9,13 +9,10 @@ pub const Operand = union(enum) {
     image_bytes: []const u8,
 };
 
-/// Whether a text file operand names standard input.
 pub fn namesStdin(path: []const u8) bool {
     return std.mem.eql(u8, path, "-");
 }
 
-/// Where the text of a message given without operands comes from: inline text, which must fit a
-/// stored content; standard input, read within that bound; or a named file.
 pub const TextSource = union(enum) {
     inline_text: []const u8,
     stdin,
@@ -119,7 +116,6 @@ test "a message without operands takes inline text that fits, else standard inpu
     const Want = error{ContentTooLarge}!TextSource;
     const Row = struct { text: ?[]const u8, path: []const u8, want: Want };
     const byte: u8 = 'x';
-    // Only the length is judged, so these stand for texts at and past the bound without holding them.
     const largest = @as([*]const u8, @ptrCast(&byte))[0..protocol.max_sqlite_content_bytes];
     const too_large = @as([*]const u8, @ptrCast(&byte))[0 .. protocol.max_sqlite_content_bytes + 1];
     const hi: []const u8 = "hi";

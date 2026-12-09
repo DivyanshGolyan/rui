@@ -73,17 +73,12 @@ pub const CallFacts = struct {
         return arguments.description.slice();
     }
 
-    /// Where a saved call's line comes from.
     pub const LineSource = union(enum) {
-        /// The line is this text.
         text: []const u8,
-        /// The description in the call's foreign arguments, or this tool name when they hold none.
         description: []const u8,
         none,
     };
 
-    /// An imported call's line is its tool's name: its arguments are its source's, in no shape Rui knows. A call
-    /// with foreign arguments reads its description from them, unless they are not JSON. Any other call keeps its label.
     pub fn lineSource(self: *const CallFacts) LineSource {
         if (self.tool) |*tool| {
             const runner = tool.runner();

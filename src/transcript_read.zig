@@ -1,10 +1,6 @@
-//! read_transcript's rules over values: the reason a failed read gives, where a wanted entry sits in a page read
-//! forward, which bytes of a joined entry a window holds, and when a window is text.
 const std = @import("std");
 const utf8_validation = @import("utf8_validation.zig");
 
-/// The reason a failed read gives the model, or null when the failure is not the call's (the Store's, memory).
-/// A cursor that names nothing is the `full` address's fault when the call asked for one.
 pub fn failure(err: anyerror, full: bool) ?[]const u8 {
     return switch (err) {
         error.SessionNotFound => "id names an unknown Session",
@@ -12,7 +8,6 @@ pub fn failure(err: anyerror, full: bool) ?[]const u8 {
         error.InvalidCursor => if (full) "full names no public entry" else "before must name a public entry or position in this Session",
         error.InvalidEntryText => "full entry is not valid UTF-8 text",
         error.InvalidOffset => "offset must be within the entry and on a UTF-8 character boundary",
-        // Another Session's damaged rows fail this call only, never the caller's Host (#3221).
         error.SessionDamaged => "the Session's saved rows are damaged",
         else => null,
     };
@@ -41,8 +36,6 @@ test "a failed read names the call's mistake and leaves every other failure to t
     }
 }
 
-/// Where an item read in ascending order sits against the wanted entry: before it, the entry itself, or past it, so the
-/// entry is not there.
 pub fn entryOrder(position: u64, ordinal: u64, wanted_position: u64, wanted_ordinal: u64) std.math.Order {
     return switch (std.math.order(position, wanted_position)) {
         .eq => std.math.order(ordinal, wanted_ordinal),
@@ -52,7 +45,6 @@ pub fn entryOrder(position: u64, ordinal: u64, wanted_position: u64, wanted_ordi
 
 test "an entry read forward sits before, at or past the wanted position and ordinal" {
     const Case = struct { position: u64, ordinal: u64, order: std.math.Order };
-    // The wanted entry is 5.2.
     const cases = [_]Case{
         .{ .position = 4, .ordinal = 9, .order = .lt },
         .{ .position = 5, .ordinal = 0, .order = .lt },
@@ -65,8 +57,6 @@ test "an entry read forward sits before, at or past the wanted position and ordi
     for (cases) |case| try std.testing.expectEqual(case.order, entryOrder(case.position, case.ordinal, 5, 2));
 }
 
-/// An entry shown as pieces one after another with a newline between each two, such as a call's name and arguments
-/// or a hosted call's texts.
 pub const Joined = struct {
     lengths: []const u64,
 
@@ -76,7 +66,6 @@ pub const Joined = struct {
         return sum;
     }
 
-    /// The bytes from `offset`, at most `maximum` of them; an offset past the end names no byte of the entry.
     pub fn window(self: Joined, offset: u64, maximum: usize) error{InvalidOffset}!Window {
         const whole = self.total();
         if (offset > whole) return error.InvalidOffset;
@@ -85,15 +74,12 @@ pub const Joined = struct {
     }
 };
 
-/// A window over a joined entry, as the pieces' byte ranges and the newlines between them, in order.
 pub const Window = struct {
     lengths: []const u64,
-    /// How many bytes the window holds.
     bytes: usize,
     cursor: u64,
     left: usize,
     index: usize = 0,
-    /// Where piece `index` starts in the joined entry.
     origin: u64 = 0,
 
     pub const Segment = union(enum) {
@@ -111,7 +97,6 @@ pub const Window = struct {
                 self.left -= length;
                 return .{ .piece = .{ .index = self.index, .start = start, .length = length } };
             }
-            // Bytes left at a piece's end are its newline: the last piece ends the entry and the window with it.
             const separated = self.cursor == end;
             self.index += 1;
             self.origin = end + 1;
@@ -127,7 +112,6 @@ pub const Window = struct {
 
 test "a window over a joined entry reads each piece's range and the newlines between, from any offset" {
     const Case = struct { pieces: []const []const u8, offset: u64, maximum: usize, shown: ?[]const u8 };
-    // "abc", "" and "de" join as "abc\n\nde".
     const three: []const []const u8 = &.{ "abc", "", "de" };
     const cases = [_]Case{
         .{ .pieces = three, .offset = 0, .maximum = 64, .shown = "abc\n\nde" },
@@ -176,8 +160,6 @@ test "a window over a joined entry reads each piece's range and the newlines bet
     }
 }
 
-/// A window's text: it may not start inside a character, ends before a cut last one, and is not text when it holds
-/// bytes but no whole character.
 pub fn wholeText(window: []const u8) error{ InvalidOffset, InvalidEntryText }![]const u8 {
     if (window.len != 0 and window[0] & 0xc0 == 0x80) return error.InvalidOffset;
     const prefix = utf8_validation.wholePrefix(window) orelse "";

@@ -173,8 +173,6 @@ pub const Item = struct {
         cutoff: u64,
         completion: mutation_answer.SessionStopCompletion,
 
-        /// Where a message admitted before this stop stands against it: admitted after its cutoff, still queued so
-        /// the stop excluded it, or settled. Read back from the stop, the first settled message ends what it excluded.
         pub fn reach(self: Stop, message: Message) Reach {
             if (message.admission > self.cutoff) return .after;
             return if (message.state == .queued) .excluded else .settled;

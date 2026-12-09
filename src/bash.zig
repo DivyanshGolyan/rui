@@ -1489,7 +1489,6 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
     std.posix.sigaction(.PIPE, &ignore_sigpipe, &old_sigpipe);
     defer std.posix.sigaction(.PIPE, &old_sigpipe, null);
 
-    // Which stop reasons owe the report is BashLifecycle's cutoff table; this checks the report's effect once.
     const reason: BashLifecycle.StopReason = .stopped;
     for (phases) |phase| for (observations) |observation| {
         var stdout_fds: [2]std.c.fd_t = undefined;

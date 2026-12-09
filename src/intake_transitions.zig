@@ -133,15 +133,10 @@ pub const Admission = struct {
     }
 };
 
-/// Splits a request's header from the bytes that arrive. The request line ends at the first CRLF and
-/// names the route, so intake can refuse a full class before the rest arrives; the header ends at the
-/// first blank line; a header that reaches `protocol.max_header_bytes` before it ends is too large.
 pub const Header = struct {
     pub const Stop = enum { more, request_line, end, too_large };
     pub const Take = struct { bytes: usize, stop: Stop };
 
-    /// How many `arriving` bytes the header takes after the `held` ones, and why it stopped there.
-    /// `routed` is true once the request line has been read.
     pub fn take(held: []const u8, routed: bool, arriving: []const u8) Take {
         for (0..arriving.len) |index| {
             if (held.len + index == protocol.max_header_bytes) return .{ .bytes = index, .stop = .too_large };
@@ -163,8 +158,6 @@ pub const Header = struct {
     }
 };
 
-/// Whether a line may open on this Host. A line that names a Host instance must name this one; a
-/// changed instance is refused before a fenced Store, and a fenced Store before a stopping Host.
 pub const Line = struct {
     asked: ?protocol.InstanceId,
     host: protocol.InstanceId,
@@ -365,14 +358,11 @@ test "a header ends its request line at the first CRLF, ends at the first blank 
         .{ .held = "", .arriving = "", .want = .{ .bytes = 0, .stop = .more } },
         .{ .held = "", .routed = false, .arriving = "POST /v1/x HTTP/1.1\r\nA: b", .want = .{ .bytes = 21, .stop = .request_line } },
         .{ .held = "", .routed = false, .arriving = "POST /v1/x HTTP/1.1\n", .want = .{ .bytes = 20, .stop = .more } },
-        // A routed header reads past line ends to the blank line, and leaves the body.
         .{ .held = "", .arriving = "POST /v1/x HTTP/1.1\r\nA: b\r\n\r\nbody", .want = .{ .bytes = 29, .stop = .end } },
         .{ .held = "POST /v1/x HTTP/1.1\r\nA: b\r\n", .arriving = "\r\nbody", .want = .{ .bytes = 2, .stop = .end } },
-        // The ends are found across the bytes already held.
         .{ .held = "POST /v1/x HTTP/1.1\r", .routed = false, .arriving = "\nA", .want = .{ .bytes = 1, .stop = .request_line } },
         .{ .held = "POST /v1/x HTTP/1.1\r\nA: b\r\n\r", .arriving = "\nbody", .want = .{ .bytes = 1, .stop = .end } },
         .{ .held = "A: b\r\n", .arriving = "\n\r\n", .want = .{ .bytes = 3, .stop = .more } },
-        // The limit counts held bytes: the last byte that fits may still end the header.
         .{ .held = full[0 .. full.len - 1], .arriving = "ab", .want = .{ .bytes = 1, .stop = .too_large } },
         .{ .held = &full, .arriving = "\r", .want = .{ .bytes = 0, .stop = .too_large } },
         .{ .held = full[0 .. full.len - 4] ++ "\r\n\r", .arriving = "\n", .want = .{ .bytes = 1, .stop = .end } },

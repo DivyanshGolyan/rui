@@ -1,17 +1,12 @@
-//! The rules of running a helper process to its end: when the caller gives up on it, and how much
-//! output each of its streams may add.
 const std = @import("std");
 
-/// stderr is drained so a chatty helper cannot block on a full pipe, but only this much of it.
 pub const max_stderr = 64 * 1024;
 
-/// Why the caller stops waiting for a helper: cancellation wins over an expired deadline.
 pub fn stop(cancelled: bool, now_ns: i96, deadline_ns: i96) error{ Cancelled, Timeout }!void {
     if (cancelled) return error.Cancelled;
     if (now_ns >= deadline_ns) return error.Timeout;
 }
 
-/// What a helper has written: stdout fills the caller's buffer, stderr is counted and dropped.
 pub const Tally = struct {
     output: []u8,
     used: usize = 0,
@@ -19,7 +14,6 @@ pub const Tally = struct {
 
     pub const Stream = enum(u1) { stdout, stderr };
 
-    /// Takes `bytes` read from `stream`, or refuses when they would pass that stream's bound.
     pub fn take(self: *Tally, stream: Stream, bytes: []const u8) error{HelperOutputTooLong}!void {
         switch (stream) {
             .stdout => {

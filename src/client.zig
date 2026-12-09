@@ -1151,7 +1151,6 @@ fn knownUpgradeSocket(candidates: []const UpgradeCandidate, socket: []const u8) 
     return false;
 }
 
-/// Whether a candidate already holds the observed Host that process `pid` runs at generation `started`.
 fn knownUpgradeProcess(candidates: []const UpgradeCandidate, pid: c_int, started: u64) bool {
     for (candidates) |candidate| if (candidate.result == .observed and candidate.result.observed.pid == pid and candidate.generation == started) return true;
     return false;

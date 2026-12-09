@@ -105,7 +105,6 @@ fn olderFormat(conn: *wire.Connection, options: Options) anyerror {
     return format.refusal;
 }
 
-/// Tells a caller that asked which format the Store holds.
 fn tell(found: ?u32, options: Options) void {
     if (options.found_schema_version) |out| if (found) |format| {
         out.* = format;

@@ -25,8 +25,6 @@ pub const Values = struct {
         return self.notifications;
     }
 
-    /// The Store these preferences select: the saved one, else `default`, the Store under HOME,
-    /// or null when HOME could not name one.
     pub fn chosenStore(self: *const Values, default: anyerror![]const u8) ?[]const u8 {
         if (self.store.len != 0) return self.store.slice();
         return default catch null;
@@ -81,7 +79,6 @@ pub const Edit = struct {
         return self.provider != .keep or self.model != .keep;
     }
 
-    /// Whether the edit changes any saved preference; one that changes none only reads them.
     pub fn changes(self: Edit) bool {
         return self.store != .keep or self.provider != .keep or self.model != .keep or self.notifications != null or self.reasoning_effort != .keep or self.permission_mode != .keep;
     }

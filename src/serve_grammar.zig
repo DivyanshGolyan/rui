@@ -16,7 +16,6 @@ pub const RunningSources = struct {
     assignments: []const []const u8,
     restartable: bool,
 
-    /// The Store a running Host serves, which another process can find only from an absolute path.
     pub fn store(self: RunningSources) error{ HostServeStoreMissing, HostServeStoreRelative }![]const u8 {
         const dir = self.dir orelse return error.HostServeStoreMissing;
         if (!std.fs.path.isAbsolute(dir)) return error.HostServeStoreRelative;
@@ -24,7 +23,6 @@ pub const RunningSources = struct {
     }
 };
 
-/// Whether a process's command line is `host serve`, whatever program name it ran under.
 pub fn serving(argv: []const []const u8) bool {
     return argv.len >= 3 and std.mem.eql(u8, argv[1], "host") and std.mem.eql(u8, argv[2], "serve");
 }

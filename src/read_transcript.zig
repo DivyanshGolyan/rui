@@ -314,7 +314,6 @@ noinline fn outlineHeader(store: *storage.Store, arena: std.mem.Allocator, sessi
     return note;
 }
 
-/// Reads a window's pieces into one text, a newline between each two.
 fn joinedText(arena: std.mem.Allocator, window: *transcript_read.Window, pieces: anytype) ![]const u8 {
     const bytes = try arena.alloc(u8, window.bytes);
     var filled: usize = 0;

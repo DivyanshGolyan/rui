@@ -3240,7 +3240,6 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
         return false;
     };
     if (observed) |completion| if (parsed.get("reasoning-effort")) |text| {
-        // The grammar admits only the effort choices.
         completion.default_effort = @import("preference_document.zig").EffortEdit.fromText(text).?;
     };
     return configure(init, requests_context, &parsed, live, false, if (observed) |completion| &completion.outcome else null) catch |err| {

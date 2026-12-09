@@ -89,8 +89,6 @@ pub const Result = union(enum) {
     failed: EditError,
     unconfirmed: struct { original: anyerror, readback: union(enum) { answered: host.ConnectionPublication, failed: EditError } },
 
-    /// The error an edit that finishes after the person left ends the app with: none once the edit committed or
-    /// changed nothing; an uncertain edit reports the cause that made it uncertain.
     pub fn departureError(self: Result) ?anyerror {
         return switch (self) {
             .failed => |problem| problem.cause,

@@ -649,8 +649,6 @@ test "PRW-206 GraphQL queue membership requires a matching complete observation"
     }
 }
 
-/// Whether a reply echoes the token that fetched it in any of `fields`. Such a reply is not kept
-/// where the token must not be: a cache validator or a value a core reads.
 pub fn reflects(secret: []const u8, fields: []const ?[]const u8) bool {
     if (secret.len == 0) return false;
     for (fields) |candidate| if (candidate) |text| if (std.mem.indexOf(u8, text, secret) != null) return true;
@@ -673,7 +671,6 @@ test "a reply reflects the token when any kept field holds it, and an empty toke
 
 const terminal_discussion_ms = 1300;
 
-/// Whether GitHub's identity reply names `login` (GitHub logins compare without case).
 pub fn sameLogin(reply: std.json.Value, login: []const u8) bool {
     if (reply != .object) return false;
     const actual = reply.object.get("login") orelse return false;
@@ -700,10 +697,6 @@ test "the identity reply must name the signed-in login, ignoring case" {
     }
 }
 
-/// The optional GraphQL sources one poll reads, in order, each with its time budget, and where the next poll's
-/// rotation starts. An open PR rotates which source goes first so a tight deadline starves none of them; a closed
-/// one reads its discussion (when terminal PRs are watched) and then its attempts. Nothing optional is read once
-/// the REST budget is exhausted, and the merge queue needs a base branch.
 pub const OptionalPlan = struct {
     pub const Read = union(enum) { queue: i64, discussion: i64, attempts };
     pub const Facts = struct { open: bool, rest_exhausted: bool, first: u8, has_base: bool, terminal_discussion: bool };

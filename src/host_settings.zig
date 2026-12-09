@@ -520,7 +520,6 @@ pub fn knows(leaf_path: []const u8) bool {
     for (leaves) |leaf| if (patternCovers(leaf.pattern, leaf_path)) return true;
     return false;
 }
-/// Whether `setting` names exactly one leaf of `pattern`, where `*` stands for any one segment.
 pub fn leafMatches(pattern: []const u8, setting: []const u8) bool {
     var a = std.mem.splitScalar(u8, pattern, '.');
     var b = std.mem.splitScalar(u8, setting, '.');
@@ -531,13 +530,8 @@ pub fn leafMatches(pattern: []const u8, setting: []const u8) bool {
     return b.next() == null;
 }
 
-/// A file that a `--set PATH=VALUE` assignment names relative to the current directory: the
-/// assignment gives `setting` the value `prefix` then `file`.
 pub const RelativeFile = struct { setting: []const u8, prefix: []const u8, file: []const u8 };
 
-/// The relative file `assignment` names, which a launcher anchors at its own current directory
-/// because the Host it starts reads it from another one: an `@FILE` value, a Path leaf, or a
-/// secret's `file:` source. Null when the assignment names no file or an absolute one.
 pub fn relativeFile(assignment: []const u8) ?RelativeFile {
     const equals = std.mem.indexOfScalar(u8, assignment, '=') orelse return null;
     const setting = assignment[0..equals];
@@ -556,8 +550,6 @@ fn relative(setting: []const u8, prefix: []const u8, file: []const u8) ?Relative
     return .{ .setting = setting, .prefix = prefix, .file = file };
 }
 
-/// Whether a settings document named on the command line is a file relative to the current
-/// directory; `-` is standard input.
 pub fn relativeDocument(file: []const u8) bool {
     return !std.mem.eql(u8, file, "-") and !std.fs.path.isAbsolute(file);
 }
