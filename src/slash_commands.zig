@@ -916,3 +916,16 @@ test "SUI-131 the first-word catalogue and exact archive eligibility agree" {
     try std.testing.expectEqual(ConversationName.archive, conversation.parse("/archive").command.name);
     try std.testing.expectEqual(ConversationName.unarchive, conversation.parse("/unarchive").command.name);
 }
+
+test "Enter on a /setup row adds an option that still needs a value and runs a line that is whole" {
+    const Case = struct { draft: []const u8, rest: []const u8, runs: bool };
+    for ([_]Case{
+        .{ .draft = "/setup --mo", .rest = "del ", .runs = false },
+        .{ .draft = "/setup --permission-mode a", .rest = "sk", .runs = true },
+    }) |case| {
+        errdefer std.debug.print("draft={s}\n", .{case.draft});
+        const taken = conversation.suggest(case.draft, .{}).?.enter(0);
+        try std.testing.expectEqualStrings(case.rest, taken.rest);
+        try std.testing.expectEqual(case.runs, taken.runs);
+    }
+}

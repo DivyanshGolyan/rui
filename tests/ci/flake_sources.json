@@ -246,10 +246,6 @@
     "screen_wait": 1,
     "unfenced_keys": 1
   },
-  "tests/integration/fresh_tool_profile_cases.py": {
-    "screen_wait": 2,
-    "unfenced_keys": 1
-  },
   "tests/integration/host_allocator_test.py": {
     "test_double": 1
   },
@@ -278,8 +274,8 @@
     "unfenced_keys": 5
   },
   "tests/integration/human_cli_integration.py": {
-    "screen_wait": 86,
-    "unfenced_keys": 47
+    "screen_wait": 84,
+    "unfenced_keys": 44
   },
   "tests/integration/login_signal_integration.py": {
     "unfenced_keys": 1
