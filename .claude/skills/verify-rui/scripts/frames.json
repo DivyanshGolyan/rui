@@ -5577,8 +5577,8 @@
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
-        {"wait": "a Add connection"},
-        {"text": "a"},
+        {"wait": "Add connection"},
+        {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Add custom endpoint"}
       ],
       "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],
@@ -5595,8 +5595,8 @@
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
-        {"wait": "a Add connection"},
-        {"text": "a"},
+        {"wait": "Add connection"},
+        {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Add custom endpoint"},
         {"keys": ["Tab", "Tab", "Enter"]},
         {"wait": "Environment variable"}
@@ -5614,8 +5614,8 @@
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
-        {"wait": "a Add connection"},
-        {"text": "a"},
+        {"wait": "Add connection"},
+        {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Add custom endpoint"},
         {"text": "PTY Gateway"},
         {"keys": ["Tab"]},
@@ -5637,11 +5637,12 @@
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
-        {"wait": "a Add connection"},
+        {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
-        {"wait": "e Edit"},
-        {"text": "e"},
+        {"sleep": 0.3},
+        {"wait": "Move down"},
+        {"mouse": {"at": "Edit", "do": "click"}},
         {"wait": "Edit connection"}
       ],
       "expect": ["Edit connection", "PTY Gateway", "Keep current source", "Request format", "Save changes"],
@@ -5657,17 +5658,18 @@
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
-        {"wait": "a Add connection"},
+        {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
-        {"wait": "e Edit"},
-        {"text": "e"},
+        {"sleep": 0.3},
+        {"wait": "Move down"},
+        {"mouse": {"at": "Edit", "do": "click"}},
         {"wait": "Edit connection"},
         {"text": " Revised"},
         {"keys": ["Tab", "Tab", "Tab", "Tab", "Enter"]},
         {"wait": "Changes saved."},
-        {"wait": "e Edit"},
-        {"text": "x"},
+        {"wait": "Move down"},
+        {"mouse": {"at": "Remove", "do": "click"}},
         {"wait": "Remove connection?"}
       ],
       "expect": ["Remove connection?", "Chats stay readable.", "Cancel", "PTY Gateway Revised"],
@@ -5683,17 +5685,18 @@
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
-        {"wait": "a Add connection"},
+        {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
-        {"wait": "e Edit"},
+        {"sleep": 0.3},
+        {"wait": "Move down"},
         {"wait": "PTY Gateway Revised"},
-        {"text": "x"},
+        {"mouse": {"at": "Remove", "do": "click"}},
         {"wait": "Remove connection?"},
         {"keys": ["Enter"]},
         {"gone": "Remove connection?"},
         {"wait": "PTY Gateway Revised"},
-        {"text": "x"},
+        {"mouse": {"at": "Remove", "do": "click"}},
         {"wait": "Remove connection?"},
         {"keys": ["Tab", "Enter"]},
         {"wait": "Removal saved."}
@@ -5704,7 +5707,7 @@
     },
     {
       "name": "settings-connections-check",
-      "note": "Settings Connections reference after c checks the selected connection: the fixture's connection has no live model list, so its row reads no model list to check, and the bottom edge names the keys",
+      "note": "Settings Connections reference after Check is clicked under the selected connection: the fixture's connection has no live model list, so its row reads no model list to check, and the bottom edge names Tab",
       "open": "overview",
       "steps": [
         {
@@ -5747,8 +5750,9 @@
           "wait": "no usage limits to show"
         },
         {
-          "text": "c"
+          "wait": "Check"
         },
+        {"mouse": {"at": "Check", "do": "click"}},
         {
           "wait": "no model list to check"
         }
@@ -5756,7 +5760,7 @@
       "expect": [
         "codex",
         "no model list to check",
-        "c check · u/d move · r restart · esc"
+        "tab · esc"
       ],
       "absent": [
         "Browsing",
@@ -5767,7 +5771,7 @@
     },
     {
       "name": "settings-connections-move",
-      "note": "Settings Connections reference after d asks to move the selected connection: the fixture's settings document lists no connections, so its row reads not in host.json; can't move, and the bottom edge names the keys",
+      "note": "Settings Connections reference after Move down asks to move the selected connection: the fixture's settings document lists no connections, so its row reads not in host.json; can't move, and the bottom edge names Tab",
       "open": "overview",
       "steps": [
         {
@@ -5810,8 +5814,9 @@
           "wait": "no usage limits to show"
         },
         {
-          "text": "d"
+          "wait": "Move down"
         },
+        {"mouse": {"at": "Move down", "do": "click"}},
         {
           "wait": "not in host.json; can't move"
         }
@@ -5819,7 +5824,7 @@
       "expect": [
         "codex",
         "not in host.json; can't move",
-        "c check · u/d move · r restart · esc"
+        "tab · esc"
       ],
       "absent": [
         "Browsing",
@@ -5830,7 +5835,7 @@
     },
     {
       "name": "settings-connections-restart",
-      "note": "Settings Connections reference after r asks to restart the Host: a Host line under the connections says what the restart came to, and the bottom edge names the key",
+      "note": "Settings Connections reference after Restart Host is clicked: a Host line under the connections says what the restart came to, and the bottom edge names Tab",
       "open": "overview",
       "steps": [
         {
@@ -5873,8 +5878,9 @@
           "wait": "no usage limits to show"
         },
         {
-          "text": "r"
+          "wait": "Restart Host"
         },
+        {"mouse": {"at": "Restart Host", "do": "click"}},
         {
           "wait": "Host:"
         }
@@ -5882,7 +5888,7 @@
       "expect": [
         "codex",
         "Host:",
-        "r restart"
+        "tab · esc"
       ],
       "absent": [
         "Browsing",

@@ -353,7 +353,7 @@ test "the Host start letter and the image paste key match their own chord alone,
     try std.testing.expect(isLetter(.{ .codepoint = keymap.letter(.start_host) }, .start_host));
     try std.testing.expect(!isLetter(.{ .codepoint = keymap.letter(.start_host), .mods = .{ .ctrl = true } }, .start_host));
     try std.testing.expect(!isLetter(.{ .codepoint = 'R' }, .start_host));
-    try std.testing.expect(!isLetter(.{ .codepoint = keymap.letter(.check) }, .start_host));
+    try std.testing.expect(!isLetter(.{ .codepoint = keymap.letter(.copy_code) }, .start_host));
     const Case = struct { key: vaxis.Key, command_key: bool, pastes: bool };
     for ([_]Case{
         .{ .key = .{ .codepoint = 'v', .mods = .{ .ctrl = true } }, .command_key = true, .pastes = true },

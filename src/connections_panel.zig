@@ -15,7 +15,8 @@ const max_line = 96;
 const lines_per_connection = 10;
 /// The widest account row the narrowest (40-column) dialog leaves after the row's border and indent.
 const max_account_cells = 37;
-const max_lines = connection.max_served * (lines_per_connection + 1) + connection.max_list * 3 + 2;
+// One more line for the selected connection's buttons.
+const max_lines = connection.max_served * (lines_per_connection + 1) + connection.max_list * 3 + 3;
 const bar_cells = 10;
 const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
@@ -37,6 +38,8 @@ pub const Rows = struct {
     spans: [projection.max_rows]Panel.Block = undefined,
     len: usize = 0,
     span_count: usize = 0,
+    /// The line kept empty under the selected connection for its buttons, which the list draws over it.
+    button_row: ?usize = null,
 
     fn add(self: *Rows, label: []const u8, comptime format: []const u8, args: anytype) void {
         var out: std.Io.Writer = .fixed(&self.lines[self.len]);
@@ -46,9 +49,11 @@ pub const Rows = struct {
     }
 
     /// `notes` pair with the loaded facts, which form the leading part of the projection.
-    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
+    /// `buttons_under` names the entry that gets an empty last line for its buttons, or null for none.
+    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool, buttons_under: ?usize) []const Panel.Field {
         rows.len = 0;
         rows.span_count = entries.len;
+        rows.button_row = null;
         for (entries, 0..) |row, index| {
             if (index > 0) rows.add("", "", .{});
             const first = rows.len;
@@ -67,6 +72,10 @@ pub const Rows = struct {
             };
             if (status) |words| rows.add("", "  {s}", .{words});
             if (row.loaded) |fact| rows.addConnection(fact.*, if (index < notes.len) notes[index] else .{}, now, unicode);
+            if (buttons_under == index) {
+                rows.button_row = rows.len;
+                rows.add("", "", .{});
+            }
             rows.spans[index] = .{ .first = first, .end = rows.len };
         }
         return rows.fields[0..rows.len];
@@ -77,6 +86,7 @@ pub const Rows = struct {
         std.debug.assert(fixed.len <= max_lines);
         rows.len = 0;
         rows.span_count = 0;
+        rows.button_row = null;
         for (fixed) |field| {
             rows.fields[rows.len] = field;
             rows.len += 1;
@@ -268,7 +278,7 @@ fn text(field: Panel.Field, buffer: []u8) []const u8 {
 
 fn buildServed(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
     var entries: [projection.max_rows]projection.Row = undefined;
-    return rows.build(projection.join(&entries, null, facts), notes, now, unicode);
+    return rows.build(projection.join(&entries, null, facts), notes, now, unicode, null);
 }
 
 test "SUI-183 the Connections reference draws each connection as a block with its kind on the name row and each window as a bar named by its length" {
