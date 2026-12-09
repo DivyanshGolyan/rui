@@ -3182,6 +3182,43 @@ test "SH-202 a lost group COMMIT saves the whole pass or gives it up and redoes 
     try sh202_store_mysql_live_a_lost_group_commit();
 }
 
+fn sh204_a_held_write_carries_the_survey() !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: mt.Store = undefined;
+    try mt.openLive(&storage, &tmp);
+    defer storage.close() catch {};
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+    const queries = &storage.engine.mysql.state.connection.queries;
+    const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    try configureInPass(&storage, workspace, 0);
+    try std.testing.expect(storage.engine.inTransaction());
+    // The loop asks for the survey once, so later messages know to carry it.
+    const asked = try storage.dispatchWork(false, capacity);
+    for (1..4) |n| {
+        const before = queries.*;
+        try configureInPass(&storage, workspace, n);
+        // The group stays open, and the write's own messages carried the survey: the loop's next
+        // dispatch read sends nothing.
+        try std.testing.expect(storage.engine.inTransaction());
+        const sent = queries.* - before;
+        const found = try storage.dispatchWork(false, capacity);
+        try std.testing.expectEqual(before + sent, queries.*);
+        try std.testing.expectEqual(asked, found);
+    }
+    try storage.closeGroup();
+    try std.testing.expect(!storage.engine.inTransaction());
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "SH-204 a write held in an open MySQL group carries the dispatch survey, so the next dispatch read sends nothing" {
+    if (!try mt.available()) return error.SkipZigTest;
+    try sh204_a_held_write_carries_the_survey();
+}
+
 test "SH-3 a read step the engine fails fences the Store" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

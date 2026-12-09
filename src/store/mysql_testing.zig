@@ -1585,6 +1585,41 @@ test "store.mysql live a write saves in its one message whether or not the batch
     try std.testing.expect(carried[0] and carried[1]);
 }
 
+test "store.mysql live a held write keeps its message whole whether or not the batch has room for the survey" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const queries = &storage.engine.mysql.state.connection.queries;
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+    // The execution loop defers its commits, so every write below joins one open group: the first
+    // opens it, and each later one writes under its own savepoint.
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    var id: u64 = 9000950;
+    var carried: [2]bool = .{ false, false };
+    var room: usize = 32;
+    while (room <= 32768) : (room *= 2) {
+        const before = queries.*;
+        try storage.queue().write(insertWithRoom, .{ &storage, id, room });
+        try std.testing.expectEqual(before + 1, queries.*);
+        try std.testing.expect(storage.engine.inTransaction());
+        try std.testing.expect(!storage.isFenced());
+        _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+        const asked = queries.* - before - 1;
+        try std.testing.expect(asked <= 1);
+        carried[@intFromBool(asked == 0)] = true;
+        if (asked == 1) try std.testing.expect(!carried[1]);
+        id += 1;
+    }
+    try std.testing.expect(carried[0] and carried[1]);
+    try storage.closeGroup();
+    try std.testing.expect(!storage.engine.inTransaction());
+    // Every held write landed whole with the group's COMMIT, whether its survey rode or was cut.
+    try std.testing.expectEqual(id - 9000950, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id>=?1", .{9000950}));
+}
+
 test "store.mysql live a carried survey whose read fails fences as the Host's own does, and the write stands" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

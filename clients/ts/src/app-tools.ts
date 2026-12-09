@@ -32,7 +32,6 @@ export function appTool(tool: AppTool): AppTool {
 	return tool;
 }
 
-/** The link `serve` needs: requests, and a line on which the Host nudges changed Sessions. */
 export interface ServeLink extends Link {
 	openLine(handler: LineHandler, signal: AbortSignal): Promise<Line>;
 }
@@ -51,8 +50,6 @@ export interface AppToolServer {
 const REOPEN_MS = 250;
 const MAX_RETRY_MS = 8_000;
 
-/** Claims and answers `tools`' calls in `lane` until closed. A call made against another declaration
- * of a tool (an older or newer deploy) is never claimed here, since the claim names record digests. */
 export function serveAppTools(link: ServeLink, lane: string, tools: readonly AppTool[], options: ServeOptions = {}): AppToolServer {
 	const byName = new Map(tools.map((tool) => [tool.name, tool]));
 	if (byName.size !== tools.length) throw new TypeError("serve: two app tools share a name");
@@ -62,8 +59,6 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	const stopped = new Promise<void>((resolve) => stop.signal.addEventListener("abort", () => resolve(), { once: true }));
 	const held = new Map<string, { session: string; action: string; controller: AbortController }>();
 	let line: Line | undefined;
-	// The open line's token, and a count that moves whenever a line opens or closes: a claim belongs to
-	// the line it was sent under, and a reply that comes back after that line closed is not run.
 	let lineNumber: number | undefined;
 	let generation = 0;
 	let claims = 0;
@@ -122,8 +117,6 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 		for (let delay = REOPEN_MS; lineNumber !== undefined && !stop.signal.aborted;) {
 			const sentUnder = generation;
 			const token = String(lineNumber);
-			// A claim keeps its number until a reply arrives: the Host answers a repeated number with the call it
-			// already took under it, so a lost reply never strands a call.
 			const number = (claim ??= String(++claims));
 			let reply: Schemas["AppCallClaimReply"];
 			try {
@@ -138,13 +131,11 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 			}
 			claim = undefined;
 			delay = REOPEN_MS;
-			// The line closed while the claim was out: the Host cut the call off, so it must not run here.
 			if (reply.call === null || generation !== sentUnder) return;
 			void answer(reply.call).catch(() => {});
 		}
 	};
 
-	// One claim pass at a time; a nudge during a pass runs one more pass after it.
 	const kick = () => {
 		if (claiming) {
 			again = true;
@@ -161,8 +152,6 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 			});
 	};
 
-	// A call ended by anything but its answer (stop, wait limit) changes its Session; read the held
-	// calls there and abort the ones that resolved.
 	const checkHeld = async (session: string | undefined) => {
 		for (const [handle, call] of held) {
 			if (session !== undefined && call.session !== session) continue;
@@ -202,7 +191,6 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 			try {
 				const opened = await link.openLine(handler, stop.signal);
 				line = opened;
-				// The line may have ended before this await returned, when its close was not yet ours to see.
 				if (!opened.isOpen) lineClosed();
 				else opened.watchAll();
 				await new Promise<void>((resolve) => {

@@ -1,20 +1,12 @@
-//! Which read a chat starts when its reader is free: an Activity to reveal or a message or tool
-//! output to open, then a step through sent messages, then the feed's own reads. Pure: no
-//! allocator, no I/O. The shell asks only while no read runs and no action is prepared, and
-//! launches what this returns.
-
 const std = @import("std");
 const chat_open = @import("chat_open.zig");
 const feed_reads = @import("feed_reads.zig");
 const draft_recall = @import("draft_recall.zig");
 
-/// `Target` names what an open reads; `Key` names an Activity row and the feed's cursor; `Step` is
-/// a step through sent messages, which the draft's `nextStep` hands out.
 pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) type {
     return struct {
         pub const Asks = chat_open.Opening(Target, Key);
         pub const Policy = feed_reads.Policy(Key);
-        /// `covered` says an action, a consent or an app consent covers the feed.
         pub const Facts = struct { covered: bool };
 
         pub const Launch = union(enum) {
@@ -24,8 +16,6 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
             feed: struct { read: feed_reads.Read, page: ?Policy.Page },
         };
 
-        /// The next read. An opening read covers the feed, so a reveal and a recall step wait for it.
-        /// `draft.nextStep()` takes a step it owes, and may drop one that has nowhere to go.
         pub fn next(asks: *Asks, draft: anytype, facts: Facts, feed: Policy.State, prefetch: feed_reads.Prefetch) ?Launch {
             switch (asks.update(.{ .reader_idle = .{ .covered = facts.covered or feed.opening } })) {
                 .reveal => |key| return .{ .reveal = key },
@@ -40,16 +30,12 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
     };
 }
 
-/// What the chat inspects (a page of requests, a command's output or a copy) and whether that
-/// read still runs. A command's read holds the reader until a read settles it or the Host is lost.
 pub fn Inspecting(comptime Kind: type) type {
     return struct {
         inspected: Kind,
         busy: bool = false,
 
         const Self = @This();
-        /// `chose`: the next inspection, before its read is frozen. `launched`: its read started.
-        /// `ended`: a read settled it, or the Host was lost.
         pub const Event = union(enum) { chose: Kind, launched, ended };
 
         pub fn update(self: *Self, event: Event) void {
@@ -149,7 +135,6 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
                     try std.testing.expectEqual(S.Policy.request(expected, feed) != null, read.page != null);
                 },
             };
-            // A launched read holds the reader; the next row step stands for its end.
             if (launch) |got| if (got == .recall) {
                 _ = draft.recall.update(.abandoned);
             };

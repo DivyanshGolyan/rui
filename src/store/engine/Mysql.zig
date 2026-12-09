@@ -665,10 +665,16 @@ pub fn appendCommit(self: *Mysql) bool {
     return true;
 }
 
+/// Marks where reads riding the batch begin: after a COMMIT when one is queued, and after a held
+/// Access's writes when none is.
+pub fn markTail(self: *Mysql) void {
+    self.state.connection.markTail();
+}
+
 pub fn dropTail(self: *Mysql) void {
     const s = self.state;
-    std.debug.assert((s.inline_commit == .buffered or s.commit_result != 0) and !s.long_query);
-    s.connection.dropCommitTail();
+    std.debug.assert(!s.long_query);
+    s.connection.dropTail();
 }
 
 pub fn stepCommit(self: *Mysql) Failure!void {

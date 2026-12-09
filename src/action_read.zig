@@ -25,12 +25,9 @@ pub const Window = struct {
     more: bool,
     text: Bounded(window_bytes),
 };
-/// A Resolution with a window of its text: its content is always `.value.text`.
 pub const Final = struct { resolution: Resolution, window: Window };
 pub const page_items = 16;
 pub const page_bytes = @import("action_value_limits.zig").max_value_bytes;
-/// `published_at` is the Host second the value was saved. A value whose content a database team deleted (#2371) is
-/// `.unavailable` and holds no bytes.
 pub const Value = struct { ordinal: u64, key: Bounded(128), published_at: u64, content: content_value.Available, start: usize, length: usize };
 pub const Values = struct {
     items: [page_items]Value = undefined,
@@ -44,7 +41,5 @@ pub const Read = struct {
     values: Values = .{},
     session: Bounded(session_id.max_reference_bytes),
     action_id: u64,
-    /// `resolved_without_window` holds a Resolution whose content has no text to window: parts, or content a database
-    /// team deleted (#2371).
     status: union(enum) { pending: PendingState, resolved: Final, resolved_without_window: Resolution },
 };

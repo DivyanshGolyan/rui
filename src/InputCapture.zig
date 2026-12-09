@@ -33,13 +33,10 @@ const Pending = struct {
     kind: union(enum) { text: Utf8, image: struct { scanner: media.Scanner, name: ?parts.Name } },
 };
 
-/// Where the capture stands. Operations run only while it is `building`: a
-/// refused operation fails it, and a successful `seal` settles it.
 const State = enum { building, sealed, failed };
 
 const Event = enum { refused, sealed };
 
-/// The one decision table for `state`. A settled capture stays settled.
 fn next(state: State, event: Event) State {
     return switch (state) {
         .building => switch (event) {
@@ -66,18 +63,12 @@ pub fn close(self: *InputCapture) void {
     self.resources = null;
 }
 
-/// How a door answers a fault of its capture: the input the caller sent is at fault for these, so
-/// the door hands the error to the Host's request-failure owner (`server.zig`'s `Exchange.fail`)
-/// under this name, exactly as a live Message's parts are refused. A full scratch budget takes the
-/// door-facing name live parts take, which that owner answers 507. Null means the fault is the
-/// Host's own, which a door reports as a failed observation.
 pub fn inputRefusal(err: anyerror) ?anyerror {
     switch (err) {
         error.ScratchCapacityExceeded, error.ScratchCapacityExhausted => return error.ScratchCapacityExhausted,
         error.TooManyInputParts, error.ContentTooLarge, error.InvalidUtf8 => return err,
         else => {},
     }
-    // An image's rules are `input_media`'s, whatever door read the bytes.
     inline for (@typeInfo(media.Error).error_set.error_names.?) |name| {
         if (err == @field(anyerror, name)) return err;
     }
@@ -88,10 +79,6 @@ pub fn begin(self: *InputCapture, kind: Incoming, length: u64) !void {
     return self.open(kind, length, false);
 }
 
-/// Begin a part whose length is not known until EOF. Text uses the same
-/// bounded spool and UTF-8 validation as a known-length part. An image's
-/// length is bounded by what remains of the image budget, and the caller must
-/// validate its declared format with endImage before sealing.
 pub fn beginUnknown(self: *InputCapture, kind: Incoming) !void {
     const length = switch (kind) {
         .text => content_string.max_bytes,
@@ -654,8 +641,6 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
         run: *const fn (*InputCapture) anyerror!void,
         refusal: ?anyerror,
         state: State,
-        /// What a door answers for this refusal (`inputRefusal`): the error itself when the input
-        /// the caller sent is at fault, and null when the fault is the Host's own.
         door: ?anyerror = null,
     };
     const cases = [_]Case{
@@ -672,7 +657,6 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
         .{ .name = "seal incomplete", .run = runSealIncomplete, .refusal = error.IncompleteInput, .state = .failed },
         .{ .name = "part count past the maximum", .run = runBeginPastPartCount, .refusal = error.TooManyInputParts, .state = .failed, .door = error.TooManyInputParts },
         .{ .name = "image bytes past the image budget", .run = runBeginPastImageBytes, .refusal = error.ImageResourceLimit, .state = .failed, .door = error.ImageResourceLimit },
-        // A full shared budget is the Host's storage, answered under the door-facing name.
         .{ .name = "append past the scratch budget", .run = runAppendPastScratchBudget, .refusal = error.ScratchCapacityExceeded, .state = .failed, .door = error.ScratchCapacityExhausted },
     };
     for (cases) |case| {
@@ -700,7 +684,6 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
             return err;
         };
     }
-    // Every image rule is `input_media`'s, so a door refuses the caller for each of them alike.
     inline for (@typeInfo(media.Error).error_set.error_names.?) |name| {
         try std.testing.expectEqual(@field(anyerror, name), inputRefusal(@field(anyerror, name)).?);
     }

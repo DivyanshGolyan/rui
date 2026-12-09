@@ -31,7 +31,6 @@ pub const Touched = struct {
         return false;
     }
 
-    /// A rollback may change any Session, so the commit touches everything and its entries are moot.
     pub fn rolledBack(self: *Touched) void {
         self.* = .{ .everything = true };
     }
@@ -46,7 +45,6 @@ pub const Ring = struct {
     next: usize = 0,
     len: usize = 0,
     forgotten_through: u64 = 0,
-    /// The newest generation recorded or forgotten: a line opened now starts from it.
     newest: u64 = 0,
 
     pub fn record(self: *Ring, generation: u64, touched: *const Touched) void {
@@ -55,8 +53,6 @@ pub const Ring = struct {
         for (touched.entries[0..touched.count]) |entry| self.push(generation, entry);
     }
 
-    /// Entries recorded after `after`, newest first. Callers check `covers(after)` first:
-    /// an older generation was forgotten and this walk would miss it.
     pub const Newer = struct {
         generations: *const [capacity]u64,
         sessions: *const [capacity]Id,
@@ -83,8 +79,6 @@ pub const Ring = struct {
         return .{ .generations = &self.generations, .sessions = &self.sessions, .after = after, .left = self.len, .index = self.next };
     }
 
-    /// The fields a line walk reads, copied under the ring's lock so the walk itself
-    /// runs without it. About 56 KiB, so it lives in its owner, never on a stack.
     pub const View = struct {
         generations: [capacity]u64 = undefined,
         sessions: [capacity]Id = undefined,
@@ -93,7 +87,6 @@ pub const Ring = struct {
         forgotten_through: u64 = 0,
         newest: u64 = 0,
 
-        /// The caller holds the ring's lock.
         pub fn capture(self: *View, ring: *const Ring) void {
             @memcpy(&self.generations, &ring.generations);
             @memcpy(&self.sessions, &ring.sessions);

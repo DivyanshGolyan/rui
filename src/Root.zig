@@ -29,12 +29,10 @@ pub const Projection = app_input.Projection;
 pub const FocusOwner = struct {
     context: *anyopaque,
     changed: *const fn (*anyopaque) void,
-    /// The root committed a frame in which the Session pane is absent or covered.
     hidden_frame: ?*const fn (*anyopaque) void = null,
     cancel_pointer: ?*const fn (*anyopaque) void = null,
     accepts_tab: ?*const fn (*anyopaque) bool = null,
     modal: ?*const fn (*anyopaque) bool = null,
-    /// What the open chat shows over the whole screen in place of every pane, such as an image opened big.
     cover: ?*const fn (*anyopaque) ?vxfw.Widget = null,
     candidates: *const fn (*anyopaque, *[std.enums.values(app_input.Target).len]Candidate) Projection,
     clipboard: ?struct {
@@ -53,11 +51,8 @@ tickets: ticket_ledger.Ledger = .{},
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
-/// Hears each frame the root draws, so widgets retired before it may be freed.
 frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque) void } = null,
-/// Hears every move of the keyboard into the list, so the list can give it a row.
 list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque) anyerror!void } = null,
-/// Set only in test runs: fence keys are taken here and each settled fence is reported.
 settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void } = null,
 
 overview: vxfw.Widget,
@@ -81,7 +76,6 @@ sidebar: SplitView = .{
 session: ?vxfw.Widget = null,
 session_keys: ?Keys = null,
 settings_page: AppSettings = .{},
-/// The Settings dialog's box, kept while one of its pages stays open.
 settings_hold: Dialog.Hold = .{},
 sign_in: ?vxfw.Widget = null,
 input: app_input.State = .{},
@@ -116,10 +110,6 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .captureHandler = capture, .eventHandler = event, .drawFn = draw };
 }
 
-/// What a chat screen may ask of the app root: the app_input core the two share, the root's
-/// navigation, and taking over as the root's focus owner. The chat screen holds this, never the
-/// root itself; the only root state it reaches is the shared input core, which it changes through
-/// the core's own steps.
 pub const Link = struct {
     context: *anyopaque,
 
@@ -135,7 +125,6 @@ pub const Link = struct {
         return &self.root().input;
     }
 
-    /// Whether the chat pane is the one the root shows as main at its current width.
     pub fn sessionMain(self: Link) bool {
         const shown = self.root();
         return app_input.mainPane(shown.input, shown.session != null, app_input.sideBySide(shown.size.width)) == .session;
@@ -153,7 +142,6 @@ pub const Link = struct {
         return self.root().focusList(ctx);
     }
 
-    /// Makes the chat screen the owner the root asks about focus, pointer and clipboard.
     pub fn ownSessionFocus(self: Link, owner: FocusOwner) void {
         self.root().session_focus = owner;
     }
@@ -293,7 +281,6 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
         .settings => self.settings_page.widget(),
         .sign_in => self.sign_in.?,
     });
-    // A click picks its own row, or none when its row is gone, so only the keyboard is given one.
     const pointed = if (routed) |input| input == .mouse else false;
     if (effects.focus == .list and !pointed) if (self.list_entered) |hook| try hook.entered(hook.context);
     switch (effects.route) {
@@ -347,7 +334,6 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         ctx.consumeEvent();
         return;
     };
-    // Every key reaches capture first, so a key hides every hover here, whichever widget then handles it.
     if (routed == .key_press) {
         @import("widgets/Hover.zig").keyPressed();
         ctx.redraw = true;
@@ -446,7 +432,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.session) |session| try session.handleEvent(ctx, .tick);
             if (ctx.quit) return;
             self.keepBackgroundFocus(ctx, first_command);
-            // Settings ticks open or hidden, so a save or check in flight resolves either way.
             try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.sign_in) |page| try page.handleEvent(ctx, .tick);
@@ -605,16 +590,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         };
     }
     self.projectFocus(child, layout);
-    // A dialog clears the screen: the pane behind is still laid out for focus, but only the dialog is shown.
     const chat_keys = self.input.chatKeys();
-    // The cover takes the keys it answers, so it shows only while the keyboard is in the chat.
     const chat_cover: ?vxfw.Widget = if (covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
-    // Settings measures its box afresh each time it opens.
     if (!covering or signing) self.settings_hold = .{};
     session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
-    // The list has no widget of its own to focus, so Root holds focus for it and shows the caret a list field drew.
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
 }
@@ -1174,7 +1155,6 @@ test "Settings opens as a dialog on a cleared screen, and Sign-in from it takes 
         defer arena.deinit();
         root.input.layer = if (signing) .{ .sign_in = .{ .over = .settings } } else .settings;
         const drawn = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = size.width, .height = size.height }, .cell_size = .{} });
-        // Only the dialog is drawn: nothing of the covered screen, not even its text, shows behind it.
         try std.testing.expectEqual(@as(usize, 1), drawn.children.len);
         const layer = drawn.children[0].surface;
         for (layer.buffer) |cell| try std.testing.expect(std.mem.eql(u8, cell.char.grapheme, " ") and cell.style.eql(@import("widget_style.zig").of(.{}, .{})));
@@ -1346,7 +1326,6 @@ test "SUI-240 Root closes presentations and ticks settings, open or hidden, thro
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
-    // The root's tick resolves the save in flight, with settings hidden and with settings open.
     for ([_]bool{ false, true }) |open| {
         if (open) try root.openSettings(&ctx);
         root.settings_page.requests.saving = .notifications;
@@ -1356,7 +1335,6 @@ test "SUI-240 Root closes presentations and ticks settings, open or hidden, thro
         try std.testing.expect(ctx.redraw);
     }
 
-    // Closing presentations closes the main one and cancels the settings choice.
     root.settings_page.requests.saving = null;
     root.settings_page.select(.permissions);
     try root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
@@ -1473,7 +1451,6 @@ test "App root hands list activation unchanged to its one core" {
     }
     try std.testing.expectEqual(@as(usize, 2), selection.calls);
     _ = try root.focusList(&ctx);
-    // Which pointers are plain clicks is app_input's Pointer table; a move and an Alt press show the root reads both facts.
     for ([_]vaxis.Mouse{
         .{ .col = 50, .row = 10, .button = .left, .type = .motion, .mods = .{} },
         .{ .col = 50, .row = 10, .button = .left, .type = .press, .mods = .{ .alt = true } },
@@ -1528,7 +1505,6 @@ test "Root focus projection excludes nested clipped controls and clips negative 
         .children = &controls,
     } }};
     const surface: vxfw.Surface = .{ .widget = root.widget(), .size = root.size, .buffer = &.{}, .children = &parents };
-    // Clipping and reading order are focus_place's tables; these runs show the root keeps only what find places, from the owner and from the list.
     root.projectFocus(surface, .{ .split = false, .pane = .session });
     try std.testing.expectEqualSlices(app_input.Target, &.{.effort}, root.focus_frame.slice());
     try std.testing.expectEqual(focus_place.Rect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.focus_rects[0].?);

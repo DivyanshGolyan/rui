@@ -27,7 +27,6 @@ fn enterPromptMode() !Attributes {
     return original;
 }
 
-/// Discards the prompt's queued input and restores `original` exactly.
 /// NOW would also leave Darwin's PENDIN set when re-entering canonical mode.
 fn leavePromptMode(original: Attributes) error{TerminalRestoreFailed}!void {
     setAttributes(.FLUSH, original) catch return error.TerminalRestoreFailed;

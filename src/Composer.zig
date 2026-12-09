@@ -21,31 +21,22 @@ command_style: vaxis.Style = .{},
 known_word: ?commands.Span = null,
 placeholder: []const u8 = "",
 images: usize = 0,
-/// Each held image's terminal thumbnail in paste order (null: none); empty when the terminal shows no images.
 thumbnails: []const ?vaxis.Image = &.{},
-/// Who removes a held image when its tile's ✕ is clicked; without one the tiles show no ✕.
 on_images: ?ImageActions = null,
-/// The ✕ beside each tile, kept across frames so a press and its release reach the same one.
 removers: [max_tiles]Remover = @splat(.{}),
 openers: [max_tiles]Opener = @splat(.{}),
 ascii: bool = false,
 caret: bool = true,
-/// The chat name on the top edge (empty when it is not shown); the legend style draws it on the ground.
 title: []const u8 = "",
 legend: vaxis.Style = .{},
 panel: ?vxfw.Widget = null,
 draft: Draft = .shown,
-/// A control centred on the top edge, such as the way back to the feed's end; it takes the centre from the hidden-lines label.
 marker: ?vxfw.Widget = null,
 max_rows: u16 = std.math.maxInt(u16),
-/// The tile the keyboard has selected, as its place among the tiles shown (null: none); see image_tiles.zig.
 selected: ?usize = null,
-/// The selected tile of this frame, when the selection is among the tiles drawn.
 lit: ?usize = null,
-/// How many tiles the last frame drew: the keyboard's places are among these.
 tiles_drawn: usize = 0,
 
-/// What a frame presents: the caps derive the styles, and the rest are the frame's facts.
 pub const Props = struct {
     caps: Caps,
     images: usize = 0,
@@ -59,7 +50,6 @@ pub const Props = struct {
     selected: ?usize = null,
 };
 
-/// Takes this frame's presentation; the composer draws from it until the next call.
 pub fn present(self: *Self, props: Props) void {
     const caps = props.caps;
     self.editor = props.editor;
@@ -80,15 +70,12 @@ pub fn present(self: *Self, props: Props) void {
     self.ascii = !caps.unicode;
 }
 
-/// Removes the held image at `index` in paste order.
-/// What a click on a tile does: its image opens the viewer at its place, its ✕ removes it from the draft.
 pub const ImageActions = struct {
     userdata: *anyopaque,
     removed: *const fn (*anyopaque, *vxfw.EventContext, index: usize) anyerror!void,
     opened: *const fn (*anyopaque, *vxfw.EventContext, index: usize) anyerror!void,
 };
 
-/// A tile's ✕: a click on it removes that tile's image from the draft; underlined while the pointer is on it.
 const Remover = struct {
     composer: *const Self = undefined,
     index: usize = 0,
@@ -141,7 +128,6 @@ const Remover = struct {
     }
 };
 
-/// A tile's image as its own surface, so a click on any of its cells opens the viewer at its place.
 const Opener = struct {
     composer: *const Self = undefined,
     index: usize = 0,
@@ -189,9 +175,6 @@ const Opener = struct {
     }
 };
 
-/// Lays the composer out in an input area `area_height` rows tall with `panel` above the text and `marker` on the top edge;
-/// the text takes at most a third (draft_layout.cap).
-/// `hidden`: the panel takes the draft's place, so the text, its caret and placeholder are not drawn, and the draft stays as it was.
 pub const Draft = enum { shown, hidden };
 
 pub fn frame(self: *Self, panel: ?vxfw.Widget, draft: Draft, marker: ?vxfw.Widget, area_height: u16) vxfw.Widget {
@@ -199,27 +182,21 @@ pub fn frame(self: *Self, panel: ?vxfw.Widget, draft: Draft, marker: ?vxfw.Widge
     self.draft = draft;
     self.marker = marker;
     self.max_rows = layout.cap(area_height);
-    // A frame that does not draw the composer leaves no tile shown and none lit, so the frontend's selection normalizes away.
     self.lit = null;
     self.tiles_drawn = 0;
     return self.widget();
 }
 
-/// How many tiles the last frame drew.
 pub fn tilesDrawn(self: *const Self) usize {
     return self.tiles_drawn;
 }
 
-/// Whether the last frame drew a tile selected, when the footer names the tile keys instead of the model.
 pub fn selecting(self: *const Self) bool {
     return self.lit != null;
 }
 
-/// The columns each side of the box takes before the text: the side line and one cell of ground.
 pub const box_side = 2;
 
-/// Whether a composer drawn `width` by `height` closes its line box: the one rule the footer's place on the bottom edge
-/// follows too.
 pub fn edged(width: u16, height: u16) bool {
     return height >= layout.min_rule_height and width >= 2 * box_side + 1;
 }
@@ -237,14 +214,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.lit = null;
     self.tiles_drawn = 0;
     if (width == 0 or height == 0) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{});
-    // The line box closes on all four sides with rounded corners; `rule` is the row inset and `side` the column inset each side:
-    // the side line and one cell of ground, so the text never touches either side.
     const boxed = edged(width, height);
     const rule: u16 = @intFromBool(boxed);
     const side: u16 = if (boxed) box_side else 0;
     const inner: u16 = width - 2 * side;
     const held = self.draft == .shown and self.images != 0;
-    // With a thumbnail to show, the images are tiles that replace the labels; otherwise each is a compact label.
     const pictured = held and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and height > 2 * rule + picture_rows and
         for (self.thumbnails) |thumbnail| {
             if (thumbnail != null) break true;
@@ -270,7 +244,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
         surface.writeCell(@intCast(col + side), @intCast(row + text_row), cell);
     };
-    // The top and bottom rules meet the sides at ╭ ╮ and ╰ ╯; each side is │ on the rows between.
     if (boxed) @import("card_box.zig").box(surface, self.caps, self.caret);
     var screen: vaxis.Screen = .{
         .width = surface.size.width,
@@ -287,11 +260,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .height = screen.height,
         .screen = &screen,
     };
-    // The top rule carries the hidden-lines label, centred, and the chat name before the closing ─╮; both sit on the ground.
     const label_storage = try ctx.arena.create([64]u8);
     const label = layout.label(label_storage, shown.hidden_above, shown.hidden_below, if (self.ascii) .{ .up = "^", .down = "v", .dot = "-" } else .{ .up = "↑", .down = "↓", .dot = "·" });
     const label_cells = vaxis.gwidth.gwidth(label, self.method);
-    // The marker takes the centre with a ground cell each side; the hidden-lines label then starts after the ╭─.
     const marker_drawn = if (!boxed) null else if (self.marker) |marker| try marker.draw(ctx.withConstraints(.{}, .{ .width = inner -| 2, .height = 1 })) else null;
     const marker_column: ?usize = if (marker_drawn) |drawn| if (drawn.size.width == 0) null else layout.labelColumn(drawn.size.width + 2, inner) else null;
     var marker_end: usize = side;
@@ -307,9 +278,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         _ = window.child(.{ .x_off = @intCast(column), .height = 1 }).printSegment(.{ .text = label, .style = self.legend }, .{ .wrap = .none });
     }
     if (boxed and self.title.len != 0) {
-        // The name starts no further left than the ─ after the ╭.
         const first_free: usize = @max(marker_end, if (label_column) |column| column + label_cells + 1 else side);
-        // The name ends before the ─ that meets the ╮, so its last cell is width - 3.
         const right_end: usize = width - 2;
         const room = right_end -| first_free;
         if (room >= 4) {
@@ -319,7 +288,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
     if (labelled) {
-        // Whole labels in paste order, then "+N" after a space for the rest.
         const whole = labelsShown(self.images, inner);
         var column: u16 = side;
         for (0..whole) |index| {
@@ -332,9 +300,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = window.child(.{ .x_off = column, .y_off = text_row - 1, .height = 1, .width = (side + inner) -| column }).printSegment(.{ .text = more, .style = self.quiet }, .{ .wrap = .none });
         }
     }
-    // Each tile is its thumbnail fitted inside tile_cols by thumbnail_rows (or its label when it has none), then its ✕
-    // beside the top-right corner and two cells of ground; "+N" after the last whole tile counts the images with no room.
-    // Only the first max_tiles images get tiles, so the ✕ arrays and the terminal uploads stay bounded.
     var controls: [2 * max_tiles]vxfw.SubSurface = undefined;
     var controls_shown: usize = 0;
     if (pictured) {
@@ -362,7 +327,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 _ = window.child(.{ .x_off = column, .y_off = top + 1, .height = 1, .width = widths[index] }).printSegment(.{ .text = tag, .style = self.quiet }, .{ .wrap = .none });
             }
             const cross_column = column + widths[index];
-            // The selected tile's line sits on the reserved row under it, as wide as the tile.
             const lit = self.lit == index;
             if (lit) for (0..widths[index]) |offset| surface.writeCell(@intCast(column + offset), @intCast(top + thumbnail_rows), .{
                 .char = .{ .grapheme = if (self.ascii) "-" else "━", .width = 1 },
@@ -401,12 +365,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// The width of the compact label "[Image N]" for the image numbered `number` (from 1).
 fn labelWidth(number: usize) usize {
     return std.fmt.count("[Image {d}]", .{number});
 }
 
-/// How many whole labels of the `count` held images fit in `room` cells, with " +N" for the rest when some do not fit; at least one.
 fn labelsShown(count: usize, room: usize) usize {
     std.debug.assert(count != 0);
     var shown: usize = 1;
@@ -420,25 +382,19 @@ fn labelsShown(count: usize, room: usize) usize {
     return shown;
 }
 
-/// The thumbnail of the image at `index`, null when it has none yet.
 fn thumbnailAt(self: *const Self, index: usize) ?vaxis.Image {
     return if (index < self.thumbnails.len) self.thumbnails[index] else null;
 }
 
-/// Rows a tile takes above the typing rows.
 const thumbnail_rows = tile_layout.thumbnail_rows;
-/// A picture's rows: its tiles, then the row under them the selection's line sits on.
 const picture_rows: u16 = thumbnail_rows + 1;
-/// Columns after a tile's image: its ✕ and two cells of ground.
 const tile_gap = tile_layout.tile_gap;
 
-/// The columns a tile's image takes: the fitted thumbnail, or the label of image `number` when it has none.
 fn tileWidth(thumbnail: ?vaxis.Image, number: usize, cell: vxfw.Size) u16 {
     const image = thumbnail orelse return @intCast(labelWidth(number));
     return tile_layout.tileSize(image.width, image.height, cell).width;
 }
 
-/// The most images that get a tile or a ✕ (and a terminal thumbnail); the rest show as labels or in "+N".
 const max_tiles = @import("composer_thumbnails.zig").max_tiles;
 
 fn titleText(arena: std.mem.Allocator, title: []const u8, room: usize, method: vaxis.gwidth.Method) std.mem.Allocator.Error![]const u8 {
@@ -457,7 +413,6 @@ fn caretViewport() !void {
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 5 }, .cell_size = .{} };
     const tail = try composer.widget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 5), tail.size.height);
-    // The closed box puts the text at column 2 (the side line and one cell of ground), with the top and bottom rules on rows 0 and 4.
     try std.testing.expectEqualStrings("f", tail.readCell(2, 1).char.grapheme);
     try std.testing.expectEqualStrings("s", tail.readCell(2, 3).char.grapheme);
     try std.testing.expectEqual(@as(u16, 3), tail.cursor.?.row);
@@ -495,12 +450,10 @@ fn caretWidthMethods() !void {
         errdefer std.debug.print("method={t} frame={t}\n", .{ method, other });
         const wide = try composer.widget().draw(ctx);
         try std.testing.expectEqual(@as(u16, 3), wide.size.height);
-        // The text starts at column 2 ("a" is there), so the emoji is at column 3 and "b" follows it.
         try std.testing.expectEqual(emoji, wide.readCell(3, 1).char.width);
         try std.testing.expectEqualStrings("b", wide.readCell(3 + emoji, 1).char.grapheme);
         try std.testing.expectEqual(@as(u16, 1), wide.cursor.?.row);
         try std.testing.expectEqual(4 + emoji, wide.cursor.?.col);
-        // The text starts at column 2 and the right side plus its ground take two more, so emoji + 5 columns leave the text the width (emoji + 1) that wraps "b" onto its own row.
         const narrow = try composer.widget().draw(ctx.withConstraints(.{}, .{ .width = 5 + emoji, .height = 6 }));
         try std.testing.expectEqual(@as(u16, 4), narrow.size.height);
         try std.testing.expectEqualStrings("b", narrow.readCell(2, 2).char.grapheme);
@@ -524,7 +477,6 @@ test "Composer draws between paste fragments that join the original suffix" {
         _ = editor.appEvent(keys, .paste_start, true);
         _ = editor.appEvent(keys, .{ .key_press = .{ .codepoint = 0, .text = case.first } }, true);
         const joined = try composer.widget().draw(ctx);
-        // The text starts at column 2, so the cursor after "L" and the first fragment (two columns) sits at column 5.
         try std.testing.expectEqual(@as(u16, 5), joined.cursor.?.col);
         _ = editor.appEvent(keys, .{ .key_press = .{ .codepoint = 0, .text = case.second } }, true);
         const continued = try composer.widget().draw(ctx);
@@ -545,12 +497,10 @@ fn emptyDraftPlaceholder() !void {
     defer arena.deinit();
     const surface = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 10 }, .cell_size = .{} });
     try std.testing.expectEqual(@as(u16, 3), surface.size.height);
-    // The placeholder starts at column 2, inside the side line and the cell of ground that follows it.
     try std.testing.expectEqualStrings("W", surface.readCell(2, 1).char.grapheme);
     try std.testing.expect(surface.readCell(2, 1).style.dim);
     try std.testing.expectEqual(@as(u16, 2), surface.cursor.?.col);
     try std.testing.expectEqual(@as(usize, 0), editor.text().len);
-    // The fill runs across the text cells, from column 2 to the cell of ground before the right side at width - 1.
     for (2..surface.size.width - 2) |col| try std.testing.expectEqual(vaxis.Color{ .index = 19 }, surface.readCell(col, 1).style.bg);
 }
 
@@ -592,7 +542,6 @@ fn emptyChatPrompt() !void {
     for ([_]u16{ 140, 46 }) |width| {
         const shown = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 3 }, .cell_size = .{} });
         try std.testing.expectEqual(@as(u16, 3), shown.size.height);
-        // The closed box: the side line at column 0, then the ground and the prompt's blank text up to the ground before the right side.
         try std.testing.expectEqualStrings("│", shown.readCell(0, 1).char.grapheme);
         for (1..width - 1) |col| try std.testing.expectEqualStrings(" ", shown.readCell(col, 1).char.grapheme);
         try std.testing.expectEqualStrings("│", shown.readCell(width - 1, 1).char.grapheme);
@@ -613,7 +562,6 @@ pub fn sui4InactivePrompt() !void {
     composer.caret = false;
     const inactive = try composer.widget().draw(ctx);
     try std.testing.expect(inactive.cursor == null);
-    // The draft keeps its ink without the caret: there is no prompt glyph left to dim, and the draft's first cell sits at column 2.
     try std.testing.expect(!inactive.readCell(2, 1).style.dim);
 }
 
@@ -635,7 +583,6 @@ fn composerTheme() !void {
                     composer.present(.{ .caps = caps, .editor = &editor, .placeholder = placeholder, .caret = caret });
                     const surface = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 10 }, .cell_size = .{} });
                     try std.testing.expectEqual(@as(u16, if (has_draft) 5 else 3), surface.size.height);
-                    // The closed line box sits on the page ground: no cell takes a fill of its own.
                     for (0..width) |col| for (0..surface.size.height) |row| {
                         try std.testing.expectEqual(ground.bg, surface.readCell(col, row).style.bg);
                     };
@@ -673,8 +620,6 @@ test "Composer colours the list owner's exact word without taking TextArea's lay
                 defer arena.deinit();
                 const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 5 }, .cell_size = .{} };
                 const surface = try composer.widget().draw(ctx);
-                // A box of five columns or more closes with a rule above and below the text and a side line, then one cell of ground, on each side.
-                // Narrower than that the text takes the whole width and no rule.
                 const closed = width >= 5;
                 const first_row: u16 = if (closed) 1 else 0;
                 const end_row: u16 = if (closed) surface.size.height - 1 else surface.size.height;
@@ -719,7 +664,6 @@ test "Composer measures panels once between its rules without changing draft or 
         const before = try composer.frame(null, .shown, null, 6).draw(ctx);
         const after = try composer.frame(panel.widget(), .shown, null, 6).draw(ctx);
         const child = after.children[0];
-        // A closed box needs three rows and five columns; the panel sits two columns in (side line plus ground) when it is drawn.
         const closed = height >= 3 and width >= 5;
         const rule: u16 = @intFromBool(closed);
         const side: i17 = if (closed) 2 else 0;
@@ -730,7 +674,6 @@ test "Composer measures panels once between its rules without changing draft or 
         try std.testing.expectEqual(before.size.height + child.surface.size.height, after.size.height);
         try std.testing.expectEqual(before.cursor.?.row + child.surface.size.height, after.cursor.?.row);
         try std.testing.expectEqual(before.cursor.?.col, after.cursor.?.col);
-        // The rules are the composer's own and stay where they were; the panel sits between them.
         if (rule != 0) {
             for (0..width) |col| {
                 try std.testing.expectEqualDeep(before.readCell(col, 0), after.readCell(col, 0));
@@ -752,7 +695,6 @@ test "Composer frame caps the text at a third of the input area" {
     var editor: Editor = .initText(&bytes, &bytes, 0);
     var composer: Self = .{ .editor = &editor };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 20 }, .cell_size = .{} };
-    // The text takes min(draft rows, draft_layout.cap(area)) rows between two rules: a 12-row area caps it at 4, a 30-row area at 10.
     try std.testing.expectEqual(@as(u16, 4 + 2), (try composer.frame(null, .shown, null, 12).draw(ctx)).size.height);
     try std.testing.expectEqual(@as(u16, 10 + 2), (try composer.frame(null, .shown, null, 30).draw(ctx)).size.height);
 }
@@ -809,7 +751,6 @@ test "SUI-249 the way back sits centred on the top edge, and the hidden-lines la
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
         const surface = try composer.frame(null, .shown, marker.widget(), height).draw(ctx);
         const inner = width - 2 * box_side;
-        // The marker and a ground cell each side are centred in the cells between the two side columns, so ─ meets them on both sides.
         const column: ?usize = layout.labelColumn(7 + 2, inner);
         const drawn: ?vxfw.SubSurface = for (surface.children) |child| {
             if (child.surface.widget.eql(marker.widget())) break child;
@@ -822,7 +763,6 @@ test "SUI-249 the way back sits centred on the top edge, and the hidden-lines la
             try std.testing.expectEqual(@as(i17, 0), drawn.?.origin.row);
             try std.testing.expectEqualStrings(" ", surface.readCell(@intCast(at + box_side), 0).char.grapheme);
             try std.testing.expectEqualStrings(" ", surface.readCell(@intCast(at + box_side + 1 + 7), 0).char.grapheme);
-            // A scrolled draft's label starts after "╭─" when it fits before the marker; it never takes the centre or overlaps the name.
             const label_shown = std.mem.indexOf(u8, top, "↑ 3 more lines");
             if (label_shown) |at_byte| try std.testing.expectEqual(@as(usize, "╭─".len), at_byte);
             if (!hidden) try std.testing.expect(label_shown == null);
@@ -864,7 +804,6 @@ test "the composer is a closed line box on the page ground: rounded corners, the
         composer.present(.{ .caps = caps, .editor = &editor, .caret = keyboard, .title = title, .images = images });
         const surface = try composer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = width, .height = 10 }, .cell_size = .{} });
 
-        // Hand-computed rows: a top rule, the image row when attached, the typing rows, and a bottom rule. Both sides are closed.
         const text_rows: u16 = if (draft.len == 0) 1 else 6;
         const image_rows: u16 = @intFromBool(images != 0);
         const text_row: u16 = 1 + image_rows;
@@ -886,19 +825,16 @@ test "the composer is a closed line box on the page ground: rounded corners, the
         };
 
         var row_storage: [1024]u8 = undefined;
-        // The top rule: ╭ and one dash, the name (when it fits, or cut with an ellipsis) then ─╮.
         const top = rowCells(surface, 0, 0, width, &row_storage);
         if (title.len == 0) {
             const expected = try std.mem.concat(allocator, u8, &.{ top_left, try repeated(allocator, horizontal, width - 2), top_right });
             try std.testing.expectEqualStrings(expected, top);
         } else {
-            // The name starts no further left than column 2 and its last cell is width - 3, the cell before the ─ that meets the ╮.
             const full = try std.fmt.allocPrint(allocator, " {s} ", .{title});
             if (full.len <= width - 4) {
                 const expected = try std.mem.concat(allocator, u8, &.{ top_left, try repeated(allocator, horizontal, width - 3 - full.len), full, horizontal, top_right });
                 try std.testing.expectEqualStrings(expected, top);
             } else {
-                // The name takes the room from column 2 to the closing ─╮: width - 4 cells, so width - 5 ASCII cells of name, then the ellipsis.
                 const expected = try std.mem.concat(allocator, u8, &.{ top_left, horizontal, full[0 .. width - 5], session_line.ellipsis, horizontal, top_right });
                 try std.testing.expectEqualStrings(expected, top);
             }
@@ -906,13 +842,11 @@ test "the composer is a closed line box on the page ground: rounded corners, the
         try std.testing.expectEqual(lit.fg, surface.readCell(0, 0).style.fg);
         try std.testing.expectEqual(lit.fg, surface.readCell(width - 1, 0).style.fg);
 
-        // The bottom rule is solid and closes with ╰ and ╯.
         const bottom = rowCells(surface, last, 0, width, &row_storage);
         try std.testing.expectEqualStrings(try std.mem.concat(allocator, u8, &.{ bottom_left, try repeated(allocator, horizontal, width - 2), bottom_right }), bottom);
         try std.testing.expectEqual(lit.fg, surface.readCell(0, last).style.fg);
         try std.testing.expectEqual(lit.fg, surface.readCell(width - 1, last).style.fg);
 
-        // Typing rows: the left side, one cell of ground, the line from column 2, then spaces, and the right side closes them.
         for (0..text_rows) |index| {
             const row: u16 = @intCast(text_row + index);
             const line: []const u8 = if (draft.len == 0) "" else drafts[index];
@@ -923,7 +857,6 @@ test "the composer is a closed line box on the page ground: rounded corners, the
             try std.testing.expectEqual(lit.fg, surface.readCell(width - 1, row).style.fg);
         }
         if (images != 0) {
-            // Whole labels in paste order while they fit in the box's width - 4 inner cells, then how many more are held.
             const all = "[Image 1] [Image 2] [Image 3] [Image 4] [Image 5]";
             const labels: []const u8 = switch (images) {
                 1 => "[Image 1]",
@@ -943,7 +876,6 @@ test "the composer is a closed line box on the page ground: rounded corners, the
         if (keyboard) {
             const cursor = surface.cursor.?;
             try std.testing.expectEqual(text_row + text_rows - 1, cursor.row);
-            // The caret sits after the last line, "six" (three cells) in the six-line draft, two columns in from the left side.
             const last_line_cells: u16 = if (draft.len == 0) 0 else 3;
             try std.testing.expectEqual(2 + last_line_cells, cursor.col);
         }
@@ -963,13 +895,8 @@ test "composer tiles replace the labels with a thumbnail or label and a ✕ each
     const Case = struct { width: u16, height: u16, cell: vxfw.Size, thumbnails: []const ?vaxis.Image, pictured: []const Placed, crosses: []const u16 = &.{}, middle: []const u8 = "" };
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const cases = [_]Case{
-        // In a 160x60 px slot, 1920x1080 is height-bound at 3 rows and 11 columns; the second has no thumbnail, so its
-        // label holds its tile; 100x400 takes 3 rows and 2 columns. Each ✕ sits right after its image's last column,
-        // and the next tile starts two cells after the ✕.
         .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{ .{ .col = 2, .id = 7, .cols = 11, .rows = 3 }, .{ .col = 28, .id = 9, .cols = 2, .rows = 3 } }, .crosses = &.{ 13, 25, 30 }, .middle = "[Image 2]" },
-        // At 20 columns one tile and "+2" fit.
         .{ .width = 20, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{.{ .col = 2, .id = 7, .cols = 11, .rows = 3 }}, .crosses = &.{13}, .middle = "+2" },
-        // No pixel size, no thumbnail, or no room for the tiles: labels only.
         .{ .width = 84, .height = 10, .cell = .{}, .thumbnails = &thumbnails, .pictured = &.{} },
         .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &.{ null, null, null }, .pictured = &.{} },
         .{ .width = 84, .height = 5, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{} },
@@ -985,17 +912,14 @@ test "composer tiles replace the labels with a thumbnail or label and a ✕ each
         const surface = try composer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = case.width, .height = case.height }, .cell_size = case.cell });
         var row_storage: [1024]u8 = undefined;
         if (case.pictured.len == 0) {
-            // A top rule, the labels, one typing row and a bottom rule.
             try std.testing.expectEqual(4, surface.size.height);
             try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1, 0, case.width, &row_storage), "[Image 1]") != null);
             try std.testing.expectEqual(0, surface.children.len);
             continue;
         }
-        // A top rule, the tiles, the reserved row under them (for the selection's line), one typing row and a bottom rule.
         try std.testing.expectEqual(3 + thumbnail_rows + 1, surface.size.height);
         for (1..1 + thumbnail_rows) |row| try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, @intCast(row), 0, case.width, &row_storage), "[Image 1]") == null);
         try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 2, 0, case.width, &row_storage), case.middle) != null);
-        // Each thumbnail is its own surface holding the placement in its first cell; each ✕ is a chip.
         var placed: usize = 0;
         var crossed: usize = 0;
         for (surface.children) |child| {
@@ -1034,7 +958,6 @@ test "the selected tile draws its line on the reserved row under it with a stron
     }.act;
     const actions: ImageActions = .{ .userdata = &ignored, .removed = ignore, .opened = ignore };
     const draw_ctx: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 84, .height = 10 }, .cell_size = .{ .width = 10, .height = 20 } };
-    // The first tile is 11 columns from column 2, so its line covers columns 2 to 12 on the row under the tiles; its ✕ is at column 13.
     const line_row = 1 + thumbnail_rows;
     var composer: Self = .{ .editor = &editor };
 
@@ -1060,14 +983,12 @@ test "the selected tile draws its line on the reserved row under it with a stron
     }
     try std.testing.expectEqual(3, removers);
 
-    // Without a selection the row is blank under the tiles, the caret is back and nothing is selected.
     composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 3, .thumbnails = &thumbnails, .on_images = actions });
     const plain = try composer.widget().draw(draw_ctx);
     for (2..13) |col| try std.testing.expect(!std.mem.eql(u8, "━", plain.readCell(col, line_row).char.grapheme));
     try std.testing.expect(plain.cursor != null);
     try std.testing.expect(!composer.selecting());
 
-    // A place past the three tiles shown selects nothing.
     composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 3, .thumbnails = &thumbnails, .on_images = actions, .selected = 3 });
     const past = try composer.widget().draw(draw_ctx);
     for (0..84) |col| try std.testing.expect(!std.mem.eql(u8, "━", past.readCell(col, line_row).char.grapheme));
@@ -1111,7 +1032,6 @@ test "clicking a tile's image opens it and its ✕ removes it; without actions t
     try Click.on(&ctx, inert.children[1].surface.widget);
     composer.present(.{ .caps = .{ .unicode = false }, .editor = &editor, .images = 2, .thumbnails = &thumbnails, .on_images = .{ .userdata = &clicked, .removed = Clicked.remove, .opened = Clicked.open } });
     const surface = try composer.widget().draw(draw_ctx);
-    // The first tile's image, its x, the second tile's image, its x.
     try std.testing.expectEqual(4, surface.children.len);
     try std.testing.expectEqualStrings("x", surface.children[3].surface.readCell(0, 0).char.grapheme);
     try Click.on(&ctx, surface.children[3].surface.widget);

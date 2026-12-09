@@ -216,6 +216,22 @@ pub fn holds(s: State, g: Group) bool {
     if (s.phase != .open or s.savepoint) return false;
     return groups(g);
 }
+/// Whether an Access's message carries the dispatch survey after its writes: always with its own
+/// COMMIT, and on an engine that batches also when its writes are held in an open group, so the
+/// loop's next dispatch read finds the survey kept instead of sending its own message. An Access
+/// with nothing queued sends no message to carry it.
+pub fn carriesSurvey(commits: bool, batches: bool, queued: usize) bool {
+    return commits or (batches and queued != 0);
+}
+
+test "a message carries the survey with its COMMIT, or after held writes on a batching engine" {
+    try std.testing.expect(carriesSurvey(true, false, 0));
+    try std.testing.expect(carriesSurvey(true, true, 3));
+    try std.testing.expect(carriesSurvey(false, true, 1));
+    try std.testing.expect(!carriesSurvey(false, true, 0));
+    try std.testing.expect(!carriesSurvey(false, false, 4));
+}
+
 pub fn defersAnnouncement(s: State) bool {
     return s.phase != .none;
 }

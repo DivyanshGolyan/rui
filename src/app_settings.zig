@@ -45,10 +45,8 @@ pub const Backend = struct {
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
     ask_connections: ?*const fn (*anyopaque) void = null,
     edit_connections: ?ConnectionBackend = null,
-    /// Asks the Host to read one connection's model list, so the reference can say whether it works.
     check_connection: ?*const fn (*anyopaque, connection.Name) void = null,
     check_of: ?*const fn (*anyopaque, connection.Name) ConnectionCheck = null,
-    /// Restarts the Host so it reads its saved settings, and says what that came to.
     restart_host: ?*const fn (*anyopaque) void = null,
     restart_of: ?*const fn (*anyopaque) Restart = null,
     seconds: ?*const fn (*anyopaque) u64 = null,
@@ -91,30 +89,22 @@ pub const Row = settings_page.Row;
 const row_count = std.enums.values(Row).len;
 
 backend: ?Backend = null,
-/// Which reference the person has open over the rows.
 shown: settings_page.State = .{},
 connection_rows: connections_panel.Rows = .{},
-/// What the Host last answered about connections.
 fetched: connections_cache.Fetched = .{},
-/// What the last draw of the Connections reference showed.
 drawn: connections_cache.Drawn = .{},
 connection_notice: ?[]const u8 = null,
 connection_editor: ?*ConnectionEditor = null,
-/// The connection open in its own dialog when it has no form to edit: a sign-in, or one the Host serves unsaved.
 connection_info: ?ConnectionInfo = null,
-/// The open form's last Test answer; the form shows it until its next Test starts.
 check_words: [max_check_words]u8 = undefined,
-/// What the dialog asked of the Host and has not heard back.
 requests: settings_requests.Requests = .{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
-/// The preferences last read from the backend.
 stored: settings_read.Stored = .{},
 panel: Panel = .{},
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
 failures: std.EnumArray(Row, ?[]const u8) = .initFill(null),
-/// The effort labels the open effort choice shows; the panel points into them.
 effort_choices: setting_words.EffortChoices = .{},
 version: []const u8 = "",
 upgrade_buffer: [upgrade_status.max_line_bytes]u8 = undefined,
@@ -123,11 +113,8 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
-/// The labels on the Settings dialog's box: its name on the top edge and the key that closes it on the bottom edge. Keys
-/// and Connections open inside Settings and keep them, since esc steps back toward it.
 pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = "esc" };
 
-/// The Connections reference adds its one key to the Settings box's bottom edge.
 fn startupModelOpen(self: *const Self) bool {
     return self.model_choice.takesTyped();
 }
@@ -139,7 +126,6 @@ pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     return if (self.shown.connectionsOpen() and self.drawn.live != 0) .{ .title = edges.title, .leave = "tab · esc" } else edges;
 }
 
-/// What the Settings dialog shows; the dialog keeps its box while this stays the same.
 pub const Page = enum { rows, choosing, keys, connections, editor, connection };
 
 pub fn shownPage(self: *const Self) Page {
@@ -150,12 +136,10 @@ pub fn shownPage(self: *const Self) Page {
     return if (self.hasChoice()) .choosing else .rows;
 }
 
-/// Whether a reference shows over the rows with no connection editor over it.
 pub fn referenceShown(self: *const Self) bool {
     return self.shown.referenceOpen() and self.connection_editor == null and self.connection_info == null;
 }
 
-/// Whether the person has a connection open in the editor.
 pub fn editingConnection(self: *const Self) bool {
     return self.connection_editor != null;
 }
@@ -187,14 +171,11 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
 
 const Button = connections_cache.Button;
 
-/// `buttons` as the list draws them, each idle unless `live` has its bit.
 fn controlsOf(comptime buttons: []const Button, live: u8, out: *[buttons.len]Panel.KeyList.Control) []const Panel.KeyList.Control {
     for (buttons, out) |button, *control| control.* = .{ .label = button.label(), .id = @backingInt(button), .idle = button.bit() & live == 0 };
     return out;
 }
 
-/// Which buttons act now, one bit per `Button`: Add needs the settings editor and no edit in flight, Restart a Host that
-/// is not already restarting.
 fn liveButtons(self: *const Self) u8 {
     const backend = self.backend orelse return 0;
     var live: u8 = 0;
@@ -203,7 +184,6 @@ fn liveButtons(self: *const Self) u8 {
     return live;
 }
 
-/// What a Connections button does when pressed by a click or by Enter.
 fn pressButton(self: *Self, button: Button) void {
     if (button.bit() & self.drawn.live == 0) return;
     switch (button) {
@@ -212,20 +192,16 @@ fn pressButton(self: *Self, button: Button) void {
     }
 }
 
-/// A connection the person opens shows in its own dialog: the edit form for a saved connection that is not a sign-in,
-/// otherwise what the Host knows of it, with Check.
 fn openConnection(self: *Self, entry: usize) void {
     if (self.requests.connection_edit or self.requests.detail != null) return;
     if (entry < self.drawn.saved.len) if (self.drawn.saved[entry]) |saved| if (saved.credential != .sign_in) {
         if (self.backend) |backend| if (backend.edit_connections != null) return self.editorAction(.edit);
     };
-    // The list's rows are the Host's served connections, then the ones only the saved file lists.
     const facts = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
     const name = if (entry < facts.len)
         connection.Name.parse(facts[entry].name.slice()) orelse return
     else if (entry < self.drawn.saved.len) if (self.drawn.saved[entry]) |saved| saved.name else return else return;
     self.connection_info = .{ .name = name, .entry = entry };
-    // The kind and account rows only read; the keyboard starts on Check.
     self.connection_info.?.panel.place(2);
 }
 
@@ -470,7 +446,6 @@ fn save(self: *Self, ctx: *vxfw.EventContext, row: Row, edit: preferences.Edit) 
     ctx.redraw = true;
 }
 
-/// What each listed connection shows beyond the Host's facts, by position in the Host's list.
 fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[connection.max_served]Note) []const Note {
     const backend = self.backend orelse return &.{};
     const count = @min(facts.len, connection.max_served);
@@ -481,7 +456,6 @@ fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[
     return into[0..count];
 }
 
-/// `r`, or a saved connection change, restarts the Host so it reads what was saved; the Host's line shows the outcome.
 fn askRestart(self: *Self) void {
     const backend = self.backend orelse return;
     const restart = backend.restart_host orelse return;
@@ -626,8 +600,6 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
         .failed => "Could not save the connection.",
         .unconfirmed => "Save could not be confirmed. Review settings.",
     };
-    // The Host reads its connections only when it starts, so a saved change restarts it right away; the Host line shows
-    // the restart and its outcome.
     if (result == .answered and result.answered == .committed) self.askRestart();
     const form = self.connection_editor orelse return;
     const refusal: ?Failure = switch (result) {
@@ -770,7 +742,6 @@ fn editorAction(self: *Self, action: EditorAction) void {
     self.connection_notice = null;
 }
 
-/// A connection with no form to edit, open in its own dialog: its kind and account, the last check, and Check.
 const ConnectionInfo = struct {
     name: connection.Name,
     entry: usize,
@@ -919,7 +890,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return .{ .widget = self.widget(), .size = surface.size, .buffer = &.{}, .children = children, .cursor = surface.cursor };
 }
 
-/// The entry the settings core says the person is on; a move goes back to it.
 fn pickable(self: *Self) Panel.KeyList.Picked {
     return .{ .selected = self.shown.pickedEntry(), .on_pick = .{ .userdata = self, .picked = picked }, .on_open = if (self.shown.connectionsOpen()) .{ .userdata = self, .picked = openClicked } else null };
 }
@@ -957,7 +927,6 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const offers_add = backend != null and backend.?.edit_connections != null;
     const offers_restart = backend != null and backend.?.restart_host != null;
     const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
-    // The notice line stays, empty, whenever the page can change anything, so a passing notice never grows the dialog.
     const shown_notice = notice orelse if (offers_add or offers_restart) @as(?[]const u8, "") else null;
     const all = self.connection_rows.withTail(fields, .{
         .add = offers_add,
@@ -969,13 +938,11 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     var restart: [1]Panel.KeyList.Control = undefined;
     var rows: [2]Panel.KeyList.ButtonRow = undefined;
     var count: usize = 0;
-    // Both buttons start at the names' edge, the one edge every line of the list keeps.
     if (self.connection_rows.add_row) |row| {
         rows[count] = .{ .row = row, .col = 1, .controls = controlsOf(&.{.add}, live, &add) };
         count += 1;
     }
     if (self.connection_rows.restart_row) |row| {
-        // Restart Host keeps what it reports, the Host line under it, in view with it.
         rows[count] = .{ .row = row, .col = 1, .controls = controlsOf(&.{.restart}, live, &restart), .through = row + 1 };
         count += 1;
     }
@@ -986,10 +953,8 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         .style = keys.style,
         .strong = keys.strong,
         .buttons = if (count > 0) .{ .rows = rows[0..count], .focused = self.shown.button, .userdata = self, .pressed = clickButton } else null,
-        // The notice is the list's last line; it stays on screen however far the connections scroll.
         .pin_last = shown_notice != null,
     }, self.pickable());
-    // The page ends where the list ends, so the dialog's box is no larger than what it shows.
     var surface = try self.reference_list.widget().draw(ctx);
     surface.widget = self.widget();
     return surface;
@@ -1010,7 +975,6 @@ const Fixture = struct {
     snapshot: ?ConnectionsSnapshot = null,
     connection_reads: usize = 0,
     connection_asks: usize = 0,
-    /// The connections `c` asked the Host to check, in order, and what each now shows.
     checked: [4]?connection.Name = @splat(null),
     checked_count: usize = 0,
     check_shown: ConnectionCheck = .idle,
@@ -1119,7 +1083,6 @@ fn press(page: *Self, ctx: *vxfw.EventContext, codepoint: u21) !void {
     try page.widget().handleEvent(ctx, .{ .key_press = .{ .codepoint = codepoint } });
 }
 
-/// Tab until the keyboard is on `button`, as a person would; fails when Tab never reaches it (it is idle or not drawn).
 fn tabTo(page: *Self, ctx: *vxfw.EventContext, button: Button) !void {
     for (0..2 * std.enums.values(Button).len + 2) |_| {
         if (page.shown.button == @as(?usize, @backingInt(button))) return;
@@ -1128,7 +1091,6 @@ fn tabTo(page: *Self, ctx: *vxfw.EventContext, button: Button) !void {
     return error.ButtonNotReached;
 }
 
-/// The page as a terminal shows it, children included, one line per row.
 fn pageText(page: *Self, arena: std.mem.Allocator, width: u16, height: u16) ![]const u8 {
     const surface = try page.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
     var screen = try vaxis.Screen.init(arena, .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
@@ -1363,7 +1325,6 @@ test "App settings and nested Keys share Composer input lines and preserve the d
             try std.testing.expectEqual(@as(i17, 1), composer.children[0].origin.row);
             try std.testing.expectEqual(@as(i17, 2), composer.children[0].origin.col);
             try std.testing.expect(composer.children[0].surface.widget.eql(page.widget()));
-            // The closed line box: rounded corners on the top and bottom rules, and the draft text starting two columns in, past the side line and its ground.
             try std.testing.expectEqualStrings("╭", composer.readCell(0, 0).char.grapheme);
             try std.testing.expectEqualStrings("─", composer.readCell(1, 0).char.grapheme);
             try std.testing.expectEqualStrings("╰", composer.readCell(0, composer.size.height - 1).char.grapheme);
@@ -1844,7 +1805,6 @@ test "Keys scrolls every shortcut within the retained draft viewport" {
                 for (0..columns) |column| {
                     const index = (page.reference_list.row_offset + row) * columns + column;
                     if (index >= keys_panel.fields.len) continue;
-                    // At 46 columns a one-column row cuts long meanings, so only the first word must show there.
                     const meaning = keys_panel.fields[index].value;
                     const first_word = meaning[0 .. std.mem.indexOfScalar(u8, meaning, ' ') orelse meaning.len];
                     try std.testing.expect(std.mem.indexOf(u8, line.written(), keys_panel.fields[index].label) != null);
@@ -1988,7 +1948,6 @@ test "SUI-251 Enter opens the selected connection in its own dialog, whose Check
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.shown.referenceOpen());
     const list = try pageText(&page, arena.allocator(), 40, 20);
-    // The list carries no per-connection buttons and no letter keys.
     try std.testing.expect(std.mem.indexOf(u8, list, "Check") == null);
     try std.testing.expect(!page.takesKey(.{ .codepoint = 'c' }));
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1996,7 +1955,6 @@ test "SUI-251 Enter opens the selected connection in its own dialog, whose Check
     try std.testing.expectEqualStrings("work", page.edgeLabels().title);
     const opened = try pageText(&page, arena.allocator(), 40, 20);
     try std.testing.expect(std.mem.indexOf(u8, opened, "API key") != null and std.mem.indexOf(u8, opened, "Check") != null);
-    // The keyboard starts on Check.
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.checked_count);
     try std.testing.expect(fixture.checked[0].?.eql(connection.Name.parse("work").?));
@@ -2011,7 +1969,6 @@ test "SUI-251 Enter opens the selected connection in its own dialog, whose Check
     _ = try pageText(&page, arena.allocator(), 40, 20);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(fixture.checked[1].?.eql(connection.Name.parse("home").?));
-    // Close goes back to the list too.
     try press(&page, &ctx, vaxis.Key.tab);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(Page.connections, page.shownPage());
@@ -2044,12 +2001,10 @@ test "SUI-255 Restart Host restarts the Host from the open Connections reference
         .{ .view = .{ .done = .restarted }, .words = "restarted", .line = "\n restarted" },
         .{ .view = .{ .done = .failed }, .words = "stop failed", .line = "\n stop failed" },
     };
-    // The Host line shows whether or not the Host's facts could be read, so a restart that left no readable Host still says why.
     for ([_]bool{ true, false }) |readable| for (shown) |case| {
         fixture.snapshot = if (readable) snapshot else null;
         page.fetched.facts = fixture.snapshot;
         fixture.restart_shown = .{ .view = case.view, .words = case.words };
-        // A tick sees the change and redraws; the next draws it and a second tick sees nothing new.
         ctx.redraw = false;
         try page.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(ctx.redraw);
@@ -2110,11 +2065,9 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     snapshot.entries[0] = saved;
     page.updateConnections(.{ .saved = snapshot });
     _ = try page.widget().draw(frame);
-    // Enter on a saved connection opens its edit form, once the saved detail is read.
     try press(&page, &events, vaxis.Key.enter);
     const request = fixture.requested_detail.?;
     try std.testing.expectEqualDeep(saved.revision, request.target.revision);
-    // Leaving the reference cancels which detail may open a form, even if its read has completed.
     page.closeReference();
     page.updateConnections(.{ .detail = .{ .request = request, .result = .{ .found = .{
         .name = saved.name,
@@ -2127,8 +2080,6 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     } } } });
     try std.testing.expectEqual(null, page.connection_editor);
 
-    // Remove sits in the edit form, apart at the end of its actions; it asks first, then removes the revision the form
-    // opened on even after the list refreshed.
     page.select(.connections);
     try press(&page, &events, vaxis.Key.enter);
     _ = try page.widget().draw(frame);
@@ -2226,7 +2177,6 @@ test "a click on Restart Host presses it once through the page's surfaces, and a
         page.select(.connections);
         try press(&page, &ctx, vaxis.Key.enter);
         const Case = struct { label: []const u8, restarts: usize = 0, opens: bool = false };
-        // The work connection is served but not saved, so it opens in its own dialog, not the edit form.
         for ([_]Case{
             .{ .label = "Restart Host", .restarts = @intFromBool(restartable) },
             .{ .label = "work", .opens = true },
@@ -2235,7 +2185,6 @@ test "a click on Restart Host presses it once through the page's surfaces, and a
             fixture.checked_count = 0;
             const text = try pageText(&page, a, 60, 20);
             const at = std.mem.indexOf(u8, text, case.label) orelse {
-                // Restart Host is not drawn when the Host cannot be restarted from here.
                 try std.testing.expect(!restartable and case.restarts == 0);
                 continue;
             };
@@ -2244,7 +2193,6 @@ test "a click on Restart Host presses it once through the page's surfaces, and a
             const col: i16 = @intCast(try std.unicode.utf8CountCodepoints(text[line_start..at]));
             const surface = try page.widget().draw(.{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 60, .height = 20 }, .cell_size = .{} });
             const click: vxfw.Event = .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = row, .col = col } };
-            // The terminal hands a click to the page and to the surface under it, as vxfw routes it.
             try page.widget().handleEvent(&ctx, click);
             for (surface.children) |child| {
                 const local_row = row - child.origin.row;

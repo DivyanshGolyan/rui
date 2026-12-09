@@ -37,7 +37,6 @@ pub const Value = union(enum) {
     }
 };
 
-/// Content a database team may have deleted (#2371): its value, or that it is gone.
 pub const Available = union(enum) {
     value: Value,
     unavailable,

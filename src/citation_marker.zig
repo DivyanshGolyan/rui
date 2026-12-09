@@ -39,7 +39,6 @@ pub const Filter = struct {
     head: usize = 0,
     tail: usize = 0,
 
-    /// Returns bytes known to pass unchanged before a possible citation or caller boundary.
     pub fn unchangedPrefix(self: *const Filter, bytes: []const u8, boundary: u8) []const u8 {
         if (self.state != .idle) return bytes[0..0];
         const end = std.mem.indexOfAny(u8, bytes, &.{ lead[0], boundary }) orelse bytes.len;
@@ -214,13 +213,11 @@ test "SUI-167 citation filtering removes only complete bounded markers across fe
         for (literal) |input| {
             for (0..input.len + 1) |split| try expectFiltered(input, input, split, boundary);
         }
-        // Every truncated opening, ID, separator, and closing prefix is literal at EOF.
         for (0..marker.len) |end| {
             const prefix = marker[0..end];
             for (0..prefix.len + 1) |split| try expectFiltered(prefix, prefix, split, boundary);
         }
     }
-    // Every byte at every position tests the grammar through the public feed seam.
     for (0..marker.len) |index| {
         for (0..256) |byte| {
             var input = ("x\n" ++ marker ++ "\ny").*;

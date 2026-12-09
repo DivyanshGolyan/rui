@@ -33,7 +33,6 @@ if [[ -z $expected_zig || $actual_zig != "$expected_zig" ]]; then
     printf 'Zig %s is required; found %s. No installation changed.\n' "$expected_zig" "$actual_zig" >&2
     exit 1
 fi
-# The Store format is the baseline plus one per migration step; each step starts a line at four spaces.
 baseline=$(sed -n 's/^pub const baseline: u32 = \([0-9][0-9]*\);$/\1/p' src/store/migrations.zig 2>/dev/null) || baseline=
 steps=$(grep -c '^    \.{' src/store/migrations.zig 2>/dev/null || true)
 if [[ -z $baseline ]]; then
