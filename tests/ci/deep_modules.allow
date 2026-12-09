@@ -100,7 +100,6 @@ shell-decision Overview.makeRelaunch
 shell-decision Overview.printFailure
 shell-decision Overview.pumpSearch
 shell-decision Overview.sweepImages
-shell-decision SessionFrontend.appKey
 shell-decision SessionFrontend.applyReader
 shell-decision SessionFrontend.freeze
 shell-decision SessionFrontend.perform
