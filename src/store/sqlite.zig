@@ -7,6 +7,7 @@ const model_capability = @import("../model_capability.zig");
 const provider_name = @import("../provider_name.zig");
 const rsql = @import("rsql.zig");
 const sqlite_cell = @import("sqlite_cell.zig");
+const session_head = @import("../session_head.zig");
 const store_schema = @import("schema.zig");
 const change_ring = @import("../change_ring.zig");
 pub const c = @import("sqlite");
@@ -392,13 +393,14 @@ fn bindValue(statement: *c.sqlite3_stmt, index: c_int, comptime T: type, value: 
     }
 }
 
-pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row) error{CorruptStore}!void {
+pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row, heads: ?*rsql.HeadsRead) error{CorruptStore}!void {
     comptime var column: c_int = 0;
     const info = @typeInfo(Row).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
         var cells: [sqlite_cell.width(Field)]sqlite_cell.Cell = undefined;
         for (&cells, 0..) |*cell, offset| cell.* = try readCell(statement, column + @as(c_int, @intCast(offset)));
         try sqlite_cell.decode(Field, &cells, &@field(row, name));
+        if (Field == rsql.SessionHead) rsql.HeadsRead.recordInto(heads, &@field(row, name).ref, session_head.encoding.decode(columnBytes(statement, column + 3)));
         column += cells.len;
     }
 }

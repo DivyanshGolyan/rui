@@ -1,4 +1,5 @@
 const connection = @import("../../connection.zig");
+const session_head = @import("../../session_head.zig");
 const std = @import("std");
 const required_settings = @import("../../required_settings.zig");
 const model_attempt = @import("model_attempt.zig");
@@ -798,7 +799,7 @@ pub const DeliverAgentMessage = struct {
 
     fn resolve(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage)) !transition.Next(DeliverAgentMessage) {
         const outcome_id = try content_domain.importBytes(r, &t.outcome, t.result);
-        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.delivered) .succeeded else .failed, outcome_id, t.shown());
+        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.delivered) .succeeded else .failed, outcome_id, t.shown(), t.facts.?.background);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -818,7 +819,7 @@ fn childEndingKey(buffer: *[idempotency_key.max_bytes]u8, turn_id: u64) []const 
 }
 
 const owed_ending_facts = rsql.Read(.{
-    .sql = "SELECT child.session_ref,child.workspace_key,child.next_position,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
+    .sql = "SELECT child.session_ref,child.workspace_key,child.next_position,child.head,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
         action_domain.ending_stop_sql ++ " FROM session_link e JOIN turn t ON t.turn_id=e.source_id " ++
         "JOIN session child ON child.session_ref=t.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++ "WHERE e.source_id=?1 AND e.message_delivered=0 AND " ++ session_link.forwardPresent("e"),
     .Args = struct { turn_id: u64 },
@@ -1141,7 +1142,7 @@ pub const StartAgent = struct {
 
     fn resolve(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         const outcome_id = try content_domain.importBytes(r, &t.outcome, t.result);
-        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.applied != null) .succeeded else .failed, outcome_id, t.shown());
+        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.applied != null) .succeeded else .failed, outcome_id, t.shown(), t.facts.?.background);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1497,7 +1498,7 @@ pub const ResolveCoreCall = struct {
         if (found.stopped) return .{ .done = false };
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const outcome_id = try content_domain.importBytes(r, &t.outcome, t.input.result);
-        try action_domain.queueResolution(r, binding, found.session, t.input.code, outcome_id, .call_line);
+        try action_domain.queueResolution(r, binding, found.session, t.input.code, outcome_id, .call_line, found.background);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1508,7 +1509,7 @@ pub const ResolveCoreCall = struct {
 };
 
 const stop_target = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position,(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
+    .sql = "SELECT session_ref,workspace_key,next_position,head,(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=1) AS in_flight," ++
@@ -1547,10 +1548,10 @@ const stop_turn = rsql.Read(.{
 });
 
 const cancellable_actions = rsql.Read(.{
-    .sql = "SELECT action_id FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0 " ++
+    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0 " ++
         "AND action_id>=?2 AND action_id<=?3 ORDER BY action_id",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
-    .Row = struct { action_id: rsql.Positive },
+    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, background: bool },
     .cardinality = .each,
 });
 
@@ -1609,11 +1610,30 @@ fn CancelArgs(comptime n: usize) type {
 
 const CancelChunk = struct {
     action_ids: [cancel_chunk]u64 = undefined,
+    answered: Answered = .{},
     len: usize = 0,
     next: u64 = 0,
 
+    const Answered = struct {
+        operation: u64 = 0,
+        counts: [2]u8 = .{ 0, 0 },
+        mixed: bool = false,
+
+        fn add(answered: *Answered, operation: u64, background: bool) void {
+            if (answered.counts[0] + answered.counts[1] != 0 and answered.operation != operation) answered.mixed = true;
+            answered.operation = operation;
+            answered.counts[@intFromBool(background)] += 1;
+        }
+
+        fn event(answered: *const Answered, background: bool) session_head.Event {
+            return .{ .call_answered = .{ .operation = answered.operation, .background = background, .count = answered.counts[@intFromBool(background)] } };
+        }
+    };
+
     pub fn visit(chunk: *CancelChunk, row: *const cancellable_actions.Row) bool {
+        if (chunk.len == 0) chunk.answered = .{};
         chunk.action_ids[chunk.len] = row.action_id.get();
+        chunk.answered.add(row.parent_operation_id.get(), row.background);
         chunk.len += 1;
         chunk.next = row.action_id.get() + 1;
         return chunk.len < cancel_chunk;
@@ -1751,6 +1771,7 @@ pub const StopSession = struct {
         const selection = SessionStopSelection{ .selected_turn_id = if (t.turn) |open| open.turn_id.get() else null, .admission_cutoff = found.admission_cutoff };
         const stop_position = try positions.take(1);
         const seq = try queueStop(r, key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = found.owed_cause != null, .action_cutoff = found.action_cutoff });
+        if (selection.selected_turn_id) |turn| positions.event(.{ .turn_selected = .{ .turn = turn } });
         if (t.input.archive) {
             r.write(clear_pin, .{ .session = head.* });
             archive_membership.archive(r, head.*, seq);
@@ -1762,7 +1783,7 @@ pub const StopSession = struct {
         t.reply = .{ .accepted = .{ .replayed = false, .selection = selection, .completion = .completed, .interrupted_operation_id = null } };
         if (t.turn) |open| {
             if (open.running) {
-                interrupt_operation.queue(r, .{ .operation_id = open.operation_id.get(), .command_key = key, .session = head.* });
+                try interrupt_operation.queue(r, .{ .operation_id = open.operation_id.get(), .command_key = key, .session = head.* });
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
@@ -1787,6 +1808,12 @@ pub const StopSession = struct {
                     args.session = t.target.?.session;
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
+                    const positions = try r.positions(t.target.?.session);
+                    const answered = chunk.answered;
+                    if (answered.mixed) positions.forget() else {
+                        positions.event(answered.event(false));
+                        positions.event(answered.event(true));
+                    }
                 },
                 else => unreachable,
             }
@@ -1990,7 +2017,7 @@ pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) 
 }
 
 const retry_target = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, retry_offer: ?rsql.Positive },
     .cardinality = .optional,
@@ -2133,7 +2160,7 @@ const selected_model = rsql.Read(.{
 });
 
 const target_session = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
+    .sql = "SELECT session_ref,workspace_key,next_position,head,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
         history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
@@ -2196,6 +2223,7 @@ const interrupt_operation = model_attempt.Write(.{
     .where = "operation_id=?1 AND session_ref=@session(?3) AND resolution_code IS NULL",
     .Args = struct { operation_id: u64, command_key: []const u8, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.InterruptionTargetChanged } },
+    .effect = .{ .resolves = .interrupted },
 });
 
 fn modelInterruptionTarget(row: *const interruption_target.Row) error{CorruptStore}!ModelInterruptionTarget {
@@ -2282,7 +2310,7 @@ pub const InterruptModel = struct {
         try queueCommand(r, command.key.slice(), .model_interruption, session, &t.digest, null, null, &t.answer, .{ .turn_id = command.turn_id, .operation_id = command.operation_id });
         if (rejection == null) {
             const head = t.target.?.session;
-            interrupt_operation.queue(r, .{ .operation_id = command.operation_id, .command_key = command.key.slice(), .session = head });
+            try interrupt_operation.queue(r, .{ .operation_id = command.operation_id, .command_key = command.key.slice(), .session = head });
             if (!t.pending.pending) try turn_domain.queueCloseOr(r, try r.positions(head), command.turn_id, .cancelled, &failure_report.Report.empty, error.InterruptionTargetChanged);
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -2298,12 +2326,12 @@ pub const InterruptModel = struct {
 };
 
 const decision_action = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_code IS NULL OR a.background_position IS NOT NULL) AS turn_open,t.turn_id," ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_code IS NULL OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id," ++
         "EXISTS(SELECT 1 FROM session_link f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=a.action_id AND f.position IS NOT NULL) AS forwarded " ++
         "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
     .Args = struct { action_id: u64, target: []const u8 },
-    .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, turn_id: rsql.Positive, forwarded: bool },
+    .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, forwarded: bool },
     .cardinality = .optional,
 });
 
@@ -2420,8 +2448,9 @@ pub const DecidePermission = struct {
                     const positions = try r.positions(head);
                     const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
                     r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = try positions.take(1), .session = head });
+                    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
-                    turn_domain.queueContinuation(r, found.turn_id.get(), head);
+                    try turn_domain.queueContinuation(r, found.turn_id.get(), head);
                 },
             }
         }

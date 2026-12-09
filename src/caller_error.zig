@@ -162,7 +162,6 @@ pub const pending = .{
     "ConnectionRefused",
     "ConnectionResetByPeer",
     "ContentBindingMismatch",
-    "ContentTooLarge",
     "DuplicateArgument",
     "DuplicateToolName",
     "EffectAwareShutdown",

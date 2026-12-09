@@ -13,7 +13,7 @@ pub const Cell = union(enum) {
 };
 
 pub fn width(comptime T: type) comptime_int {
-    return if (T == row_value.SessionHead) 3 else 1;
+    return if (T == row_value.SessionHead) 4 else 1;
 }
 
 pub fn decode(comptime T: type, cells: *const [width(T)]Cell, out: *T) error{CorruptStore}!void {
@@ -237,19 +237,19 @@ test "an optional field is null only for a null cell, and a pointer field decode
     try std.testing.expectError(error.CorruptStore, decode(*Bounded(8), &.{.{ .text = "too long!" }}, &pointer));
 }
 
-test "a Session head takes three cells: a full-length ref and two positive numbers" {
+test "a Session head takes four cells: a full-length ref, two positive numbers and the head the shell reads" {
     const ref: [@sizeOf(@FieldType(row_value.SessionHead, "ref"))]u8 = @splat('a');
     const short = ref[1..];
-    const Case = struct { cells: [3]Cell, accepted: bool };
+    const Case = struct { cells: [4]Cell, accepted: bool };
     const cases = [_]Case{
-        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .integer = 2 } }, .accepted = true },
-        .{ .cells = .{ .{ .blob = &ref }, .{ .integer = 1 }, .{ .integer = 2 } }, .accepted = true },
-        .{ .cells = .{ .{ .text = short }, .{ .integer = 1 }, .{ .integer = 2 } }, .accepted = false },
-        .{ .cells = .{ .null, .{ .integer = 1 }, .{ .integer = 2 } }, .accepted = false },
-        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 0 }, .{ .integer = 2 } }, .accepted = false },
-        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .integer = -2 } }, .accepted = false },
-        .{ .cells = .{ .{ .text = &ref }, .null, .{ .integer = 2 } }, .accepted = false },
-        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .text = "2" } }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .integer = 2 }, .null }, .accepted = true },
+        .{ .cells = .{ .{ .blob = &ref }, .{ .integer = 1 }, .{ .integer = 2 }, .null }, .accepted = true },
+        .{ .cells = .{ .{ .text = short }, .{ .integer = 1 }, .{ .integer = 2 }, .null }, .accepted = false },
+        .{ .cells = .{ .null, .{ .integer = 1 }, .{ .integer = 2 }, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 0 }, .{ .integer = 2 }, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .integer = -2 }, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .null, .{ .integer = 2 }, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .text = "2" }, .null }, .accepted = false },
     };
     for (cases) |case| {
         var head: row_value.SessionHead = undefined;
@@ -260,6 +260,6 @@ test "a Session head takes three cells: a full-length ref and two positive numbe
             try std.testing.expectEqual(@as(u64, 2), head.next_position.get());
         } else try std.testing.expectError(error.CorruptStore, decode(row_value.SessionHead, &case.cells, &head));
     }
-    try std.testing.expectEqual(3, width(row_value.SessionHead));
+    try std.testing.expectEqual(4, width(row_value.SessionHead));
     try std.testing.expectEqual(1, width(?u64));
 }

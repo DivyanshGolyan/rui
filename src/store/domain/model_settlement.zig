@@ -1,5 +1,6 @@
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
+const session_head = @import("../../session_head.zig");
 const model_attempt = @import("model_attempt.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
 const FieldCertificate = @import("../../activity_read.zig").FieldCertificate;
@@ -311,6 +312,7 @@ const resolve_failure = model_attempt.Write(.{
     .where = "operation_id=?1 AND session_ref=@session(?7) AND resolution_code IS NULL AND attempt_ordinal=?6",
     .Args = struct { operation_id: u64, resolution: []const u8, content_id: ?u64, request_id: ?[]const u8, last_failure_code: ?[]const u8, attempt_ordinal: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
+    .effect = .resolves_as_argument,
 });
 
 const schedule_retry = model_attempt.Write(.{
@@ -319,6 +321,7 @@ const schedule_retry = model_attempt.Write(.{
     .where = "operation_id=?1 AND session_ref=@session(?5) AND resolution_code IS NULL AND attempt_ordinal=?4",
     .Args = struct { operation_id: u64, due_at_ms: u64, code: []const u8, attempt_ordinal: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
+    .effect = .schedules_retry,
 });
 
 const refused_effort_source = rsql.Read(.{
@@ -434,7 +437,7 @@ pub const SettleFailure = struct {
                     return t.queueFacts(r);
                 }
                 try queueEffortRefusal(r, row.session, revision, binding.operation_id, t.input.failure.report());
-                schedule_retry.queue(r, .{
+                try schedule_retry.queue(r, .{
                     .operation_id = binding.operation_id,
                     .due_at_ms = @intCast(@max(1, try store_core.readUnixMilliseconds(t.input.io))),
                     .code = failure.code(),
@@ -495,7 +498,7 @@ pub const SettleFailure = struct {
                 const overflow = t.disposition() == .context_overflow;
                 if (t.content.diagnostic != null and faults.content_import) return error.InjectedContentImportFailure;
                 const diagnostic_id = try t.content.importDiagnostic(r, failure);
-                resolve_failure.queue(r, .{
+                try resolve_failure.queue(r, .{
                     .operation_id = binding.operation_id,
                     .resolution = if (overflow) @tagName(turn_policy.Resolution.context_overflow) else code,
                     .content_id = diagnostic_id,
@@ -506,7 +509,7 @@ pub const SettleFailure = struct {
                     .session = session,
                 });
                 if (compact) {
-                    turn_domain.queueContinuation(r, binding.turn_id, session);
+                    try turn_domain.queueContinuation(r, binding.turn_id, session);
                 } else {
                     if (!row.turn_open) return error.StaleAttemptBinding;
                     const outcome: TurnOutcome = if (overflow) .resource_exceeded else .{ .failed = code };
@@ -517,7 +520,7 @@ pub const SettleFailure = struct {
             },
             .refreshed => {
                 if (!row.refresh_claimed or binding.attempt_ordinal >= retry_policy.maximum_attempts) return error.StaleAttemptBinding;
-                schedule_retry.queue(r, .{
+                try schedule_retry.queue(r, .{
                     .operation_id = binding.operation_id,
                     .due_at_ms = @intCast(@max(1, try store_core.readUnixMilliseconds(t.input.io))),
                     .code = code,
@@ -526,7 +529,7 @@ pub const SettleFailure = struct {
                 });
             },
             .retryable => |policy| switch (try retry_policy.decide(binding.attempt_ordinal, policy, try store_core.readUnixMilliseconds(t.input.io), t.retry_random)) {
-                .schedule_at_ms => |due_at_ms| schedule_retry.queue(r, .{
+                .schedule_at_ms => |due_at_ms| try schedule_retry.queue(r, .{
                     .operation_id = binding.operation_id,
                     .due_at_ms = std.math.cast(u64, due_at_ms) orelse return error.IntegerOutOfRange,
                     .code = code,
@@ -536,7 +539,7 @@ pub const SettleFailure = struct {
                 .exhausted => {
                     if (t.content.diagnostic != null and faults.content_import) return error.InjectedContentImportFailure;
                     const diagnostic_id = try t.content.importDiagnostic(r, failure);
-                    resolve_failure.queue(r, .{
+                    try resolve_failure.queue(r, .{
                         .operation_id = binding.operation_id,
                         .resolution = "retry_exhausted",
                         .content_id = diagnostic_id,
@@ -579,6 +582,7 @@ const resolve_exhausted = model_attempt.Write(.{
     .where = "operation_id=?1 AND session_ref=@session(?2) AND " ++ rules.render(store_schema.retryExhausted("")),
     .Args = struct { operation_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SelectionChanged } },
+    .effect = .{ .resolves = null },
 });
 
 const ExhaustedChoice = struct {
@@ -614,7 +618,7 @@ pub const RecoverExhausted = struct {
         }
         const chosen = t.choice.chosen orelse return .{ .done = false };
         if (!chosen.turn_open) return error.SelectionChanged;
-        resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
+        try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
         try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.SelectionChanged);
         return .commit;
     }
@@ -853,6 +857,7 @@ const resolve_success = model_attempt.Write(.{
         session: rsql.SessionHead,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
+    .effect = .resolves_as_argument,
 });
 
 const batch_items = 64;
@@ -1410,7 +1415,7 @@ pub const SettleSuccess = struct {
         const output = s.output;
         const output_fact = turn_policy.outputFact(s.purpose, output.call_count);
         const usage = s.usage;
-        resolve_success.queue(r, .{
+        try resolve_success.queue(r, .{
             .operation_id = binding.operation_id,
             .resolution = @tagName(turn_policy.Resolution.of(output_fact)),
             .content_id = s.answer_id,
@@ -1429,7 +1434,7 @@ pub const SettleSuccess = struct {
             if (!row.turn_open) return error.StaleAttemptBinding;
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;
             try turn_domain.queueCloseOr(r, s.positions, binding.turn_id, .{ .completed = @intCast(answer) }, &failure_report.Report.empty, error.StaleAttemptBinding);
-        } else turn_domain.queueContinuation(r, binding.turn_id, row.session);
+        } else try turn_domain.queueContinuation(r, binding.turn_id, row.session);
         if (t.input.imported) |item| item.step.queueAdvance(r, row.session, .{ .operation = binding.operation_id, .dropped_reasoning = item.dropped_reasoning });
         if (s.faults.output_commit) return error.InjectedOutputCommitFailure;
         return .commit;
@@ -1580,6 +1585,7 @@ const Settlement = struct {
             .hosted_pattern_content_id = neutral.pattern,
             .call_failed = neutral.call_failed,
         });
+        s.positions.event(session_head.proposed(s.binding.operation_id, record.kind == .function_call));
         if (record.kind == .function_call or neutral.hosted_action != null)
             try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .call);
         if (neutral.hosted_action != null) try s.recordTargets(a, batch, record.ordinal, neutral.target_count, region.start, region.end);
@@ -1747,6 +1753,7 @@ const Settlement = struct {
             .field_metadata = field_metadata,
             .session = s.session,
         });
+        s.positions.event(.{ .call_recorded = .{ .operation = s.binding.operation_id, .rejected = settled.rejection() != null } });
         const action = settled.accepted() orelse return;
         const action_id = try a.identity(.action_id);
         a.write(insert_action, .{
@@ -1759,6 +1766,7 @@ const Settlement = struct {
             .timeout_ms = action.timeout_ms,
             .approval_position = action.approval_position,
         });
+        s.positions.event(.{ .call_bound = .{ .operation = s.binding.operation_id } });
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call_facts.tool.?.name, action.authorized);
         if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
     }

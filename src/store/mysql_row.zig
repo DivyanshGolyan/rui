@@ -4,6 +4,7 @@ const Bounded = @import("../bounded.zig").Bounded;
 const isBounded = @import("../bounded.zig").isBounded;
 const mysql = @import("wire/mysql.zig");
 const rsql = @import("rsql.zig");
+const session_head = @import("../session_head.zig");
 const isBlob = rsql.isBlob;
 
 /// MySQL's `binary` character set: a column of bytes, not text. Numbers
@@ -28,7 +29,7 @@ pub fn kindOf(column: mysql.Column) Kind {
 
 pub fn columnCount(comptime Row: type) usize {
     var count: usize = 0;
-    inline for (@typeInfo(Row).@"struct".field_types) |Field| count += if (Field == rsql.SessionHead) 3 else 1;
+    inline for (@typeInfo(Row).@"struct".field_types) |Field| count += if (Field == rsql.SessionHead) rsql.session_head_names.len else 1;
     return count;
 }
 
@@ -47,12 +48,17 @@ pub fn readColumns(comptime Row: type, source: anytype, count: u16) !Columns(Row
 }
 
 pub fn decodeRow(comptime Row: type, columns: *const Columns(Row), source: anytype, row: *Row) !void {
+    return decodeRowSeeing(Row, columns, source, row, null);
+}
+
+pub fn decodeRowSeeing(comptime Row: type, columns: *const Columns(Row), source: anytype, row: *Row, heads: ?*rsql.HeadsRead) !void {
     comptime var column: usize = 0;
     const info = @typeInfo(Row).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
         if (Field == rsql.SessionHead) {
-            try decodeHead(columns.kinds[column..][0..3], source, &@field(row, name));
-            column += 3;
+            const state = try decodeHead(columns.kinds[column..][0..rsql.session_head_names.len], source, &@field(row, name));
+            rsql.HeadsRead.recordInto(heads, &@field(row, name).ref, state);
+            column += rsql.session_head_names.len;
         } else {
             try decodeValue(Field, columns.kinds[column], try nextValue(source), source, &@field(row, name));
             column += 1;
@@ -118,12 +124,22 @@ fn readText(len: ?u32, source: anytype, destination: []u8) ![]const u8 {
     return destination[0..n];
 }
 
-fn decodeHead(kinds: *const [3]Kind, source: anytype, out: *rsql.SessionHead) !void {
+fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, out: *rsql.SessionHead) !?session_head.Head {
     const Ref = @FieldType(rsql.SessionHead, "ref");
     var ref: Ref = undefined;
     if ((try readText(try nextValue(source), source, &ref)).len != ref.len) return error.CorruptStore;
     const workspace_key = try readPositive(kinds[1], try nextValue(source), source);
-    out.* = .{ .ref = ref, .workspace_key = workspace_key, .next_position = try readPositive(kinds[2], try nextValue(source), source) };
+    const next_position = try readPositive(kinds[2], try nextValue(source), source);
+    out.* = .{ .ref = ref, .workspace_key = workspace_key, .next_position = next_position };
+    return readState(kinds[3], try nextValue(source), source);
+}
+
+fn readState(kind: Kind, len: ?u32, source: anytype) !?session_head.Head {
+    const n = len orelse return null;
+    var bytes: [session_head.encoding.max_bytes]u8 = undefined;
+    if (kind != .bytes or n > bytes.len) return error.CorruptStore;
+    try readBytes(source, bytes[0..n]);
+    return session_head.encoding.decode(bytes[0..n]);
 }
 
 fn maxTagBytes(comptime Enum: type) usize {
@@ -227,7 +243,7 @@ fn testValue(comptime text: []const u8) [if (text.len == 0) 1 else 2]mysql.Event
     return if (text.len == 0) .{.{ .value = 0 }} else .{ .{ .value = text.len }, .{ .bytes = text } };
 }
 
-fn decodeAll(comptime Row: type, events: []const mysql.Event, row: *Row) !void {
+fn decodeAll(comptime Row: type, events: []const mysql.Event, row: *Row, heads: *rsql.HeadsRead) !void {
     var largest: usize = 1;
     for (events) |event| {
         if (event == .bytes) largest = @max(largest, event.bytes.len);
@@ -235,7 +251,7 @@ fn decodeAll(comptime Row: type, events: []const mysql.Event, row: *Row) !void {
     for (1..largest + 1) |split| {
         var script: Script = .{ .events = events, .split = split };
         const columns = try readColumns(Row, &script, @intCast(columnCount(Row)));
-        try decodeRow(Row, &columns, &script, row);
+        try decodeRowSeeing(Row, &columns, &script, row, heads);
         try std.testing.expectEqual(events.len, script.at);
     }
 }
@@ -258,15 +274,16 @@ test "a row decodes each field type, its values streamed in pieces" {
         into: *Bounded(16),
     };
     const events = [_]mysql.Event{
-        integer_column, integer_column, integer_column, text_column, bytes_column, text_column, integer_column, integer_column,
-        text_column,    bytes_column,   integer_column, text_column, text_column,  text_column,
+        integer_column, integer_column, integer_column, text_column,    bytes_column, text_column, integer_column, integer_column,
+        bytes_column,   text_column,    bytes_column,   integer_column, text_column,  text_column, text_column,
     } ++ testValue("9223372036854775807") ++ testValue("0") ++ testValue("1") ++ testValue("closed_for_good") ++ testValue("\x00\xff\x10") ++
-        testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue("é!") ++ testValue("") ++
+        testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue("\x01\x00") ++ testValue("é!") ++ testValue("") ++
         [_]mysql.Event{ .{ .value = null }, .{ .value = null } } ++ testValue("ok") ++ testValue("in place");
     var target: Bounded(16) = .{ .len = 0 };
     var row: Row = undefined;
     row.into = &target;
-    try decodeAll(Row, &events, &row);
+    var heads: rsql.HeadsRead = .{};
+    try decodeAll(Row, &events, &row, &heads);
     try std.testing.expectEqual(std.math.maxInt(i64), row.id.get());
     try std.testing.expectEqual(0, row.count);
     try std.testing.expect(row.flag);
@@ -275,6 +292,7 @@ test "a row decodes each field type, its values streamed in pieces" {
     try std.testing.expectEqualSlices(u8, "abc123", &row.head.ref);
     try std.testing.expectEqual(7, row.head.workspace_key.get());
     try std.testing.expectEqual(8, row.head.next_position.get());
+    try std.testing.expectEqual(@as(?rsql.HeadsRead.Found, .{ .state = .idle }), heads.find(&row.head.ref));
     try std.testing.expectEqualStrings("é!", row.label.slice());
     try std.testing.expectEqual(0, row.blob.len);
     try std.testing.expectEqual(null, row.missing);
@@ -318,7 +336,7 @@ test "a result of another column count is CorruptStore" {
     const Row = struct { a: u64, head: rsql.SessionHead };
     var script: Script = .{ .events = &.{}, .split = 1 };
     try std.testing.expectError(error.CorruptStore, readColumns(Row, &script, 2));
-    try std.testing.expectEqual(4, columnCount(Row));
+    try std.testing.expectEqual(5, columnCount(Row));
 }
 
 test "column kinds: integers and DECIMAL, bytes by the binary character set" {
