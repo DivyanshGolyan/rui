@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Sweep closed PR captures and retired entries from the screens branch."""
+"""Sweep closed PR captures (merged ones after two weeks) and retired entries from the screens branch."""
 import argparse
+import datetime
 import json
 import os
 import re
@@ -20,13 +21,25 @@ def tip():
     return remote.split()[0] if remote else None
 
 
-def pr_state(pr):
+MERGED_KEEP = datetime.timedelta(days=14)
+
+
+def sweep_state(pr, now):
+    """'closed' when the PR's captures may go: an open PR keeps them, and so does a merged one for
+    MERGED_KEEP, so its screens comment still shows images when someone reads the merged PR."""
+    state = pr['state']
+    if state not in ('open', 'closed'):
+        raise ValueError(f'unexpected state for PR #{pr.get("number")}: {state}')
+    merged = pr.get('merged_at')
+    if state == 'closed' and merged and now - datetime.datetime.fromisoformat(merged) < MERGED_KEEP:
+        return 'open'
+    return state
+
+
+def pr_state(pr, now=None):
     repository = os.environ['GITHUB_REPOSITORY']
     result = subprocess.check_output(['gh', 'api', f'repos/{repository}/pulls/{pr}'], text=True)
-    state = json.loads(result)['state']
-    if state not in ('open', 'closed'):
-        raise ValueError(f'unexpected state for PR #{pr}: {state}')
-    return state
+    return sweep_state(json.loads(result), now or datetime.datetime.now(datetime.timezone.utc))
 
 
 def removable(sha, state_for_pr):
