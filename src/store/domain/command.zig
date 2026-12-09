@@ -835,7 +835,7 @@ fn childEndingKey(buffer: *[idempotency_key.max_bytes]u8, turn_id: u64) []const 
 
 const owed_ending_facts = rsql.Read(.{
     .sql = "SELECT child.session_ref,child.workspace_key,child.next_position,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
-        action_domain.ending_stop_sql ++ " FROM session_forward e JOIN turn t ON t.turn_id=e.source_id " ++
+        action_domain.ending_stop_sql ++ " FROM session_link e JOIN turn t ON t.turn_id=e.source_id " ++
         "JOIN session child ON child.session_ref=t.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++ "WHERE e.source_id=?1 AND e.message_delivered=0 AND " ++ session_link.forwardPresent("e"),
     .Args = struct { turn_id: u64 },
     .Row = struct {
@@ -856,7 +856,7 @@ const owed_ending_facts = rsql.Read(.{
 });
 
 const settle_owed_ending = rsql.Write(.{
-    .sql = "UPDATE session_forward SET message_delivered=1 WHERE source_id=?1 AND message_delivered=0",
+    .sql = "UPDATE session_link SET message_delivered=1 WHERE source_id=?1 AND message_delivered=0",
     .Args = struct { turn_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -1535,7 +1535,7 @@ const stop_target = rsql.Read(.{
         "(SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=1) AS in_flight," ++
         turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
-        "(SELECT cause_ref FROM session_stop_owed WHERE child_ref=?1 AND settled=0) AS owed_cause,(SELECT cause_position FROM session_stop_owed WHERE child_ref=?1 AND settled=0) AS owed_position " ++
+        "(SELECT target_ref FROM session_link WHERE child_ref=?1 AND settled=0) AS owed_cause,(SELECT cause_position FROM session_link WHERE child_ref=?1 AND settled=0) AS owed_position " ++
         "FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -1577,7 +1577,7 @@ const cancellable_actions = rsql.Read(.{
 });
 
 const settle_owed_stop = rsql.Write(.{
-    .sql = "UPDATE session_stop_owed SET settled=1 WHERE child_ref=?1 AND settled=0",
+    .sql = "UPDATE session_link SET settled=1 WHERE child_ref=?1 AND settled=0",
     .Args = struct { session: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -1776,7 +1776,7 @@ pub const StopSession = struct {
             if (t.archive_endings.count != 0) r.writeCount(suppress_archive_endings, .{ .parent = &head.ref }, t.archive_endings.count);
         }
         if (found.owed_cause != null) r.write(settle_owed_stop, .{ .session = &head.ref });
-        turn_domain.queueOwedStops(r, &head.ref, stop_position, found.unowed_children);
+        try turn_domain.queueOwedStops(r, &head.ref, stop_position, found.unowed_children);
         t.trace = r.faults().control_trace;
         t.reply = .{ .accepted = .{ .replayed = false, .selection = selection, .completion = .completed, .interrupted_operation_id = null } };
         if (t.turn) |open| {
@@ -1851,14 +1851,14 @@ const unattempted_stop_content: content_domain.Import = blk: {
 };
 
 const archive_ending_count = rsql.Read(.{
-    .sql = "SELECT count(*) AS count FROM session_forward ending WHERE ending.target_ref=?1 AND ending.message_delivered=0 AND ending.suppress_message=0",
+    .sql = "SELECT count(*) AS count FROM session_link ending WHERE ending.target_ref=?1 AND ending.message_delivered=0 AND ending.suppress_message=0",
     .Args = struct { parent: []const u8 },
     .Row = struct { count: u64 },
     .cardinality = .one,
 });
 
 const suppress_archive_endings = rsql.Write(.{
-    .sql = "UPDATE session_forward SET suppress_message=1 WHERE message_delivered=0 AND suppress_message=0 AND target_ref=?1",
+    .sql = "UPDATE session_link SET suppress_message=1 WHERE message_delivered=0 AND suppress_message=0 AND target_ref=?1",
     .Args = struct { parent: []const u8 },
     .expect = .{ .counted = .{ .otherwise = error.StopSelectionChanged } },
 });
@@ -2321,7 +2321,7 @@ pub const InterruptModel = struct {
 
 const decision_action = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_code IS NULL OR a.background_position IS NOT NULL) AS turn_open,t.turn_id," ++
-        "EXISTS(SELECT 1 FROM session_forward f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=a.action_id AND f.position IS NOT NULL) AS forwarded " ++
+        "EXISTS(SELECT 1 FROM session_link f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=a.action_id AND f.position IS NOT NULL) AS forwarded " ++
         "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
     .Args = struct { action_id: u64, target: []const u8 },

@@ -72,6 +72,8 @@ pub const Column = struct {
     read_by: ReadBy = .recipient,
     engines: Engines = .all,
     sqlite_added: bool = false,
+    /// One of the stamp columns ADD COLUMN gave every table at the stamp step (stamp_columns).
+    stamp: bool = false,
     holds: enum { bytes, value } = .bytes,
 };
 
@@ -156,7 +158,7 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "admission_id", .table = "admission" },
     .{ .column = "tool_record_id", .table = "tool_record" },
     .{ .column = "tool_set_id", .table = "tool_set" },
-    .{ .column = "forward_id", .table = "session_forward" },
+    .{ .column = "link_id", .table = "session_link" },
 };
 /// The store table's one row: the Store's format and identity, the MySQL owner fence, the highest identity issued per
 /// identity column, the model catalog source, the Host's tool set and SQLite's search checkpoint.
@@ -185,7 +187,38 @@ const store_columns = blk: {
     };
 };
 
+/// The two columns every table carries (Drift's database rules: an indexed created_at and updated_at on every table):
+/// the Host's second when rsql inserted the row and when it last wrote it. NULL marks a row written before Rui stamped them.
+pub const stamp_columns = [_][]const u8{ "created_at", "updated_at" };
+
 pub const tables = blk: {
+    @setEvalBranchQuota(20_000);
+    var stamped = written_tables;
+    for (&stamped) |*table| {
+        const engines: Engines = if (streamsPayload(table.*)) .mysql else .all;
+        for (stamp_columns) |name| {
+            if (!hasColumn(table.*, name)) table.columns = table.columns ++ .{Column{ .name = name, .type = .int, .nullable = true, .stamp = true, .engines = engines }};
+        }
+    }
+    break :blk stamped;
+};
+
+fn hasColumn(comptime table: Table, comptime name: []const u8) bool {
+    for (table.columns) |column| if (std.mem.eql(u8, column.name, name)) return true;
+    return false;
+}
+
+/// SQLite writes an unbounded payload as a zeroblob its writer then fills in place. That holds only while no column after
+/// it stores bytes in the row: a stamp would make SQLite build the whole blob in memory. Such a table keeps its stamps on
+/// MySQL, where the payload lives in content_chunk.
+fn streamsPayload(comptime table: Table) bool {
+    for (table.columns) |column| {
+        if (column.engines == .sqlite and column.type == .bytes and column.type.bytes == null) return true;
+    }
+    return false;
+}
+
+const written_tables = blk: {
     @setEvalBranchQuota(200_000);
     break :blk [_]Table{
         .{
@@ -564,40 +597,34 @@ pub const tables = blk: {
                 r.of("(outcome_code IS NULL)=(outcome_at IS NULL)", .{}),
             },
         },
+        // A link from a child Session to its parent (#2369 P6, was session_link and session_link). Kinds 1 and 2
+        // forward an approval or an ending to the parent, delivered at `position`; kind 3 is a stop the child owes because
+        // its parent stopped at `cause_position`, open until `settled`.
         .{
-            .name = "session_stop_owed",
+            .name = "session_link",
             .columns = &.{
-                .{ .name = "child_ref", .type = .{ .text = null } },
-                .{ .name = "cause_ref", .type = .{ .text = null } },
-                .{ .name = "cause_position", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "settled", .type = .int, .range = .{ .min = 0, .max = 1 } },
-            },
-            .primary_key = &.{ "child_ref", "cause_ref", "cause_position" },
-            .foreign_keys = &.{
-                references("child_ref", "session", session_reference),
-                references("cause_ref", "session", session_reference),
-            },
-            .without_rowid = true,
-        },
-        .{
-            .name = "session_forward",
-            .columns = &.{
-                .{ .name = "forward_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "link_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "target_ref", .type = .{ .text = null } },
                 .{ .name = "child_ref", .type = .{ .text = null } },
-                .{ .name = "kind", .type = .int, .range = .{ .min = 1, .max = 2 } },
-                .{ .name = "source_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "kind", .type = .int, .range = .{ .min = 1, .max = 3 } },
+                .{ .name = "source_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "ordinal", .type = .int, .range = .{ .min = 0, .max = 0 } },
                 .{ .name = "delivered_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "message_delivered", .type = .flag, .nullable = true },
                 .{ .name = "suppress_message", .type = .flag, .default = "0" },
+                .{ .name = "cause_position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "settled", .type = .flag, .nullable = true },
             },
-            .primary_key = &.{"forward_id"},
+            .primary_key = &.{"link_id"},
             .uniques = &.{&.{ "target_ref", "kind", "source_id" }},
             .checks = &.{
                 r.of("(position IS NULL)=(delivered_at IS NULL)", .{}),
                 r.of("target_ref<>child_ref", .{}),
+                r.of("(kind=3)=(source_id IS NULL)", .{}),
+                r.of("(kind=3)=(cause_position IS NOT NULL)", .{}),
+                r.of("(kind=3)=(settled IS NOT NULL)", .{}),
+                r.of("kind<3 OR (position IS NULL AND message_delivered IS NULL AND suppress_message=0)", .{}),
             },
             .foreign_keys = &.{
                 references("target_ref", "session", session_reference),
@@ -922,14 +949,23 @@ pub const tables = blk: {
     };
 };
 
-pub const indexes = [_]Index{
+pub const indexes = written_indexes ++ blk: {
+    @setEvalBranchQuota(20_000);
+    var stamps: [tables.len * stamp_columns.len]Index = undefined;
+    for (tables, 0..) |table, at| {
+        for (stamp_columns, 0..) |name, offset| stamps[at * stamp_columns.len + offset] = .{ .name = table.name ++ "_" ++ name, .table = table.name, .columns = &.{name} };
+    }
+    break :blk stamps;
+};
+
+const written_indexes = [_]Index{
     .{ .name = "conversation_entry_activity_user", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "source_kind", "session_position" } },
     .{ .name = "conversation_entry_activity_assistant", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "session_position" } },
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
     .{ .name = "action_operation_app_due", .table = "action_operation", .columns = &.{ "app_wait_until", "action_id" } },
     .{ .name = "content_part_by_part", .table = "content_part", .columns = &.{"part_content_id"} },
     .{ .name = "session_obligation_parent", .table = "session", .columns = &.{ "parent_ref", "obligation_since", "session_ref" }, .where = "obligation_since IS NOT NULL" },
-    .{ .name = "session_forward_owed_message", .table = "session_forward", .columns = &.{ "target_ref", "message_delivered" } },
+    .{ .name = "session_link_owed_message", .table = "session_link", .columns = &.{ "target_ref", "message_delivered" } },
     .{ .name = "session_workspace_list", .table = "session", .columns = &.{ "workspace_digest", "created_seq" } },
     .{ .name = "session_creator", .table = "session", .columns = &.{ "creator_ref", "session_ref" } },
     .{ .name = "session_tab", .table = "session", .columns = &.{ "archive_seq", "created_seq" } },
@@ -953,10 +989,10 @@ pub const indexes = [_]Index{
     .{ .name = "command_stop_position", .table = "command", .columns = &.{ "session_ref", "stop_position" } },
     .{ .name = "command_stop_turn", .table = "command", .columns = &.{"selected_turn_id"} },
     .{ .name = "session_parent", .table = "session", .columns = &.{"parent_ref"}, .where = "parent_ref IS NOT NULL" },
-    .{ .name = "session_stop_open", .table = "session_stop_owed", .columns = &.{ "settled", "child_ref" } },
-    .{ .name = "session_forward_message", .table = "session_forward", .columns = &.{ "message_delivered", "source_id" } },
-    .{ .name = "session_forward_open", .table = "session_forward", .columns = &.{"forward_id"}, .where = "position IS NULL" },
-    .{ .name = "session_forward_feed", .table = "session_forward", .columns = &.{ "target_ref", "position" } },
+    .{ .name = "session_link_owed", .table = "session_link", .columns = &.{ "settled", "child_ref" } },
+    .{ .name = "session_link_message", .table = "session_link", .columns = &.{ "message_delivered", "source_id" } },
+    .{ .name = "session_link_open", .table = "session_link", .columns = &.{"link_id"}, .where = "position IS NULL AND kind<3" },
+    .{ .name = "session_link_feed", .table = "session_link", .columns = &.{ "target_ref", "position" } },
     .{ .name = "action_operation_session_order", .table = "action_operation", .columns = &.{ "session_ref", "action_id" } },
     .{ .name = "action_operation_sender_handle", .table = "action_operation", .columns = &.{"sender_handle"}, .unique = true, .where = "sender_handle IS NOT NULL" },
     .{ .name = "action_operation_acceptance", .table = "action_operation", .columns = &.{ "session_ref", "acceptance_position" } },

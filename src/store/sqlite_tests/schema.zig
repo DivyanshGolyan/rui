@@ -235,6 +235,15 @@ test "a new Store draws its own Store id, keeps it, and is refused without it" {
     }
 }
 
+/// The CREATE INDEX statements a rebuilt content table needs back, since DROP TABLE drops them.
+const content_indexes = blk: {
+    var text: []const u8 = "";
+    for (store_schema.objects(.sqlite)) |object| {
+        if (object.kind == .index and std.mem.indexOf(u8, object.sql, " ON content(") != null) text = text ++ "; " ++ object.sql;
+    }
+    break :blk text;
+};
+
 test "an existing Store is admitted by structure: another layout of the same table opens, another column type does not" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -265,7 +274,7 @@ test "an existing Store is admitted by structure: another layout of the same tab
             defer _ = c.sqlite3_close(raw);
             try sqlite.exec(raw.?, "PRAGMA foreign_keys=OFF");
             try sqlite.exec(raw.?, "BEGIN; CREATE TEMP TABLE kept AS SELECT * FROM content; DROP TABLE content; " ++
-                create ++ "; INSERT INTO content SELECT * FROM kept; DROP TABLE kept; COMMIT");
+                create ++ content_indexes ++ "; INSERT INTO content SELECT * FROM kept; DROP TABLE kept; COMMIT");
         }
     };
     try Rebuild.run(database, relaid);
@@ -308,7 +317,7 @@ test "existing Store rejects a table rebuilt without one of its CHECKs, and stay
             defer _ = c.sqlite3_close(raw);
             try sqlite.exec(raw.?, "PRAGMA foreign_keys=OFF");
             try sqlite.exec(raw.?, "BEGIN; CREATE TEMP TABLE kept AS SELECT * FROM content; DROP TABLE content; " ++
-                create ++ "; INSERT INTO content SELECT * FROM kept; DROP TABLE kept; COMMIT");
+                create ++ content_indexes ++ "; INSERT INTO content SELECT * FROM kept; DROP TABLE kept; COMMIT");
         }
     };
     try Rebuild.run(database, original);

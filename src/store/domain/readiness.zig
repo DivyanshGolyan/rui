@@ -218,7 +218,7 @@ const retrying_attempt = rsql.Read(.{
 
 /// Sessions owed a stop by a parent and not yet stopped: their work ended in a commit that touched only the parent.
 const owed_children = rsql.Read(.{
-    .sql = "SELECT child_ref FROM session_stop_owed WHERE settled=0",
+    .sql = "SELECT child_ref FROM session_link WHERE settled=0",
     .Args = struct {},
     .Row = struct { child_ref: Bounded(session_id.bytes) },
     .cardinality = .each,

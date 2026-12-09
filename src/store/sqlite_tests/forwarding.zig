@@ -182,7 +182,7 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
         try std.testing.expectEqual(page.items[0].ordinal, found.items[0].ordinal);
         try expectDenseSessionPositions(&storage, session.slice());
     }
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE kind=2 AND position IS NOT NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_link WHERE kind=2 AND position IS NOT NULL", .{}));
 }
 
 test "K4 forwarded approval hydration steps exclude prior forward history" {
@@ -214,8 +214,8 @@ test "K4 forwarded approval hydration steps exclude prior forward history" {
                 "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,approval_position) " ++
                 "SELECT value+1000000,value+1000000,0,session_ref,tool_kind,permission_revision,0,?3+3*(value-1)+2 FROM action_operation CROSS JOIN sequence WHERE parent_operation_id=?2 AND call_ordinal=0", .{ history, model.operation_id, child_start });
             try store_testing.sqlite_only.exec(&storage, sequence ++
-                "INSERT INTO session_forward(forward_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) SELECT value,?2,?3,1,value+1000000,?4+value-1,0,1 FROM sequence", .{ history, parent.slice(), child.slice(), start });
-            try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_forward(forward_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) SELECT ?1+call_ordinal+1,?2,session_ref,1,action_id,?3+?1+call_ordinal,0,1 FROM action_operation WHERE parent_operation_id=?4", .{ history, parent.slice(), start, model.operation_id });
+                "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) SELECT value,?2,?3,1,value+1000000,?4+value-1,0,1 FROM sequence", .{ history, parent.slice(), child.slice(), start });
+            try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) SELECT ?1+call_ordinal+1,?2,session_ref,1,action_id,?3+?1+call_ordinal,0,1 FROM action_operation WHERE parent_operation_id=?4", .{ history, parent.slice(), start, model.operation_id });
             try store_testing.sqlite_only.exec(&storage, "UPDATE session SET next_position=next_position+?1+2 WHERE session_ref=?2", .{ history, parent.slice() });
             try store_testing.sqlite_only.exec(&storage, "UPDATE session SET next_position=next_position+3*?1 WHERE session_ref=?2", .{ history, child.slice() });
             var verify: protocol.ActivityPage = .{ .session = parent, .kinds = .initOne(.approval_requested) };
@@ -268,7 +268,7 @@ test "K4 malformed delivered approval forwards damage their Session on page curs
         const action = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE session_ref=?1", .{child.slice()});
         try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND authorized=1 AND approval_position IS NULL", .{action}));
         const position = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{parent.slice()});
-        try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_forward(forward_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) VALUES(1,?1,?2,1,?3,?4,0,1)", .{ parent.slice(), child.slice(), action, position });
+        try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) VALUES(1,?1,?2,1,?3,?4,0,1)", .{ parent.slice(), child.slice(), action, position });
         try store_testing.sqlite_only.exec(&storage, "UPDATE session SET next_position=next_position+1 WHERE session_ref=?1", .{parent.slice()});
         const result: anyerror!void = switch (route) {
             0 => if (store_core.activityPageForTesting(&storage, .{ .session = parent, .kinds = .initOne(.approval_requested) })) |_| {} else |err| err,

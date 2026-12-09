@@ -219,7 +219,7 @@ pub fn expectDenseSessionPositions(storage: *Store, session: []const u8) !void {
         "settled(position) AS (SELECT acceptance_position FROM action_operation WHERE session_ref=?1 AND acceptance_position IS NOT NULL " ++
         "UNION ALL SELECT outcome_position FROM turn WHERE session_ref=?1 AND outcome_position IS NOT NULL " ++
         "UNION ALL SELECT stop_position FROM command WHERE session_ref=?1 " ++
-        "UNION ALL SELECT position FROM session_forward WHERE target_ref=?1 AND position IS NOT NULL), " ++
+        "UNION ALL SELECT position FROM session_link WHERE target_ref=?1 AND position IS NOT NULL), " ++
         "claimed(position) AS (SELECT position FROM messages UNION ALL SELECT position FROM model UNION ALL SELECT position FROM settled) " ++
         "SELECT count(*),count(DISTINCT position),coalesce(min(position),1),coalesce(max(position),0)," ++
         "(SELECT next_position FROM session WHERE session_ref=?1) FROM claimed");
@@ -371,15 +371,17 @@ pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
             for (table.primary_key, 0..) |column, position| text = text ++ (if (position == 0) "" else ",") ++ column;
             break :blk text;
         };
-        // Each Store draws its own id and search generation, and its search checkpoint follows its own publications.
-        const selected = comptime if (std.mem.eql(u8, table.name, "store")) blk: {
+        // Each Store draws its own id and search generation, its search checkpoint follows its own publications, and
+        // the stamp columns hold the second each write ran.
+        const selected = comptime blk: {
+            const store = std.mem.eql(u8, table.name, "store");
             var names: []const u8 = "";
             for (table.columns) |column| {
-                if (std.mem.eql(u8, column.name, "store_id") or std.mem.startsWith(u8, column.name, "corpus_")) continue;
+                if (column.stamp or store and (std.mem.eql(u8, column.name, "store_id") or std.mem.startsWith(u8, column.name, "corpus_"))) continue;
                 names = names ++ (if (names.len == 0) "" else ",") ++ column.name;
             }
             break :blk names;
-        } else "*";
+        };
         const statement = try sqlite.prepare(database, "SELECT " ++ selected ++ " FROM " ++ table.name ++ " ORDER BY " ++ order);
         defer _ = c.sqlite3_finalize(statement);
         try out.print("{s}\n", .{table.name});
