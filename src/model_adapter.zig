@@ -23,6 +23,12 @@ const store = @import("store.zig");
 const stderr = @import("stderr.zig");
 const tools = @import("tools.zig");
 
+/// What a Host-written summary asks for when the Session has no compaction instructions of its own.
+const builtin_summary_instructions = "This conversation is about to be compacted: your summary will replace everything before it. " ++
+    "Write the summary you would need to continue the work without the history: the user's goals and constraints, " ++
+    "decisions made and why, the current state (files changed, commands run and their results), what is unfinished, " ++
+    "and the next step. Keep exact names, paths, numbers and error messages. Leave out what no longer matters.";
+
 const ScratchBudget = provider.ScratchBudget;
 const PreparedRequest = provider.PreparedRequest;
 pub const HistoryMemos = history_memo.Table;
@@ -1207,12 +1213,10 @@ pub const Preparation = struct {
     fn compactionItem(self: *Preparation) Next {
         self.state.stage = .tools;
         if (self.settings.operation != .compaction) return .pending;
-        // A Session with compaction instructions asks the model for the summary the Host keeps (#1650).
-        if (self.settings.compaction_instructions) |instructions| {
-            self.handles[0] = .{ .content = instructions };
-            return self.loadItemHeader(.summary_request, 0b1);
-        }
-        return self.loadItemHeader(.compaction_trigger, 0);
+        if (!self.settings.hostCompacts()) return self.loadItemHeader(.compaction_trigger, 0);
+        // The Host asks the model for the summary it keeps (#1650), with the Session's instructions or its own.
+        self.handles[0] = if (self.settings.compaction_instructions) |instructions| .{ .content = instructions } else .{ .text = builtin_summary_instructions };
+        return self.loadItemHeader(.summary_request, 0b1);
     }
 
     fn toolItem(self: *Preparation) !Next {
@@ -3913,6 +3917,37 @@ test "a Session with compaction instructions asks for a summary in place of the 
     try std.testing.expect(std.mem.indexOf(u8, request.bytes, ",\"tool_choice\":\"none\"") != null);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "compaction_trigger"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "context_management"));
+}
+
+test "an open-responses Session with no compaction instructions asks for a summary with the built-in ones and keeps its tools" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("builtin-summary-config");
+    try store.testing.exec(&setup.storage, "UPDATE session_revision SET codec=?1 WHERE session_ref=?2", .{ "open-responses/1", session.slice() });
+    try setup.submit("builtin-summary-first", "builtin-summary-first-key", session.slice(), "first host input");
+    var first = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const original = try first.permit.consume();
+    try setup.storage.settleModelAttemptFailure(original, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+    var compact = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const binding = try compact.permit.consume();
+    var memo_entries: [1]history_memo.Table.Entry = @splat(.{});
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
+    defer memos.deinit(std.testing.io);
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: ?named_scratch.Owner = null;
+    var prep: Preparation = undefined;
+    prep.page.open(binding);
+    try prep.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), &memos, .{}, &retained);
+    defer if (prep.state.active) prep.cancel();
+    const request = try drainPreparation(&prep, &setup.storage, 1, 1, 16384);
+    defer std.testing.allocator.free(request.bytes);
+    try std.testing.expect(prep.settings.operation == .compaction and prep.settings.compaction_instructions == null);
+    try std.testing.expectEqual(store.ModelOperationKind.assistant_response, prep.settings.decodedAs());
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, builtin_summary_instructions) != null);
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, "\"name\":\"bash\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "tool_choice"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "compaction_trigger"));
 }
 
 test "a compaction's floor drops whole exchanges and every request on its base respects it" {

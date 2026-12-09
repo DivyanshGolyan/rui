@@ -1629,102 +1629,36 @@ const Settlement = struct {
         var metadata = try OutputMetadataReader.init(s.io, s.output.metadata);
         metadata.offset = progress.offset;
         metadata.length = metadata_end;
-        var item_bag: ?u64 = null;
-        var text: ?u64 = null;
-        var text_record: ?OutputMetadataRecord = null;
-        var text_length = progress.text_length;
-        var part_count = progress.part_count;
-        var part: ?struct { record: OutputMetadataRecord, start: u64, text: ?u64 } = null;
-        var action: ?OutputMetadataRecord = null;
-        var pattern: ?u64 = null;
-        var target_count: u64 = 0;
+        var shape: ItemShape = .{ .item = item, .text_length = progress.text_length, .part_count = progress.part_count };
         while (true) {
             if (cut) |at| if (metadata.offset == at) {
-                std.debug.assert(part == null and item_bag == null and text == null and action == null);
-                progress.* = .{ .offset = at, .part_count = part_count, .text_length = text_length };
+                std.debug.assert(shape.idle());
+                progress.* = .{ .offset = at, .part_count = shape.part_count, .text_length = shape.text_length };
                 return null;
             };
             const record = try metadata.next() orelse break;
             if (record.tag == .item) break;
-            if (record.ordinal != item.ordinal or record.kind != item.kind) return error.CorruptOutputMetadata;
-            switch (record.tag) {
-                .part => {
-                    if (part != null or item_bag != null) return error.CorruptOutputMetadata;
-                    const own_text = switch (record.part_kind) {
-                        .opaque_block => null,
-                        .output_text, .refusal => own: {
-                            if (item.kind != .message) return error.CorruptOutputMetadata;
-                            text_length = try std.math.add(u64, text_length, record.decoded_length);
-                            break :own null;
-                        },
-                        .summary_text, .reasoning_text => if (item.kind != .reasoning)
-                            return error.CorruptOutputMetadata
-                        else
-                            try s.importDecoded(a, batch, record),
-                    };
-                    part = .{ .record = record, .start = metadata.offset, .text = own_text };
-                },
-                .extras => switch (record.scope) {
-                    .part => {
-                        const pending = part orelse return error.CorruptOutputMetadata;
-                        const bag = try s.importBag(a, batch, record, pending.start, metadata.offset);
-                        a.write(insert_part, .{
-                            .operation_id = s.binding.operation_id,
-                            .item_ordinal = item.ordinal,
-                            .part_ordinal = part_count,
-                            .part_array = @backingInt(pending.record.part_array),
-                            .part_kind = @backingInt(pending.record.part_kind),
-                            .text_length = switch (pending.record.part_kind) {
-                                .output_text, .refusal => pending.record.decoded_length,
-                                .opaque_block, .summary_text, .reasoning_text => null,
-                            },
-                            .text_content_id = pending.text,
-                            .extras_content_id = bag,
-                        });
-                        part_count += 1;
-                        part = null;
-                    },
-                    .item => {
-                        if (part != null or item_bag != null) return error.CorruptOutputMetadata;
-                        item_bag = try s.importBag(a, batch, record, metadata_start, metadata.offset);
-                    },
-                },
-                .text => {
-                    if (item_bag == null or text != null or record.decoded_length != text_length) return error.CorruptOutputMetadata;
-                    text = try s.importMessageText(a, batch, record, metadata_start, metadata.offset);
-                    text_record = record;
-                },
-                .action => {
-                    if (item.kind != .web_search_call or action != null) return error.CorruptOutputMetadata;
-                    action = record;
-                },
-                .target => {
-                    if (action == null or pattern != null or target_count == codec_abi.max_hosted_targets) return error.CorruptOutputMetadata;
-                    _ = try s.importDecoded(a, batch, record);
-                    target_count += 1;
-                },
-                .pattern => {
-                    if (action == null or pattern != null) return error.CorruptOutputMetadata;
-                    pattern = try s.importDecoded(a, batch, record);
-                },
-                .member, .name, .call_id, .arguments => {},
-                .usage => return error.CorruptOutputMetadata,
-                .item => unreachable,
-            }
+            const import = try shape.accept(record, metadata.offset);
+            const id = switch (import) {
+                .none => continue,
+                .part_text, .target, .pattern => try s.importDecoded(a, batch, record),
+                .part_bag => try s.importBag(a, batch, record, shape.part.?.start, metadata.offset),
+                .item_bag => try s.importBag(a, batch, record, metadata_start, metadata.offset),
+                .message_text => try s.importMessageText(a, batch, record, metadata_start, metadata.offset),
+            };
+            const part = shape.took(import, id) orelse continue;
+            a.write(insert_part, .{
+                .operation_id = s.binding.operation_id,
+                .item_ordinal = item.ordinal,
+                .part_ordinal = part.ordinal,
+                .part_array = @backingInt(part.record.part_array),
+                .part_kind = @backingInt(part.record.part_kind),
+                .text_length = part.textLength(),
+                .text_content_id = part.text,
+                .extras_content_id = part.extras,
+            });
         }
-        if (part != null or (text != null) != (item.kind == .message) or
-            (action != null) != (item.kind == .web_search_call)) return error.CorruptOutputMetadata;
-        return .{
-            .bag = item_bag orelse return error.CorruptOutputMetadata,
-            .part_count = part_count,
-            .text = text,
-            .text_length = if (text_record) |record| record.decoded_length else 0,
-            .text_digest = if (text_record) |record| record.content_digest else @splat(0),
-            .hosted_action = if (action) |call| @backingInt(call.action) else null,
-            .pattern = pattern,
-            .target_count = target_count,
-            .call_failed = if (action) |call| call.call_failed else false,
-        };
+        return try shape.finish();
     }
 
     fn importMessageText(s: *Settlement, a: anytype, batch: *Batch, text: OutputMetadataRecord, start: u64, end: u64) !u64 {
@@ -1853,6 +1787,266 @@ const Settlement = struct {
 };
 
 const ImportedNeutral = struct { bag: u64, part_count: u64, text: ?u64, text_length: u64, text_digest: [32]u8, hosted_action: ?u64, pattern: ?u64, target_count: u64, call_failed: bool };
+
+/// Which metadata records may follow one another inside an output item, and which content each imports.
+/// It decides and remembers; the settlement streams the content it names and hands the row id back to `took`.
+const ItemShape = struct {
+    item: OutputMetadataRecord,
+    text_length: u64,
+    part_count: u64,
+    part: ?Part = null,
+    bag: ?u64 = null,
+    text: ?u64 = null,
+    text_record: ?OutputMetadataRecord = null,
+    action: ?OutputMetadataRecord = null,
+    pattern: ?u64 = null,
+    target_count: u64 = 0,
+
+    /// A part opened by its record and closed by its extras bag, which writes its row.
+    const Part = struct {
+        ordinal: u64,
+        record: OutputMetadataRecord,
+        start: u64,
+        text: ?u64 = null,
+        extras: u64 = 0,
+
+        /// Output and refusal text count toward the message's text; other parts carry none of it.
+        fn textLength(self: Part) ?u64 {
+            return switch (self.record.part_kind) {
+                .output_text, .refusal => self.record.decoded_length,
+                .opaque_block, .summary_text, .reasoning_text => null,
+            };
+        }
+    };
+
+    /// The content a record asks the settlement to import before `took` records its row id.
+    const Import = enum { none, part_text, part_bag, item_bag, message_text, target, pattern };
+
+    /// Whether the item can pause here: no part, bag, text or action half read.
+    fn idle(self: ItemShape) bool {
+        return self.part == null and self.bag == null and self.text == null and self.action == null;
+    }
+
+    /// Checks that `record` may come next in the item and names what it imports. `offset` is where the
+    /// metadata reader stands after the record.
+    fn accept(self: *ItemShape, record: OutputMetadataRecord, offset: u64) error{ CorruptOutputMetadata, Overflow }!Import {
+        if (record.ordinal != self.item.ordinal or record.kind != self.item.kind) return error.CorruptOutputMetadata;
+        switch (record.tag) {
+            .part => {
+                if (self.part != null or self.bag != null) return error.CorruptOutputMetadata;
+                self.part = .{ .ordinal = self.part_count, .record = record, .start = offset };
+                switch (record.part_kind) {
+                    .opaque_block => return .none,
+                    .output_text, .refusal => {
+                        if (self.item.kind != .message) return error.CorruptOutputMetadata;
+                        self.text_length = try std.math.add(u64, self.text_length, record.decoded_length);
+                        return .none;
+                    },
+                    .summary_text, .reasoning_text => return if (self.item.kind != .reasoning) error.CorruptOutputMetadata else .part_text,
+                }
+            },
+            .extras => switch (record.scope) {
+                .part => return if (self.part == null) error.CorruptOutputMetadata else .part_bag,
+                .item => return if (self.part != null or self.bag != null) error.CorruptOutputMetadata else .item_bag,
+            },
+            .text => {
+                if (self.bag == null or self.text != null or record.decoded_length != self.text_length) return error.CorruptOutputMetadata;
+                self.text_record = record;
+                return .message_text;
+            },
+            .action => {
+                if (self.item.kind != .web_search_call or self.action != null) return error.CorruptOutputMetadata;
+                self.action = record;
+                return .none;
+            },
+            .target => {
+                if (self.action == null or self.pattern != null or self.target_count == codec_abi.max_hosted_targets) return error.CorruptOutputMetadata;
+                self.target_count += 1;
+                return .target;
+            },
+            .pattern => return if (self.action == null or self.pattern != null) error.CorruptOutputMetadata else .pattern,
+            .member, .name, .call_id, .arguments => return .none,
+            .usage => return error.CorruptOutputMetadata,
+            .item => unreachable,
+        }
+    }
+
+    /// Records the row id an import made. A closed part comes back for its row to be written.
+    fn took(self: *ItemShape, import: Import, id: u64) ?Part {
+        switch (import) {
+            .none, .target => {},
+            .part_text => self.part.?.text = id,
+            .item_bag => self.bag = id,
+            .message_text => self.text = id,
+            .pattern => self.pattern = id,
+            .part_bag => {
+                var closed = self.part.?;
+                closed.extras = id;
+                self.part = null;
+                self.part_count += 1;
+                return closed;
+            },
+        }
+        return null;
+    }
+
+    /// The item read whole: a message has its text, a web search its action, and every item its bag.
+    fn finish(self: ItemShape) error{CorruptOutputMetadata}!ImportedNeutral {
+        if (self.part != null or (self.text != null) != (self.item.kind == .message) or
+            (self.action != null) != (self.item.kind == .web_search_call)) return error.CorruptOutputMetadata;
+        return .{
+            .bag = self.bag orelse return error.CorruptOutputMetadata,
+            .part_count = self.part_count,
+            .text = self.text,
+            .text_length = if (self.text_record) |record| record.decoded_length else 0,
+            .text_digest = if (self.text_record) |record| record.content_digest else @splat(0),
+            .hosted_action = if (self.action) |call| @backingInt(call.action) else null,
+            .pattern = self.pattern,
+            .target_count = self.target_count,
+            .call_failed = if (self.action) |call| call.call_failed else false,
+        };
+    }
+};
+
+test "a web search takes at most the hosted target cap" {
+    var shape: ItemShape = .{ .item = .{ .tag = .item, .kind = .web_search_call, .start = 0, .length = 0 }, .text_length = 0, .part_count = 0 };
+    const target: OutputMetadataRecord = .{ .tag = .target, .kind = .web_search_call, .start = 0, .length = 0 };
+    try std.testing.expectEqual(ItemShape.Import.none, try shape.accept(.{ .tag = .action, .kind = .web_search_call, .start = 0, .length = 0 }, 0));
+    for (0..codec_abi.max_hosted_targets) |_| try std.testing.expectEqual(ItemShape.Import.target, try shape.accept(target, 0));
+    try std.testing.expectError(error.CorruptOutputMetadata, shape.accept(target, 0));
+}
+
+test "an output item's records arrive in its shape: parts close with their bags, then the item bag, then a message's text" {
+    const R = OutputMetadataRecord;
+    const Step = struct { record: R, import: ?ItemShape.Import };
+    const Case = struct { kind: output_format.OutputItemKind, steps: []const Step, finished: bool, text_length: u64 = 0, part_count: u64 = 0 };
+    const part = struct {
+        fn of(kind: output_format.OutputItemKind, part_kind: output_format.PartKind, length: u64) R {
+            return .{ .tag = .part, .kind = kind, .start = 0, .length = 0, .part_kind = part_kind, .decoded_length = length };
+        }
+        fn tagged(kind: output_format.OutputItemKind, tag: output_format.OutputRecordTag) R {
+            return .{ .tag = tag, .kind = kind, .start = 0, .length = 0 };
+        }
+        fn bag(kind: output_format.OutputItemKind, scope: output_format.BagScope) R {
+            return .{ .tag = .extras, .kind = kind, .start = 0, .length = 0, .scope = scope };
+        }
+        fn text(length: u64) R {
+            return .{ .tag = .text, .kind = .message, .start = 0, .length = 0, .decoded_length = length };
+        }
+    };
+    const cases = [_]Case{
+        // A message: an output part counts its text, its bag closes it, the item bag, then text of the counted length.
+        .{ .kind = .message, .finished = true, .steps = &.{
+            .{ .record = part.of(.message, .output_text, 3), .import = .none },
+            .{ .record = part.bag(.message, .part), .import = .part_bag },
+            .{ .record = part.bag(.message, .item), .import = .item_bag },
+            .{ .record = part.text(3), .import = .message_text },
+        } },
+        .{ .kind = .message, .finished = false, .steps = &.{.{ .record = part.bag(.message, .item), .import = .item_bag }} },
+        .{ .kind = .message, .finished = false, .steps = &.{
+            .{ .record = part.of(.message, .refusal, 3), .import = .none },
+            .{ .record = part.bag(.message, .part), .import = .part_bag },
+            .{ .record = part.bag(.message, .item), .import = .item_bag },
+            .{ .record = part.text(4), .import = null },
+        } },
+        .{ .kind = .message, .finished = false, .steps = &.{.{ .record = part.text(0), .import = null }} },
+        .{ .kind = .message, .finished = false, .steps = &.{
+            .{ .record = part.of(.message, .output_text, 1), .import = .none },
+            .{ .record = part.of(.message, .output_text, 1), .import = null },
+        } },
+        .{ .kind = .message, .finished = false, .steps = &.{
+            .{ .record = part.of(.message, .output_text, 1), .import = .none },
+            .{ .record = part.bag(.message, .item), .import = null },
+        } },
+        .{ .kind = .message, .finished = false, .steps = &.{.{ .record = part.bag(.message, .part), .import = null }} },
+        .{ .kind = .message, .finished = false, .steps = &.{.{ .record = part.of(.message, .summary_text, 1), .import = null }} },
+        // Reasoning: summary and reasoning text import their own content; message text is not theirs.
+        .{ .kind = .reasoning, .finished = true, .steps = &.{
+            .{ .record = part.of(.reasoning, .summary_text, 5), .import = .part_text },
+            .{ .record = part.bag(.reasoning, .part), .import = .part_bag },
+            .{ .record = part.of(.reasoning, .opaque_block, 0), .import = .none },
+            .{ .record = part.bag(.reasoning, .part), .import = .part_bag },
+            .{ .record = part.bag(.reasoning, .item), .import = .item_bag },
+        } },
+        .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = part.of(.reasoning, .output_text, 1), .import = null }} },
+        .{ .kind = .reasoning, .finished = false, .steps = &.{
+            .{ .record = part.of(.reasoning, .reasoning_text, 1), .import = .part_text },
+            .{ .record = part.bag(.reasoning, .item), .import = null },
+        } },
+        // A web search: its one action, then targets, then at most one pattern; nothing else may name a search.
+        .{ .kind = .web_search_call, .finished = true, .steps = &.{
+            .{ .record = part.bag(.web_search_call, .item), .import = .item_bag },
+            .{ .record = part.tagged(.web_search_call, .action), .import = .none },
+            .{ .record = part.tagged(.web_search_call, .target), .import = .target },
+            .{ .record = part.tagged(.web_search_call, .target), .import = .target },
+            .{ .record = part.tagged(.web_search_call, .pattern), .import = .pattern },
+        } },
+        .{ .kind = .web_search_call, .finished = false, .steps = &.{.{ .record = part.bag(.web_search_call, .item), .import = .item_bag }} },
+        .{ .kind = .web_search_call, .finished = false, .steps = &.{.{ .record = part.tagged(.web_search_call, .target), .import = null }} },
+        .{ .kind = .web_search_call, .finished = false, .steps = &.{
+            .{ .record = part.tagged(.web_search_call, .action), .import = .none },
+            .{ .record = part.tagged(.web_search_call, .action), .import = null },
+        } },
+        .{ .kind = .web_search_call, .finished = false, .steps = &.{
+            .{ .record = part.tagged(.web_search_call, .action), .import = .none },
+            .{ .record = part.tagged(.web_search_call, .pattern), .import = .pattern },
+            .{ .record = part.tagged(.web_search_call, .target), .import = null },
+        } },
+        .{ .kind = .message, .finished = false, .steps = &.{.{ .record = part.tagged(.message, .action), .import = null }} },
+        // Call records pass through; usage never belongs to an item.
+        .{ .kind = .function_call, .finished = true, .steps = &.{
+            .{ .record = part.tagged(.function_call, .name), .import = .none },
+            .{ .record = part.tagged(.function_call, .arguments), .import = .none },
+            .{ .record = part.bag(.function_call, .item), .import = .item_bag },
+        } },
+        .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = part.tagged(.reasoning, .usage), .import = null }} },
+        // Every record must name the item's own kind and ordinal.
+        .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = part.bag(.message, .item), .import = null }} },
+        .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = .{ .tag = .extras, .kind = .reasoning, .ordinal = 1, .start = 0, .length = 0 }, .import = null }} },
+        // Resumed after a pause: the text counted before it carries on, and part ordinals continue from the saved count.
+        .{ .kind = .message, .finished = true, .text_length = 4, .part_count = 2, .steps = &.{
+            .{ .record = part.of(.message, .output_text, 3), .import = .none },
+            .{ .record = part.bag(.message, .part), .import = .part_bag },
+            .{ .record = part.bag(.message, .item), .import = .item_bag },
+            .{ .record = part.text(7), .import = .message_text },
+        } },
+        .{ .kind = .message, .finished = false, .text_length = 4, .steps = &.{
+            .{ .record = part.of(.message, .output_text, 3), .import = .none },
+            .{ .record = part.bag(.message, .part), .import = .part_bag },
+            .{ .record = part.bag(.message, .item), .import = .item_bag },
+            .{ .record = part.text(3), .import = null },
+        } },
+    };
+    for (cases, 0..) |case, number| {
+        errdefer std.debug.print("case {d}\n", .{number});
+        var shape: ItemShape = .{ .item = .{ .tag = .item, .kind = case.kind, .start = 0, .length = 0 }, .text_length = case.text_length, .part_count = case.part_count };
+        var next_part = case.part_count;
+        var refused = false;
+        for (case.steps, 0..) |step, id| {
+            const want = step.import orelse {
+                try std.testing.expectError(error.CorruptOutputMetadata, shape.accept(step.record, id));
+                refused = true;
+                break;
+            };
+            const import = try shape.accept(step.record, id);
+            try std.testing.expectEqual(want, import);
+            if (import != .none) {
+                const closed = shape.took(import, id + 100);
+                try std.testing.expectEqual(import == .part_bag, closed != null);
+                if (closed) |row| {
+                    try std.testing.expectEqual(next_part, row.ordinal);
+                    try std.testing.expectEqual(@as(u64, id + 100), row.extras);
+                    next_part += 1;
+                }
+            }
+        }
+        if (refused) continue;
+        if (case.finished) {
+            const done = try shape.finish();
+            try std.testing.expectEqual(shape.part_count, done.part_count);
+        } else try std.testing.expectError(error.CorruptOutputMetadata, shape.finish());
+    }
+}
 
 fn excerpt(io: std.Io, source: std.Io.File, record: OutputMetadataRecord, buffer: []u8) ![]const u8 {
     var reader: output_format.NameReader = .{ .io = io, .file = source, .position = record.start, .end = try record.end() };

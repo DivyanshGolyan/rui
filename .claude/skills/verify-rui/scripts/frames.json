@@ -5478,6 +5478,24 @@
       "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-connections-editor-choices",
+      "note": "Authentication's choices open in a box over the rows below; the form keeps its size and every row keeps its place.",
+      "open": "Fix retry deadline",
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "no usage limits to show"},
+        {"wait": "a Add connection"},
+        {"text": "a"},
+        {"wait": "Add custom endpoint"},
+        {"keys": ["Tab", "Tab", "Enter"]},
+        {"wait": "Environment variable"}
+      ],
+      "expect": ["Add custom endpoint", "No credentials", "API key", "Key file", "Environment variable", "Command", "Cancel"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
       "name": "settings-connections-saved",
       "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
       "open": "Fix retry deadline",
