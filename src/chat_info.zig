@@ -1,5 +1,6 @@
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
+const card_box = @import("card_box.zig");
 const connection_names = @import("connection_names.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -649,7 +650,7 @@ fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const footer: Footer = .{
         .left = try Panel.displayText(ctx.arena, name, caps.unicode),
         .right = if (show_refresh) refresh_label else "esc ",
-        .left_inset = 2,
+        .left_inset = card_box.label_inset,
         .style = widget_style.of(caps, .{ .colour = .quiet }),
     };
     var surface = try footer.widget().draw(ctx);

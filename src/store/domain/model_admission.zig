@@ -38,6 +38,7 @@ const store_schema = @import("../schema.zig");
 const turn_domain = @import("turn.zig");
 const history_import_domain = @import("history_import.zig");
 const admission_rule = @import("../../admission_rule.zig");
+const compaction_floor = @import("../../compaction_floor.zig");
 const PickedReads = @import("session_facts.zig").PickedReads;
 const connection_pause = @import("../../connection_pause.zig");
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
@@ -969,14 +970,14 @@ pub const Pressure = enum { weighed, over };
 
 const within_pressure = rsql.Write(.{
     .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("session.session_ref", "?2", "?3", "?4", "?6", null, null, "?5") ++ "<?5",
+        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, null, "?5") ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
 
 const within_compound_pressure = rsql.Write(.{
     .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("session.session_ref", "?2", "?3", "?4", "?8", "(" ++ historyBytesSql("session.session_ref", "?2", "coalesce(sum(c.byte_length),0)") ++ "-?6+?7)", null, null) ++ "<?5",
+        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", "(" ++ historyBytesSql("@session(?1)", "?2", "coalesce(sum(c.byte_length),0)") ++ "-?6+?7)", null, null) ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
@@ -1514,11 +1515,6 @@ pub const AdmitModel = struct {
                 },
             };
         }
-        const deepens = if (compaction.previous) |previous|
-            purpose == .compaction and previous.purpose == .compaction and previous.context_overflow and previous.turn_active
-        else
-            false;
-        const latest: u64 = if (deepens) (facts.latest_operation orelse return error.CorruptStore).get() else 0;
         t.admitting = .{
             .session = facts.session,
             .revision = facts.revision.get(),
@@ -1535,19 +1531,22 @@ pub const AdmitModel = struct {
             .compaction = purpose == .compaction,
             .weighed = weighed,
         };
-        if (deepens) {
-            t.input.preparation.floor_operation = latest;
-            const prepared_floor = if (t.input.preparation.floor) |mapped| if (mapped.value.ready) &mapped.value.prepared.? else null else null;
-            t.input.scratch.read = .{ .floor = .{ .operation = latest, .prepared = prepared_floor } };
-            t.input.scratch.read.floor.start(r);
-            return .{ .round = .floor_facts };
+        switch (compaction_floor.of(purpose, compaction.previous)) {
+            .deepen => {
+                const latest = (facts.latest_operation orelse return error.CorruptStore).get();
+                t.input.preparation.floor_operation = latest;
+                const prepared_floor = if (t.input.preparation.floor) |mapped| if (mapped.value.ready) &mapped.value.prepared.? else null else null;
+                t.input.scratch.read = .{ .floor = .{ .operation = latest, .prepared = prepared_floor } };
+                t.input.scratch.read.floor.start(r);
+                return .{ .round = .floor_facts };
+            },
+            .inherit => {
+                t.input.scratch.read = .{ .inherited = .{} };
+                t.input.scratch.read.inherited.queue(r, session_ref, selection.session.next_position.get());
+                return .{ .round = .inherited };
+            },
+            .none => return t.freeze(r),
         }
-        if (purpose == .compaction) {
-            t.input.scratch.read = .{ .inherited = .{} };
-            t.input.scratch.read.inherited.queue(r, session_ref, selection.session.next_position.get());
-            return .{ .round = .inherited };
-        }
-        return t.freeze(r);
     }
 
     fn freeze(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {

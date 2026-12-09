@@ -28,12 +28,8 @@ pub fn underlined(style: vaxis.Style) vaxis.Style {
     return drawn;
 }
 
-/// Counts key presses. A point remembers the count it was set at and shows only while no key has come since, so a key
-/// hides every hover until its pointer moves again, whichever widget handled the key. There is one keyboard and one
-/// pointer per terminal, so this count is one per process.
 var presses_this_process: u32 = 0;
 
-/// The keyboard took over. Root calls this for every key press before routing it.
 pub fn keyPressed() void {
     presses_this_process +%= 1;
 }

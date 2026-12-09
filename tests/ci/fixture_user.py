@@ -219,8 +219,6 @@ def seed_packages(caller_cache, target, gid):
         return 0
     missing = [entry for entry in sorted(source.iterdir()) if not (Path(target) / entry.name).exists()]
     for entry in missing:
-        # Copy beside the cache and rename into it, so an interrupted copy never leaves a partial
-        # package under its hash name, which later runs would skip and Zig would trust.
         with tempfile.TemporaryDirectory(dir=target, prefix=".seed-") as staging:
             copy = Path(staging) / entry.name
             if entry.is_dir() and not entry.is_symlink():

@@ -56,7 +56,6 @@ pub const Matcher = struct {
         }
     }
 
-    /// Cuts any snippet still waiting for lookahead, then returns every hit found.
     pub fn finishHits(self: *Matcher) []const Hit {
         for (0..self.count) |i| if (!self.done[i]) self.cut(i);
         return self.hits[0..self.count];

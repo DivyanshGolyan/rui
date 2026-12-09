@@ -409,14 +409,10 @@ test "Bash admission entry points agree on readiness" {
     }
 }
 
-// SH-180: the stop rules, answered by the Host's rule evaluator and by SQLite over the same small worlds.
-// The agreement harness, its worlds and its SQLite side live in rule_agreement.zig; each test below names its own tables and domains.
-
 const cell_domain = rule_agreement.cell_domain;
 
 const OuterAction = rule_agreement.Relation("outer_action", &.{ "action_id", "session_ref" }, 1);
 const OuterOperation = rule_agreement.Relation("outer_operation", &.{"turn_id"}, 1);
-/// A command row: a Session stop's selection, and the Action an accepted action_stop request selects.
 const SessionStop = rule_agreement.Relation("command", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff", "action_id", "kind", "accepted", "resolution_position" }, 1);
 const SessionStopOwed = rule_agreement.Relation("session_link", &.{ "child_ref", "settled" }, 1);
 const ActionStop = rule_agreement.Relation("action_stop", &.{"target_action_id"}, 1);
@@ -437,19 +433,14 @@ const StopWorld = rule_agreement.World(.{
     .selected = ActionOperation,
 });
 
-/// A stop's admission_cutoff is never read by the actionStopped rule: it is always NULL in that block. The session
-/// blocks leave a command row's action_stop columns NULL, so only the direct block selects an Action through them.
 const null_domain = [_]?i64{null};
 const session_admission_domain = null_domain;
 const session_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &session_admission_domain, &null_domain, &null_domain, &null_domain, &null_domain };
 const stop_cutoff_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &cell_domain, &null_domain, &null_domain, &null_domain, &null_domain };
-/// An action_stop request: no Session stop columns; the Action it names, its kind (a Session stop's or action_stop's),
-/// whether it was accepted, and whether it answered with the final Resolution instead of selecting the Action.
 const command_kind_domain = [_]?i64{ 3, 9 };
 const command_flag_domain = [_]?i64{ 0, 1 };
 const command_resolution_domain = [_]?i64{ null, 1 };
 const direct_command_domains = [_][]const ?i64{ &null_domain, &null_domain, &null_domain, &null_domain, &cell_domain, &command_kind_domain, &command_flag_domain, &command_resolution_domain };
-/// owed stops: child_ref from cell_domain, settled from NULL, 0 (unsettled) or 1.
 const owed_settled_domain = [_]?i64{ null, 0, 1 };
 const owed_domains = [_][]const ?i64{ &cell_domain, &owed_settled_domain };
 
@@ -459,12 +450,8 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
     var fixture = try StopWorld.open(database);
     defer fixture.close();
     var worlds: usize = 0;
-    // Worlds where only an unsettled owed stop answers yes, so the owed branch is exercised, not only refused.
     var owed_only: usize = 0;
 
-    // actionStopped: the session branch (stop of the Action's Session selecting it, or an owed stop) or the direct branch.
-    // owed stops: none, or child_ref NULL, 1 or 2 with settled NULL, 0 or 1.
-    // 9 Action rows x 4 operation rows x 28 session stops x 10 owed stops x 4 direct stops. admission_cutoff is not read here.
     {
         const Probe = rule_agreement.RuleProbe("outer_action action LEFT JOIN outer_operation operation ON 1=1", action_domain.actionStopped("action", "operation"));
         var probe = try Probe.open(database);
@@ -487,7 +474,6 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
     }
 
     owed_only = 0;
-    // sessionStopped with the admission selector: 9 Message rows x 82 session stops x 10 owed stops.
     {
         const Probe = rule_agreement.RuleProbe("outer_message m", action_domain.sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{})));
         var probe = try Probe.open(database);
@@ -507,8 +493,6 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         try std.testing.expect(owed_only > 0);
     }
 
-    // directStop: an action_stop row targeting the Action, or an accepted action_stop request that selected it.
-    // 9 Action rows x 4 action_stop rows x 25 command rows.
     {
         const Probe = rule_agreement.RuleProbe("outer_action action", action_domain.directStop("action"));
         var probe = try Probe.open(database);
@@ -529,7 +513,6 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         try std.testing.expect(by_command > 0);
     }
 
-    // stopCompleted with the NULL literal and with ?1 (NULL, 1 or 2): 27 stops x 4 turns x 28 selected Actions, times 4 ends.
     {
         const NullEnd = rule_agreement.RuleProbe("outer_stop stop LEFT JOIN outer_turn turn ON 1=1", action_domain.stopCompleted("stop", "turn", rules.of("NULL", .{})));
         const ParamEnd = rule_agreement.RuleProbe("outer_stop stop LEFT JOIN outer_turn turn ON 1=1", action_domain.stopCompleted("stop", "turn", rules.of("?1", .{})));
@@ -553,28 +536,17 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         try rule_agreement.expectSplit(family);
     }
 
-    // 40320 actionStopped + 7380 admission sessionStopped + 900 directStop + 12096 stopCompleted worlds.
     try std.testing.expectEqual(@as(usize, 60696), worlds);
 }
 
-// SH-180: the consistent-input rule, over the outer Message row and the Operation and action-value rows it reads.
-// Each column takes its own domain; the Message row is always present, the other two tables hold zero or one row.
-
-/// source_kind: NULL, 1, 2 or 4. 1 and 2 both fail `= 4`, so they answer alike; 4 is the action-value branch.
 const consistent_kind_domain = [_]?i64{ null, 1, 2, 4 };
-/// background_position and resolution_code are only tested for NULL.
 const consistent_flag_domain = [_]?i64{ null, 1 };
 
-/// Keys that must equal a value on the other side: 1 or 2, so a mismatch is a definite 2 against 1.
 const consistent_ref_domain = [_]?i64{ 1, 2 };
-/// Keys the rule compares against a single value on the other side.
 const consistent_fixed_domain = [_]?i64{1};
 
-/// Message: source_action_id, session_ref, content_id, source_kind, admission_id.
 const consistent_outer_domains = [_][]const ?i64{ &cell_domain, &consistent_fixed_domain, &consistent_fixed_domain, &consistent_kind_domain, &consistent_fixed_domain };
-/// Operation: action_id, session_ref, background_position, resolution_code, resolution_content_id.
 const consistent_operation_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_ref_domain, &consistent_flag_domain, &consistent_flag_domain, &cell_domain };
-/// Action value: admission_id, action_id, content_id.
 const consistent_value_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_ref_domain, &cell_domain };
 
 const ConsistentWorld = rule_agreement.World(.{
@@ -583,20 +555,17 @@ const ConsistentWorld = rule_agreement.World(.{
     .value = rule_agreement.Relation("action_value", &.{ "admission_id", "action_id", "content_id" }, 1),
 });
 
-/// Equal and both present: SQL `=` is never true for NULL.
 fn sameCell(a: ?i64, b: ?i64) bool {
     const x = a orelse return false;
     const y = b orelse return false;
     return x == y;
 }
 
-/// The source Action's background Operation resolves this Message's source_action_id (the rule's first conjunct, its EXISTS).
 fn resolvedSourceMatches(outer: [5]?i64, operation: ?[5]?i64) bool {
     const row = operation orelse return false;
     return sameCell(row[0], outer[0]) and sameCell(row[1], outer[1]) and row[2] != null and row[3] != null and sameCell(row[4], outer[2]);
 }
 
-/// A source_kind 4 Message whose action value and background Operation both match it (the rule's second disjunct).
 fn actionValueSourceMatches(outer: [5]?i64, operation: ?[5]?i64, value: ?[3]?i64) bool {
     const row = operation orelse return false;
     const bound = value orelse return false;
@@ -612,13 +581,10 @@ test "SH-180 the consistent-input rule answers every small world as SQLite does"
     var probe = try Probe.open(database);
     defer probe.close();
 
-    // 12 Message rows (3 x 1 x 1 x 4 x 1), each with an Operation row absent or one of 48 (2 x 2 x 2 x 2 x 3),
-    // and an action value absent or one of 12 (2 x 2 x 3): 12 x 49 x 13 = 7644 worlds.
     const outer_count = rule_agreement.cellCount(&consistent_outer_domains);
     const operation_count = rule_agreement.cellCount(&consistent_operation_domains) + 1;
     const value_count = rule_agreement.cellCount(&consistent_value_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };
-    // Yes answers reached through each branch of the rule.
     var kind4_yes: usize = 0;
     var resolved_yes: usize = 0;
     var worlds: usize = 0;
@@ -643,22 +609,13 @@ test "SH-180 the consistent-input rule answers every small world as SQLite does"
     try std.testing.expectEqual(@as(usize, 7644), worlds);
 }
 
-// SH-180: the external-decision rule, over the outer Approval row, the Turn row it reads and the Message that may decline it.
-// The Approval and Turn rows are always present; the Message row is absent or one row.
-
-/// admission_position: NULL, or 1, 2 or 3 around the Approval's position 2, so a NULL position never declines.
 const approval_message_position_domain = [_]?i64{ null, 1, 2, 3 };
-/// approval_position: NULL or 2, so the admission rule compares against an absent position too.
 const approval_position_domain = [_]?i64{ null, 2 };
 
-/// authorized is only tested against 0.
 const approval_authorized_domain = [_]?i64{ 0, 1 };
 
-/// Approval: authorized, resolution_code, background_position, session_ref, approval_position.
 const approval_domains = [_][]const ?i64{ &approval_authorized_domain, &consistent_flag_domain, &consistent_flag_domain, &consistent_fixed_domain, &approval_position_domain };
-/// Turn: outcome_code.
 const approval_turn_domains = [_][]const ?i64{&consistent_flag_domain};
-/// Message: session_ref, source_kind, admission_position.
 const approval_message_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_kind_domain, &approval_message_position_domain };
 
 const ApprovalWorld = rule_agreement.World(.{
@@ -667,12 +624,10 @@ const ApprovalWorld = rule_agreement.World(.{
     .message = rule_agreement.Relation("admission", &.{ "session_ref", "source_kind", "admission_position" }, 1),
 });
 
-/// The Approval conjuncts the Message does not touch: unauthorized, unresolved, and its Turn open or the Action backgrounded.
 fn approvalOpen(approval: [5]?i64, turn: [1]?i64) bool {
     return approval[0] == 0 and approval[1] == null and (turn[0] == null or approval[2] != null);
 }
 
-/// A person's or peer's Message (source_kind 1 or 2) of the Approval's Session, admitted after its position (the rule's NOT EXISTS).
 fn messageDeclines(approval: [5]?i64, message: ?[3]?i64) bool {
     const row = message orelse return false;
     const kind = row[1] orelse return false;
@@ -687,18 +642,15 @@ test "SH-180 the external-decision rule answers every small world as SQLite does
     var world = try ApprovalWorld.open(database);
     defer world.close();
     const rule = comptime action_domain.externalDecisionEligible("a", "t");
-    // The SQLite side strips the hint, so first prove the hint is present, exactly once, for the strip to remove.
     if (comptime std.mem.count(u8, rules.render(rule), " @index(admission_position)") != 1) @compileError("the external-decision rule should carry its admission_position hint exactly once");
     const Probe = rule_agreement.RuleProbe("outer_approval a LEFT JOIN outer_turn t ON 1=1", rule);
     var probe = try Probe.open(database);
     defer probe.close();
 
-    // 16 Approval rows (2 x 2 x 2 x 1 x 2) x 2 Turn rows x 33 Message rows (absent, or 2 x 4 x 4 = 32): 1056 worlds.
     const approval_count = rule_agreement.cellCount(&approval_domains);
     const turn_count = rule_agreement.cellCount(&approval_turn_domains);
     const message_count = rule_agreement.cellCount(&approval_message_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };
-    // Answers of no where the Approval is otherwise open and an admitted Message alone declines it.
     var declined_only: usize = 0;
     var worlds: usize = 0;
     for (0..approval_count) |a| for (0..turn_count) |t| for (0..message_count) |m| {
@@ -718,12 +670,7 @@ test "SH-180 the external-decision rule answers every small world as SQLite does
     try std.testing.expectEqual(@as(usize, 1056), worlds);
 }
 
-// SH-180: the tool-fulfillment rule, over the outer tool-call row and the Action row its result is published through.
-// The call row is always present; the Action row is absent or one row, so the LEFT JOIN reads NULLs for an absent Action.
-
-/// call: acceptance_position, rejection_content_id.
 const tool_call_domains = [_][]const ?i64{ &cell_domain, &cell_domain };
-/// Action: background_position, acceptance_position, background_content_id, resolution_content_id.
 const tool_action_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &cell_domain };
 
 const ToolWorld = rule_agreement.World(.{
@@ -736,7 +683,6 @@ test "SH-180 the tool-fulfillment rule answers every small world as SQLite does"
     defer _ = c.sqlite3_close(database);
     var world = try ToolWorld.open(database);
     defer world.close();
-    // The result is published after the bound position, at content above it, each taken through the Action's fallbacks.
     const rule = comptime rules.of("{p}>?1 AND {c}>?1", .{
         .p = tool_fulfillment.position("c", "a"),
         .c = tool_fulfillment.content("c", "a"),
@@ -745,11 +691,9 @@ test "SH-180 the tool-fulfillment rule answers every small world as SQLite does"
     var probe = try Probe.open(database);
     defer probe.close();
 
-    // 9 call rows (3 x 3), each with the Action absent or one of 81 rows (3 x 3 x 3 x 3): 9 x 82 = 738 worlds.
     const call_count = rule_agreement.cellCount(&tool_call_domains);
     const action_count = rule_agreement.cellCount(&tool_action_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };
-    // Yes answers where the call's acceptance position is NULL, so the Action's fallback supplies the position.
     var fallback_yes: usize = 0;
     var worlds: usize = 0;
     for (0..call_count) |call_index| for (0..action_count) |action_index| {
@@ -768,9 +712,6 @@ test "SH-180 the tool-fulfillment rule answers every small world as SQLite does"
     try std.testing.expectEqual(@as(usize, 738), worlds);
 }
 
-// SH-180: the CASE rule, over one outer row with three nullable columns; an absent row is unknown for both wrappers.
-
-/// a, b and c: NULL, 0, 1, 2 or 3, so the first arm, its unknown fall-through and the ELSE all occur.
 const case_domain = [_]?i64{ null, 0, 1, 2, 3 };
 const case_domains = [_][]const ?i64{ &case_domain, &case_domain, &case_domain };
 
@@ -788,7 +729,6 @@ test "SH-180 a CASE rule answers every small world as SQLite does" {
     var probe = try Probe.open(database);
     defer probe.close();
 
-    // 5 x 5 x 5 rows of the outer table, or no row: 126 worlds.
     const row_count = rule_agreement.cellCount(&case_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };
     var worlds: usize = 0;
@@ -803,8 +743,6 @@ test "SH-180 a CASE rule answers every small world as SQLite does" {
     try std.testing.expectEqual(@as(usize, 126), worlds);
 }
 
-// SH-180: a scalar subquery, over the outer Message row and a table of up to two stop rows.
-
 const scalar_admission_domain = [_]?i64{ null, 2 };
 const scalar_outer_domains = [_][]const ?i64{ &scalar_admission_domain, &consistent_ref_domain };
 const scalar_stop_domains = [_][]const ?i64{ &cell_domain, &cell_domain };
@@ -814,14 +752,12 @@ const ScalarWorld = rule_agreement.World(.{
     .stops = rule_agreement.Relation("command", &.{ "session_ref", "admission_cutoff" }, 2),
 });
 
-/// Whether a stop row belongs to the Message's Session: its session_ref is the Message's, and NULL matches nothing.
 fn stopOf(outer: [2]?i64, row: ?[2]?i64) bool {
     const stop = row orelse return false;
     const session = outer[1] orelse return false;
     return stop[0] == session;
 }
 
-/// Two stops of the Message's Session with equal cutoffs, NULL included: the ORDER BY ties, and both give the same value.
 fn stopTie(outer: [2]?i64, rows: [2]?[2]?i64) bool {
     if (!stopOf(outer, rows[0]) or !stopOf(outer, rows[1])) return false;
     return rows[0].?[1] == rows[1].?[1];
@@ -832,13 +768,11 @@ test "SH-180 a scalar-subquery rule answers every small world as SQLite does" {
     defer _ = c.sqlite3_close(database);
     var world = try ScalarWorld.open(database);
     defer world.close();
-    // The Message's admission_id must exceed the Session's newest stop cutoff, or 0 when it has no stop.
     const beyond_newest = comptime rules.of("m.admission_id>coalesce((SELECT s.admission_cutoff FROM command s WHERE s.session_ref=m.session_ref ORDER BY s.admission_cutoff DESC LIMIT 1),0)", .{});
     const Probe = rule_agreement.RuleProbe("outer_message m", beyond_newest);
     var probe = try Probe.open(database);
     defer probe.close();
 
-    // 4 Message rows (2 x 2), and each of two stop slots absent or one of 9 rows (3 x 3): 4 x 10 x 10 = 400 worlds.
     const outer_count = rule_agreement.cellCount(&scalar_outer_domains);
     const slot_count = rule_agreement.cellCount(&scalar_stop_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };

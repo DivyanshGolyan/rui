@@ -200,8 +200,12 @@ test "observation since falls back for foreign future uncovered and restarted to
                 var sibling = try completeConfiguration("observe-fallback-sibling", "", workspace, "model-a");
                 try std.testing.expect(try storage.configure(&sibling, .{}) == .accepted);
                 const generation = storage.commit_generation.load(.acquire);
-                storage.changes.forget(generation);
-                try std.testing.expect(!storage.changes.covers(saved.generation));
+                {
+                    const changes = storage.lockChanges();
+                    defer storage.unlockChanges();
+                    changes.forget(generation);
+                    try std.testing.expect(changes.walk(saved.generation) == .forgotten);
+                }
                 try expectFull(&storage, saved, saved.at(generation), &observed);
             }
             {

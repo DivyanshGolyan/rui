@@ -21,6 +21,7 @@ const content_custody = @import("../content_custody.zig");
 const command_input = @import("../command_input.zig");
 const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
+const Guarded = @import("../guarded.zig").Guarded;
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
@@ -116,7 +117,7 @@ pub const Store = struct {
     fenced: std.atomic.Value(bool) = .init(false),
     commit_generation: std.atomic.Value(u64) = .init(0),
     touched: change_ring.Touched = .{},
-    changes: *change_ring.Ring,
+    changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
     scratch_use: ScratchUse = .none,
     batch: write_batch.Phase = .none,
@@ -548,19 +549,17 @@ pub const Store = struct {
         return &owned.commit_subscriber;
     }
 
-    pub fn lockChanges(self: *Store) void {
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        owned.changes_lock.lockUncancelable(self.io);
+    pub fn lockChanges(self: *const Store) *change_ring.Ring {
+        return self.changes.lock(self.io);
     }
 
-    pub fn unlockChanges(self: *Store) void {
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        owned.changes_lock.unlock(self.io);
+    pub fn unlockChanges(self: *const Store) void {
+        self.changes.unlock(self.io);
     }
 
     fn recordCommit(self: *Store, generation: u64, touched: *const change_ring.Touched) void {
-        self.lockChanges();
-        self.changes.record(generation, touched);
+        const changes = self.lockChanges();
+        changes.record(generation, touched);
         self.unlockChanges();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
@@ -660,7 +659,7 @@ pub const Store = struct {
     fn landedDurable(context: *anyopaque, generation: u64) void {
         const self: *Store = @ptrCast(@alignCast(context));
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        self.lockChanges();
+        _ = self.lockChanges();
         const moved = generation > owned.settled_generation.raw;
         if (moved) owned.settled_generation.store(generation, .release);
         self.unlockChanges();
@@ -1184,9 +1183,10 @@ pub const Store = struct {
 
     fn unchangedSessionHeld(self: *const Store, since: ?change_ring.SessionToken, generation: u64) ?change_ring.SessionToken {
         const token = since orelse return null;
-        if (std.mem.eql(u8, &token.instance, &self.instance) and token.generation <= generation and
-            !self.changes.mayHaveChanged(&token.session, token.generation, generation)) return token.at(generation);
-        return null;
+        if (!std.mem.eql(u8, &token.instance, &self.instance) or token.generation > generation) return null;
+        const changes = self.lockChanges();
+        defer self.unlockChanges();
+        return if (changes.mayHaveChanged(&token.session, token.generation, generation)) null else token.at(generation);
     }
 
     fn sessionSince(session: []const u8, since: ?change_ring.SessionToken) ?change_ring.SessionToken {
@@ -1746,15 +1746,15 @@ pub const Store = struct {
     }
 
     pub fn recordedGeneration(self: *Store) u64 {
-        self.lockChanges();
+        const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.changes.newest;
+        return changes.newest;
     }
 
     pub fn sessionChanged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
-        self.lockChanges();
+        const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.changes.mayHaveChanged(session, since, through);
+        return changes.mayHaveChanged(session, since, through);
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
@@ -2035,9 +2035,9 @@ pub const Store = struct {
     }
 
     fn catchUpReady(self: *Store, reader: anytype, touching: bool) ?readiness_domain.Ready.Queued {
-        self.lockChanges();
+        const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.identities().ready.catchUp(reader, self.servedSet(), self.changes, if (touching) &self.touched else null);
+        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2340,9 +2340,11 @@ pub const Store = struct {
     }
 
     pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
-        if (self.syncer().givenUp(ticket)) return .redone;
-        if (self.durable(ticket)) return .durable;
-        return if (self.isFenced()) .lost else .pending;
+        return switch (self.syncer().state(ticket)) {
+            .given_up => .redone,
+            .durable => .durable,
+            .pending => if (self.isFenced()) .lost else .pending,
+        };
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
@@ -2599,14 +2601,13 @@ const OutOfLine = struct {
     declaration_bytes: [@import("../tool_record.zig").app_tools.arena_bytes]u8 = undefined,
     declarations: std.heap.FixedBufferAllocator = undefined,
     model_timings: @import("../model_timing.zig").Source,
-    ring: change_ring.Ring,
+    ring: Guarded(change_ring.Ring),
     queue: Queue,
     ids: HostValues,
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
-    changes_lock: std.Io.Mutex,
     syncer: Syncer,
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
@@ -2647,28 +2648,28 @@ comptime {
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
 
-fn createRing() error{OutOfMemory}!*change_ring.Ring {
+fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.commit_wake = .init(null);
     owned.commit_subscriber = .init(null);
-    owned.changes_lock = .init;
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
-    const ring: *change_ring.Ring = &owned.ring;
+    owned.ring.mutex = .init;
+    const ring: *change_ring.Ring = &owned.ring.under_lock;
     const info = @typeInfo(change_ring.Ring).@"struct";
     inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
         if (@typeInfo(Field) == .array) continue;
         @field(ring, name) = attrs.defaultValue(Field) orelse @compileError("Ring." ++ name ++ " needs a default");
     }
-    return ring;
+    return &owned.ring;
 }
 
-fn destroyRing(ring: *change_ring.Ring) void {
+fn destroyRing(ring: *Guarded(change_ring.Ring)) void {
     const owned: *OutOfLine = @fieldParentPtr("ring", ring);
     std.heap.page_allocator.rawFree(@as([*]u8, @ptrCast(owned))[0..@sizeOf(OutOfLine)], .of(OutOfLine), @returnAddress());
 }

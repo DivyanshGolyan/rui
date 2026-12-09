@@ -455,11 +455,26 @@ pub const CustodyPool = struct {
     available: std.atomic.Value(usize),
     region: ?Reserved(CustodyRecord) = null,
     counts: std.EnumArray(State, std.atomic.Value(usize)),
-    started: index_list.Ends = .{},
-    watching: index_list.Ends = .{},
-    watches_read_through: ?u64 = null,
+    reserver_only: ReserverOnly = .{},
+
+    pub const ReserverOnly = struct {
+        started: index_list.Ends = .{},
+        watching: index_list.Ends = .{},
+        watches_read_through: ?u64 = null,
+        thread: if (std.debug.runtime_safety) std.atomic.Value(std.Thread.Id) else void = if (std.debug.runtime_safety) .init(0) else {},
+    };
 
     pub const growth_step = 64;
+
+    fn reserverOnly(self: *CustodyPool) *ReserverOnly {
+        const state = &self.reserver_only;
+        if (std.debug.runtime_safety) {
+            const this_thread = std.Thread.getCurrentId();
+            const first = state.thread.cmpxchgStrong(0, this_thread, .monotonic, .monotonic) orelse this_thread;
+            std.debug.assert(first == this_thread);
+        }
+        return state;
+    }
 
     pub fn initialize(records: []CustodyRecord) CustodyPool {
         for (records) |*record| std.debug.assert(record.state.load(.monotonic) == .free);
@@ -514,14 +529,15 @@ pub const CustodyPool = struct {
     }
 
     fn takeExisting(self: *CustodyPool) ?CustodyToken {
+        const reserver = self.reserverOnly();
         for (self.used(), 0..) |*record, index| {
             if (record.state.cmpxchgStrong(.free, .reserved, .acq_rel, .acquire) != null) continue;
             self.moved(.free, .reserved);
             const generation = record.generation.fetchAdd(1, .acq_rel) + 1;
             record.timing_operation.store(0, .release);
             record.timing.reset();
-            if (Started.contains(self.started, self.records, index)) Started.remove(&self.started, self.records, index);
-            if (Watching.contains(self.watching, self.records, index)) Watching.remove(&self.watching, self.records, index);
+            if (Started.contains(reserver.started, self.records, index)) Started.remove(&reserver.started, self.records, index);
+            if (Watching.contains(reserver.watching, self.records, index)) Watching.remove(&reserver.watching, self.records, index);
             record.background_due = null;
             record.background_checked = false;
             record.message_watch = null;
@@ -533,14 +549,15 @@ pub const CustodyPool = struct {
     }
 
     pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp) ?attempt.ActionAttemptBinding {
-        while (self.started.first.index()) |index| {
+        const reserver = self.reserverOnly();
+        while (reserver.started.first.index()) |index| {
             const record = &self.records[index];
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire) or record.background_checked) {
-                Started.remove(&self.started, self.records, index);
+                Started.remove(&reserver.started, self.records, index);
                 continue;
             }
             if (observed.durationTo(record.background_due.?).raw.nanoseconds > 0) return null;
-            Started.remove(&self.started, self.records, index);
+            Started.remove(&reserver.started, self.records, index);
             record.background_checked = true;
             return record.binding.action;
         }
@@ -548,38 +565,41 @@ pub const CustodyPool = struct {
     }
 
     fn linkDue(self: *CustodyPool, index: usize) void {
+        const reserver = self.reserverOnly();
         const due = self.records[index].background_due.?;
         var before: index_list.Place = .none;
-        var after = self.started.last;
+        var after = reserver.started.last;
         while (after.index()) |at| : (after = self.records[at].started_link.previous) {
             if (due.durationTo(self.records[at].background_due.?).raw.nanoseconds <= 0) break;
             before = after;
         }
-        Started.insertBefore(&self.started, self.records, index, before);
+        Started.insertBefore(&reserver.started, self.records, index, before);
     }
 
     pub const MessageWatch = struct { binding: attempt.ActionAttemptBinding, watch: attempt.MessageCutoff, checked: ?u64 };
 
     pub fn watchMessages(self: *CustodyPool, token: CustodyToken, watch: attempt.MessageCutoff) !void {
+        const reserver = self.reserverOnly();
         const record = try self.current(token);
         if (record.state.load(.acquire) != .attached or record.binding != .action) return error.CustodyDetached;
         record.message_watch = watch;
         record.message_checked_generation = null;
-        if (!Watching.contains(self.watching, self.records, token.index)) Watching.append(&self.watching, self.records, token.index);
-        self.watches_read_through = null;
+        if (!Watching.contains(reserver.watching, self.records, token.index)) Watching.append(&reserver.watching, self.records, token.index);
+        reserver.watches_read_through = null;
     }
 
     pub const WatchCursor = struct { next: ?index_list.Place = null };
 
     pub fn nextMessageWatch(self: *CustodyPool, cursor: *WatchCursor, generation: u64) ?MessageWatch {
-        if (self.watches_read_through == generation) return null;
-        var next = cursor.next orelse self.watching.first;
+        const reserver = self.reserverOnly();
+        if (reserver.watches_read_through == generation) return null;
+        var next = cursor.next orelse reserver.watching.first;
         while (next.index()) |index| {
             const record = &self.records[index];
             next = record.watch_link.next;
             cursor.next = next;
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire)) {
-                Watching.remove(&self.watching, self.records, index);
+                Watching.remove(&reserver.watching, self.records, index);
                 continue;
             }
             const checked = record.message_checked_generation;
@@ -587,7 +607,7 @@ pub const CustodyPool = struct {
             record.message_checked_generation = generation;
             return .{ .binding = record.binding.action, .watch = record.message_watch.?, .checked = checked };
         }
-        self.watches_read_through = generation;
+        reserver.watches_read_through = generation;
         return null;
     }
 

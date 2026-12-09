@@ -2,13 +2,21 @@ const std = @import("std");
 const usage_fetch = @import("usage_fetch.zig");
 const Self = @This();
 
-asked_after: std.atomic.Value(u64) = .init(0),
+last_ask: std.atomic.Value(u64) = .init(0),
 pending: std.atomic.Value(bool) = .init(false),
 
+fn lastAsk(stored: u64) ?u64 {
+    return if (stored == 0) null else stored - 1;
+}
+
+fn stamped(second: u64) u64 {
+    return second +| 1;
+}
+
 pub fn ask(self: *Self, now: u64) bool {
-    const stored = self.asked_after.load(.acquire);
-    if (!usage_fetch.askDue(if (stored == 0) null else stored - 1, now)) return false;
-    if (self.asked_after.cmpxchgStrong(stored, now +| 1, .acq_rel, .acquire) != null) return false;
+    const stored = self.last_ask.load(.acquire);
+    if (!usage_fetch.askDue(lastAsk(stored), now)) return false;
+    if (self.last_ask.cmpxchgStrong(stored, stamped(now), .acq_rel, .acquire) != null) return false;
     self.pending.store(true, .release);
     return true;
 }

@@ -1,40 +1,24 @@
-//! When an Upgrade run checks, installs, stops and ends. One transition function (`step`) takes
-//! what happened and says what the shell must do next. The shell owns the worker thread, the
-//! check and installation results, and the gate that settles Esc against publication.
-//! Pure: no allocator, no I/O.
-
 const std = @import("std");
 
 pub const Operation = enum { check, install };
 
 pub const Stage = union(enum) {
-    /// Not begun.
     idle,
     running: Operation,
-    /// Ended after this operation; a run cancelled before it began ends after `check`.
     finished: Operation,
 };
 
-/// What the shell must do after a step. `finish` ends the run. `abandon` stops the running
-/// worker and waits for it, then steps `joined`: the stage stays `running` until the worker joins,
-/// because the worker reads it.
 pub const Effect = enum { none, start_check, start_install, cancel_worker, finish, abandon };
 
 pub const Lifecycle = struct {
     stage: Stage = .idle,
-    /// A stop was asked for; it ends the run at the next chance and keeps it from installing.
     cancelling: bool = false,
 
     pub const Event = union(enum) {
-        /// The shell may run now.
         begin,
-        /// The worker could not start.
         start_failed,
-        /// The worker finished. `installs` says whether a check that succeeded found something to install.
         joined: struct { installs: bool },
-        /// A stop the gate let through (publication had not begun).
         cancel,
-        /// The viewer is leaving: stop the worker and end now.
         settle,
     };
 
@@ -76,7 +60,6 @@ pub const Lifecycle = struct {
         return self.stage == .finished;
     }
 
-    /// The operation running now or the one the run ended after; `check` before it begins.
     pub fn operation(self: Lifecycle) Operation {
         return switch (self.stage) {
             .idle => .check,
@@ -85,7 +68,6 @@ pub const Lifecycle = struct {
     }
 };
 
-/// What a finished run leaves for the viewer to show after it.
 pub const Report = enum { none, receipt, detailed };
 
 pub fn report(failed: bool, cleanup_retained: bool, incompatible: bool, has_result: bool) Report {
@@ -97,7 +79,6 @@ test "an Upgrade run's lifecycle over every stage, stop and event" {
     const stages = [_]Stage{ .idle, .{ .running = .check }, .{ .running = .install }, .{ .finished = .check }, .{ .finished = .install } };
     const events = [_]Lifecycle.Event{ .begin, .start_failed, .{ .joined = .{ .installs = false } }, .{ .joined = .{ .installs = true } }, .cancel, .settle };
     for (stages) |stage| for ([_]bool{ false, true }) |cancelling| for (events) |event| {
-        // `begin` only comes before a run starts; `joined` only while a worker runs.
         if (event == .begin and stage != .idle) continue;
         if (event == .joined and stage != .running) continue;
         if (event == .start_failed and stage != .running) continue;
@@ -131,7 +112,6 @@ test "an Upgrade run's lifecycle over every stage, stop and event" {
             .settle => if (stage == .running) {
                 try std.testing.expectEqual(Effect.abandon, effect);
                 try std.testing.expect(life.cancelling);
-                // The worker still runs and reads the stage: it moves only once the worker joins.
                 try std.testing.expectEqual(stage, life.stage);
                 try std.testing.expectEqual(Effect.finish, life.step(.{ .joined = .{ .installs = true } }));
                 try std.testing.expectEqual(Stage{ .finished = stage.running }, life.stage);

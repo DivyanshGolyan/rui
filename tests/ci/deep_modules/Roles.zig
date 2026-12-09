@@ -1,18 +1,12 @@
-//! Which client files are functional cores, which are shells and which hold per-client state.
-//! src/logic_tests.zig owns the lists (`cores`, `shells`, `per_client`); this reads them from its
-//! syntax so the lint and the core-boundary test name the same files.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
 pub const Role = enum { core, shell, per_client };
 
-/// The repository path of the file that holds the lists.
 pub const default_path = "src/logic_tests.zig";
 
 pub const Roles = struct {
-    /// Repository paths ("src/x.zig") by role.
     by_path: std.StringHashMapUnmanaged(Role) = .empty,
 
     pub fn of(self: *const Roles, path: []const u8) ?Role {
@@ -26,9 +20,6 @@ const lists = [_]struct { name: []const u8, role: Role }{
     .{ .name = "per_client", .role = .per_client },
 };
 
-/// Reads every `"*.zig"` string inside the top-level `cores`, `shells` and `per_client`
-/// declarations of `text`, relative to src/. A file named in two lists is refused, and so is text
-/// that lacks one of the lists, so a renamed list cannot turn the lints off.
 pub fn parse(arena: Allocator, text: [:0]const u8) error{ OutOfMemory, Duplicate, Missing }!Roles {
     const ast = try Ast.parse(arena, text, .{});
     var roles: Roles = .{};

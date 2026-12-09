@@ -106,7 +106,6 @@ test "terminal call-result import and read failures preserve canonical authority
             const rejected_call = [_]TestingCall{.{ .item_id = "read-item", .name = "unknown", .encoded_call_id = "read-call", .decoded_call_id = "read-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
             try settleCallsForTesting(&read_store, &read_tmp, read_binding, "result-read-metadata", &rejected_call);
             const continuation = (try read_store.admitNextModelAttempt(.{})).?.permit.binding;
-            // A rejection text a database team deleted reads as unavailable (#2371); a private one breaks the canonical read.
             try store_testing.exec(&read_store, "UPDATE content SET private=1 WHERE content_id=(SELECT rejection_content_id FROM model_output_item WHERE call_ordinal IS NOT NULL)", .{});
             var view: TestingPage = undefined;
             view.open(&read_store, continuation);
@@ -114,7 +113,6 @@ test "terminal call-result import and read failures preserve canonical authority
             var position: u64 = 0;
             while (true) {
                 const entry = view.nextEntry(position) catch |err| {
-                    // A history read answers damage with SessionDamaged, which does not fence the Store.
                     try std.testing.expectEqual(error.SessionDamaged, err);
                     break;
                 } orelse return error.MissingCorruptionFailure;
@@ -429,7 +427,6 @@ const OversizedItem = struct {
                 },
             }
         }
-        // Array 3 holds a hosted call's targets, not the item's own parts (#2369), and each is counted beside its item.
         try std.testing.expectEqual(part_rows, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part WHERE operation_id=?1 AND part_array<>3", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND " ++
             "session_position-item_ordinal=(SELECT min(session_position) FROM model_output_item WHERE operation_id=?1)", .{operation}));
@@ -785,7 +782,6 @@ test "retryable stream rejections retain only the settling Attempt diagnostic th
             try std.testing.expectEqualStrings(diagnostic, resolution.get("content").?.object.get("text").?.string);
             const outcome = parsed.value.object.get("full").?.object.get("turns").?.array.items[0].object.get("outcome").?.object;
             try std.testing.expectEqualStrings("retry_exhausted", outcome.get("code").?.string);
-            // The session report's outcome content is a done Turn's answer; the provider's words are the Turn's `report`, read from its Activity row.
             try std.testing.expect(outcome.get("content").? == .null);
         }
     }.run);

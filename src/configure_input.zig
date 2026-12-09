@@ -1,6 +1,7 @@
 const std = @import("std");
 const ReasoningEffort = @import("model_catalog.zig").ReasoningEffort;
 const PermissionMode = @import("cli_value.zig").PermissionMode;
+const cli_args = @import("cli_args.zig");
 
 pub const OptionalText = struct {
     present: bool = false,
@@ -63,6 +64,62 @@ pub const ConfigureInput = struct {
         self.preferences = .{ .reasoning_effort = saved_effort, .permission_mode = saved_permission };
     }
 };
+
+pub fn fromArguments(parsed: *const cli_args.Parsed, named: ?[]const u8) error{InvalidArguments}!ConfigureInput {
+    const reload_skills = parsed.has("reload-skills");
+    if (reload_skills and named == null) return error.InvalidArguments;
+    if (named != null and named.?.len == 0) return error.InvalidArguments;
+    return .{
+        .store = "",
+        .session = if (named) |reference| .{ .named = reference } else .create,
+        .reload_skills = reload_skills,
+        .parent = given(parsed.get("parent")),
+        .preset = given(parsed.get("preset")),
+        .provider = given(parsed.get("connection")),
+        .model = given(parsed.get("model")),
+        .workspace = given(parsed.get("workspace")),
+        .tools = if (parsed.get("tools")) |text| .{ .cli = text } else null,
+        .loaded_tools = if (parsed.get("loaded-tools")) |text| .{ .cli = text } else null,
+        .permission_mode = given(parsed.get("permission-mode")),
+        .output_schema = if (parsed.has("text-output")) .{ .state = .explicit_null } else .{},
+        .compaction_trigger = if (parsed.get("compaction-trigger")) |text| policy(text) else .{},
+        .output_reservation = if (parsed.get("output-reservation")) |text| policy(text) else .{},
+        .reasoning_effort = if (parsed.get("reasoning-effort")) |text| policy(text) else .{},
+    };
+}
+
+fn given(text: ?[]const u8) OptionalText {
+    return if (text) |value| .{ .present = true, .value = value } else .{};
+}
+
+fn parseConfigure(storage: []u8, args: []const []const u8) !cli_args.Parsed {
+    var fixed = std.heap.FixedBufferAllocator.init(storage);
+    var refusal: cli_args.Refusal = undefined;
+    return cli_args.Command.session_configure.definition().parse(args, fixed.allocator(), &refusal);
+}
+
+test "configure options name the request, and a reload or an empty name needs a named Session" {
+    const Row = struct { args: []const []const u8, named: ?[]const u8, want: error{InvalidArguments}!ConfigureInput };
+    for ([_]Row{
+        .{ .args = &.{}, .named = null, .want = .{ .store = "", .session = .create } },
+        .{ .args = &.{}, .named = "k7m2qx", .want = .{ .store = "", .session = .{ .named = "k7m2qx" } } },
+        .{ .args = &.{}, .named = "", .want = error.InvalidArguments },
+        .{ .args = &.{"--reload-skills"}, .named = null, .want = error.InvalidArguments },
+        .{ .args = &.{"--reload-skills"}, .named = "k7m2qx", .want = .{ .store = "", .session = .{ .named = "k7m2qx" }, .reload_skills = true } },
+        .{ .args = &.{ "--parent", "p1q2r3" }, .named = null, .want = .{ .store = "", .session = .create, .parent = .{ .present = true, .value = "p1q2r3" } } },
+        .{ .args = &.{ "--preset", "review" }, .named = null, .want = .{ .store = "", .session = .create, .preset = .{ .present = true, .value = "review" } } },
+        .{ .args = &.{ "--connection", "work", "--model", "gpt-5" }, .named = null, .want = .{ .store = "", .session = .create, .provider = .{ .present = true, .value = "work" }, .model = .{ .present = true, .value = "gpt-5" } } },
+        .{ .args = &.{ "--workspace", "/w" }, .named = null, .want = .{ .store = "", .session = .create, .workspace = .{ .present = true, .value = "/w" } } },
+        .{ .args = &.{ "--tools", "bash", "--loaded-tools", "none" }, .named = null, .want = .{ .store = "", .session = .create, .tools = .{ .cli = "bash" }, .loaded_tools = .{ .cli = "none" } } },
+        .{ .args = &.{ "--permission-mode", "ask" }, .named = null, .want = .{ .store = "", .session = .create, .permission_mode = .{ .present = true, .value = "ask" } } },
+        .{ .args = &.{"--text-output"}, .named = null, .want = .{ .store = "", .session = .create, .output_schema = .{ .state = .explicit_null } } },
+        .{ .args = &.{ "--compaction-trigger", "default", "--output-reservation", "4096", "--reasoning-effort", "high" }, .named = null, .want = .{ .store = "", .session = .create, .compaction_trigger = .{ .present = true, .value = null }, .output_reservation = .{ .present = true, .value = "4096" }, .reasoning_effort = .{ .present = true, .value = "high" } } },
+    }) |row| {
+        var storage: [4096]u8 = undefined;
+        const parsed = try parseConfigure(&storage, row.args);
+        try std.testing.expectEqualDeep(row.want, fromArguments(&parsed, row.named));
+    }
+}
 
 pub fn policy(text: []const u8) OptionalPolicy {
     return .{ .present = true, .value = if (std.mem.eql(u8, text, "default")) null else text };

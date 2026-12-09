@@ -111,7 +111,6 @@ CLOSING = re.compile(
 
 
 def closing_reference(body) -> str | None:
-    """The first closing reference in the visible body that is not the goal line's leading `Fixes #N`."""
     text = "\n".join(visible_lines(body or ""))
     for match in CLOSING.finditer(text):
         line_start = text.rfind("\n", 0, match.start()) + 1
@@ -169,7 +168,6 @@ SCREENS_LINE = re.compile(r"^Screens:[ \t]*(\S[^\n]*)$", re.M)
 
 
 def named_screens(body) -> list[str]:
-    """The frames states a `Screens: a, b` line names; CI's Screens workflow captures them on every push."""
     found = SCREENS_LINE.search("\n".join(visible_lines(body or "")))
     return [name.strip(" `") for name in found[1].split(",") if name.strip(" `")] if found else []
 
@@ -215,15 +213,11 @@ def live_body(env_body) -> str:
 
 
 def screens_unchanged(compare) -> bool:
-    """Screens captured at an earlier head still show the PR head when GitHub's `compare` of the two says the PR head
-    only adds commits that touch no source file: a push that changes tests or docs keeps its screens."""
     files = compare.get("files")
     # Compare lists at most 300 files; a longer or non-linear history is judged changed.
     if compare.get("status") != "ahead" or not isinstance(files, list) or len(files) >= 300:
         return False
     paths = {name for entry in files for name in (entry.get("filename"), entry.get("previous_filename")) if name}
-    # Any source file counts: admission's sparse checkout has no source tree to tell UI files from the rest, and both
-    # stages must judge alike, so this rule reads only the paths.
     return not any(path.startswith("src/") or path == FRAMES for path in paths)
 
 

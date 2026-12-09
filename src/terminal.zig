@@ -1,14 +1,8 @@
-//! What the terminal Rui draws in can do. Terminals differ in what they announce and what they
-//! support; this file is the one place that knows how, so a new terminal is an entry in `known`
-//! rather than a branch in a caller. Replies the terminal sends while Rui runs (its background
-//! colour, its width method) land on the same `Caps`.
-
 const std = @import("std");
 const gwidth = @import("terminal_width");
 
 pub const Rgb = @import("theme.zig").Rgb;
 
-/// The environment variables that describe the terminal, read once at start.
 pub const Environment = struct {
     term: ?[]const u8 = null,
     lc_all: ?[]const u8 = null,
@@ -16,12 +10,9 @@ pub const Environment = struct {
     lang: ?[]const u8 = null,
     no_color: ?[]const u8 = null,
     colorterm: ?[]const u8 = null,
-    /// The value of each `known` entry's variable.
     recognised: [known.len]?[]const u8 = @splat(null),
-    /// `TERM_PROGRAM_VERSION`, which an entry with `since` reads.
     version: ?[]const u8 = null,
 
-    /// `variables` is the process environment, or anything else with `get(name) ?[]const u8`.
     pub fn read(variables: anytype) Environment {
         var environment: Environment = .{
             .term = variables.get("TERM"),
@@ -36,13 +27,11 @@ pub const Environment = struct {
         return environment;
     }
 
-    /// Whether Rui may draw a full-screen interface; `TERM=dumb` cannot address the cursor.
     pub fn interactive(self: Environment) bool {
         const term = self.term orelse return true;
         return !std.mem.eql(u8, term, "dumb");
     }
 
-    /// A non-empty `NO_COLOR` asks for no colour anywhere Rui writes to a terminal.
     pub fn colour(self: Environment) bool {
         return !nonEmpty(self.no_color);
     }
@@ -77,14 +66,10 @@ fn nonEmpty(value: ?[]const u8) bool {
     return if (value) |text| text.len != 0 else false;
 }
 
-/// A terminal whose differences Rui knows, recognised by a variable it sets in the environment
-/// of the programs it runs. `depth` is the colour depth it supports when `COLORTERM` is absent,
-/// which SSH and some terminals leave unset; `TERM` is the one variable SSH passes on.
 const Known = struct {
     name: []const u8,
     variable: []const u8,
     value: Value = .set,
-    /// The lowest leading number of `TERM_PROGRAM_VERSION` the entry covers.
     since: ?u32 = null,
     /// The variable names the terminal outside a multiplexer, which passes it on unchanged
     /// (screen 4, tmux before 3.2) without drawing RGB colours itself, so a multiplexer's `TERM` overrides it.
@@ -132,7 +117,6 @@ pub const Caps = struct {
 
     width: gwidth.Method = .wcwidth,
 
-    /// Whether the terminal places images (kitty graphics) at a known cell size, so history can draw image tiles.
     images: bool = false,
 
     depth: Depth = .direct,
@@ -141,7 +125,6 @@ pub const Caps = struct {
 
     pub const Depth = enum { none, indexed, direct };
 
-    /// What the terminal answered about images: whether it speaks kitty graphics, and its size in cells and pixels.
     pub const Graphics = struct {
         kitty: bool = false,
         columns: u16 = 0,
@@ -149,45 +132,37 @@ pub const Caps = struct {
         width_pix: u16 = 0,
         height_pix: u16 = 0,
 
-        /// Images are placed only with kitty graphics and a known cell size: a nonzero cell in pixels both ways.
         fn placesImages(self: Graphics) bool {
             if (!self.kitty or self.columns == 0 or self.rows == 0) return false;
             return self.width_pix / self.columns != 0 and self.height_pix / self.rows != 0;
         }
     };
 
-    /// Takes what the terminal answered: the width method it measures graphemes with, and what it said about images.
     pub fn answered(self: *Caps, width: gwidth.Method, graphics: Graphics) void {
         self.width = width;
         self.images = graphics.placesImages();
     }
 
-    /// Takes the width method the screen measured at startup, before the terminal answers.
     pub fn measuredAt(self: *Caps, width: gwidth.Method) void {
         self.width = width;
     }
 
-    /// Takes the background colour the terminal reported.
     pub fn backgroundReported(self: *Caps, rgb: Rgb) void {
         self.background = rgb;
     }
 
-    /// How the terminal measures a character's width, which every text measure must match.
     pub fn measure(self: Caps) gwidth.Method {
         return self.width;
     }
 
-    /// Whether the terminal places images at a known cell size, so history can draw image tiles.
     pub fn placesImages(self: Caps) bool {
         return self.images;
     }
 
-    /// Whether the terminal draws Unicode marks; when not, drawing falls back to ASCII.
     pub fn drawsUnicode(self: Caps) bool {
         return self.unicode;
     }
 
-    /// The terminal shows no colour, so dimming falls back to the dim attribute.
     pub fn colourless(self: Caps) bool {
         return self.depth == .none;
     }
