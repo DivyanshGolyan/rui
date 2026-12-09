@@ -7,10 +7,7 @@ const reply = @import("mcp/reply.zig");
 const result_text = @import("mcp/result_text.zig");
 const server_settings = @import("server_mcp_settings.zig");
 const Bounded = @import("bounded.zig").Bounded;
-
-pub const min_poll_ms = 1_000;
-pub const max_poll_ms = 60_000;
-pub const default_poll_ms = 5_000;
+const task_poll = @import("mcp_task_poll.zig");
 
 const labels: action_attempt.Labels = .{
     .admission = "MCP task admission",
@@ -20,16 +17,9 @@ const labels: action_attempt.Labels = .{
     .failure = "MCP task settlement",
 };
 
-pub fn pollDelayMs(advised: ?u64) u64 {
-    return std.math.clamp(advised orelse default_poll_ms, min_poll_ms, max_poll_ms);
-}
-
-pub fn expired(handed_at_s: u64, ttl_ms: ?u64, now_unix_ms: u64) bool {
-    const ttl = ttl_ms orelse return false;
-    return now_unix_ms >= (handed_at_s *| 1000) +| ttl;
-}
-
-const Want = enum { poll, cancel };
+const pollDelayMs = task_poll.delayMs;
+const expired = task_poll.expired;
+const Want = task_poll.Want;
 
 const Held = struct {
     binding: store.ActionAttemptBinding,
@@ -237,29 +227,22 @@ fn step(entry: *Held, running: *Running, parts: action_attempt.Parts, results: t
         results.allocator.destroy(running);
         entry.running = null;
     }
-    if (entry.want == .cancel) return .drop;
-    const answer = switch (ended) {
-        .answer => |answer| answer,
-        .stopped => return retry(entry, now),
+    const ending: ?result_text.Ending = switch (ended) {
+        .answer => |answer| answer.ended,
+        .stopped => null,
     };
-    switch (answer.ended) {
-        .not_sent, .lost, .timed_out => return retry(entry, now),
-        .outcome => |outcome| switch (outcome) {
-            .task_lost => |lost| if (lost == .unreadable) return retry(entry, now),
-            .task => |task| switch (task.status) {
-                .working => {
-                    entry.delay_ms = pollDelayMs(task.poll_interval_ms);
-                    if (task.ttl_ms) |ttl| entry.ttl_ms = ttl;
-                    return retry(entry, now);
-                },
-                .input_required => return abandon(entry, parts, text.question, now),
-                .completed, .failed, .cancelled => {},
-            },
-            else => {},
+    switch (task_poll.after(entry.want, ending, entry.ttl_ms)) {
+        .drop => return .drop,
+        .retry => return retry(entry, now),
+        .advised => |advice| {
+            entry.delay_ms = advice.delay_ms;
+            entry.ttl_ms = advice.ttl_ms;
+            return retry(entry, now);
         },
-        .truncated, .oversized => {},
+        .question => return abandon(entry, parts, text.question, now),
+        .settle => {},
     }
-    settleAnswer(parts, results, entry, answer);
+    settleAnswer(parts, results, entry, ended.answer);
     return .drop;
 }
 
@@ -288,20 +271,6 @@ const text = struct {
     const expired = "Outcome unknown: the MCP server's task for this call passed its time to live before it reported a result. The call may or may not have run; it was not retried.";
     const server_gone = "Outcome unknown: the MCP server running this call as a task is no longer configured. The call may or may not have run; it was not retried.";
 };
-
-test "a poll waits the server's advice between one second and one minute" {
-    try std.testing.expectEqual(@as(u64, default_poll_ms), pollDelayMs(null));
-    try std.testing.expectEqual(@as(u64, min_poll_ms), pollDelayMs(0));
-    try std.testing.expectEqual(@as(u64, 2_500), pollDelayMs(2_500));
-    try std.testing.expectEqual(@as(u64, max_poll_ms), pollDelayMs(3_600_000));
-}
-
-test "a task's time to live passes only when it has one and it has run out" {
-    try std.testing.expect(!expired(100, null, std.math.maxInt(u64)));
-    try std.testing.expect(!expired(100, 5_000, 104_999));
-    try std.testing.expect(expired(100, 5_000, 105_000));
-    try std.testing.expect(expired(std.math.maxInt(u64), 1, std.math.maxInt(u64)));
-}
 
 test "a held task keeps its address while other tasks join and leave" {
     const allocator = std.testing.allocator;
