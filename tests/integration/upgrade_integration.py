@@ -781,7 +781,6 @@ class TerminalScreen:
 
     def sidebar(self, *, failed=False):
         right = "Update failed" if failed else r"\d+(?:\.\d+)? (?:MB|GB)"
-        # Plain, or on the card's bottom edge: `╰──── Settings ─── 14 MB ──`, with `╯` when the row is the whole screen.
         pattern = re.compile(r"\s*(?:[╰+][─-]*\s)?Settings\s+(?:[─-]+\s)?" + right + r"(?:\s[─-]*)?\s*[╯+]?")
 
         def ready(frame):

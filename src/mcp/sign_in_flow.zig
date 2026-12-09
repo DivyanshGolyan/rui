@@ -161,31 +161,24 @@ pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?
     try discoverResource(io, configured, scope, net, room, arena.allocator(), pending);
     const server = try discoverServer(io, configured, net, room, arena.allocator(), pending);
 
-    switch (registration.choose(client != null, .{ .client_id_metadata = server.client_id_metadata, .registration_endpoint = server.has_registration_endpoint }) orelse return error.NoRegistration) {
-        .configured => {
-            try fill(&pending.client_id, client.?.id);
-            if (client.?.secret) |secret| {
-                try fill(&pending.client_secret, secret);
-                pending.auth_method = server.secret_method orelse return error.ClientAuthUnsupported;
-            }
-        },
-        .metadata_document => try fill(&pending.client_id, registration.document_client_id),
-        .dynamic => {
+    const source: registration.Source = switch (registration.choose(client != null, .{ .client_id_metadata = server.client_id_metadata, .registration_endpoint = server.has_registration_endpoint }) orelse return error.NoRegistration) {
+        .configured => .{ .configured = client.? },
+        .metadata_document => .metadata_document,
+        .dynamic => dynamic: {
             var request: std.Io.Writer = .fixed(&room.form);
             registration.writeRequest(&request) catch return error.TooLong;
             const fields = [_]http.Field{.{ .name = "content-type", .value = "application/json" }};
             const answer = send(io, .{ .url = server.registration_endpoint.slice(), .fields = &fields, .body = request.buffered() }, net, room) orelse return error.RegistrationRefused;
-            const registered = registration.readAnswer(arena.allocator(), answer.status, answer.body) catch |err| switch (err) {
+            break :dynamic .{ .registered = registration.readAnswer(arena.allocator(), answer.status, answer.body) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.RegistrationRefused,
-            };
-            try fill(&pending.client_id, registered.client_id);
-            if (registered.client_secret) |secret| {
-                try fill(&pending.client_secret, secret);
-                pending.auth_method = server.secret_method orelse return error.RegistrationRefused;
-            }
+            } };
         },
-    }
+    };
+    const chosen = try registration.client(source, server.secret_method);
+    try fill(&pending.client_id, chosen.id);
+    if (chosen.secret) |secret| try fill(&pending.client_secret, secret);
+    pending.auth_method = chosen.method;
 }
 
 pub const FinishError = error{

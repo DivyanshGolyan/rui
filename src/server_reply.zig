@@ -58,12 +58,7 @@ pub const After = struct {
     timing: ?ControlTiming = null,
 };
 
-pub const Next = union(enum) {
-    retire,
-    fill,
-    write: i128,
-    wait: i128,
-};
+pub const Next = @import("intake_wait.zig").Wait.Reply;
 
 pub const Reply = struct {
     io: std.Io,

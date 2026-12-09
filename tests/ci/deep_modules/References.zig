@@ -428,9 +428,6 @@ const Pass = struct {
         return if (self.items.get(field).kind == .field) field else null;
     }
 
-    /// A bare enum or union member (`enum { begin, commit }`) parses as a tuple-like
-    /// field whose type expression is its own name, so that identifier is not a use.
-    /// A struct's tuple field (`struct { Thing }`) is a use and stays unmarked.
     fn markMemberNames(self: *Pass) Allocator.Error!void {
         for (0..self.ast.nodes.len) |i| {
             var buffer: [2]Ast.Node.Index = undefined;

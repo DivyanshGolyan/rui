@@ -279,7 +279,6 @@ const bash_arguments: [2][]const u8 = .{ "{\\\"description\\\":\\\"Run\\\",\\\"c
 const message_arguments: [2][]const u8 = .{ "{\\\"id\\\":\\\"zzzzzz\\\",\\\"text\\\":\\\"hi\\\"}", "{\"id\":\"zzzzzz\",\"text\":\"hi\"}" };
 const stop_arguments: [2][]const u8 = .{ "{\\\"action\\\":\\\"1\\\"}", "{\"action\":\"1\"}" };
 
-/// A bypass Session offering an MCP tool, Bash and two built-ins, whose first model Attempt proposed `names` in order.
 fn queueCalls(storage: *Store, tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, names: []const []const u8) !void {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var configuration = try completeConfiguration("ready-calls", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");

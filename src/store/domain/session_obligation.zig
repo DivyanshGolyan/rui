@@ -1,13 +1,3 @@
-//! The `obligation_since` each Session's row states: the time its tree owes work from, reconciled for the Sessions a
-//! commit changed and for every Session above them. `obligation_rule` decides it; the facts it decides from are plain
-//! reads of one Session's own rows by key, four Sessions at a time, so no statement walks a tree.
-//!
-//! The walk reads one level of parents at a time and saves the level's answers before reading the level above, so a
-//! parent's read of its children already states their new answer and no value travels between levels. A cycle in the
-//! parent column, which no spawn makes, ends the walk as corruption instead of turning forever.
-//!
-//! `Oracle` keeps the recursive statement this replaced: it derives the same answer in one statement and the Store
-//! suite checks the two against each other on both engines.
 const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
 const change_ring = @import("../../change_ring.zig");
@@ -23,8 +13,6 @@ pub const read = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// A Session's own unresolved background Action is not owed work: the Session has settled and
-/// the Action's final value arrives later as ordinary input. It only keeps a stop worth offering.
 pub fn backgroundSql(comptime session: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM action_operation action @index(action_operation_acceptance) WHERE action.session_ref=" ++ session ++
         " AND action.acceptance_position IS NULL AND action.background_position IS NOT NULL AND action.resolution_code IS NULL)";
@@ -43,15 +31,12 @@ fn openTurnSql(comptime session: []const u8) []const u8 {
         " AND t.outcome_code IS NULL AND (CASE WHEN t.outcome_code IS NULL THEN t.session_ref END)=" ++ session ++ "))";
 }
 
-/// The admitted time of the Session's earliest input that no Turn took and no stop's cutoff covers.
 fn queuedInputSql(comptime session: []const u8) []const u8 {
     return "(SELECT min(m.admitted_at) FROM admission m @index(admission_session_order) WHERE m.session_ref=" ++ session ++
         " AND m.turn_id IS NULL AND m.admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=" ++ session ++
         " ORDER BY admission_cutoff DESC LIMIT 1),0))";
 }
 
-/// The admitted time behind the Session's earliest publication it has not taken: the first input of the Turn the
-/// publication's Action or ending belongs to.
 fn publicationSql(comptime session: []const u8) []const u8 {
     return "(SELECT min(m.admitted_at) FROM session_link f @index(session_link_feed) " ++
         "LEFT JOIN action_operation a ON f.kind=1 AND a.action_id=f.source_id " ++
@@ -61,7 +46,6 @@ fn publicationSql(comptime session: []const u8) []const u8 {
         "WHERE f.target_ref=" ++ session ++ " AND f.position IS NULL AND " ++ session_link.forwardPresent("f") ++ ")";
 }
 
-/// The admitted time behind the earliest Message a child still owes the Session.
 fn owedMessageSql(comptime session: []const u8) []const u8 {
     return "(SELECT min(m.admitted_at) FROM session_link f @index(session_link_owed_message) " ++
         "JOIN turn t ON t.turn_id=f.source_id JOIN admission m ON m.admission_id=t.first_admission_id " ++
@@ -73,12 +57,9 @@ const Args = struct { one: Ref, two: Ref, three: Ref, four: Ref };
 const in_level = " IN (?1,?2,?3,?4)";
 
 comptime {
-    // One commit changes at most this many Sessions, so a level binds four keys and the rule walks four chains.
     std.debug.assert(obligation_rule.max_chains == change_ring.Touched.max);
 }
 
-/// One level's Sessions, by key: each one's head, its parent, the answer its row states, and the facts the rule
-/// decides the new answer from. An unused place repeats the last Session.
 const facts = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref,s.obligation_since AS saved," ++
         openTurnSql("s.session_ref") ++ " AS open_turn," ++
@@ -109,7 +90,6 @@ const set_since = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// The Sessions of one level and what their read found.
 const Level = struct {
     places: [obligation_rule.max_chains]obligation_rule.Ref = undefined,
     rows: [obligation_rule.max_chains]?FactsRow = @splat(null),
@@ -130,8 +110,6 @@ const Level = struct {
         return out;
     }
 
-    /// The parent of the Session `place` names; null when it is a root, when its parent's row is gone, or when its
-    /// own row is gone. A gone parent ends a chain as a root does, so no walk reads a cycle where a row is missing.
     fn parentOf(level: *const Level, place: obligation_rule.Ref) ?obligation_rule.Ref {
         for (level.places[0..level.count], level.rows[0..level.count]) |*held, *row| {
             if (!std.mem.eql(u8, held, &place)) continue;
@@ -149,8 +127,6 @@ const Level = struct {
     }
 };
 
-/// Saves what every Session at or above the ones `changed` names owes work from, and records each of them as changed
-/// so the Host's readers see the new answer.
 pub fn reconcile(a: anytype, changed: []const rsql.SessionHead) !void {
     std.debug.assert(changed.len > 0 and changed.len <= obligation_rule.max_chains);
     var chains: [obligation_rule.max_chains]obligation_rule.Chain = undefined;
@@ -188,13 +164,10 @@ fn refOf(value: ?Ref) ?obligation_rule.Ref {
     return bytes[0..session_id.bytes].*;
 }
 
-// A gone parent ends the walk as a root does; otherwise the walk never reaches a NULL parent and reads as a cycle.
 fn presentParent(comptime column: []const u8) []const u8 {
     return "CASE WHEN " ++ session_link.present(column) ++ " THEN " ++ column ++ " END";
 }
 
-/// Test oracle: the recursive statement the plain reads replaced. It walks every Session at or above the ones it is
-/// given and derives, in SQL, the answer each of their rows should state, so a test can check the rule against it.
 pub const Oracle = if (@import("builtin").is_test) struct {
     const path_sql = "WITH RECURSIVE obligation_walk(origin_ref,session_ref,parent_ref) AS (" ++
         "SELECT origin.session_ref,origin.session_ref," ++ presentParent("origin.parent_ref") ++ " FROM session origin WHERE origin.session_ref IN (?1,?2,?3,?4) UNION " ++
@@ -221,7 +194,6 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         .compound = true,
     });
 
-    /// What one Session's row states and what the recursive statement derives for it.
     pub const Answers = struct { saved: ?u64, derived: ?u64 };
 
     held: [obligation_rule.max_chains]obligation_rule.Ref = undefined,
@@ -229,7 +201,6 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     derived: [obligation_rule.max_chains]?u64 = @splat(null),
     count: u8 = 0,
 
-    /// Queues the recursive statement over `sessions`, and a read of what their rows state.
     pub fn queue(oracle: *@This(), reader: anytype, sessions: []const obligation_rule.Ref) void {
         oracle.* = .{ .count = @intCast(sessions.len) };
         @memcpy(oracle.held[0..sessions.len], sessions);

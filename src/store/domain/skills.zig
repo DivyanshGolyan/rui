@@ -19,9 +19,6 @@ pub const Initial = union(enum) {
     unavailable,
 };
 
-/// A skills entry carries both the snapshot it announced and its instruction text, and each content row is public
-/// unless a database team deleted it (#2371): a deleted catalog reads as empty and a deleted instruction as
-/// unavailable, never as damage.
 pub fn instructionConsistentSql(comptime e: []const u8) []const u8 {
     return "(" ++ e ++ ".entry_kind=2 AND " ++ e ++ ".turn_id IS NULL AND " ++
         e ++ ".source_revision IS NULL AND " ++ e ++ ".source_admission_id IS NULL AND " ++
@@ -29,15 +26,12 @@ pub fn instructionConsistentSql(comptime e: []const u8) []const u8 {
         content.Field.notPrivate(e ++ ".catalog_content_id") ++ " AND " ++ content.Field.notPrivate(e ++ ".content_id") ++ ")";
 }
 
-/// Whether every skills entry of `session` that `scope` keeps holds a consistent snapshot and instruction.
 pub fn sourcesConsistentSql(comptime session: []const u8, comptime scope: []const u8) []const u8 {
     return "NOT EXISTS(SELECT 1 FROM conversation_entry catalog_entry WHERE catalog_entry.session_ref=" ++ session ++
         " AND catalog_entry.catalog_content_id IS NOT NULL AND (" ++ scope ++ ") AND NOT " ++ instructionConsistentSql("catalog_entry") ++ ")";
 }
 
 pub const latest = rsql.Read(.{
-    // The catalog the Session offers now is the one its newest skills entry announced; a catalog that offers none
-    // was written without an entry and reads as no catalog (#2369).
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,s.workspace," ++ content.Field.columns("catalog", "head.catalog_content_id") ++ "," ++
         "CASE WHEN head.entry_ordinal IS NOT NULL AND " ++ instructionConsistentSql("head") ++ " THEN 1 ELSE 0 END AS source_consistent " ++
         "FROM session s LEFT JOIN conversation_entry head ON head.session_ref=s.session_ref AND head.session_position=" ++
@@ -101,7 +95,6 @@ pub const Appending = struct {
         const session = appending.session;
         content.foundPair(&appending.rows, &appending.metadata, &appending.text);
         if (faults.content_import) return error.InjectedContentImportFailure;
-        // A catalog that offers nothing is announced by nothing and reads as empty, so it stores no content (#2369).
         if (appending.instruction) |bytes| {
             const metadata_id = try content.importBytes(a, &appending.metadata, appending.encoded);
             const position = try (try a.positions(session)).take(1);
@@ -148,7 +141,6 @@ pub const Reading = struct {
             const row = &reading.row;
             const field = try content.Field.maybe(row, "catalog") orelse return .{ .read = .{ .entries = &.{} } };
             if (!row.source_consistent) return error.CorruptStore;
-            // A catalog a database team deleted (#2371) reads as empty, so a reload offers every skill again.
             const text = switch (try content_parts.publicAvailable(field, null)) {
                 .value => |value| value.identity(),
                 .unavailable => return .{ .read = .{ .entries = &.{} } },
@@ -185,8 +177,6 @@ pub const Reading = struct {
 
 pub const ReloadRound = enum { latest, window, append, capture };
 
-/// Reloads a Session's skills catalog, then saves the AGENTS.md files the Host found changed, one paged round each, so
-/// both commit with the reload's outcome.
 pub const Reloading = struct {
     session: rsql.SessionHead,
     candidate: catalog.Catalog,
@@ -230,10 +220,8 @@ pub const Reloading = struct {
         return reloading.advance(a, .{ .changed = .{ .session = reloading.session, .encoded = encoded, .instruction = instruction } });
     }
 
-    /// What the catalog step found: a changed catalog to append, or the reload's settled outcome.
     const Event = union(enum) { changed: Appending, settled: Result };
 
-    /// The one place `phase` moves: a changed catalog appends first; a settled outcome saves the AGENTS.md files next.
     fn advance(reloading: *Reloading, a: anytype, event: Event) !Step {
         switch (event) {
             .changed => |appending| {
@@ -298,7 +286,6 @@ pub const Capture = union(enum) {
     failed: Failure,
 };
 
-/// What a reload re-read: the skills catalog, and the captured AGENTS.md files whose text changed.
 pub const Reload = struct {
     catalog: catalog.Catalog,
     agents_md: []const agents_md.Candidate = &.{},
@@ -306,8 +293,6 @@ pub const Reload = struct {
 
 pub const BoundSkill = struct { name: []const u8, bytes: []const u8 };
 
-/// What the Host read for one Message before its transaction: the skills the Message invokes, and the AGENTS.md files
-/// its Session had not captured when the Host looked.
 pub const Bound = struct {
     skills: []const BoundSkill = &.{},
     agents_md: []const agents_md.Candidate = &.{},
@@ -318,15 +303,11 @@ pub const MessageCapture = union(enum) {
     failed: Failed,
 };
 
-/// A skill the Message invokes could not be read. A door that refuses the Message saves nothing; the child-ending door,
-/// which cannot refuse, still saves `bound`, the AGENTS.md files read beside the skills.
 pub const Failed = struct {
     skill: MessageFailure,
     bound: Bound = .{},
 };
 
-/// A skill a Message invokes, captured beside its admission. It takes the next capture sequence of the Session, which
-/// its AGENTS.md captures share.
 const insert_message_skill = rsql.Write(.{
     .sql = "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id,recorded_at) " ++
         "SELECT s.session_ref," ++ agents_md.next_sequence_sql ++ ",'skill',?2,?3,?4,?5,@now FROM session s WHERE s.session_ref=@session(?1)",
@@ -334,8 +315,6 @@ const insert_message_skill = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// Saves a Message's bound files beside its admission, one paged round each: skills first, then the AGENTS.md candidates
-/// `agents_md.Saving` decides.
 pub const SavingBound = struct {
     admission_id: u64 = 0,
     skills: []const BoundSkill = &.{},

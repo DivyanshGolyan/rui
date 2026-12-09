@@ -64,8 +64,6 @@ def documentation_env():
 
 
 def local_imports(roots):
-    """The tests/ci modules the roots import, transitively: the plan scripts' own imports decide what a copied
-    tree needs."""
     found, pending = set(), list(roots)
     while pending:
         name = pending.pop()
@@ -1122,8 +1120,6 @@ def job_needs(body):
 
 def translate(expression, root, outputs, results, variables):
     expression = re.sub(rf"needs\.{root}\.outputs\.(\w+)", lambda match: repr(outputs.get(match[1], '')), expression)
-    # These entry-point simulations never plan a release. Promotion's artifact
-    # states are exercised separately against the worker's real condition.
     expression = re.sub(r"needs\.\w+\.outputs\.\w+", "''", expression)
     expression = expression.replace('inputs.promotion-head', "''").replace('inputs.release-version', "''")
     expression = re.sub(r"vars\.(\w+)", lambda match: repr(variables.get(match[1], '')), expression)

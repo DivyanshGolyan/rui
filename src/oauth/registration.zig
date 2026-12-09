@@ -4,6 +4,7 @@
 //! Pure: it writes request bodies and reads answers; the Host sends them.
 const std = @import("std");
 const authorize = @import("authorize.zig");
+const grant = @import("grant.zig");
 
 pub const document_client_id = "https://ruicode.com/oauth/client.json";
 pub const document_hosted = false;
@@ -66,6 +67,46 @@ pub fn readAnswer(arena: std.mem.Allocator, status: u16, json: []const u8) Answe
     };
     if (wire.client_id.len == 0) return error.InvalidAnswer;
     return .{ .client_id = wire.client_id, .client_secret = wire.client_secret };
+}
+
+pub const Source = union(enum) { configured: grant.Client, metadata_document, registered: Registered };
+
+pub const ClientError = error{ ClientAuthUnsupported, RegistrationRefused };
+
+pub fn client(source: Source, secret_method: ?grant.AuthMethod) ClientError!grant.Client {
+    return switch (source) {
+        .configured => |configured| if (configured.secret) |secret|
+            .{ .id = configured.id, .secret = secret, .method = secret_method orelse return error.ClientAuthUnsupported }
+        else
+            .{ .id = configured.id },
+        .metadata_document => .{ .id = document_client_id },
+        .registered => |registered| if (registered.client_secret) |secret|
+            .{ .id = registered.client_id, .secret = secret, .method = secret_method orelse return error.RegistrationRefused }
+        else
+            .{ .id = registered.client_id },
+    };
+}
+
+test "a client secret is kept only with a method the server takes, and its source names the refusal" {
+    const Row = struct { source: Source, method: ?grant.AuthMethod, want: ClientError!grant.Client };
+    for ([_]Row{
+        .{ .source = .{ .configured = .{ .id = "own" } }, .method = null, .want = .{ .id = "own" } },
+        .{ .source = .{ .configured = .{ .id = "own" } }, .method = .client_secret_post, .want = .{ .id = "own" } },
+        .{ .source = .{ .configured = .{ .id = "own", .method = .client_secret_basic } }, .method = null, .want = .{ .id = "own" } },
+        .{ .source = .{ .configured = .{ .id = "own", .secret = "s" } }, .method = .client_secret_basic, .want = .{ .id = "own", .secret = "s", .method = .client_secret_basic } },
+        .{ .source = .{ .configured = .{ .id = "own", .secret = "s", .method = .client_secret_basic } }, .method = .client_secret_post, .want = .{ .id = "own", .secret = "s", .method = .client_secret_post } },
+        .{ .source = .{ .configured = .{ .id = "own", .secret = "s" } }, .method = null, .want = error.ClientAuthUnsupported },
+        .{ .source = .metadata_document, .method = null, .want = .{ .id = document_client_id } },
+        .{ .source = .metadata_document, .method = .client_secret_basic, .want = .{ .id = document_client_id } },
+        .{ .source = .{ .registered = .{ .client_id = "client-7", .client_secret = null } }, .method = null, .want = .{ .id = "client-7" } },
+        .{ .source = .{ .registered = .{ .client_id = "client-7", .client_secret = "s" } }, .method = .client_secret_post, .want = .{ .id = "client-7", .secret = "s", .method = .client_secret_post } },
+        .{ .source = .{ .registered = .{ .client_id = "client-7", .client_secret = "s" } }, .method = null, .want = error.RegistrationRefused },
+    }) |row| {
+        const got = client(row.source, row.method);
+        if (row.want) |want| {
+            try std.testing.expectEqualDeep(want, try got);
+        } else |err| try std.testing.expectError(err, got);
+    }
 }
 
 test "registration follows MCP's order: configured, metadata document once hosted, then dynamic" {

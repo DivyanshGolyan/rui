@@ -33,10 +33,6 @@ pub fn recover(f: Facts, replaced: bool) Recover {
     return if (replaced) .rerun else .reconnect;
 }
 
-/// Whether a lost connection can be reconnected and its unsaved transaction given up instead of
-/// fencing the Store: any loss whose outcome is known to be "nothing landed past what we last
-/// saw", with a login to reconnect with. The Host then redoes the lost work from the Store.
-/// An unknown COMMIT outcome is settled first (`settle`), so it reaches here only as not saved.
 pub fn rewinds(f: Facts) bool {
     return f.login and f.failure == .connection_lost;
 }
@@ -144,12 +140,9 @@ test "SH-203 a lost connection is given up and redone exactly when nothing past 
         const want = login and failure == .connection_lost;
         try std.testing.expectEqual(want, rewinds(facts));
         if (want) rewound += 1;
-        // A batch the queue can run again is run again, which a rewind never contradicts: both
-        // need a lost connection and a login, and the rerun is decided first.
         if (defers(facts)) try std.testing.expect(rewinds(facts));
     };
     try std.testing.expectEqual(@as(usize, 4), rewound);
-    // Only an owner row unchanged since our last COMMIT lets the rewound transaction be redone.
     const ours: Owner = .{ .epoch = 5, .commit_seq = 9 };
     try std.testing.expect(rerunAfter(ours, ours));
     try std.testing.expect(!rerunAfter(ours, .{ .epoch = 5, .commit_seq = 10 }));
