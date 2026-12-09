@@ -329,6 +329,13 @@ test "a raw read's reply is one binary column and one row per piece, each value 
         .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row }, .want = error.CorruptStore },
         .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 } }, .want = error.CorruptStore },
         .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 2 }, .{ .bytes = 2 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .bytes = 1 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 0 } }, .want = error.CorruptStore },
+        .{ .events = &.{.{ .columns = 0 }}, .want = error.CorruptStore },
+        // A corrupt shape outranks a gone value; a gone piece still moves the read on to the next piece's length.
+        .{ .events = &.{ .{ .columns = 2 }, .{ .column = 63 }, .row, .{ .value = null } }, .want = error.CorruptStore },
+        .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = null }, .row, .{ .value = 1 }, .{ .bytes = 1 } }, .want = error.ContentNotFound },
+        .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = null }, .row, .{ .value = 2 }, .{ .bytes = 1 } }, .want = error.CorruptStore },
     };
     const source = "abcdefgh";
     for (cases, 0..) |case, number| {
