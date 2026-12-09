@@ -264,9 +264,7 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     try responseStatus(&identity_response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at);
     var identity_json = try json(&wiping, &identity_response);
     defer identity_json.deinit();
-    if (identity_json.value != .object) return error.IdentityMismatch;
-    const actual = identity_json.value.object.get("login") orelse return error.IdentityMismatch;
-    if (actual != .string or !std.ascii.eqlIgnoreCase(actual.string, login)) return error.IdentityMismatch;
+    if (!sameLogin(identity_json.value, login)) return error.IdentityMismatch;
 
     var first_response = try backend.get(test_mode, allocator, io, secret, .{ .pr = pr }, deadline, cancel, origin, null);
     defer first_response.deinit(allocator);
@@ -312,30 +310,19 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     };
     if (@TypeOf(backend.*) == Backend) {
         backend.optional.workflow.selectHead(last.head);
-        if (!rest_exhausted) {
-            if (open) {
-                const first_source = backend.optional.first;
-                backend.optional.first = (first_source + 1) % 3;
-                for (0..3) |index| switch ((first_source + index) % 3) {
-                    0 => if (metadata.base) |base| {
-                        graphql.deadline = optionalDeadline(io, deadline, 1300);
-                        metadata.queue = try optionalQueue(&graphql, pr, last.head, base);
-                    },
-                    1 => {
-                        graphql.deadline = optionalDeadline(io, deadline, 2500);
-                        discussion_poll = try collectDiscussion(&graphql, pr, last.head, login, &backend.optional.discussion);
-                    },
-                    2 => attempts = try optionalAttempts(test_mode, &graphql, pr, last.head, last_json.value, deadline),
-                    else => unreachable,
-                };
-            } else {
-                if (backend.discussion_window == .include_terminal) {
-                    graphql.deadline = optionalDeadline(io, deadline, terminal_discussion_ms);
-                    discussion_poll = try collectDiscussion(&graphql, pr, last.head, login, &backend.optional.discussion);
-                }
-                attempts = try optionalAttempts(test_mode, &graphql, pr, last.head, last_json.value, deadline);
-            }
-        }
+        const plan: OptionalPlan = .of(.{ .open = open, .rest_exhausted = rest_exhausted, .first = backend.optional.first, .has_base = metadata.base != null, .terminal_discussion = backend.discussion_window == .include_terminal });
+        backend.optional.first = plan.next_first;
+        for (plan.slice()) |read| switch (read) {
+            .queue => |ms| {
+                graphql.deadline = optionalDeadline(io, deadline, ms);
+                metadata.queue = try optionalQueue(&graphql, pr, last.head, metadata.base.?);
+            },
+            .discussion => |ms| {
+                graphql.deadline = optionalDeadline(io, deadline, ms);
+                discussion_poll = try collectDiscussion(&graphql, pr, last.head, login, &backend.optional.discussion);
+            },
+            .attempts => attempts = try optionalAttempts(test_mode, &graphql, pr, last.head, last_json.value, deadline),
+        };
     } else if (open and !rest_exhausted) {
         if (metadata.base) |base| metadata.queue = try optionalQueue(&graphql, pr, last.head, base);
     }
@@ -354,6 +341,97 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
         .attempts = attempts,
         .discussion_samples = if (discussion_poll) |poll| poll.samples() else &.{},
     } };
+}
+
+/// Whether GitHub's identity reply names `login` (GitHub logins compare without case).
+fn sameLogin(identity: std.json.Value, login: []const u8) bool {
+    if (identity != .object) return false;
+    const actual = identity.object.get("login") orelse return false;
+    return actual == .string and std.ascii.eqlIgnoreCase(actual.string, login);
+}
+
+test "the identity reply must name the signed-in login, ignoring case" {
+    const Row = struct { body: []const u8, want: bool };
+    for ([_]Row{
+        .{ .body = "{\"login\":\"Octo\"}", .want = true },
+        .{ .body = "{\"login\":\"octo\"}", .want = true },
+        .{ .body = "{\"login\":\"OCTO\",\"id\":1}", .want = true },
+        .{ .body = "{\"login\":\"octopus\"}", .want = false },
+        .{ .body = "{\"login\":\"\"}", .want = false },
+        .{ .body = "{\"login\":1}", .want = false },
+        .{ .body = "{\"login\":null}", .want = false },
+        .{ .body = "{\"name\":\"octo\"}", .want = false },
+        .{ .body = "[\"octo\"]", .want = false },
+        .{ .body = "\"octo\"", .want = false },
+    }) |row| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, row.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(row.want, sameLogin(parsed.value, "octo"));
+    }
+}
+
+/// The optional GraphQL sources one poll reads, in order, each with its time budget, and where the next poll's
+/// rotation starts. An open PR rotates which source goes first so a tight deadline starves none of them; a closed
+/// one reads its discussion (when terminal PRs are watched) and then its attempts. Nothing optional is read once
+/// the REST budget is exhausted, and the merge queue needs a base branch.
+const OptionalPlan = struct {
+    const Read = union(enum) { queue: i64, discussion: i64, attempts };
+    const Facts = struct { open: bool, rest_exhausted: bool, first: u8, has_base: bool, terminal_discussion: bool };
+
+    reads: [3]Read = undefined,
+    len: usize = 0,
+    next_first: u8,
+
+    fn of(facts: Facts) OptionalPlan {
+        var plan: OptionalPlan = .{ .next_first = facts.first };
+        if (facts.rest_exhausted) return plan;
+        if (!facts.open) {
+            if (facts.terminal_discussion) plan.add(.{ .discussion = terminal_discussion_ms });
+            plan.add(.attempts);
+            return plan;
+        }
+        plan.next_first = (facts.first + 1) % 3;
+        for (0..3) |index| switch ((facts.first + index) % 3) {
+            0 => if (facts.has_base) plan.add(.{ .queue = 1300 }),
+            1 => plan.add(.{ .discussion = 2500 }),
+            2 => plan.add(.attempts),
+            else => unreachable,
+        };
+        return plan;
+    }
+
+    fn add(plan: *OptionalPlan, read: Read) void {
+        plan.reads[plan.len] = read;
+        plan.len += 1;
+    }
+
+    fn slice(plan: *const OptionalPlan) []const Read {
+        return plan.reads[0..plan.len];
+    }
+};
+
+test "an open PR rotates its optional sources, a closed one reads discussion then attempts, and an exhausted budget reads none" {
+    const Read = OptionalPlan.Read;
+    const q: Read = .{ .queue = 1300 };
+    const d: Read = .{ .discussion = 2500 };
+    const t: Read = .{ .discussion = terminal_discussion_ms };
+    const a: Read = .attempts;
+    const Row = struct { facts: OptionalPlan.Facts, reads: []const Read, next: u8 };
+    for ([_]Row{
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 0, .has_base = true, .terminal_discussion = false }, .reads = &.{ q, d, a }, .next = 1 },
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 1, .has_base = true, .terminal_discussion = false }, .reads = &.{ d, a, q }, .next = 2 },
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 2, .has_base = true, .terminal_discussion = true }, .reads = &.{ a, q, d }, .next = 0 },
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 0, .has_base = false, .terminal_discussion = false }, .reads = &.{ d, a }, .next = 1 },
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 2, .has_base = false, .terminal_discussion = false }, .reads = &.{ a, d }, .next = 0 },
+        .{ .facts = .{ .open = true, .rest_exhausted = true, .first = 1, .has_base = true, .terminal_discussion = true }, .reads = &.{}, .next = 1 },
+        .{ .facts = .{ .open = false, .rest_exhausted = false, .first = 2, .has_base = true, .terminal_discussion = true }, .reads = &.{ t, a }, .next = 2 },
+        .{ .facts = .{ .open = false, .rest_exhausted = false, .first = 0, .has_base = true, .terminal_discussion = false }, .reads = &.{a}, .next = 0 },
+        .{ .facts = .{ .open = false, .rest_exhausted = true, .first = 0, .has_base = false, .terminal_discussion = true }, .reads = &.{}, .next = 0 },
+    }) |row| {
+        const plan: OptionalPlan = .of(row.facts);
+        try std.testing.expectEqualDeep(row.reads, plan.slice());
+        try std.testing.expectEqual(row.next, plan.next_first);
+    }
 }
 
 noinline fn collectDiscussion(graphql: anytype, pr: watch.PrKey, head: watch.Digest, login: []const u8, schedule: *DiscussionSchedule) error{Cancelled}!?discussion.Poll {
