@@ -64,9 +64,9 @@ pub const ConnectionUpdate = union(enum) {
 pub const ConnectionBackend = struct {
     allocator: std.mem.Allocator,
     detail: *const fn (*anyopaque, DetailRequest) anyerror!void,
-    submit: *const fn (*anyopaque, connection.Name, host_settings.ConnectionChange) anyerror!void,
+    submit: *const fn (*anyopaque, *connection_edit_job.Request) anyerror!void,
     check: ?struct {
-        submit: *const fn (*anyopaque, u64, connection.Name, host_settings.ConnectionChange) anyerror!void,
+        submit: *const fn (*anyopaque, u64, *connection_edit_job.Request) anyerror!void,
         cancel: *const fn (*anyopaque, u64) void,
     } = null,
 };
@@ -640,18 +640,18 @@ fn closeConnectionEditor(self: *Self) void {
     self.requests.close_editor = false;
 }
 
-fn submitConnection(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
+fn submitConnection(raw: *anyopaque, request: *connection_edit_job.Request) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const backend = self.backend.?;
-    try backend.edit_connections.?.submit(backend.context, name, change);
+    try backend.edit_connections.?.submit(backend.context, request);
     self.requests.connection_edit = true;
 }
 
-fn submitConnectionCheck(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
+fn submitConnectionCheck(raw: *anyopaque, request: *connection_edit_job.Request) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const backend = self.backend.?;
     const ticket = self.requests.check_ticket +% 1;
-    try backend.edit_connections.?.check.?.submit(backend.context, ticket, name, change);
+    try backend.edit_connections.?.check.?.submit(backend.context, ticket, request);
     self.requests.check_ticket = ticket;
     self.requests.check = ticket;
 }
@@ -996,10 +996,12 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.requested_detail = request;
     }
-    fn removeConnection(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
+    fn removeConnection(raw: *anyopaque, request: *connection_edit_job.Request) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
+        const change = request.change.?;
         if (change != .remove) return error.UnexpectedConnectionEdit;
-        self.removed = .{ .name = name, .revision = change.remove };
+        self.removed = .{ .name = request.name, .revision = change.remove };
+        request.destroy(std.testing.allocator);
     }
     fn connections(raw: *anyopaque) ?ConnectionsSnapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
