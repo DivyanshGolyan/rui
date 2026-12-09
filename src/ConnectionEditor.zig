@@ -699,3 +699,19 @@ test "Connection draft Test uses the Save candidate and cancels when the draft c
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
 }
+
+test "Connection editor ignores a system shortcut in a text field and still takes typing" {
+    var fixture: TestBackend = .{ .want = .{ .remove = @splat(0) } };
+    var drive = try TestDriver.init(.add, &fixture);
+    defer drive.deinit();
+    _ = try drive.frame(46, 30);
+    // Cmd-Shift-4 (a macOS screenshot) and Option-x reach Rui as keys with modifiers it binds to nothing.
+    for ([_]vaxis.Key{ .{ .codepoint = '4', .mods = .{ .super = true, .shift = true } }, .{ .codepoint = 'x', .mods = .{ .alt = true } } }) |shortcut| {
+        try drive.send(.{ .key_press = shortcut });
+        _ = try drive.frame(46, 30);
+        try std.testing.expectEqual(@as(?[]const u8, null), drive.editor.issue);
+    }
+    try drive.send(.{ .key_press = .{ .codepoint = 'e', .text = "e" } });
+    try std.testing.expectEqualStrings("e", drive.editor.id.text());
+    try std.testing.expectEqual(@as(?[]const u8, null), drive.editor.issue);
+}

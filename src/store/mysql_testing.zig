@@ -34,7 +34,7 @@ pub fn connection() !*wire.Connection {
         defer refusal.deinit();
         try root.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = "mysql" }, &refusal.writer);
         opened = true;
-        for (schema.mysql_session) |sql| try run(sql);
+        try run(schema.mysql_session);
         try run("SET SESSION sql_log_bin=0");
     }
     return &root;
@@ -1289,13 +1289,16 @@ test "store.mysql live every message carries the session settings, so none relie
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     const conn = &storage.engine.mysql.state.connection;
-    try conn.query("SET SESSION sql_mode='',SESSION group_concat_max_len=4");
+    try conn.query("SET NAMES latin1,SESSION sql_mode='',SESSION group_concat_max_len=4," ++
+        "SESSION cte_max_recursion_depth=7,SESSION autocommit=0,SESSION optimizer_switch='block_nested_loop=on'");
     while (!conn.isReady()) switch (try conn.next()) {
         .ok => {},
         else => return error.TestUnexpectedResult,
     };
-    try conn.query("SELECT @@session.group_concat_max_len,INSTR(@@session.sql_mode,'NO_BACKSLASH_ESCAPES')>0");
-    const Row = struct { len: u64, escapes_off: u64 };
+    try conn.query("SELECT @@session.collation_connection,INSTR(@@session.sql_mode,'NO_BACKSLASH_ESCAPES')>0," ++
+        "@@session.group_concat_max_len,@@session.cte_max_recursion_depth,@@session.autocommit," ++
+        "INSTR(@@session.optimizer_switch,'block_nested_loop=off')>0");
+    const Row = struct { collation: Bounded(64), escapes_off: u64, group_concat: u64, recursion: u64, autocommit: u64, nested_loop_off: u64 };
     var columns: rows.Columns(Row) = undefined;
     var got: ?Row = null;
     while (!conn.isReady()) switch (try conn.next()) {
@@ -1308,8 +1311,12 @@ test "store.mysql live every message carries the session settings, so none relie
         .rows_end => {},
         else => return error.TestUnexpectedResult,
     };
-    try std.testing.expect(got.?.len > 4);
+    try std.testing.expectEqualStrings("utf8mb4_0900_bin", got.?.collation.slice());
     try std.testing.expectEqual(@as(u64, 1), got.?.escapes_off);
+    try std.testing.expectEqual(schema.mysql_group_concat_max_len, got.?.group_concat);
+    try std.testing.expectEqual(schema.mysql_recursive_limit, got.?.recursion);
+    try std.testing.expectEqual(@as(u64, 1), got.?.autocommit);
+    try std.testing.expectEqual(@as(u64, 1), got.?.nested_loop_off);
     try std.testing.expectEqual(@as(u64, 1), try liveWrite(&storage, live_noop, .{}));
     try std.testing.expect(!storage.isFenced());
 }

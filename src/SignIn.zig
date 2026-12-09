@@ -1407,7 +1407,8 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
         if (fault != .typed_overflow) try std.testing.expectEqualStrings(before, editor.text());
         if (!paste) {
             try std.testing.expectEqual(@as(?core.Field, null), form.refusedField());
-            try std.testing.expect(std.mem.indexOf(u8, status, " · text couldn't be entered") != null);
+            // A key with no meaning here types nothing and says nothing.
+            try std.testing.expectEqual(fault != .unbound, std.mem.indexOf(u8, status, " · text couldn't be entered") != null);
             try std.testing.expect(std.mem.indexOf(u8, status, "Paste refused") == null);
             const extra = editor.text().len - before.len;
             const deletes = try arena.allocator().alloc(u8, extra);
@@ -2055,7 +2056,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
 test "Sign-in cleanup failure retains original error resource identity and departure recovery" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var path: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
+    var path: @FieldType(host_start.Connection, "key_file") = .{};
     try path.set("/synthetic path/.openai-owned.key");
     var page: Self = .{ .run = .{ .outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.DirectorySyncFailed, .cleanup = .{ .cause = error.AccessDenied, .key_file = path } } } } } } };
     var report: std.Io.Writer.Allocating = .init(arena.allocator());
@@ -2187,7 +2188,7 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         try page.advance(&rig.ctx);
         try std.testing.expect(page.receipts.kept != null);
         try page.stageReceipt(null);
-        var key_file: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
+        var key_file: @FieldType(host_start.Connection, "key_file") = .{};
         try key_file.set("/synthetic owned/.openai-retained.key");
         page.state = .{ .page = .{ .saving = .key } };
         page.run.outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.InjectedCredentialWriteFailure, .cleanup = .{ .cause = error.AccessDenied, .key_file = key_file } } } } };
@@ -2411,8 +2412,8 @@ test "Sign-in receipt budget admits full escaped cleanup identity and refuses cu
     try rig.open();
     defer rig.close();
     const page = &rig.page;
-    var path: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
-    var native_path: [@import("host_settings.zig").max_path_bytes]u8 = @splat(1);
+    var path: @FieldType(host_start.Connection, "key_file") = .{};
+    var native_path: @FieldType(@FieldType(host_start.Connection, "key_file"), "bytes") = @splat(1);
     native_path[0] = '/';
     try path.set(&native_path);
     const retained: Outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.RetainedSaveCause, .cleanup = .{ .cause = error.RetainedCleanupCause, .key_file = path } } } } };

@@ -12,7 +12,7 @@ const AppSettings = @import("app_settings.zig");
 const connection_editor = @import("connection_edit_job.zig");
 const SavedConnections = @import("host_start.zig").SavedConnections;
 const ConnectionChange = @import("host_start.zig").ConnectionChange;
-const ConnectionName = @import("connection.zig").Name;
+const ConnectionName = @import("connection_name.zig").Name;
 const SignIn = @import("SignIn.zig");
 const AppScreen = @import("AppScreen.zig");
 const GroupedList = @import("GroupedList.zig");
@@ -197,7 +197,7 @@ const DefaultsEdit = struct {
     }
 };
 
-const MoveRequest = struct { name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction };
+const MoveRequest = struct { name: @import("connection_name.zig").Name, direction: @import("connection_order.zig").Direction };
 
 const Prospect = struct {
     creation: SessionFrontend.FirstCreation,
@@ -307,6 +307,8 @@ connection_failures: @import("connection_receipts.zig") = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
+/// The fixed memory the overview core's lists live in, lent to `state` at its init.
+storage: *view.Storage,
 /// The Host's model menu as last installed: a runtime cache beside the core, which knows only
 /// its facts and moves `models.revision` when an answer's menu replaces it.
 models_menu: model_picker.Menu = .{},
@@ -321,7 +323,7 @@ restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
 /// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
 /// What the last finished reorder came to; a queued or running one shows as moving instead.
-last_move: ?struct { name: @import("connection.zig").Name, what: @import("connections_panel.zig").Moved } = null,
+last_move: ?struct { name: @import("connection_name.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
 attention: *TerminalApp.Attention = undefined,
 /// The open chat draft's image thumbnails in the terminal; none while no chat is open.
@@ -1601,6 +1603,8 @@ pub fn printFailure(err: anyerror, store: []const u8, session: ?view.Reference, 
 fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operations, interrupted: *client.Cancellation) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
+    const storage: *view.Storage = try .create(init.gpa);
+    errdefer storage.destroy(init.gpa);
     self.* = .{
         .init = init,
         .memory_override = process_memory.testOverride(init.environ_map.get("RUI_TEST_MEMORY_BYTES")),
@@ -1608,6 +1612,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .hooks = hooks,
         .ops = ops,
         .state = undefined,
+        .storage = storage,
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
@@ -1622,8 +1627,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_settings_line = .{ .props = .{ .caps = self.caps }, .userdata = self, .on_click = appClick };
     self.app_sessions.present(.{ .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick }, .on_pointer = .{ .userdata = self, .moved = appPointer } });
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
-    try self.state.init(init.gpa, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
-    errdefer self.state.deinit();
+    self.state.init(storage, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
     self.state.search = &self.search;
     if (options.launch) |launch| self.host.apply(.{ .launched = launch });
     return self;
@@ -1784,10 +1788,10 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             if (overview.worker.thread != null and overview.job == .connection_check and overview.job.connection_check.ticket == ticket)
                 overview.worker.cancel();
         }
-        fn checkConnection(raw: *anyopaque, name: @import("connection.zig").Name) void {
+        fn checkConnection(raw: *anyopaque, name: @import("connection_name.zig").Name) void {
             view.checkConnection(&owner(raw).state, name);
         }
-        fn moveConnection(raw: *anyopaque, name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction) void {
+        fn moveConnection(raw: *anyopaque, name: @import("connection_name.zig").Name, direction: @import("connection_order.zig").Direction) void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full() or overview.queuedOrRunning(.move) != null) return;
             overview.queue(.{ .move = .{ .name = name, .direction = direction } });
@@ -1802,13 +1806,13 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             const shown: AppSettings.RestartView = if (overview.queuedOrRunning(.restart) != null) .running else if (overview.restarted) |category| .{ .done = category } else .idle;
             return .{ .view = shown, .words = overview.restart_words.slice() };
         }
-        fn movedOf(raw: *anyopaque, name: @import("connection.zig").Name) ?@import("connections_panel.zig").Moved {
+        fn movedOf(raw: *anyopaque, name: @import("connection_name.zig").Name) ?@import("connections_panel.zig").Moved {
             const overview = owner(raw);
             if (overview.queuedOrRunning(.move)) |job| return if (job.move.name.eql(name)) .moving else null;
             const last = overview.last_move orelse return null;
             return if (last.name.eql(name)) last.what else null;
         }
-        fn connectionCheck(raw: *anyopaque, name: @import("connection.zig").Name) Refresh.Check {
+        fn connectionCheck(raw: *anyopaque, name: @import("connection_name.zig").Name) Refresh.Check {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
@@ -1831,7 +1835,7 @@ fn destroy(self: *Self) void {
     for (self.commands.queued()) |job| job.deinit(self.init.gpa);
     self.closeLine();
     if (self.scratch) |file| file.close(self.init.io);
-    self.state.deinit();
+    self.storage.destroy(self.init.gpa);
     self.models_menu.deinit(self.init.gpa);
     self.answer.deinit(self.init.gpa);
     self.init.gpa.destroy(self);
@@ -6001,7 +6005,7 @@ test "pending model discovery yields to queued Session work and list reads" {
     const overview = rig.overview;
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
-    view.checkConnection(&overview.state, @import("connection.zig").Name.parse("work").?);
+    view.checkConnection(&overview.state, @import("connection_name.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -6034,7 +6038,7 @@ test "new connection checks supersede pending refreshes and expiry preserves the
     Stub.requests = 0;
     const overview = rig.overview;
     _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}));
-    const account = @import("connection.zig").Name.parse("work").?;
+    const account = @import("connection_name.zig").Name.parse("work").?;
     view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
     try rig.answered();
@@ -6074,7 +6078,7 @@ test "model refresh worker installs a successful reply" {
     _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}));
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
-    view.checkConnection(&overview.state, @import("connection.zig").Name.parse("work").?);
+    view.checkConnection(&overview.state, @import("connection_name.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -6106,8 +6110,8 @@ test "Settings' check of a connection runs the model refresh and reads back why 
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    const checked = @import("connection.zig").Name.parse("work").?;
-    const other = @import("connection.zig").Name.parse("home").?;
+    const checked = @import("connection_name.zig").Name.parse("work").?;
+    const other = @import("connection_name.zig").Name.parse("home").?;
     const backend = overview.settingsBackend();
     try std.testing.expectEqual(Refresh.Check.idle, backend.check_of.?(backend.context, checked));
     backend.check_connection.?(backend.context, checked);
@@ -6135,7 +6139,7 @@ test "Draft Test checks on the command queue cancel by ticket and free what they
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    const name = @import("connection.zig").Name.parse("work").?;
+    const name = @import("connection_name.zig").Name.parse("work").?;
     const backend = overview.settingsBackend();
     const check = backend.edit_connections.?.check.?;
     const Held = struct {
@@ -7402,8 +7406,8 @@ test "Settings' reorder of a connection runs off the event loop, shows saving un
     const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    const moved = @import("connection.zig").Name.parse("work").?;
-    const other = @import("connection.zig").Name.parse("home").?;
+    const moved = @import("connection_name.zig").Name.parse("work").?;
+    const other = @import("connection_name.zig").Name.parse("home").?;
     const backend = overview.settingsBackend();
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
     backend.move_connection.?(backend.context, moved, .down);
@@ -7521,7 +7525,7 @@ test "A reorder asked before the terminal leaves is written and reported on depa
     defer private.close(std.testing.io);
     var store_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const store = store_path[0..try private.realPath(std.testing.io, &store_path)];
-    const name = @import("connection.zig").Name.parse("work").?;
+    const name = @import("connection_name.zig").Name.parse("work").?;
     const Moved = @import("connections_panel.zig").Moved;
     // Written and settled: the store has no settings document, so the answer is "not in host.json" and nothing is reported.
     {
@@ -8210,7 +8214,7 @@ fn sui4ModelFilter() !void {
         try std.testing.expect(try rig.press("\r") == null);
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqualStrings(id, overview.app_session.?.frontend.?.draftCreation().?.route.model.slice());
-        try std.testing.expect(overview.app_session.?.frontend.?.draftCreation().?.route.connection.eql(@import("connection.zig").Name.parse(provider).?));
+        try std.testing.expect(overview.app_session.?.frontend.?.draftCreation().?.route.connection.eql(@import("connection_name.zig").Name.parse(provider).?));
     };
 }
 

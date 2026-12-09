@@ -596,17 +596,25 @@ pub const mysql_recursive_limit: u64 = blk: {
     break :blk limit;
 };
 
-pub const mysql_session = [_][:0]const u8{
-    "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin",
-    "SET SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES'",
-    std.fmt.comptimePrint("SET SESSION group_concat_max_len={d}", .{tool_name.max_offered_names_bytes}),
-    std.fmt.comptimePrint("SET SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}),
-    "SET SESSION autocommit=1",
+/// The widest joined list of a Session's offered tool names a read may return.
+pub const mysql_group_concat_max_len: u64 = tool_name.max_offered_names_bytes;
+
+/// How strictly MySQL reads the statements rsql writes: every rejection Rui wants is named here.
+pub const mysql_sql_mode = "ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE," ++
+    "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES";
+
+/// The settings every message to a MySQL Store opens with, so none of them relies on the message before it: a pool
+/// in front of MySQL may hand the next message a different server connection. One statement, which the server
+/// parses once and answers with one OK.
+pub const mysql_session = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin" ++
+    ",SESSION sql_mode='" ++ mysql_sql_mode ++ "'" ++
+    std.fmt.comptimePrint(",SESSION group_concat_max_len={d}", .{mysql_group_concat_max_len}) ++
+    std.fmt.comptimePrint(",SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}) ++
+    ",SESSION autocommit=1" ++
     // MySQL 8.4.13 answers a dependent subquery wrongly when it runs a hash join whose build side filters on the
     // outer row: it reuses one outer row's hash table for the next (#3264's readiness statement gave every Session
     // the first Session's MCP call). Rui's reads are index walks, so no hash join is worth that risk.
-    "SET SESSION optimizer_switch='block_nested_loop=off'",
-};
+    ",SESSION optimizer_switch='block_nested_loop=off'";
 
 const MysqlObjects = union(enum) { refused: []const u8, objects: []const Object };
 
@@ -1820,12 +1828,8 @@ test "a MySQL key wider than InnoDB keeps is refused" {
 }
 
 test "MySQL sessions read literals as rsql copies them, and strictly" {
-    const prefix = "SET SESSION sql_mode='";
-    const mode = for (mysql_session) |statement| {
-        if (std.mem.startsWith(u8, statement, prefix)) break statement[prefix.len .. statement.len - 1];
-    } else return error.NoSqlMode;
     for ([_][]const u8{ "NO_BACKSLASH_ESCAPES", "STRICT_ALL_TABLES", "ERROR_FOR_DIVISION_BY_ZERO", "ONLY_FULL_GROUP_BY" }) |wanted| {
-        var names = std.mem.tokenizeScalar(u8, mode, ',');
+        var names = std.mem.tokenizeScalar(u8, mysql_sql_mode, ',');
         const found = while (names.next()) |name| {
             if (std.mem.eql(u8, name, wanted)) break true;
         } else false;

@@ -237,6 +237,7 @@ test "a new Store draws its own Store id, keeps it, and is refused without it" {
 
 /// The CREATE INDEX statements a rebuilt content table needs back, since DROP TABLE drops them.
 const content_indexes = blk: {
+    @setEvalBranchQuota(store_schema.objects_quota);
     var text: []const u8 = "";
     for (store_schema.objects(.sqlite)) |object| {
         if (object.kind == .index and std.mem.indexOf(u8, object.sql, " ON content(") != null) text = text ++ "; " ++ object.sql;

@@ -603,6 +603,7 @@ test "a Store at the maximum path backs itself up before a migration" {
 
 fn objectSql(comptime name: []const u8) [:0]const u8 {
     comptime {
+        @setEvalBranchQuota(store_schema.objects_quota);
         for (store_schema.objects(.sqlite)) |object| if (std.mem.eql(u8, object.name, name)) {
             const terminated = object.sql ++ "\x00";
             return terminated[0..object.sql.len :0];
