@@ -3,6 +3,7 @@ const protocol = @import("protocol.zig");
 const named_scratch = @import("named_scratch.zig");
 const SchemaEncoder = @import("schema_json.zig").Encoder;
 const ScratchBudget = @import("ScratchBudget.zig");
+const ingress_scan = @import("ingress_scan.zig");
 
 pub const Custody = @import("content_custody.zig");
 pub const ContentField = Custody.ContentField;
@@ -35,8 +36,8 @@ pub const Ingress = struct {
     options: ParseOptions,
     metadata: std.ArrayList(u8) = .empty,
     received: u64 = 0,
-    lexical: enum { plain, string, escape } = .plain,
-    content_state: enum { metadata, awaiting_quote, awaiting_schema, awaiting_part, capturing, capturing_schema, capturing_part } = .metadata,
+    lexical: ingress_scan.Lexical = .plain,
+    content_state: ingress_scan.Content = .metadata,
     schema_root: @import("schema_json.zig").Root = .object,
     parts_capture: ?@import("InputCapture.zig") = null,
     parts_loan: ?@import("InputCapture.zig").Loan = null,
@@ -76,91 +77,56 @@ pub const Ingress = struct {
         for (bytes) |byte| {
             if (self.complete) return error.TrailingInput;
             self.received += 1;
-            switch (self.content_state) {
-                .metadata => {},
-                .awaiting_quote, .awaiting_schema => {
-                    switch (byte) {
-                        ' ', '\t', '\r', '\n' => continue,
-                        '"', '{', '[' => {
-                            const schema = self.content_state == .awaiting_schema;
-                            const opener: u8 = if (!schema) '"' else if (self.schema_root == .array) '[' else '{';
-                            if (byte != opener) return error.InvalidJsonShape;
-                            try self.capture.init(self.options, @intCast(self.content_count + 1));
-                            if (schema) {
-                                self.content_state = .capturing_schema;
-                                self.schema_encoder = SchemaEncoder.initRoot(self.allocator, self.schema_root);
-                                _ = try self.schema_encoder.feed(byte, &self.capture.sink);
-                            } else {
-                                self.content_state = .capturing;
-                                self.decoder = .{};
-                            }
-                            continue;
-                        },
-                        'n' => self.content_state = .metadata,
-                        else => return error.InvalidJsonShape,
-                    }
+            switch (ingress_scan.step(.{ .content = self.content_state, .lexical = self.lexical, .root = self.schema_root, .metadata = self.metadata.items }, byte)) {
+                .skip => {},
+                .invalid => return error.InvalidJsonShape,
+                .open_string => {
+                    try self.capture.init(self.options, @intCast(self.content_count + 1));
+                    self.content_state = .capturing;
+                    self.decoder = .{};
                 },
-                .awaiting_part => switch (byte) {
-                    ' ', '\t', '\r', '\n' => continue,
-                    '"' => {
-                        try self.startPart();
-                        self.decoder = .{};
-                        self.content_state = .capturing_part;
-                        continue;
-                    },
-                    else => return error.InvalidJsonShape,
+                .open_schema => {
+                    try self.capture.init(self.options, @intCast(self.content_count + 1));
+                    self.content_state = .capturing_schema;
+                    self.schema_encoder = SchemaEncoder.initRoot(self.allocator, self.schema_root);
+                    _ = try self.schema_encoder.feed(byte, &self.capture.sink);
                 },
-                .capturing_part => {
+                .open_part => {
+                    try self.startPart();
+                    self.decoder = .{};
+                    self.content_state = .capturing_part;
+                },
+                .capture_part => {
                     if (self.options.content_faults.write) return error.InjectedContentWriteFailure;
                     if (try self.decoder.feed(byte, &self.part_sink)) {
                         self.part_started += 1;
                         self.content_state = .metadata;
-                        try self.append('"');
-                        try self.append('"');
+                        for (ingress_scan.placeholder(.string)) |placed| try self.append(placed);
                         try self.preview();
                     }
-                    continue;
                 },
-                .capturing, .capturing_schema => {
-                    const schema = self.content_state == .capturing_schema;
-                    const done = if (schema) try self.schema_encoder.feed(byte, &self.capture.sink) else try self.decoder.feed(byte, &self.capture.sink);
+                .capture => |captured| {
+                    const done = switch (captured) {
+                        .string => try self.decoder.feed(byte, &self.capture.sink),
+                        .schema => try self.schema_encoder.feed(byte, &self.capture.sink),
+                    };
                     if (done) {
                         self.contents[self.content_count] = try self.capture.seal();
                         self.content_count += 1;
                         self.capture.deinit();
-                        if (schema) self.schema_encoder.deinit();
+                        if (captured == .schema) self.schema_encoder.deinit();
                         self.content_state = .metadata;
-                        try self.append(if (schema) '[' else '"');
-                        try self.append(if (schema) ']' else '"');
+                        for (ingress_scan.placeholder(captured)) |placed| try self.append(placed);
                         try self.preview();
                     }
-                    continue;
+                },
+                .lex => |lexed| {
+                    self.content_state = .metadata;
+                    self.lexical = lexed.lexical;
+                    if (lexed.emit) |emitted| try self.append(emitted);
+                    if (lexed.boundary) try self.preview();
                 },
             }
-            var boundary = false;
-            switch (self.lexical) {
-                .plain => switch (byte) {
-                    ' ', '\t', '\r', '\n' => {
-                        if (self.metadata.items.len == 0 or self.metadata.items[self.metadata.items.len - 1] != ' ')
-                            try self.append(' ');
-                        continue;
-                    },
-                    '"' => self.lexical = .string,
-                    '{', '}', '[', ']', ',', ':' => boundary = true,
-                    else => {},
-                },
-                .string => switch (byte) {
-                    '"' => {
-                        self.lexical = .plain;
-                        boundary = true;
-                    },
-                    '\\' => self.lexical = .escape,
-                    else => {},
-                },
-                .escape => self.lexical = .string,
-            }
-            try self.append(byte);
-            if (boundary) try self.preview();
         }
     }
 
