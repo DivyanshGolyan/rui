@@ -3658,7 +3658,7 @@ fn heldOriginal(self: *const Self) ?session_notice.Held {
 fn runLine(self: *Self) !void {
     const text = self.input.composition().bytes;
     const line = switch (slash_route.lineRun(text, info_save.saving(self.panel.saveEffect()), self.upgradePhase())) {
-        .busy => |said| return self.notice.update(.{ .post = said }),
+        .awaiting_save => |said| return self.notice.update(.{ .post = said }),
         .run => |run| run,
     };
     if (line.configure) |configure| {
