@@ -400,19 +400,12 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
         stderr.diagnostic("rui: setup needs an absolute HOME; no preferences saved.\n", .{});
         return error.HomeUnavailable;
     };
-    var edit: preferences.Edit = .{};
-    if (parsed.get("store")) |store| edit.store = .{ .set = store };
-    if (parsed.get("connection")) |name| edit.provider = .{ .set = name };
-    if (parsed.get("model")) |model| edit.model = .{ .set = model };
-    if (parsed.has("clear-model")) edit.model = .clear;
-    if (parsed.get("notifications")) |choice| edit.notifications = if (std.mem.eql(u8, choice, "on")) true else if (std.mem.eql(u8, choice, "off")) false else return error.InvalidArguments;
-    if (parsed.get("reasoning-effort")) |text| edit.reasoning_effort = try effortEdit(text);
-    if (parsed.get("permission-mode")) |text| edit.permission_mode = .{ .set = std.meta.stringToEnum(cli_value.PermissionMode, text).? };
-    const changed = edit.store != .keep or edit.provider != .keep or edit.model != .keep or edit.notifications != null or edit.reasoning_effort != .keep or edit.permission_mode != .keep;
+    const edit = try @import("setup_input.zig").edit(parsed);
+    const changed = edit.changes();
     const local = localReadiness(init);
     const saved_before: ?preferences.Values = if (edit.store == .set) null else preferences.load(home) catch null;
     var planned_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const planned_store: ?[]const u8 = if (edit.store == .set) edit.store.set else if (saved_before) |*saved| (if (saved.store.len != 0) saved.store.slice() else preferences.defaultStore(home, &planned_buffer) catch null) else null;
+    const planned_store: ?[]const u8 = if (edit.store == .set) edit.store.set else if (saved_before) |*saved| saved.chosenStore(preferences.defaultStore(home, &planned_buffer)) else null;
     const planned_paths: ?platform.Paths = if (planned_store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
     const overlay = if (planned_paths != null) storeReadiness(init, planned_store.?, local) else defaults_report.overlayStore(local, null);
     const readiness = overlay.readiness;
@@ -426,7 +419,7 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     };
     if (parsed.get("model")) |model| try admitModel(model);
     var fallback_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const prospective_store: ?[]const u8 = if (values.store.len != 0) values.store.slice() else preferences.defaultStore(home, &fallback_buffer) catch null;
+    const prospective_store = values.chosenStore(preferences.defaultStore(home, &fallback_buffer));
     const available_store: ?platform.Paths = if (prospective_store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
     const report_host: defaults_report.Host = if (available_store) |*paths| switch (client.hostStatusAt(init.io, paths, null)) {
         .ready => |current| .{ .ready = current.capabilities },
@@ -863,13 +856,6 @@ fn planIssuer(init: std.process.Init, record: credential_location.Record, fixtur
     const base = providers.responsesBase(endpoint) orelse return error.InvalidArguments;
     if (!std.mem.startsWith(u8, base, "http://127.0.0.1:")) return error.InvalidArguments;
     return .{ .fixture = base };
-}
-
-fn effortEdit(text: []const u8) !@FieldType(preferences.Edit, "reasoning_effort") {
-    return @import("preference_document.zig").EffortEdit.fromText(text) orelse {
-        stderr.diagnostic("rui: --reasoning-effort is none, low, medium, high, xhigh, max or default; no preferences saved.\n", .{});
-        return error.InvalidArguments;
-    };
 }
 
 fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
@@ -2608,29 +2594,9 @@ test "configure reads every content setting's file from its option" {
 fn configure(init: std.process.Init, requester: client.Requests, parsed: *const cli_args.Parsed, live: ?LiveAddress, start: bool, observed: ?*@import("configure_outcome.zig").Outcome) !bool {
     const io = init.io;
     const named = if (live) |address| address.session else parsed.get("session");
-    var input = configure_input.ConfigureInput{
-        .store = "",
-        .session = if (named) |reference| .{ .named = reference } else .create,
-        .reload_skills = parsed.has("reload-skills"),
-    };
-    if (input.reload_skills and named == null) return usage();
-    if (named != null and named.?.len == 0) return usage();
-    if (parsed.get("parent")) |reference| input.parent = .{ .present = true, .value = reference };
-    if (parsed.get("preset")) |name| input.preset = .{ .present = true, .value = name };
-    if (parsed.get("connection")) |name| input.provider = .{ .present = true, .value = name };
-    if (parsed.get("model")) |model| {
-        try admitModel(model);
-        input.model = .{ .present = true, .value = model };
-    }
-    if (parsed.get("workspace")) |workspace| input.workspace = .{ .present = true, .value = workspace };
+    var input = try configure_input.fromArguments(parsed, named);
     readContentFiles(parsed, &input);
-    input.tools = if (parsed.get("tools")) |text| .{ .cli = text } else null;
-    input.loaded_tools = if (parsed.get("loaded-tools")) |text| .{ .cli = text } else null;
-    if (parsed.get("permission-mode")) |mode| input.permission_mode = .{ .present = true, .value = mode };
-    if (parsed.has("text-output")) input.output_schema = .{ .state = .explicit_null };
-    if (parsed.get("compaction-trigger")) |text| input.compaction_trigger = configure_input.policy(text);
-    if (parsed.get("output-reservation")) |text| input.output_reservation = configure_input.policy(text);
-    if (parsed.get("reasoning-effort")) |text| input.reasoning_effort = configure_input.policy(text);
+    if (input.model.present) try admitModel(input.model.value);
     if (parsed.get("label")) |text| input.label = try labelArgument(text);
     var binding: new_session_selection.Binding = .{};
     var saved_effort: ?model_capability.ReasoningEffort = null;
@@ -3284,7 +3250,8 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
         return false;
     };
     if (observed) |completion| if (parsed.get("reasoning-effort")) |text| {
-        completion.default_effort = try effortEdit(text);
+        // The grammar admits only the effort choices.
+        completion.default_effort = @import("preference_document.zig").EffortEdit.fromText(text).?;
     };
     return configure(init, requests_context, &parsed, live, false, if (observed) |completion| &completion.outcome else null) catch |err| {
         if (err == error.InvalidModel or err == error.InvalidLabel) return false;
