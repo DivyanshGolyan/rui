@@ -17,12 +17,10 @@ pub const Values = struct {
     defaults_revision: u64 = 0,
     last_chat: ?LastChat = null,
 
-    /// Counts saves of the chat defaults, so a chat can tell whether they moved since it read them.
     pub fn revision(self: *const Values) u64 {
         return self.defaults_revision;
     }
 
-    /// Whether the person lets Rui send chat statuses to the terminal.
     pub fn notifies(self: *const Values) bool {
         return self.notifications;
     }
@@ -72,7 +70,6 @@ pub const Edit = struct {
     reasoning_effort: EffortEdit = .keep,
     permission_mode: union(enum) { keep, set: PermissionMode, clear } = .keep,
 
-    /// Whether the edit changes the default connection or model a new chat starts on.
     pub fn movesStart(self: Edit) bool {
         return self.provider != .keep or self.model != .keep;
     }

@@ -10,7 +10,6 @@ pub const Client = message.Client;
 pub const Caller = message.Caller;
 pub const Head = headers.Head;
 
-/// One MCP POST: its header fields and JSON body, both in the writer's buffer.
 pub const Request = struct {
     head: Head,
     body: []const u8,
@@ -63,8 +62,6 @@ fn writeHead(writer: *std.Io.Writer, bearer_token: []const u8, method: []const u
     return head;
 }
 
-/// An empty token sends no Authorization: the server needs none, or its 401 says
-/// how to sign in.
 fn writeBearer(head: *Head, writer: *std.Io.Writer, token: []const u8) Error!void {
     if (token.len == 0) return;
     var value: [7 + headers.max_value_bytes]u8 = undefined;

@@ -7,8 +7,6 @@ pub const Escaping = struct {
     pending_len: u3 = 0,
     invalid: bool = false,
 
-    /// Set this Escaping up in place and return the writer that feeds it. The returned writer finds this Escaping
-    /// by address, so self must not move while the writer is used.
     pub fn initInto(self: *Escaping, out: *std.Io.Writer, buffer: []u8) *std.Io.Writer {
         self.* = .{ .out = out, .writer = .{ .buffer = buffer, .vtable = &.{ .drain = drain, .flush = flush } } };
         return &self.writer;

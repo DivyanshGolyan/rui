@@ -26,7 +26,6 @@ head: Head = .{},
 received_any: bool = false,
 protocol_failure: bool = false,
 local_failure: bool = false,
-/// What the callbacks saw since the last `finish`.
 facts: Env.Report = .{},
 
 pub fn start(self: *H2Session, env: *const Env, wire: *Wire) Env.Report {
@@ -155,7 +154,6 @@ pub const Head = struct {
     refs: std.ArrayList(*c.nghttp2_rcbuf) = .empty,
 };
 
-/// Latches that the peer broke the protocol, so a later loss reports protocol_error.
 fn violate(self: *H2Session) void {
     self.protocol_failure = true;
 }

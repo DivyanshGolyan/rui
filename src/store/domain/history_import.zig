@@ -1,24 +1,13 @@
-//! History import (#2081): a Session filled from a conversation Rui did not run.
-//! The Session is made the ordinary way (configure); `Begin` binds it, while it has had no
-//! input, to one foreign conversation, and `Seal` ends the import. The Session's import columns
-//! are keyed by the source, so a crashed or repeated import finds the same Session and goes on
-//! from `import_next_ordinal`, the count of `transcript/1` items already landed.
-
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");
 
 const limits = @import("../../history_import_limits.zig");
 
-/// SQL that holds while the Session `session_ref` (an SQL expression) has an import that is not
-/// sealed. Such a Session takes no new input, and no model call starts in it: the import is
-/// still writing its history.
 pub fn importingSql(comptime session_ref: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session i WHERE i.session_ref=" ++ session_ref ++ " AND i.import_id IS NOT NULL AND i.import_sealed_at IS NULL)";
 }
 
-/// One `transcript/1` item landing as ordinary input of the import's Session. Its command key
-/// names the import and the ordinal, so a repeated item replays instead of landing twice.
 pub const Step = struct {
     import_id: u64,
     ordinal: u64,
@@ -31,14 +20,10 @@ pub const Step = struct {
 
     pub const Next = next_item.Row;
 
-    /// Read whether `step` is the next item of `session`'s unsealed import.
     pub fn queueNext(step: *const Step, a: anytype, session: []const u8, destination: *Next) void {
         a.read(next_item, .{ .session = session, .import_id = step.import_id, .ordinal = step.ordinal }, destination);
     }
 
-    /// Whether input keyed `command_key` may enter a Session: while the Session imports
-    /// (`importing`), only the import's own next item (`step`, with `next` read by `queueNext`),
-    /// keyed by `key`; otherwise only input that is no import item.
     pub fn admits(step: ?*const Step, command_key: []const u8, importing: bool, next: bool) bool {
         const own = step orelse return !importing;
         if (!importing or !next) return false;
@@ -46,26 +31,16 @@ pub const Step = struct {
         return std.mem.eql(u8, command_key, own.key(&buffer));
     }
 
-    /// What one commit of an item adds to its import. An assistant item lands over several
-    /// commits at its step; only the one that finishes it moves `next_ordinal` on, so
-    /// `next_ordinal` stays the ordinal of the item to send next.
     pub const Counts = struct {
-        /// The Operation an assistant item opened: the item finishes on the commit after which
-        /// none of its Actions is unresolved. Null for an item that lands in one commit.
         operation: ?u64,
-        /// Reasoning parts the Host dropped from an assistant item (another model's reasoning).
         dropped_reasoning: u64 = 0,
-        /// Calls whose source stopped before they returned.
         lost_calls: u64 = 0,
     };
 
-    /// Add what this commit of the item counts, and count the item as landed if it finishes it.
-    /// Queue it after the commit's other writes: the advance reads the Actions they leave.
     pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, counts: Counts) void {
         a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls, .operation = counts.operation });
     }
 
-    /// Mark `turn_id`, a Turn this import's item opened in `session`, as imported.
     pub fn queueTurn(_: Step, a: anytype, session: rsql.SessionHead, turn_id: u64) void {
         a.write(mark_turn, .{ .turn_id = turn_id, .session = session });
     }
@@ -104,8 +79,6 @@ test "an import step admits only its own next item, keyed by import and ordinal"
     try std.testing.expectEqual(Step.max_key_bytes, widest.key(&buffer).len);
 }
 
-/// The foreign conversation, named so the lazy and eager paths of a reader converge on one
-/// Session: `system` and `id` key it, `version` records the format the reader read.
 pub const Source = struct {
     system: []const u8,
     version: []const u8,
@@ -122,14 +95,9 @@ pub const Source = struct {
 
 pub const Refusal = enum {
     session_not_found,
-    /// The Session has taken input or started an agent, so imported history could not come first.
     session_not_fresh,
-    /// This source is already imported into another Session.
     source_in_other_session,
-    /// This Session already holds another source's import.
     session_holds_other_source,
-    /// The import began under another source version or transcript version; its items so
-    /// far would not match what this reader writes.
     source_format_changed,
 };
 
@@ -188,7 +156,6 @@ const insert = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// Bind a fresh Session to `source`, or answer the import already bound to it.
 pub const Begin = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
@@ -235,7 +202,6 @@ pub const Begin = struct {
 pub const SealAnswer = union(enum) {
     sealed,
     import_not_found,
-    /// The reader sent another count than landed: items are missing, so the import stays open.
     count_mismatch: struct { landed: u64 },
 };
 
@@ -253,7 +219,6 @@ const seal = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// End an import once every item the reader sent has landed. Sealing twice answers `sealed`.
 pub const Seal = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;

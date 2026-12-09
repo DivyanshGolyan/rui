@@ -58,11 +58,9 @@ const session_work = @import("../../session_work.zig");
 const TurnOutcome = turn_domain.TurnOutcome;
 const failure_report = @import("../../failure_report.zig");
 
-/// The admission cutoff of a Session's newest stop, NULL when it was never stopped.
 pub fn newestStopCutoff(comptime session: rules.Expr) rules.Expr {
     return rules.of("(SELECT admission_cutoff FROM command WHERE session_ref={session} ORDER BY admission_cutoff DESC LIMIT 1)", .{ .session = session });
 }
-/// The newest stop's cutoff as a standalone statement: the subquery's own text, without its parentheses.
 const newest_stop_cutoff_rendered = rules.render(newestStopCutoff(rules.of("?1", .{})));
 pub const session_stop_cutoff_sql = newest_stop_cutoff_rendered[1 .. newest_stop_cutoff_rendered.len - 1];
 pub fn pendingMessageCountSql(comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
@@ -85,7 +83,6 @@ pub const StoredAnswer = struct {
     missing: ?required_settings.Missing = null,
 };
 
-/// The columns of a command row that only some kinds fill: the ids a request names, as sent, and what it selected.
 pub const Detail = struct {
     turn_id: ?u64 = null,
     operation_id: ?u64 = null,
@@ -98,7 +95,6 @@ pub const Detail = struct {
     resolution_position: ?u64 = null,
 };
 
-/// A request id is a u64 and a column is a signed integer: an id past its range is stored as its two's complement.
 pub fn storedId(id: ?u64) ?i64 {
     return if (id) |value| @bitCast(value) else null;
 }
@@ -270,7 +266,6 @@ fn readMessage(a: anytype, command: *const content_custody.MessageCommand, reads
     lookupCommand(a, command.key.slice(), &reads.saved);
 }
 
-/// What the Store's scratch holds while a configuring command runs: the configuration's own reads and the command's state, which never overlap in time.
 pub const Configuring = struct {
     reads: configuration_domain.ConfigurationReads,
     command: union { configure: ConfigureState, message: MessageReads },
@@ -316,7 +311,6 @@ pub const SubmitMessage = struct {
         parts_saving: ?*content_parts.Saving = null,
         reply: *MessageReply,
         receipt: ?*command_reply.CreationConfiguration,
-        /// Set when this Message is an item of the Session's own unsealed history import.
         import_step: ?*const history_import_domain.Step = null,
     };
     pub const Result = void;
@@ -346,7 +340,6 @@ pub const SubmitMessage = struct {
     admission_id: u64 = 0,
     receipt_found: store_access.Found = .missing,
     pending: enum { accepted, rejected } = .accepted,
-    /// The refusal's diagnostic content, 0 for none (content ids are positive).
     refusal_diagnostic: u64 = 0,
 
     pub fn step(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?rounds.At) !transition.Next(SubmitMessage) {
@@ -445,8 +438,6 @@ pub const SubmitMessage = struct {
             },
         }
         if (t.input.import_step) |own| {
-            // An import item is judged against the import's count each time it is sent, so its
-            // refusal is not saved under its key: the same item lands once it is next.
             const importing = if (t.target) |target| target.importing else false;
             if (command.configuration != null or !history_import_domain.Step.admits(own, command.key.slice(), importing, t.import_next.fits))
                 return t.done(t.rejectedReply(.session_importing, false));
@@ -491,8 +482,6 @@ pub const SubmitMessage = struct {
         if (row.input_ref.get() != existing.primary_content_id.? or !existing.target.eql(row.session_ref.slice())) return error.CorruptStore;
         const admission_id = row.admission_id.get();
         const submitted = t.submittedInput();
-        // A replay of a Message whose input a database team deleted (#2371) answers with the input the
-        // command's own digest already matched: the saved command is the record that it was accepted.
         const content = switch (try content_domain.Field.of(row, "input")) {
             .unavailable => inputValue(submitted, admission_id),
             .present => |found| content: {
@@ -729,7 +718,6 @@ pub const DeliverAgentMessage = struct {
         target: []const u8,
         text: []const u8,
         captured: ?*const skills_domain.MessageCapture,
-        /// Held outside the transition value, which is at its size limit.
         skills: *skills_domain.SavingBound,
     };
     pub const Result = AgentDelivery;
@@ -915,7 +903,6 @@ pub const DeliverChildEnding = struct {
                 t.text = endingText(&t.input.ending.text_buffer, t.outcome.ending(found.stopped), if (report.isEmpty()) null else report.joined(&line));
                 readTarget(r, found.parent.slice(), &t.receiver);
                 t.answer = try t.outcome.answer(found.byte_length, found.digest);
-                // An answer a database team deleted (#2371) reaches the parent as a note that it is unavailable.
                 if (t.answer == .unavailable) t.text = unavailable_answer_text;
                 t.message = switch (t.answer) {
                     .present => |answer| .{ .length = answer.length, .digest = answer.digest, .private = false },
@@ -1220,8 +1207,6 @@ pub const Configure = struct {
         committed: ?Store.CreationCommitted,
         reply: *configuration_domain.ConfigureReply,
         receipt: ?*command_reply.CreationConfiguration,
-        /// Set when this configuration is an instructions item of the Session's own unsealed
-        /// history import.
         import_step: ?*const history_import_domain.Step = null,
     };
     pub const Result = void;
@@ -1315,8 +1300,6 @@ pub const Configure = struct {
         }
         const importing = if (t.target) |target| target.importing else false;
         if (!history_import_domain.Step.admits(t.input.import_step, command.key.slice(), importing, t.import_next.fits)) {
-            // An import item is judged against the import's count each time it is sent, so its
-            // refusal is not saved under its key: the same item lands once it is next.
             if (t.input.import_step != null) return t.done(.{ .rejected = .{ .replayed = false, .code = .session_importing } });
             return t.refuse(r, .session_importing, null);
         }
@@ -1388,7 +1371,6 @@ pub const Configure = struct {
         const command = t.input.command;
         t.state.answer = .{ .accepted = true, .revision = applied.revision, .created = command.session.len == 0 };
         try configuration_domain.queueConfiguredCommand(r, applied, command.key.slice(), .configure, &t.state.digest, applied.instructions_id, applied.output_schema_id, &t.state.answer);
-        // An imported instructions item lands in this one commit, so it counts its step here.
         if (t.input.import_step) |own| own.queueAdvance(r, applied.head, .{ .operation = null });
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -2018,7 +2000,6 @@ pub fn latestTurnFromSql(comptime session: []const u8) []const u8 {
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1";
 }
 
-/// Evaluate the offer against the already selected latest Turn and its model Operation.
 pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) []const u8 {
     const t = turn ++ ".";
     const o = operation ++ ".";
@@ -2054,7 +2035,6 @@ fn readRetryReceipt(a: anytype, key: []const u8) !mutation_answer.SessionRetryOb
     return .{ .retry_offer = row.retry_turn_id.get() };
 }
 
-/// Both controls save an immutable intent, then publish its Session change in the same transaction.
 pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
     const spec = switch (kind) {
         .session_pin => .{ .Request = command_input.SessionPinCommand, .Reply = SessionPinReply, .Rejection = mutation_answer.SessionPinRejection, .Target = target_session },
@@ -2210,7 +2190,6 @@ const interruption_operation = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Whether a Session holds an admission after its newest stop that no Turn has taken yet.
 pub fn pendingAdmissionAfterStop(comptime session: rules.Expr) rules.Expr {
     return rules.of("EXISTS(SELECT 1 FROM admission WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0))", .{ .session = session, .cutoff = newestStopCutoff(session) });
 }
@@ -2618,7 +2597,6 @@ const insert_command = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// A Session stop's selection, written on the command row that stops the Session.
 pub const Stop = struct { session: rsql.SessionHead, selected_turn_id: ?u64, admission_cutoff: u64, position: u64, parent_caused: bool, action_cutoff: u64 };
 
 const StopArgs = blk: {
@@ -2685,7 +2663,6 @@ pub noinline fn queueCommand(
     a.write(insert_command, commandArgs(key, kind, target, digest, primary_content_id, secondary_content_id, answer, detail, try a.identity(.command_seq)));
 }
 
-/// Saves an accepted Session stop, or an archive that stops its Session, with its selection; returns its sequence.
 noinline fn queueStop(a: anytype, key: []const u8, kind: cli_value.CommandKind, target: []const u8, digest: *const [32]u8, answer: *const StoredAnswer, detail: Detail, stop: Stop) !u64 {
     const seq = try a.identity(.command_seq);
     const row = commandArgs(key, kind, target, digest, null, null, answer, detail, seq);
@@ -2956,7 +2933,6 @@ pub fn commandResult(a: anytype, key: []const u8) !ContentReference {
     a.read(message_result, .{ .key = key }, &result);
     try store_access.runAs(a, error.ResultReadFailed);
     const row = result orelse return error.ResultNotFound;
-    // A result a database team deleted (#2371) is ResultDeleted, not corruption.
     if (row.direct) {
         if (row.outcome_content_id == null) return error.CorruptStore;
         const length = row.answer_length orelse return error.ResultDeleted;

@@ -23,8 +23,6 @@ const settings = rsql.Read(.{
     .cardinality = .one,
 });
 
-/// A tool not yet loaded, with its description, which a database team may have deleted (#2371): such a
-/// tool still loads by name, and its listing has no description.
 const Candidate = struct { name: Bounded(tools.max_name_bytes), description: content.Field };
 
 const Candidates = struct {
@@ -381,7 +379,6 @@ pub const FindTools = struct {
         const found = &t.facts.?;
         const configured_set = t.configured();
         const revision = t.answer.revision;
-        // A saved selection names no app lane.
         const selected_set = try tool_set.finishSelection(r, &t.later.selected, configured_set, 0);
         r.write(update_loaded, .{ .session = found.session, .loaded = if (selected_set == configured_set) null else selected_set, .revision = revision });
         t.later = .{ .applied = .{

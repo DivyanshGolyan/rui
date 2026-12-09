@@ -1315,8 +1315,6 @@ fn expectNoScan(plan: []const u8, allowed: []const []const u8) !void {
     }
 }
 
-/// The first Message is a covering seek on the Session key that stops at its first row: `Limit: 1` sits right above
-/// the seek, or above the filter that skips retry rows (no source kind) inside the covering index.
 fn expectFirstMessageSeek(plan: []const u8) !void {
     var limit: []const u8 = "";
     var previous: []const u8 = "";

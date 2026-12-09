@@ -10,7 +10,6 @@ pub fn firstLine(bytes: []const u8) []const u8 {
     return std.mem.trim(u8, bytes[0..end], " \t");
 }
 
-/// The first line with text in `bytes`, from the longest valid UTF-8 prefix, so a head read short of the whole value never yields a partial character.
 pub fn firstTextLine(bytes: []const u8) []const u8 {
     var lines = std.mem.tokenizeAny(u8, utf8_validation.validPrefix(bytes), "\r\n");
     while (lines.next()) |line| {

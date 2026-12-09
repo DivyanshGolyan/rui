@@ -1,6 +1,3 @@
-//! A long item's rendered text, cut into pieces the feed reads one at a time as you scroll.
-//! The reader renders the item once, into a file beside it; a piece read copies a piece from that file and asks the
-//! Host nothing. This is runtime: it caches what the Host said and decides nothing the person chose.
 const std = @import("std");
 const viewport = @import("ConversationViewport.zig");
 const feed_window = @import("feed_window.zig");
@@ -10,25 +7,16 @@ const Key = feed_window.Key;
 const Text = @import("TerminalText.zig");
 const tool_fold = @import("tool_fold.zig");
 
-/// Where a piece ends once it holds this much and reaches a line end.
 pub const piece_bytes = 16 * 1024;
-/// Most bytes of one line a later piece carries from above it: the item's first line, or the label of the part it
-/// starts in. A longer line is not carried.
 const head_line = 1024;
-/// Where a piece ends whatever it holds: a row's room, less the escapes the next piece opens with and the lines it carries.
 const hard_bytes = feed_window.row_capacity - 1024 - 2 * head_line - head_reset.len;
-/// Ends a piece's own text before the lines it carries, which start as the item does: with no style open.
 const head_reset = "\x1b[0m" ++ Text.body_off;
-/// Most pieces an item keeps: 16 MB of text. Its last piece says the rest was left out.
 pub const max_pieces = 1024;
-/// Most marks an item keeps (a part label carried into each piece takes one); marks past them are left inert.
 pub const max_marks = 2 * max_pieces;
-/// Most marks one row holds.
 const row_marks = 16;
 pub const Mark = struct { at: u64, target: View.Collapsed };
 pub const omitted = "\n\x1b[2;8m┄ More content omitted\x1b[0m\n";
 
-/// How the item was drawn: a cached text answers only a read that draws it the same way.
 pub const Drawn = struct {
     key: Key,
     fold: View.Fold,
@@ -37,8 +25,6 @@ pub const Drawn = struct {
     tiles: bool,
 };
 
-/// One item's pieces in the pieces file. Piece `n` is the file's bytes from `starts[n]` to `starts[n + 1]`.
-/// `Row` is the reader's row: a piece read shows the item's row facts, as its render left them, with the piece's text.
 pub fn Pieces(comptime Row: type) type {
     return struct {
         const Self = @This();
@@ -46,13 +32,10 @@ pub fn Pieces(comptime Row: type) type {
         row: Row = undefined,
         count: u32 = 0,
         starts: [max_pieces + 1]u64 = undefined,
-        /// Lines at the end of each piece that it carries from above it and does not show: the lines a pin holds.
         heads: [max_pieces]u2 = undefined,
-        /// The marks that open or close something in place, by where they start in the file.
         marks: [max_marks]Mark = undefined,
         mark_count: usize = 0,
 
-        /// The marks in piece `piece`, in order: a row holds them as its collapsed targets.
         pub fn marksIn(self: *const Self, piece: u32) []const Mark {
             const part = self.span(piece);
             var first: usize = 0;
@@ -62,21 +45,17 @@ pub fn Pieces(comptime Row: type) type {
             return self.marks[first..end];
         }
 
-        /// How many pieces the cached text of `drawn` has, or null when the cache holds another text.
         pub fn of(self: *const Self, drawn: Drawn) ?u32 {
             const held = self.drawn orelse return null;
             return if (std.meta.eql(held, drawn)) self.count else null;
         }
 
-        /// The piece next to `from` the way a read goes, when the cache holds `drawn` and that piece exists.
         pub fn neighbour(self: *const Self, drawn: Drawn, from: u32, forward: bool) ?u32 {
             const count = self.of(drawn) orelse return null;
             if (forward) return if (from + 1 < count) from + 1 else null;
             return if (from != 0 and from <= count) from - 1 else null;
         }
 
-        /// Piece `piece` as a row: the item's facts, its marks, and where its text will stand (`length` bytes at `at`).
-        /// Only the last piece ends a turn.
         pub fn rowOf(self: *const Self, piece: u32, at: u64) Row {
             var row = self.row;
             row.key.piece = piece;
@@ -97,7 +76,6 @@ pub fn Pieces(comptime Row: type) type {
             return .{ .start = self.starts[piece], .length = self.starts[piece + 1] - self.starts[piece] };
         }
 
-        /// Copies piece `piece` into `to` at `at` and returns it as a row.
         pub fn copy(self: *const Self, io: std.Io, from: std.Io.File, piece: u32, to: std.Io.File, at: u64) !Row {
             const part = self.span(piece);
             var buffer: [4096]u8 = undefined;
@@ -112,10 +90,6 @@ pub fn Pieces(comptime Row: type) type {
             return self.rowOf(piece, at);
         }
 
-        /// Writes an item's whole rendered text into the pieces file, cutting a piece at the first line end outside a link
-        /// past `piece_bytes`, or anywhere outside an escape and a character past `hard_bytes`. Each later piece opens with
-        /// the escapes that resume the styles open at its cut, and ends with the lines a pin holds over it, hidden: an open
-        /// tool's heading and the label of the part the piece starts in, or a sent message's first line.
         pub const Writer = struct {
             io: std.Io,
             file: std.Io.File,
@@ -125,20 +99,17 @@ pub fn Pieces(comptime Row: type) type {
             resume_state: viewport.Resume = .{},
             scalar_left: u3 = 0,
             full: bool = false,
-            /// The line being fed, from the escapes that resume it; `over` once it outgrew a carried line.
             line: Line = .{},
             line_index: u64 = 0,
             first: Line = .{},
             label: Line = .{},
             side: ?tool_fold.Side = null,
-            /// What the piece being written carries at its end, taken when it started.
             owed: Head = .{},
 
             const Line = struct {
                 bytes: [head_line]u8 = undefined,
                 len: usize = 0,
                 over: bool = false,
-                /// Where the line's own bytes start in the file, and how many escapes stand before them in `bytes`.
                 at: u64 = 0,
                 resumed: usize = 0,
 
@@ -193,13 +164,11 @@ pub fn Pieces(comptime Row: type) type {
                     self.owed = self.headNow();
                     var escapes: [viewport.Resume.escapes_capacity]u8 = undefined;
                     try self.write(self.resume_state.escapes(&escapes));
-                    // A line cut between characters starts before its piece: `endLine` never carries it.
                     if (byte == '\n') self.line.at = self.length;
                 }
                 try self.write(bytes[from..]);
             }
 
-            /// A line ended at file offset `end`: the item's first line and each part's label are kept for the pieces below.
             fn endLine(self: *Writer, end: u64) void {
                 const line = self.line;
                 const whole: Line = if (line.at >= self.pieces.starts[self.pieces.count]) line else .{ .over = true };
@@ -222,7 +191,6 @@ pub fn Pieces(comptime Row: type) type {
                 return null;
             }
 
-            /// What a piece starting now carries: an open tool's heading and current part label, or a message's first line.
             fn headNow(self: *const Writer) Head {
                 const first = self.first.kept() orelse return .{};
                 if (std.mem.indexOf(u8, first, tool_fold.heading_marker) != null)
@@ -231,13 +199,11 @@ pub fn Pieces(comptime Row: type) type {
                 return .{};
             }
 
-            /// Ends the piece being written with the lines it carries.
             fn close(self: *Writer) !void {
                 const first = self.owed.first.kept() orelse return;
                 try self.write(head_reset);
                 var line = first;
                 var continued: [head_line]u8 = undefined;
-                // The carried first line continues its message: it opens no top edge.
                 if (std.mem.indexOf(u8, line, Text.user_message_on)) |at| {
                     @memcpy(continued[0..line.len], line);
                     @memcpy(continued[at..][0..Text.user_message_resume.len], Text.user_message_resume);
@@ -255,7 +221,6 @@ pub fn Pieces(comptime Row: type) type {
                 self.owed = .{};
             }
 
-            /// The mark that opens or closes the part whose label stands in the file from `from` to `to`.
             fn labelMark(self: *const Writer, from: u64, to: u64) ?View.Collapsed {
                 for (self.pieces.marks[0..self.pieces.mark_count]) |held| {
                     if (held.at >= from and held.at < to and held.target.part != null) return held.target;
@@ -263,7 +228,6 @@ pub fn Pieces(comptime Row: type) type {
                 return null;
             }
 
-            /// Records a mark at `at` in the file, in order; marks past the most kept are left inert.
             pub fn markAt(self: *Writer, at: u64, target: View.Collapsed) void {
                 const marks = &self.pieces.marks;
                 if (self.pieces.mark_count == max_marks) return;
@@ -273,7 +237,6 @@ pub fn Pieces(comptime Row: type) type {
                 self.pieces.mark_count += 1;
             }
 
-            /// Records a mark that starts with the next bytes fed.
             pub fn mark(self: *Writer, target: View.Collapsed) void {
                 self.markAt(self.length, target);
             }
@@ -294,7 +257,6 @@ pub fn Pieces(comptime Row: type) type {
                 self.length += bytes.len;
             }
 
-            /// Closes the last piece; the cache then answers reads of this item with `row`'s facts.
             pub fn finish(self: *Writer, row: Row) !void {
                 try self.close();
                 self.pieces.count += 1;
@@ -375,7 +337,7 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
     const file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
     defer file.close(io);
     const line: [1009]u8 = (@as([1008]u8, @splat('x')) ++ "\n").*;
-    const output: View.Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = .output };
+    const output: View.Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
     inline for (.{ true, false }) |tool| {
         var pieces: Pieces(TestRow) = .{};
         const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .wcwidth, .tiles = false };

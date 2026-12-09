@@ -789,6 +789,4 @@ test "SH-184 a cross-column rule counts the rows the rule value answers false, a
     }
     try std.testing.expect(false_rows > 10);
     try std.testing.expect(true_rows > 100);
-    // No cross-column rule answers unknown since action_stop.source_action_id became NOT NULL (#2369); a row one
-    // answers unknown for would still count as unbroken above.
 }

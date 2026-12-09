@@ -4,7 +4,6 @@ const model_capability = @import("model_capability.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const Self = @This();
 
-// Host memory only: a restart forgets every refusal, so the table is never persisted.
 pub const Model = Bounded(model_capability.max_model_bytes);
 pub const capacity = 32;
 
@@ -17,8 +16,6 @@ pub const Entry = struct {
 entries: [capacity]Entry = undefined,
 len: usize = 0,
 
-// A failed turn with provider_model_unavailable is the only evidence of a refusal.
-// A full table drops the new refusal: the pair then reads as unknown, which is the safe side.
 pub fn observe(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
     if (self.index(name, model)) |found| {
         self.entries[found].epoch = epoch;
@@ -31,8 +28,6 @@ pub fn observe(self: *Self, name: connection.Name, model: []const u8, epoch: u64
     self.len += 1;
 }
 
-// A successful turn of the pair clears the refusal only at the epoch the refusal was observed at:
-// a stale success from an older owner cannot clear a refusal observed under the current one.
 pub fn succeed(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
     const found = self.index(name, model) orelse return;
     if (self.entries[found].epoch != epoch) return;
@@ -40,7 +35,6 @@ pub fn succeed(self: *Self, name: connection.Name, model: []const u8, epoch: u64
     self.entries[found] = self.entries[self.len];
 }
 
-// The refusal holds only while the connection is still at the epoch it was observed at.
 pub fn refused(self: *const Self, name: connection.Name, model: []const u8, current_epoch: u64) bool {
     const found = self.index(name, model) orelse return false;
     return self.entries[found].epoch == current_epoch;

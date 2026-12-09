@@ -11,6 +11,7 @@ const Root = @import("Root.zig");
 const app_input = @import("app_input.zig");
 const AppSettings = @import("app_settings.zig");
 const connection_editor = @import("connection_edit_job.zig");
+const Receipts = @import("connection_receipts.zig");
 const SavedConnections = @import("host_start.zig").SavedConnections;
 const ConnectionChange = @import("host_start.zig").ConnectionChange;
 const ConnectionName = @import("connection_name.zig").Name;
@@ -219,7 +220,7 @@ const Job = union(enum) {
     saved_connections,
     connection_detail: AppSettings.DetailRequest,
     connection_check: struct { ticket: u64, request: *connection_editor.Request },
-    connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange) },
+    connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange), receipt: Receipts.Reservation },
     restart,
 
     pub fn coalesce(queued: *Job, later: Job) void {
@@ -303,7 +304,7 @@ const Signals = struct {
 init: std.process.Init,
 options: Options,
 signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
-connection_failures: @import("connection_receipts.zig") = .{},
+connection_failures: Receipts = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
@@ -1770,18 +1771,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             overview.queue(.{ .connection_detail = request });
         }
-        fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
+        fn editConnection(raw: *anyopaque, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
-            try overview.connection_failures.reserve(overview.init.gpa);
-            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
-            overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change) } });
+            const receipt = try overview.connection_failures.reserve(overview.init.gpa);
+            overview.queue(.{ .connection_edit = .{ .request = request, .kind = std.meta.activeTag(request.change.?), .receipt = receipt } });
         }
-        fn checkDraftConnection(raw: *anyopaque, ticket: u64, name: ConnectionName, change: ConnectionChange) !void {
+        fn checkDraftConnection(raw: *anyopaque, ticket: u64, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
-            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
-            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = captured } });
+            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = request } });
         }
         fn cancelDraftConnectionCheck(raw: *anyopaque, ticket: u64) void {
             const overview = owner(raw);
@@ -2146,8 +2145,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.root.updateConnections(.{ .saved = answer.connection_edit.saved });
             } else |_| {}
             if (result == .answered and result.answered == .failed) {
-                self.connection_failures.record(result.answered.failed);
-            }
+                self.connection_failures.record(edit.receipt, result.answered.failed);
+            } else self.connection_failures.release(edit.receipt);
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
             if (self.state.hasLeft()) switch (result) {
                 .failed => |problem| return problem.cause,
@@ -5249,8 +5248,8 @@ test "Draft Test checks on the command queue cancel by ticket and free what they
         }
     };
     const base = overview.commands.queued().len;
-    try check.submit(backend.context, 1, name, .{ .remove = @splat(0) });
-    try check.submit(backend.context, 2, name, .{ .remove = @splat(0) });
+    try check.submit(backend.context, 1, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
+    try check.submit(backend.context, 2, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
     try std.testing.expectEqual(base + 2, overview.commands.queued().len);
     check.cancel(backend.context, 1);
     try std.testing.expectEqual(@as(usize, 0), Held.count(overview, 1));
@@ -6427,7 +6426,7 @@ test "Connections keeps staged key cleanup instructions after a failed save on s
         const overview = rig.overview;
         const backend = overview.settingsBackend();
         const name = ConnectionName.parse("edge").?;
-        try backend.edit_connections.?.submit(backend.context, name, .{ .remove = @splat(0) });
+        try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
         overview.job = overview.commands.next(false).?;
         if (leaving) _ = try overview.event(.leave);
         overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
@@ -6448,6 +6447,33 @@ test "Connections keeps staged key cleanup instructions after a failed save on s
             receipt.buffered(),
         );
     }
+}
+
+test "Connections keeps a cleanup receipt for each of three saves that failed after all were queued" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    const backend = overview.settingsBackend();
+    for ([_][]const u8{ "edge", "core", "spare" }) |name| try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, ConnectionName.parse(name).?, .{ .remove = @splat(0) }));
+    for ([_][]const u8{ "/store/first key", "/store/second key", "/store/third key" }) |key_file| {
+        overview.job.deinit(overview.init.gpa);
+        overview.job = overview.commands.next(false).?;
+        overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
+            .cause = error.InputOutput,
+            .cleanup = .{ .cause = error.AccessDenied, .key_file = try .from(key_file) },
+        } } } } };
+        try std.testing.expectEqual(null, try overview.deliver({}));
+    }
+    var bytes: [1024]u8 = undefined;
+    var receipt = std.Io.Writer.fixed(&bytes);
+    try overview.writeConnectionFailures(&receipt);
+    try std.testing.expectEqualStrings(
+        "Connection not saved (InputOutput); private key cleanup unconfirmed (AccessDenied). Remove the unreferenced staged key with: rm -f -- $'/store/first key'\n" ++
+            "Connection not saved (InputOutput); private key cleanup unconfirmed (AccessDenied). Remove the unreferenced staged key with: rm -f -- $'/store/second key'\n" ++
+            "Connection not saved (InputOutput); private key cleanup unconfirmed (AccessDenied). Remove the unreferenced staged key with: rm -f -- $'/store/third key'\n",
+        receipt.buffered(),
+    );
 }
 
 test "Settings' restart of the Host runs off the event loop, shows running until it answers, and reports a failure on departure" {
@@ -7737,7 +7763,6 @@ const key_encodings = std.enums.EnumArray(keymap.Key, []const []const u8).init(.
     .ctrl_c = &.{ "\x03", "\x1b[99;5u", "\x1b[27;5;99~" },
     .ctrl_d = &.{ "\x04", "\x1b[100;5u", "\x1b[27;5;100~" },
     .ctrl_n = &.{ "\x0e", "\x1b[110;5u", "\x1b[27;5;110~" },
-    .ctrl_o = &.{ "\x0f", "\x1b[111;5u", "\x1b[27;5;111~" },
     .ctrl_r = &.{ "\x12", "\x1b[114;5u", "\x1b[27;5;114~" },
     .ctrl_s = &.{ "\x13", "\x1b[115;5u", "\x1b[27;5;115~" },
     .ctrl_x = &.{ "\x18", "\x1b[120;5u", "\x1b[27;5;120~" },

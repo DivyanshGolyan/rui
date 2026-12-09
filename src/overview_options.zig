@@ -1,6 +1,3 @@
-//! What the command line hands the overview when it starts: Store, folders, selectors, and what a relaunch or an
-//! explicit chat asks to open. After startup the overview takes over three of them: a relaunch restore clears
-//! `restoration` and may set `open`, and signing in replaces `store`.
 const std = @import("std");
 const view = @import("overview_view.zig");
 const new_session_selection = @import("new_session_selection.zig");
@@ -20,10 +17,8 @@ sign_in: bool = false,
 selectors: new_session_selection.Intent = .{},
 open: ?view.Reference = null,
 restoration: ?*const handoff.Payload = null,
-/// The start New Session already tried and the person can retry from the Host line.
 launch: ?HostLaunch = null,
 
-/// The launch choice the command line makes; it holds only before a relaunch restore or sign-in changes the options.
 pub fn launchIntent(options: Self) view.LaunchIntent {
     if (options.open != null) return .explicit_session;
     if (options.restoration != null) return .restoring;

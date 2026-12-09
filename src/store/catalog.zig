@@ -15,12 +15,10 @@ const r = @import("rules/rule.zig");
 
 pub const Dialect = enum { sqlite, mysql };
 
-/// An operation may still retry: it has attempts left under the retry policy.
 pub fn retryAllowanceOpen(comptime t: []const u8) r.Expr {
     return r.of("{t}.attempt_ordinal<{max}", .{ .t = t, .max = retry_policy.maximum_attempts });
 }
 
-/// An operation used every attempt and is not settled: no resolution, no retry due, at the last attempt.
 pub fn retryExhausted(comptime t: []const u8) r.Expr {
     return r.of("{t}.resolution_code IS NULL AND {t}.retry_due_at_ms=0 AND {t}.attempt_ordinal={max}", .{ .t = t, .max = retry_policy.maximum_attempts });
 }
@@ -73,10 +71,7 @@ pub const Column = struct {
     read_by: ReadBy = .recipient,
     engines: Engines = .all,
     sqlite_added: bool = false,
-    /// One of the stamp columns ADD COLUMN gave every table at the stamp step (stamp_columns).
     stamp: bool = false,
-    /// A step gave this column by ADD COLUMN after the stamp step: it follows the stamp columns in a Store's own
-    /// text, and no step's CREATE TABLE holds it (schema.zig's `objectsAsCreated`).
     after_stamps: bool = false,
     holds: enum { bytes, value } = .bytes,
 };
@@ -142,8 +137,6 @@ const label_column: Column = .{ .name = "label", .type = .{ .text = .{ .min = 1,
 
 pub const content_chunk_bytes = 128 * 1024;
 
-/// Each identity the Host issues, with the table whose key it is. The store row holds, in the column `mark` names, the
-/// highest one ever issued, so a row a database team deleted never lends its identity to a new row (#2371).
 pub const IssuedIdentity = struct {
     column: []const u8,
     table: []const u8,
@@ -164,8 +157,6 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "tool_set_id", .table = "tool_set" },
     .{ .column = "link_id", .table = "session_link" },
 };
-/// The store table's one row: the Store's format and identity, the MySQL owner fence, the highest identity issued per
-/// identity column, the model catalog source, the Host's tool set and SQLite's search checkpoint.
 const store_columns = blk: {
     var columns: []const Column = &.{
         .{ .name = "slot", .type = .int, .range = .{ .min = 1, .max = 1 } },
@@ -191,8 +182,6 @@ const store_columns = blk: {
     };
 };
 
-/// The two columns every table carries (Drift's database rules: an indexed created_at and updated_at on every table):
-/// the Host's second when rsql inserted the row and when it last wrote it. NULL marks a row written before Rui stamped them.
 pub const stamp_columns = [_][]const u8{ "created_at", "updated_at" };
 
 pub const tables = blk: {
@@ -202,7 +191,6 @@ pub const tables = blk: {
         const engines: Engines = if (streamsPayload(table.*)) .mysql else .all;
         for (stamp_columns) |name| {
             if (hasColumn(table.*, name)) continue;
-            // The stamp step ran before every step that adds a column, so the stamps come before what those added.
             var before: []const Column = &.{};
             var after: []const Column = &.{};
             for (table.columns) |column| {
@@ -383,12 +371,8 @@ const written_tables = blk: {
                 .{ .name = "archive_seq", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
                 .{ .name = "app_tool_set_id", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
                 .{ .name = "app_lane", .type = .{ .text = null }, .nullable = true, .sqlite_added = true, .check = r.of("app_lane IS NULL OR @octets(app_lane)=6", .{}) },
-                // The pin command that set the Session's Overview rank, or NULL once unpinned or never pinned.
                 .{ .name = "pin_command_key", .type = .{ .text = null }, .nullable = true },
-                // Whether the compaction trigger was derived from the default rather than chosen; NULL for a Session
-                // configured before formats recorded it.
                 .{ .name = "compaction_default_derived", .type = .flag, .nullable = true },
-                // The foreign conversation this Session imports (#2081): all NULL for a Session no import bound.
                 .{ .name = "import_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "import_source_system", .type = .{ .text = .{ .min = 1, .max = history_import.max_system_bytes } }, .nullable = true },
                 .{ .name = "import_source_version", .type = .{ .text = .{ .min = 1, .max = history_import.max_version_bytes } }, .nullable = true },
@@ -439,8 +423,6 @@ const written_tables = blk: {
                 .{ .name = "created", .type = .flag },
                 .{ .name = "command_seq", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "missing_settings", .type = .int, .nullable = true, .check = r.of("missing_settings IS NULL AND code<>'missing_settings' OR missing_settings IS NOT NULL AND code='missing_settings' AND missing_settings BETWEEN 1 AND 7", .{}) },
-                // The ids a model interruption, a permission decision or an Action control names, as sent: a u64 past
-                // the integer range is kept as its two's complement, so a refused request still replays its target.
                 .{ .name = "turn_id", .type = .int, .nullable = true },
                 .{ .name = "operation_id", .type = .int, .nullable = true },
                 .{ .name = "action_id", .type = .int, .nullable = true },
@@ -450,7 +432,6 @@ const written_tables = blk: {
                 .{ .name = "selection", .type = .{ .tag = &.{ "background", "final" } }, .nullable = true },
                 .{ .name = "selection_position", .type = .int, .nullable = true, .check = r.of("selection_position>0", .{}) },
                 .{ .name = "resolution_position", .type = .int, .nullable = true, .check = r.of("resolution_position>0", .{}) },
-                // A Session stop's selection: present exactly when the command stopped its Session.
                 .{ .name = "session_ref", .type = .{ .text = null }, .nullable = true },
                 .{ .name = "selected_turn_id", .type = .int, .nullable = true },
                 .{ .name = "stop_position", .type = .int, .nullable = true, .check = r.of("stop_position>0", .{}) },
@@ -495,15 +476,11 @@ const written_tables = blk: {
                 label_column,
                 .{ .name = "effort_source_revision", .type = .int, .default = "1", .check = r.of("effort_source_revision>0 AND effort_source_revision<=revision", .{}) },
                 .{ .name = "app_tool_set_id", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
-                // Host-written compaction instructions (#1650) and the app's metadata (#1654) as of this revision.
                 .{ .name = "compaction_instructions_content_id", .type = .int, .nullable = true },
                 .{ .name = "metadata_content_id", .type = .int, .nullable = true },
-                // The settings this revision changed, one bit per revision tag's ordinal, with the Activity position
-                // and time of the change; NULL for a revision that changed nothing a reader sees (#2369).
                 .{ .name = "changed_fields", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "change_position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "changed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-                // The Operation whose provider refused this revision's effort, with that refusal's position and time.
                 .{ .name = "refused_operation_id", .type = .int, .nullable = true },
                 .{ .name = "refused_position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "refused_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
@@ -598,7 +575,6 @@ const written_tables = blk: {
                 .{ .name = "outcome_report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "outcome_report_code_cut", .type = .flag, .default = "0", .sqlite_added = true },
                 .{ .name = "outcome_report_message_cut", .type = .flag, .default = "0", .sqlite_added = true },
-                // Set on a Turn a history import's item opened (#2081); NULL on every other Turn.
                 .{ .name = "imported", .type = .flag, .nullable = true },
             },
             .primary_key = &.{"turn_id"},
@@ -611,9 +587,6 @@ const written_tables = blk: {
                 r.of("(outcome_code IS NULL)=(outcome_at IS NULL)", .{}),
             },
         },
-        // A link from a child Session to its parent (#2369 P6, was session_link and session_link). Kinds 1 and 2
-        // forward an approval or an ending to the parent, delivered at `position`; kind 3 is a stop the child owes because
-        // its parent stopped at `cause_position`, open until `settled`.
         .{
             .name = "session_link",
             .columns = &.{
@@ -688,15 +661,10 @@ const written_tables = blk: {
                 .{ .name = "first_event_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
                 .{ .name = "context_window", .type = .int, .range = .{ .min = 0, .max = 4294967295 } },
                 .{ .name = "output_limit", .type = .int, .default = "32000", .sqlite_added = true, .range = .{ .min = 0, .max = 4294967295 } },
-                // What the provider said when it refused this call's effort, kept beside the refusal that
-                // `session_revision.refused_operation_id` names; all empty for every other call (#2369).
                 .{ .name = "refusal_report_code", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_part_bytes } }, .nullable = true },
                 .{ .name = "refusal_report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true },
                 .{ .name = "refusal_report_code_cut", .type = .flag, .default = "0" },
                 .{ .name = "refusal_report_message_cut", .type = .flag, .default = "0" },
-                // The import item that wrote this Operation (#2081): which one, so an imported head's `first_kept`
-                // resolves to a position, and that an import wrote it, so `compaction_writer` reads its compaction
-                // as the Host's own plain text. NULL on every Operation a live admission opened.
                 .{ .name = "import_ordinal", .type = .int, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"operation_id"},
@@ -753,8 +721,6 @@ const written_tables = blk: {
                 .{ .name = "source_admission_id", .type = .int, .nullable = true },
                 .{ .name = "source_kind", .type = .int, .nullable = true },
                 .{ .name = "source_revision", .type = .int, .nullable = true },
-                // The skills catalog snapshot this entry announced; the newest such entry names the catalog the
-                // Session offers now. Set on a skills entry and NULL on every other (#2369).
                 .{ .name = "catalog_content_id", .type = .int, .nullable = true },
                 .{ .name = "source_skill_admission_id", .type = .int, .nullable = true },
                 .{ .name = "source_skill_position", .type = .int, .nullable = true },
@@ -807,8 +773,6 @@ const written_tables = blk: {
                 .{ .name = "hosted_action", .type = .int, .nullable = true, .check = r.of("hosted_action IN (0,1,2,3) AND (hosted_action IS NOT NULL)=(item_kind=5)", .{}) },
                 .{ .name = "hosted_pattern_content_id", .type = .int, .nullable = true, .check = r.of("hosted_pattern_content_id IS NULL OR item_kind=5", .{}) },
                 .{ .name = "call_failed", .type = .flag, .default = "0", .check = r.of("(call_failed=0 OR item_kind=5)", .{}) },
-                // The tool call a kind-3 item proposes, with its rejection or its accepted Action's kind; all NULL on
-                // every other item (#2369).
                 .{ .name = "call_ordinal", .type = .int, .nullable = true, .range = .{ .min = 0 } },
                 .{ .name = "name_content_id", .type = .int, .nullable = true },
                 .{ .name = "call_id_content_id", .type = .int, .nullable = true },
@@ -835,12 +799,7 @@ const written_tables = blk: {
                 references("rejection_content_id", "content", content_reference),
             },
             .checks = &.{
-                // Only a kind-3 item is a proposed call, but a Settlement writes the item row in an earlier batch
-                // than the call's content rows, so a kind-3 item carries no ordinal until that batch lands. A
-                // reader that needs the whole proposal set waits for `reads.callsWrittenSql` (#2369).
                 r.of("call_ordinal IS NULL OR item_kind=3", .{}),
-                // A call's fields are set together: its four parts with its ordinal, the rest only beside them, and
-                // exactly one of an Action or a refusal. Kept as small rules so each one's whole row domain is checked.
                 r.of("(call_ordinal IS NULL)=(name_content_id IS NULL)", .{}),
                 r.of("(call_ordinal IS NULL)=(call_id_content_id IS NULL)", .{}),
                 r.of("(call_ordinal IS NULL)=(arguments_content_id IS NULL)", .{}),
@@ -857,8 +816,6 @@ const written_tables = blk: {
                 .{ .name = "operation_id", .type = .int },
                 .{ .name = "item_ordinal", .type = .int },
                 .{ .name = "part_ordinal", .type = .int, .range = .{ .min = 0 } },
-                // 1 and 2 are the item's content and summary arrays; 3 is a hosted call's target, which takes no part
-                // kind and no text, and whose target text is the content row `extras_content_id` names (#2369).
                 .{ .name = "part_array", .type = .int, .check = r.of("part_array IN (1,2,3)", .{}) },
                 .{ .name = "part_kind", .type = .int, .check = r.of("part_kind=0 OR (part_kind IN (1,2,4) AND part_array=1) OR (part_kind=3 AND part_array=2)", .{}) },
                 .{ .name = "text_length", .type = .int, .nullable = true, .range = .{ .min = 0 } },
@@ -913,13 +870,9 @@ const written_tables = blk: {
                     .sqlite_added = true,
                     .check = r.of("(outcome_text IS NULL AND outcome_link_at IS NULL AND outcome_link_session IS NULL AND outcome_completion IS NULL) OR (resolution_code IS NOT NULL AND outcome_text IS NOT NULL AND outcome_completion IS NOT NULL AND outcome_completion IN (0,1) AND (outcome_link_at IS NULL)=(outcome_link_session IS NULL))", .{}),
                 },
-                // An app call's wait (#2369, was app_call): set together when the Action's runner is the app, NULL on
-                // every other Action. `app_wait_until` is NULL while the call waits for approval or after its wait ended.
                 .{ .name = "app_wait_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = tool_defs.min_app_wait_ms, .max = tool_defs.max_app_wait_ms } },
                 .{ .name = "app_wait_until", .type = .int, .nullable = true, .sqlite_added = true, .check = r.of("app_wait_until IS NULL OR (app_wait_ms IS NOT NULL AND app_wait_until>=0)", .{}) },
                 .{ .name = "app_restarts_left", .type = .int, .nullable = true, .sqlite_added = true, .check = r.of("app_restarts_left IS NULL OR (app_wait_ms IS NOT NULL AND app_restarts_left BETWEEN 0 AND " ++ std.fmt.comptimePrint("{d}", .{tool_defs.max_app_restart_limit}) ++ ")", .{}) },
-                // The task a server holds for this Action (#2369, was action_task): all set once the Action is handed to
-                // its server, all NULL before and on every other Action.
                 .{ .name = "task_server", .type = .{ .text = .{ .min = 1, .max = tool_defs.max_server_bytes } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "task_id", .type = .{ .text = .{ .min = 1, .max = @import("../mcp_task_limits.zig").max_task_id_bytes } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "task_ttl_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
@@ -1020,8 +973,6 @@ const written_indexes = [_]Index{
     .{ .name = "action_operation_executable", .table = "action_operation", .columns = &.{"action_id"}, .where = "authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0" },
     .{ .name = "action_operation_unresolved_attempt", .table = "action_operation", .columns = &.{"action_id"}, .where = "resolution_code IS NULL AND attempt_ordinal=1" },
     .{ .name = "action_operation_indeterminate", .table = "action_operation", .columns = &.{ "session_ref", "parent_operation_id", "call_ordinal" }, .where = "resolution_code='indeterminate'" },
-    // A call's ordinal is set on a kind-3 item and on no other, so this predicate holds exactly the Session's calls,
-    // in the order a page over an Operation's calls walks them (#2369).
     .{ .name = "model_output_call_order", .table = "model_output_item", .columns = &.{ "session_ref", "operation_id", "call_ordinal" }, .where = "call_ordinal IS NOT NULL" },
     .{ .name = "model_output_call_results", .table = "model_output_item", .columns = &.{ "session_ref", "operation_id", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
     .{ .name = "model_output_call_acceptance", .table = "model_output_item", .columns = &.{ "session_ref", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
@@ -1040,7 +991,6 @@ const written_indexes = [_]Index{
     .{ .name = "model_call_admission", .table = "model_call", .columns = &.{ "session_ref", "admission_position" } },
     .{ .name = "model_call_context_history", .table = "model_call", .columns = &.{ "session_ref", "admission_position" }, .where = oneOf("resolution_code", &accepted_resolutions) },
     .{ .name = "model_call_compaction_bases", .table = "model_call", .columns = &.{ "session_ref", "admission_position" }, .where = "purpose=1 AND " ++ resolutionIs("resolution_code", .compacted) },
-    // An imported head's floor read takes one Operation by the import item that wrote it (#2081).
     .{ .name = "model_call_import_ordinal", .table = "model_call", .columns = &.{ "session_ref", "import_ordinal" } },
     .{ .name = "conversation_entry_history", .table = "conversation_entry", .columns = &.{ "session_ref", "session_position" } },
     .{ .name = "model_output_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" } },

@@ -1,7 +1,5 @@
 const std = @import("std");
 
-/// Lifecycle of a job's work, decided by `next`. A finished job is never
-/// reopened, and a release after the work has settled changes nothing.
 pub const State = enum(u8) {
     running,
     done,

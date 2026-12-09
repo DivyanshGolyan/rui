@@ -50,13 +50,10 @@ pub const CallOutcome = union(enum) {
     result: CallResult,
     server_error: RpcError,
     refused: struct { status: u16, body: []const u8 },
-    /// The server holds the call as a task that has not ended, or that it cancelled.
     task: Task,
-    /// A `tasks/get` answer that does not describe the task, so its outcome is unknown.
     task_lost: TaskLost,
 };
 
-/// A `tools/call` was already accepted, so no answer about its task can mean it never ran.
 pub const TaskLost = union(enum) {
     rpc_error: RpcError,
     unreadable: struct { status: u16, body: []const u8 },
@@ -77,8 +74,6 @@ pub fn readMessage(bytes: []const u8, id: u64) (document.Error || Invalid)!Messa
     return if (progressIn(bytes)) |found| .{ .progress = found } else .notification;
 }
 
-/// A `notifications/progress` notice. Numbers stay as their JSON text; `message` is the
-/// string's escaped contents.
 pub const Progress = struct {
     token: []const u8,
     progress: []const u8,
@@ -89,7 +84,6 @@ pub const Progress = struct {
 pub const max_progress_number_bytes = 32;
 const progress_method = "notifications/progress";
 
-/// A malformed progress notice is dropped like any other notification; it never fails a call.
 fn progressIn(bytes: []const u8) ?Progress {
     const params = (paramsOf(bytes) catch return null) orelse return null;
     const token = document.member(params, "progressToken") orelse return null;
@@ -214,8 +208,6 @@ pub fn subscriptionEnded(result: []const u8, id: u64) bool {
     return isComplete(result) and (subscriptionIn(result) catch return false) == id;
 }
 
-/// Match only an established top-level response ID. Incomplete numbers and
-/// responses without a result or error prefix carry no routable evidence.
 pub fn stdioPrefixId(bytes: []const u8) ?u64 {
     var fields: AnswerFields = .{ .bytes = bytes };
     var reader: json.Reader = undefined;
@@ -395,14 +387,11 @@ fn callAnswer(answer: Answer) CallOutcome {
         .result => switch (callReply(fields.result) catch return refused) {
             .complete => |result| .{ .result = result },
             .task => |handle| .{ .task = handle },
-            // Parsed but not acted on yet (#1674): the call stays indeterminate.
             .input_required => refused,
         },
     };
 }
 
-/// A `tasks/get` answer as a call outcome: the task's final result or error once it ended,
-/// otherwise the task as the server now reports it.
 pub fn readTaskAnswer(answer: Answer, task_id: []const u8) CallOutcome {
     std.debug.assert(answer.extent == .complete);
     const lost: CallOutcome = .{ .task_lost = .{ .unreadable = .{ .status = answer.status, .body = answer.bytes } } };
@@ -551,16 +540,12 @@ pub const CallResult = struct {
     structured: ?[]const u8,
 };
 
-/// What a `tools/call` result asks of Rui: take the final result, answer the server's
-/// questions and call again, or follow the server task it started.
 pub const Reply = union(enum) {
     complete: CallResult,
     input_required: InputRequired,
     task: Task,
 };
 
-/// `requests` is the raw `inputRequests` object; `request_state` is the opaque
-/// `requestState` string's escaped contents, sent back unchanged.
 pub const InputRequired = struct {
     requests: ?[]const u8,
     request_state: ?[]const u8,
@@ -568,8 +553,6 @@ pub const InputRequired = struct {
 
 pub const TaskStatus = enum { working, input_required, completed, failed, cancelled };
 
-/// A task handle (`io.modelcontextprotocol/tasks`). `id` is the escaped string contents,
-/// sent back unchanged. A null `ttl_ms` means the server keeps the task without limit.
 pub const Task = struct {
     id: []const u8,
     status: TaskStatus,
@@ -629,8 +612,6 @@ fn milliseconds(value: Value) Invalid!u64 {
     return std.fmt.parseInt(u64, value.bytes, 10) catch error.InvalidResult;
 }
 
-/// A `tasks/get` answer: the task's status, its final result or error once terminal, and
-/// the server's current timing advice.
 pub const TaskState = struct {
     status: union(TaskStatus) {
         working,
@@ -944,7 +925,6 @@ test "a tasks/get answer reads as the task's final result, its error, the task s
     const lost = readTaskAnswer(.{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"unknown task\"}}", .id = 3 }, "t");
     try std.testing.expectEqual(@as(i64, -32602), lost.task_lost.rpc_error.code);
     try std.testing.expectEqual(Code.indeterminate, classify(lost));
-    // An accepted call's task never reads as failed, whatever HTTP status or bytes a poll gets.
     for ([_]Answer{
         .{ .bytes = "session expired", .id = 3, .status = 404, .format = null },
         .{ .bytes = "forbidden", .id = 3, .status = 403, .format = null },

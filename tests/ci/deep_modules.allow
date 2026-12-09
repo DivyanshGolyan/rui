@@ -100,11 +100,11 @@ shell-decision Overview.run 73
 shell-decision Overview.sweepImages 11
 shell-decision SessionFrontend.afterInput 14
 shell-decision SessionFrontend.appKey 19
-shell-decision SessionFrontend.freeze 15
+shell-decision SessionFrontend.freeze 13
 shell-decision SessionFrontend.runLine 12
 shell-decision SessionFrontend.settle 13
-shell-decision SessionFrontend.settleReader 86
-shell-decision SessionFrontend.updateReaderPresentation 62
+shell-decision SessionFrontend.settleReader 84
+shell-decision SessionFrontend.updateReaderPresentation 60
 shell-decision SessionFrontend.writeDeparture 16
 shell-decision SignIn.activateDrawn 33
 shell-decision SignIn.event 16
@@ -166,7 +166,7 @@ shell-decision host_start.publishConnectionChange 22
 shell-decision host_start.resolveConnection 14
 shell-decision host_start.resolveProviders 11
 shell-decision host_start.savedEditExpecting 18
-shell-decision host_start.spawn 53
+shell-decision host_start.spawn 52
 shell-decision http/Engine.drive 27
 shell-decision http/Engine.streamsDeliver 12
 shell-decision http/H1Session.send 13
@@ -238,10 +238,9 @@ shell-decision session_reads.collectImages 11
 shell-decision session_reads.copyAnswer 17
 shell-decision session_reads.inspectPage 12
 shell-decision session_reads.recall 15
-shell-decision session_reads.reveal 12
-shell-decision session_reads.scanAt 42
+shell-decision session_reads.reveal 11
+shell-decision session_reads.scanAt 40
 shell-decision session_reads.scanWorker 20
-shell-decision session_reads.writeMessagePage 11
 shell-decision session_skills.eachReference 25
 shell-decision session_view.renderWith 47
 shell-decision skills.discoverWithScratch 18

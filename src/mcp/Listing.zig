@@ -24,6 +24,7 @@ pub const Storage = struct {
     arena: []u8,
     answer: []u8,
     request: []u8,
+    token: []u8,
 };
 
 pub const Error = Request.Error || post.Error || error{
@@ -56,20 +57,14 @@ arena_used: usize,
 left_out: usize,
 ttl_ms: ?u64,
 
-/// Over HTTP, `storage.request` must also hold the bearer token: every page
-/// sends it, and the sign-in it was read from may change between pages, so the
-/// listing keeps its own copy at the end of that buffer.
 pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Client, storage: Storage) !void {
-    var own = storage;
     const current: @FieldType(Listing, "current") = switch (source) {
         .http => |server| http: {
             const token = server.bearer_token;
-            if (token.len > own.request.len) return error.NoRoom;
-            const keep = own.request.len - token.len;
-            @memcpy(own.request[keep..], token);
+            if (token.len > storage.token.len) return error.NoRoom;
+            @memcpy(storage.token[0..token.len], token);
             var kept = server;
-            kept.bearer_token = own.request[keep..];
-            own.request = own.request[0..keep];
+            kept.bearer_token = storage.token[0..token.len];
             break :http .{ .http = .{ .server = kept } };
         },
         .stdio => |connection| .{ .stdio = .{ .connection = connection } },
@@ -77,7 +72,7 @@ pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Clie
     self.* = .{
         .client = client,
         .label = label,
-        .storage = own,
+        .storage = storage,
         .current = current,
         .page_open = false,
         .pages = 0,
@@ -100,7 +95,6 @@ pub fn deinit(self: *Listing, now_ms: u64) void {
     self.page_open = false;
 }
 
-/// The MCP client whose sockets carry the open page, when it goes over HTTP.
 pub fn httpClient(self: *const Listing) ?*Transport {
     return if (self.page_open and self.current == .http) self.current.http.server.transport else null;
 }
@@ -254,9 +248,10 @@ const TestRoom = struct {
     arena: [2048]u8 = undefined,
     answer: [1024]u8 = undefined,
     request: [1024]u8 = undefined,
+    token: [64]u8 = undefined,
 
     fn storage(self: *TestRoom) Storage {
-        return .{ .entries = &self.entries, .arena = &self.arena, .answer = &self.answer, .request = &self.request };
+        return .{ .entries = &self.entries, .arena = &self.arena, .answer = &self.answer, .request = &self.request, .token = &self.token };
     }
 };
 
@@ -377,7 +372,6 @@ test "every page carries the token the listing started with, whatever its source
     defer transport.deinit();
     var room: TestRoom = .{};
     var listing: Listing = undefined;
-    // The sign-in's buffer: a sign-out wipes it before page 2 is built.
     var source = "access.one".*;
     try listing.init(.{ .http = try transport.testingServer(script.port, &source) }, "test", .{ .name = "rui", .version = "test" }, room.storage());
     defer listing.deinit(0);

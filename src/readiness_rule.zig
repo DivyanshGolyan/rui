@@ -1,50 +1,31 @@
-//! Which dispatch work a Session holds, decided from facts its own rows state: the oldest input it would take, the
-//! continuation its open Turn owes, the oldest call ready in each lane, the oldest approval a later Message declined,
-//! and whether its open Turn waits to retry; and whether those facts agree. store/domain/readiness.zig reads the
-//! facts; its `readiness` statement derives the same answer in SQL and is this rule's test oracle, as the dispatch
-//! survey's scoped idle statements are for `consistent`.
 const std = @import("std");
 const ready_set = @import("ready_set.zig");
 const retry_policy = @import("retry_policy.zig");
 const tool_record = @import("tool_record.zig");
 const turn_policy = @import("turn_policy.zig");
 
-/// A Session's facts apart from its Actions.
 pub const Session = struct {
     provider: ?ready_set.Bucket,
-    /// A history import into the Session is not sealed.
     importing: bool,
-    /// A parent's stop is owed to the Session and not settled.
     owed: bool,
-    /// The oldest input no Turn took and no stop's admission cutoff covers.
     queued: ?u64,
     turn: ?Turn,
 };
 
-/// The Session's open Turn.
 pub const Turn = struct {
-    /// The Operation the Turn names as current.
     operation: u64,
-    /// The Turn's continuation Operation is its current one.
     continues: bool,
-    /// A stop of the Session selected this Turn.
     selected: bool,
-    /// The Turn's first admission is a retry admission.
     retry_start: bool,
-    /// The Turn holds an assistant-response Operation of its own Session.
     responded: bool,
-    /// The row of the current Operation, when one exists.
     current: ?Current,
 };
 
 pub const Current = struct {
-    /// The row belongs to the Turn's Session.
     own: bool,
     resolution: Resolution,
     retry_due_at_ms: ?u64,
     attempt_ordinal: u64,
-    /// Its tool-call output items, its tool calls, the tool-call items whose call was neither rejected nor given a
-    /// result (backgrounded or accepted), and those whose call is missing or neither rejected nor bound to an Action.
     proposals: u64,
     calls: u64,
     unanswered: u64,
@@ -53,17 +34,12 @@ pub const Current = struct {
 
 pub const Resolution = union(enum) {
     unresolved,
-    /// The resolution code, null when `turn_policy.Resolution` names no such code.
     resolved: ?turn_policy.Resolution,
 };
 
-/// How the Session's stops reach one Action.
 pub const Stops = struct {
-    /// The highest action cutoff among the Session's stops.
     cutoff: ?u64,
-    /// A stop of the Session selected the Turn of the Action's Operation.
     selected: bool,
-    /// An Action stop targets this Action.
     direct: bool,
 
     fn reach(stops: Stops, action: u64) bool {
@@ -73,34 +49,26 @@ pub const Stops = struct {
     }
 };
 
-/// An authorized, unattempted, unresolved call, once for each offered tool its name matches.
 pub const Call = struct {
     action: u64,
     arguments_gone: bool,
     runner: tool_record.Runner,
     background: bool,
-    /// The Turn of the call's Operation is open.
     turn_open: bool,
     stops: Stops,
-    /// The call stops an Action that is not resolved yet.
     waits: bool,
 };
 
-/// An unauthorized, unresolved Action that asked for approval.
 pub const Approval = struct {
     action: u64,
     approval_position: u64,
     background: bool,
-    /// The Turn of the Action's Operation is open.
     turn_open: bool,
-    /// The Action's Operation is its Turn's current one.
     current: bool,
     stops: Stops,
-    /// The position of the Session's newest person or peer Message.
     said: ?u64,
 };
 
-/// The lane a runner starts its calls in; null for calls the Host does not start.
 pub fn laneOf(runner: tool_record.Runner) ?ready_set.Lane {
     return switch (runner) {
         .core => .core,
@@ -111,7 +79,6 @@ pub fn laneOf(runner: tool_record.Runner) ?ready_set.Lane {
     };
 }
 
-/// The oldest ready call of each lane and the oldest declined approval, folded over a Session's Actions in any order.
 pub const Work = struct {
     actions: std.enums.EnumArray(ready_set.Lane, ?ready_set.Action) = .initFill(null),
     declined: ?u64 = null,
@@ -134,7 +101,6 @@ pub const Work = struct {
         work.declined = approval.action;
     }
 
-    /// Calls order by Action, and a call whose arguments are gone after the same Action's intact one.
     fn earlier(found: ready_set.Action, held: ready_set.Action) bool {
         if (found.key != held.key) return found.key < held.key;
         return !found.gone and held.gone;
@@ -167,7 +133,6 @@ pub fn readiness(session: Session, work: Work) ready_set.Readiness {
     return out;
 }
 
-/// A retry Turn that opened with compaction still owes its first response to the saved Conversation.
 fn takesLaterInput(turn: Turn) bool {
     return !(turn.retry_start and turn.continues and !turn.responded);
 }
@@ -195,11 +160,6 @@ fn continuesIn(current: Current, comptime codes: []const turn_policy.Resolution)
     return code == .tool_proposals and current.proposals != 0 and current.calls == current.proposals and current.unanswered == 0;
 }
 
-/// Whether an open Turn's facts agree as every commit writes them: its continuation marker names its current
-/// Operation exactly when that Operation continues without input, and an Operation that proposed tool calls holds one
-/// call per proposal, each rejected or bound to its Action. A Turn whose facts disagree would wait forever or continue
-/// before its calls end, so the Store is damaged. A current Operation with no row states nothing to disagree with; one
-/// of another Session is damage.
 pub fn consistent(turn: Turn) bool {
     const current = turn.current orelse return true;
     if (!current.own) return false;

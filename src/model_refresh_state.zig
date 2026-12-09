@@ -15,27 +15,20 @@ pub const Reply = union(enum) {
     failed,
 };
 
-/// What the last finished refresh of one connection found. The picker ignores it; Settings' Check access reads it.
 pub const Outcome = struct {
     name: connection.Name,
     found: union(enum) {
-        /// The Host read the connection's model list.
         reachable,
-        /// The connection has no live model list, so there was nothing to read.
         unlisted,
-        /// The Host could not read it, and why.
         failed: protocol.ModelRefreshCause,
-        /// The Host did not answer in time, so nothing is known about the connection.
         unanswered,
     },
 };
 pub const Effect = enum { retain, install, expired };
 pub const Read = struct { serial: u64 };
 
-/// What Settings shows beside one connection: nothing yet, a check in progress, or the last finished one.
 pub const Check = union(enum) { idle, checking, done: @FieldType(Outcome, "found") };
 
-/// Owns the one refresh admission and its read-only observations.
 pub const State = struct {
     serial: u64 = 0,
     waiting: ?struct { attempt: Attempt, ticket: Ticket, due: i128 } = null,
@@ -55,7 +48,6 @@ pub const State = struct {
         self.issued = null;
     }
 
-    /// A refresh of this connection is asked for or running.
     pub fn checking(self: *const State, name: connection.Name) bool {
         if (self.pending) |asked| if (asked.eql(name)) return true;
         const attempt = self.active orelse return false;

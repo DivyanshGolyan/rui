@@ -66,7 +66,6 @@ pub const ModelFailure = union(enum) {
     correlated: Correlated,
     rejected: Rejected,
 
-    /// The provider never answered; the report says why in the transport's own words.
     pub const Unanswered = struct {
         code: []const u8,
         report: failure_report.Report,
@@ -336,7 +335,6 @@ const insert_effort_refusal = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
-/// What the provider said when it refused the effort, kept on the call that carried the refusal (#2369).
 const write_effort_refusal_report = rsql.Write(.{
     .sql = "UPDATE model_call SET refusal_report_code=?3,refusal_report_message=?4,refusal_report_code_cut=?5,refusal_report_message_cut=?6 " ++
         "WHERE operation_id=?2 AND session_ref=@session(?1)",
@@ -364,7 +362,6 @@ fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, oper
     a.write(invalidate_effort_prefix, .{ .session = session });
 }
 
-/// The provider's diagnostic as the content row it is saved in. The provider's report is not content: the Turn keeps it as its own columns.
 const FailureContent = struct {
     diagnostic: ?content_domain.Import,
 
@@ -645,11 +642,9 @@ const max_rui_names_bytes = blk: {
 
 const success_facts = rsql.Read(.{
     .sql = "SELECT r.revision AS frozen_revision,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .rui) ++ ",'') AS rui_names," ++
-        // An imported Operation's set holds imported records only, and no other set holds any: its names take the MCP list's place.
         "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .mcp) ++ "," ++ tool_set.ownerNamesSql("o.tool_set_id", .imported) ++ ",'') AS mcp_names," ++
         "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .app) ++ ",'') AS app_names," ++
         "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=o.tool_set_id AND tool.owner='imported') AS imported_set," ++
-        // Only an import's own items run in a Session it is filling (live admission refuses one), so this marks an imported Operation.
         history_import.importingSql("o.session_ref") ++ " AS importing," ++
         "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=o.tool_set_id AND tool.name NOT IN (" ++ builtin_names_sql ++ ") AND tool.owner NOT IN ('mcp','app','imported') AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ") AS invalid_owner," ++
@@ -795,7 +790,6 @@ const insert_item = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// A hosted call's target: part array 3 of its item, with the target's text as the part's content row (#2369).
 const insert_hosted_target = rsql.Write(.{
     .sql = "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) " ++
         "VALUES(?1,?2,?3,3,0,NULL,NULL,?4)",
@@ -810,7 +804,6 @@ const insert_entry = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// The call a kind-3 item proposes, written onto the item row the items pass already inserted (#2369).
 const update_call = rsql.Write(.{
     .sql = "UPDATE model_output_item SET call_ordinal=?2,name_content_id=?4,call_id_content_id=?5,arguments_content_id=?6," ++
         "rejection_code=?7,rejection_content_id=?8,acceptance_position=?9,action_kind=?10,call_label=?11,call_subject=?12,field_metadata=?13 " ++
@@ -1034,7 +1027,6 @@ pub const Batch = struct {
         batch.last = true;
     }
 
-    /// The Operation's offered names; `imported` says its MCP list holds an imported set's names instead.
     fn offered(batch: *const Batch, imported: bool) tool_record.Offered {
         const listed = batch.mcp_names.slice();
         return .{
@@ -1142,7 +1134,6 @@ pub const Batch = struct {
 fn recordImport(record: *const OutputMetadataRecord) ?content_domain.Import {
     const length: u64, const private = switch (record.tag) {
         .part => switch (record.part_kind) {
-            // Readable reasoning is public, like an answer (#1656); its encrypted form stays in the private extras.
             .summary_text, .reasoning_text => .{ record.decoded_length, false },
             .opaque_block, .output_text, .refusal => return null,
         },
@@ -1288,8 +1279,6 @@ fn validateCandidate(io: std.Io, output: *const ValidatedOutput, candidate: turn
     }
 }
 
-/// An imported assistant item that an Operation settles: its Session, its step in the import,
-/// and how many reasoning parts the Host dropped from it (another model's reasoning).
 pub const ImportedItem = struct {
     session: []const u8,
     step: history_import.Step,
@@ -1323,8 +1312,6 @@ pub const SettleSuccess = struct {
         output: *const ValidatedOutput,
         faults: Faults,
         batch: *Batch,
-        /// Set when the Operation is an imported assistant item's: an item without calls is counted
-        /// as it settles; one with calls, by its last call's result.
         imported: ?*const ImportedItem = null,
     };
     pub const Result = void;
@@ -1769,16 +1756,12 @@ const Settlement = struct {
     }
 };
 
-/// Which metadata records make up a function call: its name and call id, in either order, then its
-/// arguments, all three of one function call item. It decides and remembers; the reader streams the records.
 const CallShape = struct {
     name: ?OutputMetadataRecord = null,
     call_id: ?OutputMetadataRecord = null,
 
-    /// A call's name, call id and arguments records, in that order.
     const Fields = [3]OutputMetadataRecord;
 
-    /// Takes the next record; returns the call's fields once its arguments close it.
     fn accept(self: *CallShape, record: OutputMetadataRecord) error{CorruptOutputMetadata}!?Fields {
         switch (record.tag) {
             .name => self.name = record,
@@ -1798,7 +1781,6 @@ const CallShape = struct {
         return null;
     }
 
-    /// Whether no name or call id still waits for its arguments.
     fn whole(self: CallShape) bool {
         return self.name == null and self.call_id == null;
     }
@@ -1806,8 +1788,6 @@ const CallShape = struct {
 
 const ImportedNeutral = struct { bag: u64, part_count: u64, text: ?u64, text_length: u64, text_digest: [32]u8, hosted_action: ?u64, pattern: ?u64, target_count: u64, call_failed: bool };
 
-/// Which metadata records may follow one another inside an output item, and which content each imports.
-/// It decides and remembers; the settlement streams the content it names and hands the row id back to `took`.
 const ItemShape = struct {
     item: OutputMetadataRecord,
     text_length: u64,
@@ -1820,7 +1800,6 @@ const ItemShape = struct {
     pattern: ?u64 = null,
     target_count: u64 = 0,
 
-    /// A part opened by its record and closed by its extras bag, which writes its row.
     const Part = struct {
         ordinal: u64,
         record: OutputMetadataRecord,
@@ -1828,7 +1807,6 @@ const ItemShape = struct {
         text: ?u64 = null,
         extras: u64 = 0,
 
-        /// Output and refusal text count toward the message's text; other parts carry none of it.
         fn textLength(self: Part) ?u64 {
             return switch (self.record.part_kind) {
                 .output_text, .refusal => self.record.decoded_length,
@@ -1837,16 +1815,12 @@ const ItemShape = struct {
         }
     };
 
-    /// The content a record asks the settlement to import before `took` records its row id.
     const Import = enum { none, part_text, part_bag, item_bag, message_text, target, pattern };
 
-    /// Whether the item can pause here: no part, bag, text or action half read.
     fn idle(self: ItemShape) bool {
         return self.part == null and self.bag == null and self.text == null and self.action == null;
     }
 
-    /// Checks that `record` may come next in the item and names what it imports. `offset` is where the
-    /// metadata reader stands after the record.
     fn accept(self: *ItemShape, record: OutputMetadataRecord, offset: u64) error{ CorruptOutputMetadata, Overflow }!Import {
         if (record.ordinal != self.item.ordinal or record.kind != self.item.kind) return error.CorruptOutputMetadata;
         switch (record.tag) {
@@ -1889,7 +1863,6 @@ const ItemShape = struct {
         }
     }
 
-    /// Records the row id an import made. A closed part comes back for its row to be written.
     fn took(self: *ItemShape, import: Import, id: u64) ?Part {
         switch (import) {
             .none, .target => {},
@@ -1908,7 +1881,6 @@ const ItemShape = struct {
         return null;
     }
 
-    /// The item read whole: a message has its text, a web search its action, and every item its bag.
     fn finish(self: ItemShape) error{CorruptOutputMetadata}!ImportedNeutral {
         if (self.part != null or (self.text != null) != (self.item.kind == .message) or
             (self.action != null) != (self.item.kind == .web_search_call)) return error.CorruptOutputMetadata;
@@ -1942,7 +1914,6 @@ test "a call's name and call id, in either order, close with arguments of the sa
     const cases = [_]Case{
         .{ .whole = true, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .closes } } },
         .{ .whole = true, .steps = &.{ .{ .record = field.of(.call_id, 2), .outcome = .waits }, .{ .record = field.of(.name, 2), .outcome = .waits }, .{ .record = field.of(.arguments, 2), .outcome = .closes } } },
-        // Records outside a call pass by and leave the waiting fields as they were.
         .{ .whole = true, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.kinded(.item, .function_call), .outcome = .waits }, .{ .record = field.kinded(.extras, .function_call), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .closes } } },
         .{ .whole = true, .steps = &.{} },
         .{ .whole = false, .steps = &.{.{ .record = field.of(.name, 0), .outcome = .waits }} },
@@ -1955,7 +1926,6 @@ test "a call's name and call id, in either order, close with arguments of the sa
         .{ .whole = false, .steps = &.{ .{ .record = field.kinded(.name, .message), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
         .{ .whole = false, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.kinded(.call_id, .message), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
         .{ .whole = false, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.kinded(.arguments, .message), .outcome = .corrupt } } },
-        // A closed call's fields never serve the next call.
         .{ .whole = true, .steps = &.{ .{ .record = field.of(.name, 0), .outcome = .waits }, .{ .record = field.of(.call_id, 0), .outcome = .waits }, .{ .record = field.of(.arguments, 0), .outcome = .closes }, .{ .record = field.of(.arguments, 0), .outcome = .corrupt } } },
     };
     for (cases, 0..) |case, at| {
@@ -2002,7 +1972,6 @@ test "an output item's records arrive in its shape: parts close with their bags,
         }
     };
     const cases = [_]Case{
-        // A message: an output part counts its text, its bag closes it, the item bag, then text of the counted length.
         .{ .kind = .message, .finished = true, .steps = &.{
             .{ .record = part.of(.message, .output_text, 3), .import = .none },
             .{ .record = part.bag(.message, .part), .import = .part_bag },
@@ -2027,7 +1996,6 @@ test "an output item's records arrive in its shape: parts close with their bags,
         } },
         .{ .kind = .message, .finished = false, .steps = &.{.{ .record = part.bag(.message, .part), .import = null }} },
         .{ .kind = .message, .finished = false, .steps = &.{.{ .record = part.of(.message, .summary_text, 1), .import = null }} },
-        // Reasoning: summary and reasoning text import their own content; message text is not theirs.
         .{ .kind = .reasoning, .finished = true, .steps = &.{
             .{ .record = part.of(.reasoning, .summary_text, 5), .import = .part_text },
             .{ .record = part.bag(.reasoning, .part), .import = .part_bag },
@@ -2040,7 +2008,6 @@ test "an output item's records arrive in its shape: parts close with their bags,
             .{ .record = part.of(.reasoning, .reasoning_text, 1), .import = .part_text },
             .{ .record = part.bag(.reasoning, .item), .import = null },
         } },
-        // A web search: its one action, then targets, then at most one pattern; nothing else may name a search.
         .{ .kind = .web_search_call, .finished = true, .steps = &.{
             .{ .record = part.bag(.web_search_call, .item), .import = .item_bag },
             .{ .record = part.tagged(.web_search_call, .action), .import = .none },
@@ -2060,17 +2027,14 @@ test "an output item's records arrive in its shape: parts close with their bags,
             .{ .record = part.tagged(.web_search_call, .target), .import = null },
         } },
         .{ .kind = .message, .finished = false, .steps = &.{.{ .record = part.tagged(.message, .action), .import = null }} },
-        // Call records pass through; usage never belongs to an item.
         .{ .kind = .function_call, .finished = true, .steps = &.{
             .{ .record = part.tagged(.function_call, .name), .import = .none },
             .{ .record = part.tagged(.function_call, .arguments), .import = .none },
             .{ .record = part.bag(.function_call, .item), .import = .item_bag },
         } },
         .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = part.tagged(.reasoning, .usage), .import = null }} },
-        // Every record must name the item's own kind and ordinal.
         .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = part.bag(.message, .item), .import = null }} },
         .{ .kind = .reasoning, .finished = false, .steps = &.{.{ .record = .{ .tag = .extras, .kind = .reasoning, .ordinal = 1, .start = 0, .length = 0 }, .import = null }} },
-        // Resumed after a pause: the text counted before it carries on, and part ordinals continue from the saved count.
         .{ .kind = .message, .finished = true, .text_length = 4, .part_count = 2, .steps = &.{
             .{ .record = part.of(.message, .output_text, 3), .import = .none },
             .{ .record = part.bag(.message, .part), .import = .part_bag },
@@ -2193,7 +2157,6 @@ fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.C
 }
 
 noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.Io.File, arguments: OutputMetadataRecord) !?tool_record.Description {
-    // An imported call's line is its tool's name: its arguments are the source's, in no shape Rui knows.
     if (facts.tool) |*tool| if (tool.runner() == .imported) {
         var name: tool_record.Description = .{ .len = 0 };
         try name.set(tool.name);

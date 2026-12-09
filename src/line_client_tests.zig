@@ -1,4 +1,3 @@
-//! The live line's client against the Host's side of the line: the upgrade, refusals and a round trip with the pool.
 const std = @import("std");
 const line_client = @import("line_client.zig");
 const line_wire = @import("line_wire.zig");
@@ -19,7 +18,6 @@ fn peerWrite(fd: std.posix.fd_t, bytes: []const u8) !void {
     try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(fd, bytes.ptr, bytes.len));
 }
 
-// Polls without waiting, so an empty socket returns 0 instead of blocking the test.
 fn readAvailable(fd: std.posix.fd_t, out: []u8) usize {
     var ready = [_]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
     if (std.c.poll(&ready, 1, 0) <= 0) return 0;
@@ -50,7 +48,6 @@ fn wakeIntake(pool: *intake.Pool, ring: *const change_ring.Ring) void {
 
 const head_bytes = 512;
 
-// Reads the request head up to its blank line; a GET carries no body to wait for.
 fn readHead(fd: std.posix.fd_t, buffer: []u8) ![]const u8 {
     var used: usize = 0;
     while (std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n") == null) {
@@ -63,8 +60,6 @@ fn readHead(fd: std.posix.fd_t, buffer: []u8) ![]const u8 {
     return buffer[0..end];
 }
 
-// The Host's side of one exchange: take the request, answer with the bytes given, then close.
-// Closing on every path lets a client blocked on its answer see end of file instead of waiting.
 fn answer(io: std.Io, listener: *std.Io.net.Server, request: []u8, reply: []const u8) ![]const u8 {
     const stream = try listener.accept(io);
     defer stream.close(io);
@@ -106,7 +101,6 @@ test "a Host that accepts but never answers the upgrade cannot hold the opener p
     defer fixture.cleanup();
     var address_buffer: [socket_fixture.max_path_bytes]u8 = undefined;
     const address = try fixture.address("line.sock", &address_buffer);
-    // Listening without accepting: the connect lands in the backlog and no answer ever comes.
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     const requests: client.Requests = .{ .io = io };
@@ -159,7 +153,6 @@ test "a line opened through open round trips with the pool: hello, one watched c
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
 
-    // open blocks until the Host answers 101, so it runs on its own thread while the test plays the pool.
     const instance: protocol.InstanceId = @splat(0xab);
     var outcome: anyerror!line_client.Opened = undefined;
     const thread = try std.Thread.spawn(.{}, runOpen, .{ address.path, &instance, .interactive, &outcome });
@@ -195,7 +188,6 @@ test "a line opened through open round trips with the pool: hello, one watched c
     const watched = [_]line_wire.Id{"k7m2qx".*};
     try line.watch(.{ .sessions = 1 }, &watched);
     try step(&pool, &polls, 0);
-    // A watch owes each watched Session one catch-up changed frame.
     _ = try line.read();
     const caught_up = (try line.next()).?;
     try std.testing.expectEqualStrings("k7m2qx", &caught_up.changed);
@@ -215,7 +207,6 @@ test "a line opened through open round trips with the pool: hello, one watched c
 
     try line.watch(.all, &.{});
     try step(&pool, &polls, 0);
-    // Watch all owes a resync at once.
     _ = try line.read();
     try std.testing.expect(std.meta.activeTag((try line.next()).?) == .resync);
 
@@ -252,7 +243,6 @@ test "open asks for the line upgrade with the Host instance only when one is giv
     }
 }
 
-// Writes a 101 head, then a frame, in one write: the frame must survive the head's read.
 test "a 101 answer switches the line, and a frame sent with the head is kept" {
     const head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nConnection: Upgrade\r\n\r\n";
     var reply: [512]u8 = undefined;

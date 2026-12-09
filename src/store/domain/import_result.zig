@@ -1,13 +1,3 @@
-//! An imported tool result (#2081): it resolves one call an imported assistant item recorded, so
-//! the call's Turn can continue. The call was recorded authorized and never attempted, and nothing
-//! runs it; its result is the source's, or the imported runner's indeterminate text when the
-//! source stopped before the call returned, which the import counts as a lost call.
-//!
-//! A result lands at its assistant item's step, and the result of the item's last unresolved call
-//! counts the item. So at step k every unresolved imported call is item k's: an earlier item was
-//! counted only once its calls resolved. An item re-sent after a crash finds each result that
-//! already landed refused `unknown_call`, which the importer skips (see import_open.zig).
-
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");
@@ -23,9 +13,7 @@ const history_import = @import("history_import.zig");
 pub const Outcome = import_transcript.Outcome;
 
 pub const Refusal = enum {
-    /// The item is not the next one of the Session's unsealed import.
     not_next,
-    /// The Session holds no unresolved imported call with this id, as when its result already landed.
     unknown_call,
 };
 
@@ -42,9 +30,6 @@ fn code(outcome: Outcome) action_domain.ActionResolutionCode {
     };
 }
 
-/// The Session's unresolved imported call with the id whose content has `digest` and `length`.
-/// An imported call is authorized and never
-/// attempted, so the executable index holds it.
 const open_call = rsql.Read(.{
     .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,s.head,action.background_position IS NOT NULL AS background " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
@@ -59,8 +44,6 @@ const open_call = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Resolve the imported call `call_id` with the result the import's next item recorded for it,
-/// and count the item once this was its last unresolved call.
 pub const ResolveImported = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .parts = .{.paged} });
     pub const round_budget = 2;
@@ -71,7 +54,6 @@ pub const ResolveImported = struct {
         step: *const history_import.Step,
         call_id: []const u8,
         outcome: Outcome,
-        /// The source's result; for a lost call this holds the imported runner's text instead.
         saving: *content_parts.Saving,
         io: std.Io,
     };

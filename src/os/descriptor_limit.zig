@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const native = @import("posix");
 
-/// `soft_limit` is always finite: an unlimited soft limit reads as the platform ceiling.
 pub const Observation = struct {
     open_descriptors: usize,
     soft_limit: usize,
@@ -11,7 +10,6 @@ pub const Observation = struct {
 extern "c" fn rui_raise_descriptor_limit(required: usize) c_int;
 extern "c" fn rui_descriptor_ceiling(ceiling: *usize) c_int;
 
-/// Asks for `required` descriptors; the C side clamps the request to the platform ceiling and the hard limit.
 pub fn raise(required: usize) void {
     _ = rui_raise_descriptor_limit(required);
 }

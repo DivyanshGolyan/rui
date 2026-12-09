@@ -31,8 +31,6 @@ pub const Head = struct {
         return .{ .rest = self.fields };
     }
 
-    /// Whether the connection may carry another exchange after this response:
-    /// its framing ends at a known length, and it does not ask to close.
     pub fn reusable(self: Head) bool {
         const state = framing(self) catch return false;
         switch (state) {

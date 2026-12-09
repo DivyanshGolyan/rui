@@ -39,7 +39,6 @@ pub const Facts = struct {
     streams: u32,
     idle_since_ns: ?u64,
     is_only_idle: bool,
-    /// False when the origin speaks a protocol with no PING (HTTP/1.1).
     pings: bool,
 };
 

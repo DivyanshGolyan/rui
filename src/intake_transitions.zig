@@ -1,21 +1,14 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 
-/// Intake's state tables. Each type's `next` is the one decision table for its
-/// state: it takes what happened and returns the state it leads to, or null
-/// when the event is illegal there. Mutexes, handles and effects stay with
-/// the Intake that owns them.
 pub const Exchange = struct {
     pub const State = enum { header, body, ready, working, reply, retired, closed };
 
-    /// How the Host refuses an exchange that failed before its work ran: the HTTP status, the error
-    /// type the reply names, and its stable code.
     pub const Refusal = struct {
         status: u16,
         kind: protocol.ErrorType,
         code: []const u8,
 
-        /// Which surface the exchange asked for, where that changes a too-large refusal's code.
         pub const Asked = enum { discovery, publish, search, other };
 
         pub fn of(err: anyerror, asked: Asked) Refusal {
@@ -54,13 +47,11 @@ pub const Exchange = struct {
         }
     };
 
-    /// What happened to an exchange. `next` decides the state it leads to.
     pub const Event = union(enum) {
         upgraded,
         header_parsed,
         body_partial,
         body_complete,
-        /// Held only when the route is host_stop, which keeps a ready exchange for the stop.
         stop_unhanded: struct { host_stop_route: bool },
         prepare,
         worked,
@@ -73,7 +64,6 @@ pub const Exchange = struct {
         hand_off,
     };
 
-    /// The one decision table for an exchange's state. Null means the event is illegal from `state`.
     pub fn next(state: State, event: Event) ?State {
         return switch (event) {
             .upgraded => if (state == .header) .closed else null,
@@ -116,9 +106,6 @@ pub const Exchange = struct {
     }
 };
 
-/// Intake capacity: a new request is refused when its class is already full. Lines take no intake slot;
-/// control requests keep a small reserve of their own, discovery a smaller one, and every other request
-/// shares the configured capacity.
 pub const Admission = struct {
     pub const Class = enum { control, discovery, ordinary, line };
     pub const Refusal = enum { control, discovery, client };
@@ -127,7 +114,6 @@ pub const Admission = struct {
     discovery: usize = 0,
     ordinary: usize = 0,
 
-    /// Counts one open request of `class`.
     pub fn count(self: *Admission, class: Class) void {
         switch (class) {
             .control => self.control += 1,
@@ -137,7 +123,6 @@ pub const Admission = struct {
         }
     }
 
-    /// Why a request of `class` is refused, counted among the open requests, or null when it fits.
     pub fn refusal(self: Admission, class: Class, capacity: usize) ?Refusal {
         return switch (class) {
             .line => null,
@@ -152,7 +137,6 @@ pub const Worker = struct {
     pub const State = enum { idle, requested, running, done };
     pub const Event = enum { hand_off, start, finish, collect };
 
-    /// The one decision table for a Worker's state. Null means the event is illegal from `state`.
     pub fn next(state: State, event: Event) ?State {
         return switch (event) {
             .hand_off => if (state == .idle) .requested else null,
@@ -281,10 +265,8 @@ test "intake admits each class until its own share is full, and never refuses a 
         .{ .open = &.{ .ordinary, .ordinary, .ordinary, .ordinary }, .class = .ordinary, .want = null },
         .{ .open = &.{ .ordinary, .ordinary, .ordinary, .ordinary, .ordinary }, .class = .ordinary, .want = .client },
         .{ .open = &.{ .ordinary, .ordinary }, .class = .ordinary, .capacity = 1, .want = .client },
-        // Classes do not share: full control and discovery leave room for ordinary requests, and the reverse.
         .{ .open = &.{ .control, .control, .control, .discovery, .discovery, .ordinary }, .class = .ordinary, .want = null },
         .{ .open = &.{ .ordinary, .ordinary, .ordinary, .ordinary, .ordinary, .control }, .class = .control, .want = null },
-        // Lines take no slot and are never refused.
         .{ .open = &.{ .line, .line, .line, .line, .line, .line, .ordinary }, .class = .ordinary, .capacity = 1, .want = null },
         .{ .open = &.{ .ordinary, .ordinary, .ordinary, .control, .control, .control }, .class = .line, .capacity = 0, .want = null },
     };
@@ -320,7 +302,6 @@ test "a refused exchange names its status, error type and code by its failure an
         .{ .err = error.EnvironmentRequired, .status = 400, .kind = .invocation_error, .code = "environment_required" },
         .{ .err = error.InvalidEnvironment, .status = 400, .kind = .invocation_error, .code = "invalid_environment" },
         .{ .err = error.InvalidSince, .status = 400, .kind = .invocation_error, .code = "invalid_since" },
-        // Any other failure is the client's request: 400 with the failure's own name.
         .{ .err = error.InvalidHeader, .status = 400, .kind = .invocation_error, .code = "InvalidHeader" },
         .{ .err = error.TransferInactive, .asked = .discovery, .status = 400, .kind = .invocation_error, .code = "TransferInactive" },
     };

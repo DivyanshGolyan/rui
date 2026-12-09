@@ -1,6 +1,3 @@
-//! The on-disk shape of a retained failed provider response: how its files are named, which
-//! records retention evicts, and whether a record's metadata vouches for the body it names.
-//! failed_responses.zig does the I/O.
 const std = @import("std");
 const attempt = @import("attempt.zig");
 const Text = @import("json_scalar.zig").Text;
@@ -26,8 +23,6 @@ pub const Status = enum {
     partial,
     omitted,
 
-    /// A body that could not be copied is omitted; one copied whole from a complete transfer is
-    /// complete; anything less is partial.
     pub fn of(copied: bool, transfer: Transfer, kept: u64, length: u64) Status {
         if (!copied) return .omitted;
         return if (transfer == .complete and kept == length) .complete else .partial;
@@ -43,8 +38,6 @@ const parse = naming.parse;
 
 pub const Record = struct { sequence: u64, binding: attempt.AttemptBinding, bytes: u64 };
 
-/// The records already retained, one per sequence with the bytes of all its files, and the
-/// sequence the next record takes.
 pub const Ledger = struct {
     records: []Record,
     count: usize = 0,
@@ -63,7 +56,6 @@ pub const Ledger = struct {
         self.next = @max(self.next, std.math.add(u64, name.sequence, 1) catch return error.FailedResponseSequenceExhausted);
     }
 
-    /// The oldest records to evict so one more of `incoming` bytes fits both bounds.
     pub fn evicted(self: *Ledger, limits: Limits, incoming: u64) []const Record {
         const records = self.records[0..self.count];
         std.mem.sort(Record, records, {}, struct {
@@ -85,7 +77,6 @@ fn evictionCount(records: []const Record, limits: Limits, incoming: u64) usize {
     return evicted;
 }
 
-/// The one metadata file of an attempt among the listed names.
 pub const Selection = struct {
     binding: attempt.AttemptBinding,
     found: ?Name = null,
@@ -104,14 +95,10 @@ pub const Selection = struct {
     }
 };
 
-/// The body a record's metadata vouches for: its file, length and SHA-256.
 pub const Body = struct { name: []const u8, length: u64, digest: [32]u8 };
 
 pub const Invalid = error{ InvalidFailedResponseRecord, FailedResponseBodyOmitted };
 
-/// Checks that the metadata belongs to `binding`'s attempt and, unless only the metadata is
-/// asked for, names the record's own body with a length within the cap and a well-formed digest.
-/// `arena` holds the parse; `name` the body's file name.
 pub fn judge(metadata: []const u8, binding: attempt.AttemptBinding, sequence: u64, metadata_only: bool, arena: []u8, name: *NameBuffer) Invalid!?Body {
     const Header = struct {
         operation: Text,
@@ -163,7 +150,6 @@ test "the ledger sums each record's files and takes the sequence after the highe
     try ledger.add(.{ .sequence = 2, .binding = a, .part = .body }, 7);
     try ledger.add(.{ .sequence = 5, .binding = a, .part = .body }, 30);
     try std.testing.expectEqual(@as(u64, 6), ledger.next);
-    // Two records of 7 and 40 bytes: one more of 14 bytes only fits after the older goes.
     try std.testing.expectEqual(@as(usize, 0), ledger.evicted(.{ .total_bytes = 61, .records = 3 }, 14).len);
     const evicted = ledger.evicted(.{ .total_bytes = 60, .records = 3 }, 14);
     try std.testing.expectEqual(@as(usize, 1), evicted.len);
@@ -211,15 +197,12 @@ test "a record's metadata vouches for its own body only with its attempt, a capp
         .{ .metadata = good, .only = true, .want = null },
         .{ .metadata = "not json", .want = error.InvalidFailedResponseRecord },
         .{ .metadata = "not json", .only = true, .want = error.InvalidFailedResponseRecord },
-        // Another attempt's ids, or ids that are not numbers, never pass, even for the metadata alone.
         .{ .metadata = "{\"operation\":\"21\",\"attempt\":\"3\",\"turn\":\"11\",\"status\":\"complete\",\"body\":null,\"retained_bytes\":\"0\",\"retained_sha256\":null}", .only = true, .want = error.InvalidFailedResponseRecord },
         .{ .metadata = "{\"operation\":\"22\",\"attempt\":\"4\",\"turn\":\"11\",\"status\":\"complete\",\"body\":null,\"retained_bytes\":\"0\",\"retained_sha256\":null}", .only = true, .want = error.InvalidFailedResponseRecord },
         .{ .metadata = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"12\",\"status\":\"complete\",\"body\":null,\"retained_bytes\":\"0\",\"retained_sha256\":null}", .only = true, .want = error.InvalidFailedResponseRecord },
         .{ .metadata = "{\"operation\":\"x\",\"attempt\":\"3\",\"turn\":\"11\",\"status\":\"complete\",\"body\":null,\"retained_bytes\":\"0\",\"retained_sha256\":null}", .only = true, .want = error.InvalidFailedResponseRecord },
-        // An omitted body has nothing to export.
         .{ .metadata = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"11\",\"status\":\"omitted\",\"body\":null,\"retained_bytes\":\"0\",\"retained_sha256\":null}", .want = error.FailedResponseBodyOmitted },
         .{ .metadata = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"11\",\"status\":\"omitted\",\"body\":null,\"retained_bytes\":\"0\",\"retained_sha256\":null}", .only = true, .want = null },
-        // The body named must be this record's own; its length within the cap; its digest 64 hex digits.
         .{ .metadata = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"11\",\"status\":\"partial\",\"body\":null,\"retained_bytes\":\"9\",\"retained_sha256\":\"" ++ digest_hex ++ "\"}", .want = error.InvalidFailedResponseRecord },
         .{ .metadata = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"11\",\"status\":\"partial\",\"body\":\"response-5-22-3.body\",\"retained_bytes\":\"9\",\"retained_sha256\":\"" ++ digest_hex ++ "\"}", .want = error.InvalidFailedResponseRecord },
         .{ .metadata = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"11\",\"status\":\"partial\",\"body\":\"response-4-22-3.body\",\"retained_bytes\":\"16777216\",\"retained_sha256\":\"" ++ digest_hex ++ "\"}", .want = 16777216 },

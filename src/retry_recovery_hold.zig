@@ -1,7 +1,5 @@
 const std = @import("std");
 
-/// The exhausted-retry hold: a retry that finds the test gate present holds
-/// it, and a release check after that releases it once the gate is gone.
 pub const RetryRecovery = enum {
     initial,
     held,

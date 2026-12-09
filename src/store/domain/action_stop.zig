@@ -153,7 +153,6 @@ pub const Stop = struct {
                 const key = try std.fmt.bufPrint(&t.input.scratch.stop_key, "a/{d}", .{m.binding.action_id});
                 r.write(save, .{ .key = key, .model = m.binding.action_id, .target = id });
             },
-            // An accepted stop without a final Resolution is the command's own selection of the Action.
             .command => _ = try t.record(r, .{ .accepted = .{ .replayed = false, .action_id = id, .resolution = null } }),
         }
         if (found.attempt_ordinal == 0) {

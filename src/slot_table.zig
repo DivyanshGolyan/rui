@@ -1,7 +1,5 @@
-//! The execution loop's per-call slots, indexed by custody token, with every kind of slot on its own list.
-//! A pass visits only the slots of the kind it serves, and asks counts instead of walking every running call,
-//! so the loop's cost follows the work in front of it rather than how many calls are running.
 const std = @import("std");
+const index_list = @import("index_list.zig");
 
 pub fn Table(comptime Slot: type) type {
     const Kind = std.meta.Tag(Slot);
@@ -9,18 +7,21 @@ pub fn Table(comptime Slot: type) type {
     return struct {
         const Self = @This();
 
-        /// A zeroed Entry is a free slot on no list, so tables can live in lazily mapped zero pages.
         pub const Entry = struct {
             slot: Slot = .free,
-            /// Neighbours on this slot's kind list, stored as index + 1 so zero ends the list.
-            previous: u32 = 0,
-            next: u32 = 0,
+            link: index_list.Link = .{},
         };
 
-        const Ends = struct { first: u32 = 0, last: u32 = 0, count: usize = 0 };
+        fn linkOf(entry: *Entry) *index_list.Link {
+            return &entry.link;
+        }
+
+        const Links = index_list.Of(Entry, linkOf);
+
+        const List = struct { ends: index_list.Ends = .{}, count: usize = 0 };
 
         entries: []Entry,
-        lists: std.EnumArray(Kind, Ends) = .initFill(.{}),
+        lists: std.EnumArray(Kind, List) = .initFill(.{}),
         occupied: usize = 0,
 
         pub fn init(entries: []Entry) Self {
@@ -32,7 +33,6 @@ pub fn Table(comptime Slot: type) type {
             return &self.entries[index].slot;
         }
 
-        /// Takes in more entries after the existing ones, which stay where they are; the new ones must be free.
         pub fn extend(self: *Self, entries: []Entry) void {
             std.debug.assert(entries.ptr == self.entries.ptr and entries.len >= self.entries.len);
             self.entries = entries;
@@ -45,7 +45,6 @@ pub fn Table(comptime Slot: type) type {
             return index;
         }
 
-        /// The one way a slot changes, so its list always matches its kind.
         pub fn set(self: *Self, slot: *Slot, value: Slot) void {
             const index = self.indexOf(slot);
             const from = std.meta.activeTag(slot.*);
@@ -55,7 +54,6 @@ pub fn Table(comptime Slot: type) type {
             if (from != to) self.link(index, to);
         }
 
-        /// Moves a slot to the back of its kind's list, so the next walk reaches it last.
         pub fn requeue(self: *Self, slot: *Slot) void {
             const index = self.indexOf(slot);
             const kind = std.meta.activeTag(slot.*);
@@ -69,29 +67,28 @@ pub fn Table(comptime Slot: type) type {
         }
 
         pub fn first(self: *Self, kind: Kind) ?*Slot {
-            const head = self.lists.get(kind).first;
-            return if (head == 0) null else &self.entries[head - 1].slot;
+            const head = self.lists.get(kind).ends.first.index() orelse return null;
+            const slot = &self.entries[head].slot;
+            std.debug.assert(std.meta.activeTag(slot.*) == kind);
+            return slot;
         }
 
-        /// Visits each slot of `kind` oldest first. The visited slot may change kind; a pass that
-        /// changes a slot it has not reached yet ends the walk early, and the next pass sees the rest.
         pub fn each(self: *Self, kind: Kind) Iterator {
-            return .{ .table = self, .kind = kind, .next_index = self.lists.get(kind).first };
+            return .{ .table = self, .kind = kind, .next_place = self.lists.get(kind).ends.first };
         }
 
         pub const Iterator = struct {
             table: *Self,
             kind: Kind,
-            next_index: u32,
+            next_place: index_list.Place,
 
             pub fn next(self: *Iterator) ?*Slot {
-                if (self.next_index == 0) return null;
-                const entry = &self.table.entries[self.next_index - 1];
+                const entry = &self.table.entries[self.next_place.index() orelse return null];
                 if (std.meta.activeTag(entry.slot) != self.kind) {
-                    self.next_index = 0;
+                    self.next_place = .none;
                     return null;
                 }
-                self.next_index = entry.next;
+                self.next_place = entry.link.next;
                 return &entry.slot;
             }
         };
@@ -101,14 +98,9 @@ pub fn Table(comptime Slot: type) type {
                 self.occupied -= 1;
                 return;
             }
-            const ends = self.lists.getPtr(kind);
-            const entry = &self.entries[index];
-            entry.previous = ends.last;
-            entry.next = 0;
-            const position: u32 = @intCast(index + 1);
-            if (ends.last == 0) ends.first = position else self.entries[ends.last - 1].next = position;
-            ends.last = position;
-            ends.count += 1;
+            const list = self.lists.getPtr(kind);
+            Links.append(&list.ends, self.entries, index);
+            list.count += 1;
         }
 
         fn unlink(self: *Self, index: usize, kind: Kind) void {
@@ -116,13 +108,9 @@ pub fn Table(comptime Slot: type) type {
                 self.occupied += 1;
                 return;
             }
-            const ends = self.lists.getPtr(kind);
-            const entry = &self.entries[index];
-            if (entry.previous == 0) ends.first = entry.next else self.entries[entry.previous - 1].next = entry.next;
-            if (entry.next == 0) ends.last = entry.previous else self.entries[entry.next - 1].previous = entry.previous;
-            entry.previous = 0;
-            entry.next = 0;
-            ends.count -= 1;
+            const list = self.lists.getPtr(kind);
+            Links.remove(&list.ends, self.entries, index);
+            list.count -= 1;
         }
     };
 }

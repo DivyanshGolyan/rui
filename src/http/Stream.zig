@@ -120,7 +120,6 @@ pub fn fieldEntries(self: *const Record) FieldBlock.Iterator {
     return .{ .bytes = (self.fields orelse return .{ .bytes = &.{} })[0..self.fields_len] };
 }
 
-/// Drops the first `bytes` a buffer sink holds; later bytes land at its start.
 pub fn take(self: *Record, bytes: usize) void {
     std.debug.assert(self.flags.sink_is_buffer and bytes <= self.sink_written);
     const held: usize = @intCast(self.sink_written);
