@@ -32,7 +32,6 @@ pub const State = struct {
             .closed => self.* = .{},
             .picked => |entry| self.picked = entry,
             .tabbed => |tab| self.button = nextButton(self.button, tab),
-            .left_buttons => self.button = null,
         }
     }
 };
@@ -62,8 +61,6 @@ pub const Event = union(enum) {
     picked: usize,
     /// Tab or Shift+Tab, over the buttons the page draws now: `count` of them, bit N of `live` set when button N acts.
     tabbed: Tab,
-    /// The keyboard went back to the list (Escape), or the page changed under the buttons.
-    left_buttons,
 };
 
 test "the open reference and the entry picked in it follow the person's last open, close or pick" {
@@ -112,9 +109,6 @@ test "Tab walks the live buttons in order and back to the list; Shift+Tab walks 
         try std.testing.expectEqual(case.to, state.button);
     }
     var state: State = .{ .open = .connections, .button = 2 };
-    state.update(.left_buttons);
-    try std.testing.expectEqual(@as(?usize, null), state.button);
-    state.button = 2;
     state.update(.closed);
     try std.testing.expectEqual(@as(?usize, null), state.button);
 }

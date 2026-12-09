@@ -217,6 +217,13 @@ fn liveButtons(self: *const Self, list: []const connection_projection.Row, serve
     return live;
 }
 
+/// Whether the open Connections reference draws its top row of buttons: it does when the page can add a connection or
+/// restart the Host.
+fn connectionsToolbar(self: *const Self) bool {
+    const backend = self.backend orelse return false;
+    return self.shown.connectionsOpen() and (backend.edit_connections != null or backend.restart_host != null);
+}
+
 /// What a Connections button does when pressed by a click or by Enter.
 fn pressButton(self: *Self, button: Button) void {
     if (button.bit() & self.drawn.live == 0) return;
@@ -853,7 +860,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             };
         }
-        if (input == .mouse and self.shown.connectionsOpen() and self.backend != null and self.backend.?.edit_connections != null) return;
+        // With a toolbar the page is two child surfaces, each taking its own clicks; passing one on too would press twice.
+        if (input == .mouse and self.connectionsToolbar()) return;
         return self.reference_list.widget().handleEvent(ctx, input);
     }
     self.bind();
@@ -936,12 +944,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
             .pressed = clickConnectionButton,
         } else null,
     }, self.pickable());
-    const backend = self.backend orelse {
-        var surface = try self.reference_list.widget().draw(ctx);
-        surface.widget = self.widget();
-        return surface;
-    };
-    if (backend.edit_connections == null and backend.restart_host == null) {
+    if (!self.connectionsToolbar()) {
         var surface = try self.reference_list.widget().draw(ctx);
         surface.widget = self.widget();
         return surface;
@@ -2209,5 +2212,57 @@ test "a saved connection change restarts the Host so it is usable right away; an
         page.connectionEdited(case.kind, case.result);
         try std.testing.expectEqual(case.restarts, fixture.restarts);
         if (case.restarts == 1) try std.testing.expect(std.mem.indexOf(u8, page.connection_notice.?, "Restart") == null);
+    }
+}
+
+test "a click on a Connections button presses it once through the page's surfaces, and an idle or missing one never" {
+    const now: u64 = 1_800_000_000;
+    var snapshot: ConnectionsSnapshot = .{ .facts = .{}, .now = now };
+    snapshot.facts.items[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("API key").?, .route = .key_file };
+    snapshot.facts.len = 1;
+    for ([_]bool{ true, false }) |restartable| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+        var fixture: Fixture = .{ .snapshot = snapshot };
+        var backend = fixture.backend();
+        if (!restartable) backend.restart_host = null;
+        var page: Self = .{ .backend = backend };
+        try page.refresh();
+        page.bind();
+        page.select(.connections);
+        try press(&page, &ctx, vaxis.Key.enter);
+        const Case = struct { label: []const u8, restarts: usize = 0, checks: usize = 0 };
+        // Edit is idle: the work connection is served but not saved, and this page has no settings editor.
+        for ([_]Case{
+            .{ .label = "Restart Host", .restarts = @intFromBool(restartable) },
+            .{ .label = "Check", .checks = 1 },
+            .{ .label = "Edit" },
+        }) |case| {
+            fixture.restarts = 0;
+            fixture.checked_count = 0;
+            const text = try pageText(&page, a, 60, 20);
+            const at = std.mem.indexOf(u8, text, case.label) orelse {
+                // Restart Host is not drawn when the Host cannot be restarted from here.
+                try std.testing.expect(!restartable and case.restarts == 0);
+                continue;
+            };
+            const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |nl| nl + 1 else 0;
+            const row: i16 = @intCast(std.mem.count(u8, text[0..at], "\n"));
+            const col: i16 = @intCast(try std.unicode.utf8CountCodepoints(text[line_start..at]));
+            const surface = try page.widget().draw(.{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 60, .height = 20 }, .cell_size = .{} });
+            const click: vxfw.Event = .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = row, .col = col } };
+            // The terminal hands a click to the page and to the surface under it, as vxfw routes it.
+            try page.widget().handleEvent(&ctx, click);
+            for (surface.children) |child| {
+                const local_row = row - child.origin.row;
+                const local_col = col - child.origin.col;
+                if (local_row < 0 or local_col < 0 or local_row >= child.surface.size.height or local_col >= child.surface.size.width) continue;
+                try child.surface.widget.handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(local_row), .col = @intCast(local_col) } });
+            }
+            try std.testing.expectEqual(case.restarts, fixture.restarts);
+            try std.testing.expectEqual(case.checks, fixture.checked_count);
+        }
     }
 }
