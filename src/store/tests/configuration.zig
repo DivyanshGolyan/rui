@@ -1912,7 +1912,6 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            // Each revision holds the value in effect at it.
             const at = "SELECT coalesce((SELECT c.byte_length FROM session_revision i JOIN content c ON c.content_id=i.compaction_instructions_content_id WHERE i.session_ref=?1 AND i.revision=?2),0)";
             const head = "SELECT coalesce((SELECT c.byte_length FROM session s JOIN session_revision i ON i.session_ref=s.session_ref AND i.revision=s.revision JOIN content c ON c.content_id=i.compaction_instructions_content_id WHERE s.session_ref=?1),0)";
             const changes = store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='compaction_instructions'";
@@ -1953,7 +1952,6 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, at, .{ session.slice(), 4 }));
             try std.testing.expectEqual(@as(u64, 18), try store_testing.queryU64(&storage, at, .{ session.slice(), 3 }));
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, changes, .{session.slice()}));
-            // Every revision before the clearing carries a value forward, the label's included.
             try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND compaction_instructions_content_id IS NOT NULL", .{session.slice()}));
 
             var plain = try completeConfiguration("ledger-none", "", workspace, "model-a");
@@ -1973,7 +1971,6 @@ test "Session metadata is saved per revision, refused unless a flat object of st
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            // The digest of the metadata in effect at a revision, or none.
             const at = "FROM session_revision m WHERE m.session_ref=?1 AND m.revision=?2";
             const map = "{\"drift/map\":\"1234\"}";
             const moved = "{\"drift/map\":\"5678\",\"drift/wake\":\"w-9\"}";
@@ -2003,7 +2000,6 @@ test "Session metadata is saved per revision, refused unless a flat object of st
                 try std.testing.expectEqual(configuration_admission.Rejection.invalid_metadata, (try storage.configure(&refused, .{})).rejected.code);
             }
 
-            // An agent's child carries its parent's metadata as it stands, unless it names its own or null.
             var carried: wire_request.ConfigureCommand = .{};
             try carried.key.set("metadata-child");
             carried.configuration = try shared_fixtures.testingAgentSpec(&.{}, "bypass");

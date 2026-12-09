@@ -33,7 +33,6 @@ fn toolName(runner: Runner) []const u8 {
     };
 }
 
-// Settles one call of the runner's tool in a new bypass Session, so its Action is authorized and waiting to run.
 fn settleCall(storage: *Store, tmp: *std.testing.TmpDir, runner: Runner, comptime key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var configure = try store_testing.completeConfiguration(key, "", try store_testing.canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
@@ -57,7 +56,6 @@ fn settleCall(storage: *Store, tmp: *std.testing.TmpDir, runner: Runner, comptim
     return session;
 }
 
-// Foreign keys stay off so the call keeps naming a content row that does not exist, as a database team's delete would leave it.
 fn loseCallName(storage: *Store, action_id: u64) !void {
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     try store_testing.sqlite_only.exec(storage, "UPDATE model_output_item SET name_content_id=999999 WHERE call_ordinal IS NOT NULL AND operation_id=(SELECT parent_operation_id FROM action_operation WHERE action_id=?1)", .{action_id});
@@ -114,7 +112,6 @@ test "a call whose name content is gone is never selected, and settles and recov
     };
 }
 
-// Unit-test Stores keep foreign keys, so admission could not save an entry naming the deleted row; the plain form a database team runs has none.
 test "a waiting message a database team deleted is admitted and the Turn runs without it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

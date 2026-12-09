@@ -9,9 +9,7 @@ pub const At = struct { position: u64, ordinal: u64 };
 pub const Display = struct {
     length: u64,
     reads: client.SessionReads,
-    /// The labels the length and the streamed bytes were both counted with.
     labels: part_text.Labels,
-    /// True when the message has images the reader draws as tiles above its text, outside the text.
     tiled: bool,
     body: union(enum) {
         text: struct { at: At, reference: content_value.Reference },
@@ -97,7 +95,6 @@ pub fn firstLineWith(reads: client.SessionReads, position: u64, value: content_v
     }
 }
 
-/// Sent messages and opened tool results drawn as tiles leave their images out of the text: the reader draws them outside it.
 fn labels(owner: content_value.Owner, tiles: bool) part_text.Labels {
     return switch (owner) {
         .message => if (tiles) .hidden else .compact,
@@ -105,7 +102,6 @@ fn labels(owner: content_value.Owner, tiles: bool) part_text.Labels {
     };
 }
 
-/// The part list of a value with parts, read into `scratch`: the caller iterates it before `scratch` is read again.
 pub fn readList(reads: client.SessionReads, parts: content_value.Value.Parts, scratch: std.Io.File) !protocol_reply.PublicPartsReply {
     var sink: ScratchSink = .{ .io = reads.io(), .file = scratch };
     var reply_buffer: client.ReplyBuffer = .{};
@@ -316,7 +312,6 @@ test "SUI-60 parts values draw as text and image placeholders" {
             host.served = null;
 
             {
-                // A sent message drawn as tiles leaves its images out of the text; the length and the streamed bytes agree.
                 const message_owner: content_value.Owner = .{ .message = 9 };
                 host.served_owner = message_owner;
                 const message: content_value.Value = .{ .parts = .{ .identity = PartsHost.manifest, .owner = message_owner } };

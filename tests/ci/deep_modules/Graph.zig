@@ -50,7 +50,6 @@ fn rootOf(items: *const Items.Items, id: ItemId) ?ItemId {
     while (true) {
         const item = items.get(current);
         switch (item.kind) {
-            // A field's own struct type belongs to the field's owner.
             .type => if (!item.unnamed) return current,
             .alias, .namespace => return null,
             .function, .constant, .field => {},

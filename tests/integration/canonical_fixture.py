@@ -41,7 +41,6 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
         self.match_record = match_record
         self.exchanges = []
         self.mutations = []
-        # Live lines spliced through the proxy; a client keeps its line open, so closing the proxy cuts them.
         self.lines = set()
         self.lines_lock = threading.Lock()
         staging = self.path.with_name("~" + self.path.name[1:])
@@ -87,7 +86,6 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
 
 class Exchange(socketserver.BaseRequestHandler):
     def splice(self, first):
-        """Passes a live-line upgrade through untouched, both ways, until either side closes."""
         self.request.settimeout(None)
         with os_semantics.unix_stream() as backend:
             backend.connect(str(self.server.backend))

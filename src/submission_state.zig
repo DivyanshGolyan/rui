@@ -51,26 +51,17 @@ pub fn writeGuide(held: Recovery, out: *std.Io.Writer) std.Io.Writer.Error!void 
     }
 }
 
-/// How far the held original got: whether it was sent and whether its capture may have been published.
-/// The worker reports capture and publication; the owner reports start, launch, failure, rejection and retirement.
 pub const Progress = struct {
     state: State = .not_started,
     publication: Publication = .not_sent,
 
     pub const Event = enum {
-        /// A new original begins: nothing sent, nothing published.
         begin,
-        /// Its worker started.
         launched,
-        /// The worker began a capture.
         capturing,
-        /// The capture reached the Store.
         published,
-        /// The worker failed; whether it may retry depends on how far the capture got.
         failed,
-        /// The Host answered with a rejection.
         rejected,
-        /// The original left; a later one starts unsent.
         retired,
     };
 
@@ -150,10 +141,8 @@ test "every progress event, from every state and publication, moves the original
         const want: Progress = switch (event) {
             .begin => .{},
             .launched => .{ .state = .submitting, .publication = publication },
-            // A capture leaves an unsent original's publication unknown and keeps one an earlier capture reached.
             .capturing => .{ .state = state, .publication = if (publication == .published) .published else .unknown },
             .published => .{ .state = state, .publication = .published },
-            // A failure before any capture leaves the original unsent; after one it may have been published.
             .failed => .{ .state = if (publication == .not_sent) .not_started else .unconfirmed, .publication = publication },
             .rejected => .{ .state = .rejected, .publication = publication },
             .retired => .{ .state = state, .publication = .not_sent },

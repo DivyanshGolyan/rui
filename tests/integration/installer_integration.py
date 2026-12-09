@@ -887,8 +887,6 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"fixture archive")
 
     def test_cached_git_dependencies_still_require_full_commits(self):
         cached_manifest = self.root / "selected packages/test-openssl-hash/build.zig.zon"
-        # The host, the fragment and the manifest route are independent inputs to one check in
-        # fetch_dependencies.sh: every value of each runs once, not their product.
         cases = (("github.com", "#f978dca", "cached"), ("codeberg.org", "", "deduplicated"),
                  ("github.com", "#", "transitive"),
                  ("codeberg.org", "#ignored#f978dca0f2b2a782d06591989e80aae7c74d0183", "cached"))
