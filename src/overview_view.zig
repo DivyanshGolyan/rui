@@ -2096,25 +2096,34 @@ pub const State = struct {
 
     /// Makes room for `room` more chats within `max_seen` by forgetting chats the overview no
     /// longer holds, the longest unlisted first; a forgotten chat comes back as a new one. A chat
-    /// whose status the terminal has not yet cleared stays until it has, so the list can stay
-    /// over by those for a while.
+    /// whose status clear the terminal has not yet taken stays while there is room for it, so the
+    /// list can go over `max_seen`; at the storage's end those leave too, and a terminal that took
+    /// none of their clears may go on showing them.
     fn forgetSeen(self: *State, room: usize) void {
-        const over = (self.seen.items.len + room) -| max_seen;
-        if (over == 0) return;
-        // The latest listing time that still forgets no more than `over`: everything listed before
-        // it leaves, and those listed at it leave in key order until `over` have.
+        self.forget(.cleared, (self.seen.items.len + room) -| max_seen);
+        self.forget(.unheld, (self.seen.items.len + room) -| self.seen.capacity);
+    }
+
+    const Forgettable = enum { cleared, unheld };
+
+    /// Forgets `count` chats of the given kind, the longest unlisted first, in one pass.
+    fn forget(self: *State, comptime kind: Forgettable, count: usize) void {
+        if (count == 0) return;
+        // The latest listing time that still forgets no more than `count`: everything listed
+        // before it leaves, and those listed at it leave in key order until `count` have.
         var low: u64 = 0;
         var high: u64 = std.math.maxInt(u64);
         while (low < high) {
             const middle = low + (high - low) / 2 + 1;
-            if (self.forgettable(middle) <= over) low = middle else high = middle - 1;
+            if (self.forgettable(kind, middle) <= count) low = middle else high = middle - 1;
         }
-        var at_cutoff = over - self.forgettable(low);
+        var at_cutoff = count - self.forgettable(kind, low);
         var kept: usize = 0;
         for (self.seen.items) |entry| {
-            const leaves = self.canForget(&entry) and (entry.listed_ms < low or (entry.listed_ms == low and at_cutoff != 0));
+            const leaves = self.canForget(kind, &entry) and (entry.listed_ms < low or (entry.listed_ms == low and at_cutoff != 0));
             if (leaves) {
                 if (entry.listed_ms == low) at_cutoff -= 1;
+                self.unsettled -= @intFromBool(!entry.settled());
                 continue;
             }
             self.seen.items[kept] = entry;
@@ -2123,16 +2132,18 @@ pub const State = struct {
         self.seen.items.len = kept;
     }
 
-    /// How many entries the overview could forget that were last listed before `before`.
-    fn forgettable(self: *const State, before: u64) usize {
+    /// How many entries of the kind were last listed before `before`.
+    fn forgettable(self: *const State, comptime kind: Forgettable, before: u64) usize {
         var count: usize = 0;
-        for (self.seen.items) |*entry| count += @intFromBool(entry.listed_ms < before and self.canForget(entry));
+        for (self.seen.items) |*entry| count += @intFromBool(entry.listed_ms < before and self.canForget(kind, entry));
         return count;
     }
 
-    /// Nothing of the chat is on the terminal and the overview no longer holds it.
-    fn canForget(self: *const State, entry: *const Seen) bool {
-        return entry.status == null and entry.delivered == .none and lookupKey(self.by_reference.items, entry.key) == null;
+    /// A chat the overview no longer holds and shows no status for; `cleared` also has the
+    /// terminal's clear of it taken.
+    fn canForget(self: *const State, comptime kind: Forgettable, entry: *const Seen) bool {
+        if (entry.status != null or lookupKey(self.by_reference.items, entry.key) != null) return false;
+        return kind == .unheld or entry.delivered == .none;
     }
 
     fn entryOf(self: *State, ref: Reference) ?*Seen {
@@ -13000,6 +13011,33 @@ test "the overview remembers at most 4,096 chats it no longer holds, forgetting 
     try std.testing.expect(state.entryOf(refs[batches - 1][0]) != null);
     try std.testing.expect(state.entryOf(refs[2][batch - 1]) != null);
     try std.testing.expect(state.entryOf(refs[0][0]) == null and state.entryOf(refs[1][batch - 1]) == null);
+}
+
+test "the remembered chats never outgrow their storage, even while the terminal takes no clears" {
+    const batch = max_rows;
+    const batches = (max_seen + row_capacity) / batch + 2;
+    const rows = try std.testing.allocator.alloc(Listed, batch);
+    defer std.testing.allocator.free(rows);
+    var refs: [batches][batch][6]u8 = undefined;
+    for (&refs, 0..) |*set, b| for (set, 0..) |*ref, i| {
+        _ = std.fmt.bufPrint(ref, "{c}{d:0>5}", .{ @as(u8, 'm') + @as(u8, @intCast(b)), i }) catch unreachable;
+    };
+    var state = try opened(&.{});
+    defer state.deinit();
+    for (0..batches) |b| {
+        for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .finished = ago(10 + i) }, .{});
+        state.now_ms += 1000;
+        _ = try refresh(&state, .full, testToken(@intCast(2 + b)), rows);
+        var owed = state.unsettledStatuses();
+        while (owed.next()) |record| if (record.status != null) state.statusTaken(record.taken());
+        try std.testing.expect(state.seen.items.len <= state.seen.capacity);
+    }
+    var unsettled: usize = 0;
+    for (state.seen.items) |*entry| unsettled += @intFromBool(!entry.settled());
+    try std.testing.expectEqual(unsettled, state.unsettled);
+    // The oldest owed clears left; the chats held now are all remembered.
+    try std.testing.expect(state.entryOf(refs[1][0]) == null);
+    for (refs[batches - 1]) |ref| try std.testing.expect(state.entryOf(ref) != null);
 }
 
 test "a chat whose status is still on the terminal is remembered until the terminal clears it" {
