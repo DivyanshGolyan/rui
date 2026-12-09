@@ -40,10 +40,19 @@ const ten =
     \\    if (n == 10) return 10;
 ;
 
+/// Six decisions: two functions of six together pass the limit.
+const six = eleven[0 .. 6 * "    if (n == 1) return 1;\n".len];
+
 fn found(arena: Allocator, shell: []const u8) ![]const Diagnostic.Diagnostic {
+    return foundWith(arena, shell, "pub fn touch(n: u8) void {\n    _ = n;\n}\n");
+}
+
+/// Findings over `src/shell.zig` and a second file, `src/other.zig`, that the shell may import.
+fn foundWith(arena: Allocator, shell: []const u8, other: []const u8) ![]const Diagnostic.Diagnostic {
     const loaded = try Fixture.load(arena, &.{
         .{ .path = "src/main.zig", .text = main_text },
         .{ .path = "src/shell.zig", .text = shell },
+        .{ .path = "src/other.zig", .text = other },
     }, "src/main.zig");
     const all = try References.collect(arena, &loaded.sources, &loaded.items);
     const refs = try TestCode.production(arena, &loaded.sources, &loaded.items, all);
@@ -51,7 +60,11 @@ fn found(arena: Allocator, shell: []const u8) ![]const Diagnostic.Diagnostic {
 }
 
 fn expectKeys(arena: Allocator, want: []const []const u8, shell: []const u8) !void {
-    const got = try found(arena, shell);
+    return expectKeysWith(arena, want, shell, "pub fn touch(n: u8) void {\n    _ = n;\n}\n");
+}
+
+fn expectKeysWith(arena: Allocator, want: []const []const u8, shell: []const u8, other: []const u8) !void {
+    const got = try foundWith(arena, shell, other);
     var keys: std.ArrayList([]const u8) = .empty;
     for (got) |d| try keys.append(arena, d.key);
     std.mem.sort([]const u8, keys.items, {}, struct {
@@ -135,6 +148,77 @@ test "the finding names the count, the limit and why the function does I/O" {
         "pub const Job = struct {\n    pub fn run(self: *Job, n: u8) u8 {\n        _ = self;\n        write(undefined);\n" ++ eleven ++ "\n        return 0;\n    }\n};\n");
     try testing.expectEqual(@as(usize, 1), got.len);
     try testing.expectEqualStrings("shell.Job.run", got[0].key);
-    try testing.expectEqualStrings("`Job.run` does I/O and makes 11 decisions; a function that does I/O makes at most 10", got[0].message);
+    try testing.expectEqualStrings("`Job.run` does I/O and makes 11 decisions; a function that does I/O, with the I/O helpers only it calls, makes at most 10", got[0].message);
     try testing.expectEqualStrings("it reaches I/O through `shell.write`", got[0].notes[0]);
+    try testing.expectEqualStrings("its count includes the I/O helpers only it calls: `write`", got[0].notes[1]);
+}
+
+test "an I/O helper that only one I/O function in its file calls counts toward that caller" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const io_fn = "pub fn go() void {}\nconst std = @import(\"std\");\n";
+    // Split in two, then in three: the decisions still add up on the caller, and no helper is flagged alone.
+    try expectKeys(arena.allocator(), &.{ "shell.chain", "shell.split" }, io_fn ++
+        "fn part(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "pub fn split(io: std.Io, n: u8) u8 {\n    _ = part(io, n);\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "fn leaf(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six[0 .. 4 * "    if (n == 1) return 1;\n".len] ++ "\n    return 0;\n}\n" ++
+        "fn middle(io: std.Io, n: u8) u8 {\n    _ = leaf(io, n);\n" ++ six[0 .. 4 * "    if (n == 1) return 1;\n".len] ++ "\n    return 0;\n}\n" ++
+        "pub fn chain(io: std.Io, n: u8) u8 {\n    _ = middle(io, n);\n" ++ six[0 .. 4 * "    if (n == 1) return 1;\n".len] ++ "\n    return 0;\n}\n");
+    // A helper two functions call, a helper with no I/O, and the handlers of a switch stand on their own.
+    try expectKeys(arena.allocator(), &.{}, io_fn ++
+        "fn shared(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "pub fn first(io: std.Io, n: u8) u8 {\n    _ = shared(io, n);\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "pub fn second(io: std.Io, n: u8) u8 {\n    _ = shared(io, n);\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "fn decide(n: u8) u8 {\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "pub fn judged(io: std.Io, n: u8) u8 {\n    _ = io;\n    _ = decide(n);\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "const Command = union(enum) { read: u8, write: u8 };\n" ++
+        "fn onRead(io: std.Io, n: u8) !void {\n    _ = io;\n" ++ six ++ "\n}\n" ++
+        "fn onWrite(io: std.Io, n: *const u8) !void {\n    _ = io;\n    _ = n;\n}\n" ++
+        "pub fn route(io: std.Io, command: Command, n: u8) !void {\n" ++ six ++ "\n    switch (command) {\n        .read => |r| try onRead(io, r),\n        .write => |*w| return onWrite(io, w),\n    }\n}\n");
+}
+
+test "an I/O helper in another file is that module's own and never folds into its caller" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectKeysWith(arena.allocator(), &.{}, "pub fn go() void {}\nconst std = @import(\"std\");\nconst other = @import(\"other.zig\");\n" ++
+        "pub fn entry(io: std.Io, n: u8) u8 {\n    _ = other.helper(io, n);\n" ++ six ++ "\n    return 0;\n}\n", "const std = @import(\"std\");\n" ++
+        "pub fn helper(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n");
+}
+
+test "a finding with folded helpers names them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const got = try found(arena.allocator(), "pub fn go() void {}\nconst std = @import(\"std\");\n" ++
+        "fn part(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "pub fn split(io: std.Io, n: u8) u8 {\n    _ = part(io, n);\n" ++ six ++ "\n    return 0;\n}\n");
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("`split` does I/O and makes 12 decisions; a function that does I/O, with the I/O helpers only it calls, makes at most 10", got[0].message);
+    try testing.expectEqualStrings("its count includes the I/O helpers only it calls: `part`", got[0].notes[1]);
+}
+
+test "folding over the rest of the call shapes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "pub fn go() void {}\nconst std = @import(\"std\");\n";
+    // Helpers that only call each other: the first stands and carries both.
+    try expectKeys(arena.allocator(), &.{"shell.ping"}, head ++
+        "fn ping(io: std.Io, n: u8) u8 {\n    _ = pong(io, n);\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "fn pong(io: std.Io, n: u8) u8 {\n    _ = ping(io, n);\n" ++ six ++ "\n    return 0;\n}\n");
+    // A function that calls itself is its own count.
+    try expectKeys(arena.allocator(), &.{"shell.again"}, head ++
+        "pub fn again(io: std.Io, n: u8) u8 {\n    _ = again(io, n);\n" ++ eleven ++ "\n    return 0;\n}\n");
+    // A method's helper method folds into it, through `self.`.
+    try expectKeys(arena.allocator(), &.{"shell.Job.run"}, head ++
+        "pub const Job = struct {\n    io: std.Io,\n" ++
+        "    fn part(self: *Job, n: u8) u8 {\n        _ = self.io;\n" ++ six ++ "\n        return 0;\n    }\n" ++
+        "    pub fn run(self: *Job, n: u8) u8 {\n        _ = self.part(n);\n" ++ six ++ "\n        return 0;\n    }\n};\n");
+    // A function also named as a value stands alone.
+    try expectKeys(arena.allocator(), &.{}, head ++
+        "fn handler(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "pub const table = [_]*const fn (std.Io, u8) u8{handler};\n" ++
+        "pub fn caller(io: std.Io, n: u8) u8 {\n    _ = handler(io, n);\n" ++ six ++ "\n    return 0;\n}\n");
+    // A prong that does more than hand the case on is no dispatch: its callee folds into the switch.
+    try expectKeys(arena.allocator(), &.{"shell.block"}, head ++
+        "fn step(io: std.Io, n: u8) !void {\n    _ = io;\n" ++ six ++ "\n}\n" ++
+        "pub fn block(io: std.Io, n: u8) !void {\n" ++ six ++ "\n    switch (n) {\n        0 => {\n            try step(io, n);\n        },\n        else => {},\n    }\n}\n");
 }
