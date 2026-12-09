@@ -5248,8 +5248,8 @@ test "Draft Test checks on the command queue cancel by ticket and free what they
         }
     };
     const base = overview.commands.queued().len;
-    try check.submit(backend.context, 1, name, .{ .remove = @splat(0) });
-    try check.submit(backend.context, 2, name, .{ .remove = @splat(0) });
+    try check.submit(backend.context, 1, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
+    try check.submit(backend.context, 2, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
     try std.testing.expectEqual(base + 2, overview.commands.queued().len);
     check.cancel(backend.context, 1);
     try std.testing.expectEqual(@as(usize, 0), Held.count(overview, 1));
