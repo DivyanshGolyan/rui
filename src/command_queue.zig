@@ -44,6 +44,12 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             return self.find(kind) != null;
         }
 
+        /// The Command of `kind` in the viewer's custody: the one its worker is `running`, else the oldest queued.
+        pub fn custody(self: *const Self, running: ?Command, kind: Kind) ?Command {
+            if (running) |command| if (std.meta.activeTag(command) == kind) return command;
+            return if (self.find(kind)) |index| self.items[index] else null;
+        }
+
         /// Queues `command`; a coalescing kind folds into the one already queued.
         pub fn add(self: *Self, command: Command) error{CommandQueueFull}!void {
             const kind = std.meta.activeTag(command);
@@ -177,4 +183,20 @@ fn sample(kind: std.meta.Tag(Test), value: u8) Test {
         .stop => .{ .stop = value },
         .save => .{ .save = value },
     };
+}
+
+test "a Command is in custody while the worker runs it or it waits in the queue, and the running one comes first" {
+    const Case = struct { running: ?Test, queued: []const Test, expected: ?Test };
+    for ([_]Case{
+        .{ .running = null, .queued = &.{}, .expected = null },
+        .{ .running = .{ .read = 1 }, .queued = &.{}, .expected = null },
+        .{ .running = .{ .stop = 1 }, .queued = &.{}, .expected = .{ .stop = 1 } },
+        .{ .running = null, .queued = &.{ .{ .read = 2 }, .{ .stop = 3 }, .{ .stop = 4 } }, .expected = .{ .stop = 3 } },
+        .{ .running = .{ .read = 1 }, .queued = &.{.{ .stop = 3 }}, .expected = .{ .stop = 3 } },
+        .{ .running = .{ .stop = 1 }, .queued = &.{.{ .stop = 3 }}, .expected = .{ .stop = 1 } },
+    }) |case| {
+        var queue: TestQueue = .{};
+        for (case.queued) |command| try queue.add(command);
+        try std.testing.expectEqualDeep(case.expected, queue.custody(case.running, .stop));
+    }
 }

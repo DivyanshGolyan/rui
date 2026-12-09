@@ -41,6 +41,24 @@ pub const search: keymap.Keymap(overview_search.Action) = blk: {
     break :blk map;
 };
 
+/// Which kind of press search's routing sees in a key.
+pub fn searchPress(press: keymap.Press) overview_search.Press {
+    return switch (press) {
+        .key => |key| switch (key) {
+            .escape => .close,
+            .alt_up, .alt_down => .step,
+            .ctrl_c, .ctrl_s => .app,
+            else => .key,
+        },
+        .edit => |edit| switch (edit) {
+            .tab, .newline => .focus,
+            else => .key,
+        },
+        .text => .text,
+        .enter, .chord, .control, .none => .key,
+    };
+}
+
 /// Focus moves: only tab and shift+tab move focus. app_input decides what a move does.
 pub const focus: keymap.Keymap(app_input.Intent) = .init(.{
     .escape = null,
@@ -340,4 +358,22 @@ test "the image viewer reads arrows as steps, Backspace and Delete as remove, Es
         .{ .control, null },
         .{ .none, null },
     }) |case| try std.testing.expectEqual(case[1], viewerKey(case[0]));
+}
+
+test "search reads Esc as close, Option-arrows as steps, Ctrl-C and Ctrl-S as the app's, Tab and newline as focus moves" {
+    for ([_]struct { keymap.Press, overview_search.Press }{
+        .{ .{ .key = .escape }, .close },
+        .{ .{ .key = .alt_up }, .step },
+        .{ .{ .key = .alt_down }, .step },
+        .{ .{ .key = .ctrl_c }, .app },
+        .{ .{ .key = .ctrl_s }, .app },
+        .{ .{ .key = .ctrl_x }, .key },
+        .{ .{ .key = .up }, .key },
+        .{ .{ .edit = .tab }, .focus },
+        .{ .{ .edit = .newline }, .focus },
+        .{ .{ .edit = .delete_word }, .key },
+        .{ .{ .text = "a" }, .text },
+        .{ .enter, .key },
+        .{ .chord, .key },
+    }) |case| try std.testing.expectEqual(case[1], searchPress(case[0]));
 }

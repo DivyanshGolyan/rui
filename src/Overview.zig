@@ -8,6 +8,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const TerminalApp = @import("TerminalApp.zig");
 const Root = @import("Root.zig");
+const app_input = @import("app_input.zig");
 const AppSettings = @import("app_settings.zig");
 const connection_editor = @import("connection_edit_job.zig");
 const SavedConnections = @import("host_start.zig").SavedConnections;
@@ -375,28 +376,27 @@ opening_notice: ?@import("marks.zig").Say = null,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
 
-test "a relaunch reopens the new-chat composer only when it was open" {
-    for ([_]bool{ false, true }) |active| {
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
-        defer rig.close();
-        const payload: handoff.Payload = .{ .v = 3, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{}, .line = "", .prospect = .{
-            .active = active,
-            .connection = "codex",
-            .model = "gpt-6-luna",
-            .effort = null,
-            .workspace = "/work",
-            .preferred_effort = null,
-            .permission = null,
-            .snapshot = .{ .bytes = "hi", .cursor = 2 },
-        } };
-        rig.overview.options.restoration = &payload;
-        try rig.overview.restoreRelaunch();
-        try rig.overview.prepareLaunch(.restoring);
-        try std.testing.expect(rig.overview.prospect != null);
-        const next = rig.overview.initial_next;
-        try std.testing.expectEqual(active, next != null and next.? == .compose);
-    }
+test "a relaunch that had the new-chat composer open reopens it" {
+    // Whether it reopens is the overview core's (`relaunched`); this runs one restoration through the shell.
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const payload: handoff.Payload = .{ .v = 3, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{}, .line = "", .prospect = .{
+        .active = true,
+        .connection = "codex",
+        .model = "gpt-6-luna",
+        .effort = null,
+        .workspace = "/work",
+        .preferred_effort = null,
+        .permission = null,
+        .snapshot = .{ .bytes = "hi", .cursor = 2 },
+    } };
+    rig.overview.options.restoration = &payload;
+    try rig.overview.restoreRelaunch();
+    try rig.overview.prepareLaunch(.restoring);
+    try std.testing.expect(rig.overview.prospect != null);
+    const next = rig.overview.initial_next;
+    try std.testing.expect(next != null and next.? == .compose);
 }
 
 pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
@@ -470,7 +470,7 @@ fn initScreen(self: *Self, screen: *SessionScreen) !void {
 
 fn holdInitialPresentation(raw: *anyopaque, width: u16) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.state.initialPresentation(width >= Root.split_at or self.root.session == null) == .held;
+    return self.state.initialPresentation(app_input.sideBySide(width) or self.root.session == null) == .held;
 }
 
 fn widget(self: *Self) vxfw.Widget {
@@ -557,7 +557,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.app_sessions.scrollReport()) |scroll| try appScrolled(self, ctx, scroll.top, scroll.height);
             _ = try self.eventResult(.{ .presentation_tick = .{
                 .now_ms = self.animationMs(),
-                .list_visible = if (self.root.size.width == 0) null else self.root.size.width >= Root.split_at or self.root.session == null,
+                .list_visible = if (self.root.size.width == 0) null else app_input.sideBySide(self.root.size.width) or self.root.session == null,
                 .host_unavailable = hostHeld(self),
             } });
             try self.appReleaseWatch(ctx);
@@ -582,28 +582,25 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
 }
 
-fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
+fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: app_input.Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if ((input == .paste_start or input == .paste_end) and delivery.under == .main and self.search.presentation() != null and (delivery.list_origin or self.root.session == null)) {
-        _ = try self.searchKey(ctx, input, delivery.pasted);
-        ctx.consumeAndRedraw();
-        return;
-    }
-    if (input == .key_press and delivery.under == .main) {
-        const key = input.key_press;
-        if (self.search.presentation() != null and (delivery.list_origin or self.root.session == null or keypress.named(key) == .escape or keypress.named(key) == .alt_up or keypress.named(key) == .alt_down)) {
+    switch (overview_search.route(.{
+        .open = delivery.under == .main and self.search.presentation() != null,
+        .owns = delivery.list_origin or self.root.session == null,
+        .press = searchPress(input),
+        .pasted = delivery.pasted,
+    })) {
+        .app => {},
+        .search => |declined| {
             if (try self.searchKey(ctx, input, delivery.pasted)) {
                 ctx.consumeAndRedraw();
                 return;
             }
-            // Search replaces the roster, so its unhandled keys cannot act on a hidden selection;
-            // Ctrl-C and Ctrl-S still reach the list, which leaves or refocuses search.
-            const named = keypress.named(key);
-            if (delivery.pasted or (named != .ctrl_c and named != .ctrl_s)) {
+            if (declined == .swallow) {
                 ctx.consumeEvent();
                 return;
             }
-        }
+        },
     }
     const semantic = listKey(input, delivery);
     const before = self.state.selection();
@@ -658,17 +655,25 @@ fn openSearch(self: *Self) void {
     _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
 }
 
+fn searchPress(input: vxfw.Event) overview_search.Press {
+    return switch (input) {
+        .paste_start, .paste_end => .paste_edge,
+        .key_press => |key| tui_keys.searchPress(keypress.classify(key)),
+        else => .other,
+    };
+}
+
 /// Search's keys go to the editor the chat box uses; the core hears the query it holds and the keys it names.
 fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bool) !bool {
-    if (!pasted and input == .key_press and keypress.named(input.key_press) == .escape) {
-        try self.closeSearch(ctx);
-        return true;
+    const taken = overview_search.take(searchPress(input), pasted);
+    switch (taken) {
+        .close => {
+            try self.closeSearch(ctx);
+            return true;
+        },
+        .decline => return false,
+        .edit, .edit_key => {},
     }
-    // Tab moves focus, and the query is one line.
-    if (input == .key_press and !pasted) switch (keypress.classify(input.key_press)) {
-        .edit => |command| if (command == .tab or command == .newline) return false,
-        else => {},
-    };
     const outcome = self.search_editor.appEvent(tui_keys.search, input, pasted);
     var flat: @TypeOf(self.search_bytes) = undefined;
     const text = flat[0..self.search_editor.text().len];
@@ -678,7 +683,7 @@ fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bo
     switch (outcome) {
         .action => |action| follow = self.search.step(.{ .key = action }).follow or follow,
         .submit => follow = self.search.step(.{ .key = .enter }).follow or follow,
-        .none => if (input == .key_press and !pasted and keypress.classify(input.key_press) != .text) return false,
+        .none => if (taken == .edit_key) return false,
         .append, .redraw, .refused => {},
     }
     if (follow) self.app_sessions.followSelection();
@@ -738,7 +743,7 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
         if (self.app_session) |current| if (current.frontend) |frontend| {
             if (std.mem.eql(u8, &current.session, &target.chat())) {
                 revealSearchMatch(frontend, target.activity());
-                if (self.root.size.width < Root.split_at) try self.root.focusChat(ctx);
+                if (!app_input.sideBySide(self.root.size.width)) try self.root.focusChat(ctx);
                 ctx.redraw = true;
                 return;
             }
@@ -749,7 +754,7 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     }
 }
 
-fn listKey(input: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) view.Input {
+fn listKey(input: vxfw.Event, delivery: app_input.Effects.Delivery) view.Input {
     if (delivery.list_origin and delivery.under == .main and !delivery.pasted and input == .key_press) {
         // Ghostty can send Option-arrows as the same word-motion keys used by the composer.
         const alias: ?keymap.Key = switch (keypress.classify(input.key_press)) {
@@ -771,7 +776,7 @@ fn listKey(input: vxfw.Event, delivery: @import("app_input.zig").Effects.Deliver
 }
 
 test "every Option-arrow encoding folds and expands the list's tree, and neither does inside a paste" {
-    const Delivery = @import("app_input.zig").Effects.Delivery;
+    const Delivery = app_input.Effects.Delivery;
     for ([_]struct { bytes: []const u8, action: view.Action }{
         .{ .bytes = "\x1b[1;3D", .action = .collapse_tree },
         .{ .bytes = "\x1b[1;3:1D", .action = .collapse_tree },
@@ -1141,7 +1146,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref });
     try self.root.openSession(ctx, child, frontend.keyOwner());
-    if (self.search.presentation() != null and self.root.size.width >= Root.split_at) try self.root.focusSearch(ctx);
+    if (self.search.presentation() != null and app_input.sideBySide(self.root.size.width)) try self.root.focusSearch(ctx);
 }
 
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
@@ -1426,7 +1431,7 @@ fn restoreRelaunch(self: *Self) !void {
             else => |other| other,
         };
         try keepProspect(self, &creation, saved.snapshot, images.slice());
-        if (saved.active) self.initial_next = .{ .compose = null };
+        if (try self.event(.{ .relaunched = .{ .composer_open = saved.active } })) |next| self.initial_next = next;
     }
     if (value.open) |id| self.options.open = id[0..session_id.bytes].*;
 }
@@ -1533,7 +1538,7 @@ fn appListDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
 
 fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
-    if (part == .whole) _ = try view.step(&self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = size.width >= Root.split_at } });
+    if (part == .whole) _ = try view.step(&self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = app_input.sideBySide(size.width) } });
     self.attention.readCaps(&self.caps);
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
@@ -1727,9 +1732,7 @@ pub fn saveDefaults(self: *Self, edit: preferences.Edit) !void {
 
 /// The queued or running Command of this kind, if any.
 fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
-    if (self.worker.thread != null and self.job == kind) return self.job;
-    for (self.commands.queued()) |job| if (job == kind) return job;
-    return null;
+    return self.commands.custody(if (self.worker.thread != null) self.job else null, kind);
 }
 
 /// Pending while a save is queued or running; otherwise how the last one went.
@@ -1957,17 +1960,22 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
 }
 
 fn sendStatuses(self: *Self) void {
-    if (self.state.hasLeft()) return;
+    // Reads the preferences file only when the records need work.
+    if (!self.state.statusesDue()) return;
     const out = self.attention;
-    if (!self.state.statusesOwed()) return;
-    if (!(preferences.load(self.options.home) catch preferences.Values{}).notifies()) {
-        if (self.state.statusesShown()) out.clear() catch return;
-        self.state.statusesCleared();
-        return;
-    }
-    var records = self.state.unsettledStatuses();
-    while (records.next()) |record| {
-        if (out.report(&record.reference, record.name, record.status) catch return) self.state.statusTaken(record.taken());
+    switch (self.state.statusWork((preferences.load(self.options.home) catch preferences.Values{}).notifies())) {
+        .none => {},
+        .clear => {
+            out.clear() catch return;
+            self.state.statusesCleared();
+        },
+        .forget => self.state.statusesCleared(),
+        .send => {
+            var records = self.state.unsettledStatuses();
+            while (records.next()) |record| {
+                if (out.report(&record.reference, record.name, record.status) catch return) self.state.statusTaken(record.taken());
+            }
+        },
     }
 }
 
@@ -2030,19 +2038,19 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
                 try line.record(try self.ops.first_line(self, requests, &read.reference, read.position, read.content, &line.bytes));
         },
         .stop => |*reference| {
-            self.answer = .{ .reply = .refused("stop_request_failed") };
+            self.answer = .{ .reply = .refused(view.unanswered(.stop)) };
             try self.ops.stop(self, requests, .{ .store = self.options.store, .session = reference }, &self.answer.reply);
         },
         .stop_action => |*request| {
-            self.answer = .{ .reply = .refused("stop_request_failed") };
+            self.answer = .{ .reply = .refused(view.unanswered(.stop_action)) };
             try self.ops.stop_action(self, requests, .{ .store = self.options.store, .session = &request.reference, .action_id = request.action }, &self.answer.reply);
         },
         .pin => |*request| {
-            self.answer = .{ .reply = .refused("pin_request_failed") };
+            self.answer = .{ .reply = .refused(view.unanswered(.pin)) };
             try self.ops.pin(self, requests, .{ .store = self.options.store, .session = &request.reference, .pinned = request.pinned }, &self.answer.reply);
         },
         .archive => |*request| {
-            self.answer = .{ .reply = .refused("archive_request_failed") };
+            self.answer = .{ .reply = .refused(view.unanswered(.archive)) };
             try self.ops.archive(self, requests, .{ .store = self.options.store, .session = &request.reference, .archived = request.archived }, &self.answer.reply);
         },
         .models => |target| {
@@ -2489,8 +2497,7 @@ fn refuseLine(_: *Self, _: client.Requests, _: ?*const [16]u8) !Dialed {
 }
 
 fn hostStarting(self: *const Self) bool {
-    if (self.worker.thread != null and std.meta.activeTag(self.job) == .start_host) return true;
-    return self.commands.holds(.start_host);
+    return self.queuedOrRunning(.start_host) != null;
 }
 
 const HostState = host_facts.HostFacts.Shown;
@@ -4365,7 +4372,8 @@ test "Host recovery availability is independent of admission pause for the whole
     }
 }
 
-test "Host recovery derives launch progress from job custody without copying reachability" {
+test "Host recovery shows starting while its start job is in custody, then what the Host read says" {
+    // Which jobs are in custody is command_queue's `custody`; this runs one start through the worker.
     const Busy = struct {
         fn run(_: *anyopaque, task: *ClientTask) !void {
             while (!task.cancellation.stopped.load(.acquire)) std.Thread.yield() catch {};
@@ -4391,16 +4399,6 @@ test "Host recovery derives launch progress from job custody without copying rea
     try std.testing.expectEqual(HostState.starting, overview.hostState());
     try std.testing.expect(!try requestHostStart(overview, &ctx));
     try std.testing.expectEqual(@as(usize, 0), HostRecovery.starts);
-    for ([_]HostRecovery.Availability{ .paused, .ready }) |availability| {
-        HostRecovery.availability = availability;
-        const read = overview.ops.host(overview);
-        try std.testing.expect(try overview.takeHostRead(read, null) == null);
-        try std.testing.expectEqual(read.observation.facts(), overview.state.host);
-        try std.testing.expect(!hostHeld(overview));
-        try std.testing.expect(overview.hostStarting());
-        try std.testing.expectEqual(HostState.starting, overview.hostState());
-        try std.testing.expect(!try requestHostStart(overview, &ctx));
-    }
     overview.worker.cancel();
     overview.worker.join() catch {};
     try std.testing.expect(try rig.settle() == null);
@@ -5010,7 +5008,7 @@ test "a stop that ends with no answer reads as failed, whatever the job before i
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.stops);
     var expected: [64]u8 = undefined;
-    try say_text.expect(try std.fmt.bufPrint(&expected, "! {s} not stopped: stop_request_failed", .{&first}), overview.state.notice.?.said());
+    try say_text.expect(try std.fmt.bufPrint(&expected, "! {s} not stopped: {s}", .{ &first, view.unanswered(.stop) }), overview.state.notice.?.said());
 }
 
 test "conversation archive and restore use the exact unlisted opened reference through the existing worker" {
@@ -9283,16 +9281,14 @@ test "wide launch opens a focused prospective composer and Escape returns to ove
 }
 
 test "launch threshold follows split width" {
-    // That an explicit resume never starts a new chat is the launch core's (its startup model's start_explicit).
-    for ([_]u16{ 46, Root.split_at - 1, Root.split_at, 140 }) |width| {
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
-        defer rig.close();
-        _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
-        var shown = try rig.shown(width, 30);
-        defer shown.deinit();
-        try std.testing.expectEqual(width >= Root.split_at, rig.overview.state.launchPhase() == .waiting);
-    }
+    // Which widths are wide is app_input.wide's; this draws one wide frame and sees the launch hear it.
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
+    var shown = try rig.shown(Root.split_at, 30);
+    defer shown.deinit();
+    try std.testing.expectEqual(.waiting, rig.overview.state.launchPhase());
 }
 
 test "SUI-43 overview rows survive chat exit animation and resize" {
@@ -9786,62 +9782,48 @@ test "search opens and closes by its button, Ctrl-S and Esc, from the list and f
 }
 
 test "overview search never acts on the hidden roster selection" {
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |archived| for ([_]enum { idle, loading, empty, populated }{ .idle, .loading, .empty, .populated }) |phase| for ([_][]const u8{ "\x18", "\x0e", "\x0f", "\x1bb" }) |chord| {
-        const rig = try openListed();
-        defer rig.close();
-        const overview = rig.overview;
-        const selected = overview.state.cursor.selected.session;
-        for (overview.state.rows.items) |*row| if (std.mem.eql(u8, &row.reference, &selected)) {
-            row.archive_state = if (archived) .archived else .active;
-            break;
-        };
-        {
-            var frame = try rig.shown(width, 30);
-            defer frame.deinit();
-        }
-        try std.testing.expect(try rig.press("\x13") == null);
-        if (phase != .idle) try std.testing.expect(try rig.press("needle") == null);
-        if (phase == .empty or phase == .populated) {
-            const request = overview.takeSearchWork().?;
-            const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
-            const rows: []const overview_search.Row = if (phase == .empty) &.{} else &.{row};
-            try std.testing.expect(overview.acceptSearchPage(request, .{ .rows = rows, .next = null, .catching_up = false }));
-        }
-        const before = overview.state.cursor.selected;
-        const notice = overview.state.notice;
-        const requests = overview.state.request_count;
-        try std.testing.expect(try rig.press(chord) == null);
-        try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
-        try std.testing.expectEqual(requests, overview.state.request_count);
-        try std.testing.expectEqualDeep(before, overview.state.cursor.selected);
-        try std.testing.expectEqualDeep(notice, overview.state.notice);
-        try std.testing.expectEqualStrings(if (phase == .idle) "" else "needle", overview.search.presentation().?.query);
-    };
+    // Which presses search swallows is overview_search's `route`; this sends one list key past an open search.
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    {
+        var frame = try rig.shown(140, 30);
+        defer frame.deinit();
+    }
+    try std.testing.expect(try rig.press("\x13needle") == null);
+    const request = overview.takeSearchWork().?;
+    const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+    try std.testing.expect(overview.acceptSearchPage(request, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+    const before = overview.state.cursor.selected;
+    const requests = overview.state.request_count;
+    try std.testing.expect(try rig.press("\x18") == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
+    try std.testing.expectEqual(requests, overview.state.request_count);
+    try std.testing.expectEqualDeep(before, overview.state.cursor.selected);
+    try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
 }
 
 test "overview search leaves focus traversal and Ctrl-C to the app" {
-    for ([_]u16{ 46, 140 }) |width| {
-        const rig = try openListed();
-        defer rig.close();
-        {
-            var frame = try rig.shown(width, 30);
-            defer frame.deinit();
-        }
-        try std.testing.expect(try rig.press("\x13needle") == null);
-        {
-            var frame = try rig.shown(width, 30);
-            defer frame.deinit();
-        }
-        try std.testing.expect(rig.overview.root.input.listFocused());
-        try std.testing.expect(try rig.press("\t") == null);
-        try std.testing.expect(!rig.overview.root.input.listFocused());
-        try std.testing.expectEqualStrings("needle", rig.overview.search.presentation().?.query);
-        try std.testing.expect(try rig.press("\x13") == null);
-        try std.testing.expect(rig.overview.root.input.listFocused());
-        try std.testing.expectEqual(@as(?Ending, .overview), try rig.press("\x03"));
+    // Which presses pass is overview_search's `route` and `take`; this runs Tab, Ctrl-S and Ctrl-C once each.
+    const rig = try openListed();
+    defer rig.close();
+    {
+        var frame = try rig.shown(140, 30);
+        defer frame.deinit();
     }
+    try std.testing.expect(try rig.press("\x13needle") == null);
+    {
+        var frame = try rig.shown(140, 30);
+        defer frame.deinit();
+    }
+    try std.testing.expect(rig.overview.root.input.listFocused());
+    try std.testing.expect(try rig.press("\t") == null);
+    try std.testing.expect(!rig.overview.root.input.listFocused());
+    try std.testing.expectEqualStrings("needle", rig.overview.search.presentation().?.query);
+    try std.testing.expect(try rig.press("\x13") == null);
+    try std.testing.expect(rig.overview.root.input.listFocused());
+    try std.testing.expectEqual(@as(?Ending, .overview), try rig.press("\x03"));
 }
 
 test "search opens exact Activity and preserves a prospective composer" {

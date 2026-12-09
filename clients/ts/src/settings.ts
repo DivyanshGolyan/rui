@@ -10,9 +10,11 @@ type Input<T> = T extends { value: string } ? T | string
 	: T;
 
 /** The generated Host document, with pipe-only secret strings and byte-array paths. */
-export type HostSettings = Omit<Input<components["schemas"]["HostSettings"]>, "presets"> & {
+export type HostSettings = Omit<Input<components["schemas"]["HostSettings"]>, "presets" | "connections"> & {
 	/** Connect-time presets take every agent setting but `appTools`: a lane root declares app tools on create or configure. */
 	presets?: Record<string, Omit<AgentSpec, "appTools">>;
+	/** Connection entries pass through as written: a header's or link's `{ value }` is literal text, not a pipe secret. */
+	connections?: readonly components["schemas"]["Connection"][];
 };
 
 interface Kind {
