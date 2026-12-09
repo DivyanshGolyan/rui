@@ -531,7 +531,7 @@ pub const SubmitMessage = struct {
         const rejection = message_admission.Rejection.of(.{
             .valid_reference = command.session.len == 0,
             .require_model = command.require_model,
-            .target = .{ .served = configuration_domain.servesProviderOf(t.input.served, &command.configuration.?, if (creation.inherits_parent and creation.parent_found.get()) creation.inherited.provider else null) },
+            .target = .{ .served = creation.servesProvider(t.input.served, &command.configuration.?) },
         });
         if (rejection) |code| return t.refuse(r, code, null);
         t.later = .{ .saved = undefined };
@@ -1286,7 +1286,7 @@ pub const Configure = struct {
                     r.readInto(creation_receipt_read, .{ .session = t.state.saved.?.target.slice(), .key = command.key.slice() }, &t.replay, &t.receipt_found);
                     return .{ .round = .receipt };
                 }
-                if (!existing.created and !command.reload_skills) {
+                if (command_replay.owesChoice(existing.created, command.reload_skills)) {
                     t.input.reply.* = .{ .accepted = .{ .replayed = true } };
                     r.read(choice_read, .{ .session = t.state.saved.?.target.slice(), .revision = existing.revision }, &t.input.reply.accepted.choice);
                     return .{ .round = .receipt };
@@ -1303,7 +1303,7 @@ pub const Configure = struct {
         if (t.input.preset) |decision| if (decision.rejection) |code| switch (code) {
             inline else => |tag| return t.refuse(r, @field(configuration_admission.Rejection, @tagName(tag)), null),
         };
-        if (command.require_model and !configuration_domain.servesProviderOf(t.input.served, &command.configuration, if (reads.found.get()) reads.next.provider else if (reads.inherits_parent and reads.parent_found.get()) reads.inherited.provider else null))
+        if (command.require_model and !reads.servesProvider(t.input.served, &command.configuration))
             return t.refuse(r, .model_capability_unavailable, null);
         if (command.reload_skills) return t.startReload(r);
         t.later = .{ .saved = undefined };
@@ -1322,8 +1322,8 @@ pub const Configure = struct {
             .revision = existing.revision,
             .created = existing.created,
             .configuration = if (existing.created) t.input.receipt else null,
-            .choice = if (!existing.created and !command.reload_skills) t.input.reply.accepted.choice orelse return error.CorruptStore else null,
-            .skills = if (command.reload_skills) (if (existing.code.eql("skills_reloaded")) .reloaded else if (existing.code.eql("skills_unchanged")) .unchanged else return error.CorruptStore) else null,
+            .choice = if (command_replay.owesChoice(existing.created, command.reload_skills)) t.input.reply.accepted.choice orelse return error.CorruptStore else null,
+            .skills = if (command.reload_skills) command_replay.skillsOf(existing.code.slice()) orelse return error.CorruptStore else null,
             .session = existing.target,
         } });
     }
@@ -1419,7 +1419,7 @@ pub const Configure = struct {
         const outcome_id = try content_domain.importBytes(r, &t.outcome, result.bytes);
         const status = result.reload_status orelse return error.CorruptStore;
         t.state.answer = .{ .accepted = true, .revision = reads.next.revision };
-        try t.state.answer.code.set(if (status == .unchanged) "skills_unchanged" else "skills_reloaded");
+        try t.state.answer.code.set(command_replay.skillsCode(status));
         try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &t.state.digest, outcome_id, null, &t.state.answer, .{});
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -2751,7 +2751,7 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
     switch (command.kind) {
         .configure => {
             observation.kind = .{ .configure = .{ .revision = command.revision, .created = command.created } };
-            if (command.accepted and !command.created and !command.code.eql("skills_reloaded") and !command.code.eql("skills_unchanged")) {
+            if (command.accepted and command_replay.owesChoice(command.created, command_replay.skillsOf(command.code.slice()) != null)) {
                 var choice: choice_read.Result = null;
                 a.read(choice_read, .{ .session = command.target.slice(), .revision = command.revision }, &choice);
                 try a.run();
@@ -2761,18 +2761,9 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
         .message => {
             observation.kind = .{ .message = null };
             if (!command.accepted) return;
-            const row = message orelse return error.CorruptStore;
-            const content_id = command.primary_content_id orelse return error.CorruptStore;
-            if (!row.session_ref.eql(command.target.slice()) or row.content_id.get() != content_id) return error.CorruptStore;
-            const queue = try messageQueue(&row);
-            observation.kind.message = .{
-                .content = switch (try content_domain.Field.of(&row, "input")) {
-                    .present => |found| .{ .value = try content_parts.publicValue(&found.metadata, .{ .message = queue.admission_id }) },
-                    .unavailable => .unavailable,
-                },
-                .queue = queue,
-                .admitted_at = row.admitted_at.get(),
-            };
+            observation.kind.message = try acceptedMessage(command.target.slice(), command.primary_content_id, &message);
+            const row = &message.?;
+            const queue = observation.kind.message.?.queue.?;
             if (row.has_recovery) try readRecovery(a, key, &observation.kind.message.?.recovery);
             switch (queue.state) {
                 .queued, .processing => observation.kind.message.?.work = try readMessageWork(a, &work, command.target.slice(), row.created_at.get(), queue.state),
@@ -2835,6 +2826,100 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
                 .decision = row.decision orelse return error.CorruptStore,
             } };
         },
+    }
+}
+
+fn acceptedMessage(target: []const u8, content_id: ?i64, message: *const message_observation.Result) !MessageObservation {
+    const row = if (message.*) |*found| found else return error.CorruptStore;
+    const id = content_id orelse return error.CorruptStore;
+    if (!row.session_ref.eql(target) or row.content_id.get() != id) return error.CorruptStore;
+    const queue = try messageQueue(row);
+    return .{
+        .content = try content_parts.publicAvailable(try content_domain.Field.of(row, "input"), .{ .message = queue.admission_id }),
+        .queue = queue,
+        .admitted_at = row.admitted_at.get(),
+    };
+}
+
+test "an accepted Message observes its admission only when the row names its command's Session and input, and its queue follows the row's turn" {
+    const Positive = rsql.Positive;
+    const Row = message_observation.Row;
+    const base: Row = .{
+        .session_ref = try .from("abcdef"),
+        .content_id = .of(7),
+        .admission_id = .of(3),
+        .command_key = try .from("key"),
+        .turn_id = null,
+        .operation_id = null,
+        .attempt_ordinal = null,
+        .outcome_code = null,
+        .outcome_content_id = null,
+        .excluding_stop = null,
+        .input_ref = .of(7),
+        .input_length = null,
+        .input_digest = null,
+        .input_private = null,
+        .input_form = null,
+        .answer_length = null,
+        .answer_digest = null,
+        .created_at = .of(11),
+        .admitted_at = .of(13),
+        .has_recovery = false,
+    };
+    const Want = union(enum) { corrupt, queued, excluded, processing };
+    const Case = struct { row: ?Row, target: []const u8 = "abcdef", content_id: ?i64 = 7, want: Want, input: content_value.Available = .unavailable };
+    var present = base;
+    present.input_length = 5;
+    present.input_digest = @splat(9);
+    present.input_private = false;
+    present.input_form = 0;
+    var private = present;
+    private.input_private = true;
+    var stopped = base;
+    stopped.excluding_stop = try .from("stop-key");
+    var running = base;
+    running.turn_id = Positive.of(4);
+    running.operation_id = Positive.of(5);
+    running.attempt_ordinal = Positive.of(1);
+    var running_stopped = running;
+    running_stopped.excluding_stop = try .from("stop-key");
+    var running_unbound = running;
+    running_unbound.operation_id = null;
+    var other_session = base;
+    other_session.session_ref = try .from("ghijkl");
+    var other_content = base;
+    other_content.content_id = .of(8);
+    const cases = [_]Case{
+        .{ .row = base, .want = .queued },
+        .{ .row = present, .want = .queued, .input = .{ .value = .{ .text = .{ .length = 5, .digest = @splat(9) } } } },
+        .{ .row = stopped, .want = .excluded },
+        .{ .row = running, .want = .processing },
+        .{ .row = null, .want = .corrupt },
+        .{ .row = base, .content_id = null, .want = .corrupt },
+        .{ .row = other_session, .want = .corrupt },
+        .{ .row = base, .target = "ghijkl", .want = .corrupt },
+        .{ .row = other_content, .want = .corrupt },
+        .{ .row = base, .content_id = 8, .want = .corrupt },
+        .{ .row = private, .want = .corrupt },
+        .{ .row = running_stopped, .want = .corrupt },
+        .{ .row = running_unbound, .want = .corrupt },
+    };
+    for (cases) |case| {
+        const message: message_observation.Result = case.row;
+        const got = acceptedMessage(case.target, case.content_id, &message) catch |err| {
+            try std.testing.expectEqual(error.CorruptStore, err);
+            try std.testing.expectEqual(Want.corrupt, case.want);
+            continue;
+        };
+        try std.testing.expectEqual(@as(u64, 13), got.admitted_at);
+        try std.testing.expectEqual(@as(u64, 3), got.queue.?.admission_id);
+        try std.testing.expectEqualDeep(case.input, got.content);
+        switch (case.want) {
+            .corrupt => return error.TestExpectedError,
+            .queued => try std.testing.expect(got.queue.?.state == .queued),
+            .excluded => try std.testing.expectEqualStrings("session_stopped", got.queue.?.state.excluded.code.slice()),
+            .processing => try std.testing.expectEqual(@as(u64, 4), got.queue.?.state.processing.turn_id),
+        }
     }
 }
 
