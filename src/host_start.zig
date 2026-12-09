@@ -3445,7 +3445,7 @@ fn awaitReadiness(init: std.process.Init, ops: Ops, progress: ?Progress, result:
             .ready => return adoptLaunched(init, ops, result, paths, child, status.ready, start.refusal, until, frame_bytes, pending),
             .refused => return launchRefusal(init, result, start.refusal.?, paths.selector()),
             .failed => |failed| return launchFailure(result, failed.kind, failed.err, paths.selector()),
-            .wait => |wait| if (wait.lock_gate) holdForLockGate(init, ops, result, paths, until) catch return,
+            .wait => |wait| if (wait.lock_gate and !holdForLockGate(init, ops, result, paths, until)) return,
         }
         const pause = launch_readiness.pauseNs(delivery.input >= 0, moved.progressed, until - ops.now(ops.context, io)) orelse continue;
         ops.pause(ops.context, io, pause) catch |err| return launchFailure(result, .interrupted, err, paths.selector());
@@ -3463,13 +3463,14 @@ fn observedOf(status: @import("protocol_reply.zig").HostStatus) launch_readiness
     };
 }
 
-/// Holds the test gate while another Host owns the Store, settling `result` if it fails.
-fn holdForLockGate(init: std.process.Init, ops: Ops, result: *HostLaunchResult, paths: *platform.Paths, until: i128) error{Interrupted}!void {
+/// Holds the test gate while another Host owns the Store. False when the gate failed and settled `result`.
+fn holdForLockGate(init: std.process.Init, ops: Ops, result: *HostLaunchResult, paths: *platform.Paths, until: i128) bool {
     const remaining = @max(0, until - ops.now(ops.context, init.io));
     @import("upgrade_process.zig").waitForTestGate(std.heap.c_allocator, init.io, init.environ_map.get("RUI_TEST_HOST_STORE_LOCKED_GATE"), null, .fromNanoseconds(@intCast(remaining))) catch |err| {
         launchFailure(result, .interrupted, err, paths.selector());
-        return error.Interrupted;
+        return false;
     };
+    return true;
 }
 
 /// The Host answers: read the last startup output, confirm it is the launched child, save the

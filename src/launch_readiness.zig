@@ -72,7 +72,6 @@ pub fn pauseNs(delivering: bool, progressed: bool, remaining_ns: i128) ?u64 {
     return @intCast(@min(remaining_ns, step_ms * ns_per_ms));
 }
 
-
 test "each read's step over the whole domain of what the launcher has seen" {
     const Case = struct { facts: Facts, want: Step };
     const base: Facts = .{ .refusal = .none, .startup_closed = false, .full = false, .observed = .unavailable, .startup = "" };
