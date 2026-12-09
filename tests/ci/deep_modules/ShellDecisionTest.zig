@@ -66,7 +66,7 @@ fn expectKeys(arena: Allocator, want: []const []const u8, shell: []const u8) !vo
 test "a function past the limit is flagged only when it does I/O, directly or through a call it makes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try expectKeys(arena.allocator(), &.{ "shell.calls", "shell.direct", "shell.posix", "shell.sqlite" }, "const std = @import(\"std\");\n" ++
+    try expectKeys(arena.allocator(), &.{ "shell.builtinCall", "shell.calls", "shell.direct", "shell.posix", "shell.sqlite" }, "const std = @import(\"std\");\n" ++
         "const c = @import(\"sqlite\");\n" ++
         "pub fn go() void {}\n" ++
         // `io` value in the parameters.
@@ -78,6 +78,8 @@ test "a function past the limit is flagged only when it does I/O, directly or th
         // I/O through a first-party call.
         "fn write(io: std.Io) void {\n    _ = io;\n}\n" ++
         "pub fn calls(n: u8) u8 {\n    write(undefined);\n" ++ eleven ++ "\n    return 0;\n}\n" ++
+        // `@call` calls the function it names.
+        "pub fn builtinCall(n: u8) u8 {\n    @call(.auto, write, .{undefined});\n" ++ eleven ++ "\n    return 0;\n}\n" ++
         // Naming an I/O function as a value (a handler, a callback) does not run it: not flagged.
         "const Handler = struct { on: *const fn (std.Io) void };\n" ++
         "pub fn names(n: u8) u8 {\n    const handler: Handler = .{ .on = write };\n    _ = handler;\n" ++ eleven ++ "\n    return 0;\n}\n" ++

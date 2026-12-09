@@ -85,7 +85,11 @@ fn doesIo(arena: Allocator, sources: *const Sources, items: *const Items.Items, 
 /// callback) does not run it, so it carries no I/O to the function that names it.
 fn calls(sources: *const Sources, reference: References.Reference) bool {
     const ast = &sources.files[@backingInt(reference.file)].ast;
-    return reference.token + 1 < ast.tokens.len and ast.tokenTag(reference.token + 1) == .l_paren;
+    const at = reference.token;
+    if (at + 1 < ast.tokens.len and ast.tokenTag(at + 1) == .l_paren) return true;
+    // `@call(.modifier, f, args)` calls `f` too.
+    return at >= 5 and ast.tokenTag(at - 1) == .comma and ast.tokenTag(at - 3) == .period and
+        ast.tokenTag(at - 4) == .l_paren and ast.tokenTag(at - 5) == .builtin and std.mem.eql(u8, ast.tokenSlice(at - 5), "@call");
 }
 
 /// Whether the file declares `c` as something other than a Zig file: a translated C module.
