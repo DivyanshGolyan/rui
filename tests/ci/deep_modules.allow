@@ -141,7 +141,6 @@ shell-decision cli.setup
 shell-decision cli.stopSession
 shell-decision client.Capture.writeConfiguration
 shell-decision client.Capture.writeInputFile
-shell-decision client.CaptureRouting.read
 shell-decision client.connectRequest
 shell-decision client.discoverUpgradeHosts
 shell-decision client.hostStatusAt
