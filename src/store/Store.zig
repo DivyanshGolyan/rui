@@ -101,7 +101,15 @@ const Queue = @import("queue.zig").Queue;
 const Syncer = @import("syncer.zig").Syncer;
 pub const Ticket = @import("syncer.zig").Ticket;
 /// Whether an effect waiting on a ticket may start, must wait, or never will.
-pub const TicketState = enum { durable, pending, lost };
+pub const TicketState = enum {
+    durable,
+    pending,
+    /// The Store fenced, so the ticket never lands.
+    lost,
+    /// The group the ticket waited on was lost with its connection and the Store reconnected:
+    /// the launch is dropped, and the loop redoes its work from the Store.
+    redone,
+};
 
 pub const Observed = command_reply.Observed;
 
@@ -117,6 +125,9 @@ pub const Store = struct {
     scratch_use: ScratchUse = .none,
     batch: write_batch.Phase = .none,
     savepoint: bool = false,
+    /// The batch's transaction outlived the drain that opened it, so the next drain writes into
+    /// it and its earlier Accesses can no longer be replayed. Only `finishBatch` moves it.
+    group_outlived: bool = false,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
 
@@ -508,6 +519,10 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) !void {
+        // A group that outlived its drain commits before the connection goes, so a clean close
+        // never drops a pass of facts. A COMMIT that fails here fences, which `finishFailure`
+        // reports and `engine.close()` below then answers for.
+        self.closeGroup() catch {};
         self.queue().closing();
         self.syncer().stop();
         const closed = self.engine.close();
@@ -575,26 +590,106 @@ pub const Store = struct {
     /// The execution loop calls this before waiting. One sync covers the commits of the turn;
     /// the loop does not wait for it, and lines hear the commits once it lands.
     pub fn requestSyncForLines(self: *Store) error{StoreFenced}!void {
+        // Lines of a lost group are synced after the loop's next pass redoes them.
+        if (self.redoPending()) return;
         const subscriber = self.commitSubscriber().load(.acquire) orelse return;
         const has_lines = subscriber.has_lines orelse return;
         if (!has_lines(subscriber.context) or self.settledGeneration() == self.commitGeneration()) return;
         _ = try self.durableTicket();
     }
 
+    /// Waits for every commit so far to be durable. A group that outlived its drain commits
+    /// first, which only the queue's owner may do, so a caller without the queue takes it; that
+    /// is also what parks this behind a drain in flight.
     pub fn settle(self: *Store) error{StoreFenced}!void {
+        if (!self.queue().owned()) return self.queue().run(settleHeld, .{self});
+        return settleHeld(self);
+    }
+
+    fn settleHeld(self: *Store) error{StoreFenced}!void {
         if (settleForObservation(self) != .durable) return error.StoreFenced;
     }
 
     fn settleForObservation(self: *Store) Queue.Settlement {
+        self.rewindLost();
+        // The loop's own writes since its last COMMIT may be gone; it builds nothing more on them.
+        if (self.redoPending() and self.queue().defers()) return .failed;
         // A MySQL survey shares the COMMIT message, but its failure cannot undo an acknowledged COMMIT.
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
         const ticket = self.requestDurable() orelse return .failed;
         return if (self.syncer().wait(ticket)) .durable else .failed;
     }
 
+    /// What the Store knows about the transaction a writer is ending: who waits on its COMMIT,
+    /// and how much it already holds. The queue owns which jobs are in the drain, the engine
+    /// owns the bytes it sent, and `write_batch` owns what they mean.
+    fn groupFacts(self: *Store) write_batch.Group {
+        return .{
+            .batches = self.engine.batches(),
+            .observed = self.queue().drainObserved(),
+            .foreign_waiting = self.queue().writeWaiting(),
+            .fenced = self.isFenced(),
+            .bytes = self.engine.groupBytes(),
+            .announcements = self.identities().admitted_len,
+            .alone = self.loss().loop_alone.load(.acquire),
+        };
+    }
+
+    /// Whether a lost connection was given up on and the execution loop still has to drop what
+    /// it built on the lost writes. The Lifecycle reads it too: see `redoFlag`.
+    pub fn redoPending(self: *const Store) bool {
+        return self.lossOf().redo.load(.acquire);
+    }
+
+    /// The flag behind `redoPending`, for the Host's Lifecycle, which neither launches nor
+    /// fences while it is set.
+    pub fn redoFlag(self: *const Store) *const std.atomic.Value(bool) {
+        return &self.lossOf().redo;
+    }
+
+    /// The execution loop has dropped every launch and preparation that rested on the lost
+    /// writes: its next pass redoes their work from the Store.
+    pub fn finishRedo(self: *Store) error{StoreFenced}!void {
+        return self.queue().run(finishRedoHeld, .{self});
+    }
+
+    fn finishRedoHeld(self: *Store) error{StoreFenced}!void {
+        self.rewindLost();
+        if (self.isFenced()) return error.StoreFenced;
+        self.loss().redo.store(false, .release);
+    }
+
+    /// The loop says, before each pass, whether it holds any other Session's work: alone, an
+    /// Access's COMMIT rides its own writes, because nothing else in the pass would share it.
+    pub fn passAlone(self: *Store, alone: bool) void {
+        self.loss().loop_alone.store(alone, .release);
+    }
+
+    /// Commits a group that outlived its drain, so every Access it holds becomes durable. The
+    /// execution loop calls this at each pass boundary, and close calls it last; a durability
+    /// ticket and an outside thread's settle close the group first on their own. Nothing to do
+    /// when no group is open, which is always so on an engine that does not batch.
+    pub fn closeGroup(self: *Store) error{StoreFenced}!void {
+        return self.queue().run(closeGroupHeld, .{self});
+    }
+
+    fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
+        std.debug.assert(self.queue().owned());
+        self.rewindLost();
+        if (!self.group_outlived) return;
+        if (finishBatch(self, false)) return;
+        // A group lost with its connection is given up here, so the caller's own work goes on
+        // over the new connection; only a Store that could not reconnect stays fenced.
+        self.rewindLost();
+        return error.StoreFenced;
+    }
+
     /// Asks for every commit so far to become durable, and answers the ticket to wait on.
     /// Null when a sync failed; the Store is fenced then.
     fn requestDurable(self: *Store) ?Ticket {
+        // A ticket promises that the writes it covers landed, so a held group commits first and
+        // the generation this waits on counts that COMMIT.
+        closeGroupHeld(self) catch if (self.isFenced()) return null;
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -633,6 +728,58 @@ pub const Store = struct {
     fn syncFailed(self: *Store, err: anyerror) void {
         stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
         _ = @errorName(fence(self, err));
+    }
+
+    /// Gives up the transaction a lost connection took with it, when one was lost, and forgets
+    /// everything the Store derived from its writes. Runs only where no Access is open: before a
+    /// drain, after one, at a settle and at the loop's pass end. A Store that cannot reconnect, or
+    /// finds the owner row moved, fences.
+    fn rewindLost(self: *Store) void {
+        if (!self.loss().rewind_pending) return;
+        std.debug.assert(self.queue().owned());
+        self.loss().rewind_pending = false;
+        if (!self.engine.mysql.rewind()) {
+            stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
+            self.loss().fence(&self.fenced);
+            return;
+        }
+        stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
+        self.batch = .none;
+        self.savepoint = false;
+        self.group_outlived = false;
+        // No commit of the lost group was announced: a group holds none (`write_batch.groups`).
+        const values = self.identities();
+        values.taken = .empty;
+        values.second = 0;
+        values.admitted_len = 0;
+        values.survey.kept = .none;
+        values.ready.distrust();
+        loadIdentities(self, .full) catch |err| {
+            stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
+            self.loss().fence(&self.fenced);
+            return;
+        };
+        self.syncer().giveUpAsked();
+        // Every reader keyed on the generation reads again, because rows it saw are gone.
+        const generation = self.commit_generation.fetchAdd(1, .release) + 1;
+        self.recordCommit(generation, &.{ .everything = true });
+    }
+
+    /// A group's COMMIT landed: every ticket its loop's launches parked on is durable, and the
+    /// loop hears it from the dispatch wake.
+    fn landGroupTickets(self: *Store) void {
+        self.syncer().landAsked();
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+    }
+
+    fn loss(self: *Store) *Loss {
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        return &owned.loss;
+    }
+
+    fn lossOf(self: *const Store) *const Loss {
+        const owned: *const OutOfLine = @fieldParentPtr("ring", self.changes);
+        return &owned.loss;
     }
 
     pub fn queue(self: *Store) *Queue {
@@ -2299,7 +2446,10 @@ pub const Store = struct {
     }
 
     fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
-        if (self.isFenced()) return error.StoreFenced;
+        if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
+        // The loop's launch parks on its group's COMMIT, which the pass end sends with the
+        // dispatch survey; asking does not commit the group early.
+        if (self.group_outlived and self.queue().defers()) return self.syncer().askUncommitted(self.commitGeneration());
         return self.requestDurable() orelse error.StoreFenced;
     }
 
@@ -2309,6 +2459,8 @@ pub const Store = struct {
 
     /// A fenced Store lands no more tickets.
     pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
+        // Asked before a later ticket landed, a lost group's ticket would read durable.
+        if (self.syncer().givenUp(ticket)) return .redone;
         if (self.durable(ticket)) return .durable;
         return if (self.isFenced()) .lost else .pending;
     }
@@ -2582,11 +2734,39 @@ const OutOfLine = struct {
     changes_lock: std.Io.Mutex,
     syncer: Syncer,
     settled_generation: std.atomic.Value(u64),
+    loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
     scratch: Scratch align(scratch_align),
+};
+
+/// What the Store knows about the execution loop's group and a connection it lost.
+const Loss = struct {
+    /// The execution loop holds no other Session's work, so no later Access of its pass would
+    /// share a group: each Access commits with its writes. The loop sets it before each pass.
+    loop_alone: std.atomic.Value(bool) = .init(false),
+    /// A connection was lost in a way the Store gives up on instead of fencing; the rewind runs
+    /// at the next point where no Access is open (`rewindLost`). Only the queue's owner moves it.
+    rewind_pending: bool = false,
+    /// Set from a loss the Store gives up on until the execution loop has dropped what it built on
+    /// the lost writes (`finishRedo`). While set, the loop's Store entries are refused, and the
+    /// Host's Lifecycle neither launches nor fences.
+    redo: std.atomic.Value(bool) = .init(false),
+
+    /// Whether `enter` refuses: a fenced Store, a batch that admits no entry, a lost connection not
+    /// yet rewound, or the loop (the deferring thread) before it dropped what it built on lost writes.
+    fn refusesEntry(loss: *const Loss, fenced: bool, admits: bool, loop_entry: bool) bool {
+        if (fenced or !admits) return true;
+        return loss.rewind_pending or (loop_entry and loss.redo.load(.acquire));
+    }
+
+    /// The one place a Store fences: once nothing more is saved, no redo is pending.
+    fn fence(loss: *Loss, fenced: *std.atomic.Value(bool)) void {
+        loss.redo.store(false, .release);
+        fenced.store(true, .release);
+    }
 };
 
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
@@ -2612,6 +2792,7 @@ fn createRing() error{OutOfMemory}!*change_ring.Ring {
     owned.commit_subscriber = .init(null);
     owned.changes_lock = .init;
     owned.settled_generation = .init(0);
+    owned.loss = .{};
     owned.served = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     const ring: *change_ring.Ring = &owned.ring;
@@ -2786,7 +2967,7 @@ pub const Entry = struct {
 };
 
 pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
-    if (self.isFenced() or !write_batch.admits(batchState(self))) return error.StoreFenced;
+    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(batchState(self)), self.queue().defers())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
         if (off) self.queue().borrow();
@@ -2854,7 +3035,15 @@ const BatchExecutor = struct {
     }
 
     pub fn finishCommit(executor: *BatchExecutor) !void {
-        try executor.store.engine.control(.commit);
+        const store = executor.store;
+        if (store.engine != .mysql) return store.engine.control(.commit);
+        // The dispatch survey rides the batch's COMMIT, as it rides an Access's, so the loop's
+        // next dispatch read finds it kept instead of sending its own.
+        try store.engine.mysql.queueCommit();
+        var closing: GroupCommit = .{ .engine = &store.engine };
+        commitWithSurvey(store, &closing, null);
+        if (closing.failure) |err| return err;
+        if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
@@ -2865,6 +3054,26 @@ const BatchExecutor = struct {
     pub fn announce(executor: *BatchExecutor) void {
         const values = executor.store.identities();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
+    }
+};
+
+/// Sends a batch's queued COMMIT and the survey reads behind it as one message: the writer
+/// `commitWithSurvey` drives when no Access carries the COMMIT.
+const GroupCommit = struct {
+    engine: *Engine,
+    failure: ?anyerror = null,
+
+    pub fn passCommit(closing: *GroupCommit, tail: ?store_access.Tail) void {
+        const engine = closing.engine;
+        engine.startPass() catch |err| {
+            closing.failure = err;
+        };
+        if (closing.failure == null) if (tail) |reads| {
+            _ = reads.step(reads.context);
+        };
+        engine.finishPass() catch |err| {
+            if (closing.failure == null) closing.failure = err;
+        };
     }
 };
 
@@ -2881,8 +3090,10 @@ pub fn commit(self: *Store) !void {
 pub fn commitsWithWrites(self: *Store) bool {
     const state = batchState(self);
     const armed = self.engine.commitArmed();
-    if (!write_batch.commitsWithWrites(state, armed, false)) return false;
-    return write_batch.commitsWithWrites(state, armed, self.queue().writeWaiting());
+    // The queue's lock and the engine's counters are worth reading only where the phase and the
+    // drain's arming could let this Access commit with its writes at all.
+    if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
+    return write_batch.commitsWithWrites(state, armed, self.groupFacts());
 }
 
 pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
@@ -2954,25 +3165,38 @@ fn batchClosed(context: *anyopaque) bool {
 
 fn startBatch(context: *anyopaque) void {
     const self: *Store = @ptrCast(@alignCast(context));
+    self.rewindLost();
     var executor: BatchExecutor = .{ .store = self };
-    write_batch.executeStart(&executor, batchState(self)) catch unreachable;
+    switch (write_batch.startDecision(batchState(self), self.group_outlived)) {
+        // The group's transaction is open, so this drain writes into it under its own savepoints.
+        .continue_open => {},
+        .start => write_batch.executeStart(&executor, batchState(self)) catch unreachable,
+        .assertion => unreachable,
+    }
 }
 
-fn finishBatch(context: *anyopaque) bool {
+fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     const self: *Store = @ptrCast(@alignCast(context));
     std.debug.assert(!self.savepoint);
-    const plan = write_batch.finish(batchState(self));
+    const state = batchState(self);
+    const plan = write_batch.finish(state, may_hold and write_batch.holds(state, self.groupFacts()));
+    self.group_outlived = plan.result == .hold;
     defer {
-        self.identities().taken = .empty;
-        self.identities().second = 0;
-        self.identities().admitted_len = 0;
+        if (plan.result != .hold) {
+            self.identities().taken = .empty;
+            self.identities().second = 0;
+            self.identities().admitted_len = 0;
+        }
         if (self.release_bulk_memory) {
             self.release_bulk_memory = false;
             self.engine.releaseUnusedMemory(model_facts_domain.save_statements);
         }
     }
     var executor: BatchExecutor = .{ .store = self };
-    return write_batch.executeFinish(&executor, plan);
+    const ok = write_batch.executeFinish(&executor, plan);
+    // A group's COMMIT makes every ticket its Accesses' launches parked on durable.
+    if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
+    return ok;
 }
 
 pub fn admitted(self: *Store, callback: Store.MessageCommitted, admission: Store.MessageAdmission) void {
@@ -3013,7 +3237,9 @@ pub fn announce(self: *Store, announcement: Announcement) void {
 
 fn armRerun(context: *anyopaque, on: bool) void {
     const self: *Store = @ptrCast(@alignCast(context));
-    if (self.engine == .mysql) self.engine.mysql.state.armed = on;
+    // A group that outlived a drain holds Accesses whose callers have returned, so the queue's
+    // replay would rebuild the transaction without them: it must never run again.
+    if (self.engine == .mysql) self.engine.mysql.state.armed = on and !self.group_outlived;
 }
 
 fn recoverRerun(context: *anyopaque) bool {
@@ -3032,6 +3258,7 @@ fn recoverRerun(context: *anyopaque) bool {
     if (mysql.state.failure) |err| if (pass_plan.fences(err)) {
         _ = @errorName(fence(self, err));
     };
+    self.rewindLost();
     return false;
 }
 
@@ -3073,7 +3300,14 @@ fn settleBatch(context: *anyopaque) Queue.Settlement {
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
-    self.fenced.store(true, .release);
+    // A lost connection is given up on, and its unsaved writes redone, instead of fencing: the
+    // batch-loss rule. The rewind waits until no Access is open.
+    if (self.engine == .mysql and self.engine.mysql.rewinds()) {
+        self.loss().rewind_pending = true;
+        self.loss().redo.store(true, .release);
+        return err;
+    }
+    self.loss().fence(&self.fenced);
     return err;
 }
 

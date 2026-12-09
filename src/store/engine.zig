@@ -124,6 +124,15 @@ pub const Engine = union(Kind) {
         }
     }
 
+    /// The statement bytes the open transaction has sent, which bound a group that outlives a
+    /// drain. Zero on an engine that does not batch: it holds no group to bound.
+    pub inline fn groupBytes(e: *const Engine) u64 {
+        return switch (e.*) {
+            .sqlite => 0,
+            .mysql => |*s| s.groupBytes(),
+        };
+    }
+
     pub inline fn commitArmed(e: *const Engine) bool {
         return switch (e.*) {
             .sqlite => false,

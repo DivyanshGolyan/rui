@@ -1560,9 +1560,10 @@ test "store.mysql live a lone write's message carries the dispatch survey the Ho
     storage.queue().release();
     for (threads) |thread| thread.join();
     for (writers) |writer| try writer.result;
+    // A batch of other threads' writes carries the survey on its COMMIT too, so dispatch sends nothing.
     before = queries.*;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    try std.testing.expectEqual(before + 1, queries.*);
+    try std.testing.expectEqual(before, queries.*);
 }
 
 fn insertWithRoom(storage: *Store, id: u64, room: usize) !void {

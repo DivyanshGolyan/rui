@@ -51,7 +51,7 @@ pub const TestParts = struct {
     }
 
     pub fn attachWithWake(self: *TestParts, host: *Fixture, lease: *platform.StoreLease, intake_wake: ?@import("std").posix.fd_t) void {
-        self.lifecycle = .init(host.io, lease, false, intake_wake);
+        self.lifecycle = .init(host.io, lease, false, intake_wake, null);
         host.lifecycle = &self.lifecycle;
         self.probes = .{ .io = host.io };
         host.probes = &self.probes;

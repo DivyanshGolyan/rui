@@ -34,7 +34,7 @@ OWNERSHIP = HERE / "mysql_ownership" / "MysqlOwnership.tla"
 BACKGROUND = HERE / "background_delivery" / "BackgroundDelivery.tla"
 HOST_LINK = HERE / "host_link" / "HostLink.tla"
 DELIVERY = ("DeliveredAtMostOnce", "ResolvedOnce", "CreditsHeld")
-SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "OnlyLatestOwnerWrites")
+SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "NoGapInSavedWork", "OnlyLatestOwnerWrites")
 
 CHECKS = (
     ("mysql ownership, exact lock", OWNERSHIP, "ExactLock.cfg",
@@ -57,6 +57,8 @@ MUTATIONS = (
     (OWNERSHIP, "BreakFenceEpoch", "AdvisoryLock.cfg", "OnlyLatestOwnerWrites"),
     (OWNERSHIP, "BreakLockWait", "ExactLock.cfg", "RerunOnlyUnsaved"),
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
+    (OWNERSHIP, "BreakGroupArm", "ExactLock.cfg", "NoGapInSavedWork"),
+    (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "SavedOnce"),
     (BACKGROUND, "BreakStoppedCheck", "OwedStopChecked.cfg", "StopWins"),
     (BACKGROUND, "BreakResolvedGuard", "OwedStopChecked.cfg", "ResolvedOnce"),
     (BACKGROUND, "BreakClaimOnce", "AppCalls.cfg", "ClaimedOnce"),
