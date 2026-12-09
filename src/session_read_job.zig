@@ -135,6 +135,8 @@ pub const Job = struct {
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
         reveal_detail: bool = false,
+        /// The feed row a reveal landed on: the target itself, or the tool row that answers a call.
+        landed: ?Key = null,
         command_stderr_restored: bool = false,
         configure: @import("configure_outcome.zig").Completion = .{},
         configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Resolved = undefined,
@@ -154,6 +156,11 @@ pub const Job = struct {
             return self.configure_resolved[0..self.configure_resolved_count];
         }
     };
+
+    /// The row a reveal shows: the one it landed on, else the one asked for.
+    pub fn revealed(self: *const Job) ?Key {
+        return self.result.landed orelse self.request.reveal;
+    }
 
     pub fn sessionProvider(self: *const Job) ?@import("connection.zig").Name {
         return if (self.result.line) |line| line.provider else self.request.provider;

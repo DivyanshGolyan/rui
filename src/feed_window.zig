@@ -1073,6 +1073,14 @@ pub const Window = struct {
         return self.groupOpen(self.entries[group.first].key);
     }
 
+    /// The head of the closed group that hides row `key`, when one does.
+    pub fn closedGroupAround(self: *const Window, key: Key) ?Key {
+        const index = self.indexOf(key) orelse return null;
+        const group = tool_fold.groupAround(self.foldRows(), index) orelse return null;
+        const head = self.entries[group.first].key;
+        return if (self.groupOpen(head)) null else head;
+    }
+
     pub fn toggleGroup(self: *Window, key: Key) error{Full}!void {
         try self.tools.toggleGroup(key);
     }
