@@ -1537,8 +1537,6 @@ pub const Row = struct {
 };
 
 pub const State = struct {
-    /// The fixed memory every list below lives in, lent by the shell at `init`.
-    storage: *Storage,
     home: []const u8,
 
     now_ms: u64 = 0,
@@ -1648,7 +1646,7 @@ pub const State = struct {
     }
 
     pub fn init(self: *State, storage: *Storage, options: Options) void {
-        self.* = .{ .storage = storage, .home = options.home, .login_at = options.login_at, .default = options.default };
+        self.* = .{ .home = options.home, .login_at = options.login_at, .default = options.default };
         inline for (@typeInfo(Storage).@"struct".field_names) |name| {
             const list = if (comptime std.mem.eql(u8, name, "pending")) &self.walk.pending else &@field(self, name);
             list.* = .over(&@field(storage, name));
@@ -5193,8 +5191,10 @@ fn testInit(state: *State, options: State.Options) error{OutOfMemory}!void {
     state.init(try .create(std.testing.allocator), options);
 }
 
+/// The storage `testInit` lent: every list keeps pointing into it, `rows` at its start.
 fn testRelease(state: *State) void {
-    state.storage.destroy(std.testing.allocator);
+    const rows: *[row_capacity]Row = @ptrCast(state.rows.items.ptr);
+    @as(*Storage, @alignCast(@fieldParentPtr("rows", rows))).destroy(std.testing.allocator);
 }
 
 /// A view whose Host is known and whose roster host_link polls, as a Host without a line

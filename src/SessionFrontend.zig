@@ -7389,6 +7389,7 @@ test "upgrade quiescing reobservation and protocol holds refuse a fresh Message 
 
 const ArchiveOverview = struct {
     state: overview_view.State,
+    storage: *overview_view.Storage = undefined,
     archives: usize = 0,
     pins: usize = 0,
     pin_requested: ?bool = null,
@@ -7401,11 +7402,12 @@ const ArchiveOverview = struct {
     requested: bool = true,
 
     fn init(self: *ArchiveOverview) !void {
-        self.state.init(try .create(std.testing.allocator), .{ .home = "/home" });
+        self.storage = try .create(std.testing.allocator);
+        self.state.init(self.storage, .{ .home = "/home" });
     }
 
     fn deinit(self: *ArchiveOverview) void {
-        self.state.storage.destroy(std.testing.allocator);
+        self.storage.destroy(std.testing.allocator);
     }
 
     fn step(raw: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
@@ -11610,8 +11612,9 @@ test "confirmed model edits are remembered before any status frame with the effo
         }
         pub fn run(fixture: *@This(), _: *Host, dir: std.Io.Dir, store: []const u8) !void {
             inline for (cases) |case| for ([_]bool{ true, false }) |departing| {
-                fixture.overview.init(try .create(std.testing.allocator), .{ .home = "/home" });
-                defer fixture.overview.storage.destroy(std.testing.allocator);
+                const storage: *overview_view.Storage = try .create(std.testing.allocator);
+                defer storage.destroy(std.testing.allocator);
+                fixture.overview.init(storage, .{ .home = "/home" });
                 const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
                 defer held.destroy();
                 const self = &held.self;

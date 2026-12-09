@@ -460,7 +460,7 @@ test "client cores hold no allocator" {
         } else false;
         const held = comptime publicAllocator(core[1]);
         if (client and !allowed) if (held) |path| {
-            std.debug.print("{s}: {s} holds an allocator; the shell lends the core its memory instead\n", .{ core[0], path });
+            std.debug.print("{s}: {s} holds an allocator; the shell lends the core its memory instead\n", .{ core[0], path[1..] });
             return error.CoreHoldsAllocator;
         };
         if (allowed and (!client or held == null)) {
@@ -497,10 +497,17 @@ const shell_paths = blk: {
 fn publicAllocator(comptime module: type) ?[]const u8 {
     @setEvalBranchQuota(1_000_000);
     var seen: []const type = &.{};
-    for (@typeInfo(module).@"struct".decl_names) |name| {
-        const value = @field(module, name);
+    return allocatorIn(module, &seen);
+}
+
+/// The public types declared inside `T`, which a client can name even when no field holds one.
+/// Only the core's own types: a library type a field names (`std.Io.Writer`) keeps its own decls.
+fn declaredAllocator(comptime T: type, comptime names: []const [:0]const u8, comptime seen: *[]const type) ?[]const u8 {
+    if (!std.mem.startsWith(u8, @typeName(T), @typeName(seen.*[0]))) return null;
+    for (names) |name| {
+        const value = @field(T, name);
         if (@TypeOf(value) != type) continue;
-        if (allocatorIn(value, &seen)) |path| return name ++ path;
+        if (allocatorIn(value, seen)) |path| return "." ++ name ++ path;
     }
     return null;
 }
@@ -512,10 +519,11 @@ fn allocatorIn(comptime T: type, comptime seen: *[]const type) ?[]const u8 {
     return switch (@typeInfo(T)) {
         .@"struct" => |info| for (info.field_names, info.field_types) |name, field| {
             if (allocatorIn(field, seen)) |path| break "." ++ name ++ path;
-        } else null,
+        } else declaredAllocator(T, info.decl_names, seen),
         .@"union" => |info| for (info.field_names, info.field_types) |name, field| {
             if (allocatorIn(field, seen)) |path| break "." ++ name ++ path;
-        } else null,
+        } else declaredAllocator(T, info.decl_names, seen),
+        .@"enum" => |info| declaredAllocator(T, info.decl_names, seen),
         .optional => |info| allocatorIn(info.child, seen),
         .array => |info| allocatorIn(info.child, seen),
         .pointer => |info| allocatorIn(info.child, seen),
@@ -666,8 +674,9 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expectEqual(@as(?u64, null), delegated.from_person_at);
 
     var state: overview_view.State = undefined;
-    state.init(try .create(std.testing.allocator), .{ .home = "/home/d" });
-    defer state.storage.destroy(std.testing.allocator);
+    const storage: *overview_view.Storage = try .create(std.testing.allocator);
+    defer storage.destroy(std.testing.allocator);
+    state.init(storage, .{ .home = "/home/d" });
     try overview_view.testPolling(&state, 1_792_925_500_000, .{ .instance = page.since.instance, .started_at = 1_792_925_000, .slots = 2, .slots_in_use = 0 });
     _ = try overview_view.step(&state, .{ .list = .{ .page = read } });
     var full: protocol_reply.SessionListPage = .{ .count = 1, .delta = .full, .since = .{ .instance = @splat(9), .generation = 3 }, .next = null };
@@ -792,8 +801,9 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             var list: GroupedList = .{};
             var counting: CountingAllocator = .{ .child = std.heap.smp_allocator };
             var state: overview_view.State = undefined;
-            state.init(try .create(std.heap.smp_allocator), .{ .home = "/home/d" });
-            defer state.storage.destroy(std.heap.smp_allocator);
+            const storage: *overview_view.Storage = try .create(std.heap.smp_allocator);
+            defer storage.destroy(std.heap.smp_allocator);
+            state.init(storage, .{ .home = "/home/d" });
             try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
             benchmarkRows(rows, now_s, 0);
             initial_ns[run] = try listAll(&state, rows, 1);
