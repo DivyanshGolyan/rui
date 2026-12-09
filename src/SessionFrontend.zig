@@ -3943,7 +3943,9 @@ fn settleReader(self: *Self) !void {
     const plan = reader_policy.settle(.{
         .end = end,
         .phase = phase,
-        .host_failure = (fenced or (end == .failed and self.reader.result.failure_origin == .host_transport)) and self.app_hooks.host != null,
+        .fenced = fenced,
+        .transport_failed = self.reader.result.failure_origin == .host_transport,
+        .host_linked = self.app_hooks.host != null,
         .panel = switch (self.panel.saveEffect()) {
             .configure => if (self.configureJob()) .configure else .other,
             .copy => .copy,
