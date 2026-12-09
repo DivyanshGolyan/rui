@@ -299,6 +299,14 @@ pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
     return if (chat_shown) .session else .overview;
 }
 
+/// The narrowest screen, in columns, that shows the list beside an open chat; a narrower one shows them in turn.
+pub const split_at = 100;
+
+/// Whether a screen this many columns wide shows the list beside an open chat.
+pub fn sideBySide(width: u16) bool {
+    return width >= split_at;
+}
+
 pub fn sidebarResizeAllowed(state: State, facts: Facts) bool {
     return state.layer == .main and facts.wide and facts.session_open and !facts.frame.modal and !state.pasting;
 }
@@ -1174,4 +1182,14 @@ test "Escape in Settings closes the Keys page, then a choice, then goes to a can
         try std.testing.expectEqualDeep(open.route, effects.route);
         try std.testing.expectEqual(open.stays, state.layer.settingsOpen());
     }
+}
+
+test "a screen shows the list beside an open chat from the split width up" {
+    for ([_]struct { width: u16, wide: bool }{
+        .{ .width = 0, .wide = false },
+        .{ .width = 46, .wide = false },
+        .{ .width = split_at - 1, .wide = false },
+        .{ .width = split_at, .wide = true },
+        .{ .width = 140, .wide = true },
+    }) |case| try std.testing.expectEqual(case.wide, sideBySide(case.width));
 }
