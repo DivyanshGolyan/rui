@@ -1942,7 +1942,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
 
-    const pairs = [_][2]c_int{ try linePair(), try linePair(), try linePair(), try linePair(), try linePair() };
+    const pairs = [_][2]c_int{ try linePair(), try linePair(), try linePair(), try linePair(), try linePair(), try linePair() };
     defer for (pairs) |pair| {
         _ = std.c.close(pair[1]);
     };
@@ -1982,12 +1982,12 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
         try std.testing.expect(std.mem.indexOf(u8, changed, third.slice()) == null);
         try std.testing.expect(std.mem.indexOf(u8, changed, fourth.slice()) == null);
 
-        try sendRequest(pairs[3][1], &request, line_test_instance, watch_all);
-        try intake.accept(pairs[3][0]);
+        try sendRequest(pairs[4][1], &request, line_test_instance, watch_all);
+        try intake.accept(pairs[4][0]);
         const late = intake.exchanges.items[intake.exchanges.items.len - 1];
         late.read() catch |err| late.fail(err);
         try passLines(&intake, 0);
-        const late_open = drainPeer(pairs[3][1], &sink);
+        const late_open = drainPeer(pairs[4][1], &sink);
         try std.testing.expect(std.mem.startsWith(u8, late_open, "HTTP/1.1 101"));
         try std.testing.expect(std.mem.indexOf(u8, late_open, "{\"type\":\"changed\"") == null);
 
@@ -1995,7 +1995,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     };
 
     try LineDispatchWait.run(&host, &execution_state, &intake);
-    for ([_]c_int{ pairs[0][1], pairs[3][1] }) |peer| {
+    for ([_]c_int{ pairs[0][1], pairs[4][1] }) |peer| {
         const settled = drainPeer(peer, &sink);
         try std.testing.expect(std.mem.indexOf(u8, settled, "{\"type\":\"changed\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, settled, second.slice()) == null);
@@ -2011,24 +2011,32 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     try passLines(&intake, 0);
     try std.testing.expectEqual(walks, intake.lines.captures);
 
-    _ = host.lifecycle.advance(.stopping);
-    try sendRequest(pairs[1][1], &request, line_test_instance, "");
+    try sendRequest(pairs[1][1], &request, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "");
     try intake.accept(pairs[1][0]);
+    const mismatch = intake.exchanges.items[intake.exchanges.items.len - 1];
+    mismatch.read() catch |err| mismatch.fail(err);
+    try finishReply(mismatch);
+    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[1][1], &sink), "HTTP/1.1 409"));
+    try std.testing.expectEqual(@as(usize, 2), intake.lines.count);
+
+    _ = host.lifecycle.advance(.stopping);
+    try sendRequest(pairs[2][1], &request, line_test_instance, "");
+    try intake.accept(pairs[2][0]);
     const stopping = intake.exchanges.items[intake.exchanges.items.len - 1];
     stopping.read() catch |err| stopping.fail(err);
     try finishReply(stopping);
-    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[1][1], &sink), "HTTP/1.1 503"));
+    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[2][1], &sink), "HTTP/1.1 503"));
     try passLines(&intake, 0);
     try std.testing.expect(std.mem.indexOf(u8, drainPeer(pairs[0][1], &sink), "{\"type\":\"failed\",\"code\":\"host_stopping\"}") != null);
     try std.testing.expectEqual(@as(usize, 0), intake.lines.count);
 
     host_parts.attachWithWake(&host, &lease, wake[1]);
-    try sendRequest(pairs[4][1], &request, line_test_instance, watch_all);
-    try intake.accept(pairs[4][0]);
+    try sendRequest(pairs[5][1], &request, line_test_instance, watch_all);
+    try intake.accept(pairs[5][0]);
     const watching_failure = intake.exchanges.items[intake.exchanges.items.len - 1];
     watching_failure.read() catch |err| watching_failure.fail(err);
     try passLines(&intake, 0);
-    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[4][1], &sink), "HTTP/1.1 101"));
+    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[5][1], &sink), "HTTP/1.1 101"));
     const pending = pending: {
         const deferral = storage.queue().deferOnThisThread();
         defer deferral.end();
@@ -2045,15 +2053,15 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&wake_poll, wake_poll.len, 0));
     try std.testing.expect(wake_poll[0].revents & std.posix.POLL.IN != 0);
     try passLines(&intake, 0);
-    const failed = drainPeer(pairs[4][1], &sink);
+    const failed = drainPeer(pairs[5][1], &sink);
     try std.testing.expect(std.mem.indexOf(u8, failed, "{\"type\":\"failed\",\"code\":\"store_failed\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, failed, pending.slice()) == null);
-    try sendRequest(pairs[2][1], &request, line_test_instance, "");
-    try intake.accept(pairs[2][0]);
+    try sendRequest(pairs[3][1], &request, line_test_instance, "");
+    try intake.accept(pairs[3][0]);
     const fenced = intake.exchanges.items[intake.exchanges.items.len - 1];
     fenced.read() catch |err| fenced.fail(err);
     try finishReply(fenced);
-    const refused = drainPeer(pairs[2][1], &sink);
+    const refused = drainPeer(pairs[3][1], &sink);
     try std.testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 500"));
     try std.testing.expect(std.mem.indexOf(u8, refused, "canonical_store_failure") != null);
 }
