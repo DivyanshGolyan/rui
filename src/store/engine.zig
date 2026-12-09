@@ -218,10 +218,10 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn decodeRow(e: *Engine, comptime Row: type, statement: ?Statement, row: *Row) Failure!void {
+    pub inline fn decodeRow(e: *Engine, comptime Row: type, statement: ?Statement, row: *Row, heads: ?*rsql.HeadsRead) Failure!void {
         return switch (e.*) {
-            .sqlite => Sqlite.decodeRow(Row, statement, row),
-            .mysql => |*s| s.decodeRow(Row, row),
+            .sqlite => Sqlite.decodeRow(Row, statement, row, heads),
+            .mysql => |*s| s.decodeRow(Row, row, heads),
         };
     }
 

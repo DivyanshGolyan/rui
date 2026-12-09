@@ -13,6 +13,7 @@ const readiness_rule = @import("../../readiness_rule.zig");
 const admission_rule = @import("../../admission_rule.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
+const session_head = @import("../../session_head.zig");
 
 pub const batch = 8;
 
@@ -142,6 +143,66 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
         } else null,
     };
 }
+
+/// The head `transition` must have folded for a Session, as its `session_facts` row derives it.
+pub fn headOf(row: *const SessionRow) session_head.Head {
+    const turn = sessionOf(row).turn orelse return .idle;
+    return .{ .turn = .{
+        .id = row.turn_id.?.get(),
+        .first_admission = row.first_admission_id.?.get(),
+        .input_cutoff = row.input_cutoff.?.get(),
+        .facts = turn,
+    } };
+}
+
+const stored_heads = rsql.Read(.{
+    .sql = "SELECT session_ref,head FROM session WHERE session_ref" ++ in_batch,
+    .Args = Named,
+    .Row = struct { session_ref: Ref, head: ?rsql.Blob(session_head.encoding.max_bytes) },
+    .cardinality = .each,
+});
+
+/// Test builds: up to a batch of Sessions' stored heads beside the heads their `session_facts` rows derive. A write
+/// Access checks every Session it touched before it commits, so every Store test holds the fold to the derive SQL.
+pub const HeadOracle = if (@import("builtin").is_test) struct {
+    ids: []const change_ring.Id = &.{},
+    derived: [batch]?session_head.Head = @splat(null),
+    stored: [batch]?session_head.Head = @splat(null),
+    encoded: [batch]bool = @splat(false),
+
+    pub fn queue(oracle: *HeadOracle, reader: anytype, sessions: []const change_ring.Id) void {
+        oracle.* = .{ .ids = sessions };
+        reader.readEach(session_facts, named(sessions), batch, oracle);
+        reader.readEach(stored_heads, named(sessions), batch, oracle);
+    }
+
+    pub fn visit(oracle: *HeadOracle, row: anytype) bool {
+        const at = for (oracle.ids, 0..) |*id, index| {
+            if (std.mem.eql(u8, id, row.session_ref.slice())) break index;
+        } else return true;
+        switch (@TypeOf(row.*)) {
+            SessionRow => oracle.derived[at] = headOf(row),
+            stored_heads.Row => if (row.head) |*bytes| {
+                oracle.encoded[at] = true;
+                oracle.stored[at] = session_head.encoding.decode(bytes.slice());
+            },
+            else => @compileError("the head oracle reads no " ++ @typeName(@TypeOf(row.*))),
+        }
+        return true;
+    }
+
+    /// Panics, naming both heads, when a Session's stored head differs from the one its rows derive. A Session the
+    /// Store has not derived a head for (a row a test wrote by hand) is skipped.
+    pub fn check(oracle: *const HeadOracle) void {
+        for (oracle.ids, 0..) |*id, at| {
+            if (!oracle.encoded[at]) continue;
+            const derived = oracle.derived[at] orelse continue;
+            if (oracle.stored[at]) |stored| if (std.meta.eql(stored, derived)) continue;
+            std.debug.print("session {x}: stored head {any}\nderived head {any}\n", .{ id, oracle.stored[at], derived });
+            @panic("a Session's stored head differs from the head its rows derive");
+        }
+    }
+} else struct {};
 
 /// The Session the ready set picked, from its `session_facts` row, for model admission: its connection, and its own
 /// facts with its open Turn's key and input range.

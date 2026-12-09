@@ -393,13 +393,19 @@ fn bindValue(statement: *c.sqlite3_stmt, index: c_int, comptime T: type, value: 
     }
 }
 
-pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row) error{CorruptStore}!void {
+pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row, heads: ?*rsql.HeadsRead) error{CorruptStore}!void {
     comptime var column: c_int = 0;
     const info = @typeInfo(Row).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
         decodeValue(Field, statement, column, &@field(row, name)) catch return error.CorruptStore;
+        if (Field == rsql.SessionHead) if (heads) |read| read.record(&@field(row, name).ref, headAt(statement, column + 3));
         column += if (Field == rsql.SessionHead) rsql.session_head_names.len else 1;
     }
+}
+
+fn headAt(statement: *c.sqlite3_stmt, column: c_int) ?session_head.Head {
+    if (c.sqlite3_column_type(statement, column) == c.SQLITE_NULL) return null;
+    return session_head.encoding.decode(columnBytes(statement, column));
 }
 
 fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out: *T) !void {
@@ -410,7 +416,6 @@ fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out:
             .ref = ref[0..@sizeOf(@FieldType(rsql.SessionHead, "ref"))].*,
             .workspace_key = .of(try readPositive(statement, column + 1)),
             .next_position = .of(try readPositive(statement, column + 2)),
-            .state = if (c.sqlite3_column_type(statement, column + 3) == c.SQLITE_NULL) null else session_head.encoding.decode(columnBytes(statement, column + 3)),
         };
         return;
     }

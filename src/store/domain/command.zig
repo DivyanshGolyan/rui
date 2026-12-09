@@ -1631,14 +1631,28 @@ fn CancelArgs(comptime n: usize) type {
 
 const CancelChunk = struct {
     action_ids: [cancel_chunk]u64 = undefined,
-    /// Each cancelled call's Operation, null when its result was already published in the background.
-    unanswered: [cancel_chunk]?u64 = undefined,
+    answered: Answered = .{},
     len: usize = 0,
     next: u64 = 0,
 
+    /// The chunk's calls whose results were not yet published in the background, which cancelling answers: how
+    /// many, when all came from one Operation, else `mixed`.
+    const Answered = struct {
+        operation: u64 = 0,
+        count: u8 = 0,
+        mixed: bool = false,
+
+        fn add(answered: *Answered, operation: u64) void {
+            if (answered.count != 0 and answered.operation != operation) answered.mixed = true;
+            answered.operation = operation;
+            answered.count += 1;
+        }
+    };
+
     pub fn visit(chunk: *CancelChunk, row: *const cancellable_actions.Row) bool {
+        if (chunk.len == 0) chunk.answered = .{};
         chunk.action_ids[chunk.len] = row.action_id.get();
-        chunk.unanswered[chunk.len] = if (row.background) null else row.parent_operation_id.get();
+        if (!row.background) chunk.answered.add(row.parent_operation_id.get());
         chunk.len += 1;
         chunk.next = row.action_id.get() + 1;
         return chunk.len < cancel_chunk;
@@ -1814,7 +1828,8 @@ pub const StopSession = struct {
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
                     const positions = try r.positions(t.target.?.session);
-                    for (chunk.unanswered[0..n]) |operation| if (operation) |answered| positions.event(.{ .call_answered = .{ .operation = answered } });
+                    const answered = chunk.answered;
+                    if (answered.mixed) positions.forget() else if (answered.count != 0) positions.event(.{ .call_answered = .{ .operation = answered.operation, .count = answered.count } });
                 },
                 else => unreachable,
             }

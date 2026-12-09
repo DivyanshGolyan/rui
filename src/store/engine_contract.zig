@@ -1580,7 +1580,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     try mysql.bind(Head, &.{ .session_ref = session.slice() }, 0);
     try mysql.startPass();
     try std.testing.expect(try mysql.nextRow());
-    try mysql.decodeRow(Head.Row, &head);
+    try mysql.decodeRow(Head.Row, &head, null);
     try std.testing.expect(!try mysql.nextRow());
     mysql.endStatement();
     try mysql.finishPass();

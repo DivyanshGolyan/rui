@@ -611,7 +611,7 @@ const insert_session = rsql.Write(.{
         creator: ?Bounded(session_id.bytes),
         lane: ?Bounded(session_id.bytes),
         app_tool_set_id: ?u64,
-        head: []const u8,
+        head: rsql.Bytes,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -643,7 +643,7 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .creator = if (creator) |reference| Bounded(session_id.bytes).from(reference) catch unreachable else null,
         .lane = lane,
         .app_tool_set_id = next.app_tool_set_id,
-        .head = &session_head.encoding.idle_bytes,
+        .head = .{ .bytes = &session_head.encoding.idle_bytes },
     });
 }
 
@@ -1482,7 +1482,6 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
         .ref = reads.reference,
         .workspace_key = if (reads.creation.workspace_key) |key| key else .of(created_seq),
         .next_position = .of(1),
-        .state = .idle,
     };
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;

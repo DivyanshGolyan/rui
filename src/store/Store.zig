@@ -144,6 +144,10 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
     }
 
+    pub fn headsRead(self: *Store) *rsql.HeadsRead {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).heads_read;
+    }
+
     pub fn testingAccessPasses(self: *const Store) *u64 {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).testing_access_passes;
     }
@@ -2736,6 +2740,7 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
+    heads_read: rsql.HeadsRead,
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
@@ -2794,6 +2799,7 @@ fn createRing() error{OutOfMemory}!*change_ring.Ring {
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
+    owned.heads_read = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     const ring: *change_ring.Ring = &owned.ring;
     const info = @typeInfo(change_ring.Ring).@"struct";
@@ -3469,7 +3475,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         defer self.engine.endStatement(statement);
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
-        try self.engine.decodeRow(Ceiling.Row, statement, &row);
+        try self.engine.decodeRow(Ceiling.Row, statement, &row, null);
         self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling) + 1);
     };
     try self.engine.finishPass();

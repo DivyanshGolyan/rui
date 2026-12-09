@@ -277,8 +277,37 @@ pub const SessionHead = struct {
     ref: change_ring.Id,
     workspace_key: Positive,
     next_position: Positive,
-    /// The Session's head as its row stores it; null when the Store has not derived it.
-    state: ?session_head.Head = null,
+};
+
+/// The heads a write Access's reads found, by Session. A SessionHead names its Session's row; the head stored on that
+/// row lands here as the row is decoded, and `Access.positions` takes the head it folds from here. Holds the first
+/// `capacity` Sessions an Access reads.
+pub const HeadsRead = struct {
+    pub const capacity = 16;
+
+    refs: [capacity]change_ring.Id = undefined,
+    /// Null for a row the Store has not derived a head for.
+    states: [capacity]?session_head.Head = undefined,
+    count: u8 = 0,
+
+    pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, state: ?session_head.Head) void {
+        for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
+            place.* = state;
+            return;
+        };
+        if (heads.count == capacity) return;
+        heads.refs[heads.count] = ref.*;
+        heads.states[heads.count] = state;
+        heads.count += 1;
+    }
+
+    /// The head read for `ref`: null when no read of this Access found the Session's row.
+    pub fn find(heads: *const HeadsRead, ref: *const change_ring.Id) ?Found {
+        for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, state| if (std.mem.eql(u8, kept, ref)) return .{ .state = state };
+        return null;
+    }
+
+    pub const Found = struct { state: ?session_head.Head };
 };
 
 pub const Cardinality = union(enum) {

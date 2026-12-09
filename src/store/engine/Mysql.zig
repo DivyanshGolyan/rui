@@ -540,11 +540,11 @@ pub fn nextRow(self: *Mysql) Failure!bool {
         else => return error.CorruptStore,
     };
 }
-pub fn decodeRow(self: *Mysql, comptime Row: type, row: *Row) Failure!void {
+pub fn decodeRow(self: *Mysql, comptime Row: type, row: *Row, heads: ?*rsql.HeadsRead) Failure!void {
     var columns: row_decoder.Columns(Row) = undefined;
     if (self.state.column_count != columns.kinds.len) return error.CorruptStore;
     @memcpy(&columns.kinds, self.state.kinds[0..columns.kinds.len]);
-    row_decoder.decodeRow(Row, &columns, self, row) catch |err| switch (err) {
+    row_decoder.decodeRowSeeing(Row, &columns, self, row, heads) catch |err| switch (err) {
         error.StoreConnectionLost => return error.StoreConnectionLost,
         else => return error.CorruptStore,
     };

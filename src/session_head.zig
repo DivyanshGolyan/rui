@@ -40,8 +40,8 @@ pub const Event = union(enum) {
     call_recorded: struct { operation: u64, rejected: bool },
     /// A recorded call was bound to its Action.
     call_bound: struct { operation: u64 },
-    /// A bound call's Action was answered: accepted or moved to the background, for the first time.
-    call_answered: struct { operation: u64 },
+    /// `count` bound calls' Actions were answered: accepted or moved to the background, for the first time.
+    call_answered: struct { operation: u64, count: u64 = 1 },
     /// The open Turn `turn` recorded that it continues without input, when its current Operation does.
     continuation_recorded: struct { turn: u64 },
     /// A stop selected Turn `turn`.
@@ -104,7 +104,7 @@ pub fn transition(head: Head, event: Event) Head {
             current.unbound -|= 1;
         },
         .call_answered => |answered| if (currentOf(&next, answered.operation)) |current| {
-            current.unanswered -|= 1;
+            current.unanswered -|= answered.count;
         },
         .continuation_recorded => |recorded| if (next.turn) |*turn| if (turn.id == recorded.turn) {
             if (turn.facts.current) |current| {
@@ -290,6 +290,9 @@ test "proposed calls count until each is rejected, or bound and answered" {
         .{ .event = .{ .call_recorded = .{ .operation = 40, .rejected = false } }, .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 1 },
         .{ .event = .{ .call_bound = .{ .operation = 40 } }, .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 0 },
         .{ .event = .{ .call_answered = .{ .operation = 40 } }, .proposals = 2, .calls = 2, .unanswered = 0, .unbound = 0 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 3, .calls = 2, .unanswered = 1, .unbound = 1 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 4, .calls = 2, .unanswered = 2, .unbound = 2 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .count = 2 } }, .proposals = 4, .calls = 2, .unanswered = 0, .unbound = 2 },
     };
     var head = openHead();
     for (steps) |step| {
