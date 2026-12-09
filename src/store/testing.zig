@@ -604,9 +604,8 @@ fn rederiveHeads(storage: *Store) !void {
         try store_core.deriveHeadsForTesting(storage, ids[0..rows.len], heads[0..rows.len]);
         for (ids[0..rows.len], heads[0..rows.len]) |*id, head| {
             const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
-            const hex = std.fmt.bytesToHex(bytes.buffer, .lower);
-            const sql = "UPDATE session SET head=unhex(?1) WHERE session_ref=?2";
-            const args = .{ hex[0 .. 2 * bytes.len], @as([]const u8, id) };
+            const sql = "UPDATE session SET head=?1 WHERE session_ref=?2";
+            const args = .{ Blob{ .bytes = bytes.slice() }, @as([]const u8, id) };
             if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
         }
     }
