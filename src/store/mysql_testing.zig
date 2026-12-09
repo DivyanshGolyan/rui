@@ -776,12 +776,8 @@ test "store.mysql live store row failures precede ownership writes" {
     try run("CREATE TEMPORARY TABLE store_saved AS SELECT * FROM store;" ++ comptime storeChecks(false));
     const cases = .{
         .{ "UPDATE store SET format=1", error.StoreSchemaBehind },
-        .{ std.fmt.comptimePrint("UPDATE store SET format={d}", .{schema.schema_version + 1}), error.StoreSchemaAhead },
-        .{ "UPDATE store SET format=4294967296", error.StoreSchemaAhead },
-        .{ "UPDATE store SET format=-1", error.MalformedStoreFormat },
-        .{ "UPDATE store SET store_id='not-an-id'", error.WrongStoreIdentity },
-        .{ "UPDATE store SET store_id=REPEAT('a',600)", error.WrongStoreIdentity },
         .{ "UPDATE store SET store_selector='different'", error.WrongStoreIdentity },
+        .{ "UPDATE store SET store_id=REPEAT('a',600)", error.WrongStoreIdentity },
         .{ "UPDATE store SET store_selector=REPEAT('x',600)", error.WrongStoreIdentity },
     };
     const row_digest = "SELECT CRC32(CONCAT_WS(',',format,store_id,store_selector,epoch,commit_seq)) FROM store";

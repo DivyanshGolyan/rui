@@ -4,7 +4,7 @@ const ChildObservation = extern struct { kind: c_int, value: c_int };
 extern fn rui_bash_observe(pid: c_int, observation: *ChildObservation) c_int;
 pub const Cancel = *const std.atomic.Value(bool);
 pub const Deadline = std.Io.Clock.Timestamp;
-const max_helper_output = 64 * 1024;
+const rules = @import("helper_capture.zig");
 pub const Options = struct { cwd: std.process.Child.Cwd = .inherit, discard_stderr: bool = false };
 
 pub fn helper(io: std.Io, env: *const std.process.Environ.Map, argv: []const []const u8, output: []u8, deadline: Deadline, cancel: Cancel, options: Options) !usize {
@@ -18,8 +18,7 @@ pub const RealHelperClock = struct {
 };
 
 fn checkHelper(io: std.Io, deadline: Deadline, cancel: Cancel, clock: anytype) !void {
-    if (cancel.load(.acquire)) return error.Cancelled;
-    if (clock.now(io, deadline.clock).nanoseconds >= deadline.raw.nanoseconds) return error.Timeout;
+    try rules.stop(cancel.load(.acquire), clock.now(io, deadline.clock).nanoseconds, deadline.raw.nanoseconds);
 }
 
 pub fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []const []const u8, output: []u8, deadline: Deadline, cancel: Cancel, clock: anytype, options: Options) !usize {
@@ -45,8 +44,7 @@ pub fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []
     var buffers: [2][4096]u8 = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&buffers));
     var closed = [2]bool{ false, options.discard_stderr };
-    var used: usize = 0;
-    var stderr_size: usize = 0;
+    var tally: rules.Tally = .{ .output = output };
     while (!closed[0] or !closed[1]) {
         try checkHelper(io, deadline, cancel, clock);
         var progressed = false;
@@ -64,15 +62,7 @@ pub fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []
                 continue;
             }
             progressed = true;
-            const count: usize = @intCast(n);
-            if (i == 0) {
-                if (count > output.len - used) return error.HelperOutputTooLong;
-                @memcpy(output[used..][0..count], buffers[i][0..count]);
-                used += count;
-            } else {
-                if (count > max_helper_output - stderr_size) return error.HelperOutputTooLong;
-                stderr_size += count;
-            }
+            try tally.take(@fromBackingInt(@intCast(i)), buffers[i][0..@intCast(n)]);
         }
         if (!progressed) try std.Io.sleep(io, .fromMilliseconds(5), .awake);
     }
@@ -101,5 +91,5 @@ pub fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []
         }
         try std.Io.sleep(io, .fromMilliseconds(5), .awake);
     }
-    return used;
+    return tally.used;
 }

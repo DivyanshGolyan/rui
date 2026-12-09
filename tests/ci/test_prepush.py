@@ -256,6 +256,29 @@ class PrepushTest(unittest.TestCase):
         policy = (Path(__file__).resolve().parents[2] / ".github/actions/policy/checks.sh").read_text()
         self.assertIn(" python3 -B tests/ci/deep_modules_allowance.py\n", policy)
 
+    def test_comment_lint_runs_for_its_inputs(self):
+        comments_command = [sys.executable, "-B", "tests/ci/comments.py", "--base", "BASE"]
+        for path in ("tests/ci/comments.allow", "tests/ci/comment_lex.py", "tests/ci/comment_rule.py"):
+            with self.subTest(path=path):
+                self.file(path)
+                commands = dict(prepush.checks([path], AVAILABLE, "BASE", "quick"))
+                self.assertEqual(commands["comments"], comments_command)
+        with self.subTest(path="src/store.zig"):
+            self.file("src/store.zig")
+            commands = dict(prepush.checks(["src/store.zig"], AVAILABLE, "BASE", "quick"))
+            self.assertEqual(commands["comments"], comments_command + ["src/store.zig"])
+        with self.subTest(path="src/store.zig with a lint input"):
+            self.file("src/store.zig")
+            self.file("tests/ci/comment_lex.py")
+            commands = dict(prepush.checks(["src/store.zig", "tests/ci/comment_lex.py"], AVAILABLE, "BASE", "quick"))
+            self.assertEqual(commands["comments"], comments_command)
+        with self.subTest(path="deleted in-scope file"):
+            commands = dict(prepush.checks(["src/gone.zig"], AVAILABLE, "BASE", "quick"))
+            self.assertEqual(commands["comments"], comments_command + ["src/gone.zig"])
+        self.assertNotIn("comments", self.commands(["docs/example.md"]))
+        policy = (Path(__file__).resolve().parents[2] / ".github/actions/policy/checks.sh").read_text()
+        self.assertIn(" python3 -B tests/ci/comments.py\n", policy)
+
     def test_sleep_policy_selects_the_moved_owner(self):
         for path in ("src/store/creator_tests.zig", "tests/integration/host_process.py"):
             with self.subTest(path=path):

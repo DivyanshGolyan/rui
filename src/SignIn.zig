@@ -481,13 +481,19 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
     if (!self.layout.drawn.shown().current(self.state)) return;
     var next = self.state;
     const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
-    if (effect == .cancel and self.task.thread != null and self.handoff.publishing()) {
+    const plan: core.Activation = .of(effect, .{
+        .leaves = self.state.current(),
+        .reaches = next.current(),
+        .worker = self.task.thread != null,
+        .publishing = self.handoff.publishing(),
+        .form = self.form != null,
+    });
+    if (plan.refuse_cancel) {
         self.issue = "Finishing publication. Its saved result cannot be cancelled.";
         ctx.redraw = true;
         return;
     }
-    const needs_form = next.current() == .api and self.form == null;
-    if (effect == .start or needs_form) {
+    if (plan.stage_receipt) {
         self.stageReceipt(null) catch {
             self.issue = "Previous sign-in details could not be retained. Exit Rui to report them before retrying.";
             ctx.redraw = true;
@@ -500,10 +506,9 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
             return;
         }
     }
-    const previous = self.state.current();
     self.state = next;
-    if (previous == .api and self.state.current() != .api and effect != .start) if (self.form) |mapped| mapped.value.wipeKey();
-    if (needs_form) {
+    if (plan.wipe_key) if (self.form) |mapped| mapped.value.wipeKey();
+    if (plan.open_form) {
         _ = self.ensureFormWithFault(form_fault) catch |err| {
             self.attempt = .key;
             self.run.frozen = null;
