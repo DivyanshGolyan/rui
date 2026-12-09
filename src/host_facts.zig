@@ -163,8 +163,8 @@ pub const HostFacts = struct {
         return self.observation.held();
     }
 
-    pub fn startChanged(self: HostFacts, before: HostFacts) bool {
-        return !std.meta.eql(self.launch, before.launch);
+    pub fn seen(self: HostFacts, revision: u64, upgrading: bool, starting: bool) Changed {
+        return .{ .revision = revision, .shown = self.shown(upgrading, starting), .launch = self.launch };
     }
 
     pub fn failedStart(self: *const HostFacts) ?*const Launch {
@@ -181,6 +181,16 @@ pub const HostFacts = struct {
     pub fn startable(self: HostFacts, holds_host: bool, starting: bool) ?Launch.Next {
         if (holds_host or starting or self.observation != .stopped) return null;
         return self.launchNext();
+    }
+};
+
+pub const Changed = struct {
+    revision: u64,
+    shown: HostFacts.Shown,
+    launch: ?Launch,
+
+    pub fn of(before: Changed, after: Changed) bool {
+        return after.revision != before.revision or after.shown != before.shown or !std.meta.eql(after.launch, before.launch);
     }
 };
 
@@ -258,6 +268,24 @@ test "Host facts offer Restore only for a settings refusal with an applied docum
     try std.testing.expect(!handover.restore());
 }
 
+test "a tick redraws when the overview's revision, the Host line or the Host's start changed" {
+    const base: Changed = .{ .revision = 3, .shown = .ready, .launch = null };
+    const Case = struct { name: []const u8, after: Changed, changed: bool };
+    const cases = [_]Case{
+        .{ .name = "nothing changed", .after = base, .changed = false },
+        .{ .name = "the revision moved", .after = .{ .revision = 4, .shown = .ready, .launch = null }, .changed = true },
+        .{ .name = "the Host line changed", .after = .{ .revision = 3, .shown = .starting, .launch = null }, .changed = true },
+        .{ .name = "a start failed", .after = .{ .revision = 3, .shown = .ready, .launch = retryable }, .changed = true },
+        .{ .name = "a failed start became ready", .after = .{ .revision = 3, .shown = .ready, .launch = .ready }, .changed = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        try std.testing.expectEqual(case.changed, Changed.of(base, case.after));
+    }
+    try std.testing.expect(Changed.of(.{ .revision = 3, .shown = .ready, .launch = retryable }, .{ .revision = 3, .shown = .ready, .launch = final }));
+    try std.testing.expect(!Changed.of(.{ .revision = 3, .shown = .ready, .launch = retryable }, .{ .revision = 3, .shown = .ready, .launch = retryable }));
+}
+
 test "the Host line shows paused through an upgrade, then starting, then what the last read saw" {
     const Case = struct { observation: Observation, shown: HostFacts.Shown, held: bool };
     const cases = [_]Case{
@@ -277,9 +305,9 @@ test "the Host line shows paused through an upgrade, then starting, then what th
         try std.testing.expectEqual(case.held, facts.held());
         var read = facts;
         read.apply(.{ .read = case.observation });
-        try std.testing.expect(!read.startChanged(facts));
+        try std.testing.expect(!Changed.of(facts.seen(1, false, false), read.seen(1, false, false)));
         read.apply(.{ .worker_failed = error.SystemResources });
-        try std.testing.expect(read.startChanged(facts) and read.failedStart() != null);
+        try std.testing.expect(Changed.of(facts.seen(1, false, false), read.seen(1, false, false)) and read.failedStart() != null);
         try std.testing.expectEqual(if (case.observation == .ready) case.observation.ready.facts.instance else null, case.observation.instance());
     }
 }

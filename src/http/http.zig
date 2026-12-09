@@ -11,6 +11,7 @@ const url_value = @import("url");
 
 pub const testing = if (@import("builtin").is_test) struct {
     pub const Peer = @import("testing/Peer.zig");
+    pub const refusedPort = @import("testing/refused.zig").refusedPort;
 } else struct {};
 
 pub const test_access = if (@import("builtin").is_test) struct {
