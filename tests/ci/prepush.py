@@ -41,11 +41,12 @@ from select_tests import FIXTURES
 
 import build_artifact
 import build_files
+import comment_rule
 from caller_errors import inventory_path
 import fixture_user
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
-from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, changed_paths, matches, select, tree_graph
+from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, changed_paths, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import live_engines
@@ -465,6 +466,11 @@ def checks(paths, available, base, mode="default", mysql=False):
         yield "client locality", [sys.executable, "-B", "tests/ci/client_locality.py"]
     if any(matches(path, DEEP_MODULES_ALLOWANCE_INPUTS) for path in paths):
         yield "deep-modules allowance", [sys.executable, "-B", "tests/ci/deep_modules_allowance.py"]
+    if any(matches(path, COMMENT_LINT_INPUTS) for path in paths):
+        yield "comments", [sys.executable, "-B", "tests/ci/comments.py", "--base", base]
+    elif any(comment_rule.in_scope(path) for path in paths):
+        yield "comments", [sys.executable, "-B", "tests/ci/comments.py", "--base", base,
+                           *[path for path in paths if comment_rule.in_scope(path)]]
     if any(source in paths for source in SCHEMA_SOURCES):
         yield "schema rules", [sys.executable, "-B", "tests/ci/schema_rules.py", "check"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}
