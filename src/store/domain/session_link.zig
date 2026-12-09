@@ -30,10 +30,8 @@ const link_absent = blk: {
 
 test "link_absent references are exactly the session link columns" {
     const want = [_][]const u8{
-        "session_forward(target_ref)->session",
-        "session_forward(child_ref)->session",
-        "session_stop_owed(child_ref)->session",
-        "session_stop_owed(cause_ref)->session",
+        "session_link(target_ref)->session",
+        "session_link(child_ref)->session",
     };
     try std.testing.expectEqual(want.len, link_absent.len);
     for (want) |name| {

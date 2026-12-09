@@ -338,7 +338,7 @@ pub fn bindArgs(statement: *c.sqlite3_stmt, comptime S: type, args: *const S.Arg
     inline for (info.field_names, info.field_types, 1..) |name, Field, index| {
         try bindValue(statement, index, Field, @field(args, name));
     }
-    if (S.uses_now) try bindI64(statement, info.field_names.len + 1, now);
+    if (if (@hasDecl(S, "sqlite_uses_now")) S.sqlite_uses_now else S.uses_now) try bindI64(statement, info.field_names.len + 1, now);
 }
 
 pub fn borrows(comptime T: type) bool {

@@ -11,7 +11,7 @@ pub const Outcome = enum {
 pub fn outcome(comptime table: []const u8, comptime key: schema.ForeignKey) Outcome {
     if (std.mem.eql(u8, key.references, "content")) return .content_unavailable;
     if (std.mem.eql(u8, key.references, "session")) {
-        const links = std.mem.eql(u8, table, "session_forward") or std.mem.eql(u8, table, "session_stop_owed");
+        const links = std.mem.eql(u8, table, "session_link");
         return if (links) .link_absent else .session_not_found;
     }
     return .undecided;
@@ -77,10 +77,8 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "turn(session_ref)->session", .session_not_found },
     .{ "turn(first_admission_id)->admission", .undecided },
     .{ "turn(outcome_content_id)->content", .content_unavailable },
-    .{ "session_stop_owed(child_ref)->session", .link_absent },
-    .{ "session_stop_owed(cause_ref)->session", .link_absent },
-    .{ "session_forward(target_ref)->session", .link_absent },
-    .{ "session_forward(child_ref)->session", .link_absent },
+    .{ "session_link(target_ref)->session", .link_absent },
+    .{ "session_link(child_ref)->session", .link_absent },
     .{ "model_call(tool_set_id)->tool_set", .undecided },
     .{ "model_call(turn_id)->turn", .undecided },
     .{ "model_call(resolution_content_id)->content", .content_unavailable },
