@@ -324,6 +324,6 @@ test "a departure that failed on the terminal's size or Rui's bounded display te
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         const left: Exit = .{ .end = .detached, .action = null, .failure = case.failure, .recovery_before_notice = false, .failure_notice = false, .has_guidance = false };
-        if (case.want) |want| try std.testing.expectEqualStrings(want, left.advice().?) else try std.testing.expectEqual(@as(?[]const u8, null), left.advice());
+        try std.testing.expectEqualDeep(case.want, left.advice());
     }
 }

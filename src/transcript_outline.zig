@@ -93,7 +93,7 @@ test "an outline head names the entry, then its origin, reasoning part or hosted
             continue;
         };
         const note = (try writeHead(&out, &item)).done;
-        if (want) |words| try std.testing.expectEqualStrings(words, note.?.slice()) else try std.testing.expectEqual(@as(?Note, null), note);
+        try std.testing.expectEqualDeep(want, if (note) |words| words.slice() else null);
         try std.testing.expectEqualStrings(case.text, out.buffered());
     }
     for ([_]facts.Item.Kind{ .call, .tool_result }) |kind| {
@@ -129,7 +129,7 @@ test "a tool's outline shows its name's whole characters, marks a cut name, says
         const tool: Tool = .{ .name = case.name, .presentation = testPresentation(case.line) };
         const note = try writeTool(&out, &tool);
         try std.testing.expectEqualStrings(case.text, out.buffered());
-        if (case.note) |want| try std.testing.expectEqualStrings(want, note.?.slice()) else try std.testing.expectEqual(@as(?Note, null), note);
+        try std.testing.expectEqualDeep(case.note, if (note) |words| words.slice() else null);
     }
 }
 
