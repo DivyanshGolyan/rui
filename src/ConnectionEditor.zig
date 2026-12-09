@@ -11,15 +11,16 @@ const Bounded = @import("bounded.zig").Bounded;
 const endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
 const Failure = @import("start_report.zig").Failure;
 const form_core = @import("connection_form.zig");
+const Request = @import("connection_edit_job.zig").Request;
 const Self = @This();
 
 pub const Backend = struct {
     context: *anyopaque,
-    submit: *const fn (*anyopaque, connection.Name, host.ConnectionChange) anyerror!void,
+    submit: *const fn (*anyopaque, *Request) anyerror!void,
     cancel: *const fn (*anyopaque) void,
     free: *const fn (*anyopaque, connection.Name) bool,
     check: ?struct {
-        submit: *const fn (*anyopaque, connection.Name, host.ConnectionChange) anyerror!void,
+        submit: *const fn (*anyopaque, *Request) anyerror!void,
         cancel: *const fn (*anyopaque) void,
     } = null,
 };
@@ -31,6 +32,7 @@ const Authentication = form_core.Authentication;
 const RequestFormat = form_core.RequestFormat;
 
 form: form_core.State,
+gpa: std.mem.Allocator,
 backend: Backend,
 look: Look,
 panel: Panel = .{},
@@ -49,7 +51,7 @@ failure: ?Failure = null,
 pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend, look: Look) !*Self {
     const self = try gpa.create(Self);
     errdefer self.destroy(gpa);
-    self.* = .{ .form = .opened(screen), .backend = backend, .look = look };
+    self.* = .{ .form = .opened(screen), .gpa = gpa, .backend = backend, .look = look };
     self.label = .initLocked(&self.label_bank, .pastes_only);
     self.url = .initLocked(&self.url_bank, .pastes_only);
     self.wipeSource();
@@ -282,14 +284,18 @@ fn perform(self: *Self, action: Action) !void {
     switch (action) {
         .check => {
             const start_check = self.backend.check orelse return;
-            start_check.submit(self.backend.context, name, change) catch {
+            const request = try Request.capture(self.gpa, name, change);
+            start_check.submit(self.backend.context, request) catch {
+                request.destroy(self.gpa);
                 self.updateCheck(.failed_to_submit);
                 return;
             };
             self.updateCheck(.submitted);
         },
         .save => {
-            try self.backend.submit(self.backend.context, name, change);
+            const request = try Request.capture(self.gpa, name, change);
+            errdefer request.destroy(self.gpa);
+            try self.backend.submit(self.backend.context, request);
             self.form.submitted = true;
             self.wipeSource();
         },
@@ -506,11 +512,12 @@ const TestBackend = struct {
     cancelled: usize = 0,
     checks: usize = 0,
     cancelled_checks: usize = 0,
+    refuse: bool = false,
 
-    fn checkDraft(raw: *anyopaque, name: connection.Name, change: host.ConnectionChange) !void {
+    fn checkDraft(raw: *anyopaque, request: *Request) !void {
         const self: *TestBackend = @ptrCast(@alignCast(raw));
-        try std.testing.expectEqualStrings(self.want_name, name.slice());
-        try std.testing.expectEqualDeep(self.want, change);
+        try self.expect(request);
+        request.destroy(std.testing.allocator);
         self.checks += 1;
     }
 
@@ -519,11 +526,17 @@ const TestBackend = struct {
         self.cancelled_checks += 1;
     }
 
-    fn submit(raw: *anyopaque, name: connection.Name, change: host.ConnectionChange) !void {
+    fn submit(raw: *anyopaque, request: *Request) !void {
         const self: *TestBackend = @ptrCast(@alignCast(raw));
-        try std.testing.expectEqualStrings(self.want_name, name.slice());
-        try std.testing.expectEqualDeep(self.want, change);
+        try self.expect(request);
+        if (self.refuse) return error.ConnectionSettingsBusy;
+        request.destroy(std.testing.allocator);
         self.submitted += 1;
+    }
+
+    fn expect(self: *const TestBackend, request: *const Request) !void {
+        try std.testing.expectEqualStrings(self.want_name, request.name.slice());
+        try std.testing.expectEqualDeep(self.want, request.change.?);
     }
 
     fn cancel(raw: *anyopaque) void {
@@ -542,7 +555,7 @@ fn testTarget() !form_core.Target {
     return .{ .name = connection.Name.parse("edge-1").?, .label = try .from("Gateway"), .revision = @splat(42) };
 }
 
-test "Connection editor adds each Host credential mode from a visible form" {
+test "Connection editor adds each Host credential mode from a visible form, and keeps the typed credential when the save is refused" {
     const cases: []const struct { name: []const u8, input: []const u8, credential: host.CredentialEdit } = &.{
         .{ .name = "No credentials", .input = "", .credential = .keyless },
         .{ .name = "API key", .input = "example-secret-key\n", .credential = .{ .pasted_key = "example-secret-key" } },
@@ -573,6 +586,12 @@ test "Connection editor adds each Host credential mode from a visible form" {
                 try std.testing.expectEqualStrings("*", surface.readCell(Panel.value_column, row).char.grapheme);
             }
         }
+        fixture.refuse = true;
+        try std.testing.expectError(error.ConnectionSettingsBusy, drive.row("Save connection"));
+        try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+        try std.testing.expect(!drive.editor.form.submitted);
+        try std.testing.expectEqualStrings(case.input, drive.editor.source.text());
+        fixture.refuse = false;
         try drive.row("Save connection");
         try drive.key(vaxis.Key.enter);
         try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
