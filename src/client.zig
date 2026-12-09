@@ -1815,24 +1815,83 @@ test "SQLite Host lock evidence preserves free held and failed probes" {
 fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
     var body: protocol.RequestBuffer = .{};
     const unknown = paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice());
-    body.appendShape(protocol.host_info_request, .{if (unknown) "" else paths.store_identity.slice()}) catch unreachable;
+    const store: ?[]const u8 = if (unknown) null else paths.store_identity.slice();
+    body.appendShape(protocol.host_info_request, .{store orelse ""}) catch unreachable;
     var reply_buffer: ReplyBuffer = .{};
     const until = hostObservationDeadline(io, deadline);
-    const reply = sendSource(.{ .io = io }, paths, "/v1/host-info", .{}, body.len, null, body.slice(), null, null, &reply_buffer, until).get() catch |err| return switch (err) {
+    const reply = sendSource(.{ .io = io }, paths, "/v1/host-info", .{}, body.len, null, body.slice(), null, null, &reply_buffer, until).get() catch |err| return hostInfoFailure(err);
+    return hostInfoStatus(reply.status, reply.body, store);
+}
+
+/// The Host status a failed host-info exchange stands for.
+fn hostInfoFailure(err: anyerror) protocol_reply.HostStatus {
+    return switch (err) {
         error.AccessDenied, error.PermissionDenied => .access_failure,
         error.WrongWireVersion, error.InvalidResponse, error.ResponseHeaderTooLarge, error.ResponseTooLarge, error.InvalidCharacter, error.Overflow => .incompatible,
         else => .owned_unavailable,
     };
-    if (reply.status == 503) return if (protocol_reply.validHostUnavailable(reply.body)) .owned_unavailable else .incompatible;
-    if (reply.status != 200) return .incompatible;
-    if (paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice())) {
+}
+
+/// The Host status a host-info reply stands for. `store` is the Store the client asked about; null asks the
+/// Host to name its own (a MySQL Store the client has not identified yet), and then the reply must carry a valid one.
+fn hostInfoStatus(status: u16, body: []const u8, store: ?[]const u8) protocol_reply.HostStatus {
+    if (status == 503) return if (protocol_reply.validHostUnavailable(body)) .owned_unavailable else .incompatible;
+    if (status != 200) return .incompatible;
+    const expected = store orelse learned: {
         var memory: [protocol.max_host_info_response_bytes * 2]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&memory);
-        const hint = std.json.parseFromSliceLeaky(struct { store: []const u8 }, fixed.allocator(), reply.body, .{ .ignore_unknown_fields = true }) catch return .incompatible;
+        const hint = std.json.parseFromSliceLeaky(struct { store: []const u8 }, fixed.allocator(), body, .{ .ignore_unknown_fields = true }) catch return .incompatible;
         if (!@import("store_id.zig").valid(hint.store)) return .incompatible;
-        return protocol_reply.parseHostInfo(reply.body, hint.store) catch .incompatible;
-    }
-    return protocol_reply.parseHostInfo(reply.body, paths.store_identity.slice()) catch .incompatible;
+        break :learned hint.store;
+    };
+    return protocol_reply.parseHostInfo(body, expected) catch .incompatible;
+}
+
+test "a failed host-info exchange reads as an access failure, an incompatible Host, or an owned but unavailable one" {
+    const Row = struct { err: anyerror, want: std.meta.Tag(protocol_reply.HostStatus) };
+    for ([_]Row{
+        .{ .err = error.AccessDenied, .want = .access_failure },
+        .{ .err = error.PermissionDenied, .want = .access_failure },
+        .{ .err = error.WrongWireVersion, .want = .incompatible },
+        .{ .err = error.InvalidResponse, .want = .incompatible },
+        .{ .err = error.ResponseHeaderTooLarge, .want = .incompatible },
+        .{ .err = error.ResponseTooLarge, .want = .incompatible },
+        .{ .err = error.InvalidCharacter, .want = .incompatible },
+        .{ .err = error.Overflow, .want = .incompatible },
+        .{ .err = error.ConnectionRefused, .want = .owned_unavailable },
+        .{ .err = error.FileNotFound, .want = .owned_unavailable },
+        .{ .err = error.Timeout, .want = .owned_unavailable },
+    }) |row| try std.testing.expectEqual(row.want, std.meta.activeTag(hostInfoFailure(row.err)));
+}
+
+test "a host-info reply is ready only on 200 for the Store asked about, or for a valid Store the Host names" {
+    const host_reply = @import("host_reply.zig");
+    const named = "0123456789abcdef0123456789abcdef";
+    const other = "fedcba9876543210fedcba9876543210";
+    var info: host_reply.HostInfo = .{ .store = named, .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };
+    var ready: protocol.ResponseBuffer = .{};
+    try ready.render(host_reply.renderHostInfo, .{info});
+    info.store = "not-a-store-id";
+    var unnamed: protocol.ResponseBuffer = .{};
+    try unnamed.render(host_reply.renderHostInfo, .{info});
+    const fenced = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}";
+    const Row = struct { status: u16, body: []const u8, store: ?[]const u8, want: std.meta.Tag(protocol_reply.HostStatus) };
+    for ([_]Row{
+        .{ .status = 200, .body = ready.slice(), .store = named, .want = .ready },
+        .{ .status = 200, .body = ready.slice(), .store = null, .want = .ready },
+        .{ .status = 200, .body = ready.slice(), .store = other, .want = .incompatible },
+        .{ .status = 200, .body = unnamed.slice(), .store = null, .want = .incompatible },
+        .{ .status = 200, .body = "not json", .store = null, .want = .incompatible },
+        .{ .status = 200, .body = "{}", .store = null, .want = .incompatible },
+        .{ .status = 200, .body = "not json", .store = named, .want = .incompatible },
+        .{ .status = 503, .body = fenced, .store = named, .want = .owned_unavailable },
+        .{ .status = 503, .body = fenced, .store = null, .want = .owned_unavailable },
+        .{ .status = 503, .body = "", .store = named, .want = .incompatible },
+        .{ .status = 503, .body = ready.slice(), .store = named, .want = .incompatible },
+        .{ .status = 500, .body = ready.slice(), .store = named, .want = .incompatible },
+        .{ .status = 404, .body = "", .store = null, .want = .incompatible },
+    }) |row| try std.testing.expectEqual(row.want, std.meta.activeTag(hostInfoStatus(row.status, row.body, row.store)));
+    try std.testing.expectEqualStrings(named, hostInfoStatus(200, ready.slice(), null).ready.store.slice());
 }
 
 pub fn resolveMysqlIdentity(io: std.Io, paths: *platform.Paths) !void {
