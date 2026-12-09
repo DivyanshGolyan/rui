@@ -141,7 +141,6 @@ shell-decision client.Capture.writeInputFile
 shell-decision client.connectRequest
 shell-decision client.discoverUpgradeHosts
 shell-decision client.runCapture
-shell-decision client.stopHost
 shell-decision client.writeMessageRequest
 shell-decision codex_credentials.Owner.publishBytesObserved
 shell-decision command_wait.Waiter.observe

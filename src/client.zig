@@ -788,19 +788,60 @@ pub fn stopHost(io: std.Io, input: HostStopInput, reply_buffer: *ReplyBuffer) !H
         .unavailable
     else
         err;
-    if (result.status == 200 and std.mem.eql(u8, result.body, protocol.host_stop_ack)) return .acknowledged;
-    if (result.status == 200) if (drainUntil(result.body)) |until| return .{ .draining = until };
-    if (result.status == 409) {
-        const Failure = struct { version: []const u8, type: []const u8, code: []const u8 };
-        var parse_storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
-        var arena = std.heap.FixedBufferAllocator.init(&parse_storage);
-        const failure = std.json.parseFromSliceLeaky(Failure, arena.allocator(), result.body, .{ .ignore_unknown_fields = false }) catch return error.InvalidHostStopResponse;
-        if (std.mem.eql(u8, failure.version, protocol.wire_version) and
-            std.mem.eql(u8, failure.type, "invocation_error") and
-            std.mem.eql(u8, failure.code, "host_instance_changed")) return .instance_changed;
+    return stopReply(result.status, result.body);
+}
+
+/// What a Host's answer to a stop or drain request means; anything not named here is a protocol fault.
+fn stopReply(status: u16, body: []const u8) error{InvalidHostStopResponse}!HostStopResult {
+    switch (status) {
+        200 => {
+            if (std.mem.eql(u8, body, protocol.host_stop_ack)) return .acknowledged;
+            if (drainUntil(body)) |until| return .{ .draining = until };
+        },
+        409 => {
+            const Failure = struct { version: []const u8, type: []const u8, code: []const u8 };
+            var parse_storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
+            var arena = std.heap.FixedBufferAllocator.init(&parse_storage);
+            const failure = std.json.parseFromSliceLeaky(Failure, arena.allocator(), body, .{ .ignore_unknown_fields = false }) catch return error.InvalidHostStopResponse;
+            if (std.mem.eql(u8, failure.version, protocol.wire_version) and
+                std.mem.eql(u8, failure.type, "invocation_error") and
+                std.mem.eql(u8, failure.code, "host_instance_changed")) return .instance_changed;
+        },
+        503 => return .unavailable,
+        else => {},
     }
-    if (result.status == 503) return .unavailable;
     return error.InvalidHostStopResponse;
+}
+
+test "a stop reply is an acknowledgement, a drain deadline, a changed instance, unavailable, or a fault" {
+    var drain_buffer: [256]u8 = undefined;
+    const drain = try std.fmt.bufPrint(&drain_buffer, "{s}{d}{s}", .{ protocol.host_drain_reply[0], 42, protocol.host_drain_reply[2] });
+    const changed = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\"}";
+    const other_code = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"busy\"}";
+    const other_type = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_error\",\"code\":\"host_instance_changed\"}";
+    const old_wire = "{\"version\":\"0\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\"}";
+    const extra_field = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\",\"x\":1}";
+    const Want = error{InvalidHostStopResponse}!HostStopResult;
+    const Row = struct { status: u16, body: []const u8, want: Want };
+    for ([_]Row{
+        .{ .status = 200, .body = protocol.host_stop_ack, .want = .acknowledged },
+        .{ .status = 200, .body = drain, .want = .{ .draining = 42 } },
+        .{ .status = 200, .body = "ok", .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = changed, .want = .instance_changed },
+        .{ .status = 409, .body = other_code, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = other_type, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = old_wire, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = extra_field, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = "not json", .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = protocol.host_stop_ack, .want = error.InvalidHostStopResponse },
+        .{ .status = 503, .body = "", .want = .unavailable },
+        .{ .status = 503, .body = protocol.host_stop_ack, .want = .unavailable },
+        .{ .status = 500, .body = protocol.host_stop_ack, .want = error.InvalidHostStopResponse },
+        .{ .status = 404, .body = "", .want = error.InvalidHostStopResponse },
+    }) |row| {
+        const got = stopReply(row.status, row.body);
+        if (row.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
+    }
 }
 
 fn drainUntil(body: []const u8) ?u64 {
