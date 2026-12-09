@@ -56,48 +56,6 @@ const provider_name = @import("provider_name.zig");
 const provider_route = @import("provider_route.zig");
 const tool_record = @import("tool_record.zig");
 const ToolsField = command_input.ToolsField;
-const PermissionMode = @import("cli_value.zig").PermissionMode;
-const session_id = @import("session_id.zig");
-const Model = command_input.OptionalBounded(@import("model_capability.zig").max_model_bytes);
-
-pub const Shape = struct {
-    session: []const u8,
-    preferences: bool,
-    permission_mode: *const command_input.OptionalBounded(16),
-    model: *const Model,
-};
-
-pub fn targetRejection(session: []const u8) ?Rejection {
-    return if (session.len != 0 and !session_id.valid(session)) .invalid_session_reference else null;
-}
-
-pub fn shapeRejection(shape: Shape) ?Rejection {
-    if (targetRejection(shape.session)) |rejection| return rejection;
-    if (shape.session.len != 0 and shape.preferences) return .preferences_on_update;
-    if (shape.permission_mode.state == .value and std.meta.stringToEnum(PermissionMode, shape.permission_mode.value.slice()) == null) return .unsupported_permission_mode;
-    return modelRejection(shape.model);
-}
-
-pub fn modelRejection(model: *const Model) ?Rejection {
-    return switch (model.state) {
-        .omitted => null,
-        .explicit_null => .invalid_model,
-        .value => if (model.value.len == 0) .invalid_model else null,
-    };
-}
-
-pub const Target = struct { creating: bool, found: bool, parent: bool };
-
-pub fn targetSessionRejection(target: Target) ?Rejection {
-    if (!target.creating and !target.found) return .unknown_session;
-    if (!target.creating and target.parent) return .parent_on_update;
-    return null;
-}
-
-pub fn laneToCheck(creating: bool, parent_lane: []const u8, app_lane: ?[]const u8) ?[]const u8 {
-    if (!creating) return app_lane;
-    return if (parent_lane.len != 0) parent_lane else null;
-}
 
 pub const TokenError = error{InvalidTokenHeuristic};
 

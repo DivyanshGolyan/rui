@@ -7,6 +7,7 @@ const command_reply = @import("../../command_reply.zig");
 const command_input = @import("../../command_input.zig");
 const configuration_defaults = @import("../../configuration_defaults.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
+const configure_shape = @import("../../configure_shape.zig");
 const configuration_apply = @import("../../configuration_apply.zig");
 const workspace_path = @import("../../workspace_path.zig");
 const provider_route = @import("../../provider_route.zig");
@@ -428,7 +429,7 @@ pub fn inheritParent(configuration: *const content_custody.Configuration, reads:
     if (!reads.parent_found.get()) return .unknown_session;
     if (reads.inherited.importing) return .session_importing;
     if (reads.parent_checked) return if (reads.parent_failure) |failure| failure.code else null;
-    if (configuration_admission.modelRejection(&configuration.model)) |code| return code;
+    if (configure_shape.modelRejection(&configuration.model)) |code| return code;
     if (configuration.model.state != .value) return null;
     const failure: ?ParentFailure = refusal: {
         if (configuration.workspace.state != .omitted) break :refusal .{ .code = .parent_workspace_forbidden };
@@ -877,7 +878,7 @@ fn readCreation(a: anytype, reads: *ConfigurationReads) void {
     a.read(creation_facts, .{ .digest = reads.workspace_digest, .workspace = reads.next.workspace.slice(), .session = &reads.reference }, &reads.creation);
 }
 
-pub const targetRejection = configuration_admission.targetRejection;
+pub const targetRejection = configure_shape.targetRejection;
 
 pub const ValidatedConfiguration = struct {
     content_actions: @FieldType(ConfigurationUpdatePlan, "update"),
@@ -1026,13 +1027,13 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
     const session = request.session;
     const configuration = &reads.configuration;
     const creating = session.len == 0;
-    const shape: configuration_admission.Shape = .{
+    const shape: configure_shape.Shape = .{
         .session = session,
         .preferences = request.configuration.preferences != null,
         .permission_mode = configuration.permission_mode,
         .model = configuration.model,
     };
-    if (configuration_admission.shapeRejection(shape)) |rejection| return .{ .rejected = rejection };
+    if (configure_shape.shapeRejection(shape)) |rejection| return .{ .rejected = rejection };
     if (configuration.output_schema.state == .value) {
         const valid = if (configuration.output_schema.borrowedBytes()) |bytes|
             try model_settlement_domain.validateJsonBytes(bytes)
@@ -1044,12 +1045,12 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
     if (reads.pair) |*rows| content_domain.foundPair(rows, reads.instructionsValue(request.configuration), &reads.output_schema);
     const next = &reads.next;
     if (reads.found.get()) try checkSaved(next);
-    const target: configuration_admission.Target = .{ .creating = creating, .found = reads.found.get(), .parent = configuration.parent.state != .omitted };
-    if (configuration_admission.targetSessionRejection(target)) |rejection| return .{ .rejected = rejection };
+    const target: configure_shape.Target = .{ .creating = creating, .found = reads.found.get(), .parent = configuration.parent.state != .omitted };
+    if (configure_shape.targetSessionRejection(target)) |rejection| return .{ .rejected = rejection };
     reads.lane = .{};
     if (!namesLaneTool(request.tools.host_tool_set, configuration.tools)) return validateLane(a, request, reads);
     const app_lane: ?[]const u8 = if (next.app_lane) |*ref| ref.slice() else null;
-    if (configuration_admission.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref);
+    if (configure_shape.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref);
     return .{ .round = .lane };
 }
 

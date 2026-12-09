@@ -149,6 +149,7 @@ const cores = .{
     .{ "configuration_defaults.zig", @import("configuration_defaults.zig") },
     .{ "configure_input.zig", @import("configure_input.zig") },
     .{ "configure_outcome.zig", @import("configure_outcome.zig") },
+    .{ "configure_shape.zig", @import("configure_shape.zig") },
     .{ "connection.zig", @import("connection.zig") },
     .{ "connection_form.zig", @import("connection_form.zig") },
     .{ "connection_limits.zig", @import("connection_limits.zig") },
