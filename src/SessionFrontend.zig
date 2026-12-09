@@ -1055,7 +1055,8 @@ fn appSelect(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !v
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
     if (self.screen.feed.indexOf(at.key) == null) return;
-    self.app_content.select(.{ .key = at.key.item() });
+    const shown = if (self.app_content.selectedSpot()) |spot| spot.key.order(at.key.item()) == .eq else false;
+    if (!shown) self.app_content.select(.{ .key = at.key.item() });
     _ = @import("app_input.zig").step(self.app_hooks.root.input(), .{}, .focus_feed);
     ctx.redraw = true;
     try self.afterInput(ctx);
