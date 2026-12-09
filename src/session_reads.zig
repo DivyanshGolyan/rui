@@ -327,26 +327,23 @@ pub fn readTitleHint(raw: *anyopaque, task: *Task) !void {
     };
 }
 
-/// Resolve the target through public Activity before replacing any visible rows. A target the feed shows as a row
-/// lands there; a call lands on the tool row of its result; anything else opens its exact content on its own page.
+/// Resolve the target through public Activity before replacing any visible rows. The feed lands on the target's row, a
+/// call on the tool row of the result that answers it, and anything the feed shows no row for (a call still running, a
+/// queued admission, an item the feed leaves out) on the last row at or before it.
 pub fn reveal(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const requests = task.requests();
     const key = job.request.reveal.?;
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
-    const landing = try landAt(job, task, reads, key);
-    if (landing == .landed) return;
-    if (landing == .call) if (try resultOf(reads, key)) |result| if (try landAt(job, task, reads, result) == .landed) return;
-    // Calls, queued admissions and non-rendered rows have their own exact public content.
-    try job.env.files.scratch.setLength(task.io, 0);
-    var staging: ContentStaging = .{ .io = task.io, .file = job.env.files.scratch };
-    if (try reads.readActivityContent(key.position, key.ordinal, null, &staging)) |failure| return reads.failRead(failure);
-    try writeMessagePage(task.io, job.env.files.scratch, staging.offset, staging.newlines + @intFromBool(staging.last != '\n'), staging.last, key, job.env.store, job.env.session, job.env.files.inspection);
-    job.result.reveal_detail = true;
+    if (try landAt(job, task, reads, key, .result) != .call) return;
+    _ = try landAt(job, task, reads, (try resultOf(reads, key)) orelse key, .row);
 }
 
-const Landing = enum { landed, call, page };
+/// Where a revealed item lands: on its own row, near it, or (a call, when asked) on the row of its result.
+const Landing = enum { landed, near, call };
+/// What a revealed call shows: its result's row, or the call itself as any other item.
+const CallLands = enum { result, row };
 
 /// The one-item page that holds the Activity right after `previous`, the page read back from it.
 fn exactCursor(previous: *const protocol.ActivityFacts) protocol_reply.ActivityCursor {
@@ -361,18 +358,26 @@ fn pageStart(previous: *const protocol.ActivityFacts) ?Key {
     return .{ .position = first.position, .ordinal = first.ordinal };
 }
 
-/// Where the revealed Activity `key`, the one item of `exact`, lands: a conversational row in the feed (`landed`,
-/// once read), a call on its result's row, anything else (a queued admission included) on its own page.
-fn landingOf(exact: *const protocol.ActivityFacts, key: Key) error{ActivityTargetMissing}!Landing {
+/// Whether the revealed Activity `key`, the one item of `exact`, is a call.
+fn isCall(exact: *const protocol.ActivityFacts, key: Key) error{ActivityTargetMissing}!bool {
     if (exact.count != 1 or exact.items[0].position != key.position or exact.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
-    const value = exact.items[0].value;
-    if (value == .call) return .call;
-    if (value == .admission and value.admission.state == .queued) return .page;
-    return if (activity_read.roleOf(std.meta.activeTag(value)) == .conversation) .landed else .page;
+    return exact.items[0].value == .call;
 }
 
-/// Reads the feed page that holds `key` when the feed shows it as a row.
-fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !Landing {
+/// The shown row a reveal of `key` lands on: `key`'s own, else the last one before it, else the first.
+fn nearest(rows: []const RenderedRow, key: Key) ?Key {
+    var found: ?Key = null;
+    for (rows) |row| {
+        if (row.key.order(key) == .gt) break;
+        found = row.key;
+    }
+    if (found == null and rows.len != 0) return rows[0].key;
+    return found;
+}
+
+/// Reads the feed page that holds `key` and lands on its row or the nearest one; a call asked to land on its result
+/// reads nothing more and says so.
+fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key, call: CallLands) !Landing {
     const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
@@ -381,17 +386,14 @@ fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !Landing
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    const landing = try landingOf(&exact.facts, key);
-    if (landing != .landed) return landing;
+    if (try isCall(&exact.facts, key) and call == .result) return .call;
     const start = pageStart(&previous.facts);
     const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
     job.request.feed_page = plan;
     try scanAt(job, task, reads, plan);
-    for (job.result.shownRows()) |row| if (row.key.order(key) == .eq) {
-        job.result.landed = key;
-        return .landed;
-    };
-    return .page;
+    job.result.landed = nearest(job.result.shownRows(), key);
+    job.result.near = job.result.landed == null or job.result.landed.?.order(key) != .eq;
+    return if (job.result.near) .near else .landed;
 }
 
 /// The tool result that answers call `call`, when it follows within one page.
@@ -2919,12 +2921,12 @@ test "Activity reveal seeks a bounded window and requires the exact identity" {
     try std.testing.expectEqual(@as(usize, 3), host.pages);
     try std.testing.expectEqual(@as(usize, 16), job.result.row_count);
     try std.testing.expectEqual(@as(u64, 5000), job.result.rows[7].key.position);
-    try std.testing.expect(!job.result.reveal_detail);
+    try std.testing.expect(!job.result.near);
     var missing: Job = .{ .request = .{ .reveal = .{ .position = 5000, .ordinal = 1 } } };
     try std.testing.expectError(error.ActivityTargetMissing, host.readWith(&missing, reveal));
 }
 
-test "Activity reveal opens exact call and queued admission content" {
+test "Activity reveal of a queued admission lands on its row, a running call on the row before it, reading only the feed" {
     const Action = struct {
         pub fn run(_: *@This(), host: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
             const io = std.testing.io;
@@ -2932,24 +2934,20 @@ test "Activity reveal opens exact call and queued admission content" {
             defer scratch.close(io);
             const display = try dir.createFile(io, "display", .{ .read = true });
             defer display.close(io);
-            var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .files = .{ .scratch = scratch, .action = display, .inspection = display, .details = display, .actions = .{ display, display }, .parts = display } }, .request = .{ .reveal = .{ .position = 1 } } };
+            var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .files = .{ .scratch = scratch, .action = display, .inspection = display, .details = display, .actions = .{ display, display }, .parts = display } }, .request = .{ .reveal = .{ .position = 2 } } };
             var task: Task = .{ .io = io };
             try reveal(&job, &task);
-            try std.testing.expect(job.result.reveal_detail);
-            try std.testing.expect(job.result.landed == null);
-            // A call also looks one page on for the result that answers it.
-            try std.testing.expectEqual(@as(usize, if (host.tail[0].value == .call) 3 else 2), host.pages);
+            const running = host.tail[1].value == .call;
+            try std.testing.expectEqual(running, job.result.near);
+            try std.testing.expectEqual(@as(u64, if (running) 1 else 2), job.result.landed.?.position);
+            // The answer's row is the only content read: no page of the target's own.
             try std.testing.expectEqual(@as(usize, 1), host.contents);
-            var shown: [1024]u8 = undefined;
-            const page = shown[0..try display.readPositionalAll(io, &shown, 0)];
-            try std.testing.expect(std.mem.indexOf(u8, page, FakeHost.text) != null);
-            try std.testing.expect(std.mem.indexOf(u8, page, "--position 1 --ordinal 0") != null);
         }
     };
     const call: protocol.ActivityItem.Value = .{ .call = .{ .position = 1, .operation = 1, .turn = 1, .call_ordinal = 0, .action = 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } };
-    for ([_]protocol.ActivityItem.Value{ FakeHost.message(1), call }) |value| {
-        const tail = [_]FakeHost.Tail{.{ .value = value }};
-        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1 };
+    for ([_]protocol.ActivityItem.Value{ FakeHost.message(2), call }) |value| {
+        const tail = [_]FakeHost.Tail{ .{ .value = .{ .assistant = .{ .content = .{ .value = FakeHost.textValue() }, .final = true } } }, .{ .value = value } };
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
         var action: Action = .{};
         try host.withHost(&action);
     }
@@ -2966,7 +2964,7 @@ test "Activity reveal of a call lands on the tool row of the result that answers
             var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .files = .{ .scratch = scratch, .action = display, .inspection = display, .details = display, .actions = .{ display, display }, .parts = display } }, .request = .{ .reveal = .{ .position = 1 } } };
             var task: Task = .{ .io = io };
             try reveal(&job, &task);
-            try std.testing.expect(!job.result.reveal_detail);
+            try std.testing.expect(!job.result.near);
             const landed = job.result.landed.?;
             try std.testing.expectEqual(@as(u64, 2), landed.position);
             var shown = false;

@@ -3989,10 +3989,9 @@ fn settleReader(self: *Self) !void {
         .reveal => |reveal| {
             if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
             if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
-                if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else {
-                    _ = try self.showStaged();
-                    self.landOn(self.job.result.landed);
-                }
+                _ = try self.showStaged();
+                self.landOn(self.job.result.landed);
+                if (self.job.result.near) self.notice.update(.{ .post = Say.quiet("That item has no row in the chat; showing where it was.") });
             }
             if (reveal.unavailable) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
         },

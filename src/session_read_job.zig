@@ -145,9 +145,10 @@ pub const Job = struct {
         calls: protocol.CallActivity = .{},
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
-        reveal_detail: bool = false,
         /// The feed row a reveal landed on: the target itself, or the tool row that answers a call.
         landed: ?Key = null,
+        /// The reveal's target has no row in the feed: it landed on the nearest row instead.
+        near: bool = false,
         command_stderr_restored: bool = false,
         configure: @import("configure_outcome.zig").Completion = .{},
         configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Resolved = undefined,
