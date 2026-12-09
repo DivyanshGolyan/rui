@@ -30,9 +30,7 @@ pub const Props = struct {
     tail: ?vxfw.Widget = null,
     retry: ?resident.RetryOffer = null,
     thumbnails: ?Thumbnails = null,
-    /// The screen's colour setting; false draws every role in the plain style.
     colour: bool = true,
-    /// The feed's items have the keys, so the row Enter acts on in the selected item is lit.
     keys: bool = false,
 };
 
@@ -67,23 +65,18 @@ size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 retry_press: ?struct { cell: Cell, offer: u64 } = null,
-/// Where the chat screen last drew the feed, so a mouse event in screen cells lands on feed cells.
 screen_origin: Origin = .{},
 tile_press: ?struct { cell: Cell, opened: Opened } = null,
 reveal: Reveal.State = .{},
 drawn: Drawn = .{},
-/// The images whose tiles the last draw showed. A present keeps them, so the composer's thumbnails can be reconciled before the next draw.
 tile_images: TileImages = .{},
 
-/// The most images whose tiles one draw keeps; the composer holds at most this many thumbnails in all, so no more are needed.
 pub const max_tile_images = 32;
-/// Each drawn tile's image, and where its cells are and which image of its message it is, in the same order.
 const TileImages = struct {
     items: [max_tile_images]resident.Image = undefined,
     tiles: [max_tile_images]Tile = undefined,
     len: usize = 0,
 };
-/// `drawn` is false for a slot shown as its label; only a drawn tile opens its image.
 const Tile = struct { row: i32, col: i32, size: vxfw.Size, at: usize, count: usize, drawn: bool };
 
 pub const Handler = struct {
@@ -101,7 +94,6 @@ pub const Handler = struct {
         insert: *const fn (*anyopaque, *vxfw.EventContext, SessionInput.Insertion, []const u8) anyerror!void,
     } = null,
 };
-/// The history image a click on its tile opens: its digest, and its place among the message's `count` images.
 pub const Opened = struct { digest: [32]u8, at: usize, count: usize };
 const Cell = text_drag.Cell;
 const Spot = struct { start: resident.Point, end: resident.Point };
@@ -128,7 +120,6 @@ const Drawn = struct {
     retry_regions: []const RetryRegion = &.{},
     reveal: ?Revealed = null,
 };
-/// The reveal as last drawn: its row, and the copy mark's cells when the window holds the message's whole text.
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
 const RetryHit = union(enum) { link: u64, padding };
@@ -136,19 +127,16 @@ const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
 
 pub const Origin = struct { row: i32 = 0, col: i32 = 0 };
 
-/// Finds where `target` was drawn in `surface`, in the surface's own cells.
 pub fn originIn(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32) ?Origin {
     if (surface.widget.eql(target)) return .{ .row = row, .col = col };
     for (surface.children) |child| if (originIn(child.surface, target, row + child.origin.row, col + child.origin.col)) |found| return found;
     return null;
 }
 
-/// Finds the feed in the chat screen's drawn frame, so later mouse events land on feed cells.
 pub fn findOnScreen(self: *Self, frame: vxfw.Surface) void {
     self.screen_origin = originIn(frame, self.widget(), 0, 0) orelse .{};
 }
 
-/// Takes a mouse event in screen cells and handles it in the feed's own cells.
 pub fn screenMouse(self: *Self, ctx: *vxfw.EventContext, at: vaxis.Mouse) !void {
     var local = at;
     local.col -= @intCast(self.screen_origin.col);
@@ -160,7 +148,6 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
 }
 
-/// Takes this frame's inputs; the feed is unmeasured until it draws.
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
     self.look = .of(props.caps);
@@ -168,7 +155,6 @@ pub fn present(self: *Self, props: Props) void {
     self.retireFrame();
 }
 
-/// Drawn targets borrow the frame arena. Only a subsequent feed draw can publish them again.
 pub fn retireFrame(self: *Self) void {
     self.drawn = .{};
     self.hover.targets = &.{};
@@ -182,7 +168,6 @@ fn layout(self: *const Self) viewport.Layout {
     return .{ .width = @max(1, self.size.width), .method = self.look.method };
 }
 
-/// The entries the anchor reads; every read of the anchor goes through the window's one normalization.
 fn laidEntries(self: *const Self) []const Feed.Entry {
     return self.window.anchored(self.anchor, self.layout(), self.presentation());
 }
@@ -380,14 +365,11 @@ fn linkHit(self: *const Self, at: Cell) ?LinkClick.Hit {
     return null;
 }
 
-/// The terminal thumbnail of a shown image by its digest, null while it has none; the feed holds no upload state of its own.
 pub const Thumbnails = struct {
     userdata: *anyopaque,
     at: *const fn (*anyopaque, [32]u8) ?vaxis.Image,
 };
 
-/// The listed images whose slots the last draw showed, as a tile or a label, in draw order.
-/// A present does not clear them: they stay until the next draw, so the composer can reconcile their thumbnails first.
 pub fn tileImages(self: *const Self) []const resident.Image {
     return self.tile_images.items[0..self.tile_images.len];
 }
@@ -399,7 +381,6 @@ fn keepTileImage(self: *Self, image: resident.Image, tile: Tile) void {
     self.tile_images.len += 1;
 }
 
-/// The history image whose drawn tile covers `at`, from the last draw; a label or blank cell opens nothing.
 fn tileAt(self: *const Self, at: Cell) ?Opened {
     for (self.tile_images.tiles[0..self.tile_images.len], self.tile_images.items[0..self.tile_images.len]) |tile, image| {
         if (!tile.drawn) continue;
@@ -409,12 +390,10 @@ fn tileAt(self: *const Self, at: Cell) ?Opened {
     return null;
 }
 
-/// The images of the row whose text holds the line at `offset`: a sent message's first line, or an opened tool output's line.
 fn imagesAt(self: *const Self, offset: usize) ?resident.Images {
     return self.window.imagesAt(offset);
 }
 
-/// Whether `band` holds a tile band's rows whose positions are all on screen: the band's `top` row of the line at `offset`, then the rows after it.
 fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16) bool {
     if (band.len < tile_layout.band_rows) return false;
     for (band[0..tile_layout.band_rows], 0..) |slot, index| {
@@ -424,11 +403,6 @@ fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16) bool 
     return true;
 }
 
-/// Draws each tiled line's image tiles over its band, one sub-surface per tile, when the whole band is on screen.
-/// The viewport owns where a band sits and how wide its tiles may be: a sent message's inside its bubble, an opened output's at its left edge.
-/// This is the one owner of what a slot shows: its tile when the thumbnail is known, else its compact "[Image N]" label in the same place.
-/// A row that lists no images draws labels for its `total` images, or one "[Image 1]" when the total is unknown.
-/// A band cut by the top or bottom edge stays blank.
 fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
     self.tile_images.len = 0;
     if (self.size.width == 0 or self.size.height == 0) return;
@@ -441,7 +415,6 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     var tiles: std.ArrayList(vxfw.SubSurface) = .empty;
     for (rows, 0..) |first, r| {
         const at = first orelse continue;
-        // A step's output tiles sit where its text does, inset under the step's words.
         const inset = self.window.lineInset(at.offset, self.layout(), self.presentation());
         const band = self.window.document.tileBand(at.offset, self.layout().width -| inset) orelse continue;
         if (at.row != band.top or !bandOnScreen(rows[r..], at.offset, band.top)) continue;
@@ -489,29 +462,24 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     surface.children = merged;
 }
 
-/// Whether a cell has the pixel size a tile is fitted by; with none, every slot is drawn as its label.
 fn cellSized(cell: vxfw.Size) bool {
     return cell.width != 0 and cell.height != 0;
 }
 
-/// The image a slot lists, or null for a slot of a row that lists fewer images than it counts.
 fn listedAt(held: []const resident.Image, index: usize) ?resident.Image {
     return if (index < held.len) held[index] else null;
 }
 
-/// The columns a slot takes: its tile's when the image is listed and a tile can be sized, else its label's.
 fn slotSize(listed: ?resident.Image, number: usize, cell: vxfw.Size) vxfw.Size {
     if (listed) |image| if (cellSized(cell)) return tile_layout.tileSize(image.media.width, image.media.height, cell);
     return .{ .width = labelCols(number), .height = tile_layout.thumbnail_rows };
 }
 
-/// The columns the compact label of the image numbered `number` takes.
 fn labelCols(number: usize) u16 {
     var buf: [part_text.max_compact_label_bytes]u8 = undefined;
     return @intCast(part_text.compactLabel(@intCast(number), &buf).len);
 }
 
-/// Writes `text` one ASCII cell per byte on `row` from `column`, stopping before `end` and at the surface's edge.
 fn writeText(self: *const Self, surface: *vxfw.Surface, row: usize, column: usize, end: usize, text: []const u8) void {
     for (text, 0..) |_, index| {
         const x = column + index;
@@ -522,12 +490,10 @@ fn writeText(self: *const Self, surface: *vxfw.Surface, row: usize, column: usiz
     }
 }
 
-/// A tile's widget has no event handler, so a click on a tile reaches the feed once, at the feed's cell, not again at the tile's.
 fn tileWidget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = drawTile };
 }
 
-/// Tiles are drawn once by `drawnTiles`; this only answers for a surface whose draw is asked again, with a blank one.
 fn drawTile(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size: vxfw.Size = .{ .width = ctx.max.width orelse 0, .height = ctx.max.height orelse 0 };
@@ -566,7 +532,6 @@ fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
     self.drawn.links = links.items;
 }
 
-/// Save the visible cells belonging to the rendered hint before the resident feed can change.
 fn drawnRetry(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void {
     if (self.drawn.quote.presentation.retry == null) return;
     var regions: std.ArrayList(RetryRegion) = .empty;
@@ -625,7 +590,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!v
     }
 }
 
-/// The terminal's button and modifiers as the held-press core reads them.
 fn buttonOf(value: vaxis.Mouse) feed_drag.Button {
     return .{ .left = value.button == .left or value.button == .none, .modified = value.mods.alt or value.mods.ctrl or value.mods.shift };
 }
@@ -650,8 +614,6 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
     }
 }
 
-/// A pointer event while an image tile is pressed: a release on the same cell opens the image, and any
-/// move or other press lets the tile go. Returns whether the event was taken.
 fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !bool {
     const pressed = self.tile_press orelse return false;
     switch (value.type) {
@@ -673,8 +635,6 @@ fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: va
     return false;
 }
 
-/// A pointer event while a retry link is pressed: a left release on the same link retries it, and any
-/// move or other press lets the link go. Returns whether the event was taken.
 fn retryPressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !bool {
     const pressed = self.retry_press orelse return false;
     switch (value.type) {
@@ -716,8 +676,6 @@ fn pressAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.
     ctx.consumeEvent();
 }
 
-/// What a left press starts: Alt alone quotes into the draft when the draft can take one and the
-/// drawn quote frame is current; otherwise a copy. Null when an Alt press can start nothing.
 fn pressPurpose(self: *Self, handler: Handler, value: vaxis.Mouse) ?Purpose {
     if (!value.mods.alt or value.mods.shift or value.mods.ctrl) return .copy;
     const quote = handler.quote orelse return null;
@@ -726,8 +684,6 @@ fn pressPurpose(self: *Self, handler: Handler, value: vaxis.Mouse) ?Purpose {
     return .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
 }
 
-/// A copy press on an image tile or a retry link holds that control until release. Returns whether
-/// the press landed on one.
 fn pressControl(self: *Self, handler: Handler, at: Cell) bool {
     if (handler.on_image != null) if (self.tileAt(at)) |opened| {
         self.reveal.interrupt();
@@ -781,7 +737,6 @@ fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxi
     }
 }
 
-/// A released press on a web link opens the link the press started on.
 fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?Selection.LinkTarget) !void {
     self.reveal.interrupt();
     const point = target orelse return;
@@ -790,7 +745,6 @@ fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?
     if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
 }
 
-/// A finished drag copies the range to the clipboard, or into the draft when the press quoted.
 fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
     self.reveal.interrupt();
     const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
@@ -810,7 +764,6 @@ fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Sel
     if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
 }
 
-/// A click without a drag: reveal what sits under it, else open the peer chat, fold the row, or report the click.
 fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, at: Cell, plain: bool) !void {
     const reveal = self.revealAt(at, if (plain) held.anchor.start.key else null);
     const copied = try self.revealEvent(ctx, reveal, nowMs(ctx.io));
@@ -908,14 +861,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// Where the feed's keys are: the item showing its time and copy mark, or one of its parts.
 pub fn selectedSpot(self: *const Self) ?Window.Spot {
     const at = self.reveal.spot() orelse return null;
     return .{ .key = at.key, .part = at.part };
 }
 
-/// Puts the keys on `at` and scrolls the least that shows its item whole, or its part's line when the item is taller
-/// than the view.
 pub fn select(self: *Self, at: Window.Spot) void {
     self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
     const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
@@ -937,8 +887,6 @@ fn nowMs(io: std.Io) u64 {
     return @intCast(@max(std.Io.Clock.awake.now(io).toMilliseconds(), 0));
 }
 
-/// What a plain click at `at` means to the reveal: the drawn copy mark, a message's row, or anywhere else.
-/// A collapsed message's summary row opens the message instead, so it counts as elsewhere.
 fn revealAt(self: *const Self, at: Cell, pressed: ?resident.Key) Reveal.Event {
     if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return .elsewhere;
     if (self.drawn.reveal) |shown| if (shown.mark) |mark| if (mark.contains(@intCast(at.col), @intCast(at.row)) and std.meta.eql(self.drawn.quote, self.quoteFrame()))
@@ -952,7 +900,6 @@ fn revealAt(self: *const Self, at: Cell, pressed: ?resident.Key) Reveal.Event {
     return .{ .message = .{ .key = point.key, .copyable = copyable } };
 }
 
-/// Runs the copy effect and shows confirmation once the clipboard command is queued.
 fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now_ms: u64) !bool {
     const step = Reveal.update(self.reveal, happened, now_ms);
     const before = self.reveal;
@@ -976,14 +923,11 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
     return step.effect == .copy;
 }
 
-/// Draws the revealed message's time and copy mark, quiet, in the blank row below it: right-aligned under a sent
-/// message's bubble text, at an answer's left edge. Nothing is drawn when that row is off screen or not blank.
 fn drawReveal(self: *const Self, arena: std.mem.Allocator, win: vaxis.Window, tail_gap: bool) !?Revealed {
     const key = self.reveal.revealed() orelse return null;
     const said = self.window.said(key) orelse return null;
     const index = self.window.indexOf(key).?;
     const row = self.gapBelow(key, tail_gap and index + 1 == self.window.count) orelse return null;
-    // Drawn cells point at their text, so the time lives in the frame's arena.
     const time: []const u8 = if (said.time) |value| try arena.dupe(u8, &value) else "";
     const mark: []const u8 = if (!said.whole) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "copied") else (if (self.look.unicode) "⧉" else "copy");
     const space: []const u8 = if (time.len != 0 and mark.len != 0) "  " else "";
@@ -1003,8 +947,6 @@ fn drawReveal(self: *const Self, arena: std.mem.Allocator, win: vaxis.Window, ta
     return .{ .key = key, .row = row, .mark = if (mark.len == 0) null else .{ .row = @intCast(row), .col = @intCast(col + cells - mark_cells), .width = mark_cells } };
 }
 
-/// The blank row right below the last drawn row of entry `key`: the gap before the next entry, or before the tail when
-/// `before_tail`. Null when the entry has no gap below it or that row is not on screen.
 fn gapBelow(self: *const Self, key: resident.Key, before_tail: bool) ?u16 {
     var rows = self.laidRows();
     var last: ?u16 = null;
@@ -1027,7 +969,6 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     if (surface.size.width == 0) return;
     var peer_hover: selecting.PeerHover = .{};
     var targets: std.ArrayList(Hover.Rect) = .empty;
-    // A clickable line is one target however many rows it wraps onto, so hovering any of its rows lights all of them.
     const Line = struct { offset: usize, fold: ?resident.FoldHit, target: usize, lit: bool };
     var lines: std.ArrayList(Line) = .empty;
     var rows = self.laidRows();
@@ -1048,7 +989,6 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
                 try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
             }
         }
-        // A sent message's rows are clickable, but keep their tint: a click reveals the message's time.
         if (!open_row and handler.on_click != null and self.window.document.saidAt(position.offset) == .sent)
             try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
         if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &targets, arena);
@@ -1069,12 +1009,9 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         };
     };
     const selected: ?Reveal.Spot = if (self.props.keys) self.reveal.spot() else null;
-    // The line the keys light: a tool part's `┄` mark line when they are on a part.
     const part_line: ?usize = if (selected) |at| if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.offset else null else null else null;
     for (lines.items) |line| {
         const rect = targets.items[line.target];
-        // A tool or step heading lights across the feed; a message shows its time and copy mark instead, since a tint
-        // across the feed would spill past its bubble.
         const heading = line.fold != null or self.window.document.toolHeading(line.offset);
         const on_item = if (part_line) |offset| line.offset == offset else heading and if (selected) |at| if (self.window.pointAt(line.offset)) |point| point.key.order(at.key) == .eq else false else false;
         if (!on_item and (!line.lit or !self.hover.contains(rect))) continue;
@@ -1091,7 +1028,6 @@ fn testFrame(self: *Self, arena: std.mem.Allocator, width: u16, height: u16) !vx
     return self.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
 }
 
-/// Presents props, then draws one 80x4 frame as appDraw would, so size is measured again.
 fn presentFrame(self: *Self, arena: std.mem.Allocator, props: Props) !void {
     self.present(props);
     _ = try testFrame(self, arena, 80, 4);
@@ -1532,7 +1468,6 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
         .anchor = &anchor,
         .handler = .{ .userdata = &actions, .on_click = Actions.tool, .on_retry = Actions.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
-    // Night, direct caps: the hover background is the midpoint of the night selvedge and selection.
     const props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } };
     view.present(props);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1597,7 +1532,6 @@ test "FeedView open tool heading keeps its selection background under the pointe
         .anchor = &anchor,
         .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
-    // Night, direct caps: selection is the night selection palette value; hover is the midpoint of selvedge and selection.
     view.present(.{ .caps = .{ .width = .unicode } });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1629,7 +1563,6 @@ test "FeedView open grouped step row keeps its selection background under the po
     try edit.prepare();
     const selection: vaxis.Color = .{ .rgb = .{ 0x30, 0x37, 0x4f } };
     const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
-    // Width 48 rows: user, the open header, the closed read step, the open edit step, its output, the answer.
     const header = 1;
     const closed_step = 2;
     const open_step = 3;
@@ -1666,7 +1599,6 @@ test "FeedView open grouped step row keeps its selection background under the po
                 const before = initial.readCell(@intCast(col), row).style;
                 const after = hovered.readCell(@intCast(col), row).style;
                 if (!colour) {
-                    // Without colour no row has a selection look, so every fold row takes the hover look.
                     try std.testing.expect(!std.meta.eql(before, after));
                 } else try std.testing.expectEqual(if (row == open_step) selection else hover, after.bg);
             }
@@ -1674,10 +1606,8 @@ test "FeedView open grouped step row keeps its selection background under the po
     }
 }
 
-/// Which slice of a grouped step's list the FeedView shows: all of it, its foot, or its head.
 const StepClip = enum { whole, bottom, top };
 
-/// Screen rows of one grouped step for a clip: its group header (when on screen), its heading rows (the step's one target, per session-ui.md), and the output row of an open step (when on screen). The output row is not part of the target, so the test does not assert about it.
 const StepScreen = struct { header: ?usize, step_start: usize, step_end: usize, output: ?usize };
 
 fn stepScreen(clip: StepClip, open: bool) StepScreen {
@@ -1688,7 +1618,6 @@ fn stepScreen(clip: StepClip, open: bool) StepScreen {
     };
 }
 
-/// Draws the list at a clip. A bottom clip draws at its foot first, then scrolls to the head, so the step's last row falls below the frame.
 fn drawStepClip(self: *Self, arena: std.mem.Allocator, width: u16, clip: StepClip, open: bool) !vxfw.Surface {
     const height: u16 = switch (clip) {
         .whole => 7 + @as(u16, @intFromBool(open)),
@@ -1711,12 +1640,10 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
     const TerminalText = @import("TerminalText.zig");
     const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
     const selection: vaxis.Color = .{ .rgb = .{ 0x30, 0x37, 0x4f } };
-    // At width 23 the heading wraps to "Place Finicky", "beyond the whole" and "hidden group" with or without a leader; the text starts at column 6 under a leader and column 4 without one.
     const width = 23;
     const heading_chars = [_][]const u8{ "P", "b", "h" };
     inline for ([_]bool{ false, true }) |leader| {
         const heading = (if (leader) TerminalText.leader_on ++ "✓" ++ TerminalText.leader_off ++ " " else "") ++ "Place Finicky beyond the whole hidden group";
-        // An open step's document carries its output rows; a closed one's carries none.
         const closed_doc = fold.heading_marker ++ heading ++ "\n";
         const open_doc = closed_doc ++ fold.output_marker ++ "    edited\n";
         const text_col: u16 = if (leader) 6 else 4;
@@ -1827,16 +1754,13 @@ test "FeedView steps fold: a header click opens the group and a step click repor
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
-    // Closed: user, one header row, assistant. The steps are hidden.
     _ = try testFrame(&view, arena.allocator(), 40, 3);
 
-    // A click on the header opens the group.
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .release);
     try std.testing.expectEqual(@as(usize, 1), actions.hits);
     try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, actions.last.?);
 
-    // Open: the steps are rows 2 to 4. A click on the read step reports that step.
     try window.toggleGroup(.{ .position = 20 });
     _ = try testFrame(&view, arena.allocator(), 40, 6);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 3 }, .press);
@@ -1844,12 +1768,10 @@ test "FeedView steps fold: a header click opens the group and a step click repor
     try std.testing.expectEqual(@as(usize, 2), actions.hits);
     try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 20 } }, actions.last.?);
 
-    // The assistant row below the steps is not a fold target.
     try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .release);
     try std.testing.expectEqual(@as(usize, 2), actions.hits);
 
-    // Closing the group from the header hides the steps again.
     try window.toggleGroup(.{ .position = 20 });
     _ = try testFrame(&view, arena.allocator(), 40, 3);
     try std.testing.expect(!window.groupOpen(.{ .position = 20 }));
@@ -1884,13 +1806,10 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // Width 48 rows (a 41-cell column): user, the open header, the read step, the open build step, its output, the answer.
-    // Width 20 wraps the read step's heading under its text: "  › Read the project", "    configuration", "    file".
     const Case = struct { width: u16, from: [2]u16, to: [2]u16, text: []const u8 };
     const cases = [_]Case{
         .{ .width = 48, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
         .{ .width = 48, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
-        // The open step's later line sits under the step's words, four cells in.
         .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 13 }, .text = "zig build\n  build ok" },
         .{ .width = 48, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
         .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 4, 7 }, .text = "Read the project configuration file" },
@@ -1909,7 +1828,6 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
         try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<{d};{d};{d}M", .{ press, case.from[1] + 1, case.from[0] + 1 }));
         try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<{d};{d};{d}M", .{ press + 32, case.to[1] + 1, case.to[0] + 1 }));
         const selected = try testFrame(&view, alloc, case.width, height);
-        // The highlight covers the selected heading cells and never the step marker or the group header.
         for (0..height) |row| for (0..case.width) |col| {
             const before = initial.readCell(@intCast(col), @intCast(row));
             const after = selected.readCell(@intCast(col), @intCast(row));
@@ -1935,7 +1853,6 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
         }
     };
 
-    // The production draw keeps a pin on a step's output on the run's header when the group closes.
     anchor.anchor = .{ .at = .{ .key = .{ .position = 30 }, .line = 1 } };
     const open = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings(" ", testCell(open, 0, 0));
@@ -1954,8 +1871,6 @@ test "SUI-190 FeedView hovers actionable Message summaries" {
     try feedHoverWitness(.summary);
 }
 
-/// Night palette (caps without a background): ground 0x1b,0x21,0x36, body 0xdd,0xd5,0xc3, quiet 0xa8,0x9f,0x8c,
-/// user band 0x1f,0x26,0x3d. Direct depth carries that RGB, indexed depth a palette index, none the default colour.
 fn expectSui233Colour(depth: Caps.Depth, actual: vaxis.Color, night_rgb: [3]u8) !void {
     switch (depth) {
         .none => try std.testing.expectEqual(vaxis.Color.default, actual),
@@ -1972,7 +1887,6 @@ test "SUI-233 FeedView and DocumentView derive styles from caps at every depth a
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        // Welcome on an empty window: a 40x9 frame puts the title on row 3 at column 18 and the subtitle on row 4 at column 3.
         const empty = try testWindow();
         defer std.testing.allocator.destroy(empty);
         var empty_anchor: Feed = .{};
@@ -1986,7 +1900,6 @@ test "SUI-233 FeedView and DocumentView derive styles from caps at every depth a
         try expectSui233Colour(depth, welcome_frame.readCell(18, 3).style.fg, .{ 0xdd, 0xd5, 0xc3 });
         try expectSui233Colour(depth, welcome_frame.readCell(3, 4).style.fg, .{ 0xa8, 0x9f, 0x8c });
 
-        // Entry: a user message band, whose 'h' cell carries the band background.
         const message_window = try testWindow();
         defer std.testing.allocator.destroy(message_window);
         var document: viewport.Sized(128, true) = .{};
@@ -2004,7 +1917,6 @@ test "SUI-233 FeedView and DocumentView derive styles from caps at every depth a
         const at = hello orelse return error.MessageNotDrawn;
         try expectSui233Colour(depth, entry_frame.readCell(@intCast(at.col), @intCast(at.row)).style.bg, .{ 0x1f, 0x26, 0x3d });
 
-        // DocumentView scrolled to its second line, then back to its first: the look holds across the scroll.
         const text = try std.testing.allocator.create(viewport.Document);
         defer std.testing.allocator.destroy(text);
         text.* = .{};
@@ -2047,7 +1959,6 @@ fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
     var anchor: Feed = .{};
     var actions: Actions = .{};
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_click = Actions.click, .on_open = Actions.open, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
-    // Night, direct caps: the hover background is the midpoint of the night selvedge and selection.
     view.present(.{ .caps = .{ .width = .unicode } });
     const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2196,7 +2107,6 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try sink.document.append(bytes);
         }
     };
-    // Hand-computed from ConversationViewport.box for a 7-cell bubble "  › 雪e" (the person typed the "›"). The view is exactly the feed column, so the bubble's band is 11 cells ending on the view's right edge and text_x is its first text cell (band.x + 2). The answer line starts at column 0, and the time is not drawn.
     for ([_]struct { width: u16, text_x: u16 }{
         .{ .width = 39, .text_x = 30 },
         .{ .width = 46, .text_x = 37 },
@@ -2232,11 +2142,9 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         }
         const row = message_row orelse return error.TestUnexpectedResult;
         const next = next_row orelse return error.TestUnexpectedResult;
-        // The time is not drawn, so no cell of the bubble's row is a colon at any width.
         for (0..width) |col| try std.testing.expect(!std.mem.eql(u8, testCell(initial, row, col), ":"));
         for ([_]bool{ false, true }) |backwards| {
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
-            // The drag starts on the bubble's left padding, which is chrome: it selects from the text's first cell.
             const marker: [2]u16 = .{ base - 1, row + 1 };
             const answer: [2]u16 = .{ 5, next + 1 };
             const start = if (backwards) answer else marker;
@@ -2246,7 +2154,6 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<32;{d};{d}M", .{ end[0], end[1] }));
             const selected = try testFrame(&view, alloc, width, 10);
             for ([_]u16{ base - 2, base - 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
-            // The typed leading spaces are the line's hang indent, like any indented line's: a drag neither highlights nor copies them.
             for ([_]u16{ base, base + 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
             for ([_]u16{ base + 2, base + 4, base + 6 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ end[0], end[1] }));
@@ -2262,7 +2169,6 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
 
 const Shown = struct { row: u16, col: u16, text: []const u8 };
 const Check = struct {
-    /// Every row but `shown.row` is drawn as before; that row shows `shown.text` quiet at `shown.col` and is blank elsewhere.
     fn frame(before: vxfw.Surface, after: vxfw.Surface, shown: ?Shown, quiet: vaxis.Style) !void {
         const w = before.size.width;
         for (0..before.size.height) |row| {
@@ -2286,7 +2192,6 @@ const Check = struct {
     }
 };
 
-/// Sends a plain left click at (col, row) to the view as the terminal reports it: a press, then a release.
 fn clickCell(view: *Self, ctx: *vxfw.EventContext, buffer: *[32]u8, col: u16, row: u16) !void {
     try quoteReport(view, ctx, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}M", .{ col + 1, row + 1 }));
     try quoteReport(view, ctx, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}m", .{ col + 1, row + 1 }));
@@ -2304,8 +2209,6 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
     vtable.now = Clock.now;
     var io = std.testing.io;
     io.vtable = &vtable;
-    // Hand-computed from ConversationViewport.box: "hello there" is 11 cells, so its bubble's text ends 2 cells inside the
-    // view's right edge, and "14:20  ⧉" (8 cells) right-aligns there. An answer's text starts at column 0.
     const stamp: u64 = 1_800_000_000;
     var clock_buffer: [5]u8 = undefined;
     const answer_time = View.clock(stamp, &clock_buffer).?;
@@ -2344,7 +2247,6 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
             if (std.mem.eql(u8, testCell(initial, row, 0), "a")) answer_row = @intCast(row);
             if (std.mem.eql(u8, testCell(initial, row, 0), "n")) next_row = @intCast(row);
         }
-        // The bubble's text row, its lower cap, then the gap; the answer's line, then its gap.
         const bubble_gap = bubble_row.? + 2;
         const answer_gap = answer_row.? + 1;
         try std.testing.expectEqual(bubble_gap + 1, answer_row.?);
@@ -2352,13 +2254,11 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         var ctx: vxfw.EventContext = .{ .io = io, .alloc = alloc, .cmds = .empty };
         var report: [32]u8 = undefined;
 
-        // A click on the bubble reveals its time and copy mark under it.
         try clickCell(&view, &ctx, &report, text_x + 3, bubble_row.?);
         const mark_col = text_end - 1;
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ⧉" }, view.look.quiet);
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
 
-        // A click on the mark copies exactly the message's text once and confirms with ✓ until the deadline.
         try clickCell(&view, &ctx, &report, mark_col, bubble_gap);
         try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
         for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("hello there", command.copy_to_clipboard);
@@ -2370,11 +2270,9 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try view.expireReveal(&ctx, due);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ⧉" }, view.look.quiet);
 
-        // A click on the same message hides the reveal.
         try clickCell(&view, &ctx, &report, text_x, bubble_row.?);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
 
-        // A click on the bubble, then on the answer, moves the reveal to the answer's left edge; its mark copies the answer.
         try clickCell(&view, &ctx, &report, text_x, bubble_row.?);
         try clickCell(&view, &ctx, &report, 2, answer_row.?);
         var answer_text: [16]u8 = undefined;
@@ -2385,7 +2283,6 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
         for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("answer words", command.copy_to_clipboard);
 
-        // A click anywhere else hides it, and so does a click on the blank row away from the mark.
         try clickCell(&view, &ctx, &report, 0, next_row.?);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
         try clickCell(&view, &ctx, &report, 2, answer_row.?);
@@ -2437,22 +2334,18 @@ test "FeedView reveal draws in the blank row under the last message, with or wit
         const alloc = arena.allocator();
         const initial = try testFrame(&view, alloc, 46, 8);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
-        // "hello" is 5 cells, so its text starts at 46 - 2 - 5 = 39; the bubble's top cap is above it.
         var row: u16 = 0;
         while (!std.mem.eql(u8, testCell(initial, row, 39), "h")) row += 1;
         var report: [32]u8 = undefined;
         try clickCell(&view, &ctx, &report, 39, row);
         try std.testing.expect(view.reveal.revealed() != null and !view.reveal.done());
         const frame = try testFrame(&view, alloc, 46, 8);
-        // The blank row under the lower cap is the gap the feed ends with; the reveal draws there and nothing else changes.
-        // With a tail, the tail starts one row below that gap.
         for (0..frame.size.height) |r| for (0..46) |col| {
             if (r == row + 2 and col >= 44 - 8) continue;
             try std.testing.expectEqualDeep(initial.readCell(@intCast(col), @intCast(r)), frame.readCell(@intCast(col), @intCast(r)));
         };
         for ("09:05  ", 36..) |byte, col| try std.testing.expectEqual(byte, testCell(frame, row + 2, col)[0]);
         try std.testing.expectEqualStrings("⧉", testCell(frame, row + 2, 43));
-        // The tail is a child surface: it starts one row below the gap, so it is not in the frame's buffer.
         try std.testing.expectEqual(@as(usize, if (working) 1 else 0), frame.children.len);
         if (working) try std.testing.expectEqual(@as(i17, row) + 3, frame.children[0].origin.row);
         try std.testing.expect(view.drawn.reveal != null);
@@ -2474,7 +2367,6 @@ test "FeedView reveals the latest answer or sent message in the blank row under 
             var answer: viewport.Sized(256, true) = .{};
             try answer.append(T.body_on ++ "answer words\n" ++ T.body_off);
             try answer.prepare();
-            // The latest message is the answer after a sent message, or the sent message after an answer.
             if (latest_answer) try window.append(&.{
                 .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
                 .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&answer), .at = stamp },
@@ -2491,14 +2383,12 @@ test "FeedView reveals the latest answer or sent message in the blank row under 
             defer arena.deinit();
             const alloc = arena.allocator();
             const initial = try testFrame(&view, alloc, 46, 12);
-            // The message's text row: an answer's line starts at column 0; a sent bubble's text ends 2 cells inside column 46.
             var text_row: u16 = 0;
             if (latest_answer) {
                 while (!std.mem.eql(u8, testCell(initial, text_row, 0), "a")) text_row += 1;
             } else {
                 while (!std.mem.eql(u8, testCell(initial, text_row, 33), "h")) text_row += 1;
             }
-            // The blank row the reveal shows in: one below an answer's line, two below a bubble's text (past its lower cap).
             const gap_row: u16 = if (latest_answer) text_row + 1 else text_row + 2;
             for (0..46) |col| try std.testing.expectEqualStrings(" ", testCell(initial, gap_row, col));
             try std.testing.expectEqual(@as(usize, if (working) 1 else 0), initial.children.len);
@@ -2530,8 +2420,6 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
             self.count += 1;
         }
     };
-    // Over two seconds from the first step, past both copies' deadlines, a drag held at the top edge scrolls at
-    // 0, 50, ..., 2000 ms: 41 steps.
     const span_ms = 2000;
     for ([_]bool{ false, true }) |copied_twice| {
         const window = try testWindow();
@@ -2556,7 +2444,6 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
         const frame = try testFrame(&view, alloc, 46, 8);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
         var report: [32]u8 = undefined;
-        // "hello" ends 2 cells inside the right edge, at column 44; its row is followed by the lower cap and the gap.
         var row: u16 = 0;
         while (!std.mem.eql(u8, testCell(frame, row, 39), "h")) row += 1;
         if (copied_twice) {
@@ -2567,7 +2454,6 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
             }
             try std.testing.expectEqual(@as(usize, 2), clipboardCommands(&ctx));
         }
-        // Press on "next", then drag to the top row: the drag is held at the top edge.
         try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;1;{d}M", .{row + 4}));
         try quoteReport(&view, &ctx, "\x1b[<32;1;1M");
         const first = view.selection.?.edge_scroll.scroll_at.?;
@@ -2606,7 +2492,6 @@ fn quoteIntentWitness() !void {
         input.init();
         _ = input.append("leftRIGHT");
         input.editor().setCursor(4);
-        // The answer's blank row under it is the fourth row; a 3-row frame would bottom-anchor past the first line.
         _ = try testFrame(&view, arena.allocator(), 16, 4);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<8;4;3M" else "\x1b[<8;1;1M");
         try std.testing.expect(view.selection.?.purpose == .quote);
@@ -2695,7 +2580,6 @@ fn wrappedQuoteWitness() !void {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u16{ 4, 8, 16, 46, 140 }) |width| {
         input.init();
-        // The answer's blank row under it is one row past its entry lines.
         var height: u16 = 1;
         for (window.heights(.{ .width = width, .method = .unicode })) |entry| for (entry.lines) |rows| {
             height += @intCast(rows);
@@ -2719,7 +2603,6 @@ fn appendQuoteTestRow(window: *Window, position: u64, bytes: []const u8) !void {
 }
 
 test "FeedView canonical failure annotation is exact-key frame decoration rather than a second Message" {
-    // Hand-computed from ConversationViewport.box: the view is the feed column, so the sent bubble hugs "original" (8 cells, band 12 wide) against the view's right edge, band.x = 34 at 46 and 128 at 140, and its first text cell is text_x. The note line starts at column 0.
     for ([_]struct { width: u16, text_x: u16 }{ .{ .width = 46, .text_x = 36 }, .{ .width = 140, .text_x = 130 } }) |case| {
         const width = case.width;
         const x = case.text_x;
@@ -2739,10 +2622,8 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         defer arena.deinit();
         const first = try testFrame(&view, arena.allocator(), width, 7);
         try std.testing.expectEqualStrings("o", testCell(first, 3, x));
-        // The note line is plain, so it is untinted and starts at column 0; its two leading spaces put the N at x 2 (feed_window.zig NoteLine).
         try std.testing.expectEqualStrings("N", testCell(first, 5, 2));
         try std.testing.expectEqual(@as(usize, 1), window.count);
-        // The sent message is the last entry, so the feed's one blank row under it is the only tail row.
         try std.testing.expectEqual(@as(u32, 1), window.tail_rows);
         try std.testing.expectEqualStrings(original, window.document.text());
         const repeated = try testFrame(&view, arena.allocator(), width, 7);
@@ -2756,7 +2637,6 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
 }
 
 test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
-    // Hand-computed from ConversationViewport.box: the view is the feed column, and a sent message is a bubble on its right edge that hugs its text (capped at 56 cells, and at the width less 4). text_x is the bubble's first text cell, band_x and band_w the bubble's span. "short" is 5 cells, so its band is 5 + 4 = 9 wide and starts at width - 9; the long message is capped at 56 cells (42 in a 46-cell view, where its band 42 + 4 fills the view).
     const Bubble = struct { text_x: u16, band_x: u16, band_w: u16 };
     for ([_]struct { width: u16, short: Bubble, long: Bubble }{
         .{ .width = 46, .short = .{ .text_x = 39, .band_x = 37, .band_w = 9 }, .long = .{ .text_x = 2, .band_x = 0, .band_w = 46 } },
@@ -2781,12 +2661,10 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
         var anchor: Feed = .{};
         var view: Self = .{ .window = window, .anchor = &anchor };
         view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .colour = colour });
-        // Night palette: the chat ground is 0x1b,0x21,0x36 and the user band is the midpoint of ground and selvedge; no depth has no background.
         const ground: vaxis.Color = if (colour) .{ .rgb = .{ 0x1b, 0x21, 0x36 } } else .default;
         const user_band: vaxis.Color = .{ .rgb = .{ 0x1f, 0x26, 0x3d } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        // The feed's blank row under the long bubble makes 12 rows at 140 columns; a 10-row frame would bottom-anchor past the short bubble's text.
         const frame = try testFrame(&view, arena.allocator(), width, 12);
         var first: ?u16 = null;
         var second: ?u16 = null;
@@ -2794,7 +2672,6 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
             if (std.mem.eql(u8, testCell(frame, row, case.short.text_x), "s")) {
                 if (first == null) first = @intCast(row) else return error.TestUnexpectedResult;
             }
-            // The long message wraps, so its first text row is the first row with an x at its text edge.
             if (second == null and std.mem.eql(u8, testCell(frame, row, case.long.text_x), "x")) second = @intCast(row);
         }
         const first_row = first orelse return error.TestUnexpectedResult;
@@ -2806,7 +2683,6 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
             try std.testing.expectEqualStrings(" ", gap.char.grapheme);
             try std.testing.expectEqual(ground, gap.style.bg);
             try std.testing.expect(!gap.style.reverse);
-            // The row above the gap is the short bubble's bottom cap, the row below is the long bubble's top cap; each is tinted only across its own bubble.
             for ([_]struct { row: u16, bubble: Bubble }{ .{ .row = gap_row - 1, .bubble = case.short }, .{ .row = gap_row + 1, .bubble = case.long } }) |pad| {
                 const padding = frame.readCell(@intCast(column), pad.row);
                 try std.testing.expectEqualStrings(" ", padding.char.grapheme);
@@ -2820,13 +2696,11 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
     };
 }
 
-/// One frame drawn at `cell` pixels per cell, so tiles are sized; testFrame passes an unknown cell.
 fn testFrameCell(self: *Self, arena: std.mem.Allocator, width: u16, height: u16, cell: vxfw.Size) !vxfw.Surface {
     vxfw.DrawContext.init(.unicode);
     return self.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = cell });
 }
 
-/// Every digest's thumbnail is the same image, id 7, so a tile is a child whose placement carries that id.
 const TestThumbnails = struct {
     fn at(_: *anyopaque, _: [32]u8) ?vaxis.Image {
         return vaxis.Image.init(7, 4, 3);
@@ -2834,8 +2708,6 @@ const TestThumbnails = struct {
 };
 
 test "tiles draw only when the whole band is on screen" {
-    // The feed is bottom-anchored: a tiled "short" message is 8 rows (cap, 4 band rows, text, cap, blank), so its band's first row is at height - 7.
-    // A band whose first row is above the top edge is cut, and stays blank; the tile is 8x3 cells for a 4x3 pixel image at 10x20 cells.
     var document: viewport.Sized(512, true) = .{};
     try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
     try document.prepare();
@@ -2868,7 +2740,6 @@ test "tiles draw only when the whole band is on screen" {
 }
 
 test "tiles past the room show whole tiles and a +N in the row beside them" {
-    // Six 8-cell tiles at 22, 33, 44 and 55 leave 56 cells for the bubble's text, so only four fit beside "+2" at column 66.
     var document: viewport.Sized(512, true) = .{};
     try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
     try document.prepare();
@@ -2896,7 +2767,6 @@ test "tiles past the room show whole tiles and a +N in the row beside them" {
 }
 
 test "a draw keeps the images whose tiles it showed until the next draw, and a draw without thumbnails keeps none" {
-    // The same six-image message as the test above: four tiles fit, so the four images they show are the ones kept, in order.
     var document: viewport.Sized(512, true) = .{};
     try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
     try document.prepare();
@@ -2917,14 +2787,12 @@ test "a draw keeps the images whose tiles it showed until the next draw, and a d
     try std.testing.expectEqual(@as(usize, 4), kept.len);
     for (kept, 1..5) |image, digest| try std.testing.expectEqual(@as(u8, @intCast(digest)), image.digest[0]);
 
-    // A present takes no new draw, so the images stay; the next draw without a thumbnail hook shows none and keeps none.
     view.present(.{ .caps = .{ .width = .unicode, .depth = .none } });
     try std.testing.expectEqual(@as(usize, 4), view.tileImages().len);
     _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
     try std.testing.expectEqual(@as(usize, 0), view.tileImages().len);
 }
 
-/// Records each tile the feed opens: its digest's first byte, its place in the message, and the message's image count.
 const TileClicks = struct {
     count: usize = 0,
     first: u8 = 0,
@@ -2943,7 +2811,6 @@ const TileClicks = struct {
 };
 
 test "a click on a drawn tile opens its image once, on release on the same cell, and a drag or a miss opens nothing" {
-    // The six-image message at 80x8: tiles at columns 22, 33, 44 and 55 on row 1, and "+2" at column 66 beside them.
     var document: viewport.Sized(512, true) = .{};
     try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
     try document.prepare();
@@ -2964,7 +2831,6 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
     defer ctx.cmds.deinit(std.testing.allocator);
 
-    // Press and release on the third tile's cells open its image, the third of six.
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
@@ -2972,7 +2838,6 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     try std.testing.expectEqual(@as(usize, 2), clicks.at);
     try std.testing.expectEqual(@as(usize, 6), clicks.total);
 
-    // A press that drags off its cell opens nothing, and so does a release off the tile it pressed.
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 23 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .drag);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .release);
@@ -2980,13 +2845,11 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
 
-    // The "+2" text beside the tiles is not a tile, so a press there opens nothing.
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
 }
 
-/// Thumbnails for digests whose first byte is 1 only; every other digest has none, as a JPEG or a file with missing bytes does.
 const FirstThumbnailOnly = struct {
     fn at(_: *anyopaque, digest: [32]u8) ?vaxis.Image {
         return if (digest[0] == 1) vaxis.Image.init(7, 4, 3) else null;
@@ -2995,7 +2858,6 @@ const FirstThumbnailOnly = struct {
 
 const SlotLabel = struct { col: u16, number: u8 };
 
-/// One tiled message's slots: the images it lists, its total, and the tile columns and labels a draw must show on its band.
 const SlotCase = struct {
     listed: []const resident.Image,
     total: u32,
@@ -3009,16 +2871,10 @@ fn expectTextAt(surface: vxfw.Surface, row: usize, col: usize, text: []const u8)
 }
 
 test "a history slot shows its tile, or its [Image N] label where no thumbnail is known, and only a tile opens" {
-    // One tiled message at 80x8 with 10x20 cells: a tile is 8 columns wide, a label takes its text's columns, and slots are 3 columns apart.
-    // The band starts on row 1, so tiles sit there and labels on row 2. Digest byte 1 has a thumbnail; the other digests do not.
     const cases = [_]SlotCase{
-        // A thumbnail is known: one tile and no label.
         .{ .listed = &.{.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } }}, .total = 1, .tiles = &.{22}, .kept = 1 },
-        // A JPEG has no thumbnail: its slot is the label "[Image 1]", and no tile is drawn.
         .{ .listed = &.{.{ .digest = @splat(2), .media = .{ .format = .jpeg, .width = 4, .height = 3 } }}, .total = 1, .labels = &.{.{ .col = 22, .number = 1 }}, .kept = 1 },
-        // Missing bytes have no thumbnail just as a JPEG does: the same label, from the same hook answer.
         .{ .listed = &.{.{ .digest = @splat(2), .media = .{ .format = .png, .width = 4, .height = 3 } }}, .total = 1, .labels = &.{.{ .col = 22, .number = 1 }}, .kept = 1 },
-        // A known tile and a label share the row: the label starts after the tile's columns and its gap.
         .{
             .listed = &.{
                 .{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } },
@@ -3029,9 +2885,7 @@ test "a history slot shows its tile, or its [Image N] label where no thumbnail i
             .labels = &.{.{ .col = 33, .number = 2 }},
             .kept = 2,
         },
-        // A row that lists no images but counts three draws a label for each, one slot apart.
         .{ .listed = &.{}, .total = 3, .labels = &.{ .{ .col = 22, .number = 1 }, .{ .col = 34, .number = 2 }, .{ .col = 46, .number = 3 } }, .kept = 0 },
-        // A row that lists no images and no total draws one "[Image 1]".
         .{ .listed = &.{}, .total = 0, .labels = &.{.{ .col = 22, .number = 1 }}, .kept = 0 },
     };
     for (cases) |case| {
@@ -3065,8 +2919,6 @@ test "a history slot shows its tile, or its [Image N] label where no thumbnail i
 }
 
 test "an opened tool output draws its tile over the band at its left edge and a click opens it, or its [Image 1] label where no thumbnail is known" {
-    // An output's band opens the output, so it spans the whole width: the tile is 8 columns at column 0 on row 0, and its label sits on row 1.
-    // The band is four rows and the output's text sits under it on row 4, so a frame five rows tall shows the whole band.
     var document: viewport.Sized(512, true) = .{};
     try document.append(PendingText.tiles_on ++ "first output line\n");
     try document.prepare();
@@ -3092,7 +2944,6 @@ test "an opened tool output draws its tile over the band at its left edge and a 
     try std.testing.expectEqual(@as(u16, 3), tile.surface.size.height);
     try std.testing.expectEqual(@as(u32, 7), tile.surface.buffer[0].image.?.img_id);
 
-    // Press and release on the tile open its image in the history viewer, once.
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
     defer ctx.cmds.deinit(std.testing.allocator);
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 2 }, .press);
@@ -3102,7 +2953,6 @@ test "an opened tool output draws its tile over the band at its left edge and a 
     try std.testing.expectEqual(@as(usize, 0), clicks.at);
     try std.testing.expectEqual(@as(usize, 1), clicks.total);
 
-    // Without a thumbnail the same slot is the label "[Image 1]" on row 1 at column 0, and no tile is drawn.
     var labelled: Self = .{ .window = window, .anchor = &anchor };
     labelled.present(.{ .caps = .{ .width = .unicode, .depth = .none } });
     const label_frame = try testFrameCell(&labelled, arena.allocator(), 80, 5, .{ .width = 10, .height = 20 });
@@ -3113,7 +2963,6 @@ test "an opened tool output draws its tile over the band at its left edge and a 
 }
 
 test "on a mixed row a label opens nothing, and the known tile opens once" {
-    // The mixed row of the test above: a known tile at column 22 and the label "[Image 2]" from column 33.
     var document: viewport.Sized(512, true) = .{};
     try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
     try document.prepare();
@@ -3135,12 +2984,10 @@ test "on a mixed row a label opens nothing, and the known tile opens once" {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
     defer ctx.cmds.deinit(std.testing.allocator);
 
-    // Press and release on the label's cells open nothing.
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 35 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 35 }, .release);
     try std.testing.expectEqual(@as(usize, 0), clicks.count);
 
-    // Press and release on the known tile open its image, the first of two.
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 25 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 25 }, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
@@ -3186,20 +3033,17 @@ fn activityGap() !void {
         var anchor: Feed = .{};
         var view: Self = .{ .window = window, .anchor = &anchor };
         view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .tail = if (kind == 2) null else activity.widget() });
-        // Night palette, as in the SUI-38 test: ground 0x1b,0x21,0x36, user band midpoint of ground and selvedge.
         const ground: vaxis.Color = if (colour) .{ .rgb = .{ 0x1b, 0x21, 0x36 } } else .default;
         const user_band: vaxis.Color = .{ .rgb = .{ 0x1f, 0x26, 0x3d } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const frame = try testFrame(&view, arena.allocator(), width, 8);
         const gap: u32 = if (kind == 0) 1 else 0;
-        // A last sent message keeps its blank row under it with or without a tail (kind 2 has none).
         const end_gap: u32 = if (kind == 0 or kind == 2) 1 else 0;
         try std.testing.expectEqual(end_gap + @as(u32, if (kind == 2) 0 else 1), window.tail_rows);
         if (gap != 0) {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);
-            // The bubble's cap spans its band, which hugs "hello" (5 cells) at the view's right edge: x = 140 - 9 = 131 at 140 columns, 46 - 9 = 37 at 46.
             const cap = frame.readCell(if (width == 140) 131 else 37, row - 1);
             if (colour) try std.testing.expectEqual(user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
             for (0..width) |column| {

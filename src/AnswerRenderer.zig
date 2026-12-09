@@ -103,7 +103,6 @@ pub fn feed(self: *Renderer, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
         if (!self.line_start and self.block.retainedLength() != 0 and bytes.len - offset > 1) {
-            // Prefix classification is complete. The next newline returns to block parsing.
             const ordinary = self.citations.unchangedPrefix(bytes[offset..], '\n');
             if (ordinary.len != 0) {
                 try self.appendParagraph(ordinary);
@@ -221,7 +220,6 @@ fn appendParagraph(self: *Renderer, bytes: []const u8) !void {
 
 fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
     if (length == 0) return;
-    // Inline links borrow held while the committed text renders.
     var storage: [fence_limit]u8 = undefined;
     const end = length - @intFromBool(heading);
     @memcpy(storage[0..end], self.held[0..end]);
@@ -400,7 +398,6 @@ fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary }) !voi
 fn releaseTablePrefix(self: *Renderer, reason: Block.Release) !void {
     const offset = self.block.release(reason);
     if (offset == 0) return;
-    // Keep the table candidate intact while inline links in the paragraph borrow held.
     var storage: [fence_limit]u8 = undefined;
     const end = offset + self.table_len;
     @memcpy(storage[0..end], self.held[0..end]);
@@ -936,7 +933,6 @@ fn showLabel(self: *Renderer, bytes: []const u8, in_alt: bool) !void {
     var index: usize = 0;
     while (index < bytes.len) {
         const byte = bytes[index];
-        // The complete alt label is available here, before an unmatched run can hide its nested labels.
         if (in_alt and byte == '`') {
             const width = try self.replayLiteralTicks(bytes[index..]);
             if (width != 0) {
@@ -2082,7 +2078,6 @@ test "confirmed table runs keep the full bound and overflow literally until a di
         }
     }
 
-    // Cross the bound both inside a row and at the first byte of a following row.
     const columns = "| a | b |\n| --- | --- |\n| ";
     const rest = " | `literal` |\n| **still literal** | x |\n";
     for ([_]bool{ false, true }) |line_boundary| {

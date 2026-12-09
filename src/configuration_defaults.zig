@@ -461,8 +461,6 @@ fn preferenceCases() !void {
         const row = if (index < catalog.shipped.len) &catalog.shipped[index] else null;
         const model = if (row) |r| r.id else "unlisted-model";
         try std.testing.expectEqual(row, catalog.find(catalog.shipped, model));
-        // A request looks up only this model. Verify the whole catalog above
-        // before exercising every preference combination with its matching row.
         const facts: []const catalog.Entry = if (row != null) catalog.shipped[index..][0..1] else &.{};
         for ([_]connection.Name{ testName("codex"), testName("chatgpt"), testName("openai") }) |provider| for (parents) |parent| for (states) |mode_state| for (states) |effort_state| {
             const mode = choice(mode_state, "ask");

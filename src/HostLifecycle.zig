@@ -87,8 +87,6 @@ fn installedVersion(allocator: std.mem.Allocator, io: std.Io, home: []const u8, 
 pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, directory: []const u8, cancellation: ?*const client.Cancellation) !Observation {
     try process.check(cancellation);
     var seen: activation.Seen = .{};
-    // The error name or differing identity fact of the read that refused, so a
-    // Host left running says which check held it back.
     var cause: []const u8 = "";
     var observed: client.HostControlObservation = undefined;
     var snapshot: ?identity.Snapshot = null;
@@ -155,8 +153,6 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
     };
 }
 
-/// Why the last read does not confirm the observed Host, or null when the same
-/// process, instance, Store and start time still answer.
 fn confirmation(observed: client.HostControlObservation, confirmed: anyerror!client.HostControlObservation, started: anyerror!u64, snapshot_started: u64) ?[]const u8 {
     const current = confirmed catch |err| return @errorName(err);
     if (observed.difference(current)) |fact| return @tagName(fact);
@@ -216,7 +212,6 @@ const DraftCheckContext = union(enum) {
     absent,
     running: struct { host: client.HostControlObservation, started: u64 },
 
-    /// Recheck the selected scope before presenting evidence from the child.
     fn stillSelected(self: DraftCheckContext, init: std.process.Init, dir: []const u8) bool {
         return switch (self) {
             .absent => client.hostStatus(init.io, dir) == .unavailable,
@@ -381,7 +376,6 @@ fn arguments(allocator: std.mem.Allocator, binary: []const u8, request: host_sta
     return argv.toOwnedSlice(allocator);
 }
 
-/// A finished child run as the activation core reads it; the refusal is parsed only from a failure.
 fn childRun(allocator: std.mem.Allocator, result: process.Result) !activation.Run {
     const succeeded = result.term.success();
     return .{ .succeeded = succeeded, .refusal = if (succeeded) null else try refusal(allocator, result), .stdout = result.stdout };

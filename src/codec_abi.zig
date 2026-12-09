@@ -41,8 +41,6 @@ pub const ItemKind = enum(u8) {
     image_tool_open,
     image_tool_close,
 
-    /// Request-only: asks the model to summarize the context before it as text (Host-written compaction), with the
-    /// summary instructions in handle 0. The request then forbids tool calls.
     summary_request,
 
     pub fn resumes(self: ItemKind) bool {
@@ -69,8 +67,6 @@ pub const PartArray = enum(u8) { none = 0, content = 1, summary = 2 };
 
 pub const Dialect = enum(u8) { openai_responses, anthropic_messages };
 
-/// How framing an imported assistant item fails. `ForeignReasoning`: a reasoning bag is not
-/// one this codec's provider sends, so the importer drops it and frames the item again.
 pub const FrameError = std.Io.Writer.Error || error{ ForeignReasoning, OutOfMemory };
 
 pub const Item = union(ItemKind) {

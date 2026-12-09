@@ -24,9 +24,7 @@ consent: ?ConsentPolicy.Pending = null,
 drawn: struct { first: Position = .{}, rows: u16 = 0 } = .{},
 height: u16 = 1,
 colour: bool,
-/// Built and not yet torn down.
 live: bool = false,
-/// A chat has used it since it was built.
 lent: bool = false,
 
 pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map, colour: bool) !void {
@@ -44,7 +42,6 @@ pub fn deinit(self: *Self) void {
     std.debug.assert(self.memory.used == 0);
 }
 
-/// Readies the screen for the chat about to open: one a chat already used is built afresh.
 pub fn lend(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !void {
     if (self.lent) {
         self.deinit();
@@ -120,12 +117,10 @@ fn lineStart(document: *const Document, line: usize) ?usize {
     return offset;
 }
 
-/// The document a page view or the consent card's preview draws.
 pub fn shownPage(self: *Self) *const Document {
     return &self.browsing;
 }
 
-/// Continues the consent preview from `next`, where its last frame stopped.
 pub fn continuePreview(self: *Self, next: Position) void {
     self.browsing.top = next;
 }
@@ -218,7 +213,6 @@ pub fn withdrawAction(self: *Self) void {
     self.action_view = null;
 }
 
-/// The one record of a frame's size; `first` is the drawn document's top and is only read off the feed.
 pub fn measured(self: *Self, size: vaxis.vxfw.Size, first: ?Position) void {
     self.height = size.height;
     self.vx.screen.width = size.width;
@@ -319,13 +313,11 @@ test "SUI-177 an Action is complete when its shown text fits, however many leade
     }
 }
 
-/// Puts a fresh screen in `view` with or without a held Action, through the verbs; null when no verb sequence reaches it.
 fn reach(screen: *Self, file: std.Io.File, view: ViewKind, held: bool) !?void {
     switch (view) {
         .feed => if (held) return null,
         .inspection => try screen.showFile(std.testing.io, file, .inspection),
         .details => try screen.showFile(std.testing.io, file, .details),
-        // An Action view always holds its Action.
         .action => if (held) try screen.showFile(std.testing.io, file, .action) else return null,
     }
     if (held and view != .action) try screen.prepareAction(std.testing.io, file);

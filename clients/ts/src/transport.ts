@@ -6,8 +6,6 @@ import { request, type IncomingMessage } from "node:http";
 import { RuiRequestError, type RequestAnswer } from "./errors.ts";
 import type { components } from "./wire.ts";
 
-/** The first 8 hex digits of SHA-256 over openapi.json (src/wire_version.zig). A packed release carries the value
- * scripts/pack.mjs computed; a checkout hashes the document itself. */
 export const WIRE_VERSION = wireVersion();
 
 function wireVersion(): string {

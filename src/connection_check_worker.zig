@@ -12,10 +12,8 @@ const argument = @import("cli_invocation.zig").host_check_connection_argument;
 pub const max_document_bytes = settings.max_document_bytes;
 const magic = "RuiCheck2";
 const prefix_bytes = magic.len + 4 + 2;
-/// The worker's own deadline for listing and test request together, inside the parent's wait for its reply.
 const probe_timeout: std.Io.Duration = .fromSeconds(20);
 const worker_timeout: std.Io.Duration = .fromSeconds(23);
-/// Listing verdict, request verdict, the refused request's status and its report's length, then the report.
 const reply_head_bytes = 1 + 1 + 2 + 2;
 const max_reply_bytes = reply_head_bytes + max_report_bytes;
 
@@ -84,7 +82,6 @@ const RequestReport = enum(u8) {
     rejected,
 };
 
-/// The reply's bytes: fixed for every outcome but a refused test request, which carries its report line.
 fn encodeReply(answer: Outcome, out: *[max_reply_bytes]u8) []const u8 {
     const request: check.Request = switch (answer) {
         .observed => |result| result.request,
@@ -157,7 +154,6 @@ pub fn launch(init: std.process.Init, candidate: Candidate, cancel: capture.Canc
     const writer = child.stdin.?.handle;
     try transfer.nonblocking(reader);
     try transfer.nonblocking(writer);
-    // Retain the writer after delivering the frame. Closing it cancels work in the child.
     const control = std.c.fcntl(writer, std.posix.F.DUPFD_CLOEXEC, @as(c_int, 3));
     if (control < 0) return error.SystemResources;
     var delivery: transfer.Transfer = .{ .input = writer, .bytes = input };
@@ -169,7 +165,6 @@ pub fn launch(init: std.process.Init, candidate: Candidate, cancel: capture.Canc
     }
 
     const deadline = until(io, worker_timeout);
-    // One byte past the longest reply, so an overlong one is seen rather than cut.
     var output: [max_reply_bytes + 1]u8 = undefined;
     var used: usize = 0;
     while (true) {

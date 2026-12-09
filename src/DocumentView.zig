@@ -15,7 +15,6 @@ const style = @import("widget_style.zig");
 pub const Props = struct {
     caps: Caps = .{},
     document: *const viewport.Document,
-    /// The screen's colour setting; false draws every role in the plain style.
     colour: bool = true,
 };
 
@@ -57,7 +56,6 @@ pub const Handler = struct {
     action_at: ?*const fn (*anyopaque, viewport.Position) bool = null,
 };
 
-/// The person's press and drag over the document; text_drag decides what it means.
 pub const Selection = text_drag.Drag(viewport.Position);
 
 const Point = text_drag.Cell;
@@ -76,7 +74,6 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
-/// Takes this frame's inputs; the view is unmeasured until it draws.
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
     self.look = .of(props.caps);
@@ -449,7 +446,6 @@ const Harness = struct {
         gpa.destroy(self);
     }
 
-    /// Presents the document the view already shows, as appDraw presents each frame.
     fn frame(self: *Harness) !vxfw.Surface {
         self.transcript.present(.{ .caps = self.caps, .document = self.transcript.props.document });
         return self.transcript.widget().draw(.{ .arena = self.arena.allocator(), .cell_arena = self.arena.allocator(), .min = .{}, .max = .{ .width = self.size.width, .height = self.size.height }, .cell_size = .{} });

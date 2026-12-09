@@ -1,13 +1,7 @@
-//! What a Zig source contributes to the code that runs outside its tests: the tokens outside `test`
-//! blocks, and the relative `.zig` files those tokens import. Comments, doc comments, formatting and
-//! tests change neither. build/product.zig keys the Store statement table with it.
 const std = @import("std");
 const Tokenizer = std.zig.Tokenizer;
 const Token = std.zig.Token;
 
-/// Feeds every code token outside `test` blocks and comments to `hash` (anything with `update([]const u8)`),
-/// each followed by a 0 byte, so the digest moves only when that code does. The values of the top-level
-/// `const` declarations named in `skipped` are left out too: a caller keys them another way.
 pub fn hashCode(hash: anytype, source: [:0]const u8, skipped: []const []const u8) void {
     var tokens: Code = .{ .tokenizer = .init(source) };
     var depth: usize = 0;
@@ -35,10 +29,8 @@ fn isSkipped(name: []const u8, skipped: []const []const u8) bool {
     return false;
 }
 
-/// What a file names outside `test` blocks: a relative `.zig` file, a named module, or an embedded file.
 pub const Input = union(enum) { file: []const u8, module: []const u8, embed: []const u8 };
 
-/// Calls `found.add(input)` for each `@import("...")` and `@embedFile("...")` outside `test` blocks, as written.
 pub fn eachImport(found: anytype, source: [:0]const u8) !void {
     var tokens: Code = .{ .tokenizer = .init(source) };
     while (tokens.next()) |token| {
@@ -55,7 +47,6 @@ pub fn eachImport(found: anytype, source: [:0]const u8) !void {
     }
 }
 
-/// The source's tokens with doc comments and `test` declarations (name and body) left out.
 const Code = struct {
     tokenizer: Tokenizer,
 
@@ -71,7 +62,6 @@ const Code = struct {
         }
     }
 
-    /// Skips a declaration's type and value through its closing `;`.
     fn skipValue(code: *Code) void {
         var depth: usize = 0;
         while (true) {

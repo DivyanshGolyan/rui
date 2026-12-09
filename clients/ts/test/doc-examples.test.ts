@@ -14,7 +14,6 @@ const repository = fileURLToPath(new URL("../../../", import.meta.url));
 const client = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const run = promisify(execFile);
 
-/** The one `ts` block under `heading` in a Markdown file, exactly as a reader copies it. */
 function example(file: string, heading: string): string {
 	const text = readFileSync(join(repository, file), "utf8");
 	const start = text.indexOf(`\n${heading}\n`);
@@ -30,10 +29,6 @@ const EXAMPLES = [
 	{ file: "docs/integrating-rui.md", heading: "## Send work and wait for an answer" },
 ] as const;
 
-/**
- * Runs every TypeScript example a new user copies, unchanged except for where `ruicode` points:
- * a stand-in that sends the example's own settings to a local provider and this build's `rui`.
- */
 test("TS-9 the documented TypeScript examples answer and fail loudly", { skip: binary ? false : "set RUI_BINARY to a built rui", timeout: 60_000 }, async (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-docs-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));

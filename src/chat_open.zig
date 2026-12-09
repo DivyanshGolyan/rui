@@ -1,13 +1,8 @@
-//! When a chat opens a feed row in place, and when it reveals an Activity it was asked to
-//! show: from the ask to the read that answers it. A read's answer shows only while the ask it was
-//! made for is still the page's latest. Pure: no allocator, no I/O. The shell reports keys,
-//! frames, scrolls and settled reads, and runs the reads this asks for.
 
 const std = @import("std");
 const reader_policy = @import("session_reading.zig");
 const Asked = reader_policy.Asked;
 
-/// `Target` names what a read opens (a message or a tool's output); `Key` names an Activity row.
 pub fn Opening(comptime Target: type, comptime Key: type) type {
     return struct {
         const Self = @This();
@@ -16,43 +11,29 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
 
         queued: union(enum) { none, ready: Request } = .none,
         reading: ?Request = null,
-        /// An Activity to reveal once nothing covers the feed, then the ask its read was made under.
         reveal: union(enum) { none, queued: Key, reading: Asked } = .none,
-        /// Counts the page's asks to open or reveal; a read answers only the ask it was made for.
         generation: u64 = 0,
-        /// Messages sent so far: an ask made before a send no longer shows its answer.
         sent: u64 = 0,
 
         pub const Event = union(enum) {
-            /// A newer ask supersedes the queued open and reveal.
             dropped,
-            /// Reveal this Activity once the Session has opened.
             reveal: Key,
-            /// The feed scrolled: an Activity being revealed would no longer land where it was asked.
             scrolled,
             opened: Request,
-            /// The reader is free. `covered` says something (an opening, an action or a consent)
-            /// covers the feed, so a reveal waits.
             reader_idle: struct { covered: bool },
-            /// The chat sent a message.
             message_sent,
-            /// The read for a message or tool ended, with the page's ask when it completed.
             read_settled: ?Asked,
-            /// The read for a reveal ended, with the page's ask when it completed.
             reveal_settled: ?Asked,
         };
 
         pub const Effect = union(enum) {
             none,
-            /// Show the feed and read toward this Activity.
             reveal: Key,
             launch: Request,
             show: Request,
-            /// The reveal's read answers the current ask: show what it staged.
             show_reveal,
         };
 
-        /// The page's ask now, over `place`.
         pub fn asked(self: *const Self, place: reader_policy.Place) Asked {
             return .{ .place = place, .sent = self.sent, .generation = self.generation };
         }
@@ -119,7 +100,6 @@ test "an open request waits for its frame or an idle reader, and shows only an a
     _ = open.update(.{ .opened = opened });
     try std.testing.expectEqual(opened, open.update(idle).launch);
     try std.testing.expect(open.update(idle) == .none);
-    // An ask during the read queues behind it; the read's answer shows only while its ask is current.
     try std.testing.expectEqual(opened, open.update(.{ .read_settled = current }).show);
 
     const now = open.asked(.feed);
@@ -175,7 +155,6 @@ test "a reveal waits until nothing covers the feed and the reader is free, and s
 test "which read goes ahead when the reader is free, and what a scroll cancels" {
     const Step = union(enum) {
         event: Open.Event,
-        /// Ask to open a row under the page's current ask.
         open,
         idle: bool,
         settled,

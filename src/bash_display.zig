@@ -1,43 +1,28 @@
-//! A Bash result as people read it: what the command printed, without the report around it. The stored result starts
-//! with a status line (`Bash succeeded. Exit code: 0.`) and any notes, then labels each stream (`stdout:`, `stderr:`).
-//! A plain success's status line goes; any other status and its notes move to the end; the first stream's label goes,
-//! and `stderr:` stays only where it follows stdout. Text whose first line is not a Bash status line (`Bash <code>.
-//! Exit code: N.`, `Signal: N.` or `Unknown process status: N.`) passes as it is.
 const std = @import("std");
 
 const success = "Bash succeeded. Exit code: 0.";
 const stdout_label = "stdout:";
 const stderr_label = "stderr:";
-/// Longer report lines are not Bash's own: the text shows as stored.
 const max_report = 2048;
 
-/// Streams the shown text into `Sink` (anything with `feed([]const u8)`), a piece at a time.
 pub fn Lines(comptime Sink: type) type {
     return struct {
         const Self = @This();
 
         sink: Sink,
         part: Part = .report,
-        /// The report line being read, or the start of a stream line that may be a label.
         line: [max_report]u8 = undefined,
         line_length: usize = 0,
-        /// The status and notes, written after the streams.
         report: [max_report]u8 = undefined,
         report_length: usize = 0,
-        /// The last byte written, so the status starts on a line of its own.
         last: ?u8 = null,
-        /// The status line is still being read: it decides whether this is a Bash result.
         first: bool = true,
         stdout: bool = false,
 
         const Part = enum {
-            /// The status line and notes, before any stream.
             report,
-            /// A stream line that might still be a label.
             label,
-            /// The rest of a stream line.
             text,
-            /// Not a Bash result: everything passes.
             plain,
         };
 
@@ -45,7 +30,6 @@ pub fn Lines(comptime Sink: type) type {
             for (bytes) |c| self.part = try self.step(c);
         }
 
-        /// Ends the text: the last line, then the status and notes where they were kept.
         pub fn finish(self: *Self) !void {
             switch (self.part) {
                 .report => try self.reportLine(),
@@ -78,7 +62,6 @@ pub fn Lines(comptime Sink: type) type {
                     const line = self.line[0..self.line_length];
                     if (self.first and !status(line)) return self.giveUp('\n');
                     self.first = false;
-                    // A stream's label ends the report.
                     const label = std.mem.eql(u8, line, stdout_label) or std.mem.eql(u8, line, stderr_label);
                     if (!label and !try self.keep(line)) return self.giveUp('\n');
                     self.stdout = std.mem.eql(u8, line, stdout_label);
@@ -93,7 +76,6 @@ pub fn Lines(comptime Sink: type) type {
                         try self.flushLabel();
                         return .text;
                     }
-                    // A `stderr:` after stdout starts its stream; its label stays to say which is which.
                     try self.flushLabel();
                     try self.out("\n");
                     return .label;
@@ -101,7 +83,6 @@ pub fn Lines(comptime Sink: type) type {
             }
         }
 
-        /// Keeps a report line for the end; a plain success's status line goes. False when it does not fit.
         fn keep(self: *Self, line: []const u8) !bool {
             if (self.report_length == 0 and std.mem.eql(u8, line, success)) return true;
             const gap: usize = @intFromBool(self.report_length != 0);
@@ -128,7 +109,6 @@ pub fn Lines(comptime Sink: type) type {
             if (held.len != 0) try self.out(held);
         }
 
-        /// Not a Bash result after all: what was held goes out as stored, and so does the rest.
         fn giveUp(self: *Self, next: ?u8) !Part {
             if (self.report_length != 0) {
                 try self.sink.feed(self.report[0..self.report_length]);
@@ -149,7 +129,6 @@ pub fn Lines(comptime Sink: type) type {
     };
 }
 
-/// Whether `line` is the status line Bash writes first: `Bash <code>. ` and how the process ended.
 fn status(line: []const u8) bool {
     if (!std.mem.startsWith(u8, line, "Bash ")) return false;
     var rest = line["Bash ".len..];

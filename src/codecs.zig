@@ -97,15 +97,12 @@ pub fn compacts(codec: Codec) bool {
     };
 }
 
-/// Whether the Host writes this codec's compactions with its built-in summary instructions when the Session has
-/// none of its own: a Responses version without provider compaction.
 pub fn summarizes(codec: Codec) bool {
     return switch (codec) {
         inline else => |tag| module(tag).summarizes,
     };
 }
 
-/// Writes one imported assistant item as the response stream `codec` would have received.
 pub fn frameImport(codec: Codec, arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
     return switch (codec) {
         inline else => |tag| module(tag).frameImport(arena, writer, model, replies),

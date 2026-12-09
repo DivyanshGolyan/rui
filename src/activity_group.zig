@@ -1,17 +1,12 @@
-//! Which running batch the activity tail draws whole: the one transition a click takes, and the one test drawing asks.
 const std = @import("std");
 
-/// The open batch group, named by its operation. It closes by itself when the tail moves to another batch, because
-/// `shows` answers yes only for that operation.
 pub const OpenGroup = struct {
     operation: ?u64 = null,
 
-    /// After a click on a call row of batch `operation`: a click on the open group closes it, any other click opens its group.
     pub fn clicked(self: OpenGroup, operation: u64) OpenGroup {
         return .{ .operation = if (self.operation == operation) null else operation };
     }
 
-    /// Whether the batch of `operation` draws whole.
     pub fn shows(self: OpenGroup, operation: u64) bool {
         return self.operation == operation;
     }
