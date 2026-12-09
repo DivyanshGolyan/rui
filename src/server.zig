@@ -330,41 +330,13 @@ const Intake = struct {
                 return;
             };
             reply.deinit();
-            const status: u16 = switch (err) {
-                error.ClientCapacity, error.ControlCapacity, error.DiscoveryCapacity, error.OutOfMemory, error.LinesFull, error.HostStopping => 503,
-                error.HostInstanceChanged => 409,
-                error.CanonicalStoreFailure => 500,
-                error.ScratchCapacityExhausted => 507,
-                error.UnsupportedControl => 501,
-                error.RequestIdentityExhausted => 500,
-                error.EnvironmentTooLarge => 413,
-                else => 400,
-            };
-            const code = switch (err) {
-                error.ClientCapacity => "ordinary_capacity_exhausted",
-                error.LinesFull => "line_capacity_exhausted",
-                error.CanonicalStoreFailure => "canonical_store_failure",
-                error.HostStopping => "host_stopping",
-                error.HostInstanceChanged => "host_instance_changed",
-                error.ControlCapacity => "control_capacity_exhausted",
-                error.DiscoveryCapacity => "discovery_capacity_exhausted",
-                error.RequestTooLarge => if (self.route == .host_info) "DiscoveryRequestTooLarge" else if (self.route == .action_publish or self.route == .session_search) "too_large" else "control_request_too_large",
-                error.ContentTooLarge => if (self.route == .action_publish) "too_large" else @errorName(err),
-                error.RequestIdentityExhausted => "request_identity_exhausted",
-                error.UnsupportedControl => "control_surface_enters_in_later_slice",
-                error.EnvironmentRequired => "environment_required",
-                error.EnvironmentTooLarge => "environment_too_large",
-                error.InvalidEnvironment => "invalid_environment",
-                error.InvalidSince => "invalid_since",
-                else => @errorName(err),
-            };
-            const kind: protocol.ErrorType = switch (err) {
-                error.ClientCapacity, error.ControlCapacity, error.DiscoveryCapacity, error.OutOfMemory, error.LinesFull, error.HostStopping => .busy,
-                error.CanonicalStoreFailure => .invocation_error,
-                error.UnsupportedControl => .unsupported,
-                else => .invocation_error,
-            };
-            refuse(reply, status, kind, code);
+            const refusal: intake_transitions.Exchange.Refusal = .of(err, switch (self.route orelse .message) {
+                .host_info => .discovery,
+                .action_publish => .publish,
+                .session_search => .search,
+                else => .other,
+            });
+            refuse(reply, refusal.status, refusal.kind, refusal.code);
             self.apply(if (reply.advance(self.fd) catch true) .refusal_done else .refusal_pending);
         }
 

@@ -179,7 +179,6 @@ shell-decision line_intake.Pool.service 16
 shell-decision mcp/Connection.step 31
 shell-decision mcp/Listing.advance 17
 shell-decision mcp/Running.start 11
-shell-decision mcp/Subscription.advance 11
 shell-decision mcp/auth_refresh.refresh 17
 shell-decision mcp/sign_in_flow.run 32
 shell-decision mcp/stdio_process.Child.read 12
@@ -207,7 +206,7 @@ shell-decision read_transcript.outline 17
 shell-decision read_transcript.run 42
 shell-decision server.Intake.Exchange.read 37
 shell-decision server.Intake.serviceWorkers 21
-shell-decision server.serve 109
+shell-decision server.serve 104
 shell-decision server_execution.NativeTurn.admitModel 16
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
@@ -232,7 +231,7 @@ shell-decision server_mcp_tasks.Tasks.service 31
 shell-decision server_read_image.Calls.admit 18
 shell-decision server_replies.Replies.prepare 13
 shell-decision server_replies.Replies.prepareConfigure 17
-shell-decision server_replies.Replies.submitMessageInput 15
+shell-decision server_replies.Replies.submitMessageInput 14
 shell-decision server_replies.renderModelRefresh 12
 shell-decision server_reply.Reply.advance 22
 shell-decision server_timer.Calls.admit 13
