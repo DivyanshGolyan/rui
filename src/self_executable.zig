@@ -1,5 +1,3 @@
-//! The running build's own executable, pinned once when the process starts.
-//!
 //! Every place that launches "this same build again" (the upgrade's Host
 //! coordinator, a Host child, the macOS malloc re-exec, the Bash PATH entry)
 //! reads it here. `std.process.executablePath` must not be called for that:
@@ -23,7 +21,6 @@ pub fn pin(io: std.Io) !void {
     pinned = buffer[0..length :0];
 }
 
-/// Adopt the process owner's original path across a separately linked object.
 pub fn adoptPinned(value: [:0]const u8) void {
     if (pinned) |existing| {
         std.debug.assert(std.mem.eql(u8, existing, value));

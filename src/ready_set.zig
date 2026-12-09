@@ -15,7 +15,6 @@ const model_count = std.enums.values(ModelKind).len;
 const lane_count = std.enums.values(Lane).len;
 
 pub const Readiness = struct {
-    /// Served position of the Session's provider; null when unserved: its model keys are never picked.
     provider: ?Bucket,
     message: ?u64 = null,
     open_turn_message: ?u64 = null,
@@ -25,7 +24,6 @@ pub const Readiness = struct {
     retrying: bool = false,
     retry_waiting: bool = false,
 
-    /// The row without its retry bits, which the set keeps apart from Slots.
     fn keyed(row: Readiness) Readiness {
         var out = row;
         out.retrying = false;
@@ -51,8 +49,6 @@ pub const ReadySet = struct {
     models: [model_count][max_providers]Vec(Entry) = @splat(@as([max_providers]Vec(Entry), @splat(Vec(Entry){}))),
     declined: Vec(Entry) = .{},
     lanes: [lane_count]Vec(Entry) = @splat(Vec(Entry){}),
-    /// Sessions whose open Turn may retry, and those waiting for a scheduled retry, kept apart from Slots: every
-    /// running Turn may retry, so most Sessions hold only these bits.
     retrying_ids: Vec(Id) = .{},
     retry_waiting_ids: Vec(Id) = .{},
 
@@ -73,8 +69,6 @@ pub const ReadySet = struct {
         for (&set.lanes) |*vec| vec.deinit(gpa);
     }
 
-    /// Replaces `session`'s readiness; null or an empty row frees its Slot. On error.OutOfMemory the set is
-    /// exactly as it was before the call.
     pub fn apply(set: *ReadySet, gpa: std.mem.Allocator, session: Id, row: ?Readiness) error{OutOfMemory}!void {
         const at = lowerSession(set.sessions.slice(), session);
         const existing: ?u32 = if (at < set.sessions.len and std.mem.eql(u8, &set.sessions.items[at].session, &session))
@@ -113,8 +107,6 @@ pub const ReadySet = struct {
         set.trim(gpa);
     }
 
-    /// Gives back what a busy spell grew: with no Session holding keyed work no Slot is kept, and every index keeps
-    /// at most four times what it holds. Slots stay while any is taken, as indexes name them by position.
     fn trim(set: *ReadySet, gpa: std.mem.Allocator) void {
         set.retrying_ids.trim(gpa);
         set.retry_waiting_ids.trim(gpa);
@@ -181,7 +173,6 @@ pub const ReadySet = struct {
         return set.retry_waiting_ids.len > 0;
     }
 
-    /// How many Sessions hold keyed work or a retry bit.
     pub fn len(set: *const ReadySet) usize {
         var count = set.sessions.len;
         for (set.retrying_ids.slice()) |id| count += @intFromBool(set.rowOf(id) == null);
@@ -189,8 +180,6 @@ pub const ReadySet = struct {
         return count;
     }
 
-    /// Whether `kept` equals `fresh`, except that a Session in `stale` may hold more in `kept` than in `fresh`:
-    /// work a commit that did not touch it ended.
     pub fn matches(kept: *const ReadySet, fresh: *const ReadySet, stale: []const Id) bool {
         for (kept.sessions.slice()) |entry| {
             if (fresh.rowOf(entry.session) == null and !contains(stale, entry.session)) return false;
@@ -255,7 +244,6 @@ pub const ReadySet = struct {
     }
 };
 
-/// Whether `kept` holds every Id `fresh` does, and more only for Ids in `stale`.
 fn idsMatch(kept: []const Id, fresh: []const Id, stale: []const Id) bool {
     for (fresh) |id| if (!sorted(kept, id)) return false;
     for (kept) |id| if (!sorted(fresh, id) and !contains(stale, id)) return false;
@@ -277,7 +265,6 @@ fn sorted(ids: []const Id, id: Id) bool {
     return at < ids.len and std.mem.eql(u8, &ids[at], &id);
 }
 
-/// Whether one Session belongs in a sorted Id list, and the change `apply` makes to bring it there.
 const Membership = struct {
     ids: *Vec(Id),
     at: usize,
@@ -404,7 +391,6 @@ fn Vec(comptime T: type) type {
             self.len += 1;
         }
 
-        /// Halves the capacity while a quarter or less of it is used.
         fn trim(self: *Self, gpa: std.mem.Allocator) void {
             if (self.items.len <= 8 or self.len * 4 > self.items.len) return;
             const half = self.items.len / 2;

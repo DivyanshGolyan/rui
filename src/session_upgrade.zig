@@ -15,8 +15,6 @@ pub const After = enum {
         reobserved,
     };
 
-    /// A blocked Upgrade stays blocked through an unchanged run: only another
-    /// Upgrade or a changed Rui lifts a block, and a listing does not.
     pub fn next(self: After, event: Event) After {
         return switch (event) {
             .run_ended => |outcome| switch (outcome) {
@@ -57,23 +55,17 @@ pub fn relaunch(outcome: Outcome, has_guidance: bool) bool {
     };
 }
 
-/// What the open chat is doing when an Upgrade asks: typed work not yet run, and workers not yet joined.
 pub const Busy = struct {
-    /// A typed chat edit waits to be saved, or a typed command waits to run.
     queued: bool = false,
-    /// A typed command's inspection runs.
     inspecting: bool = false,
-    /// A worker runs, or ended and is not yet joined: the chat's read, its send and its skills read.
     reading: bool = false,
     sending: bool = false,
     loading_skills: bool = false,
 
-    /// An Upgrade may start only with no typed work waiting or running, so it never drops an edit or a command.
     pub fn admits(self: Busy) bool {
         return !self.queued and !self.inspecting;
     }
 
-    /// The chat is at rest for an Upgrade only with every worker joined.
     pub fn atRest(self: Busy) bool {
         return !self.reading and !self.sending and !self.loading_skills;
     }
@@ -126,15 +118,11 @@ pub const Upgrade = struct {
     }
 };
 
-/// What the open chat owes once an Upgrade ends: an Activity read under the new Rui, when it has one.
 pub const Chat = struct {
     owes_read: bool = false,
 
     pub const Event = union(enum) {
-        /// The chat let go of its work for an update. Only a chat with a Session owes a fresh read, and
-        /// only from here: an older read cannot attest to the Activity after the update.
         quiesced: struct { addressed: bool },
-        /// An Activity read landed.
         read_landed,
     };
 
@@ -152,7 +140,6 @@ pub const Chat = struct {
     pub const Reader = enum { idle, running, done };
     pub const Reread = enum { none, settle, read };
 
-    /// While the chat reads itself again after an update: settle a finished read, start the owed one, or neither.
     pub fn reread(self: Chat, upgrade: Upgrade, reader: Reader) Reread {
         if (self.phase(upgrade) != .reobserving) return .none;
         return switch (reader) {

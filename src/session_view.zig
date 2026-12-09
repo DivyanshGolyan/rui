@@ -67,7 +67,6 @@ pub fn clock(second: u64, buffer: *[5]u8) ?[]const u8 {
     return std.fmt.bufPrint(buffer, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(local.hour)), @as(u8, @intCast(local.min)) }) catch unreachable;
 }
 
-/// A sent message's time, sent behind the concealed sidenote mark so no line draws it; the feed shows it only on a reveal. The bubble marks the message, so its text starts the line with no mark.
 pub fn userPrefix(sink: anytype, admitted_at: u64) !void {
     var buffer: [5]u8 = undefined;
     const time = clock(admitted_at, &buffer) orelse return;
@@ -155,7 +154,6 @@ pub const Collapsed = struct {
     ordinal: u64,
     content: content_value.Value,
     row: bool,
-    /// Set for a part of the tool row at position/ordinal, which opens in place inside that row.
     part: ?tool_fold.Side = null,
 
     pub fn at(self: Collapsed) value_reads.At {
@@ -229,7 +227,6 @@ pub fn UserBody(comptime Sink: type) type {
             var collapsed = false;
             if (self.whole) {
                 try self.escaped.finish();
-                // An opened message ends in the mark that closes it, where its summary stood.
                 if (target) |value| {
                     try Text.writeBody(self.output(), "\n");
                     try writeCollapsed(self.output(), value, Mark.summary ++ "┄ show less" ++ Mark.reset);
@@ -390,7 +387,6 @@ test "a long user Message opened in place shows all of its lines and ends in the
         var body: UserBody(*Sink) = undefined;
         try body.init(&sink, text.len, opened);
         try body.feed(text);
-        // Both ways end in a keyed mark: the summary that opens it, or the one that closes it.
         try std.testing.expect(try body.finishMessage(target));
         const shown = sink.bytes[0..sink.length];
         try std.testing.expectEqual(opened, std.mem.indexOf(u8, shown, "6") != null);
@@ -743,7 +739,6 @@ pub fn actionToolFromCapture(observed: *const protocol_reply.Current, io: std.Io
             switch (attention) {
                 .unresolved => |row| if (row.action.value == self.action) {
                     if (self.selected != null) return error.InvalidObservation;
-                    // A call whose name a database team deleted (#2371) offers no permission to draw.
                     const name = row.tool.name() orelse return;
                     var tool: ActionTool = .{ .name = .{}, .description = (row.presentation.value.line orelse return error.InvalidObservation).description() orelse return error.InvalidObservation };
                     try tool.name.set(name);
@@ -1277,7 +1272,6 @@ pub fn message(requests: client.Requests, store: []const u8, session: []const u8
     return messageWith(client.SessionReads.selected(requests, store, session), scratch, item, value, labels, tiles, false, sink, colour);
 }
 
-/// `opened_in_place` draws the whole text of a message that would otherwise collapse, ending in a mark that closes it again.
 fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, opened_in_place: bool, sink: anytype, colour: bool) !void {
     if (!visibleMessage(value)) return;
     if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, colour);
@@ -1308,9 +1302,7 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
     if (comptime std.meta.hasMethod(@TypeOf(sink), "userMessage")) try sink.userMessage(false);
 }
 
-/// Drawn where a message's text would be when a database team deleted its content (#2371).
 pub const unavailable_body = Mark.body ++ Mark.summary ++ unavailable_words ++ Mark.reset ++ "\n";
-/// What a client shows for content a database team deleted (#2371).
 pub const unavailable_words = "content unavailable";
 
 fn open(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value, tiles: bool) !value_reads.Display {
@@ -1324,7 +1316,6 @@ fn stream(reads: client.SessionReads, display: *const value_reads.Display, targe
     if (try display.streamBound(target)) |failure| return reads.failRead(failure);
 }
 
-/// Streams `value` into `target`; returns whether its images are drawn as tiles outside the text, which `tiles` asks for.
 fn content(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value, target: anytype, tiles: bool) !bool {
     const display = try open(reads, scratch, item, value, tiles);
     try stream(reads, &display, target);
@@ -1420,7 +1411,6 @@ const Ending = struct {
     words: []const u8,
     place: ?[]const u8 = null,
     agent: ?[]const u8 = null,
-    /// Why the cause happened, drawn after the words: the report stored with the turn, which names its own connection.
     detail: ?[]const u8 = null,
 };
 
@@ -1600,7 +1590,6 @@ test "an unreachable, retried-out or refused ending shows the whole report store
     cut.message.cut = true;
     var refused: Report = .ofMessage("`input[3]` did not match any supported type");
     refused.code.text.set("invalid_request_error") catch unreachable;
-    // The chat's current connection (openai) never appears: the stored report names the connection that failed.
     try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &.ofMessage("codex: connection refused"), false);
     try workEnded(&sink, .failed, "provider_transport_permanent", null, &.ofMessage("certificate not trusted"), false);
     try workEnded(&sink, .failed, "provider_transport_permanent", openai, &.empty, false);
@@ -1679,13 +1668,10 @@ const FeedActivity = struct {
     }
 };
 
-/// One part of an open tool row: a label, then its text the way a sent message shows (a short part whole,
-/// a long one its first lines and the mark that opens it in place), each line in the row's output band.
 fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At, item: protocol.ActivityItem, side: tool_fold.Side, shown: content_value.Available, whole: bool, tiles: bool, sink: anytype) !void {
     var lines: PartLines(@TypeOf(sink)) = .{ .sink = sink, .side = side };
     const value = switch (shown) {
         .value => |value| value,
-        // A part a database team deleted opens to say so (#2371).
         .unavailable => {
             try partLabel(sink, side, null);
             try lines.feed(Mark.body ++ Mark.summary ++ unavailable_words ++ Mark.reset);
@@ -1698,12 +1684,10 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     };
     var text: PartText = .{ .heading = headingWords(&item) };
     try text.read(reads, &display, side);
-    // Arguments that were all left out (defaults, the description the heading shows) leave no Input part.
     if (text.shape == .arguments and text.length == 0) return;
     const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .row = false, .part = side };
     try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);
-    // An opened result whose images draw as tiles starts its output with the tiles mark its band reads.
     if (display.tiled) try sink.feed(Text.tiles_on);
     var body: UserBody(*PartLines(@TypeOf(sink))) = undefined;
     try body.init(&lines, text.length, whole and long);
@@ -1712,7 +1696,6 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     try lines.finish();
 }
 
-/// A part's label line in the row's output band: `▸`/`▾` and the mark that opens or closes it when the part is long.
 fn partLabel(sink: anytype, side: tool_fold.Side, mark: ?struct { target: Collapsed, whole: bool }) !void {
     try sink.feed(side.marker());
     if (mark) |long| {
@@ -1726,20 +1709,14 @@ fn partLabel(sink: anytype, side: tool_fold.Side, mark: ?struct { target: Collap
     try sink.feed(Mark.reset ++ "\n");
 }
 
-/// A part's text: its length, and a short part's bytes, read once to learn whether it shows whole. A call's arguments
-/// read as `key: value` lines when they are a JSON object, else as sent.
 const PartText = struct {
-    /// The words the row's heading shows, which the input leaves out where a member repeats them.
     heading: []const u8 = "",
     length: usize = 0,
     shape: Shape = .stored,
     small: SmallPart = .{},
 
-    /// How the stored text shows: as stored, a call's arguments as `key: value` lines, or a Bash result as what the
-    /// command printed.
     const Shape = enum { stored, arguments, printed };
 
-    /// Reads the text once in its shape, holding it when short; only text that shows as stored reads again.
     fn read(self: *PartText, reads: client.SessionReads, display: *const value_reads.Display, side: tool_fold.Side) !void {
         var measure: Measure = .{};
         const shaped = switch (side) {
@@ -1763,13 +1740,11 @@ const PartText = struct {
         return self.length > collapse_bytes or collapses(self.small.bytes[0..self.small.length]);
     }
 
-    /// The whole text into `target`: from the bytes held when short, else read again.
     fn feedTo(self: *const PartText, reads: client.SessionReads, display: *const value_reads.Display, target: anytype) !void {
         if (self.length <= collapse_bytes) return target.feed(self.small.bytes[0..self.small.length]);
         try self.pass(reads, display, target);
     }
 
-    /// Streams the text into `target` in its shape.
     fn pass(self: *const PartText, reads: client.SessionReads, display: *const value_reads.Display, target: anytype) !void {
         switch (self.shape) {
             .stored => try stream(reads, display, target),
@@ -1787,7 +1762,6 @@ const PartText = struct {
     }
 };
 
-/// A shaped text's length, and its bytes while it is short enough to show whole.
 const Measure = struct {
     count: usize = 0,
     small: SmallPart = .{},
@@ -1798,14 +1772,12 @@ const Measure = struct {
     }
 };
 
-/// Measures a tool's output as it shows once a Bash result shows only what the command printed.
 fn printedLength(reads: client.SessionReads, display: *const value_reads.Display, measure: *Measure) !void {
     var lines: bash_display.Lines(*Measure) = .{ .sink = measure };
     try stream(reads, display, &lines);
     try lines.finish();
 }
 
-/// Measures a tool input as `key: value` lines; false when it is not a JSON object and shows as sent.
 fn flatLength(reads: client.SessionReads, display: *const value_reads.Display, heading: []const u8, measure: *Measure) !bool {
     const Probe = struct {
         lines: tool_input.Lines(*Measure),
@@ -1825,7 +1797,6 @@ fn flatLength(reads: client.SessionReads, display: *const value_reads.Display, h
     return true;
 }
 
-/// The plain words of a tool row's heading; none when the line links a chat, since a description never reads so.
 fn headingWords(item: *const protocol.ActivityItem) []const u8 {
     const result = switch (item.value) {
         .tool_result => |*result| result,
@@ -1835,7 +1806,6 @@ fn headingWords(item: *const protocol.ActivityItem) []const u8 {
     return if (line.link == null) line.words.slice() else "";
 }
 
-/// A short part's bytes.
 const SmallPart = struct {
     bytes: [collapse_bytes]u8 = undefined,
     length: usize = 0,
@@ -1847,8 +1817,6 @@ const SmallPart = struct {
     }
 };
 
-/// Starts every line of a tool part with its part's mark (the input's band or the output's well), indented to the tool's words. Line ends wait for
-/// the next text, so the newlines that end a part's text and the one before its closing mark make one line end.
 fn PartLines(comptime Sink: type) type {
     return struct {
         sink: Sink,
@@ -1864,7 +1832,6 @@ fn PartLines(comptime Sink: type) type {
             return self.write(bytes, true);
         }
 
-        /// The `┄` mark hangs in the margin beside `▸`, so its words start on the part's text edge.
         pub fn collapsedSummary(self: *@This(), value: Collapsed, bytes: []const u8) !void {
             try self.flush(@min(self.pending, 1));
             if (self.line_start) try self.sink.feed(self.side.marker());
@@ -1872,7 +1839,6 @@ fn PartLines(comptime Sink: type) type {
             try writeCollapsed(self.sink, value, bytes);
         }
 
-        /// Ends the part's last line.
         pub fn finish(self: *@This()) !void {
             try self.flush(@intFromBool(self.pending != 0 or !self.line_start));
         }
@@ -1901,7 +1867,6 @@ fn PartLines(comptime Sink: type) type {
                     rest = rest[1..];
                     continue;
                 }
-                // A style change shows nothing, so it does not end a waiting line or start one.
                 if (std.mem.startsWith(u8, rest, "\x1b[")) if (std.mem.indexOfScalar(u8, rest, 'm')) |m| {
                     if (authored) try Text.writeBody(self.sink, rest[0 .. m + 1]) else try self.sink.feed(rest[0 .. m + 1]);
                     rest = rest[m + 1 ..];
@@ -1958,7 +1923,6 @@ pub fn render(requests: client.Requests, store: []const u8, session: []const u8,
     return false;
 }
 
-/// `tiles` leaves a sent message's images out of its text: the caller draws them as tiles outside the bubble.
 pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool) !Rendered {
     const projection = Projection.from(&item.value);
     const row = projection.row;
