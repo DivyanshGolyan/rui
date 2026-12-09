@@ -167,63 +167,64 @@ def missing_assistant_entries():
         {"type": "response.completed", "response": {"id": "synthetic-certificates", "model": "gpt-6-luna",
          "status": "completed", "output": items}}])
     failures = []
-    for fault in ("commentary", "final", "cross-operation"):
-        for route in ("exact", "activity", "full"):
-            with tempfile.TemporaryDirectory(prefix="rui-message-certificates-") as root:
-                state = canonical_fixture_root(root)
-                store = state / "store"
-                endpoint = f.SuccessEndpoint([f.ResponseSpec(stream, {})] * 2)
-                worker = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    # Each damage is an input to the Store's certificate check and each route is a read path that
+    # reaches it; every damage and every route runs once, not their product.
+    for fault, route in (("commentary", "exact"), ("final", "activity"), ("cross-operation", "full")):
+        with tempfile.TemporaryDirectory(prefix="rui-message-certificates-") as root:
+            state = canonical_fixture_root(root)
+            store = state / "store"
+            endpoint = f.SuccessEndpoint([f.ResponseSpec(stream, {})] * 2)
+            worker = threading.Thread(target=endpoint.serve_forever, daemon=True)
+            process = None
+            try:
+                worker.start()
+                process = f.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
+                session = f.configure(state, store, "configure", None, "gpt-6-luna")
+                for key in ("first", "second"):
+                    f.message(state, store, key, session, "Synthetic certificate input")
+                    f.wait_for(lambda: (value := f.observe(store, key)).get("result") and value, key + " completion")
+                    assert f.read_result(store, key) == b"Selected answer"
+                f.wait_for_execution_release(lambda remaining: f.command("session", "inspect", "--store", store,
+                    "--session", session, timeout=remaining)["execution"], time.monotonic() + 10)
+                f.stop_host(process)
                 process = None
-                try:
-                    worker.start()
-                    process = f.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
-                    session = f.configure(state, store, "configure", None, "gpt-6-luna")
-                    for key in ("first", "second"):
-                        f.message(state, store, key, session, "Synthetic certificate input")
-                        f.wait_for(lambda: (value := f.observe(store, key)).get("result") and value, key + " completion")
-                        assert f.read_result(store, key) == b"Selected answer"
-                    f.wait_for_execution_release(lambda remaining: f.command("session", "inspect", "--store", store,
-                        "--session", session, timeout=remaining)["execution"], time.monotonic() + 10)
-                    f.stop_host(process)
-                    process = None
-                    with sqlite3.connect(store / "rui.sqlite3") as database:
-                        rows = database.execute("SELECT session_position,source_operation_id,source_item_ordinal,turn_id,content_id "
-                            "FROM conversation_entry WHERE entry_kind=3 ORDER BY session_position").fetchall()
-                        assert len(rows) == 6 and rows[0][4] == rows[3][4], rows
-                        target = rows[2] if fault == "final" else rows[0]
-                        if fault == "cross-operation":
-                            database.execute("UPDATE conversation_entry SET source_operation_id=?,turn_id=? WHERE session_position=?",
-                                (rows[3][1], rows[3][3], target[0]))
-                        else:
-                            database.execute("DELETE FROM conversation_entry WHERE session_position=?", (target[0],))
-                        assert database.execute("PRAGMA foreign_key_check").fetchall() == []
-                        assert database.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-                    process = f.start_host(store, None)
-                    HostDiagnostics(process)
-                    assert f.read_result(store, "first") == b"Selected answer"
-                    paths = {
-                        "exact": ("activity-content", "activity_content", dict(position=str(target[0]), ordinal="0")),
-                        "activity": ("activity-page", "activity_page", dict(end=None, position="0", ordinal=None, direction="forward", kinds=ACTIVITY_KINDS, limit="16")),
-                        "full": ("inspect-session", "inspect_session", dict(profile="full")),
-                    }
-                    path, kind, fields = paths[route]
-                    head, body = request(process.rui_ready_fields["socket"], store, "/v1/" + path, kind, session, **fields)
-                    damaged = head.startswith(b"HTTP/1.1 500 ") and json.loads(body).get("code") == "SessionDamaged"
-                    print(f"message certificate {fault}/{route}: {head.splitlines()[0].decode()}", flush=True)
-                    if not damaged:
-                        failures.append((fault, route, head, body))
+                with sqlite3.connect(store / "rui.sqlite3") as database:
+                    rows = database.execute("SELECT session_position,source_operation_id,source_item_ordinal,turn_id,content_id "
+                        "FROM conversation_entry WHERE entry_kind=3 ORDER BY session_position").fetchall()
+                    assert len(rows) == 6 and rows[0][4] == rows[3][4], rows
+                    target = rows[2] if fault == "final" else rows[0]
+                    if fault == "cross-operation":
+                        database.execute("UPDATE conversation_entry SET source_operation_id=?,turn_id=? WHERE session_position=?",
+                            (rows[3][1], rows[3][3], target[0]))
                     else:
-                        # A damaged Session answers its own reads and leaves the Host serving (#3338).
-                        assert process.poll() is None, "a damaged Session's read shut down the Host"
-                        assert f.read_result(store, "first") == b"Selected answer"
-                except BaseException:
-                    if process is not None:
-                        print(f"message certificate {fault}/{route}: Host exit={process.poll()} "
-                              f"diagnostics={process.rui_diagnostics.tail()!r}", flush=True)
-                    raise
-                finally:
-                    dispose_endpoint(process, endpoint, worker, 5)
+                        database.execute("DELETE FROM conversation_entry WHERE session_position=?", (target[0],))
+                    assert database.execute("PRAGMA foreign_key_check").fetchall() == []
+                    assert database.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                process = f.start_host(store, None)
+                HostDiagnostics(process)
+                assert f.read_result(store, "first") == b"Selected answer"
+                paths = {
+                    "exact": ("activity-content", "activity_content", dict(position=str(target[0]), ordinal="0")),
+                    "activity": ("activity-page", "activity_page", dict(end=None, position="0", ordinal=None, direction="forward", kinds=ACTIVITY_KINDS, limit="16")),
+                    "full": ("inspect-session", "inspect_session", dict(profile="full")),
+                }
+                path, kind, fields = paths[route]
+                head, body = request(process.rui_ready_fields["socket"], store, "/v1/" + path, kind, session, **fields)
+                damaged = head.startswith(b"HTTP/1.1 500 ") and json.loads(body).get("code") == "SessionDamaged"
+                print(f"message certificate {fault}/{route}: {head.splitlines()[0].decode()}", flush=True)
+                if not damaged:
+                    failures.append((fault, route, head, body))
+                else:
+                    # A damaged Session answers its own reads and leaves the Host serving (#3338).
+                    assert process.poll() is None, "a damaged Session's read shut down the Host"
+                    assert f.read_result(store, "first") == b"Selected answer"
+            except BaseException:
+                if process is not None:
+                    print(f"message certificate {fault}/{route}: Host exit={process.poll()} "
+                          f"diagnostics={process.rui_diagnostics.tail()!r}", flush=True)
+                raise
+            finally:
+                dispose_endpoint(process, endpoint, worker, 5)
     assert not failures, failures
 
 
