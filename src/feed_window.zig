@@ -1154,7 +1154,7 @@ pub const Window = struct {
         return self.document.toolIsOpen(position.offset);
     }
 
-    /// The fold row a click or Ctrl-O at `position` targets, if the row is a group header or a step row.
+    /// The fold row a click at `position` targets, if the row is a group header or a step row.
     pub fn foldAt(self: *const Window, position: viewport.Position, presentation: Presentation, layout: viewport.Layout) ?FoldHit {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.length == 0 or entry.offset != position.offset) continue;
@@ -2433,7 +2433,7 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expectEqualStrings("✓ 3 steps · 1m", screen.row(1, &storage));
     try testing.expectEqualStrings("assistant", screen.row(2, &storage));
 
-    // Clicking the header (or Ctrl-O on it) opens the group: one row per step, each with its own duration when it fits.
+    // Clicking the header opens the group: one row per step, each with its own duration when it fits.
     try window.toggleGroup(.{ .position = 20 });
     try testing.expect(window.groupOpen(.{ .position = 20 }));
     try window.drawWith(.{ .first = 0 }, screen.window(42, 7), false, .{}, .{}, .{}, arena.allocator());

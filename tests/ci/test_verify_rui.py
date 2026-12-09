@@ -1609,14 +1609,13 @@ while True:
     def test_default_frames_cover_inline_tool_folds(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(self.helper["KEYS"]["C-o"], b"\x0f")
         self.assertEqual(self.helper["KEYS"]["S-Up"], b"\x1b[1;2A")
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             with self.subTest(state=name):
                 self.assertIn(name, states)
                 state = states[name]
-                keys = [key for step in state["steps"] for key in step.get("keys", [])]
-                self.assertIn("C-o", keys)
+                clicked = "Print thirty-two lines" if name == "tool-open-long" else "Fail with an excerpt"
+                self.assertIn({"mouse": {"at": clicked, "do": "click"}}, state["steps"])
                 self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
                 if name != "tool-open-long":
                     self.assertIn({"gone": "▸"}, state["steps"])
@@ -1632,8 +1631,6 @@ while True:
         self.assertEqual(states["tool-open-nocolor"]["env"], {"NO_COLOR": "1"})
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
-        keys = [key for step in states["tool-open-two"]["steps"] for key in step.get("keys", [])]
-        self.assertEqual(keys.count("C-o"), 1)
         self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
         self.assertIn("▸ Output", states["tool-open-long"]["expect"])
         self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
@@ -1701,7 +1698,7 @@ while True:
             {"wait": "The project has a README"},
             {"mouse": {"at": "3 steps", "do": "click"}},
             {"wait": "✓ List project files"},
-            {"keys": ["C-o"]},
+            {"mouse": {"at": "Fail with an excerpt", "do": "click"}},
             {"wait": "  usage: example"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"]},

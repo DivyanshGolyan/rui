@@ -113,7 +113,7 @@
     },
     {
       "name": "deleted-tool-result",
-      "note": "A tool result whose content row a database team deleted from the Store keeps its row; Ctrl-O opens it to a content unavailable line where the output would be",
+      "note": "A tool result whose content row a database team deleted from the Store keeps its row; a click opens it to a content unavailable line where the output would be",
       "open": "Deleted tool result witness",
       "cast": [
         {
@@ -133,9 +133,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "content unavailable"
@@ -3685,9 +3683,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"
@@ -3721,7 +3717,7 @@
         "46x30",
         "140x40"
       ],
-      "note": "10a-tool-open: the group header is clicked open, then Ctrl-O selects the lowest tool; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+      "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
@@ -3752,9 +3748,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"
@@ -4103,9 +4097,7 @@
           "wait": "more lines"
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "more lines", "do": "click"}
         },
         {
           "wait": "show less"
@@ -4147,9 +4139,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "more lines"
@@ -4191,9 +4181,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "more lines"
@@ -4245,9 +4233,7 @@
           "wait": "Printed three thousand numbered lines."
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "Print three thousand lines", "do": "click"}
         },
         {
           "wait": "output line 0002"
@@ -4321,9 +4307,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "keys": [
-            "C-o"
-          ]
+          "mouse": {"at": "Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"

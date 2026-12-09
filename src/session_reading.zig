@@ -159,7 +159,7 @@ pub const Place = enum { feed, elsewhere };
 
 pub const Asked = struct { place: Place, sent: u64, generation: u64 };
 
-pub fn messageShows(asked: Asked, now: Asked) bool {
+pub fn answerShows(asked: Asked, now: Asked) bool {
     return asked.place != .elsewhere and std.meta.eql(asked, now);
 }
 
@@ -170,18 +170,18 @@ test "the next scan waits its interval after a read, except for a chat-info capt
 
 test "a read's answer shows only over the place, sends and requests it was asked over" {
     const asked: Asked = .{ .place = .feed, .sent = 3, .generation = 7 };
-    try std.testing.expect(messageShows(asked, asked));
+    try std.testing.expect(answerShows(asked, asked));
     const changes = [_]Asked{
         .{ .place = .elsewhere, .sent = 3, .generation = 7 },
         .{ .place = .elsewhere, .sent = 3, .generation = 7 },
         .{ .place = .feed, .sent = 4, .generation = 7 },
         .{ .place = .feed, .sent = 3, .generation = 8 },
     };
-    for (changes) |now| try std.testing.expect(!messageShows(asked, now));
+    for (changes) |now| try std.testing.expect(!answerShows(asked, now));
     const live: Asked = .{ .place = .feed, .sent = 0, .generation = 0 };
-    try std.testing.expect(messageShows(live, live));
+    try std.testing.expect(answerShows(live, live));
     const elsewhere: Asked = .{ .place = .elsewhere, .sent = 0, .generation = 0 };
-    try std.testing.expect(!messageShows(elsewhere, elsewhere));
+    try std.testing.expect(!answerShows(elsewhere, elsewhere));
 }
 
 test "a pending inspection or Upgrade supersedes the silent read it cancelled" {

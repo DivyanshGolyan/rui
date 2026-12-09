@@ -89,13 +89,13 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
                 .read_settled => |completed| {
                     const request = self.reading orelse return .none;
                     self.reading = null;
-                    if (completed) |now| if (reader_policy.messageShows(request.asked, now)) return .{ .show = request };
+                    if (completed) |now| if (reader_policy.answerShows(request.asked, now)) return .{ .show = request };
                 },
                 .reveal_settled => |completed| {
                     if (self.reveal != .reading) return .none;
                     const reveal_asked = self.reveal.reading;
                     self.reveal = .none;
-                    if (completed) |now| if (reader_policy.messageShows(reveal_asked, now)) return .show_reveal;
+                    if (completed) |now| if (reader_policy.answerShows(reveal_asked, now)) return .show_reveal;
                 },
             }
             return .none;
@@ -141,12 +141,12 @@ test "every newer ask moves the generation, so an older read's answer no longer 
         var open: Open = .{};
         const before = open.asked(.feed);
         _ = open.update(ask);
-        try std.testing.expect(!reader_policy.messageShows(before, open.asked(.feed)));
+        try std.testing.expect(!reader_policy.answerShows(before, open.asked(.feed)));
     }
     var open: Open = .{};
     const before = open.asked(.feed);
     _ = open.update(.scrolled);
-    try std.testing.expect(reader_policy.messageShows(before, open.asked(.feed)));
+    try std.testing.expect(reader_policy.answerShows(before, open.asked(.feed)));
 }
 
 test "a reveal waits until nothing covers the feed and the reader is free, and shows only for the current ask" {

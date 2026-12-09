@@ -1,6 +1,6 @@
 # Chat info and navigation
 
-Clicking the chat footer opens Chat info above the input. Recent messages stay visible above the panel, and the draft stays in place. With the panel closed, the feed scrolls through messages and tool results; Ctrl-O opens tool output in place or a collapsed message's full text.
+Clicking the chat footer opens Chat info above the input. Recent messages stay visible above the panel, and the draft stays in place. With the panel closed, the feed scrolls through messages and tool results; a click, or Enter after Shift+Tab, opens tool output or a collapsed message in place.
 
 ## Sub-features
 

@@ -219,7 +219,7 @@ pub fn UserBody(comptime Sink: type) type {
             return self.finishTarget(null);
         }
 
-        pub fn finishMessage(self: *Self, target: Collapsed) anyerror!bool {
+        pub fn finishMessage(self: *Self, target: ?Collapsed) anyerror!bool {
             return self.finishTarget(target);
         }
 
@@ -1274,7 +1274,25 @@ fn labelRow(sink: anytype, label: MessageLabel, colour: bool) !void {
 
 /// How a message's text shows: collapsed when long; opened in place, ending in the mark that closes it again; or whole
 /// with no mark, inside another item's row (a message a stop excluded), which has nothing of its own to open.
-const Shown = enum { collapsed, in_place, whole };
+const Shown = enum {
+    collapsed,
+    in_place,
+    whole,
+
+    /// A feed row's message: opened in place while its row is open.
+    fn of(fold: Fold) Shown {
+        return if (fold == .open) .in_place else .collapsed;
+    }
+
+    fn opened(self: Shown) bool {
+        return self != .collapsed;
+    }
+
+    /// The mark a message's end opens or closes: none for one shown whole inside another row.
+    fn mark(self: Shown, target: Collapsed) ?Collapsed {
+        return if (self == .whole) null else target;
+    }
+};
 
 fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, shown_as: Shown, sink: anytype, colour: bool) !void {
     if (!visibleMessage(value)) return;
@@ -1295,9 +1313,9 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
             const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown };
             const opened = display orelse unreachable;
             var body: UserBody(@TypeOf(sink)) = undefined;
-            try body.init(sink, opened.length, shown_as != .collapsed);
+            try body.init(sink, opened.length, shown_as.opened());
             try stream(reads, &opened, &body);
-            if (try if (shown_as == .whole) body.finish() else body.finishMessage(block)) {
+            if (try body.finishMessage(shown_as.mark(block))) {
                 try sink.feed("\n");
             } else try Text.writeBody(sink, "\n");
         },
@@ -1997,10 +2015,10 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             _ = held;
             return row;
         },
-        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, if (fold == .open) .in_place else .collapsed, sink, colour),
+        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, colour),
         .user => |value| {
             if (value.origin != .person) return row;
-            try messageWith(reads, scratch, item, value, .none, tiles, if (fold == .open) .in_place else .collapsed, sink, colour);
+            try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, colour);
         },
         .assistant => |assistant| switch (assistant.content) {
             .value => |value| {

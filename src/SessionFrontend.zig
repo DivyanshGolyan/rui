@@ -805,7 +805,7 @@ fn infoMaySave(self: *const Self) !void {
 }
 
 fn showSubmissionFailure(self: *Self) !void {
-    self.dropMessageRequest();
+    self.dropOpenRequest();
     const file = self.files.details;
     try file.setLength(self.init.io, 0);
     try self.init.io.vtable.fileSeekTo(self.init.io.userdata, file, 0);
@@ -1017,13 +1017,15 @@ fn appOpen(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
 }
 
 pub fn openPeer(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
-    try self.follow(ctx, id);
+    try self.follow(ctx, if (id.len == session_id.bytes) id[0..session_id.bytes].* else null);
     try self.depart(ctx);
 }
 
-fn follow(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
-    if (self.presence != .here or id.len != session_id.bytes or !session_id.valid(id) or std.mem.eql(u8, id, self.session)) return;
-    if (!(try self.requestLeave(ctx, .follow, id))) ctx.redraw = true;
+/// Leaves for the chat `peer` names, if any.
+fn follow(self: *Self, ctx: *vxfw.EventContext, peer: ?[session_id.bytes]u8) !void {
+    const id = peer orelse return;
+    if (self.presence != .here or !session_id.valid(&id) or std.mem.eql(u8, &id, self.session)) return;
+    if (!(try self.requestLeave(ctx, .follow, &id))) ctx.redraw = true;
 }
 
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
@@ -1062,7 +1064,7 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
     if (self.upgradeHeld()) {
         self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
     } else {
-        self.dropMessageRequest();
+        self.dropOpenRequest();
         if (tool) |key| self.toggleTool(key) else self.openCollapsed(message.?);
     }
     ctx.redraw = true;
@@ -1076,7 +1078,7 @@ fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !
     if (self.upgradeHeld()) {
         self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
     } else {
-        self.dropMessageRequest();
+        self.dropOpenRequest();
         self.foldOpen(hit);
     }
     ctx.redraw = true;
@@ -1104,7 +1106,7 @@ fn appPreviewClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: viewport.Positi
     const self: *Self = @ptrCast(@alignCast(raw));
     const next = self.app_preview.continuation() orelse return;
     if (!std.meta.eql(at, next) or self.presence != .here) return;
-    self.dropMessageRequest();
+    self.dropOpenRequest();
     self.screen.continuePreview(next);
     ctx.redraw = true;
     try self.afterInput(ctx);
@@ -1189,7 +1191,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
 fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery, take: session_keys.Take, row: MenuRow, facts: session_keys.Facts, previous: @import("session_consent.zig").Row) anyerror!void {
     switch (take) {
         .tile_enter, .tile => unreachable,
-        .feed => |key| if (self.feedKey(key)) |peer| try self.follow(ctx, &peer),
+        .feed => |key| try self.follow(ctx, self.feedKey(key)),
         .quote_ended => {
             ctx.consumeEvent();
             return;
@@ -3262,7 +3264,7 @@ fn beginMessage(self: *Self, message: Submission.Intent) !void {
     }
     _ = self.asks.update(.message_sent);
     self.toPanel(.message_sent);
-    self.dropMessageRequest();
+    self.dropOpenRequest();
     try self.jumpToEnd();
     self.screen.anchor.follow();
 }
@@ -3490,7 +3492,7 @@ fn actionFacts(self: *Self) session_action.Facts {
 }
 
 fn goBack(self: *Self, going: session_action.Back) !void {
-    self.dropMessageRequest();
+    self.dropOpenRequest();
     self.screen.moveRow(.selector);
     if (going.leave) if (try self.requestLeave(null, .close, null)) return;
     try self.jumpToEnd();
@@ -3580,11 +3582,11 @@ fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
     return next;
 }
 
-fn dropMessageRequest(self: *Self) void {
+fn dropOpenRequest(self: *Self) void {
     _ = self.asks.update(.dropped);
 }
 
-/// A revealed row is the feed's selected item, opened in place when it opens there: a tool row or a long sent message.
+/// A revealed row is the feed's selected item, opened in place when it opens there: a tool row or a collapsed message.
 fn landOn(self: *Self, landed: ?feed_window.Key) void {
     const key = landed orelse return;
     self.app_content.select(.{ .key = key });
@@ -4302,12 +4304,12 @@ test "Activity reveal leaves other pages but waits for a held permission" {
         held.self.revealActivity(key);
         try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
         try std.testing.expectEqual(.feed, held.screen.view);
-        try std.testing.expect(reader_policy.messageShows(held.self.asks.reveal.reading, held.self.pageAsked()));
+        try std.testing.expect(reader_policy.answerShows(held.self.asks.reveal.reading, held.self.pageAsked()));
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), held.self.input.composition().cursor);
         const asked = held.self.asks.reveal.reading;
-        held.self.dropMessageRequest();
-        try std.testing.expect(!reader_policy.messageShows(asked, held.self.pageAsked()));
+        held.self.dropOpenRequest();
+        try std.testing.expect(!reader_policy.answerShows(asked, held.self.pageAsked()));
     }
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -9624,6 +9626,8 @@ test "SessionFrontend feed reload keeps a message opened in place open and repla
     _ = try held.draw();
     held.self.openCollapsed(target);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 40 }, .open = true } }, held.self.asks.queued.ready.target);
+    // The open read lands.
+    held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
     try fixture.page(.fill_above, &.{.{ .key = 40, .text = summary, .target = target }}, true, false);
@@ -9930,7 +9934,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     var ctx = held.context();
     try appClick(self, &ctx, .{ .key = key, .offset = 0 });
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
-    self.dropMessageRequest();
+    self.dropOpenRequest();
     self.app_content.select(.{ .key = key });
     _ = self.feedKey(.toggle);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
@@ -10475,12 +10479,12 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
             try std.testing.expectEqualDeep(feed_window.Key{ .position = value.position, .ordinal = value.ordinal }, asked.tool.key);
         }
         fn click(held: *HeldFrontend, key: u64, index: usize, expected: ?View.Collapsed) !void {
-            held.self.dropMessageRequest();
+            held.self.dropOpenRequest();
             var ctx = held.context();
             try appClick(&held.self, &ctx, .{ .key = .{ .position = key }, .offset = index * line_length });
             errdefer std.debug.print("boundary click key {d} summary {d}, expected {any}, got {s}\n", .{ key, index, expected, @tagName(held.self.asks.queued) });
             if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
-            held.self.dropMessageRequest();
+            held.self.dropOpenRequest();
         }
     };
     const fixture = try FeedFixture.create();

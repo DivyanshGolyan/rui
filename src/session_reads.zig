@@ -3422,7 +3422,7 @@ test "an open tool row shows its input and its output as parts, each whole when 
     }
 }
 
-test "an open tool part cut at the row limit ends in a mark that opens it on its own page" {
+test "an open tool part cut at the row limit keeps its label's mark, which closes it in place" {
     const input = "{\"cmd\":\"seq\"}";
     const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 4096);
     defer std.testing.allocator.free(output);
@@ -3449,7 +3449,7 @@ test "an open tool part cut at the row limit ends in a mark that opens it on its
     try host.read(&job);
     const row = job.result.rows[1];
     try std.testing.expect(row.length <= feed_window.row_capacity);
-    try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) } }, row.collapsed_targets[row.collapsed_count - 1]);
+    try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) }, .part = .output }, row.collapsed_targets[row.collapsed_count - 1]);
 }
 
 test "peer activity joins settled work through the feed scan" {
