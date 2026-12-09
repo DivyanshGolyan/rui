@@ -4002,7 +4002,7 @@
       "expect": [
         "\u2713 Print thirty-two lines",
         "  output line 01",
-        "  \u2504 30 more lines"
+        "\u2504 30 more lines"
       ],
       "sizes": [
         "140x40"
@@ -4075,7 +4075,7 @@
       ],
       "expect": [
         "  output line 32",
-        "  ┄ show less"
+        "┄ show less"
       ],
       "sizes": [
         "140x40"
@@ -4162,7 +4162,7 @@
         "\u2713 Print thirty-two lines",
         "\u25b8 Output",
         "  output line 01",
-        "  \u2504 30 more lines"
+        "\u2504 30 more lines"
       ],
       "sizes": [
         "46x30",
@@ -4217,7 +4217,7 @@
       "expect": [
         "  output line 01",
         "  output line 32",
-        "  \u2504 show less",
+        "\u2504 show less",
         "Printed thirty-two numbered lines."
       ],
       "sizes": [

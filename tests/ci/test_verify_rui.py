@@ -1636,7 +1636,7 @@ while True:
         self.assertEqual(keys.count("C-o"), 1)
         self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
         self.assertIn("▸ Output", states["tool-open-long"]["expect"])
-        self.assertIn("  ┄ 30 more lines", states["tool-open-long"]["expect"])
+        self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
         self.assertIn("✓ 3 steps", states["chat"]["expect"])
