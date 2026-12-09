@@ -137,11 +137,10 @@ class ReadyPrShapeTest(unittest.TestCase):
         api = lambda method, path: ({"body": body, "base": {"ref": "main"}} if path.endswith("/pulls/9")
                                     else [{"filename": "src/chat_info.zig"}, {"filename": "tests/integration/product_defaults.py"}])
         ui = lambda paths, base=None: True
-        no_comment = lambda repo, number: False
-        judge = lambda paths, body, **kw: ready_refusal(paths, body, needs=ui, sticky=no_comment, **kw)
+        judge = lambda paths, body, **kw: ready_refusal(paths, body, needs=ui, **kw)
         reason = self.hook.refusal((9, None, None, None), api, judge)
         self.assertIn("No screen change:", reason)
-        self.assertIn("re-run verify-rui publish DIR --pr 9", reason)
+        self.assertIn("Screens: state-a, state-b", reason)
         fixed = body + "No screen change: one unit-test assertion\n"
         self.assertIsNone(self.hook.refusal((9, None, fixed, None), api, judge))
 

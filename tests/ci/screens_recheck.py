@@ -8,7 +8,7 @@ from conflict_alert import github, pages
 
 POLL_SECONDS = 5
 WAIT_SECONDS = 420
-PLAN_SCREEN_CHECK = "Require screen evidence before starting Linux"
+PLAN_SCREEN_CHECK = "Require named screens before starting Linux"
 
 
 def current_run(api, repo, pr):
