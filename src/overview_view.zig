@@ -6962,11 +6962,12 @@ test "a first line with no answer is asked for again by the next listing" {
 }
 
 test "Host facts change only the counts line, and a row from before a restart still says working" {
-    var state = try opened(&.{
+    const listed = [_]Listed{
         session("k7m2qx", .{ .working = ago(40) }, .{ .label = "Admitted before the restart" }),
         session("h8q2mz", .{ .working = ago(5) }, .{ .label = "Admitted after it" }),
         session("d4e5f6", .{ .pending = ago(5) }, .{ .label = "Waiting for a slot" }),
-    });
+    };
+    var state = try opened(&listed);
     defer testRelease(&state);
     const before = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(before);
@@ -6977,6 +6978,20 @@ test "Host facts change only the counts line, and a row from before a restart st
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings(before[std.mem.indexOf(u8, before, tab_row_80).?..], after[std.mem.indexOf(u8, after, tab_row_80).?..]);
     try std.testing.expect(std.mem.indexOf(u8, after, " ◜ Admitted before the restart") != null);
+    // Reads that find nothing new change no presentation, so they ask for no frame; a change does.
+    var quiet = try opened(&listed);
+    defer testRelease(&quiet);
+    const facts: Host = .{ .instance = testToken(1).instance, .started_at = test_now_s - 20, .slots = 2, .slots_in_use = 2 };
+    _ = try step(&quiet, .{ .host = facts });
+    _ = try step(&quiet, .{ .memory = .{ .rui = 38 * mib, .tools = null } });
+    _ = try refresh(&quiet, .changed, testToken(2), &listed);
+    const revision = quiet.presentation_revision;
+    _ = try step(&quiet, .{ .host = facts });
+    _ = try step(&quiet, .{ .memory = .{ .rui = 38 * mib, .tools = null } });
+    _ = try refresh(&quiet, .changed, testToken(3), &listed);
+    try std.testing.expectEqual(revision, quiet.presentation_revision);
+    _ = try refresh(&quiet, .changed, testToken(4), &.{session("k7m2qx", .{ .finished = ago(1) }, .{ .label = "Admitted before the restart", .turn = 1 })});
+    try std.testing.expect(quiet.presentation_revision != revision);
 }
 
 test "a row from another Workspace keeps its title at every width" {
@@ -7108,6 +7123,11 @@ test "listings give each Session one program status record that follows its chan
         .{ .reference = "b4n8wd".*, .name = "Busy", .status = .done },
         .{ .reference = "z9y8x7".*, .name = "New", .status = .failed },
     }, sentRecords(&state, &records));
+    // A changed Label alone renames the record, though the work did not change.
+    _ = try refresh(&state, .changed, testToken(7), &.{session("b4n8wd", .{ .finished = ago(0) }, .{ .label = "Lane four", .turn = 3 })});
+    try expectRecords(&.{.{ .reference = "b4n8wd".*, .name = "Lane four", .status = .done }}, sentRecords(&state, &records));
+    _ = try refresh(&state, .changed, testToken(8), &.{session("b4n8wd", .{ .finished = ago(0) }, .{ .label = "Lane four", .turn = 3 })});
+    try std.testing.expect(state.statusesSettled());
 }
 
 test "statuses are owed while any is unsettled, and after a shown status until it is cleared" {
