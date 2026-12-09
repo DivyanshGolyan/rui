@@ -121,14 +121,6 @@ fn pathBefore(paths: []const []const u8, a: usize, b: usize) bool {
     return std.mem.lessThan(u8, paths[a], paths[b]);
 }
 
-pub fn schemaVersion(b: *std.Build) u32 {
-    const source = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "src/store/schema.zig" }), b.allocator, .limited(64 * 1024 * 1024)) catch
-        std.debug.panic("cannot read src/store/schema.zig", .{});
-    const prefix = "\npub const schema_version: u32 = ";
-    const start = (std.mem.indexOf(u8, source, prefix) orelse std.debug.panic("src/store/schema.zig declares no schema_version", .{})) + prefix.len;
-    const end = std.mem.indexOfScalarPos(u8, source, start, ';') orelse std.debug.panic("src/store/schema.zig: unterminated schema_version", .{});
-    return std.fmt.parseInt(u32, source[start..end], 10) catch std.debug.panic("src/store/schema.zig: schema_version is not a number", .{});
-}
 const store_migrations = @import("../src/store/migrations.zig");
 
 pub const schema_version: u32 = store_migrations.baseline + store_migrations.steps.len;
