@@ -1969,7 +1969,7 @@ test "Connection schema accepts what the connection parser accepts and refuses e
     }
     // Every request format a connection can name is in the schema, under its own family.
     inline for (comptime std.meta.tags(@import("connection.zig").Codec)) |dialect| {
-        const family = @tagName(@import("connection.zig").codecFamily(dialect));
+        const family = comptime @tagName(@import("connection.zig").codecFamily(dialect));
         const format = "{\"family\": \"" ++ family ++ "\", \"dialect\": \"" ++ @tagName(dialect) ++ "\", \"web_search\": false}";
         const text = try std.mem.replaceOwned(u8, document.arena, base, "{\"family\": \"responses\", \"dialect\": \"openai-responses/3\", \"web_search\": false}", format);
         try applySettingsSample(&document, pattern, try document.array(&.{try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})}), true);
