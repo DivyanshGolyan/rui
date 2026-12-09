@@ -476,7 +476,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
 
     if (state.layer == .main and input == .mouse and !facts.frame.modal and facts.mouse_target != null and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click)) {
         const target = facts.mouse_target.?;
-        const focus = focusFor(if (target == .connection or target == .model or target == .effort) .input else target, .{ .redraw = true });
+        // A click in the feed acts on what it hits and leaves the keys in the chat box; only Shift+Tab gives the feed the keys.
+        const focus = focusFor(if (target == .connection or target == .model or target == .effort or target == .feed) .input else target, .{ .redraw = true });
         state.area = focus.area;
         return focus.effects;
     }
