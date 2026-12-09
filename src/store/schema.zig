@@ -2577,7 +2577,7 @@ fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name
 }
 
 /// The catalog without the columns a step added by ADD COLUMN after the last step that creates their table (the
-/// stamps, and `model_call.import_ordinal`): what a step's CREATE TABLE must match.
+/// stamps, and `model_call.import_ordinal`), nor the indexes over them: what a step's CREATE TABLE must match.
 fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
     comptime {
         @setEvalBranchQuota(objects_quota);
@@ -2590,7 +2590,7 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
             table.columns = columns;
         }
         var kept: []const Index = &.{};
-        for (indexes) |index| if (!isStampIndex(index)) {
+        for (indexes) |index| if (overCreatedColumns(&created, index)) {
             kept = kept ++ .{index};
         };
         if (dialect == .mysql) return switch (mysqlObjects(&created, kept, form)) {
@@ -2603,6 +2603,21 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
     }
 }
 
+/// Whether the created view still holds every column `index` names: an index over a column a step added
+/// after its table's last CREATE TABLE is created by a step of its own, so it is no part of that view.
+fn overCreatedColumns(comptime created: []const Table, comptime index: Index) bool {
+    comptime {
+        const table = created[tablePosition(created, index.table)];
+        for (index.columns) |column| {
+            const name = indexColumn(column).name;
+            for (table.columns) |held| {
+                if (std.mem.eql(u8, held.name, name)) break;
+            } else return false;
+        }
+        return true;
+    }
+}
+
 fn isStampIndex(comptime index: Index) bool {
     for (catalog.stamp_columns) |name| {
         if (index.columns.len == 1 and std.mem.eql(u8, index.columns[0], name) and std.mem.eql(u8, index.name, index.table ++ "_" ++ name)) return true;
@@ -2610,8 +2625,9 @@ fn isStampIndex(comptime index: Index) bool {
     return false;
 }
 
-/// Takes the import-ordinal step back out of a fresh SQLite Store, so a test can recreate a format from before it.
-pub const drop_import_ordinal_for_testing: []const u8 = "ALTER TABLE model_call DROP COLUMN import_ordinal;";
+/// Takes the import-ordinal steps back out of a fresh SQLite Store, so a test can recreate a format from before them.
+/// The index over the column goes first, because SQLite refuses to drop a column an index still names.
+pub const drop_import_ordinal_for_testing: []const u8 = "DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
 
 /// Takes the stamp step back out of a fresh SQLite Store, so a test can recreate a format from before it.
 pub const unstamp_for_testing = blk: {
@@ -2801,10 +2817,9 @@ test "the import-ordinal step adds one nullable column and leaves every saved mo
     try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
-    const step = migrations[migrations.len - 1];
+    const step = migrations[124 - migration_baseline];
     // The step holds one statement per engine: a nullable column with no CHECK, key or foreign key, so MySQL adds it
     // in place (docs/contracts/store.md, Schema-change rules, rule 4).
-    try std.testing.expectEqual(@as(u32, 124), step.from);
     try std.testing.expectEqual(@as(usize, 1), step.sqlite.len);
     try std.testing.expectEqual(@as(usize, 1), step.mysql.len);
     try std.testing.expectEqualStrings("ALTER TABLE model_call ADD COLUMN import_ordinal INTEGER", step.sqlite[0]);

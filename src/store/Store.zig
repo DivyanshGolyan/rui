@@ -1786,6 +1786,18 @@ pub const Store = struct {
         return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
+    /// Open the compaction of a head item of import `step.import_id`, floored below the first row
+    /// the item `first_kept` wrote, or answer the one a crash left open. The settlement that lands
+    /// its summary makes that summary the base of the history above the floor; see
+    /// `import_open.OpenImported`.
+    pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
+        return self.queue().write(openImportedHeadHeld, .{ self, session, step, tool_set_id, first_kept, faults });
+    }
+
+    fn openImportedHeadHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
+        return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
+    }
+
     /// Resolve the imported call `call_id` with what the source recorded for it, as part of the
     /// next item of import `step.import_id`; see `import_result.ResolveImported`.
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {

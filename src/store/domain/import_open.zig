@@ -1,10 +1,18 @@
-//! Opening an imported assistant item's Operation (#2081). The importer lands an assistant item in
-//! several commits, all at the item's step: this one opens its Operation, in flight; the item's
-//! settlement resolves it; then each call's result resolves that call (import_result.zig). The
-//! commit that finishes the item counts it: the first after which none of its calls waits on a
-//! result, so the settlement when no call was kept, or else the result of its last call. The Session's unsealed import keeps the scheduler off the Operation and its
+//! Opening the Operation of an imported assistant item or head (#2081). The importer lands an
+//! assistant item in several commits, all at the item's step: this one opens its Operation, in
+//! flight; the item's settlement resolves it; then each call's result resolves that call
+//! (import_result.zig). The commit that finishes the item counts it: the first after which none of
+//! its calls waits on a result, so the settlement when no call was kept, or else the result of its
+//! last call. The Session's unsealed import keeps the scheduler off the Operation and its
 //! calls between commits. The Operation keeps the item's ordinal in `model_call.import_ordinal`,
 //! which says both which item wrote it and that an import did.
+//!
+//! A head is one imported compaction: the same opening with `head` set, which makes the Operation
+//! a `purpose=1` floored at the position below the first row the item it keeps from wrote, so the
+//! summary its settlement lands becomes the base of everything above that floor. The head keeps no
+//! input of its own, so it joins the open Turn or opens one pinned to the import's newest
+//! admission; a head before the Session has any admission has nothing to pin a Turn to and is
+//! refused `head_before_input`.
 //!
 //! After a crash the importer re-sends the item at `next_ordinal` from its start, and each commit
 //! answers what already landed. Before the settlement commits, this opening answers the Operation
@@ -27,12 +35,50 @@ pub const Refusal = enum {
     nothing_to_answer,
     /// `tool_set_id` names no saved set, or a set holding records that were not imported.
     tools_not_imported,
+    /// A head before the Session has taken any admission: a Turn names one, so nothing can pin
+    /// the Turn its compaction needs.
+    head_before_input,
 };
 
 pub const Answer = union(enum) {
     opened: AttemptBinding,
     refused: Refusal,
 };
+
+/// A head item's own fact: the item ordinal the model's context starts at. The head's own ordinal
+/// keeps nothing before the summary, which is what a source's reset records.
+pub const Head = struct { first_kept: u64 };
+
+/// Where the first row of the item a head keeps from sits: its Operation when that item opened one
+/// (an assistant item or an earlier head), else the conversation entry its Message or its
+/// instructions revision was projected into, both of which the item's own command key names.
+/// Null when nothing of that item is positioned yet, which is the head itself and a Message no
+/// Operation has projected; the caller floors those at the head's own position.
+const kept_start = rsql.Read(.{
+    .sql = "SELECT coalesce(" ++
+        "(SELECT o.admission_position FROM model_call o @index(model_call_import_ordinal) WHERE o.session_ref=?1 AND o.import_ordinal=?2)," ++
+        "(SELECT e.session_position FROM admission a JOIN conversation_entry e ON e.source_admission_id=a.admission_id WHERE a.command_key=?3)," ++
+        "(SELECT e.session_position FROM session_revision r JOIN conversation_entry e ON e.session_ref=r.session_ref AND e.source_revision=r.revision WHERE r.command_key=?3)" ++
+        ") AS start",
+    .Args = struct { session: []const u8, first_kept: u64, key: []const u8 },
+    .Row = struct { start: ?rsql.Positive },
+    .cardinality = .one,
+});
+
+/// The floor a head's compaction carries: the position below `start`, the first row of the item it
+/// keeps from, or below `own`, the position the head's own Operation takes, when that item has no
+/// row yet. Null when nothing is below it, since the Store's own floor starts at 1.
+fn headFloor(start: ?rsql.Positive, own: u64) ?u64 {
+    const first = if (start) |found| found.get() else own;
+    return if (first <= 1) null else first - 1;
+}
+
+/// Why no Operation opened, out of the facts the opening read: a head with neither an open Turn nor
+/// an admission has nothing to pin its Turn to, and every other item has nothing to answer.
+fn refusalOf(facts: *const model_admission.imported_opening.Row, head: bool) Refusal {
+    if (head and facts.open_turn == null and facts.last_admission == null) return .head_before_input;
+    return .nothing_to_answer;
+}
 
 pub const OpenImported = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
@@ -42,8 +88,10 @@ pub const OpenImported = struct {
     pub const Input = struct {
         session: []const u8,
         step: *const history_import.Step,
-        /// The saved set of imported records named after the item's calls.
+        /// The saved set of imported records named after the item's calls; a head's own set is empty.
         tool_set_id: u64,
+        /// Set when the item is a head, which opens a compaction instead of an assistant Operation.
+        head: ?Head = null,
     };
     pub const Result = Answer;
     pub const Ordinary = store_core.Ordinary.none;
@@ -53,12 +101,20 @@ pub const OpenImported = struct {
     input: Input,
     facts: model_admission.imported_opening.Result = null,
     next: history_import.Step.Next = .{ .fits = false },
+    kept: kept_start.Result = undefined,
+    /// The command key of the item a head keeps from, which the floor read binds; it must stay put
+    /// until that read runs.
+    kept_key: [history_import.Step.max_key_bytes]u8 = undefined,
     binding: AttemptBinding = undefined,
 
     pub fn step(t: *OpenImported, r: *transition.Round(OpenImported), ran: ?rounds.At) !transition.Next(OpenImported) {
         if (ran == null) {
             r.read(model_admission.imported_opening, .{ .session = t.input.session, .tool_set_id = t.input.tool_set_id }, &t.facts);
             t.input.step.queueNext(r, t.input.session, &t.next);
+            if (t.input.head) |head| {
+                const kept: history_import.Step = .{ .import_id = t.input.step.import_id, .ordinal = head.first_kept };
+                r.read(kept_start, .{ .session = t.input.session, .first_kept = head.first_kept, .key = kept.key(&t.kept_key) }, &t.kept);
+            }
             return .{ .round = .facts };
         }
         const found = &(t.facts orelse return .{ .done = .{ .refused = .not_next } });
@@ -69,7 +125,9 @@ pub const OpenImported = struct {
             .operation_id = operation.get(),
             .attempt_ordinal = (found.unresolved_attempt orelse return error.CorruptStore).get(),
         } } };
-        const opened = try model_admission.queueImportedOpen(r, found, t.input.tool_set_id, t.input.step.ordinal) orelse return .{ .done = .{ .refused = .nothing_to_answer } };
+        const purpose: model_admission.ImportedPurpose = if (t.input.head == null) .assistant else .{ .head = headFloor(t.kept.start, found.session.next_position.get()) };
+        const opened = try model_admission.queueImportedOpen(r, found, t.input.tool_set_id, t.input.step.ordinal, purpose) orelse
+            return .{ .done = .{ .refused = refusalOf(found, t.input.head != null) } };
         if (found.open_turn == null) t.input.step.queueTurn(r, found.session, opened.binding.turn_id);
         t.binding = opened.binding;
         return .commit;

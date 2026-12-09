@@ -44,11 +44,13 @@ const CONVERSATION: TranscriptItem[] = [
 
 const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
-/** A kind the hub reads whole and the Host has no Store door for yet, with the name that refuses
+/** An item the hub reads whole that the Host refuses on a Store rule, with the name that refuses
  * it. Reaching that name, rather than a shape rule such as `malformed` or `wrong_members`, is what
  * says these types still mirror the hub (`src/import_transcript.zig`). */
-const UNDOORED: readonly [TranscriptItem, string][] = [
-	[{ kind: "head", first_kept: 0, summary: "earlier work" }, "head_unsupported"],
+const REFUSED: readonly [TranscriptItem, string][] = [
+	// A head's compaction joins a Turn or pins one to an admission, so a head before the Session
+	// has taken any input has nothing to pin a Turn to.
+	[{ kind: "head", first_kept: 0, summary: "earlier work" }, "head_before_input"],
 ];
 
 /** A source that recorded an image in a call's result: the Host stores it in the Session's own
@@ -131,7 +133,7 @@ test("IMP-1 one call imports a foreign conversation into a fresh Session, which 
 		rui = await connect(provider, root);
 		const session = await freshSession(rui, root);
 
-		for (const [item, code] of UNDOORED) {
+		for (const [item, code] of REFUSED) {
 			await assert.rejects(
 				rui.importHistory({ session: session.id, source: SOURCE, items: [item] }),
 				(error: unknown) => error instanceof RuiRequestError && error.code === code,

@@ -35,7 +35,6 @@ export type { PiSkipped } from "./transcript.ts";
 export {
 	importAll,
 	importConversation,
-	landable,
 	listConversations,
 	piDurableVersion,
 	readConversation,

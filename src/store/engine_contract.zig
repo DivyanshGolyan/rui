@@ -2043,8 +2043,17 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     meter.start();
     try std.testing.expect(try replies.keep(storage.resolveImportedCall(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, "import-call", .{ .succeeded = .{ .text = "notes" } }, .{})) == .resolved);
     try meter.stop(.resolveImportedCall);
+    // A head joins the Turn the assistant item left open, and floors the history at the Message it keeps.
     meter.start();
-    try std.testing.expectEqual(@import("domain/history_import.zig").SealAnswer.sealed, try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 2, .{})));
+    const headed = (try replies.keep(storage.openImportedHead(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 2 }, imported_tools, 0, .{}))).opened;
+    try meter.stop(.openImportedHead);
+    try store_testing.settleImportedAnswerForTesting(&storage, &tmp, headed, "budget-import-summary", &.{.{ .encoded = "earlier", .decoded = "earlier" }}, .{
+        .session = imported.accepted.session.slice(),
+        .step = .{ .import_id = step.import_id, .ordinal = 2 },
+        .dropped_reasoning = 0,
+    });
+    meter.start();
+    try std.testing.expectEqual(@import("domain/history_import.zig").SealAnswer.sealed, try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 3, .{})));
     try meter.stop(.sealHistoryImport);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);
