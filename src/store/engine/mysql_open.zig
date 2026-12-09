@@ -61,7 +61,9 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
         var row: StoreRow = undefined;
         rows.decodeRow(StoreRow, &store_columns, conn, &row) catch |err| return if (err == error.CorruptStore) error.WrongStoreIdentity else err;
         const format = policy.storeRow(.{ .format = row.format.slice(), .store_id = row.store_id.slice(), .selector_matches = row.store_selector.eql(selector) }, schema.schema_version);
-        tell(format.found, options);
+        if (options.found_schema_version) |out| if (format.found) |found| {
+            out.* = found;
+        };
         if (format.refusal) |failure| return failure;
         store_id = row.store_id.slice()[0..store_id.len].*;
         found_row = true;
@@ -101,14 +103,10 @@ fn olderFormat(conn: *wire.Connection, options: Options) anyerror {
     try conn.query("SELECT meta_value FROM store_meta WHERE meta_key='format'");
     const row = one(struct { value: Bounded(32) }, conn) catch |err| return if (err == error.CorruptStore) error.StoreSchemaMissing else err;
     const format = policy.metaFormat(row.value.slice(), schema.schema_version);
-    tell(format.found, options);
-    return format.refusal;
-}
-
-fn tell(found: ?u32, options: Options) void {
-    if (options.found_schema_version) |out| if (found) |format| {
-        out.* = format;
+    if (options.found_schema_version) |out| if (format.found) |found| {
+        out.* = found;
     };
+    return format.refusal;
 }
 
 const facts_sql = "SELECT @@version,@@version_comment,@@global.read_only,@@global.super_read_only,@@global.innodb_flush_log_at_trx_commit,@@global.sync_binlog,@@global.log_bin,@@global.binlog_format,@@global.innodb_doublewrite,@@max_allowed_packet,DATABASE(),CONNECTION_ID()";

@@ -283,7 +283,7 @@ shell-decision store/engine/Sqlite.Corpus.Indexer.content 12
 shell-decision store/engine/Sqlite.Corpus.checkpoint 11
 shell-decision store/engine/Sqlite.open 18
 shell-decision store/engine/Sqlite.searchCorpus 49
-shell-decision store/engine/mysql_open.open 20
+shell-decision store/engine/mysql_open.open 24
 shell-decision store/mysql_testing.acquireDatabase 12
 shell-decision store/queue.Queue.drain 17
 shell-decision store/schema.openExisting 31

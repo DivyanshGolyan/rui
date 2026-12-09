@@ -50,3 +50,7 @@ test "the grammar refuses an unknown notification, effort or permission mode bef
         if (cli_args.Command.defaults_configure.definition().parse(&args, fixed.allocator(), &refusal)) |_| return error.ExpectedRefusal else |_| {}
     }
 }
+
+test "every reasoning choice the grammar accepts is an effort edit" {
+    for (std.enums.values(cli_value.ReasoningChoice)) |choice| try std.testing.expect(document.EffortEdit.fromText(@tagName(choice)) != null);
+}
