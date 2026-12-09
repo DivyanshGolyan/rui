@@ -275,6 +275,44 @@ pub fn classifyCall(facts: *const CallFacts) ?tool_proposal.Rejection {
     return null;
 }
 
+pub const CallSettlement = union(enum) {
+    rejected: tool_proposal.Rejection,
+    action: Action,
+
+    pub const Action = struct {
+        authorized: bool,
+        approval_position: ?u64,
+        timeout_ms: ?u64,
+        app: bool,
+    };
+
+    pub fn of(facts: *const CallFacts, permission_mode: bool, item_position: u64) CallSettlement {
+        if (classifyCall(facts)) |code| return .{ .rejected = code };
+        const tool = &facts.tool.?;
+        const authorized = !tool.runner().asksFirst() or permission_mode;
+        return .{ .action = .{
+            .authorized = authorized,
+            .approval_position = if (authorized) null else item_position,
+            .timeout_ms = if (facts.bashArguments()) |arguments| arguments.timeout_ms else null,
+            .app = tool.owner == .app,
+        } };
+    }
+
+    pub fn rejection(self: CallSettlement) ?tool_proposal.Rejection {
+        return switch (self) {
+            .rejected => |code| code,
+            .action => null,
+        };
+    }
+
+    pub fn accepted(self: CallSettlement) ?Action {
+        return switch (self) {
+            .rejected => null,
+            .action => |action| action,
+        };
+    }
+};
+
 pub fn validBashArguments(source: anytype) !bool {
     var discard: Discard = .{};
     return try parseBashArguments(source, &discard, &discard) != null;
@@ -969,5 +1007,44 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
                 },
             }
         }
+    }
+}
+
+test "a settled call is rejected, or an Action authorized unless its runner asks first outside permission mode" {
+    const bash: Record = .{ .name = "bash", .owner = .rui };
+    const core: Record = .{ .name = "stop_action", .owner = .rui };
+    const mcp: Record = .{ .name = "lookup", .owner = .mcp };
+    const app: Record = .{ .name = "notes", .owner = .app };
+    const imported: Record = .{ .name = "shell", .owner = .imported };
+    const timed: BashCheck = .{ .accepted = .{ .timeout_ms = 5 } };
+    const untimed: BashCheck = .{ .accepted = .{} };
+    const waits = struct {
+        fn at(position: u64, timeout_ms: ?u64, is_app: bool) CallSettlement {
+            return .{ .action = .{ .authorized = false, .approval_position = position, .timeout_ms = timeout_ms, .app = is_app } };
+        }
+        fn not(timeout_ms: ?u64, is_app: bool) CallSettlement {
+            return .{ .action = .{ .authorized = true, .approval_position = null, .timeout_ms = timeout_ms, .app = is_app } };
+        }
+    };
+    const cases = [_]struct { facts: CallFacts, permission_mode: bool, expected: CallSettlement }{
+        .{ .facts = .{ .tool = null, .bash = null }, .permission_mode = false, .expected = .{ .rejected = .unknown_tool } },
+        .{ .facts = .{ .tool = null, .bash = null }, .permission_mode = true, .expected = .{ .rejected = .unknown_tool } },
+        .{ .facts = .{ .tool = bash, .bash = .{ .rejected = .missing_cmd } }, .permission_mode = true, .expected = .{ .rejected = .invalid_arguments } },
+        .{ .facts = .{ .tool = mcp, .bash = null, .invalid_json_arguments = true }, .permission_mode = false, .expected = .{ .rejected = .invalid_arguments } },
+        .{ .facts = .{ .tool = bash, .bash = timed }, .permission_mode = false, .expected = waits.at(7, 5, false) },
+        .{ .facts = .{ .tool = bash, .bash = untimed }, .permission_mode = false, .expected = waits.at(7, null, false) },
+        .{ .facts = .{ .tool = bash, .bash = timed }, .permission_mode = true, .expected = waits.not(5, false) },
+        .{ .facts = .{ .tool = mcp, .bash = null }, .permission_mode = false, .expected = waits.at(7, null, false) },
+        .{ .facts = .{ .tool = mcp, .bash = null }, .permission_mode = true, .expected = waits.not(null, false) },
+        .{ .facts = .{ .tool = app, .bash = null }, .permission_mode = false, .expected = waits.at(7, null, true) },
+        .{ .facts = .{ .tool = app, .bash = null }, .permission_mode = true, .expected = waits.not(null, true) },
+        .{ .facts = .{ .tool = core, .bash = null }, .permission_mode = false, .expected = waits.not(null, false) },
+        .{ .facts = .{ .tool = imported, .bash = null }, .permission_mode = false, .expected = waits.not(null, false) },
+    };
+    for (cases) |case| {
+        const settled = CallSettlement.of(&case.facts, case.permission_mode, 7);
+        try std.testing.expectEqualDeep(case.expected, settled);
+        try std.testing.expectEqual(case.expected == .rejected, settled.rejection() != null);
+        try std.testing.expectEqual(case.expected == .action, settled.accepted() != null);
     }
 }
