@@ -738,7 +738,7 @@ pub const Store = struct {
         self.loss().rewind_pending = false;
         if (!self.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
-            fenceNow(self);
+            self.loss().fence(&self.fenced);
             return;
         }
         stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
@@ -754,7 +754,7 @@ pub const Store = struct {
         values.ready.distrust();
         loadIdentities(self, .full) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
-            fenceNow(self);
+            self.loss().fence(&self.fenced);
             return;
         };
         self.syncer().giveUpAsked();
@@ -2752,6 +2752,12 @@ const Loss = struct {
     /// the lost writes (`finishRedo`). While set, the loop's Store entries are refused, and the
     /// Host's Lifecycle neither launches nor fences.
     redo: std.atomic.Value(bool) = .init(false),
+
+    /// The one place a Store fences: once nothing more is saved, no redo is pending.
+    fn fence(loss: *Loss, fenced: *std.atomic.Value(bool)) void {
+        loss.redo.store(false, .release);
+        fenced.store(true, .release);
+    }
 };
 
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
@@ -3295,14 +3301,8 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
         self.loss().redo.store(true, .release);
         return err;
     }
-    fenceNow(self);
+    self.loss().fence(&self.fenced);
     return err;
-}
-
-/// The one place a Store fences: no redo is pending once nothing more is saved.
-fn fenceNow(self: *Store) void {
-    self.loss().redo.store(false, .release);
-    self.fenced.store(true, .release);
 }
 
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {
