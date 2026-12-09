@@ -117,6 +117,9 @@ pub const Store = struct {
     scratch_use: ScratchUse = .none,
     batch: write_batch.Phase = .none,
     savepoint: bool = false,
+    /// The batch's transaction outlived the drain that opened it, so the next drain writes into
+    /// it and its earlier Accesses can no longer be replayed. Only `finishBatch` moves it.
+    group_outlived: bool = false,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
 
@@ -508,6 +511,10 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) !void {
+        // A group that outlived its drain commits before the connection goes, so a clean close
+        // never drops a pass of facts. A COMMIT that fails here fences, which `finishFailure`
+        // reports and `engine.close()` below then answers for.
+        self.closeGroup() catch {};
         self.queue().closing();
         self.syncer().stop();
         const closed = self.engine.close();
@@ -581,7 +588,15 @@ pub const Store = struct {
         _ = try self.durableTicket();
     }
 
+    /// Waits for every commit so far to be durable. A group that outlived its drain commits
+    /// first, which only the queue's owner may do, so a caller without the queue takes it; that
+    /// is also what parks this behind a drain in flight.
     pub fn settle(self: *Store) error{StoreFenced}!void {
+        if (!self.queue().owned()) return self.queue().run(settleHeld, .{self});
+        return settleHeld(self);
+    }
+
+    fn settleHeld(self: *Store) error{StoreFenced}!void {
         if (settleForObservation(self) != .durable) return error.StoreFenced;
     }
 
@@ -592,9 +607,40 @@ pub const Store = struct {
         return if (self.syncer().wait(ticket)) .durable else .failed;
     }
 
+    /// What the Store knows about the transaction a writer is ending: who waits on its COMMIT,
+    /// and how much it already holds. The queue owns which jobs are in the drain, the engine
+    /// owns the bytes it sent, and `write_batch` owns what they mean.
+    fn groupFacts(self: *Store) write_batch.Group {
+        return .{
+            .batches = self.engine.batches(),
+            .observed = self.queue().drainObserved(),
+            .foreign_waiting = self.queue().writeWaiting(),
+            .fenced = self.isFenced(),
+            .bytes = self.engine.groupBytes(),
+            .announcements = self.identities().admitted_len,
+        };
+    }
+
+    /// Commits a group that outlived its drain, so every Access it holds becomes durable. The
+    /// execution loop calls this at each pass boundary, and close calls it last; a durability
+    /// ticket and an outside thread's settle close the group first on their own. Nothing to do
+    /// when no group is open, which is always so on an engine that does not batch.
+    pub fn closeGroup(self: *Store) error{StoreFenced}!void {
+        return self.queue().run(closeGroupHeld, .{self});
+    }
+
+    fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
+        std.debug.assert(self.queue().owned());
+        if (!self.group_outlived) return;
+        if (!finishBatch(self, false)) return error.StoreFenced;
+    }
+
     /// Asks for every commit so far to become durable, and answers the ticket to wait on.
     /// Null when a sync failed; the Store is fenced then.
     fn requestDurable(self: *Store) ?Ticket {
+        // A ticket promises that the writes it covers landed, so a held group commits first and
+        // the generation this waits on counts that COMMIT.
+        closeGroupHeld(self) catch return null;
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -2869,8 +2915,10 @@ pub fn commit(self: *Store) !void {
 pub fn commitsWithWrites(self: *Store) bool {
     const state = batchState(self);
     const armed = self.engine.commitArmed();
-    if (!write_batch.commitsWithWrites(state, armed, false)) return false;
-    return write_batch.commitsWithWrites(state, armed, self.queue().writeWaiting());
+    // The queue's lock and the engine's counters are worth reading only where the phase and the
+    // drain's arming could let this Access commit with its writes at all.
+    if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
+    return write_batch.commitsWithWrites(state, armed, self.groupFacts());
 }
 
 pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
@@ -2942,18 +2990,21 @@ fn batchClosed(context: *anyopaque) bool {
 
 fn startBatch(context: *anyopaque) void {
     const self: *Store = @ptrCast(@alignCast(context));
-    // A group's transaction is already open, so this drain joins it rather than starting a batch.
-    if (write_batch.startDecision(batchState(self)) == .continue_open) return;
     var executor: BatchExecutor = .{ .store = self };
-    write_batch.executeStart(&executor, batchState(self)) catch unreachable;
+    switch (write_batch.startDecision(batchState(self), self.group_outlived)) {
+        // The group's transaction is open, so this drain writes into it under its own savepoints.
+        .continue_open => {},
+        .start => write_batch.executeStart(&executor, batchState(self)) catch unreachable,
+        .assertion => unreachable,
+    }
 }
 
-fn finishBatch(context: *anyopaque) bool {
+fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     const self: *Store = @ptrCast(@alignCast(context));
     std.debug.assert(!self.savepoint);
-    // No group outlives its drain yet: the facts `write_batch.holds` weighs are the engine's group
-    // byte count and the loop's pass boundary, and until those arrive every open batch commits here.
-    const plan = write_batch.finish(batchState(self), false);
+    const state = batchState(self);
+    const plan = write_batch.finish(state, may_hold and write_batch.holds(state, self.groupFacts()));
+    self.group_outlived = plan.result == .hold;
     defer {
         if (plan.result != .hold) {
             self.identities().taken = .empty;
@@ -3007,7 +3058,9 @@ pub fn announce(self: *Store, announcement: Announcement) void {
 
 fn armRerun(context: *anyopaque, on: bool) void {
     const self: *Store = @ptrCast(@alignCast(context));
-    if (self.engine == .mysql) self.engine.mysql.state.armed = on;
+    // A group that outlived a drain holds Accesses whose callers have returned, so the queue's
+    // replay would rebuild the transaction without them: it must never run again.
+    if (self.engine == .mysql) self.engine.mysql.state.armed = on and !self.group_outlived;
 }
 
 fn recoverRerun(context: *anyopaque) bool {

@@ -9,6 +9,9 @@ pub const Queue = struct {
     tail: ?*Job = null,
     owner: std.atomic.Value(std.Thread.Id) = .init(0),
     deferring: std.atomic.Value(std.Thread.Id) = .init(0),
+    /// A job in the drain being run did not defer, so its caller waits for the batch's COMMIT.
+    /// Written and read only by the thread that owns the drain.
+    observed: bool = false,
     batch: Batch,
 
     pub const Settlement = enum { durable, committed_but_fenced, failed };
@@ -16,7 +19,9 @@ pub const Queue = struct {
     pub const Batch = struct {
         context: *anyopaque,
         start: *const fn (*anyopaque) void,
-        finish: *const fn (*anyopaque) bool,
+        /// `may_hold` is false once the batch has run again: its jobs are the last that can be
+        /// replayed, so the transaction they rebuilt must commit before they are answered.
+        finish: *const fn (*anyopaque, may_hold: bool) bool,
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
@@ -97,9 +102,9 @@ pub const Queue = struct {
         var committed = true;
         var ran: u32 = 0;
         var batched: ?*Job = null;
-        var observed = false;
+        self.observed = false;
         if (own) |job| {
-            observed = !job.defers;
+            self.observed = !job.defers;
             self.batch.start(self.batch.context);
             self.batch.arm(self.batch.context, true);
             batching = true;
@@ -119,8 +124,9 @@ pub const Queue = struct {
                     self.batch.arm(self.batch.context, true);
                 }
                 batching = true;
+                // Before the job runs: its Access asks whether anything waits on the COMMIT.
+                self.observed = self.observed or !job.defers;
                 job.run.?(job);
-                observed = observed or !job.defers;
                 ran += 1;
                 job.next = batched;
                 batched = job;
@@ -128,17 +134,17 @@ pub const Queue = struct {
             };
             if (batching) {
                 self.mutex.unlock(self.io);
-                var ok = self.batch.finish(self.batch.context);
+                var ok = self.batch.finish(self.batch.context, true);
                 self.batch.arm(self.batch.context, false);
                 if (self.batch.recover(self.batch.context)) {
                     batched = reversed(batched);
                     self.batch.start(self.batch.context);
                     var at = batched;
                     while (at) |job| : (at = job.next) job.run.?(job);
-                    ok = self.batch.finish(self.batch.context);
+                    ok = self.batch.finish(self.batch.context, false);
                 }
-                if (ok and observed) ok = self.batch.settle(self.batch.context) != .failed;
-                observed = false;
+                if (ok and self.observed) ok = self.batch.settle(self.batch.context) != .failed;
+                self.observed = false;
                 if (first and own != null) committed = ok;
                 first = false;
                 batching = false;
@@ -210,6 +216,12 @@ pub const Queue = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         std.debug.assert(self.head == null);
+    }
+
+    /// Whether a job in the drain being run waits to hear that its writes landed.
+    pub fn drainObserved(self: *const Queue) bool {
+        std.debug.assert(self.owned());
+        return self.observed;
     }
 
     pub fn writeWaiting(self: *Queue) bool {
@@ -357,6 +369,7 @@ test "the holder runs queued writes in order, and hands the Store to anything el
 const Batches = struct {
     started: u32 = 0,
     finished: u32 = 0,
+    may_hold: u32 = 0,
     fail: bool = false,
     armed: u32 = 0,
     rerun: u32 = 0,
@@ -399,12 +412,25 @@ const Batches = struct {
         self.started += 1;
     }
 
-    fn finish(context: *anyopaque) bool {
+    fn finish(context: *anyopaque, may_hold: bool) bool {
         const self: *Batches = @ptrCast(@alignCast(context));
         self.finished += 1;
+        if (may_hold) self.may_hold += 1;
         return !self.fail;
     }
 };
+
+test "a batch that ran again is never offered the hold that would answer its jobs undurably" {
+    const io = std.testing.io;
+    var batches: Batches = .{ .rerun = 1 };
+    var queue: Queue = .init(io, batches.hooks());
+    queue.opened();
+    var probe: Probe = .{ .io = io };
+    try queue.write(Probe.note, .{ &probe, 'a' });
+    try std.testing.expectEqualStrings("aa", probe.logged());
+    try std.testing.expectEqual(@as(u32, 2), batches.finished);
+    try std.testing.expectEqual(@as(u32, 1), batches.may_hold);
+}
 
 test "writes queued behind the holder share one batch and hear it fail together" {
     const io = std.testing.io;

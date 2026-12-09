@@ -1126,6 +1126,13 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         };
         run.shared.lifecycle.resetDispatchWake();
         const outcome = execution_turn.run(&workspace.turn_state, &native);
+        // On MySQL the pass's Accesses share one transaction. It commits here at the latest, so
+        // no pass of facts outlives the pass that wrote them, whether or not this pass asked for
+        // a durability ticket.
+        run.shared.store.closeGroup() catch |err| {
+            run.shared.lifecycle.fenceDispatch("pass group commit", err);
+            break;
+        };
         const drain_wait_ms = if (watchDrain(&run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
             catchUpCorpus(run.shared.store, &corpus_through);

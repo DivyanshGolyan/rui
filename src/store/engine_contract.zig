@@ -3038,6 +3038,118 @@ test "SH-200 a transaction counts the statement bytes it has sent, and counts fr
     }.run);
 }
 
+/// Configures one Session through the Store's own entry point, so each one is a drain of its own.
+fn configureInPass(storage: *Store, workspace: []const u8, n: usize) !void {
+    var key: [32]u8 = undefined;
+    var command = try completeConfiguration(try std.fmt.bufPrint(&key, "pass-{d}", .{n}), "", workspace, "model");
+    const configured = try storage.configure(&command, .{});
+    try std.testing.expect(configured == .accepted);
+}
+
+fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+    // One transaction per pass is a MySQL win: SQLite sends every statement in its own message,
+    // so its Accesses commit as they always did.
+    const batches = case.engine == .mysql;
+    const Closer = enum { pass_boundary, durability_ticket, settle };
+    var configured: usize = 0;
+    for (std.meta.tags(Closer)) |closer| {
+        {
+            // The execution loop defers its own commits, which is what lets an Access leave the
+            // transaction open for the next Access of the pass.
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            for (0..3) |_| {
+                try configureInPass(&storage, workspace, configured);
+                configured += 1;
+                try std.testing.expectEqual(batches, storage.engine.inTransaction());
+                try std.testing.expectEqual(batches, storage.engine.groupBytes() != 0);
+                try std.testing.expect(storage.engine.groupBytes() < write_batch.group_bytes_cap);
+            }
+            switch (closer) {
+                .pass_boundary => try storage.closeGroup(),
+                .durability_ticket => _ = try storage.durableTicket(),
+                .settle => try storage.settle(),
+            }
+            try std.testing.expect(!storage.engine.inTransaction());
+            try std.testing.expectEqual(@as(u64, 0), storage.engine.groupBytes());
+        }
+        // Outside a pass nothing defers, so each Access commits with its own message as before.
+        try configureInPass(&storage, workspace, configured);
+        configured += 1;
+        try std.testing.expect(!storage.engine.inTransaction());
+        try std.testing.expectEqual(@as(u64, 0), storage.engine.groupBytes());
+    }
+    try std.testing.expect(!storage.isFenced());
+    for (0..configured) |n| {
+        var key: [32]u8 = undefined;
+        try std.testing.expect(try storage.commandExists(try std.fmt.bufPrint(&key, "pass-{d}", .{n})));
+    }
+}
+
+test "SH-201 a pass of Accesses shares one MySQL transaction, which a ticket, a settle or the pass boundary commits" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try sh201_a_pass_of_accesses_shares_one_transaction(case);
+        }
+    }.run);
+}
+
+fn sh202_store_mysql_live_a_lost_group_commit() !void {
+    const sessions = 50;
+    for ([_]Drop{ .before_commit, .after_commit }) |drop| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: mt.Store = undefined;
+        try mt.openLive(&storage, &tmp);
+        defer storage.close() catch {};
+        var root: [protocol.max_store_bytes]u8 = undefined;
+        const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+        const closed = closed: {
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            for (0..sessions) |n| try configureInPass(&storage, workspace, n);
+            // Every Session of the pass is in one open transaction, and its COMMIT is the one
+            // message this drop lands on.
+            try std.testing.expect(storage.engine.inTransaction());
+            storage.engine.mysql.state.testing_drop = drop;
+            break :closed storage.closeGroup();
+        };
+        const saved = try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{});
+        // A group is one transaction, so the pass is saved whole or not at all. Nothing of it was
+        // replayable, so a pass that did not land fences instead of running again.
+        switch (drop) {
+            .before_commit => {
+                try std.testing.expectError(error.StoreFenced, closed);
+                try std.testing.expect(storage.isFenced());
+                try std.testing.expectEqual(@as(u64, 0), saved);
+            },
+            .after_commit => {
+                try closed;
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expectEqual(@as(u64, sessions), saved);
+                for (0..sessions) |n| {
+                    var key: [32]u8 = undefined;
+                    try std.testing.expect(try storage.commandExists(try std.fmt.bufPrint(&key, "pass-{d}", .{n})));
+                }
+            },
+            .none, .next_pass => unreachable,
+        }
+        try std.testing.expectEqual(@as(u64, 1), storage.engine.mysql.state.testing_shape.reconnects);
+    }
+}
+
+test "SH-202 a lost group COMMIT saves the whole pass or fences, never part of it" {
+    if (!try mt.available()) return error.SkipZigTest;
+    try sh202_store_mysql_live_a_lost_group_commit();
+}
+
 test "SH-3 a read step the engine fails fences the Store" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
