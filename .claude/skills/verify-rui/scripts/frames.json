@@ -5492,7 +5492,7 @@
         {"keys": ["Tab", "Tab", "Enter"]},
         {"wait": "Environment variable"}
       ],
-      "expect": ["Add custom endpoint", "No credentials", "API key", "Key file", "Environment variable", "Command", "Save connection"],
+      "expect": ["Add custom endpoint", "No credentials", "API key", "Key file", "Environment variable", "Command", "Cancel"],
       "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
