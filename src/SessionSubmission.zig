@@ -55,9 +55,12 @@ pub fn begin(self: *Self, intent: Intent, before: ?queue_lifecycle.Queue) !void 
     errdefer self.stepCore(.abandon) catch unreachable;
     self.reply = null;
     const target: client.CaptureTarget = .{ .generated = self.directory };
-    self.target = .{ .reserved = try target.resolve(self.io, &self.path, &self.core.key) };
-    if (intent == .first_message) self.target.reserved.seal = &self.creation_seal;
-    try self.stepCore(.reserved);
+    var key: [36]u8 = undefined;
+    var location = try target.resolve(self.io, &self.path, &key);
+    try self.stepCore(.{ .reserved = key });
+    location.key = &self.core.key;
+    if (intent == .first_message) location.seal = &self.creation_seal;
+    self.target = .{ .reserved = location };
     try self.startWorker(submit);
     try self.stepCore(.launched);
 }
