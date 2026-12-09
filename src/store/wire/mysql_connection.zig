@@ -43,6 +43,48 @@ pub const OpenError = Error || mysql.OptionsError || tls.ContextError || error{
     SystemResources,
 };
 
+const Answer = struct {
+    step: enum { deliver, settings_done, lost },
+    /// What the server now says of its transaction; null when the event does not say.
+    in_transaction: ?bool,
+};
+
+/// What one answer from the server means: the settings' own OK is swallowed, anything else
+/// while it is due means the message went wrong, and an end of results reports whether a
+/// transaction is open. An error leaves that unknown, so it counts as closed.
+fn readAnswer(event: mysql.Event, settings_due: bool) Answer {
+    const in_transaction: ?bool = switch (event) {
+        .ok => |ok| ok.status.in_transaction,
+        .rows_end => |status| status.in_transaction,
+        .err => false,
+        else => null,
+    };
+    const step: @FieldType(Answer, "step") = if (!settings_due) .deliver else if (event == .ok) .settings_done else .lost;
+    return .{ .step = step, .in_transaction = in_transaction };
+}
+
+test "an answer swallows the settings' OK, loses the message on anything else first, and tracks the transaction" {
+    const open: mysql.Status = .{ .in_transaction = true, .autocommit = false, ._unused = false, .more_results = false, ._index_and_cursor = 0, .no_backslash_escapes = false, ._rest = 0 };
+    const ok_open: mysql.Event = .{ .ok = .{ .affected_rows = 0, .status = open } };
+    const err: mysql.Event = .{ .err = .{ .code = 1213, .sql_state = "40001".*, .message = "" } };
+    const Case = struct { event: mysql.Event, due: bool, step: @FieldType(Answer, "step"), in_transaction: ?bool };
+    const cases = [_]Case{
+        .{ .event = ok_open, .due = true, .step = .settings_done, .in_transaction = true },
+        .{ .event = ok_open, .due = false, .step = .deliver, .in_transaction = true },
+        .{ .event = .{ .rows_end = open }, .due = false, .step = .deliver, .in_transaction = true },
+        .{ .event = .{ .rows_end = open }, .due = true, .step = .lost, .in_transaction = true },
+        .{ .event = err, .due = false, .step = .deliver, .in_transaction = false },
+        .{ .event = err, .due = true, .step = .lost, .in_transaction = false },
+        .{ .event = .row, .due = false, .step = .deliver, .in_transaction = null },
+        .{ .event = .row, .due = true, .step = .lost, .in_transaction = null },
+    };
+    for (cases) |case| {
+        const answer = readAnswer(case.event, case.due);
+        try std.testing.expectEqual(case.step, answer.step);
+        try std.testing.expectEqual(case.in_transaction, answer.in_transaction);
+    }
+}
+
 pub const Connection = struct {
     fd: std.c.fd_t,
     deadline_ms: u32,
@@ -167,21 +209,15 @@ pub const Connection = struct {
                     self.login_sent = true;
                 },
                 .start_tls => |n| try self.startTls(n),
-                .ok => |ok| {
-                    self.in_transaction = ok.status.in_transaction;
-                    if (self.settings_due) self.settings_due = false else return event;
+                else => {
+                    const answer = readAnswer(event, self.settings_due);
+                    self.in_transaction = answer.in_transaction orelse self.in_transaction;
+                    switch (answer.step) {
+                        .deliver => return event,
+                        .settings_done => self.settings_due = false,
+                        .lost => return error.ConnectionLost,
+                    }
                 },
-                .rows_end => |status| {
-                    if (self.settings_due) return error.ConnectionLost;
-                    self.in_transaction = status.in_transaction;
-                    return event;
-                },
-                .err => {
-                    self.in_transaction = false;
-                    if (self.settings_due) return error.ConnectionLost;
-                    return event;
-                },
-                else => if (self.settings_due) return error.ConnectionLost else return event,
             } else if (step.consumed == 0) try self.fill();
         }
     }
