@@ -2559,5 +2559,8 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
         .{ .from = .{ .key = at(60) }, .step = .previous, .to = .{ .key = at(50), .part = .output } },
         // A part no longer drawn counts as its item.
         .{ .from = .{ .key = at(50), .part = .input }, .step = .next, .to = .{ .key = at(50), .part = .output } },
-    }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
+    }, 0..) |case, n| {
+        errdefer std.debug.print("case {d} count={d} targets={d} line={?d}\n", .{ n, window.count, window.target_count, window.partLine(at(50), .output) });
+        try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
+    }
 }
