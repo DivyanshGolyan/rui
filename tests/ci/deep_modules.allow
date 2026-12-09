@@ -181,7 +181,6 @@ shell-decision host_start.prepareDraftConnection
 shell-decision host_start.publishConnectionChange
 shell-decision host_start.resolveConnection
 shell-decision host_start.resolveProviders
-shell-decision host_start.spawn
 shell-decision http/testing/Peer.flush
 shell-decision http/testing/Peer.pump
 shell-decision image_intake.Intake.step

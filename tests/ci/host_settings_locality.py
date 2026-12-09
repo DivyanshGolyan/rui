@@ -293,6 +293,10 @@ def scan(source, relative="src/cli.zig", derived=None):
     return sorted(found)
 
 
+# The one function that builds a Host child's argv (host_start.ServeArgv.init).
+HOST_ARGV_OWNER = "init"
+
+
 def host_child_violations(root=ROOT):
     found = []
     for path in sorted((root / "src").rglob("*.zig")):
@@ -313,13 +317,14 @@ def host_child_violations(root=ROOT):
             if not (pair or slot):
                 continue
             owner = next((name for start, end, name in functions if start < i < end), None)
-            if path.relative_to(root).as_posix() != "src/host_start.zig" or owner != "spawn":
-                found.append(f"{path.relative_to(root).as_posix()}:{token.line}: Host child argv must be built only by host_start.spawn")
+            if path.relative_to(root).as_posix() != "src/host_start.zig" or owner != HOST_ARGV_OWNER:
+                found.append(f"{path.relative_to(root).as_posix()}:{token.line}: Host child argv must be built only by host_start.ServeArgv.{HOST_ARGV_OWNER}")
     return found
 
 
 HOST_ENV_ALLOW = frozenset("HOME TMPDIR PATH HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE".split())
-HOST_LAUNCH_TEST_GATES = frozenset(("RUI_TEST_HOST_AFTER_FREEZE_GATE", "RUI_TEST_HOST_STORE_LOCKED_GATE"))
+# The launch step that waits on each test gate, in host_start.zig.
+HOST_LAUNCH_TEST_GATES = {"RUI_TEST_HOST_AFTER_FREEZE_GATE": "launchChild", "RUI_TEST_HOST_STORE_LOCKED_GATE": "holdForLockGate"}
 
 
 def host_environment_violations(root=ROOT):
@@ -342,7 +347,7 @@ def host_environment_violations(root=ROOT):
             if path.name == "host_start.zig" and owner == "keyBytes":
                 continue
             value = unquote(names[i + 2]) if i + 2 < len(names) else None
-            if value in HOST_ENV_ALLOW or (path.name == "host_start.zig" and owner == "spawn" and value in HOST_LAUNCH_TEST_GATES):
+            if value in HOST_ENV_ALLOW or (path.name == "host_start.zig" and owner == HOST_LAUNCH_TEST_GATES.get(value)):
                 continue
             relative = path.relative_to(root).as_posix()
             found.append(f"{relative}:{token.line}: Host environment read not allowed: {value or '<dynamic>'}")
