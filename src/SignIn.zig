@@ -7,7 +7,6 @@ const vxfw = vaxis.vxfw;
 const core = @import("sign_in.zig");
 const sign_in_keys = @import("sign_in_keys.zig");
 const sign_in_freeze = @import("sign_in_freeze.zig");
-const sign_in_landing = @import("sign_in_landing.zig");
 const ClientTask = @import("ClientTask.zig");
 const api_key = @import("api_key.zig");
 const host_start = @import("host_start.zig");
@@ -336,24 +335,23 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
             };
             const default_error: ?anyerror = if (published.defaults) |_| null else |err| err;
             if (default_error) |err| try writer.print("Default not saved ({s}).\n", .{@errorName(err)});
-            const activation = published.activation catch |err| {
-                try writer.print("Host activation failed ({s}).\n", .{@errorName(err)});
-                try writer.print("{s}\n", .{core.Failure.hostDown(default_error != null).words()});
-                return @as(?anyerror, default_error orelse err);
-            };
-            if (activation.launch) |*launch| {
-                try host_launch.writeDiagnostics(launch, writer, 0);
-                if (launch.outcome == .failed) {
+            if (published.activation) |*activation| {
+                if (activation.launch) |*launch| try host_launch.writeDiagnostics(launch, writer, 0);
+            } else |err| try writer.print("Host activation failed ({s}).\n", .{@errorName(err)});
+            switch (published.host()) {
+                .failed => |cause| {
                     try writer.print("{s}\n", .{core.Failure.hostDown(default_error != null).words()});
-                    return @as(?anyerror, default_error orelse launch.outcome.failed.cause.err);
-                }
+                    return @as(?anyerror, default_error orelse cause);
+                },
+                .pending => {
+                    try writer.writeAll("Connection saved, not active in the serving Host. Reopen Sign-in for pause/start instructions.\n");
+                    return @as(?anyerror, default_error orelse error.ConnectionNotActive);
+                },
+                .active => {
+                    if (default_error != null) try writer.print("{s}\n", .{core.Failure.defaults.words()});
+                    return default_error;
+                },
             }
-            if (activation.pending) {
-                try writer.writeAll("Connection saved, not active in the serving Host. Reopen Sign-in for pause/start instructions.\n");
-                return @as(?anyerror, default_error orelse error.ConnectionNotActive);
-            }
-            if (default_error != null) try writer.print("{s}\n", .{core.Failure.defaults.words()});
-            return default_error;
         },
     }
 }
@@ -382,16 +380,11 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
             _ = self.state.step(.{ .failed = self.failedKind(failure) });
         },
         .published => |published| {
-            const facts = published.landed(self.run.saved != null);
-            const landing: sign_in_landing.Landing = .of(facts);
-            if (landing.keep_connection) self.run.saved = published.connection;
-            if (landing.issue) |words| self.issue = words;
-            _ = self.state.step(landing.input);
-            if (landing.input == .connected) {
-                var activation = published.activation catch unreachable;
-                activation.default_failed = facts.default_failed;
-                if (self.on_done) |done| try done(self.userdata.?, ctx, activation);
-            }
+            const settled = published.settled(self.run.saved != null);
+            if (settled.landing.keep_connection) self.run.saved = published.connection;
+            if (settled.landing.issue) |words| self.issue = words;
+            _ = self.state.step(settled.landing.input);
+            if (settled.connected) |activation| if (self.on_done) |done| try done(self.userdata.?, ctx, activation);
         },
     }
     ctx.redraw = true;
