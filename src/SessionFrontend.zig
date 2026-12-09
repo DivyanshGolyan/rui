@@ -4056,7 +4056,7 @@ fn showStaged(self: *Self) !?Attached {
         const row = &rows[at_step.index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident(), .pieces = row.pieces };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident(), .pieces = row.pieces, .head_lines = row.head_lines };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;

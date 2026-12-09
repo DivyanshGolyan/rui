@@ -32,6 +32,8 @@ pub const RenderedRow = struct {
     images: RowImages = .{},
     /// How many pieces the item's text was cut into; the row holds piece `key.piece`.
     pieces: u32 = 1,
+    /// Lines at the end of a later piece's text that carry the item's lines for its pin.
+    head_lines: u2 = 0,
 };
 
 pub const max_row_images = feed_window.max_row_images;
