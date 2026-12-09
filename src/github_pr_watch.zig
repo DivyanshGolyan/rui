@@ -1375,6 +1375,36 @@ test "PRW-ACTIONS superseded attempt and rerun report before a same-poll merge" 
     try std.testing.expectEqual(null, ending.change);
 }
 
+const FailAt = struct {
+    fail_index: usize,
+    calls: usize = 0,
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn allocator(self: *FailAt) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *FailAt = @ptrCast(@alignCast(ptr));
+        defer self.calls += 1;
+        if (self.calls == self.fail_index) return null;
+        return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        return std.testing.allocator.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        return std.testing.allocator.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        std.testing.allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 test "PRW-ACTIONS workflow coverage is complete only for a complete, attributed sample with every allocation" {
     const finished: workflow_attempt.Attempt = .{
         .key = .{ .run = @fromBackingInt(46859965472), .number = @fromBackingInt(2) },
@@ -1383,7 +1413,7 @@ test "PRW-ACTIONS workflow coverage is complete only for a complete, attributed 
     };
     const head: Digest = @splat(5);
     for ([_]Coverage{ .complete, .partial }) |coverage| for ([_]bool{ false, true }) |incomplete| for ([_]usize{ std.math.maxInt(usize), 0, 1, 2 }) |fail_index| {
-        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing: FailAt = .{ .fail_index = fail_index };
         var watcher = Watch.init(std.testing.allocator, .loopback, 0);
         defer watcher.deinit();
         watcher.allocator = failing.allocator();
@@ -1418,12 +1448,12 @@ test "PRW-ACTIONS a failed attempt allocation stages no attempt events" {
         try std.testing.expectEqual(@as(usize, 1), watcher.staged_len);
         const before = try std.testing.allocator.dupe(Change, watcher.staged[0..watcher.staged_len]);
         defer std.testing.allocator.free(before);
-        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing: FailAt = .{ .fail_index = fail_index };
         watcher.allocator = failing.allocator();
         watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = incomplete, .current = &.{third} }, true, false);
         watcher.allocator = std.testing.allocator;
         if (fail_index == std.math.maxInt(usize)) {
-            try std.testing.expectEqual(@as(usize, 2), failing.alloc_index);
+            try std.testing.expectEqual(@as(usize, 2), failing.calls);
             try std.testing.expectEqual(before.len + 1, watcher.staged_len);
             try std.testing.expectEqualDeep(staged_third, watcher.staged[before.len]);
         } else if (incomplete) {
