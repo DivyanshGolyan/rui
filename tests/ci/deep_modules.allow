@@ -111,7 +111,7 @@ shell-decision SignIn.event 16
 shell-decision SignIn.settle 22
 shell-decision SignIn.work 17
 shell-decision TestObservation.init 13
-shell-decision bash.Execution.serviceWithTime 81
+shell-decision bash.Execution.serviceWithTime 77
 shell-decision chatgpt_plan_login.FakeCaller.display 12
 shell-decision chatgpt_plan_login.login 23
 shell-decision cli.LaunchFixture.observe 17
