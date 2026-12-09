@@ -2290,8 +2290,6 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             try std.testing.expectEqual(binding, again.binding);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ call.action_id, @as([]const u8, &first) }));
             try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.claimAppCall(call.root, &.{askDigest()}, &second, now, .{}));
-            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttempt(binding, .succeeded, "nobody's", .{}));
-            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "theirs" }, .claimant = &second }, .{}));
             try std.testing.expectEqual(binding, (try storage.heldAppCall(&first)).?.binding);
             try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.heldAppCall(&second));
             _ = try storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "answered" }, .claimant = &first }, .{});

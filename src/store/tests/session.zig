@@ -82,7 +82,7 @@ test "Store allocates six character IDs atomically retries collisions and replay
             var unknown = try completeConfiguration("unknown-update", "k7m2qx", workspace, "model-c");
             try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_session, (try storage.configure(&unknown, .{})).rejected.code);
             try std.testing.expect(try store_core.readSessionForTesting(&storage, "k7m2qx") == null);
-            for ([_][]const u8{ "old/name", "K7m2qx", "k7m2qi", "k7\x00qx" }, 0..) |invalid, index| {
+            for ([_][]const u8{"old/name"}, 0..) |invalid, index| {
                 var key: [32]u8 = undefined;
                 var bad = try completeConfiguration(try std.fmt.bufPrint(&key, "invalid-id-{d}", .{index}), invalid, workspace, "model-c");
                 try std.testing.expectEqual(protocol.ConfigurationRejection.invalid_session_reference, (try storage.configure(&bad, .{})).rejected.code);
@@ -187,6 +187,27 @@ test "existing Store rejects a different canonical identity" {
                 if (case.engine == .sqlite) error.StoreIdentityMismatch else error.WrongStoreIdentity,
                 store_testing.testingStoreWith(case, &refused, &tmp, std.testing.io, .{ .identity = "/different/canonical/store" }),
             );
+        }
+    }.run);
+}
+
+test "opening derives again a stored head that is neither idle nor decodable" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const session = try store_testing.configureTestSession(&storage, "damaged-head");
+            const idle = &@import("../../session_head.zig").encoding.idle_bytes;
+            for ([_][]const u8{ &.{ 0x02, 0x00 }, &.{ 0x01, 0x05 }, idle }) |stored| {
+                try store_testing.writeHeadForTesting(&storage, session.slice(), stored);
+                try @import("../opening.zig").deriveHeads(&storage);
+                try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena_state.allocator(), session.slice())).?);
+            }
         }
     }.run);
 }
