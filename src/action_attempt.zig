@@ -13,7 +13,6 @@ pub const Parts = struct {
     lifecycle: *server_host.Lifecycle,
     probes: *server_host.Probes,
     custody: *execution.CustodyPool,
-    /// How long a call runs before it is backgrounded; null keeps it in the foreground.
     background_after_ms: ?u64,
 };
 
@@ -43,7 +42,6 @@ pub const Start = enum { effect, channel };
 
 pub const Resolution = union(enum) {
     text: struct { code: store.ActionResolutionCode, text: []const u8 },
-    /// `agents_md` are the AGENTS.md files the call reached, saved with its result.
     result: struct { code: store.ActionResolutionCode, value: tool_delivery.Value, retained: *tool_result.Result, agents_md: []const store.AgentsMdCandidate = &.{} },
     failure: struct { fault: result_fault.Failure, phase: []const u8 },
     fence: struct { phase: []const u8, fault: result_fault.Failure },
@@ -97,7 +95,6 @@ pub const Attempt = struct {
         return self.launchDurable(start, now, null, context, begin);
     }
 
-    /// Launches once `ticket` made this Attempt's commits durable; a null ticket syncs at the handoff.
     pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, context: anytype, comptime begin: anytype) Launch {
         self.parts.custody.consumeLaunchAuthority(self.token, .{ .action = self.binding }, now, self.background_after_ms) catch |err| return .{ .authority = err };
         self.parts.store.withActionLaunchHandoff(self.binding, ticket, .{ .attempt = self, .context = context }, struct {
@@ -126,7 +123,6 @@ pub const Attempt = struct {
         }.handoff);
     }
 
-    /// The capability to publish values while this Attempt runs; it borrows the saved sender handle.
     pub fn publisher(self: *const Attempt, sender_handle: []const u8) action_publication.Publisher {
         return .{ .store = self.parts.store, .lifecycle = self.parts.lifecycle, .handle = sender_handle };
     }
@@ -135,9 +131,6 @@ pub const Attempt = struct {
         return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
     }
 
-    /// The server took the call as a task: record its handle and background the
-    /// Action in one commit. The Host's custody ends here without a result, so
-    /// close the Attempt next; the task is polled from the Store from now on.
     pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !void {
         try self.parts.store.handActionToServer(self.binding, handle, self.parts.probes.storeFaults(.action_result));
         const claimed = self.parts.custody.claimTerminalDelivery(self.token);
@@ -151,8 +144,6 @@ pub const Attempt = struct {
     }
 };
 
-/// An Action a server holds as a task. The Host has no custody of it, so its
-/// one settlement claims none; the Store's binding check keeps it single.
 pub const Held = struct {
     parts: Parts,
     labels: Labels,

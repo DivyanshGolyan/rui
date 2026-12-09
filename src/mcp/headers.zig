@@ -7,7 +7,6 @@ pub const max_value_bytes = 1024;
 pub const max_params = 16;
 pub const max_param_name_bytes = 64;
 pub const max_path_key_bytes = 64;
-/// Accept, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name and Authorization, then the params.
 pub const max_fields = 6 + max_params;
 
 pub const sentinel_prefix = "=?base64?";
@@ -17,8 +16,6 @@ pub const Error = std.Io.Writer.Error || error{ InvalidField, HeaderValueTooLong
 
 pub const Field = struct { name: []const u8, value: []const u8, sensitive: bool = false };
 
-/// A request's header fields. Names are lowercase; names and values live in the
-/// writer's fixed buffer, ahead of the body written after them.
 pub const Head = struct {
     fields: [max_fields]Field = undefined,
     len: usize = 0,
@@ -32,7 +29,6 @@ pub const Head = struct {
         return null;
     }
 
-    /// Adds a field whose value is sent as it is.
     pub fn add(self: *Head, writer: *std.Io.Writer, name: []const u8, value: []const u8, sensitive: bool) Error!void {
         if (!Parser.isToken(name) or !http1.isFieldValue(value)) return error.InvalidField;
         if (self.len == self.fields.len) return error.InvalidField;
@@ -45,7 +41,6 @@ pub const Head = struct {
     }
 };
 
-/// Adds a field whose value is plain when header-safe, else base64 inside the sentinel.
 pub fn writeValue(head: *Head, writer: *std.Io.Writer, name: []const u8, value: []const u8) Error!void {
     if (value.len > max_value_bytes) return error.HeaderValueTooLong;
     if (isPlain(value)) return head.add(writer, name, value, false);
@@ -356,7 +351,6 @@ test "a call mirrors each annotated argument it has, by path" {
     try std.testing.expectError(error.HeaderValueTooLong, writeParams(&head, &writer, schema, long_argument));
 }
 
-/// The fields as HTTP/1.1 header lines, for tests to compare.
 pub fn render(head: *const Head, buffer: []u8) ![]const u8 {
     if (!@import("builtin").is_test) @compileError("test-only rendering");
     var writer: std.Io.Writer = .fixed(buffer);

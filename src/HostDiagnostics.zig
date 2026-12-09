@@ -101,7 +101,6 @@ noinline fn rotate(self: *Self) !void {
     self.ring.opened();
 }
 
-/// The numbered files the log rotates through, as plain numbers: which exist, which is next, and how full the newest is.
 const Ring = struct {
     file_cap: u64,
     next: u64 = 1,
@@ -109,14 +108,12 @@ const Ring = struct {
     count: usize = 0,
     length: u64 = 0,
 
-    /// Counts a file found on disk at startup.
     fn seen(ring: *Ring, id: u64) error{DiagnosticSequenceExhausted}!void {
         ring.count += 1;
         if (ring.oldest == 0 or id < ring.oldest) ring.oldest = id;
         if (id >= ring.next) ring.next = std.math.add(u64, id, 1) catch return error.DiagnosticSequenceExhausted;
     }
 
-    /// The newest file to append to after startup, if any; more files than the ring holds is a damaged directory.
     fn latest(ring: *const Ring) error{InvalidDiagnosticFile}!?u64 {
         if (ring.count > max_files) return error.InvalidDiagnosticFile;
         return if (ring.count == 0) null else ring.next - 1;
@@ -130,7 +127,6 @@ const Ring = struct {
         return ring.count == max_files;
     }
 
-    /// The oldest file was deleted; `lowest` is the smallest number still on disk (or `next` when none is).
     fn dropped(ring: *Ring, lowest: u64) void {
         ring.count -= 1;
         ring.oldest = lowest;
@@ -141,7 +137,6 @@ const Ring = struct {
         return ring.next;
     }
 
-    /// The `upcoming` file was created and is now the empty newest file.
     fn opened(ring: *Ring) void {
         if (ring.count == 0) ring.oldest = ring.next;
         ring.next += 1;
@@ -204,8 +199,6 @@ fn repairTail(io: std.Io, file: std.Io.File) !u64 {
     return kept;
 }
 
-/// How much of a `length`-byte diagnostic file holds whole records, given its last bytes `tail`: a torn last
-/// record is cut, and a tail shorter than the file with no record end in it means the file is not a log.
 fn completeLength(length: u64, tail: []const u8) error{InvalidDiagnosticFile}!u64 {
     if (tail[tail.len - 1] == '\n') return length;
     const last = std.mem.lastIndexOfScalar(u8, tail, '\n');

@@ -128,14 +128,11 @@ pub fn actionRead(a: anytype, request: *const read.Request, out: *read.Read) !vo
     window.more = window.next < reference.length;
 }
 
-/// An Action's saved Resolution. Its content is `.unavailable` when a database team deleted it (#2371); a private
-/// row is corrupt.
 pub const SavedResolution = struct {
     position: u64,
     code: Bounded(outcome_code.max_bytes),
     content: content.Field,
 
-    /// The saved content's value, or null when a database team deleted it.
     pub fn value(saved: *const SavedResolution) error{CorruptStore}!?content.Value {
         return switch (saved.content) {
             .present => |found| try found.value(),

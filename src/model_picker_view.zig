@@ -9,8 +9,6 @@ pub const Read = enum { unread, read, unanswered, invalid };
 
 const Columns = struct { context: bool = true };
 
-/// The row text after the mark column: the model id, then its context column. `width` is the cells left after the mark
-/// column; the id is cut to make room for the context column. The caller paints the mark (lit.mark) in its own cell.
 pub fn modelLine(arena: std.mem.Allocator, entry: picker.Entry, id_width: usize, width: usize, unicode: bool) ![]const u8 {
     const buffer = try arena.alloc(u8, @max(entry.id.len, id_width) + 256);
     var columns: Columns = .{};

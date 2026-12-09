@@ -7,7 +7,6 @@ const Allocator = std.mem.Allocator;
 pub const file_name = "AGENTS.md";
 pub const max_file_bytes = 64 * 1024;
 
-/// Oversized and non-UTF-8 files carry their size instead; a reload that finds no file says it was removed.
 pub const Text = union(enum) {
     bytes: []const u8,
     too_large: u64,
@@ -15,17 +14,12 @@ pub const Text = union(enum) {
     removed,
 };
 
-/// `path` is the canonical real path of the AGENTS.md file. `directory` is the
-/// canonical directory it sits in, which is the directory it governs.
 pub const File = struct {
     path: []const u8,
     directory: []const u8,
     text: Text,
 };
 
-/// What one door reads before its transaction. Past either limit the remaining files wait for the next touch, as
-/// unreadable files do; both are checked between files, once one file is read, so every touch makes progress however
-/// long the work before the first file took.
 pub const Limits = struct {
     bytes: usize = std.math.maxInt(usize),
     deadline: ?std.Io.Clock.Timestamp = null,
@@ -37,19 +31,12 @@ pub const Limits = struct {
     }
 };
 
-/// The rendered bytes one door's transaction saves at most, past its first file.
 const door_bytes = 256 * 1024;
 
-/// What a Bash call's settlement reads: a slow disk delays the call's result by about the deadline plus one file.
 pub fn bashLimits(io: std.Io) Limits {
     return .{ .bytes = door_bytes, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
 }
 
-/// The Session's captured AGENTS.md files whose text changed since their latest capture, re-read for a reload, in
-/// capture order. A file no longer there becomes a removal notice; an unreadable one keeps its earlier text. Unchanged
-/// files are not charged to the byte limit and the first changed file is always taken, so every reload makes progress;
-/// the rest wait for the next reload. Each file is read and compared in `scratch_allocator`, reset per file, so only
-/// changed files reach `arena`. Null when the Session is gone.
 pub fn changed(arena: Allocator, scratch_allocator: Allocator, io: std.Io, database: *store.Store, session: []const u8) !?[]const store.AgentsMdCandidate {
     const latest = database.readAgentsMdLatest(arena, session) catch |err| switch (err) {
         error.SessionNotFound => return null,
@@ -71,8 +58,6 @@ pub fn changed(arena: Allocator, scratch_allocator: Allocator, io: std.Io, datab
     return found.items;
 }
 
-/// A captured directory's file as a reload renders it: a removal notice when the file or its directory is gone, null
-/// when it cannot be read.
 fn reread(arena: Allocator, io: std.Io, directory: []const u8) !?[]const u8 {
     const file = readGoverning(arena, io, directory) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -82,13 +67,8 @@ fn reread(arena: Allocator, io: std.Io, directory: []const u8) !?[]const u8 {
     return try render(arena, file);
 }
 
-/// The Store answers at most this many directories in one read, so a door with more asks in batches.
 const query_batch = 256;
 
-/// The AGENTS.md files governing `places`, or the Session's Workspace when null, that `session` has not captured. The
-/// Store answers for exactly the directories visited, so a captured file is never opened or charged to `limits`, and
-/// every visited directory is asked about, so a repeated touch reaches past what earlier touches captured. Null when the
-/// Session is gone.
 pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8, places: ?[]const []const u8, limits: Limits) !?[]const store.AgentsMdCandidate {
     const query = try arena.create(store.Store.AgentsMdQuery);
     query.* = .{};
@@ -119,13 +99,10 @@ pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []
     return try read(arena, io, unseen.items, limits);
 }
 
-/// The AGENTS.md files governing `paths`, for a Session that has captured none.
 pub fn candidates(arena: Allocator, io: std.Io, paths: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
     return read(arena, io, try governingDirectories(arena, io, paths), limits);
 }
 
-/// The directories whose AGENTS.md files govern `paths`, each chain repository root first, in path order, each directory
-/// once. A path naming a file counts as its directory, and one Rui cannot resolve is skipped.
 fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8) ![]const []const u8 {
     var visited: std.StringHashMapUnmanaged(void) = .empty;
     var directories: std.ArrayList([]const u8) = .empty;
@@ -142,8 +119,6 @@ fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8)
     return directories.items;
 }
 
-/// `directories`' AGENTS.md files as the model reads them, in order, until `limits` once the first is read. Allocates
-/// from `arena`, which the caller frees whole.
 fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
     var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
     var bytes: usize = 0;
@@ -157,8 +132,6 @@ fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: L
     return found.items;
 }
 
-/// The canonical directories whose AGENTS.md files govern `path`, repository root first. A path naming a file counts as
-/// the directory holding it.
 fn chainDirectories(arena: Allocator, io: std.Io, path: []const u8) ![]const []const u8 {
     const canonical = try repository.canonical(arena, io, path);
     const stat = try std.Io.Dir.cwd().statFile(io, canonical, .{});
@@ -174,9 +147,6 @@ fn chainDirectories(arena: Allocator, io: std.Io, path: []const u8) ![]const []c
     return directories.items;
 }
 
-/// The file as the model reads it, in the wording Codex uses: a heading naming the directory the file governs, then the
-/// file's text inside INSTRUCTIONS tags. A file Rui would not load says so, with its size, and asks the model to read it;
-/// a removed file says its instructions no longer apply.
 pub fn render(allocator: Allocator, file: File) ![]const u8 {
     return switch (file.text) {
         .bytes => |bytes| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\n{s}\n</INSTRUCTIONS>", .{ file.directory, bytes }),
@@ -186,7 +156,6 @@ pub fn render(allocator: Allocator, file: File) ![]const u8 {
     };
 }
 
-/// A directory whose AGENTS.md cannot be opened or read is skipped, not reported.
 fn governing(arena: Allocator, io: std.Io, directory: []const u8) !?File {
     return readGoverning(arena, io, directory) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -204,7 +173,6 @@ fn readGoverning(arena: Allocator, io: std.Io, directory: []const u8) !?File {
     return .{ .path = try repository.canonical(arena, io, file_path), .directory = directory, .text = try readText(arena, io, file, stat.size) };
 }
 
-/// Size is checked before any read, so oversized files are never loaded.
 fn readText(allocator: Allocator, io: std.Io, file: std.Io.File, size: u64) !Text {
     if (size > max_file_bytes) return .{ .too_large = size };
     const bytes = skills.readSkillBytes(allocator, io, file, @intCast(size), null) catch |err| switch (err) {
@@ -214,7 +182,6 @@ fn readText(allocator: Allocator, io: std.Io, file: std.Io.File, size: u64) !Tex
     return .{ .bytes = bytes };
 }
 
-/// The files governing `directory`, root first, as `candidates` reads them before rendering.
 fn chain(arena: Allocator, io: std.Io, directory: []const u8) ![]const File {
     var files: std.ArrayList(File) = .empty;
     for (try chainDirectories(arena, io, directory)) |each| {
@@ -690,17 +657,13 @@ test "agents md changed holds one file at a time and charges only changed files 
     defer result.deinit();
     var scratch: skills.TestHighWaterAllocator = .{ .child = std.testing.allocator };
     try std.testing.expectEqual(@as(usize, 0), (try changed(result.allocator(), scratch.allocator(), io, &database, session.slice())).?.len);
-    // Holding every file would take at least `places.len * size`; one at a time takes a few files' worth, and nothing
-    // of an unchanged file reaches the result.
     try std.testing.expect(scratch.peak < places.len * size / 2);
     try std.testing.expect(kept.peak < size);
     try std.testing.expectEqual(@as(usize, 0), scratch.live);
 
-    // 768 KiB of unchanged files ahead of two small edits: had they been charged, only the first edit would come back.
     try writeFixture(tmp.dir, "d14/AGENTS.md", "small edit");
     try writeFixture(tmp.dir, "d15/AGENTS.md", "another small edit");
     try std.testing.expectEqual(@as(usize, 2), (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
-    // Edits that together pass the limit stop the reload early; the rest wait for the next one.
     @memset(body, 's');
     for (0..8) |index| try writeFixture(tmp.dir, try std.fmt.allocPrint(arena, "d{d}/AGENTS.md", .{index}), body);
     const edits = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;

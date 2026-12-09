@@ -17,7 +17,6 @@ pub const Entry = struct {
     known: bool,
     catalogued: bool,
     providers: Providers,
-    // Connections that refused this model in their last turn; the row stays selectable.
     refused: Providers = .{},
 
     fn lessThan(_: void, a: Entry, b: Entry) bool {
@@ -173,7 +172,6 @@ pub fn limitNote(buffer: *[max_limit_note]u8, serving: Providers, provider: conn
     return out.buffered();
 }
 
-/// The quiet row note for a model the provider refused in its last turn. The row stays selectable; the note says what the Host knows and nothing about when it ends.
 pub const refused_note = "refused earlier";
 
 pub fn refusedNote(refused: Providers, provider: connection.Name) ?[]const u8 {

@@ -393,13 +393,10 @@ const SkipValue = struct {
     }
 };
 
-/// Decodes a JSON string body one byte at a time. `step` is the only place its
-/// phase changes; it returns what the byte decodes to and leaves output to the parser.
 const StringDecoder = struct {
     const Phase = enum { plain, escape, unicode, surrogate_backslash, surrogate_u, low_unicode };
     const Policy = struct { lenient: bool, allow_nul: bool };
 
-    /// Up to 7 bytes: U+FFFD (3) followed by one scalar (4).
     const Decoded = struct {
         buffer: [7]u8 = undefined,
         len: u3 = 0,
@@ -521,8 +518,6 @@ const StringDecoder = struct {
         }
     }
 
-    /// Decides what a completed \uXXXX value means once it is not a low surrogate
-    /// that follows a high one.
     const Settled = struct { phase: Phase, out: Out };
 
     fn finish(value: u21, policy: Policy) Settled {
@@ -592,8 +587,6 @@ pub const BashParser = struct {
         return .pending;
     }
 
-    /// The one decision table for the object phases. Only place that writes
-    /// phase, string_target, value_target and seen.
     fn consume(self: *BashParser, byte: u8, writer: anytype, input: anytype) !Consumed {
         switch (self.phase) {
             .object_start => {

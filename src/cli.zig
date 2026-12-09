@@ -457,7 +457,6 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     try output.flush();
 }
 
-/// Reads each usable ChatGPT sign-in's account from its own credential file; `shown` holds the emails the result borrows.
 fn accountsOf(init: std.process.Init, readiness: *const provider_selection.Readinesses, shown: *[2]codex_auth.Shown) defaults_report.Accounts {
     return .{
         .plan = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) accountDetails(init, .chatgpt, &shown[0]) else null,
@@ -599,8 +598,6 @@ fn readStdin(buffer: []u8) ?usize {
     return std.posix.read(std.Io.File.stdin().handle, buffer) catch 0;
 }
 
-/// What `rui auth logout` signs out of: only chatgpt has sign-ins to end, either one named account or the
-/// default ones.
 const LogoutTarget = union(enum) {
     other_provider,
     bad_name,
@@ -1201,7 +1198,6 @@ fn writeHostStatus(io: std.Io, status: protocol_reply.HostStatus, diagnostics_di
     try output.finish();
 }
 
-/// The private directory of MCP sign-in records, or a diagnostic under `words`.
 fn mcpSignIns(init: std.process.Init, words: []const u8, buffer: []u8) error{Reported}![]const u8 {
     return credential_location.mcpDirectory(init.environ_map, buffer) catch |err| {
         if (err == error.HomeRequired)
@@ -1710,7 +1706,6 @@ fn saveApiKey(init: std.process.Init) !void {
     _ = try finishLogin(init, .openai, "Rui: OpenAI API key saved. A Host started from now on serves openai; stop and restart a running Host to add it.\n");
 }
 
-// Every way to sign in stops at its publication gate when Ctrl+C arrives first, so a cancelled sign-in saved nothing.
 fn loginCancelled() error{Reported} {
     stderr.diagnostic("\nrui auth login: Sign-in cancelled. Nothing was saved.\n", .{});
     recordExit(.unclassified);
@@ -1988,7 +1983,6 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     const entry = try init.gpa.create(OverviewEntry);
     defer init.gpa.destroy(entry);
     try prepareOverview(init, options, entry);
-    // Invalid Host settings open the Overview, whose Host line says so and retries the start.
     const summary = if (entry.launch) |*launch| launch.summary() else null;
     const refused = if (summary) |*launch| if (launch.* == .failed and launch.failed.reason() != null) launch.* else null else null;
     if (refused == null) if (entry.launch) |*launch| try reportHostLaunch(init.io, launch, true, false, 0);
@@ -2566,7 +2560,6 @@ fn admitModel(model: []const u8) error{InvalidModel}!void {
     return error.InvalidModel;
 }
 
-/// Every content setting reads its file from its own option, so an accepted option cannot be dropped.
 fn readContentFiles(parsed: *const cli_args.Parsed, input: *configure_input.ConfigureInput) void {
     inline for (@import("session_settings.zig").entries) |entry| {
         if (comptime entry.kind == .content and entry.cli != null)
@@ -2795,9 +2788,6 @@ fn takeReply(step: *?client.Step, stepped: anytype, captured: *const client.Capt
     return reply;
 }
 
-/// How a mutation that failed at `step` with `err` is reported: once the request may have reached the
-/// Host its outcome is unknown (a cancel stays a cancel); before that, a failure to reach the Host or the
-/// Store is explained as such, and anything else passes through.
 const ReplyLoss = enum {
     unconfirmed,
     cancelled,
@@ -3504,8 +3494,6 @@ fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void
     }
 }
 
-/// How `rui session stop --all` ends once every page is walked: nothing had work to stop, every stop was
-/// asked for, or some failed (which fails the caller).
 const StopAllEnd = enum {
     none_to_stop,
     stopped,
@@ -3554,7 +3542,6 @@ fn sendCapturedMutation(sender: client.Requests, captured: *client.CapturedRecor
     try writeMutationReply(io, reply, presentation, replay);
 }
 
-/// Where an Action's tool process publishes to: the address, Store and sender handle the Host gave it.
 const PublishTarget = struct {
     address: []const u8,
     store: []const u8,
@@ -4081,12 +4068,9 @@ fn failureOf(result: anyerror!void) ?anyerror {
     return null;
 }
 
-/// How reporting a mutation reply ends, from its answer and how presenting its output went.
 const MutationEnd = struct {
     const Unanswered = struct { unclassified: bool, err: anyerror };
 
-    /// A reply with no answer fails the caller (a canonical Store failure keeps its name); output that
-    /// failed for another reason than the missing answer also marks the exit unclassified.
     fn unanswered(err: anyerror, presented: ?anyerror) Unanswered {
         return .{
             .unclassified = if (presented) |failed| failed != err else false,
@@ -4094,7 +4078,6 @@ const MutationEnd = struct {
         };
     }
 
-    /// An answered reply fails the caller when its output failed, or when JSON output carried a refusal.
     fn answered(accepted: bool, presentation: MutationPresentation, presented: ?anyerror) ?anyerror {
         if (presented) |err| return if (err == error.MutationNotAccepted) error.CallerFailure else err;
         return if (!accepted and presentation == .json) error.CallerFailure else null;

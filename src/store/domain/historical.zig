@@ -55,15 +55,12 @@ pub const HistoricalContent = struct {
     digest: [32]u8,
     verified: bool = false,
     text_start: ?u64 = null,
-    /// What the model reads in place of content a database team deleted.
     stand_in: ?[]const u8 = null,
 
     pub fn belongsTo(self: HistoricalContent, view: *RequestPage) bool {
         return self.view == view and view.active;
     }
 
-    // The model reads content a database team deleted as `stand_in`: empty text, so a Turn runs
-    // without it, or the least valid JSON where the request needs JSON.
     fn unavailable(view: *RequestPage, comptime stand_in: []const u8) HistoricalContent {
         return .{ .view = view, .content_id = 0, .length = stand_in.len, .digest = comptime blk: {
             @setEvalBranchQuota(100_000);
@@ -71,7 +68,6 @@ pub const HistoricalContent = struct {
         }, .verified = true, .stand_in = stand_in };
     }
 
-    /// `private` null accepts either flag.
     fn of(view: *RequestPage, field: content_domain.Field, private: ?bool, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
         return switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, private),
@@ -79,7 +75,6 @@ pub const HistoricalContent = struct {
         };
     }
 
-    // A bag a database team deleted reads as none, like an empty one.
     fn bagOf(view: *RequestPage, row: anytype) error{CorruptStore}!?HistoricalContent {
         const bag = switch (try content_domain.Field.of(row, "bag")) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, true),
@@ -109,16 +104,13 @@ pub const HistoricalSettings = struct {
     session_affinity: [16]u8,
     baseline_instructions: HistoricalContent,
     output_schema: ?HistoricalContent,
-    /// The Session's own compaction instructions (#1650); a compaction Operation then asks for a summary with them.
     compaction_instructions: ?HistoricalContent = null,
     tool_count: u64,
 
-    /// What the response to this Operation decodes as.
     pub fn decodedAs(settings: *const HistoricalSettings) ModelOperationKind {
         return turn_policy.decodedAs(settings.operation, settings.hostCompacts());
     }
 
-    /// Whether the Host writes this Operation's compaction as a summary (compaction_writer.hostCompacts).
     pub fn hostCompacts(settings: *const HistoricalSettings) bool {
         return compaction_writer.hostCompacts(settings.codec, settings.compaction_instructions != null);
     }
@@ -200,7 +192,6 @@ pub const HistoricalToolResult = struct {
     input: ?HistoricalInput = null,
 };
 
-/// Entries a request page holds at once, and the most its entry reads return.
 const entry_batch = 16;
 
 pub const RequestPage = struct {
@@ -268,7 +259,6 @@ pub const RequestPage = struct {
         digest: [32]u8,
         next: u64 = 0,
         check: content_domain.DigestCheck = .{},
-        // A database team deleted the text, so each of its ranges reads as empty.
         unavailable: bool = false,
     };
 
@@ -407,7 +397,6 @@ pub const RequestPage = struct {
     fn serveTool(self: *RequestPage, row: *const Page.Tool, out: *HistoricalTool) !bool {
         out.name = row.name;
         out.owner = row.owner;
-        // A tool whose description or schema a database team deleted is offered without it.
         out.description = HistoricalContent.of(self, content_domain.Field.of(row, "description") catch return self.corrupt(), false, "") catch return self.corrupt();
         out.input_schema = HistoricalContent.of(self, content_domain.Field.of(row, "input_schema") catch return self.corrupt(), false, "{\"type\":\"object\"}") catch return self.corrupt();
         return true;
@@ -520,7 +509,6 @@ pub const RequestPage = struct {
             const neutral = self.output_parts.?.replay == .neutral;
             const part = nextPart(self) catch return self.corrupt();
             const value = part orelse return null;
-            // An opaque block carries only its bag, so one whose bag a database team deleted is left out.
             if (value.kind == .opaque_block and value.bag == null) continue;
             if (neutral and (if (value.text) |text| text.length == 0 else false)) continue;
             return value;
@@ -976,7 +964,6 @@ pub const SettingsRead = struct {
         view.provider_tool_count = row.provider_count;
         view.next_tool = 0;
         out.tool_count = row.member_count;
-        // A Turn runs without instructions or an output schema a database team deleted.
         out.baseline_instructions = switch (try content_domain.Field.of(row, "instructions")) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
             .unavailable => HistoricalContent.unavailable(view, ""),
@@ -985,7 +972,6 @@ pub const SettingsRead = struct {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
             .unavailable => null,
         } else null;
-        // Deleted instructions still make the Host the writer: the summary request then carries no text.
         out.compaction_instructions = if (try content_domain.Field.maybe(row, "summary_instructions")) |field| switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
             .unavailable => HistoricalContent.unavailable(view, ""),
@@ -1073,7 +1059,6 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             break :answer .record_seal;
         },
         .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
-        // One Session's damaged history fails its Turn, not the Store (#3221).
         .corrupt => return error.SessionDamaged,
     };
 }
@@ -1406,7 +1391,6 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     if (ordinary.source_action) |source| {
         if (source.ordinal() == null) {
             const saved = try action_read_domain.readResolution(a, &source.session, source.id);
-            // The entry holds the Resolution's own content row, so a database team's deletion (#2371) leaves both unavailable.
             const final = try saved.value() orelse {
                 const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
                 if (ordinary.input != null or reference.stand_in == null) return error.CorruptStore;
@@ -1630,14 +1614,10 @@ fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_positio
     return if (view.entries_end == 0) null else &view.entries[0];
 }
 
-/// The largest content a page carries inline; longer content is read through a window.
 const page_inline_bytes = 16 * 1024;
 
-/// A column's bytes, read inline when they fit a page.
 const InlineBytes = rsql.Blob(page_inline_bytes);
 
-// Rows one page read takes of each kind. The statements that read them and the Page that holds them
-// share these, so a statement never needs the Page itself.
 const tool_batch = 16;
 const group_batch = 16;
 const result_batch = 16;
@@ -1712,7 +1692,6 @@ const page_parts = rsql.Read(.{
         servedItemSql("?4", "?5") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{entry_batch}) ++ ") " ++
         "SELECT batch.session_position,part.part_ordinal,part.part_array,part.part_kind,part.text_length," ++
         content_domain.Field.columns("own", "part.text_content_id") ++ "," ++ pageBytesSql("own", "own_bytes") ++ "," ++ content_domain.Field.columns("bag", "part.extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ " " ++
-        // A hosted call's targets share the part table as array 3 and never replay (#2369).
         "FROM batch JOIN model_output_part part ON part.operation_id=batch.operation_id AND part.item_ordinal=batch.item_ordinal AND part.part_array<>3 " ++
         content_domain.Field.join("own", "part.text_content_id") ++ content_domain.Field.join("bag", "part.extras_content_id") ++
         "WHERE batch.session_position>?2 OR part.part_ordinal>=?3 ORDER BY batch.session_position,part.part_ordinal " ++
@@ -2135,8 +2114,6 @@ const group_sources_from = "FROM model_call current JOIN model_call source @inde
 
 const group_sources = rsql.Read(.{
     .sql = "SELECT " ++ outputSourceColumns("current.admission_position") ++ "," ++ reads_domain.expectedCallsSql("source.operation_id") ++ "," ++
-        // A kind-3 item takes its call columns in a later batch than the item row (#2369), so a resolved proposer whose
-        // call count falls short of its kind-3 items is damage, not a Settlement in progress.
         "(SELECT count(*) FROM model_output_item called WHERE called.operation_id=source.operation_id AND called.call_ordinal IS NOT NULL) AS called " ++ group_sources_from,
     .Args = struct { operation: u64, from: u64, floor: u64 },
     .Row = struct { operation_id: rsql.Positive, admission_position: rsql.Positive, output_item_count: u64, purpose: u8, complete: bool, expected: u64, called: u64 },
@@ -2264,7 +2241,6 @@ const GroupRead = struct {
             if (group.last_item) |last| if (item <= last) return error.CorruptStore;
             try reads_domain.certifyCall(row);
             if ((row.operation_id orelse return error.CorruptStore).get() != source or row.call_ordinal != row.ordinal) return error.CorruptStore;
-            // A result a database team deleted has no privacy to check.
             if (!row.outcome_consistent or (row.result_private orelse false)) return error.CorruptStore;
             group.position = @max(group.position, (row.accepted_position orelse return error.CorruptStore).get());
             group.last_item = item;
@@ -2467,7 +2443,6 @@ fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
         .summary_text, .reasoning_text => if (row.text_length != null) return error.CorruptStore else try HistoricalContent.of(
             view,
             try content_domain.Field.maybe(row, "own") orelse return error.CorruptStore,
-            // Readable reasoning is public; a Store written before #1656 holds it private.
             null,
             "",
         ),

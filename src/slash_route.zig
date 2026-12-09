@@ -1,6 +1,3 @@
-//! What a typed conversation command does in this chat: run here, queue for the Host, or say why not.
-//! Pure: no allocator, no I/O. The shell reads the facts, runs the answer and writes nothing of its own.
-
 const std = @import("std");
 const slash_commands = @import("slash_commands.zig");
 const session_upgrade = @import("session_upgrade.zig");
@@ -10,7 +7,6 @@ const say_text = @import("testing/say_text.zig");
 
 const conversation = slash_commands.conversation;
 
-/// What a queued command reads once it runs.
 pub const Inspection = union(enum) { requests, command, copy: slash_commands.Copy };
 
 pub const Command = union(enum) {
@@ -49,11 +45,8 @@ pub fn parse(text: []const u8) Command {
 
 pub const Facts = struct {
     upgrade: session_upgrade.Phase = .active,
-    /// The chat's first message is not sent yet, so there is nothing to inspect.
     first_pending: bool = false,
-    /// Null until the chat opens.
     archive_state: ?ArchiveState = .active,
-    /// A sent message is held for a decision, so /recover has something to recover.
     held_submission: bool = false,
 };
 
@@ -64,7 +57,6 @@ pub const Do = union(enum) {
     archive,
     unarchive,
     pin: bool,
-    /// Queue the typed line for the Host.
     queue,
     discard,
     recover: []const u8,
@@ -72,7 +64,6 @@ pub const Do = union(enum) {
     unknown,
 };
 
-/// A typed line that changes the chat's configuration; `remember` keeps the effort it sets for the connection.
 pub const Configure = struct { remember: bool };
 
 pub fn configures(text: []const u8) ?Configure {
@@ -86,19 +77,14 @@ pub fn configures(text: []const u8) ?Configure {
     };
 }
 
-/// How the chat runs a typed line, before `route` says what it does.
 pub const Line = union(enum) {
-    /// A configuring line waits while a save awaits Current, so it never overwrites that save (SUI-136).
     busy: Say,
-    /// `clears`: the draft gives the line up once it runs, except under an Upgrade hold, where the line stays to send again.
     run: Run,
 
     pub const Run = struct {
         configure: ?Configure,
         clears: bool,
 
-        /// A configuring line's save ends once its command ran, or failed, with no command left
-        /// waiting; one still waiting ends the save when it completes.
         pub fn configureEnds(run: Run, command_waits: bool) bool {
             return run.configure != null and !command_waits;
         }
@@ -114,7 +100,6 @@ pub fn lineRun(text: []const u8, saving: bool, upgrade: session_upgrade.Phase) L
 pub fn route(text: []const u8, facts: Facts) Do {
     const command = parse(text);
     switch (command) {
-        // The Host admits these during an update itself.
         .archive, .unarchive, .pin => {},
         else => if (facts.upgrade != .active) return .{ .say = session_upgrade.refusal(facts.upgrade) },
     }
@@ -132,23 +117,16 @@ pub fn route(text: []const u8, facts: Facts) Do {
     };
 }
 
-/// What recovering does, from what the chat holds when Ctrl-R, /recover or a retry link asks.
 pub const Recovery = enum { nothing, needs_decision, recover, refresh, retry };
 
 pub const RecoveryFacts = struct {
     host_held: bool = false,
-    /// A permission card waits for its decision, so recovering would act behind it.
     card_waits: bool = false,
-    /// A send is held unconfirmed or refused, or /recover named a key.
     held_send: bool = false,
-    /// A message went in and only the chat's read of it is behind.
     settled: bool = false,
-    /// The feed draws a retry offer.
     retry_offered: bool = false,
 };
 
-/// A held Host recovers nothing; a waiting card keeps the key for its decision; then the held send, a settled message's
-/// read and a drawn retry offer, in that order.
 pub fn recovery(facts: RecoveryFacts) Recovery {
     if (facts.host_held) return .nothing;
     if (facts.card_waits) return .needs_decision;
@@ -158,7 +136,6 @@ pub fn recovery(facts: RecoveryFacts) Recovery {
     return .nothing;
 }
 
-/// Whether the requests list leads with a row that recovers the unconfirmed send: never while a card waits.
 pub fn recoverOffered(card_waits: bool, unconfirmed: bool) bool {
     return !card_waits and unconfirmed;
 }

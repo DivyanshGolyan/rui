@@ -55,7 +55,6 @@ pub const TaskInput = struct {
     answer: []u8,
 };
 
-/// A `tasks/get` or `tasks/cancel` about a task the server holds; it carries no tool arguments.
 pub fn initTask(self: *Call, input: TaskInput) Error!void {
     var writer: std.Io.Writer = .fixed(input.request);
     const request = post.writeTask(&writer, input.server.bearer_token, input.client, input.id, input.method, input.task_id) catch |err| switch (err) {

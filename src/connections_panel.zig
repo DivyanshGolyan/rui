@@ -1,6 +1,3 @@
-//! Connections reference over saved settings and host_info; nothing here reaches the Host. A window is named by its length
-//! in minutes, never by its slot, because the provider chooses which slot carries which window. Each row is its own short
-//! fact, so the longest one still fits the narrowest dialog.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -13,22 +10,16 @@ const Check = @import("model_refresh_state.zig").Check;
 
 const max_line = 96;
 const lines_per_connection = 10;
-/// The widest account row the narrowest (40-column) dialog leaves after the row's border and indent.
 const max_account_cells = 37;
-// Plus the tail: Add, the Host group and the notice, each after a blank line.
 const max_lines = connection.max_served * (lines_per_connection + 1) + connection.max_list * 2 + 10;
 const bar_cells = 10;
 const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
 
-/// What the last "restart now" came to; the Host belongs to no one connection, so its line sits under them all.
 pub const Host = union(enum) { none, running, done: []const u8 };
 
-/// What follows the connections: whether Add connection and Restart Host are offered, the last restart, and the page's
-/// notice line, which is kept (empty) whenever the page can change anything so a passing notice never grows the page.
 pub const Tail = struct { add: bool = false, restart: bool = false, host: Host = .none, notice: ?[]const u8 = null };
 
-/// What Settings knows about one connection beyond the Host's facts.
 pub const Note = struct { check: Check = .idle };
 
 pub const Rows = struct {
@@ -39,7 +30,6 @@ pub const Rows = struct {
     spans: [projection.max_rows]Panel.Block = undefined,
     len: usize = 0,
     span_count: usize = 0,
-    /// Lines kept empty for the buttons the list draws over them: Add connection's and Restart Host's.
     add_row: ?usize = null,
     restart_row: ?usize = null,
 
@@ -50,7 +40,6 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    /// `notes` pair with the loaded facts, which form the leading part of the projection.
     pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
         rows.len = 0;
         rows.span_count = entries.len;
@@ -77,7 +66,6 @@ pub const Rows = struct {
         return rows.fields[0..rows.len];
     }
 
-    /// Starts the rows from fixed text with no connection blocks, so the Host line can follow it when the Host cannot be read.
     pub fn placeholder(rows: *Rows, fixed: []const Panel.Field) []const Panel.Field {
         std.debug.assert(fixed.len <= max_lines);
         rows.len = 0;
@@ -89,9 +77,6 @@ pub const Rows = struct {
         return rows.fields[0..rows.len];
     }
 
-    /// Ends the list: an Add connection line, then the Host's own group (a heading, its Restart Host line and what the
-    /// last restart came to), then the page's notice. Each part follows a blank line, and every line starts at the names'
-    /// edge, as a connection's own lines do.
     pub fn withTail(rows: *Rows, shown: []const Panel.Field, tail: Tail, unicode: bool) []const Panel.Field {
         std.debug.assert(shown.len == rows.len);
         rows.add_row = null;
@@ -126,7 +111,6 @@ pub const Rows = struct {
     }
 
     fn addConnection(rows: *Rows, fact: protocol.ConnectionFact, note: Note, now: u64, unicode: bool) void {
-        // The account tells two connections signed in to different ChatGPT accounts apart.
         if (fact.account) |account| {
             const email = account.slice();
             if (email.len <= max_account_cells) {
@@ -138,7 +122,6 @@ pub const Rows = struct {
             }
         }
         if (checkText(note.check, unicode)) |said| rows.add("", "{s}", .{said});
-        // Only a connection that reports usage windows shows any; the others say nothing about usage.
         const reading = fact.usage orelse return;
         var age_bytes: [32]u8 = undefined;
         var age: std.Io.Writer = .fixed(&age_bytes);
@@ -163,8 +146,6 @@ pub const Rows = struct {
     }
 };
 
-/// What a check says in one row, plain enough to act on: what to look at, not which code came back. Each is short enough
-/// for the narrowest dialog.
 pub fn checkText(check: Check, unicode: bool) ?[]const u8 {
     return switch (check) {
         .idle => null,
@@ -199,7 +180,6 @@ fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize
     const used = std.math.clamp(window.used_percent, 0, 100);
     const filled: usize = @intFromFloat(@round(used / 100.0 * bar_cells));
     for (0..bar_cells) |cell| try out.writeAll(if (cell < filled) (if (unicode) "█" else "#") else (if (unicode) "░" else "-"));
-    // Always the part used, named as used, so it never reads as the part left; only a window at its limit says 100.
     const shown_percent: u8 = if (window.used_percent >= 100) 100 else @intFromFloat(@min(@round(used), 99));
     try out.print("  {d}% used", .{shown_percent});
 }
@@ -207,14 +187,12 @@ fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize
 fn writeName(out: *std.Io.Writer, minutes: u64) std.Io.Writer.Error!void {
     if (minutes == 10080) return out.writeAll("weekly");
     if (minutes == 300) return out.writeAll("5-hour");
-    // A row has room for names up to `1438559-minute`; a longer window is named only by its order of magnitude.
     if (minutes >= max_named_days * 1440) return out.writeAll("999+ day");
     if (minutes % 1440 == 0) return out.print("{d}-day", .{minutes / 1440});
     if (minutes % 60 == 0) return out.print("{d}-hour", .{minutes / 60});
     return out.print("{d}-minute", .{minutes});
 }
 
-/// The two largest whole units of a span: `3 d 4 h`, `2 h 5 m`, `7 m`. Sized so the longest span fits the longest window name's row.
 fn writeSpan(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
     const days = seconds / 86400;
     const hours = seconds % 86400 / 3600;
@@ -335,7 +313,6 @@ test "SUI-183 the Connections blocks cover each connection's rows in served orde
 
 test "SUI-183 every Connections row fits the narrowest dialog for the longest name, label and window" {
     const now: u64 = 1_800_000_000;
-    // 40 columns is the narrowest settings dialog (a 46-column terminal).
     const width = 40;
     const worst: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 14 * 1440 + 60, .reset_at = now + 99 * 86400 + 23 * 3600 };
     const long_minutes: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 999 * 1440 - 1, .reset_at = now + 99 * 86400 + 23 * 3600 };
@@ -376,7 +353,6 @@ test "SUI-250 a check row sits under the connection it asked about, says what to
     var buffer: [128]u8 = undefined;
     for (cases) |case| {
         const shown = buildServed(&rows, &facts, &.{ .{ .check = case.check }, .{} }, now, true);
-        // Name, check; a blank row; then the unchecked connection's name row.
         try std.testing.expectEqual(@as(usize, 4), shown.len);
         try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
         try std.testing.expectEqualSlices(Panel.Block, &.{ .{ .first = 0, .end = 2 }, .{ .first = 3, .end = 4 } }, rows.blocks());
@@ -409,7 +385,6 @@ test "SUI-254 the Host's group sits under every connection after a blank row, it
     try std.testing.expectEqualStrings("|restarting the Host…", text(running[plain + 2], &buffer));
     const ascii = rows.withTail(buildServed(&rows, &facts, &.{}, now, false), .{ .host = .running }, false);
     for (ascii[plain + 2].value) |byte| try std.testing.expect(byte < 0x80);
-    // Every word the report can give for the Host's own outcome fits, wherever it falls.
     const outcomes = [_]activation.Outcome{
         .not_needed,                                        .superseded,                   .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } },
         .{ .ready = .{ .instance = @splat(0), .pid = 1 } }, .{ .client_incompatible = 1 }, .replacement_observed,
@@ -475,7 +450,6 @@ test "SUI-209 a Connections name is drawn whole and its sign-in label fits what 
                 defer arena.deinit();
                 const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = room, .height = 2 }, .cell_size = .{} };
                 const surface = try list.widget().draw(ctx);
-                // The list is only as wide as its row, so the label sits against the row's own right end.
                 const width = surface.size.width;
                 try std.testing.expect(width <= room);
 

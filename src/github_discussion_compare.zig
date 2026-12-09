@@ -102,8 +102,6 @@ pub const Sample = struct {
     }
 };
 
-// A caller feeds only pages from the same poll, together with their actual request cursor.
-// Keep valid positive observations when the tail cannot certify absence.
 pub const Read = struct {
     total: ?usize = null,
     next_cursor: ?[32]u8 = null,
@@ -222,7 +220,6 @@ pub const State = struct {
         self.byte_count = 0;
     }
 
-    // Commit a scope only when every event fits the caller's pending output.
     pub fn observe(self: *State, sample: Sample, output: []Event, pending_ids: *discussion.IdBytes) ![]const Event {
         const index = for (self.collections[0..self.len], 0..) |collection, i| {
             if (discussion.equal(sample.scope, collection.scope)) break i;
@@ -310,16 +307,12 @@ pub const State = struct {
                 end += 1;
             }
         };
-        // Both owners are still live. Every ID in the projection is copied
-        // before the old baseline can be retired and the queue made visible.
         for (batch) |*event| event.* = pending_ids.copy(event.*) catch unreachable;
         if (old == null) self.len += 1;
         self.collections[index] = .{ .scope = scope, .visibility = sample.visibility, .baseline = next_baseline, .records = next, .ids = bytes };
         self.record_count = occupied + count;
         self.byte_count = occupied_bytes + bytes.len;
         if (old) |value| {
-            // A complete replacement drops obsolete child baselines even when
-            // the previous coverage cannot authorize a removal event.
             if (sample.coverage == .complete) for (value.records) |record| {
                 if (find(next, record) == null) self.retireChildren(record);
             };

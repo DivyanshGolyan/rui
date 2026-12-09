@@ -133,7 +133,6 @@ pub const Requests = struct {
         return self.observeCommandAt(&paths, key, since, reply_buffer, until, null);
     }
 
-    /// `instance` binds the read: a Host of another instance refuses it `host_instance_changed`.
     pub fn observeCommandAt(self: Requests, paths: *const platform.Paths, key: []const u8, since: ?protocol_reply.SessionToken, reply_buffer: *ObservationBuffer, until: ?i128, instance: ?*const protocol.InstanceId) !protocol_reply.ObservationReply {
         reply_buffer.len = 0;
         try self.check();
@@ -787,7 +786,6 @@ pub fn stopHost(io: std.Io, input: HostStopInput, reply_buffer: *ReplyBuffer) !H
     return stopReply(result.status, result.body);
 }
 
-/// What a Host's answer to a stop or drain request means; anything not named here is a protocol fault.
 fn stopReply(status: u16, body: []const u8) error{InvalidHostStopResponse}!HostStopResult {
     switch (status) {
         200 => {
@@ -907,8 +905,6 @@ pub fn hostStatusAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128) p
     };
 }
 
-/// What a Host status read means to a restart decision: only a Host whose Store lease is free
-/// has stopped; one that holds its lease but cannot answer is held, not stopped.
 pub fn restartSeen(io: std.Io, paths: *const platform.Paths, status: protocol_reply.HostStatus) @import("host_restart.zig").Seen {
     return switch (status) {
         .ready => .up,
@@ -967,12 +963,10 @@ pub const HostControlObservation = struct {
         return if (self.host_directory.len != 0) self.host_directory.slice() else self.facts.store.slice();
     }
 
-    /// Same Host by process, instance and store; the wire and the directory route do not identify it.
     pub fn isSameHost(self: HostControlObservation, other: HostControlObservation) bool {
         return self.difference(other) == null;
     }
 
-    /// The first identity fact that differs, or null for the same Host.
     pub fn difference(self: HostControlObservation, other: HostControlObservation) ?enum { pid_changed, instance_changed, store_changed } {
         if (self.pid != other.pid) return .pid_changed;
         if (!std.mem.eql(u8, &self.facts.instance, &other.facts.instance)) return .instance_changed;
@@ -1420,7 +1414,6 @@ test "upgrade lifecycle control equates a Host by process, instance and store, n
     try replacement.facts.store.set("/fixture/other");
     try std.testing.expect(!original.isSameHost(replacement));
     try std.testing.expectEqual(.store_changed, original.difference(replacement).?);
-    // The process is named first, then the instance, then the store.
     replacement.pid += 1;
     replacement.facts.instance = @splat(2);
     try std.testing.expectEqual(.pid_changed, original.difference(replacement).?);
@@ -1875,7 +1868,6 @@ fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) proto
     return hostInfoStatus(reply.status, reply.body, store);
 }
 
-/// The Host status a failed host-info exchange stands for.
 fn hostInfoFailure(err: anyerror) protocol_reply.HostStatus {
     return switch (err) {
         error.AccessDenied, error.PermissionDenied => .access_failure,
@@ -1884,8 +1876,6 @@ fn hostInfoFailure(err: anyerror) protocol_reply.HostStatus {
     };
 }
 
-/// The Host status a host-info reply stands for. `store` is the Store the client asked about; null asks the
-/// Host to name its own (a MySQL Store the client has not identified yet), and then the reply must carry a valid one.
 fn hostInfoStatus(status: u16, body: []const u8, store: ?[]const u8) protocol_reply.HostStatus {
     if (status == 503) return if (protocol_reply.validHostUnavailable(body)) .owned_unavailable else .incompatible;
     if (status != 200) return .incompatible;
@@ -2248,8 +2238,6 @@ const CaptureRouting = struct {
         return parse(text);
     }
 
-    /// A saved routing file's text: this format, and exactly one absolute place, a Host directory or a
-    /// runtime hint, that fits its bound.
     fn parse(text: []const u8) error{InvalidRequestRecord}!CaptureRouting {
         const Fields = struct { format: u8, host_directory: []const u8, runtime_hint: []const u8 };
         var storage: [2048]u8 = undefined;
@@ -2297,8 +2285,6 @@ test "a capture's routing file names exactly one absolute place in this format" 
     }
 }
 
-/// Evidence for a caller that must reopen the exact capture, including fields
-/// omitted from MutationTarget and the separately saved Host placement.
 pub const CaptureSeal = struct {
     digest: [32]u8,
     length: u64,
@@ -2350,7 +2336,6 @@ pub const CapturedRecord = struct {
         return &self.saved;
     }
 
-    /// Whether the saved identity and target satisfy every field `expected` names.
     pub fn matchesBinding(self: *const CapturedRecord, expected: Binding) bool {
         return expected.matches(&self.saved, self.target);
     }
@@ -2566,7 +2551,6 @@ const CapturedConfiguration = struct {
     }
 };
 
-/// A saved request record as written to disk.
 const CapturedFields = struct {
     version: protocol_reply.JsonString(8),
     kind: protocol_reply.JsonString(32),
@@ -2599,7 +2583,6 @@ fn readCapturedBinding(io: std.Io, file: *std.Io.File) !CapturedBinding {
     return capturedBinding(fields);
 }
 
-/// What a saved request names and targets, or InvalidRequestRecord when a field doesn't belong to its kind.
 fn capturedBinding(fields: CapturedFields) error{ SavedRequestWireVersionMismatch, InvalidRequestRecord }!CapturedBinding {
     if (!fields.version.eql(protocol.wire_version)) return error.SavedRequestWireVersionMismatch;
     const kind = std.meta.stringToEnum(protocol.CommandKind, fields.kind.slice()) orelse return error.InvalidRequestRecord;
@@ -2658,7 +2641,6 @@ fn readCapturedIdentity(io: std.Io, file: *std.Io.File, handle: []const u8) !pro
 
 const captured_header_bytes = 6 * (protocol.max_store_bytes + protocol.max_key_bytes + protocol.max_session_bytes) + 256;
 
-/// The identity at the head of a saved request record, read without parsing its (possibly large) body.
 fn capturedIdentity(prefix: []const u8, handle: []const u8) !protocol_reply.MutationIdentity {
     const count = prefix.len;
     const kind_marker = std.mem.indexOf(u8, prefix, ",\"configuration\"") orelse
@@ -3512,7 +3494,6 @@ const RequestHeadFields = struct {
     drop_reply: ?[]const u8,
 };
 
-/// A POST's HTTP head: the body is the environment block, when there is one, then `length` bytes.
 fn requestHead(buffer: []u8, fields: RequestHeadFields) error{NoSpaceLeft}![]const u8 {
     var out = std.Io.Writer.fixed(buffer);
     const environment_bytes = fields.environment_bytes orelse 0;
@@ -3683,8 +3664,6 @@ const ResponseHead = struct {
     total: ?u64 = null,
     next: ?u64 = null,
 
-    /// What a head promising a whole content body says: a refusal (its JSON body says why), or the whole
-    /// content in one response, `expected` bytes long when a reference names its length.
     fn whole(head: ResponseHead, expected: ?u64) error{ InvalidResponse, ContentBindingMismatch }!enum { refused, content } {
         if (head.status != 200) return if (head.kind == .command_json) .refused else error.InvalidResponse;
         if (head.kind != .content_bytes or head.total != head.content_length or head.next != head.content_length) return error.InvalidResponse;
@@ -3718,7 +3697,6 @@ test "a whole-content head is a refusal, the whole content at its bound length, 
         .{ .head = partial, .expected = null, .want = error.InvalidResponse },
         .{ .head = unsized, .expected = null, .want = error.InvalidResponse },
         .{ .head = unnumbered, .expected = null, .want = error.InvalidResponse },
-        // An invalid head is invalid before its length is compared.
         .{ .head = partial, .expected = 6, .want = error.InvalidResponse },
         .{ .head = wrong_kind, .expected = 6, .want = error.InvalidResponse },
         .{ .head = whole, .expected = null, .want = .content },
@@ -3752,9 +3730,6 @@ const ResponseEnvelope = struct {
     wire: protocol.Bounded(8) = .{},
 };
 
-/// Reads the response head byte by byte, so no byte after its blank line is consumed, then
-/// hands the head to `parse`. The caller picks the parser: the strict envelope for JSON replies,
-/// the lenient fields for the Host's 101 head.
 fn readResponseEnvelopeUntil(
     requests: Requests,
     fd: std.posix.fd_t,
@@ -3783,7 +3758,6 @@ fn parseResponseHead(bytes: []const u8) !ResponseHead {
     return envelope.head;
 }
 
-/// Every field a response head can carry, presence unchecked: the Host's 101 head carries only `Upgrade`.
 const ResponseFields = struct {
     status: u16,
     length: ?u64,
@@ -3876,7 +3850,6 @@ fn parseResponseEnvelope(bytes: []const u8) !ResponseEnvelope {
     return envelopeOf(try parseResponseFields(bytes));
 }
 
-/// The strict envelope every JSON reply and refusal carries; an `Upgrade` header is never part of one.
 fn envelopeOf(fields: ResponseFields) !ResponseEnvelope {
     if (fields.upgrade != null) return error.InvalidResponse;
     const head: ResponseHead = .{
@@ -3909,7 +3882,6 @@ fn lineRequests() Requests {
     return .{ .io = std.Io.Threaded.global_single_threaded.io() };
 }
 
-/// Opening a line is bounded like any request: by `requests`' cancellation and by `until`.
 pub fn connectLine(requests: Requests, socket: []const u8, until: ?i128) !std.posix.fd_t {
     const address = try std.Io.net.UnixAddress.init(socket);
     return connectRequest(requests, address, until);
@@ -3926,7 +3898,6 @@ pub fn sendLineUpgrade(requests: Requests, fd: std.posix.fd_t, instance: ?*const
     try writeAllRequest(requests, fd, header_buffer[0..used], until);
 }
 
-/// A 101 head carries no envelope; any other answer must be a refusal in the strict envelope.
 pub fn readLineUpgrade(requests: Requests, fd: std.posix.fd_t, until: ?i128) !LineUpgrade {
     const fields = try readResponseEnvelopeUntil(requests, fd, .{}, until, parseResponseFields);
     if (fields.status == 101) {
@@ -7161,7 +7132,6 @@ test "upgrade public status decodes readiness without assuming the target wire" 
     const facts = (try parseUpgradeStatus(allocator, bytes)).?;
     try std.testing.expectEqualStrings("/host", facts.store.slice());
     try std.testing.expectEqual(@as(u8, 15), facts.instance[15]);
-    // The call ceiling is the reporting Host's own fact: a status without it, or under another name, still decodes.
     const unnamed = "{\"version\":\"future\",\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"call_ceiling\":\"3\"}";
     try std.testing.expectEqualStrings("/host", (try parseUpgradeStatus(allocator, unnamed)).?.store.slice());
     for ([_][]const u8{

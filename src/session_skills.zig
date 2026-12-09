@@ -127,8 +127,6 @@ pub fn prepareCreation(allocator: std.mem.Allocator, scratch_allocator: std.mem.
     return .{ .initial = initial_value, .captured = with(try bind(allocator, io, text, found), try agents_md_chain.candidates(allocator, io, &.{workspace}, .{})) };
 }
 
-/// What a Message to an existing Session brings with it: the skills it invokes, and the AGENTS.md files of its
-/// Workspace chain that the Session has not captured.
 pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, text: Text) !?storage.MessageCapture {
     const agents_md = try agents_md_chain.unshown(allocator, io, store, session, null, .{}) orelse return null;
     var any: AnyReference = .{};

@@ -143,7 +143,6 @@ pub const Relist = struct {
             if (self.firstAttemptsEnded()) break;
             var fds: [hs.max_mcp_servers * server_mcp_settings.pollfds_per_child]std.posix.pollfd = undefined;
             var polled: usize = 0;
-            // HTTP listings move on the MCP client's own sockets, which this poll does not see.
             var http_client: ?*Transport = null;
             for (self.pending[0..self.servers.len], held[0..self.servers.len]) |slot_pending, waiting| if (slot_pending) |pending| if (!waiting) {
                 if (pending.httpClient()) |client| http_client = client;

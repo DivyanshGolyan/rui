@@ -63,7 +63,6 @@ export function mainPackage(directory, version) {
 			"./pi-durable": { types: "./dist/pi-durable/index.d.ts", default: "./dist/pi-durable/index.js" },
 			"./testing": { types: "./dist/testing.d.ts", default: "./dist/testing.js" },
 		},
-		// The eager pi-durable import (#2082) from a shell: `npx ruicode-pi-durable-import`.
 		bin: { "ruicode-pi-durable-import": "./dist/pi-durable/cli.js" },
 		files: ["dist", "README.md"],
 		repository: REPOSITORY,

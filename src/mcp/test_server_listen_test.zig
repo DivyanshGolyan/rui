@@ -7,7 +7,6 @@ const Script = @import("test_server.zig");
 const Listening = Script.Listening;
 const jsonReply = Script.jsonReply;
 
-/// Waits on the exchange's client, failing after about ten seconds of no progress.
 fn wait(exchange: *Exchange, idle: *usize) !void {
     idle.* += 1;
     if (idle.* > 1000) return error.ConnectionLost;

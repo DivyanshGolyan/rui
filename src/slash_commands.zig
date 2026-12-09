@@ -376,8 +376,6 @@ pub const List = struct {
         return self.entries[0..self.count];
     }
 
-    /// Which words the list offers, as one number: a list that offers the same words in the same
-    /// order has the same identity, so a menu over it keeps its place.
     pub fn identity(self: *const List) u64 {
         var identity_hash: u64 = 0;
         for (self.shown()) |entry| identity_hash = std.hash.Wyhash.hash(identity_hash, entry.word);

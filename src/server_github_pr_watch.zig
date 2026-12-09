@@ -145,7 +145,6 @@ const Worker = struct {
         }
     }
 
-    /// The publication key advances only when the Store saves the value, even if its call is still held.
     fn report(self: *Worker, change: watch.Change) error{Cancelled}!watch.Watch.Report {
         comptime std.debug.assert(watch.max_resolution_bytes <= @import("action_value_limits.zig").max_value_bytes);
         var key: [32]u8 = undefined;
@@ -560,7 +559,6 @@ const Finished = struct {
     authorizations: []const []const u8,
     requests: usize,
     action: u64,
-    /// Each published value's text, in order, and whether it was delivered to the Session.
     values: []const struct { text: []const u8, delivered: bool },
 };
 

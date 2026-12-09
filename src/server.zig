@@ -156,7 +156,6 @@ const Intake = struct {
         const State = intake_transitions.Worker.State;
         const Event = intake_transitions.Worker.Event;
 
-        /// Callers hold `mutex`.
         fn apply(self: *Worker, event: Event) void {
             self.state = intake_transitions.Worker.next(self.state, event) orelse unreachable;
         }
@@ -200,7 +199,6 @@ const Intake = struct {
             self.state = intake_transitions.Exchange.next(self.state, event) orelse unreachable;
         }
 
-        /// Hands the exchange's next step to a worker: a complete body to receive, or a reply to fill.
         fn handOver(self: *Exchange, job: enum { receive, fill }) void {
             switch (job) {
                 .receive => {
@@ -361,8 +359,6 @@ const Intake = struct {
             if (self.state == .body) try self.readBody(bytes[consumed..]);
         }
 
-        /// Takes header bytes until the header ends, then starts the body. Returns how many bytes the header
-        /// took, or null when the exchange became a line, which takes the rest itself.
         fn readHeader(self: *Exchange, bytes: []const u8) !?usize {
             var consumed: usize = 0;
             while (true) {
@@ -378,7 +374,6 @@ const Intake = struct {
             }
         }
 
-        /// The request line names the route; intake refuses it when its class is full.
         fn classify(self: *Exchange, request_line: []const u8) !void {
             self.route = try HeaderReader.parseRoute(request_line);
             if (self.owner.facts.intake_capacity < product_defaults.intake_capacity) try self.admit();
@@ -386,7 +381,6 @@ const Intake = struct {
                 self.owner.probes.traceSubject("ordinary_classification_released", "route", @tagName(self.route.?));
         }
 
-        /// Counts the open exchanges by class (this one included) and asks intake_transitions.Admission whether this route fits.
         fn admit(self: *Exchange) !void {
             var load: intake_transitions.Admission = .{};
             for (self.owner.exchanges.items) |peer| {
@@ -402,7 +396,6 @@ const Intake = struct {
             };
         }
 
-        /// The header is whole: parse it and open the body. Returns false when the exchange became a line instead.
         fn headerComplete(self: *Exchange, rest: []const u8) !bool {
             self.header = try HeaderReader.parseFields(self.header_bytes.items, self.route.?);
             if (self.route == .unsupported_control) return error.UnsupportedControl;
@@ -690,7 +683,6 @@ const Intake = struct {
         }
     }
 
-    /// Once the Host is stopping: arm the shutdown deadline, retire unhanded exchanges, and close the listener.
     fn honorStop(self: *Intake, listener: *std.Io.net.Server, listener_open: *bool, endpoint: *host_endpoint.Endpoint) void {
         if (self.lifecycle.stopping()) {
             if (self.lifetime) |lifetime| lifetime.armShutdownDeadline();
@@ -706,7 +698,6 @@ const Intake = struct {
 
     const PollPlan = struct { wake_at: i128, lines_base: usize, lines_end: usize };
 
-    /// Fills `polls` (listener, wake pipe, one per exchange, then lines) and says when the poll must wake.
     fn fillPolls(self: *Intake, listener: *std.Io.net.Server, listener_open: bool, accept_retry_at: i128, now: i128) !PollPlan {
         self.polls.clearRetainingCapacity();
         try self.polls.append(self.facts.allocator, .{ .fd = if (listener_open and now >= accept_retry_at) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
@@ -722,7 +713,6 @@ const Intake = struct {
         return .{ .wake_at = wake_at, .lines_base = lines_base, .lines_end = lines_end };
     }
 
-    /// What an exchange waits on this pass, advancing the steps that need no wait.
     fn pollFor(exchange: *Exchange, now: i128, wake_at: *i128) std.posix.pollfd {
         var fd: std.posix.fd_t = -1;
         var events: i16 = std.posix.POLL.IN;
@@ -766,7 +756,6 @@ const Intake = struct {
         return .{ .fd = fd, .events = events, .revents = 0 };
     }
 
-    /// Brings the wake forward for exchange cleanup retries, closed exchanges and line deadlines.
     fn cleanupWake(self: *Intake, now: i128, wake_at: *i128) void {
         for (self.exchanges.items) |exchange| {
             if (exchange.state == .working) continue;
@@ -777,7 +766,6 @@ const Intake = struct {
         if (self.lines.deadline()) |at| wake_at.* = @min(wake_at.*, @as(i128, @intCast(at)) * std.time.ns_per_ms);
     }
 
-    /// Reads or writes each exchange its poll found ready.
     fn serviceReady(self: *Intake) void {
         for (self.exchanges.items, self.polls.items[2..][0..self.exchanges.items.len]) |exchange, poll| {
             if (poll.revents == 0) continue;
@@ -797,7 +785,6 @@ const Intake = struct {
         }
     }
 
-    /// Accepts up to 16 waiting clients, stopping early at capacity or once the listener has none.
     fn acceptBurst(self: *Intake, listener: *std.Io.net.Server, accept_retry_at: *i128, failure: *?anyerror) !void {
         for (0..16) |_| {
             if (self.overCapacity()) {
@@ -830,13 +817,11 @@ const Intake = struct {
         }
     }
 
-    /// A reduced intake capacity leaves three exchanges of headroom before new clients wait.
     fn overCapacity(self: *const Intake) bool {
         return self.facts.intake_capacity < product_defaults.intake_capacity and
             self.exchanges.items.len >= self.facts.intake_capacity + 3;
     }
 
-    /// Drops the oldest exchange still reading its header with no route, to make room.
     fn shedUnroutedPeer(self: *Intake) void {
         for (self.exchanges.items, 0..) |peer, peer_index| {
             if (peer.state == .header and peer.route == null) {
@@ -903,8 +888,6 @@ fn acceptLocked(listener: std.posix.fd_t) !std.posix.fd_t {
     return fd;
 }
 
-/// A refused accept leaves the listener serving: no waiting client, or no room for one now, which
-/// intake retries after a cooldown; any other error fails intake.
 fn acceptFailure(err: std.posix.E) error{ NoClient, AcceptCapacity, IntakeAcceptFailed } {
     return switch (err) {
         .AGAIN, .INTR, .CONNABORTED => error.NoClient,
@@ -945,7 +928,6 @@ fn hostNeeds(observation: descriptor_limit.Observation, line_capacity: usize, se
     };
 }
 
-/// One connection per open request (calls, a listing and a listen stream per server), plus the MCP client's waker.
 fn mcpDescriptors(http_servers: usize, stdio_servers: usize) usize {
     const http_fds = if (http_servers == 0) 0 else @import("server_mcp.zig").capacity + 2 * http_servers + 2;
     const stdio_fds = if (stdio_servers == 0) 0 else server_mcp_settings.pollfds_per_child * stdio_servers + server_mcp_settings.spawn_transient_fds;
@@ -986,7 +968,6 @@ pub noinline fn serve(
     const http_servers = mcp_servers.len - stdio_servers;
     descriptor_limit.raise(std.math.maxInt(usize));
     const descriptor_observation = try descriptor_limit.observe(io);
-    // Tests may hold every call (a ceiling of 0) to queue work; descriptors are still sized for one call.
     const capacity = switch (try descriptor_capacity.plan(hostNeeds(descriptor_observation, line_capacity, served, http_servers, stdio_servers), descriptor_observation.soft_limit, limits.test_call_ceiling)) {
         .serving => |serving| serving,
         .short => |one_call| {
@@ -1580,7 +1561,6 @@ const Route = enum {
         };
     }
 
-    /// Which share of intake capacity a request on this route takes.
     fn admission(self: Route) intake_transitions.Admission.Class {
         if (self == .line) return .line;
         if (self.isControl()) return .control;
@@ -1600,7 +1580,6 @@ const Route = enum {
         };
     }
 };
-/// The largest request body a route accepts.
 fn requestLimit(target: Route) u64 {
     return switch (target) {
         .host_info => protocol.max_host_info_request_bytes,
@@ -1921,7 +1900,7 @@ const LineDispatchWait = struct {
         host.lifecycle.io = .{ .userdata = base_io.userdata, .vtable = &vtable };
         defer host.lifecycle.io = lifecycle_io;
         var settings = server_execution.testing_parts.settingsOf(host);
-        settings.catalog_url = ""; // Keep the execution turn free of catalog network work.
+        settings.catalog_url = "";
         executionMain(server_execution.testing_parts.sharedOf(host), settings, state);
         return wait.service_result;
     }
@@ -1933,12 +1912,7 @@ const LineDispatchWait = struct {
         if (word != @as(*const u32, @ptrCast(lifecycle.childExitWake().event))) {
             return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
         }
-        // The loop asked for its turn's sync without waiting; lines hear the commits once it lands or fails.
-        // Wait on the sync's own ticket: it answers only after the helper thread has woken the lines,
-        // where the settled generation moves before that wake is written.
-        // A failed sync fences the Store and wakes the loop, whose next turn fences dispatch.
         self.intake.store.settle() catch return;
-        // Observe the wire before dispatch could block or run another turn.
         self.service_result = passLines(self.intake, 0);
         _ = lifecycle.advance(.ending);
         return error.Canceled;
@@ -2014,7 +1988,6 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
         configure.key.set("line-host-fourth") catch unreachable;
         const fourth = (try storage.configure(&configure, .{})).accepted.session;
 
-        // The already-queued wake sees both the settled write and the pending writes in the ring.
         const walks_before_commit = intake.lines.captures;
         try passLines(&intake, 0);
         try std.testing.expectEqual(walks_before_commit + 1, intake.lines.captures);
@@ -2024,7 +1997,6 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
         try std.testing.expect(std.mem.indexOf(u8, changed, third.slice()) == null);
         try std.testing.expect(std.mem.indexOf(u8, changed, fourth.slice()) == null);
 
-        // A new line must start at the same settled cursor before the pending batch settles.
         try sendRequest(pairs[3][1], &request, line_test_instance, watch_all);
         try intake.accept(pairs[3][0]);
         const late = intake.exchanges.items[intake.exchanges.items.len - 1];
@@ -2364,7 +2336,6 @@ test "message observation renders Host state binding live work and persistent re
     try Expect.rendered(&observation, accepted ++ "processing\"" ++ input ++ queue ++ binding ++ ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"10\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" ++ recovery ++ "}}");
     message.queue.?.state = .{ .completed = .{ .binding = bound, .answer = .{ .length = 6, .digest = @splat(0xff) } } };
     try Expect.rendered(&observation, accepted ++ "completed\"" ++ input ++ queue ++ binding ++ ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"text\",\"bytes\":\"6\",\"sha256\":\"" ++ full_digest ++ "\"}}" ++ recovery ++ "}}");
-    // An input and an answer a database team deleted (#2371) render as unavailable.
     message.content = .unavailable;
     message.queue.?.state = .{ .completed = .{ .binding = bound, .answer = null } };
     try Expect.rendered(&observation, accepted ++ "completed\",\"input\":{\"type\":\"unavailable\"}" ++ queue ++ binding ++ ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"unavailable\"}}" ++ recovery ++ "}}");
@@ -4136,8 +4107,6 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
         }
     }
 
-    // An Action's call id or arguments a database team deleted (#2371) answers unavailable, as the activity
-    // page's content read does, and leaves the Host serving.
     for ([_][]const u8{ "arguments", "call_id" }) |field| {
         const content_id = try store_module.testing.queryU64(&storage, "SELECT CASE ?2 WHEN 'arguments' THEN t.arguments_content_id ELSE t.call_id_content_id END FROM model_output_item t " ++
             "JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{ selected.action_id, field });

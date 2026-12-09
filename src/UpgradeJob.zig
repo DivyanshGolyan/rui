@@ -33,7 +33,6 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8) !void {
     try self.run(self.life.step(.begin), work);
 }
 
-/// Runs what the lifecycle asked for. A worker that cannot start ends the run with that failure.
 fn run(self: *Self, effect: lifecycle.Effect, worker: ClientTask.Run) !void {
     switch (effect) {
         .none => {},
@@ -101,7 +100,6 @@ fn finish(self: *Self) void {
     self.phase.store(.finished, .release);
 }
 
-/// Esc. Publication already under way wins the gate, and then the run is not stopped.
 pub fn cancel(self: *Self) void {
     if (self.life.finished()) return;
     if (self.gate.cmpxchgStrong(.open, .cancelled, .acq_rel, .acquire)) |gate| if (gate == .committed) return;
@@ -112,13 +110,10 @@ pub fn settle(self: *Self) void {
     self.run(self.life.step(.settle), work) catch unreachable;
 }
 
-/// Whether the finished run leaves anything to show after it.
 pub fn reports(self: *const Self) bool {
     return self.report() != .none;
 }
 
-/// Writes what the finished run leaves to show: the detailed report after a failure, kept
-/// cleanup or an incompatible Host, otherwise the receipt.
 pub fn writeAfter(self: *const Self, writer: *std.Io.Writer) !void {
     switch (self.report()) {
         .none => {},
@@ -222,7 +217,6 @@ fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {
     if (self.outcome == .incompatible) try writer.writeAll("\nThis client cannot safely resume Host requests. Keep the draft and recovery handles; use the selected Rui in a new terminal. Do not resend indeterminate work.\n");
 }
 
-/// The paragraph that closes a finished run's report: a cancellation that changed nothing wins over a failure.
 const Closing = union(enum) {
     none,
     cancelled,
@@ -377,7 +371,6 @@ test "Esc and publication race on one gate: whichever comes first holds" {
         try std.testing.expectEqual(upgrade.Phase.preparing, job.phase.load(.acquire));
     }
     {
-        // Leaving is not Esc: it stops the run even after publication won the gate.
         var job: Self = .{ .life = .{ .stage = .{ .running = .install } } };
         progress(&job, .publishing);
         job.settle();
@@ -718,7 +711,6 @@ test "a window outside the selected build still relaunches when the build was al
     try std.testing.expect(!runsFrom("/lib/rui/b2", "/lib/rui/b2"));
 }
 
-/// Ends a run its test built by hand, as the lifecycle ends it after the worker joins.
 fn endForTest(job: *Self) void {
     const effect = job.life.step(.{ .joined = .{ .installs = false } });
     std.debug.assert(effect == .finish);

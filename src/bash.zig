@@ -88,11 +88,8 @@ extern fn rui_bash_group_absent(pgid: c_int) c_int;
 extern fn rui_bash_group_holds_only(pgid: c_int, leader: c_int) c_int;
 extern fn rui_bash_groups_alone(pgids: [*]const c_int, leaders: [*]const c_int, count: usize, alone: [*]u8) c_int;
 
-/// Group checks one loop pass hands to a single `groupsAlone` call.
 pub const group_check_batch = 64;
 
-/// Where an exited leader's group check stands: `owed` once the leader is seen to exit, `asked`
-/// once a scanner on another thread has it, `none` again once answered.
 pub const GroupCheckState = enum {
     none,
     owed,
@@ -120,8 +117,6 @@ pub const GroupCheck = struct {
     leader: std.process.Child.Id,
 };
 
-/// Answers each check: `alone[i]` is true when check i's group holds no process but its leader.
-/// A failed scan answers every check as not alone, as the per-group probe did.
 pub fn groupsAlone(checks: []const GroupCheck, alone: []bool) void {
     std.debug.assert(checks.len <= group_check_batch and alone.len >= checks.len);
     var pgids: [group_check_batch]c_int = undefined;
@@ -134,9 +129,6 @@ pub fn groupsAlone(checks: []const GroupCheck, alone: []bool) void {
     const status = rui_bash_groups_alone(&pgids, &leaders, checks.len, &answers);
     for (alone[0..checks.len], 0..) |*value, index| value.* = status == 0 and answers[index] == 1;
 }
-/// Every running command's pipes and exit watch, registered once at launch, so a pass asks one
-/// descriptor which commands turned readable instead of polling all of them. Closing a
-/// registered descriptor drops its registration, so nothing is ever unregistered by hand.
 pub const ReadySet = struct {
     handle: std.posix.fd_t,
 
@@ -150,8 +142,6 @@ pub const ReadySet = struct {
         _ = std.c.close(self.handle);
     }
 
-    /// Registers what `execution` waits on under `token` and marks it watched. A command left
-    /// unwatched is never quiet, so it is serviced every pass instead.
     pub fn watch(self: ReadySet, execution: *Execution, token: u32) void {
         std.debug.assert(!execution.watched);
         const exit_watch = execution.exit_watch orelse return;
@@ -164,8 +154,6 @@ pub const ReadySet = struct {
         execution.watched = true;
     }
 
-    /// The tokens of readable descriptors, one per descriptor, so a token can repeat. Null when
-    /// the set could not be read: the caller then services every quiet command.
     pub fn take(self: ReadySet, tokens: []u32) ?[]u32 {
         const count = rui_bash_ready_take(self.handle, tokens.ptr, @intCast(tokens.len));
         if (count < 0) return null;
@@ -242,7 +230,6 @@ fn decodeObservation(observation: BashObservation) Term {
     };
 }
 
-/// Where launches under test leave the places their commands name.
 var test_places: bash_paths.Places = undefined;
 
 test "native Bash observation agrees with reap for wide process exit values" {
@@ -336,7 +323,6 @@ const OwnedFile = struct {
 
     const Disposition = enum { deleted, adopted };
 
-    // An adopted file's charge moves to its spill instead of back to the budget.
     fn settle(self: *OwnedFile, scratch: Scratch, disposition: Disposition) void {
         if (disposition == .deleted) scratch.budget.release(self.charged);
         self.charged = 0;
@@ -375,7 +361,6 @@ pub const Prepared = struct {
     stdout_capture: ?OwnedFile,
     stderr_capture: ?OwnedFile,
 
-    /// Copies the Session's environment overlay from the Host's register into this Prepared, when the register holds one.
     pub fn copyEnvironment(self: *Prepared, environments: ?*SessionEnvironments) error{OutOfMemory}!void {
         self.base = if (environments) |table| try table.copy(self.session.slice(), self.allocator) else null;
     }
@@ -405,7 +390,6 @@ pub const Prepared = struct {
         self.base = null;
     }
 
-    /// Fills `places` with what the command names before its text is freed.
     pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, places: *bash_paths.Places) !Execution {
         if (self.faults.spawn) return error.BashSpawnFailed;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
@@ -508,10 +492,7 @@ const ObservationSource = union(enum) {
 pub const Execution = struct {
     lifecycle: BashLifecycle,
     leader: ?std.process.Child.Id,
-    /// Readable once the leader exits; held until the leader is reaped. Without one, the
-    /// command is serviced every pass instead of waiting quietly.
     exit_watch: ?std.posix.fd_t = null,
-    /// Set once a `ReadySet` holds every open pipe and the exit watch.
     watched: bool = false,
     pgid: std.process.Child.Id,
     pipes: std.enums.EnumArray(BashLifecycle.Stream, ?std.Io.File),
@@ -523,12 +504,8 @@ pub const Execution = struct {
     read_fault_used: bool = false,
     service_fault_used: bool = false,
     reported_cutoff: bool = false,
-    /// `owed` once observeLeader sees an exited leader whose group still needs a check; `asked`
-    /// once the check is handed to a scanner on another thread. reapLeader waits for the answer
-    /// (`answerGroupCheck`), so the unreaped leader keeps the group id from being reused meanwhile.
     group_check: GroupCheckState = .none,
     stdin_capture: ?OwnedFile = null,
-    /// The Session the command runs for, whose AGENTS.md captures its places extend.
     session: protocol.Bounded(protocol.max_session_bytes) = .{},
 
     pub const TerminationAttempt = struct {
@@ -573,9 +550,6 @@ pub const Execution = struct {
         fault: ?anyerror,
     };
 
-    /// While its leader has not been seen to exit and its deadline lies ahead, a watched running
-    /// command changes only when its `ReadySet` reports an open pipe or the exit watch readable.
-    /// Servicing it before then reads nothing. False when it must be serviced now.
     pub fn quiet(self: *const Execution, now: std.Io.Clock.Timestamp) bool {
         const seen = self.lifecycle.view();
         if (!self.watched or seen.phase != .running or !std.meta.eql(self.faults, Faults{})) return false;
@@ -606,8 +580,6 @@ pub const Execution = struct {
             self.requestInfrastructureShutdown(now);
         }
         var made_progress = false;
-        // A check still owed here was neither asked of a scanner nor answered by a pass's shared
-        // batch (a caller that services this Execution alone), so it answers its own.
         if (self.owedGroupCheck()) |check| {
             var alone: [1]bool = undefined;
             groupsAlone(&.{check}, &alone);
@@ -854,25 +826,20 @@ pub const Execution = struct {
         return true;
     }
 
-    /// The group check this Execution is waiting on and nobody has been asked yet.
     pub fn owedGroupCheck(self: *const Execution) ?GroupCheck {
         if (self.group_check != .owed) return null;
         return .{ .pgid = self.pgid, .leader = self.leader.? };
     }
 
-    /// Records that the owed check went to a scanner, so this Execution stops answering it itself.
     pub fn askedGroupCheck(self: *Execution) void {
         self.group_check.apply(.asked);
     }
 
-    /// The check a scanner is answering, if this Execution still waits for it.
     pub fn awaitedGroupCheck(self: *const Execution) ?GroupCheck {
         if (self.group_check != .asked) return null;
         return .{ .pgid = self.pgid, .leader = self.leader.? };
     }
 
-    /// Takes the batch's answer. An alone group ends the grace as `group_only_leader` does, unless
-    /// the lifecycle has moved on since the check was owed. Returns true when a signal was applied.
     pub fn answerGroupCheck(self: *Execution, alone: bool) bool {
         self.group_check.apply(.answered);
         if (!alone or !self.lifecycle.view().awaits_group) return false;
@@ -1173,7 +1140,6 @@ fn closePipes(lifecycle: *BashLifecycle, now: std.Io.Clock.Timestamp) void {
     _ = lifecycle.apply(.{ .pipe = .{ .stream = .stderr, .read = .end, .at = now } });
 }
 
-/// Leader exited and group still present: `checking_group`, cleanup at `started + cleanup_observation_ms`.
 fn checkingGroupLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
     var lifecycle: BashLifecycle = .start(started, 100);
     _ = lifecycle.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = started } });
@@ -1182,14 +1148,12 @@ fn checkingGroupLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
     return lifecycle;
 }
 
-/// Leader and group absent: `gone`.
 fn goneLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
     var lifecycle = checkingGroupLifecycle(started);
     _ = lifecycle.apply(.group_absent);
     return lifecycle;
 }
 
-/// Stopped and killed but leader not yet reaped: `reaping`, cleanup at `started + cleanup_observation_ms`.
 fn reapingLifecycle(started: std.Io.Clock.Timestamp, reason: BashLifecycle.StopReason) BashLifecycle {
     var lifecycle: BashLifecycle = .start(started, 100);
     _ = lifecycle.apply(.{ .stop = .{ .reason = reason, .at = started } });
@@ -2067,8 +2031,6 @@ test "a capture is sealed exactly when its file holds the bytes charged to it" {
     }
 }
 
-// Writes `bytes` into a real pipe and reads them through `Execution.readPipe`, the production path that
-// charges a stdout capture. Returns the capture with its charge recorded by that read.
 fn chargedStdoutCapture(scratch: Scratch, ordinal: u64, bytes: []const u8) !OwnedFile {
     const started = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
     var fds: [2]std.c.fd_t = undefined;
@@ -2110,7 +2072,6 @@ test "a capture's charge follows its file: cleanup releases it, adoption moves i
     var retention = output_retention.Queue.initialize(std.testing.io, root, budget, &entries);
     defer retention.cleanupAll();
 
-    // Unadopted: cleanup releases the charge once, and a repeated cleanup has nothing left to release.
     var unadopted = try chargedStdoutCapture(scratch, 1, "hello");
     try std.testing.expectEqual(@as(u64, 5), used.load(.acquire));
     try std.testing.expect(unadopted.sealed(std.testing.io));
@@ -2120,7 +2081,6 @@ test "a capture's charge follows its file: cleanup releases it, adoption moves i
     try unadopted.cleanup(scratch);
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 
-    // Adopted: the charge moves to the spill, so the budget is unchanged; disposing the spill releases it once.
     var adopted = try chargedStdoutCapture(scratch, 2, "adopt");
     var adoption: CaptureAdoption = .{ .capture = &adopted, .scratch = scratch, .queue = &retention };
     var spill = CaptureAdoption.adopt(&adoption) orelse return error.TestAdoptionRefused;
@@ -2129,7 +2089,6 @@ test "a capture's charge follows its file: cleanup releases it, adoption moves i
     spill.release();
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 
-    // Refused: the capture stays unpublished with its charge, and a later cleanup releases it.
     var refused = try chargedStdoutCapture(scratch, 3, "refuse");
     refused.cleanup_fault = .persistent;
     var refusal: CaptureAdoption = .{ .capture = &refused, .scratch = scratch, .queue = &retention };

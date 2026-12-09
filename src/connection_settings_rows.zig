@@ -1,4 +1,3 @@
-//! Join the two Settings readings by connection name. Entry revisions belong to the saved file.
 const std = @import("std");
 const connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
@@ -36,8 +35,6 @@ pub const Row = struct {
     }
 };
 
-/// Keep the running Host's order and attach matching saved entries. Append entries only in the saved file in file order.
-/// `snapshot` carries saved definitions and retirement from the same read.
 pub fn join(out: *[max_rows]Row, snapshot: ?*const SavedConnections, loaded: []const protocol.ConnectionFact) []const Row {
     const saved = if (snapshot) |reading| reading.slice() else &.{};
     var len: usize = 0;

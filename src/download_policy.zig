@@ -71,10 +71,6 @@ pub fn after(family: Family, exit: ?u8, remaining_ns: i96) Next {
     return if (retry(family, exit, remaining_ns)) .retry_ipv4 else .failed;
 }
 
-/// The transport owns both curl timeouts and disables curl's config file.
-/// With a full connection budget left on the same download deadline, exit 28
-/// cannot be the total-transfer timeout; it is a connection-phase timeout,
-/// including a resolver stall on a redirect. No stderr text is interpreted.
 fn retry(family: Family, exit_code: ?u8, remaining_ns: i96) bool {
     const code = exit_code orelse return false;
     return family == .automatic and

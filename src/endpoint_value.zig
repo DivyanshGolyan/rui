@@ -45,7 +45,6 @@ pub fn validateEndpointUrl(target: []const u8) !void {
     try validateKeyEndpoint(target, null, false);
 }
 
-/// Whether a base URL may name cleartext `http://` (only to a loopback host) or must be `https://`.
 pub const Cleartext = enum { refused, loopback };
 
 pub fn endpointUnder(allocator: std.mem.Allocator, base: []const u8, path: []const u8, cleartext: Cleartext) ![]const u8 {

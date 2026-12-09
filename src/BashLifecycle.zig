@@ -52,8 +52,6 @@ pub const Pipe = union(enum) {
 
     pub const Ask = struct { wanted: usize, poll_first: bool };
 
-    /// One read's ask of an open pipe with a `window`-byte buffer: a reading pipe wants a full window, a tail
-    /// only what it still owes. A tail that owes bytes reads without polling (they are already queued).
     pub fn ask(pipe: Pipe, window: usize) Ask {
         const wanted: usize = switch (pipe) {
             .reading => window,
@@ -73,8 +71,6 @@ pub const PipeRead = union(enum) {
     end,
     failed: CaptureFailure,
 
-    /// What a one-byte probe read of `count` bytes means when the read budget gave no room for `wanted`:
-    /// end of file, bytes when nothing was wanted (a paid tail checking for more), else the budget ran out.
     pub fn probed(count: usize, wanted: usize) PipeRead {
         if (count == 0) return .end;
         if (wanted != 0) return .{ .failed = .exhausted };
@@ -131,7 +127,6 @@ pub const Event = union(enum) {
     grace: Timestamp,
     group_only_leader,
     signal: SignalResult,
-    /// `term` is null for a poll that found the leader not yet reaped.
     reap: struct { term: ?Term, at: Timestamp },
     group_absent,
     pipe: struct { stream: Stream, read: PipeRead, at: Timestamp },
@@ -153,9 +148,7 @@ pub const View = struct {
     pipes: Pipes,
     stop_reason: StopReason,
     capture_failure: CaptureFailure,
-    /// Includes a denied group signal.
     signal_failed: bool,
-    /// Only a failed signal delivery; a denied group signal does not count.
     signal_failure: bool,
     awaits_leader: bool,
     awaits_group: bool,
@@ -244,7 +237,6 @@ fn next(state: Self, event: Event) Transition {
     return .{ .state = self, .outcome = outcome };
 }
 
-/// The process sub-machine: stop, deadline, leader, grace, reap and group events.
 fn nextProcess(self: *Self, outcome: *Outcome, event: Event) void {
     switch (event) {
         .stop => |stop| outcome.signal = stopFor(stop.reason, stop.at, &self.process, &self.stop_reason),
@@ -293,7 +285,6 @@ fn nextProcess(self: *Self, outcome: *Outcome, event: Event) void {
     }
 }
 
-/// The pipe sub-machine: reads, tail setup and capture seal failure. A failed read on a reading pipe also stops the process.
 fn nextPipe(self: *Self, outcome: *Outcome, event: Event) void {
     switch (event) {
         .seal_failure => self.capture_failure = .seal,
@@ -630,7 +621,6 @@ const Setup = enum { running, grace, observed_grace, reaping, observed_reaping, 
 const PipeSetup = enum { reading, tail, tail_empty, closed_eof, closed_incomplete, closed_failed };
 const PipeKind = enum { empty, bytes, end, failed, begin_tail };
 
-/// An Event with times in milliseconds, so every row is a comptime literal.
 const Step = union(enum) {
     stop: struct { reason: StopReason, at: u64 },
     deadline: u64,
@@ -648,9 +638,6 @@ const Kind = std.meta.Tag(Step);
 
 const ExpiryMs = struct { deadline: u64, signal: Signal };
 
-/// One expected result of a process-level event, from a named process setup.
-/// `gone` is the term the process reports once its group is absent; the
-/// harness applies group_absent to a checking_group result before checking it.
 const ProcessRow = struct {
     from: Setup,
     event: Step,
@@ -688,7 +675,6 @@ fn beginTail(queued: ?u64) Step {
 }
 
 const process_rows = [_]ProcessRow{
-    // stop: the first stop reason fixes stop_reason; only a running process is signalled
     .{ .from = .running, .event = .{ .stop = .{ .reason = .stopped, .at = 0 } }, .phase = .grace, .signal = .terminate_group, .stop_reason = .stopped },
     .{ .from = .grace, .event = .{ .stop = .{ .reason = .infrastructure_shutdown, .at = 0 } }, .phase = .grace, .stop_reason = .stopped },
     .{ .from = .observed_grace, .event = .{ .stop = .{ .reason = .stopped, .at = 0 } }, .phase = .grace, .stop_reason = .stopped },
@@ -696,7 +682,6 @@ const process_rows = [_]ProcessRow{
     .{ .from = .observed_reaping, .event = .{ .stop = .{ .reason = .infrastructure_shutdown, .at = 0 } }, .phase = .reaping, .stop_reason = .infrastructure_shutdown },
     .{ .from = .checking_group, .event = .{ .stop = .{ .reason = .capture_failed, .at = 0 } }, .phase = .checking_group, .stop_reason = .capture_failed, .gone = exited0 },
     .{ .from = .gone, .event = .{ .stop = .{ .reason = .stopped, .at = 0 } }, .phase = .gone, .stop_reason = .stopped, .gone = exited0 },
-    // deadline: only a running process expires, at its deadline (100 ms) and later
     .{ .from = .running, .event = .{ .deadline = 99 }, .phase = .running },
     .{ .from = .running, .event = .{ .deadline = 100 }, .phase = .grace, .expiry = .{ .deadline = 100, .signal = .terminate_group }, .stop_reason = .timed_out },
     .{ .from = .grace, .event = .{ .deadline = 100 }, .phase = .grace, .stop_reason = .stopped },
@@ -705,10 +690,8 @@ const process_rows = [_]ProcessRow{
     .{ .from = .observed_reaping, .event = .{ .deadline = 100 }, .phase = .reaping },
     .{ .from = .checking_group, .event = .{ .deadline = 100 }, .phase = .checking_group, .gone = exited0 },
     .{ .from = .gone, .event = .{ .deadline = 100 }, .phase = .gone, .gone = exited0 },
-    // leader: an unobserved leader starts the grace; an observed leader does not signal again
     .{ .from = .running, .event = .{ .leader = .{ .term = exited0, .at = 0 } }, .phase = .grace, .signal = .terminate_group },
     .{ .from = .grace, .event = .{ .leader = .{ .term = signal9, .at = 0 } }, .phase = .grace, .stop_reason = .stopped },
-    // grace: at kill_at (100 ms) the group is killed, with the leader too unless it was observed
     .{ .from = .grace, .event = .{ .grace = 99 }, .phase = .grace, .stop_reason = .stopped },
     .{ .from = .grace, .event = .{ .grace = 100 }, .phase = .reaping, .signal = .kill_group_and_leader, .stop_reason = .stopped },
     .{ .from = .observed_grace, .event = .{ .grace = 100 }, .phase = .reaping, .signal = .kill_group },
@@ -717,21 +700,16 @@ const process_rows = [_]ProcessRow{
     .{ .from = .observed_reaping, .event = .{ .grace = 100 }, .phase = .reaping },
     .{ .from = .checking_group, .event = .{ .grace = 100 }, .phase = .checking_group, .gone = exited0 },
     .{ .from = .gone, .event = .{ .grace = 100 }, .phase = .gone, .gone = exited0 },
-    // group_only_leader: an observed leader's group is killed without the leader
     .{ .from = .observed_grace, .event = .group_only_leader, .phase = .reaping, .signal = .kill_group },
-    // reap: a poll before the leader is reaped, a reaped leader, and a reap that disagrees with the observation
     .{ .from = .reaping, .event = .{ .reap = .{ .term = null, .at = 4999 } }, .phase = .reaping, .stop_reason = .stopped },
     .{ .from = .reaping, .event = .{ .reap = .{ .term = null, .at = 5000 } }, .phase = .reaping, .stop_reason = .stopped, .cleanup_unconfirmed = true },
     .{ .from = .reaping, .event = .{ .reap = .{ .term = exited0, .at = 0 } }, .phase = .checking_group, .stop_reason = .stopped, .gone = exited0 },
     .{ .from = .observed_reaping, .event = .{ .reap = .{ .term = exited0, .at = 0 } }, .phase = .checking_group, .gone = exited0 },
     .{ .from = .observed_reaping, .event = .{ .reap = .{ .term = signal9, .at = 0 } }, .phase = .checking_group, .status_changed = true, .gone = exited0 },
     .{ .from = .observed_reaping, .event = .{ .reap = .{ .term = null, .at = 5000 } }, .phase = .reaping, .cleanup_unconfirmed = true },
-    // group_absent: the process is gone with the term it was reaped with (or observed)
     .{ .from = .checking_group, .event = .group_absent, .phase = .gone, .gone = exited0 },
 };
 
-/// A failed read on a reading pipe stops the process: the stop reason is capture_failed
-/// unless a stop came first, and a running process is signalled.
 const cross_rows = [_]ProcessRow{
     .{ .from = .running, .event = failed_read, .phase = .grace, .signal = .terminate_group, .stop_reason = .capture_failed, .capture = .read, .stdout = failed_pipe },
     .{ .from = .grace, .event = failed_read, .phase = .grace, .stop_reason = .stopped, .capture = .read, .stdout = failed_pipe },
@@ -742,7 +720,6 @@ const cross_rows = [_]ProcessRow{
     .{ .from = .gone, .event = failed_read, .phase = .gone, .stop_reason = .capture_failed, .capture = .read, .stdout = failed_pipe, .gone = exited0 },
 };
 
-/// Pipe rows keep the process running: a pipe read or begin_tail alone never stops it.
 const pipe_rows = [_]PipeRow{
     .{ .from = .reading, .event = stdoutRead(.empty), .stdout = .reading },
     .{ .from = .reading, .event = stdoutRead(.{ .bytes = 2 }), .stdout = .reading },
@@ -767,26 +744,18 @@ const flag_rows = [_]FlagRow{
     .{ .event = .seal_failure, .capture = .seal },
 };
 
-// Pairs the precondition rules out. Each entry is checked against the state it names,
-// so the list cannot drift from the asserts in `next`.
 const process_exclusions = [_]struct { kind: Kind, from: []const Setup }{
-    // leader asserts awaitsLeader: no unobserved leader
     .{ .kind = .leader, .from = &.{ .observed_grace, .reaping, .observed_reaping, .checking_group, .gone } },
-    // group_only_leader asserts awaitsGroup: a grace with an observed leader
     .{ .kind = .group_only_leader, .from = &.{ .running, .grace, .reaping, .observed_reaping, .checking_group, .gone } },
-    // reap asserts the reaping phase
     .{ .kind = .reap, .from = &.{ .running, .grace, .observed_grace, .checking_group, .gone } },
-    // group_absent asserts the checking_group phase
     .{ .kind = .group_absent, .from = &.{ .running, .grace, .observed_grace, .reaping, .observed_reaping, .gone } },
 };
 
 const pipe_exclusions = [_]struct { kind: PipeKind, from: []const PipeSetup }{
-    // a closed pipe takes no read: next asserts it is not closed
     .{ .kind = .empty, .from = &.{ .closed_eof, .closed_incomplete, .closed_failed } },
     .{ .kind = .bytes, .from = &.{ .closed_eof, .closed_incomplete, .closed_failed } },
     .{ .kind = .end, .from = &.{ .closed_eof, .closed_incomplete, .closed_failed } },
     .{ .kind = .failed, .from = &.{ .closed_eof, .closed_incomplete, .closed_failed } },
-    // begin_tail asserts a reading pipe
     .{ .kind = .begin_tail, .from = &.{ .tail, .tail_empty, .closed_eof, .closed_incomplete, .closed_failed } },
 };
 
@@ -988,7 +957,6 @@ test "EXR-115 coverage: every state and event pair is a row or a listed precondi
     for (std.meta.tags(PipeSetup)) |from| for (std.meta.tags(PipeKind)) |kind| {
         var lifecycle = setUp(.running, from);
         const allowed = pipeAllowed(lifecycle.view().pipes.get(.stdout), kind);
-        // A failed read on a reading pipe is a cross row, one per process setup.
         const covered = if (from == .reading and kind == .failed) crossCoversEverySetup() else hasPipeRow(from, kind);
         try std.testing.expectEqual(allowed, covered);
         try std.testing.expectEqual(!allowed, pipeExcluded(from, kind));

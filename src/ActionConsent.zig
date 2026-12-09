@@ -2,7 +2,6 @@ const std = @import("std");
 const policy = @import("session_consent.zig");
 const Self = @This();
 
-/// The action a read prepared, shown once the reader is free and nothing holds the chat.
 prepared: ?u64 = null,
 request: ?u64 = null,
 drawn: ?u64 = null,
@@ -20,7 +19,6 @@ pub const Input = union(enum) {
     other,
 };
 
-/// `reset` is a new request or a withdrawal: the row returns to the selector whatever it held.
 pub const RowKey = enum { printable, paste, paste_finish, escape, enter, arrows, screen, other, reset };
 pub const Route = enum { selector, draft, screen, blocked };
 pub const RowStep = struct { row: policy.Row, route: Route };
@@ -34,7 +32,6 @@ pub fn rowStep(row: policy.Row, key: RowKey) RowStep {
     };
     return switch (key) {
         .printable, .paste_finish => .{ .row = .draft, .route = .draft },
-        // Keep the selector focused until the terminal delivers the closing paste marker.
         .paste => .{ .row = .selector, .route = .draft },
         .escape, .screen => .{ .row = .selector, .route = .screen },
         .enter, .arrows, .other => .{ .row = .selector, .route = .selector },
@@ -49,8 +46,6 @@ pub fn route(self: *Self, key: RowKey) Route {
     return step.route;
 }
 
-/// `prepared` is a read's action to show next, and `held` drops it while an upgrade or the Host
-/// holds the chat. `adopt` shows an action, which the card then decides.
 pub const Event = union(enum) { prepared: ?u64, held, adopt: u64, withdraw };
 
 pub fn apply(self: *Self, event: Event) void {
@@ -75,13 +70,8 @@ pub fn apply(self: *Self, event: Event) void {
     _ = self.route(.reset);
 }
 
-/// What a read tells the card: `held` while an upgrade or the Host holds the chat, and the action
-/// the Session awaits.
 pub const Observed = struct { held: bool, awaited: ?u64 };
 
-/// A hold drops the prepared action. The card withdraws its request while the chat is held or once
-/// the Session no longer awaits that action; the answer says whether it withdrew, so the screen
-/// closes the card.
 pub fn observe(self: *Self, facts: Observed) bool {
     if (facts.held) self.apply(.held);
     const request = self.request orelse return false;
@@ -90,22 +80,18 @@ pub fn observe(self: *Self, facts: Observed) bool {
     return true;
 }
 
-/// Which of the card's selector and the composer takes keys while the card asks.
 pub fn focus(self: *const Self) policy.Row {
     return self.row;
 }
 
-/// Whether the card asks the person to approve an action.
 pub fn asking(self: *const Self) bool {
     return self.request != null;
 }
 
-/// Whether a read prepared an action the card has not shown yet.
 pub fn preparing(self: *const Self) bool {
     return self.prepared != null;
 }
 
-/// The prepared action to show, once the reader is free.
 pub fn ready(self: *const Self) ?u64 {
     return self.prepared;
 }

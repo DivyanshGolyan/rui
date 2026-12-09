@@ -1,6 +1,3 @@
-//! What the chat info panel has decided about its rows: the note each row shows, which row is
-//! saving, and the setting the user opened on its own. The panel widget sends what happened and
-//! runs the returned effect; it keeps no copy of these.
 const std = @import("std");
 const Focus = @import("chat_info_focus.zig").Focus;
 const Original = @import("configure_outcome.zig").Original;
@@ -12,26 +9,19 @@ pub const not_confirmed = " · not confirmed · /requests";
 pub const Standalone = struct { row: usize, unconfirmed: bool = false };
 
 pub const State = struct {
-    /// Fixed text shown after a row's value, such as " · couldn't save".
     notes: [row_count]?[]const u8 = @splat(null),
-    /// The Configure each row's not-confirmed note waits on.
     unconfirmed: [row_count]?Original = @splat(null),
     saving: ?usize = null,
     standalone: ?Standalone = null,
 };
 
 pub const Event = union(enum) {
-    /// The user opened one setting on its own. Ignored while a row saves.
     opened: usize,
-    /// The setting opened on its own closed; not-confirmed notes go with it.
     closed,
-    /// A row's choice opened or its edit began: its note and Configure clear.
     cleared: usize,
     noted: struct { row: usize, note: ?[]const u8 },
-    /// A save, archive or copy for the row went out.
     started: usize,
     settled: struct { state: SaveState, read_failed: bool, key: ?Original },
-    /// The Host answered a Configure: rows waiting on it clear.
     resolved: Original,
 };
 
@@ -88,12 +78,10 @@ pub fn note(state: State, row: usize) ?[]const u8 {
     return state.notes[row];
 }
 
-/// The text after a row's value: its note, or " · saving" while it saves.
 pub fn tail(state: State, row: usize) ?[]const u8 {
     return state.notes[row] orelse if (state.saving == row) " · saving" else null;
 }
 
-/// The setting opened on its own waits on a save, so its choice stays hidden.
 pub fn pending(state: State) bool {
     return state.standalone != null and state.saving != null;
 }
@@ -102,7 +90,6 @@ pub fn standaloneUnconfirmed(state: State) bool {
     return if (state.standalone) |shown| shown.unconfirmed and state.saving == null else false;
 }
 
-/// The setting opened on its own shows whether its last save is unconfirmed.
 fn settle(state: *State, row: usize, unconfirmed: bool) void {
     if (state.saving == null) if (state.standalone) |*shown| if (shown.row == row) {
         shown.unconfirmed = unconfirmed;

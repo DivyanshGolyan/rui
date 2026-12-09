@@ -89,7 +89,6 @@ export class Line {
 		this.#send({ type: "watch", sessions: [...sessions] });
 	}
 
-	/** Nudges for every Session, as a tool server needs: a call can come from any Session in its lane. */
 	watchAll(): void {
 		this.#send({ type: "watch", sessions: "all" });
 	}

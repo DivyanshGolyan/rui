@@ -399,7 +399,6 @@ const SearchHit = struct {
     pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
 };
 
-/// The record digests a claim serves: at least one, since an app that serves nothing has nothing to claim.
 const ServedDigests = struct {
     pub const is_list = true;
     pub fn openapi_inline(d: *Document) !Value {
@@ -886,7 +885,6 @@ pub const Document = struct {
         });
     }
 
-    /// A closed object whose fields are all required except those named in `optional`.
     fn record(d: *Document, fields: anytype, comptime optional: []const []const u8) !Value {
         var properties: ObjectMap = .empty;
         var required: std.json.Array = .init(d.arena);
@@ -913,8 +911,6 @@ pub const Document = struct {
         return d.object(.{ .type = Value{ .string = "array" }, .items = items });
     }
 
-    /// One entry of the `connections` setting, as connection.zig's parser reads it. The parser stays the
-    /// authority: it also checks what a schema cannot say (URLs, a dialect's family, audiences, scopes).
     fn connectionSchema(d: *Document) !Value {
         const connection = @import("connection.zig");
         const text = try d.object(.{ .type = Value{ .string = "string" } });
@@ -1225,7 +1221,6 @@ pub const Document = struct {
         };
     }
 
-    /// The document never names its own wire version, so the version can be derived from the document.
     fn wireVersion(d: *Document) !Value {
         if (!d.schemas.contains("WireVersion")) try d.schemas.put(d.arena, "WireVersion", try d.object(.{
             .type = Value{ .string = "string" },
@@ -1938,7 +1933,6 @@ test "Connection schema accepts what the connection parser accepts and refuses e
         \\ "formats": [{"family": "responses", "dialect": "openai-responses/3", "web_search": false}],
         \\ "assign": [], "models": {"list": "openai"}}
     ;
-    // The Host serves a keyless connection only on this machine, and each sign-in only at Rui's own endpoints.
     const keyless =
         \\{"name": "local", "label": "Local", "base_url": "http://localhost:8800/v1", "credential": {"kind": "none"},
         \\ "headers": [], "refusals": [], "formats": [{"family": "responses", "dialect": "open-responses/1", "web_search": false}],
@@ -1993,9 +1987,7 @@ test "Connection schema accepts what the connection parser accepts and refuses e
         try std.testing.expectEqual(case.accepted, parsed == .ok);
         try std.testing.expectEqual(case.accepted, conforms(document.schemas, schema, try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})));
     }
-    // The settings list names the schema: a served entry passes the Host's settings, and its write-back conforms.
     try applySettingsSample(&document, pattern, try document.array(&.{try std.json.parseFromSliceLeaky(Value, document.arena, base, .{})}), true);
-    // Every request format a connection can name is in the schema, under its own family.
     inline for (comptime std.meta.tags(connection.Codec)) |dialect| {
         const family = comptime @tagName(connection.codecFamily(dialect));
         const format = "{\"family\": \"" ++ family ++ "\", \"dialect\": \"" ++ @tagName(dialect) ++ "\", \"web_search\": false}";
@@ -2464,7 +2456,6 @@ test "Message observation schema requires Host state and bounds recovery" {
         const value = try std.json.parseFromSliceLeaky(Value, allocator, text, .{});
         try std.testing.expect(conforms(schemas, schema, value));
     }
-    // A deleted input and answer (#2371) conform; a completed answer is text, never parts.
     const deleted = head ++ "\"state\":\"completed\",\"input\":{\"type\":\"unavailable\"},\"queue\":{\"admission\":\"1\",\"admitted_at\":\"2\"}" ++ binding ++ ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"unavailable\"}}}}";
     try std.testing.expect(conforms(schemas, schema, try std.json.parseFromSliceLeaky(Value, allocator, deleted, .{})));
     var parts_answer = try std.json.parseFromSliceLeaky(Value, allocator, cases[4], .{});
@@ -2566,7 +2557,6 @@ test "Configure choice Host replies conform and decode with their request bindin
         .connection = @import("connection.zig").Name.parse("marlin-2").?,
         .model = try .from("model/\"quoted\"-superseded"),
     };
-    // A shorter model does not clear the old bytes outside its logical value.
     try choice.model.set("model/\"quoted\"");
     var out: std.Io.Writer.Allocating = .init(allocator);
     for ([_]?protocol.ReasoningEffort{ null, .high }) |effort| {

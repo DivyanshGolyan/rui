@@ -50,7 +50,6 @@ target: protocol.Bounded(protocol.max_store_bytes) = .{},
 activate: ?Activate = null,
 ready: ?Ready = null,
 scratch: ?*const fn (std.process.Init) anyerror!std.Io.File = null,
-/// Reports of finished attempts, printed when the person leaves.
 receipts: Receipts = .{},
 userdata: ?*anyopaque = null,
 on_done: ?*const fn (*anyopaque, *vxfw.EventContext, Activation) anyerror!void = null,
@@ -59,18 +58,14 @@ caps: *const Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
 issue: ?[]const u8 = null,
 paste: Paste = .none,
-/// What the screen last drew and where its panel is scrolled.
 layout: Layout = .{},
-/// The box the dialog keeps while one sign-in page stays open.
 hold: Dialog.Hold = .{},
 task: ClientTask = .{},
 exchange: std.Io.Mutex = .init,
-/// What the worker thread and the screen share while an attempt runs.
 handoff: @import("sign_in_handoff.zig") = .{},
 code: core.Code = .{},
 browser: ?pages.Mapped(Browser) = null,
 attempt: core.Attempt = .existing,
-/// The attempt the worker runs and how it ended.
 run: run_entry = .{},
 threadlocal var current: *Self = undefined;
 
@@ -78,8 +73,6 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
-/// `intent` is what a retry asks the Host for; `target` is the Store the panel reads and saves.
-/// A first run leaves `intent.store` unset so a Store chosen meanwhile still applies.
 pub fn open(self: *Self, intent: selection.Intent, target: []const u8) !void {
     self.selectors = intent;
     try self.reset();
@@ -446,7 +439,6 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
     return true;
 }
 
-/// Freezes the API form as the sign-in core reads it, or focuses the field it stops at.
 fn freezeForm(self: *Self) !bool {
     const form = try self.ensureForm();
     const endpoint_edit = form.endpointEdit();
@@ -603,8 +595,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
 }
 
-/// A bracketed paste goes to the target focused at its start until it ends; focus loss ignores its rest.
-/// Returns whether the event belonged to a paste.
 fn pasteEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !bool {
     switch (input) {
         .focus_out => if (self.paste == .none) return false,
@@ -627,7 +617,6 @@ fn pasteEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !bool {
     return true;
 }
 
-/// A key inside an open paste: its text goes to the paste's field, or to the callback address while it is still focused.
 fn pastedKey(self: *Self, input: vxfw.Event) !void {
     if (input != .key_press) return;
     switch (self.paste) {
@@ -639,7 +628,6 @@ fn pastedKey(self: *Self, input: vxfw.Event) !void {
     }
 }
 
-/// A left press on a drawn control activates it.
 fn mouseEvent(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
     if (mouse.type != .press or mouse.button != .left) return;
     for (self.layout.drawn.hits) |hit| {
@@ -770,7 +758,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (self.state.current() == .method and self.init != null and self.ready != null) seen.readiness = self.ready.?(self.init.?, self.target.slice());
     return self.drawSeen(ctx, self.widget(), seen);
 }
-/// Lays out the page from `seen`; `owner` is this screen's widget, passed in so layout names no handler.
 fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     const look = self.palette();
@@ -929,7 +916,6 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         .scroll = self.layout.scroll,
     };
     const panel_surface = try panel.widget().draw(ctx.withConstraints(.{}, .{ .width = room, .height = fit.height - footer_height }));
-    // The box ends where the rows end: as wide as the widest row (or the footer), never the whole room.
     const width = @max(panel_surface.size.width, if (footer_surface) |surface| surface.size.width + 6 else 0);
     const height = panel_surface.size.height + footer_height;
     const origin = Dialog.origin(size, .{ .width = width, .height = height });
@@ -1167,7 +1153,6 @@ test "Sign-in keyboard activation and editing require the committed focused cont
             while (events.next()) |input| try page.widget().handleEvent(ctx, input);
         }
     };
-    // Which draw and focus let a key act is sign_in's Drawn table; these runs show the screen asks it for Enter, typing and pastes.
     {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1249,7 +1234,6 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             try gate.model.set(frozen.model);
         }
     };
-    // A running worker makes the form uneditable in sign_in's Drawn table; one typed run shows the screen passes it.
     {
         const bytes = "changed";
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1868,7 +1852,6 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
         .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } }, .saved = .{ .saved = connection } },
     };
-    // Which attempts run the frozen connection again is sign_in_freeze's `freeze`; this runs a retry once.
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
     try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
@@ -1880,7 +1863,6 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
 }
 
 test "Connect on the API form stops at the field the sign-in core names, with its words" {
-    // The order and the words are sign_in_freeze's `formModel`; this feeds it each fact the form holds once.
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2042,7 +2024,6 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     try std.testing.expect(page.state.page == .method and page.attempt == .key and page.task.thread == null);
     try std.testing.expectEqualStrings("old-model", page.run.frozen.?.model);
     try std.testing.expect(page.run.saved != null and page.run.outcome.?.failed.cause == error.LoginDenied);
-    // Which refusals keep the earlier receipts (create, budget, a cut append) is sign_in_receipts' stage table.
     page.scratch = testingScratch;
     try page.stageReceipt(null);
     page.run.outcome = .{ .failed = .{ .cause = error.LoginExpired } };
@@ -2053,7 +2034,6 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
 }
 
 test "Sign-in native departure fully acknowledged successful launch remains successful after an append refusal" {
-    // Create and budget refusals are sign_in_receipts' stage table, and which failure leaving answers is its finish table.
     const marker = "successful operation diagnostic marker\n";
     {
         var rig: BrowserRig = undefined;
@@ -2151,7 +2131,6 @@ test "Sign-in receipt budget admits the full escaped cleanup identity" {
     native_path[0] = '/';
     try path.set(&native_path);
     const retained: Outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.RetainedSaveCause, .cleanup = .{ .cause = error.RetainedCleanupCause, .key_file = path } } } } };
-    // The cumulative budget is sign_in_receipts' stage table; here one receipt with the longest escaped identity fits.
     page.run.outcome = retained;
     try page.stageReceipt(null);
     page.run.outcome = retained;
@@ -2181,7 +2160,6 @@ test "Sign-in departure resumes only acknowledged bytes after an output failure"
             return count;
         }
     };
-    // Where a failed write resumes, staged or current, is sign_in_receipts' table; one run fails inside the current receipt.
     {
         var rig: BrowserRig = undefined;
         try rig.open();
@@ -2213,7 +2191,6 @@ test "Sign-in departure resumes only acknowledged bytes after an output failure"
 }
 
 test "Sign-in native departure contextualizes a deferred read failure then resumes exactly once" {
-    // A native departure's own wording of a write failure is sign_in_receipts' ioFailure table; one run fails reading the staged receipt.
     {
         var rig: BrowserRig = undefined;
         try rig.open();

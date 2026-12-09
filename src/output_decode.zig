@@ -28,7 +28,6 @@ pub const ProviderFailure = struct {
     }
 };
 
-/// The first of a connection's own refusal rules that names this status and a text found in the body.
 fn configuredRefusal(rules: []const connection.RefusalRule, status: u16, bytes: []const u8) ?execution.ErrorResponse {
     for (rules) |rule| {
         if (rule.status != status or std.mem.indexOf(u8, bytes, rule.body_contains) == null) continue;
@@ -65,7 +64,6 @@ pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, bod
     return if (failure.refusal) |refusal| .{ .refusal = refusal } else .ordinary;
 }
 
-/// The provider's own code and message from an error body, read as a Turn's failure reads them.
 pub fn errorReport(codec: protocol.Codec, scratch: *codecs.ClassifyScratch, bytes: []const u8, report: *failure_report.Report) void {
     var found: codec_abi.ErrorBody = undefined;
     codecs.classify(codec, scratch, bytes, &found);
@@ -180,7 +178,6 @@ pub const EventData = struct {
         try self.writeCharged(separator, bytes);
     }
 
-    /// Charges bytes the caller will either write with `writeCharged` or return with `uncharge`.
     fn charge(self: *EventData, total: u64) !void {
         if (!self.budget.allocate(total)) return error.EventDataScratchExhausted;
         self.charged += total;
@@ -401,8 +398,6 @@ fn read(
     validated.answer_digest = grammar.answer.digest;
 }
 
-/// The lines of a captured server-sent event stream: a blank line ends an event, a `data` field carries part of
-/// it, and every other field is ignored. A leading byte order mark is skipped; lines end at CR, LF or CRLF.
 const SseLines = struct {
     bytes: []const u8,
     position: usize,
@@ -410,7 +405,6 @@ const SseLines = struct {
     const Line = struct { start: usize, kind: Kind };
     const Kind = union(enum) {
         blank,
-        /// The field's value, one leading space dropped, and where it starts in the capture.
         data: struct { payload: []const u8, start: u64 },
         other,
     };
@@ -464,8 +458,6 @@ test "server-sent event lines: a byte order mark, every line ending, data with a
     }
 }
 
-/// Assembles each event's data lines in the event data file and hands whole events to the grammar. A one-line event
-/// is kept as it lies in the capture when it is already whole; a longer one is staged, then normalized in place.
 const SseEvents = struct {
     scratch: *codecs.InterpretScratch,
     stream: *codecs.Stream,
@@ -492,7 +484,6 @@ const SseEvents = struct {
         self.lines = @min(self.lines + 1, 2);
     }
 
-    /// A blank line ends the event, if any data came.
     fn end(self: *SseEvents) !void {
         if (self.lines == 0) return;
         var normalized: codec_abi.Normalized = .{};
@@ -506,7 +497,6 @@ const SseEvents = struct {
         self.lines = 0;
     }
 
-    /// A one-line event. Returns true when the line was whole as it stands and the grammar has taken it.
     fn single(self: *SseEvents, normalized: *codec_abi.Normalized) !bool {
         if (self.first_line.len == 0) return error.EmptySseData;
         codecs.normalize(self.stream, self.scratch, self.first_line, normalized);
@@ -519,7 +509,6 @@ const SseEvents = struct {
         return false;
     }
 
-    /// A whole one-line event goes to the grammar from the capture; its bytes are kept only if the grammar refers to them.
     fn verbatim(self: *SseEvents) !void {
         const line = self.first_line;
         if (self.event_data.length + line.len > self.events.len) return error.EventDataScratchExhausted;
@@ -532,7 +521,6 @@ const SseEvents = struct {
         self.lines = 0;
     }
 
-    /// A multi-line event, staged after the whole events so far, normalized in place.
     fn staged(self: *SseEvents, normalized: *codec_abi.Normalized) !void {
         const staged_bytes = self.events[@intCast(self.staged_start)..@intCast(self.event_data.length)];
         codecs.normalize(self.stream, self.scratch, staged_bytes, normalized);
@@ -549,7 +537,6 @@ const SseEvents = struct {
     }
 };
 
-/// The index of the first CR or LF at or after `start`, or `bytes.len`.
 fn lineEnd(bytes: []const u8, start: usize) usize {
     const lanes = std.simd.suggestVectorLength(u8) orelse 16;
     const Chunk = @Vector(lanes, u8);
@@ -779,7 +766,6 @@ const Grammar = struct {
         self.base = 0;
     }
 
-    /// Whether metadata now points into `data`, so its bytes must stay in the event data at `base`.
     const Reference = enum { referenced, unreferenced };
 
     fn event(self: *Grammar, stream: *codecs.Stream, scratch: *codecs.InterpretScratch, data: []const u8, base: u64, raw_start: u64) !Reference {

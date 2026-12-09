@@ -105,8 +105,6 @@ pub const Inputs = struct {
     excluded: ?Excluded = null,
 
     owed_since: ?u64 = null,
-    /// The Session's own background Actions still run. They are not owed work, so they never
-    /// make a settled Session read as working, but a stop would still end them.
     background: bool = false,
 
     pub const Pending = struct { at: u64, position: ?u64 };
@@ -162,12 +160,10 @@ pub const Work = struct {
 
     pub const idle: Work = .{ .state = .{ .idle = .{ .since = 0 } } };
 
-    /// The action this Session waits on before it goes on, if any.
     pub fn awaited(self: *const Work) ?u64 {
         return self.first_action;
     }
 
-    /// The retry the Host offers, with the Turn it retries; none unless both are known.
     pub fn retry(self: *const Work) ?RetryOffer {
         return .{ .turn = self.turn orelse return null, .offer = self.actions.retry_offer orelse return null };
     }
@@ -176,7 +172,6 @@ pub const Work = struct {
         return self.actions.stop;
     }
 
-    /// The state as a viewer sees it at now_ms: a retry whose time has come is pending.
     pub fn shown(self: *const Work, now_ms: u64) WorkState {
         return self.state.asOf(now_ms);
     }

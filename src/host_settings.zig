@@ -91,7 +91,6 @@ fn PathKind(comptime capacity: usize, comptime rule: PathRule) type {
     };
 }
 pub const Path = PathWith(max_path_bytes);
-/// HTTPS anywhere, or plain HTTP to a loopback host.
 pub const Url = struct {
     pub const kind: Kind = .url;
     pub const max_bytes = max_base_url_bytes;
@@ -297,7 +296,6 @@ pub const McpServer = struct {
     };
 };
 
-/// Boxed, like stdio: most servers have none, and every Host holds its settings for life.
 pub const McpClient = struct {
     id: Text(max_mcp_client_id_bytes) = .{},
     secret: Secret(.required) = .{},
@@ -309,7 +307,6 @@ pub const McpClient = struct {
 
 pub const McpStdio = struct {
     pub const max_environment = 16;
-    // A command is also a PATH lookup name, so its schema has a fixed text bound.
     command: Text(1023) = .{},
     args: Arguments = .{},
     cwd: ?Path = null,
@@ -671,23 +668,19 @@ fn isKind(comptime T: type) bool {
         else => false,
     };
 }
-/// An optional field is inline (`?U`, present in place) or boxed (`?*U`, allocated only while present).
 fn isBoxed(comptime T: type) bool {
     return @typeInfo(T) == .optional and @typeInfo(@typeInfo(T).optional.child) == .pointer;
 }
-/// The settings type an optional field holds, whether inline or boxed.
 pub fn Held(comptime T: type) type {
     const child = @typeInfo(T).optional.child;
     return if (@typeInfo(child) == .pointer) @typeInfo(child).pointer.child else child;
 }
-/// The pointer presentOf returns for a pointer to an optional field; constness follows the field pointer.
 fn Present(comptime P: type) type {
     const info = @typeInfo(P).pointer;
     const field = info.child;
     if (isBoxed(field)) return ?@typeInfo(field).optional.child;
     return ?(if (info.attrs.@"const") *const Held(field) else *Held(field));
 }
-/// The value an optional field holds, or null when it is absent.
 pub fn presentOf(value: anytype) Present(@TypeOf(value)) {
     const boxed = comptime isBoxed(@typeInfo(@TypeOf(value)).pointer.child);
     return if (comptime boxed) value.* else if (value.*) |*present| present else null;
@@ -1415,11 +1408,9 @@ fn editDistance(a: []const u8, b: []const u8) usize {
     return row[b.len];
 }
 
-/// A boxed field's allocation, which records the allocator that frees it.
 fn Header(comptime U: type) type {
     return struct { gpa: std.mem.Allocator, value: U };
 }
-/// Makes an absent optional field present with its defaults; a boxed field allocates its box with gpa.
 fn ensurePresent(comptime T: type, dest: *T, gpa: std.mem.Allocator) error{OutOfMemory}!void {
     if (dest.* != null) return;
     if (comptime isBoxed(T)) {
@@ -1428,7 +1419,6 @@ fn ensurePresent(comptime T: type, dest: *T, gpa: std.mem.Allocator) error{OutOf
         dest.* = &header.value;
     } else resetVacant(T, dest, .{});
 }
-/// Frees a box after its contents were released, and leaves the field absent.
 fn unbox(comptime T: type, slot: *T) void {
     const box = slot.* orelse return;
     const header: *Header(Held(T)) = @fieldParentPtr("value", box);
@@ -1651,7 +1641,6 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
         } else {
             if (server.url.slice().len == 0)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
-            // No token source: the server needs none, or says how to sign in when it answers.
             if (server.bearer_token.source != .default and !secret_value.valid(server.bearer_token.value()))
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
             if (server.oauth_client) |client| if (client.id.len == 0)
@@ -2012,7 +2001,6 @@ fn validateShape(comptime T: type, value: *const T, at: []const u8, failure: *st
             },
             .url => {
                 if (value.text.len > T.max_bytes) return refuse(failure, at, "URL exceeds its byte bound");
-                // Empty is an unset URL, such as a stdio MCP server's.
                 if (value.slice().len != 0) endpoint_value.validateEndpoint(value.slice()) catch return refuse(failure, at, "invalid endpoint");
             },
             .count => if (value.value < T.min or value.value > T.max) return refuse(failure, at, "integer is outside its bounds"),
@@ -2129,7 +2117,6 @@ test "Host settings seal a single transport per MCP name after composition" {
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\",\"env\":{\"TOKEN\":{\"env\":\"CHILD_KEY\"}}}}", .at = "tools.mcp.name.stdio.env.TOKEN" },
         .{ .input = "\"own\":{\"url\":\"https://mcp.example.test/mcp\",\"oauthClient\":{\"id\":\"rui-app\",\"secret\":{\"value\":\"app-secret\"}}}" },
         .{ .input = "\"name\":{\"url\":\"https://mcp.example.test/mcp\",\"oauthClient\":{\"secret\":{\"value\":\"app-secret\"}}}", .at = "tools.mcp.name.oauthClient.id" },
-        // Only rui mcp sign-in reads the client secret, so a Host seals without it.
         .{ .input = "\"env\":{\"url\":\"https://mcp.example.test/mcp\",\"oauthClient\":{\"id\":\"rui-app\",\"secret\":{\"env\":\"APP_SECRET\"}}}" },
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"oauthClient\":{\"id\":\"rui-app\"}}", .at = "tools.mcp.name" },
     }) |case| {
@@ -2186,7 +2173,6 @@ test "Host settings take an MCP URL over HTTPS anywhere and plain HTTP only to a
 }
 
 test "Host settings fit a sixty-fourth of the memory headline because a Host holds them for life" {
-    // Inline capacity is paid by every Host whether or not it is configured; keep optional parts out of line.
     try std.testing.expect(@sizeOf(Settings) <= memory_budget.headline / 64);
 }
 
@@ -2564,7 +2550,6 @@ const VacancyWitness = struct {
     fn mysqlCopies(bytes: *const MysqlBytes) usize {
         return copies(bytes.raw) + if (bytes.parsed) |parsed| copies(std.mem.asBytes(parsed)) else @as(usize, 0);
     }
-    /// Counts marker bytes held behind boxed optional pointers, which `asBytes` of the parent cannot see.
     fn boxedCopies(comptime T: type, value: *const T) usize {
         if (@typeInfo(T) == .optional) {
             const present = presentOf(value) orelse return 0;

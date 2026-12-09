@@ -1,5 +1,3 @@
-//! A connection's name: the handle a person types and every surface shows. Clients that only name a
-//! connection import this, not the Host's connection list in connection.zig.
 const std = @import("std");
 
 pub const max_bytes = 16;
@@ -19,9 +17,6 @@ pub const Name = struct {
         return name;
     }
 
-    /// The name a new connection is saved under, made from the label a person typed: its ASCII letters and digits in
-    /// lowercase, every other run as one hyphen, starting at the first letter and cut to 16 bytes. When `free` refuses
-    /// that, the first of `-2` through `-99` it accepts. Null when the label has no ASCII letter or no candidate is free.
     pub fn fromLabel(label: []const u8, context: anytype, comptime free: fn (@TypeOf(context), Name) bool) ?Name {
         var base: Name = .{ .bytes = @splat(0), .len = 0 };
         var gap = false;
@@ -31,7 +26,6 @@ pub const Name = struct {
                 gap = base.len > 0;
                 continue;
             }
-            // A hyphen goes in only with room for the character after it.
             if (gap) {
                 if (base.len + 2 > max_bytes) break;
                 base.push('-');
@@ -112,7 +106,6 @@ test "a new connection's name is made from its label, free and always a valid na
             try std.testing.expect(std.mem.allEqual(u8, name.?.bytes[name.?.len..], 0));
         } else try std.testing.expect(name == null);
     }
-    // Every short label over letters, digits, separators and a non-ASCII byte yields a name that parses, or none.
     const alphabet = "aZ9- _\xc3";
     var label: [5]u8 = undefined;
     for (0..std.math.pow(usize, alphabet.len + 1, label.len)) |code| {

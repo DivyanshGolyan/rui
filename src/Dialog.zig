@@ -50,30 +50,20 @@ pub fn origin(size: vxfw.Size, content: vxfw.Size) vxfw.RelativePoint {
     return .{ .row = @intCast((size.height - content.height) / 2), .col = @intCast((size.width - content.width) / 2) };
 }
 
-/// The labels a dialog's box carries on its edges, as the composer carries its name: what the dialog is on the top edge,
-/// and the key that leaves it on the bottom edge.
 pub const Edges = struct {
     title: []const u8 = "",
     leave: []const u8 = "",
 };
 
-/// What a dialog keeps while one page of it stays open on one screen size: the box it last drew and the row its top edge
-/// sits on. The box only grows while the page stays, and its top edge stays put, so a row selected, a line typed or a
-/// status that comes and goes never shrinks or moves the box under the person; only the bottom edge moves when the content
-/// grows. A new page, or a resized screen, measures afresh and centres again.
 pub const Hold = struct {
     page: ?u32 = null,
     screen: vxfw.Size = .{},
     box: vxfw.Size = .{},
     top: u16 = 0,
 
-    /// Lays `content` on a cleared screen of page ground: while a dialog is open it is the only thing shown. When the
-    /// screen is large enough the content sits in the composer's closed box, lit, since the keyboard is in the dialog, with
-    /// `edges` on its top and bottom edges. `page` names what the content shows; a different value starts a new hold.
     pub fn lay(self: *Hold, ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size, edges: Edges, page: u32) std.mem.Allocator.Error!vxfw.Surface {
         if (self.page != page or !std.meta.eql(self.screen, size)) self.* = .{ .page = page, .screen = size, .top = @intCast(origin(size, content.size).row) };
         self.box = .{ .width = @max(self.box.width, content.size.width), .height = @max(self.box.height, content.size.height) };
-        // A box grown past the bottom of the room moves up just enough to fit.
         const room_bottom = size.height - if (framed(size)) inset.height else 0;
         self.top = @min(self.top, room_bottom -| self.box.height);
         const at: vxfw.RelativePoint = .{ .row = self.top, .col = origin(size, self.box).col };
@@ -98,7 +88,6 @@ fn layAt(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Su
     return cover;
 }
 
-/// Lays `content` centred, with nothing held between frames (tests of the box itself).
 fn lay(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size, edges: Edges) std.mem.Allocator.Error!vxfw.Surface {
     return layAt(ctx, owner, look, content, size, edges, origin(size, content.size));
 }
@@ -108,16 +97,12 @@ fn card(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Siz
     const surface = try vxfw.Surface.init(ctx.cell_arena, owner, size);
     @memset(surface.buffer, .{ .style = look.ground });
     card_box.box(surface, look.caps, true);
-    // The title starts where the content starts; the key ends where the content ends, and is left off when it does not
-    // fit whole, since half a key name tells the user nothing.
     try label(ctx, surface, 0, look, edges.title, inset.width, look.title);
     const leave = cell_line.fit(ctx, edges.leave, content.width);
     if (leave.text.len == edges.leave.len) try label(ctx, surface, size.height - 1, look, leave.text, size.width - inset.width - leave.width, look.quiet);
     return surface;
 }
 
-/// Draws `text` on edge row `row` of the box at column `start`, then turns the rest of the row between the corners
-/// into the box's line through `card_box.edge`, the one rule for labels on a box edge.
 fn label(ctx: vxfw.DrawContext, surface: vxfw.Surface, row: u16, look: Look, text: []const u8, start: u16, style: vaxis.Style) std.mem.Allocator.Error!void {
     if (text.len == 0) return;
     const width = surface.size.width - 2;
@@ -143,7 +128,6 @@ test "A dialog clears the screen to page ground and lays its content centred in 
         const layer = try lay(.{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} }, blank.widget(), look, content, size, .{});
         try std.testing.expectEqual(size, layer.size);
         try std.testing.expectEqual(origin(size, content.size), layer.children[0].origin);
-        // Nothing of the screen behind shows: every cell outside the dialog is page ground.
         for (layer.buffer) |cell| try std.testing.expect(cell.style.eql(widget_style.of(caps, .{})) and std.mem.eql(u8, cell.char.grapheme, " "));
         try std.testing.expectEqual(@as(usize, if (framed(size)) 2 else 1), layer.children.len);
         if (!framed(size)) continue;
@@ -187,7 +171,6 @@ test "A dialog's box carries its title on the top edge and its leave key on the 
             for (0..box.size.width) |col| try shown.appendSlice(a, box.readCell(@intCast(col), row).char.grapheme);
             const words = std.mem.trim(u8, std.mem.trim(u8, expected, "╭╮╰╯"), "─ ");
             if (words.len == 0) {
-                // No label: the edge is the box's line from corner to corner.
                 try std.testing.expect(std.mem.indexOf(u8, shown.items, " ") == null);
             } else {
                 const at = std.mem.indexOf(u8, shown.items, words).?;
@@ -201,7 +184,6 @@ test "A dialog's box carries its title on the top edge and its leave key on the 
             try std.testing.expectEqualStrings(case.edges.title[0..1], top.char.grapheme);
         }
         if (case.edges.leave.len > 0 and case.edges.leave.len <= case.width) {
-            // The key ends where the content ends: the box's inset is the ground cell and one cell of line before the corner.
             const end = box.size.width - inset.width;
             try std.testing.expectEqualStrings("c", box.readCell(end - 1, box.size.height - 1).char.grapheme);
             try std.testing.expect(box.readCell(end - 1, box.size.height - 1).style.eql(look.quiet));
@@ -220,19 +202,12 @@ test "a held dialog box only grows while its page stays open, keeps its top edge
     var hold: Hold = .{};
     const Step = struct { content: vxfw.Size, page: u32 = 1, screen: vxfw.Size = .{ .width = 100, .height = 40 }, box: vxfw.Size, top: u16 };
     for ([_]Step{
-        // Opens centred on its content.
         .{ .content = .{ .width = 30, .height = 10 }, .box = .{ .width = 30, .height = 10 }, .top = 15 },
-        // A wider row (an action that appears) widens the box; the top edge stays.
         .{ .content = .{ .width = 40, .height = 10 }, .box = .{ .width = 40, .height = 10 }, .top = 15 },
-        // Content that shrinks (a status line that goes away) leaves the box as it was.
         .{ .content = .{ .width = 30, .height = 8 }, .box = .{ .width = 40, .height = 10 }, .top = 15 },
-        // Taller content grows the box downward only.
         .{ .content = .{ .width = 30, .height = 20 }, .box = .{ .width = 40, .height = 20 }, .top = 15 },
-        // Past the room's bottom, the box moves up just enough to fit inside the frame.
         .{ .content = .{ .width = 30, .height = 30 }, .box = .{ .width = 40, .height = 30 }, .top = 8 },
-        // Another page measures afresh and centres.
         .{ .content = .{ .width = 20, .height = 6 }, .page = 2, .box = .{ .width = 20, .height = 6 }, .top = 17 },
-        // So does a resized screen.
         .{ .content = .{ .width = 20, .height = 6 }, .page = 2, .screen = .{ .width = 80, .height = 24 }, .box = .{ .width = 20, .height = 6 }, .top = 9 },
     }) |step| {
         const content = try vxfw.Surface.init(a, blank.widget(), step.content);
@@ -241,7 +216,6 @@ test "a held dialog box only grows while its page stays open, keeps its top edge
         try std.testing.expectEqual(step.box, held.surface.size);
         try std.testing.expectEqual(@as(i17, step.top), held.origin.row);
         try std.testing.expectEqual(@as(i17, @intCast((step.screen.width - step.box.width) / 2)), held.origin.col);
-        // The box and its frame stay on the screen.
         try std.testing.expect(held.origin.row >= inset.height and held.origin.row + step.box.height + inset.height <= step.screen.height);
         if (!std.meta.eql(content.size, step.box)) try std.testing.expectEqual(content.size, held.surface.children[0].surface.size);
     }

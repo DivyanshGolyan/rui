@@ -581,7 +581,6 @@ fn runTask(case: TaskCase) !void {
             active.shutdown(results);
             try storage.close();
             try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
-            // The Store holds the task; recovery leaves it to the server.
             try expectHere(@src(), !try storage.recoverOneUncertainAction(.empty()));
         },
         .stop => {
@@ -590,7 +589,6 @@ fn runTask(case: TaskCase) !void {
             stop.session = session;
             try expectHere(@src(), storage.stopSession(&stop, .{}) == .accepted);
         },
-        // The server left the settings while it held the task.
         .server_gone => drive.servers = .{ .servers = &.{} },
         .completed, .unreadable_poll, .question => {},
     }

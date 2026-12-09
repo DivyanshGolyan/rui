@@ -32,8 +32,6 @@ pub fn generation(pid: c_int) !u64 {
     return started;
 }
 
-/// One kernel read: true once the process with this generation has exited,
-/// been reaped, or had its PID reused.
 pub fn retired(pid: c_int, started: u64) !bool {
     var reading: c_int = 0;
     if (rui_process_retired(pid, started, &reading) != 0) return error.HostProcessSnapshotUnavailable;

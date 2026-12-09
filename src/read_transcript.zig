@@ -226,11 +226,9 @@ fn readLocation(arena: std.mem.Allocator, location: storage.ContentLocation, off
     return bytes;
 }
 
-/// What a transcript reads in place of a call's name or arguments a database team deleted (#2371).
 const unavailable_name = "(name unavailable)";
 const unavailable_arguments = "(arguments unavailable)";
 
-/// A call field's saved text, or the words that stand in for it once deleted.
 const CallField = union(enum) {
     saved: protocol.ProposalFieldReference,
     unavailable: []const u8,
@@ -378,7 +376,6 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
             text = try joinedText(arena, &window, HostedPieces{ .store = store, .arena = arena, .refs = refs });
         },
         .report => |report| {
-            // The provider's words as one line, the same text a search of the row matched.
             var line: [outcome_code.max_report_bytes]u8 = undefined;
             const joined = report.joined(&line);
             total = joined.len;

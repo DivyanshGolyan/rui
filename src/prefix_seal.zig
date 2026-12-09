@@ -38,20 +38,14 @@ pub const PrefixSeal = struct {
     }
 };
 
-/// The prompt span a request is about to send after its rebuilt prefix.
 pub const Span = struct { anchor: ?u64, admission_position: u64, length: u64 };
 
-/// The check a rebuilt prompt prefix runs against the stored seal while it is hashed: compare at
-/// the seal's own length if the seal binds this span, and record a fresh seal when the span has
-/// grown to twice the seal, has no seal, or drifted from it.
 pub const Check = struct {
     start: u64,
-    /// Bytes to hash before the check is done.
     length: u64,
     full_length: u64,
     hashed: u64 = 0,
     hasher: Sha256 = .init(.{}),
-    /// The stored seal still to compare once `hashed` reaches its length.
     bound: ?PrefixSeal,
     record: bool,
     anchor: ?u64,
@@ -59,8 +53,6 @@ pub const Check = struct {
 
     pub const Planned = struct { check: Check, drift: bool };
 
-    /// Null when a later seal on the same anchor already covers the span. `drift` says the
-    /// stored seal is longer than the span it binds: the history changed under it.
     pub fn plan(start: u64, stored: ?PrefixSeal, next: Span) ?Planned {
         const held = stored orelse return .{ .check = fresh(start, null, next), .drift = false };
         if (held.anchor == next.anchor and held.admission_position > next.admission_position) return null;
@@ -76,7 +68,6 @@ pub const Check = struct {
         return .{ .start = start, .length = next.length, .full_length = next.length, .bound = bound, .record = true, .anchor = next.anchor, .admission_position = next.admission_position };
     }
 
-    /// How many bytes to hash before the next stop: the bound seal's length, then the end.
     pub fn wanted(self: *const Check) u64 {
         return (if (self.bound) |bound| bound.span_length else self.length) - self.hashed;
     }
@@ -87,8 +78,6 @@ pub const Check = struct {
         self.hashed += bytes.len;
     }
 
-    /// At the bound seal's length, compares the hash so far with it. A mismatch is drift: the check
-    /// then hashes the whole span and records a fresh seal. Returns whether it drifted.
     pub fn compare(self: *Check) bool {
         const bound = self.bound orelse return false;
         if (self.hashed != bound.span_length) return false;
@@ -104,7 +93,6 @@ pub const Check = struct {
         return self.hashed == self.length;
     }
 
-    /// The seal to record once done, if the check records one.
     pub fn seal(self: *const Check) ?PrefixSeal {
         if (!self.record) return null;
         var hasher = self.hasher;
@@ -132,20 +120,14 @@ test "a rebuilt prefix checks a seal that binds it, records one past twice its l
     const Expect = union(enum) { skip, check: struct { length: u64, bound: bool, record: bool, drift: bool = false } };
     const Case = struct { stored: ?PrefixSeal, next: Span, expect: Expect };
     const cases = [_]Case{
-        // No seal yet: hash the whole span and record it.
         .{ .stored = null, .next = .{ .anchor = 7, .admission_position = 12, .length = 150 }, .expect = .{ .check = .{ .length = 150, .bound = false, .record = true } } },
-        // A seal that binds: compare at its length, and record only past twice its length.
         .{ .stored = seal, .next = .{ .anchor = 7, .admission_position = 12, .length = 100 }, .expect = .{ .check = .{ .length = 100, .bound = true, .record = false } } },
         .{ .stored = seal, .next = .{ .anchor = 7, .admission_position = 40, .length = 199 }, .expect = .{ .check = .{ .length = 100, .bound = true, .record = false } } },
         .{ .stored = seal, .next = .{ .anchor = 7, .admission_position = 40, .length = 200 }, .expect = .{ .check = .{ .length = 200, .bound = true, .record = true } } },
-        // A seal longer than the span it binds: the history drifted; record the span afresh.
         .{ .stored = seal, .next = .{ .anchor = 7, .admission_position = 40, .length = 99 }, .expect = .{ .check = .{ .length = 99, .bound = false, .record = true, .drift = true } } },
-        // A later seal on the same anchor already covers it.
         .{ .stored = seal, .next = .{ .anchor = 7, .admission_position = 11, .length = 150 }, .expect = .skip },
-        // A seal of another anchor binds nothing here.
         .{ .stored = seal, .next = .{ .anchor = 8, .admission_position = 11, .length = 150 }, .expect = .{ .check = .{ .length = 150, .bound = false, .record = true } } },
         .{ .stored = seal, .next = .{ .anchor = null, .admission_position = 40, .length = 150 }, .expect = .{ .check = .{ .length = 150, .bound = false, .record = true } } },
-        // An empty span never records over an empty seal.
         .{ .stored = .{ .anchor = 7, .admission_position = 12, .span_length = 0, .digest = @splat(0) }, .next = .{ .anchor = 7, .admission_position = 12, .length = 0 }, .expect = .{ .check = .{ .length = 0, .bound = true, .record = false } } },
     };
     for (cases, 0..) |case, at| {
@@ -167,7 +149,6 @@ test "a rebuilt prefix checks a seal that binds it, records one past twice its l
 }
 
 test "a prefix check stops at the seal, keeps a matching one, and on drift hashes the whole span to record it" {
-    // Shorter than twice the seal, so a matching seal records nothing.
     const bytes = "abcdefghijklmnopqrs";
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(bytes[0..10], &digest, .{});

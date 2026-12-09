@@ -50,8 +50,6 @@ const accepted_resolutions = store_schema.accepted_resolutions;
 
 pub const ModelAdmissionKind = admission_rule.Kind;
 pub const AdmissionProgress = union(enum) { progress, done: ?AttemptAdmission };
-/// Each proposed call is its own kind-3 item (#2369), so one pass over those items answers both whether the Operation
-/// proposed anything and whether every proposal reached its outcome, once every call is written.
 const complete_tool_results_sql =
     store_schema.resolutionIs("current.resolution_code", .tool_proposals) ++ " AND EXISTS(" ++
     " SELECT 1 FROM model_output_item item WHERE item.operation_id=current.operation_id AND item.item_ordinal>=0 AND item.session_ref=current.session_ref AND item.item_kind=3" ++
@@ -66,7 +64,6 @@ const continues_with_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_with_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
 pub const continues_without_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_without_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
-/// Input waits for a Turn: no Turn has taken it, and no stop of its Session covers it.
 fn queuedInput(comptime message: []const u8) rules.Expr {
     return rules.of("{m}.turn_id IS NULL AND NOT {stopped}", .{
         .m = message,
@@ -74,7 +71,6 @@ fn queuedInput(comptime message: []const u8) rules.Expr {
     });
 }
 pub const queued_input_sql = rules.render(queuedInput("m"));
-// A retry that starts with compaction still owes its first response to the saved Conversation.
 const takes_later_input_sql = "NOT EXISTS(SELECT 1 FROM admission initial WHERE initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref AND initial.retry_turn_id IS NOT NULL " ++
     "AND active.continuation_operation_id=active.operation_id AND NOT EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
 const open_turn_takes_input_sql =
@@ -97,17 +93,12 @@ const Selection = struct {
     turn_id: ?rsql.Positive,
 };
 
-// Message admissions can take the rest of the queue. A retry ends its own batch.
 const batch_end = "CASE WHEN m.retry_turn_id IS NULL THEN " ++ std.fmt.comptimePrint("{d}", .{std.math.maxInt(i64)}) ++ " ELSE m.admission_id END";
 
-/// Whether a model call may start in a Session now: its provider is served and unpaused, and no history import into it is unsealed.
-/// Every selector that starts a model call filters through this.
 fn admitsSql(comptime session_ref: []const u8, comptime provider: []const u8) []const u8 {
     return "@admits(" ++ provider ++ ") AND NOT " ++ history_import_domain.importingSql(session_ref);
 }
 
-/// `scope` is empty to read every Session's oldest message, or a "m.session_ref=?1 AND " filter for the Session the
-/// ready set picked.
 fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []const u8) []const u8 {
     const index = if (scope.len == 0) " @index(admission_pending)" else "";
     return "SELECT m.session_ref," ++ batch_end ++ " AS batch_end FROM admission m" ++ index ++ " WHERE " ++ scope ++
@@ -134,21 +125,16 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
 }
 const open_turn_eligibility_sql = queued_input_sql ++ " AND " ++ open_turn_takes_input_sql;
 const picked_scope = "m.session_ref=?1 AND ";
-/// Every Session's oldest admissible message: the admission path while the ready set is not trusted.
 pub const runnable_selection = RunnableSelection(runnable_eligibility_sql, "", struct {});
-/// The same, among messages an open Turn takes, while Turns are paused.
 pub const open_turn_selection = RunnableSelection(open_turn_eligibility_sql, "", struct {});
-/// The same for one Session: the admission rule's test oracle.
 const runnable_selection_in = RunnableSelection(runnable_eligibility_sql, picked_scope, PickedSession);
 const open_turn_selection_in = RunnableSelection(open_turn_eligibility_sql, picked_scope, PickedSession);
 pub const runnable_selection_sql = runnable_selection.sql;
 
-/// The oldest message the Session `session` would admit, by any provider gate: its key in the ready set.
 pub fn readyMessageSql(comptime session: []const u8) []const u8 {
     return oldestInputSql(session, runnable_eligibility_sql);
 }
 
-/// The same, among messages an open Turn takes, which admission may take while Turns are paused.
 pub fn openTurnMessageSql(comptime session: []const u8) []const u8 {
     return oldestInputSql(session, open_turn_eligibility_sql);
 }
@@ -158,7 +144,6 @@ fn oldestInputSql(comptime session: []const u8, comptime eligibility: []const u8
         history_import_domain.importingSql(session) ++ " AND " ++ eligibility ++ ")";
 }
 
-/// The Session's open Turn that continues after its tool results, keyed by its Operation as the selection orders it.
 pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
     return "(SELECT min(active.operation_id) FROM turn active WHERE active.session_ref=" ++ session ++ " AND " ++ continuation_ready_sql ++
         " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
@@ -169,7 +154,6 @@ const continuation_ready_sql = "active.outcome_code IS NULL AND active.continuat
     " AND NOT EXISTS(SELECT 1 FROM admission m " ++
     "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
 
-/// Whether the Session's open Turn waits to retry its current Operation, and whether that retry is scheduled.
 pub fn retryingSql(comptime session: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
         "WHERE active.session_ref=" ++ session ++ " AND active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL)";
@@ -187,7 +171,6 @@ fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []
         "WHERE " ++ where ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
 }
 
-/// The oldest continuation of every Session: the admission path when the ready set is not trusted.
 pub const tool_continuation_selection = rsql.Read(.{
     .sql = toolContinuationSql("turn active @index(turn_tool_continuation)", ""),
     .Args = struct {},
@@ -195,7 +178,6 @@ pub const tool_continuation_selection = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// The continuation of one Session, if it is ready: the admission rule's test oracle.
 const tool_continuation_selection_in = rsql.Read(.{
     .sql = toolContinuationSql("turn active", "active.session_ref=?1 AND "),
     .Args = PickedSession,
@@ -205,8 +187,6 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
-/// What the admission rule selects for `kind` from the picked Session's plain reads, headed by the Session's context
-/// row; null when the Session is gone or takes nothing now.
 fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) ?Selection {
     if (!found.get()) return null;
     const chosen = reads.chosen(kind, gate) orelse return null;
@@ -221,9 +201,6 @@ fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: co
     };
 }
 
-/// Test builds: one Session's selection for a kind found two ways, by the plain reads and the admission rule, with the
-/// Session's head from its context read as admission takes it, and by the scoped selection statement, for a test to
-/// check that they agree.
 pub const Probe = if (@import("builtin").is_test) struct {
     plain: PickedReads = .{},
     context: SelectedRow = undefined,
@@ -247,7 +224,6 @@ pub const Probe = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
-// Rows per read; AdmitRetry reads further pages until it has scanned one row more than the calls the Host may run.
 pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
     "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
@@ -316,7 +292,6 @@ pub const CompactionRead = struct {
     bytes: context_bytes.Result = undefined,
     compound_bytes: context_compound_bytes.Result = undefined,
 
-    /// The image cost rule of this read's provider and model, which a parts-pressure request is priced by.
     pub fn imageCostRule(read: *const CompactionRead) ?model_catalog.ImageCostRule {
         return model_catalog.imageCostRule(read.provider.slice(), read.model);
     }
@@ -347,7 +322,6 @@ pub const CompactionRead = struct {
         return true;
     }
 
-    /// `pressure` is the parts-pressure read fulfilled for the bytes stage; null until the caller has one.
     pub fn advance(read: *CompactionRead, pressure: ?*const PartsPressure.Read) !void {
         read.stage = switch (read.stage) {
             .latest => stage: {
@@ -401,7 +375,6 @@ fn previousTurn(compaction: bool, resolution: []const u8, active: bool, latest_f
     };
 }
 
-/// Whether the latest Operation, made at the `producer` Binding, still applies to `request`: a Host summary does on any binding.
 fn replaysBase(host_summary: bool, producer: replay_binding.Binding, request: replay_binding.Binding) bool {
     return replay_recipe.Base.replays(if (host_summary) .host else .provider, producer, request);
 }
@@ -553,8 +526,6 @@ const disagreeing_continuation = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Test builds: the scoped statement the dispatch survey ran for each Session a commit wrote, before the ready set's
-/// facts and `readiness_rule.consistent` decided it; the rule's oracle, with `blocked_tool_calls_in`.
 const disagreeing_continuation_in = rsql.Read(.{
     .sql = disagreeingContinuationSql("active.session_ref=?1 AND "),
     .Args = struct { session: []const u8 },
@@ -691,8 +662,6 @@ const SelectedRow = struct {
     usage_base_host: bool,
 };
 
-/// The settings, facts and context measures of the Session that `from`, a clause after `FROM session s`, keeps;
-/// `with` names any CTE it reads, ending in a comma.
 fn selectedContextSql(comptime with: []const u8, comptime from: []const u8) []const u8 {
     return "WITH " ++ with ++
         contextCtesSql("SELECT s.session_ref,s.next_position AS boundary,s.provider,s.model,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec FROM session s " ++ from) ++
@@ -713,7 +682,6 @@ pub const selected_context_sql = selected_context.sql;
 const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, ""));
 const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
 
-/// The same for the Session the ready set picked, read by its key whatever the admission rule selects.
 const picked_context = rsql.Read(.{
     .sql = selectedContextSql("", "WHERE s.session_ref=?1"),
     .Args = PickedSession,
@@ -806,8 +774,6 @@ pub const PartsPressure = struct {
 
     pub const Coverage = context_bytes.Args;
 
-    /// Caller-owned continuation; neither an Entry nor an Access survives a
-    /// step. The canonical Cursor certifies each manifest using bounded reads.
     pub const Read = struct {
         session: change_ring.Id = undefined,
         covered: u64 = 0,
@@ -876,7 +842,6 @@ pub const PartsPressure = struct {
                 return self.ready;
             }
             const row = &self.rows.items[self.row];
-            // Only parts content is weighed; a Turn runs without content a database team deleted.
             const found = if (row.eligible) switch (try content_domain.Field.maybe(row, "c") orelse return error.CorruptStore) {
                 .present => |found| found,
                 .unavailable => null,
@@ -896,7 +861,7 @@ pub const PartsPressure = struct {
             switch (try cursor.step(a)) {
                 .raw, .certified => {},
                 .rows => try store_access.runAs(a, error.CorruptStore),
-                .part, .done => unreachable, // Stop after complete certification.
+                .part, .done => unreachable,
             }
             if (cursor.certified) {
                 self.total.manifest_bytes +|= found.?.metadata.byte_length;
@@ -1005,8 +970,6 @@ pub const Pressure = enum { weighed, over };
 
 const within_pressure = rsql.Write(.{
     .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
-        // A compound produces NULL in the existing aggregate, so this guard
-        // requests canonical classification without estimating image tokens.
         uncoveredBytesUsingSql("session.session_ref", "?2", "?3", "?4", "?6", null, null, "?5") ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
@@ -1014,8 +977,6 @@ const within_pressure = rsql.Write(.{
 
 const within_compound_pressure = rsql.Write(.{
     .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
-        // Correct the shallow history term so the deeply nested eligibility
-        // branch keeps the same expression depth as the ordinary guard.
         uncoveredBytesUsingSql("session.session_ref", "?2", "?3", "?4", "?8", "(" ++ historyBytesSql("session.session_ref", "?2", "coalesce(sum(c.byte_length),0)") ++ "-?6+?7)", null, null) ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
@@ -1047,7 +1008,6 @@ const bind_admissions = rsql.Write(.{
 const entry_columns = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind," ++
     "source_revision,source_operation_id,content_id,recorded_at) ";
 
-/// An earlier input of the same Turn's selection: same Session, bound to Turn ?2, from admission ?4 up to `ahead`.
 fn selectedBefore(comptime ahead: []const u8) rules.Expr {
     return rules.of("prior.session_ref={ahead}.session_ref AND prior.turn_id=?2 AND prior.admission_id>=?4 AND prior.admission_id<{ahead}.admission_id", .{ .ahead = ahead });
 }
@@ -1070,7 +1030,6 @@ const project_skills = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
 
-/// The Session's pending AGENTS.md captures, ahead of the admission's Messages so the model reads them first.
 const project_agents_md = agents_md_domain.project(lastOrdinalSql("@session(?1)"));
 
 const project_instructions = rsql.Write(.{
@@ -1114,8 +1073,6 @@ const insert_operation = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// What opening an imported Operation in one Session reads: the Session's settings, its queued
-/// input, its open Turn, and its unresolved Operation (an opening a crash cut off before settlement).
 pub const imported_opening = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
         "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
@@ -1125,13 +1082,9 @@ pub const imported_opening = rsql.Read(.{
         "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
         "(SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
         "(SELECT count(*) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
-        // The newest admission of any standing, which is what a head pins its own Turn to when it binds no input of
-        // its own: the admission an earlier Turn already took is then the only one it can name.
         "(SELECT max(m.admission_id) FROM admission m @index(admission_session_id) WHERE m.session_ref=s.session_ref) AS last_admission," ++
         "(SELECT count(*) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
-        // The live selectors' rule: queued input continues a Turn whose current Operation `continues_with_input_sql`
-        // (`open_turn_selection`); with none queued, only a tool continuation does (`tool_continuation_selection`).
         "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
         "THEN (CASE WHEN " ++ continues_with_input_sql ++ " THEN 1 ELSE 0 END) " ++
         "WHEN active.continuation_operation_id=active.operation_id THEN 1 ELSE 0 END " ++
@@ -1155,15 +1108,12 @@ pub const imported_opening = rsql.Read(.{
         first_queued: ?rsql.Positive,
         last_queued: ?rsql.Positive,
         queued: u64,
-        /// The Session's newest admission, queued or already bound; null before it has taken any.
         last_admission: ?rsql.Positive,
         skills: u64,
         open_turn: ?rsql.Positive,
         open_first: ?rsql.Positive,
         open_cutoff: ?rsql.Positive,
-        /// Whether the open Turn may take another Operation now.
         open_continues: bool,
-        /// Whether `tool_set_id` names a saved set of imported records only.
         imported_tools: bool,
         unresolved: ?rsql.Positive,
         unresolved_turn: ?rsql.Positive,
@@ -1172,34 +1122,17 @@ pub const imported_opening = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// What one imported item opens: an assistant item's Operation, which answers the Session's queued
-/// input, or a head's compaction, which answers none of it.
 pub const ImportedPurpose = union(enum) { assistant, head: Head };
 
-/// One head's compaction, as `import_open.headCompaction` reads it: the queued input the source's
-/// summary replaced, which the head places below its own position so `floor` covers it, and that
-/// floor itself, the position below the first row the head keeps (null keeps the whole history).
 pub const Head = struct {
-    /// Queued Messages the summary replaced, oldest first, up to `cutoff`.
     covered: u64 = 0,
-    /// The newest covered admission; null when the head covers no queued input.
     cutoff: ?u64 = null,
-    /// The context captures of the covered Messages, which are placed with them.
     skills: u64 = 0,
     floor: ?u64,
 };
 
-/// The Turn window one imported item's Operation opens over: the input it binds, and the Turn's
-/// own first admission and cutoff.
 const ImportedWindow = struct { first: u64, cutoff: u64, bound: u64 };
 
-/// Open an imported item's Operation under `tool_set_id`, the imported records named after its
-/// calls. An assistant item's takes the Session's queued input into the open Turn or into a new
-/// one; a head's compaction takes only the input its summary replaced, which is what a native
-/// compaction leaves below its floor, and joins the open Turn or opens one pinned to the input it
-/// takes, or to the import's newest admission when it takes none.
-/// Null when the Session has nothing for the item to open over: for an assistant item no queued
-/// input and no open Turn that may continue, for a head no admission at all to pin its Turn.
 pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64, import_ordinal: u64, purpose: ImportedPurpose) !?Opened {
     if (facts.open_turn != null and !facts.open_continues) return null;
     const window: ImportedWindow = switch (purpose) {
@@ -1208,9 +1141,6 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .cutoff = if (facts.last_queued) |last| last.get() else (facts.open_cutoff orelse return error.CorruptStore).get(),
             .bound = facts.queued,
         },
-        // The covered input opens the head's window, as queued input opens an assistant item's;
-        // with none covered the head answers nothing, so it takes the open Turn's own window, or
-        // the newest admission, which is all a Turn needs to be pinned to.
         .head => |head| if (head.cutoff) |cutoff| .{
             .first = (facts.first_queued orelse return error.CorruptStore).get(),
             .cutoff = cutoff,
@@ -1233,10 +1163,6 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
         .first_admission = window.first,
         .cutoff = window.cutoff,
         .bound = window.bound,
-        // An import never retries, so everything it binds becomes conversation entries. A
-        // compaction projects no pending input but the Messages its summary replaced, so a head
-        // leaves the Session's AGENTS.md captures and instructions revisions, and every Message it
-        // keeps, for the item after it.
         .project = true,
         .skills = switch (purpose) {
             .assistant => facts.skills,
@@ -1265,16 +1191,12 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
     });
 }
 
-/// One Operation's opening: the Turn it opens or continues, the queued input it binds and projects, and the Operation row.
 pub const Opening = struct {
     session: rsql.SessionHead,
-    /// The open Turn this Operation continues; null opens a new Turn.
     turn: ?u64,
     first_admission: u64,
     cutoff: u64,
-    /// Queued admissions up to `cutoff` that the Turn takes; 0 binds none.
     bound: u64,
-    /// Whether the bound admissions and their skills become conversation entries (a retry's already are).
     project: bool,
     skills: u64,
     agents_md: u64,
@@ -1282,7 +1204,6 @@ pub const Opening = struct {
     operation: OperationValues,
 };
 
-/// The Operation row's own values, beside the identities `queueOpen` takes.
 pub const OperationValues = struct {
     revision: u64,
     compaction: bool,
@@ -1296,14 +1217,11 @@ pub const OperationValues = struct {
     shipped_context_window: u64,
     tool_set_id: u64,
     shipped_output_limit: u32,
-    /// The import item that opened this Operation; null for every live admission.
     import_ordinal: ?u64,
 };
 
 pub const Opened = struct { binding: AttemptBinding, position: u64 };
 
-/// Queue the writes that open one Operation, in the order its Session's positions are taken: AGENTS.md captures,
-/// the bound Messages and their skills, pending instructions, then the Operation itself at its first attempt.
 pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     const session = opening.session;
     const turn_id = opening.turn orelse try r.identity(.turn_id);
@@ -1364,7 +1282,6 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
 
-/// Every Session's oldest selection for `kind`, with its Session's facts: the admission path while the ready set is not trusted.
 fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_selection.Result, row: *SelectedRow, facts_found: *store_access.Found) void {
     switch (kind) {
         .message => {
@@ -1382,20 +1299,15 @@ fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_se
     }
 }
 
-/// Every open Turn checked in SQL, when a survey rebuilds the ready set instead of reading the Sessions written since:
-/// no continuation marker disagrees, and the tool calls of each Turn waiting on them are whole. The ready set checks
-/// each Session it reads with `readiness_rule.consistent` over its own facts instead.
 const WholeCheck = struct {
     disagrees: ?Disagrees = null,
     blocked: reads_domain.First(blocked_operation.Row) = .{},
 
-    /// `check` must stay put until the reads run.
     fn queue(check: *WholeCheck, reader: anytype) void {
         reader.read(disagreeing_continuation, .{}, &check.disagrees);
         reader.readEach(blocked_operation, .{}, 1, &check.blocked);
     }
 
-    /// Runs after the queued reads; a Turn waiting on tool calls has them validated in a round of their own.
     fn settle(check: *const WholeCheck, reader: anytype) !void {
         if (check.disagrees != null) return error.CorruptStore;
         if (check.blocked.row == null) return;
@@ -1433,7 +1345,6 @@ pub const AdmitModel = struct {
         faults: Faults,
         start: ?Starting,
         scratch: *Scratch,
-        /// The Session the ready set picked; null reads every Session's.
         picked: ?*const change_ring.Id = null,
     };
     pub const Result = ?AttemptAdmission;
@@ -1466,7 +1377,6 @@ pub const AdmitModel = struct {
     offer: u64 = 0,
     binding: AttemptBinding = undefined,
     opened: bool = false,
-    /// The selection found nothing: a picked Session's readiness was stale.
     missed: bool = false,
 
     const Admitting = struct {
@@ -1533,7 +1443,6 @@ pub const AdmitModel = struct {
     fn decide(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
         const selection = if (t.found) |*value| value else {
             t.missed = true;
-            // A picked Session's miss is the set's stale entry, not an empty Store: the next pick may use what is prepared.
             if (t.input.picked != null) return .{ .done = null };
             t.input.preparation.deinit();
             return .{ .done = null };
@@ -1725,32 +1634,24 @@ pub const DispatchWork = struct {
     pub const unknown: DispatchWork = .{ .core = true, .mcp = true, .bash = true, .message = true, .tool_continuation = true, .retry = true, .retry_waiting = true };
 };
 
-/// What the ready set answers for a survey: whether a message is admissible (among those an open Turn takes while
-/// Turns are paused), whether a continuation is ready, whether an open Turn waits to retry its Operation, and
-/// whether one such retry is scheduled.
 pub const Kept = struct {
     message: bool,
     continuation: bool,
     retry: bool,
     retry_waiting: bool,
-    /// The lane whose call is oldest among the lanes open now: a declined approval or a call whose arguments are
-    /// gone is the core lane's.
     core_call: bool,
     mcp: bool,
     bash: bool,
 
-    /// While the set is not trusted: admission then reads the Store.
     pub const unknown: Kept = .{ .message = true, .continuation = true, .retry = true, .retry_waiting = true, .core_call = true, .mcp = true, .bash = true };
 };
 
 pub const DispatchSurvey = struct {
     actions: action_domain.WorkProbe = .{},
-    /// Read only when the survey rebuilds the ready set.
     whole: ?WholeCheck = null,
 
     pub const named = .{.{ blocked_operation, error.CallReadFailed }};
 
-    /// `whole` when the ready set rebuilds from every Session with work, which no fact it reads checks.
     pub fn queue(survey: *DispatchSurvey, reader: anytype, whole: bool) void {
         survey.actions.queue(reader);
         if (!whole) return;
@@ -1758,18 +1659,15 @@ pub const DispatchSurvey = struct {
         survey.whole.?.queue(reader);
     }
 
-    /// Runs the queued reads.
     pub fn run(reader: anytype) !void {
         try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
     }
 
-    /// The work the survey found once its reads ran, after checking every open Turn when it rebuilt the set.
     pub fn conclude(survey: *const DispatchSurvey, reader: anytype, kept: Kept) !DispatchWork {
         if (survey.whole) |*check| try check.settle(reader);
         return survey.work(kept);
     }
 
-    /// `kept` is what the ready set answers; the survey reads none of it itself.
     pub fn work(survey: *const DispatchSurvey, kept: Kept) DispatchWork {
         return .{
             .core = survey.actions.linked() or kept.core_call,
@@ -1918,27 +1816,21 @@ const blocked_operation = rsql.Read(.{
 const blocked_tool_calls = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blocked_operations_sql, struct {}, false);
 
-/// Test builds: the scoped tool-call read the dispatch survey ran for each Session a commit wrote; see
-/// `disagreeing_continuation_in`.
 const blocked_tool_calls_in = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blockedOperationsSql("active.session_ref=?1 AND "), struct { session: []const u8 }, false);
 
-/// The statements a survey that rebuilds the ready set checks every open Turn with.
 pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls };
 
-/// Test builds: one Session's open Turn checked by the scoped statements, for `readiness_rule.consistent` to agree with.
 pub const ScopedIdleCheck = if (@import("builtin").is_test) struct {
     disagrees: reads_domain.First(Disagrees) = .{},
     outcomes: reads_domain.ToolOutcomeCheck = .{},
 
-    /// `check` and `session` must stay put until the reads run.
     pub fn queue(check: *ScopedIdleCheck, reader: anytype, session: *const change_ring.Id) void {
         check.* = .{};
         reader.readEach(disagreeing_continuation_in, .{ .session = session }, 1, &check.disagrees);
         reader.readEach(blocked_tool_calls_in, .{ .session = session }, std.math.maxInt(u64), &check.outcomes);
     }
 
-    /// Whether the statements find the Session's open Turn, if any, consistent.
     pub fn consistent(check: *const ScopedIdleCheck) bool {
         var outcomes = check.outcomes;
         outcomes.finish() catch return false;

@@ -1,7 +1,3 @@
-//! The chat's info panel: whether it is open, how its save is going, and the status page it reads
-//! from. Pure: no allocator, no I/O. The shell reports opens, closes, saves, sends and reads, and
-//! runs the reads this owes.
-
 const std = @import("std");
 const chat_status = @import("chat_status.zig");
 const info_save = @import("chat_info_save.zig");
@@ -14,16 +10,11 @@ pub const Panel = struct {
     pub const Event = union(enum) {
         open,
         close,
-        /// A save went a step. An edit that now waits for the page, or a receipt seen for one,
-        /// owes a status read.
         save: info_save.Event,
-        /// Chat info or a footer choice asks for the page.
         ask,
-        /// A read that was owed the page answered, which also refreshes a save waiting for it.
         served,
         command_started,
         message_sent,
-        /// A read stored a page into the one `status.taking` names.
         stored,
     };
 
@@ -59,32 +50,26 @@ pub const Panel = struct {
         };
     }
 
-    /// Whether the panel is up: it covers the chat, takes its keys and keeps the conversation where it is.
     pub fn shown(self: *const Panel) bool {
         return self.open;
     }
 
-    /// What the next read takes from the status page.
     pub fn statusRead(self: *Panel) chat_status.Status.Read {
         return self.status.read();
     }
 
-    /// The status page on show, if a read has stored one.
     pub fn statusPage(self: *const Panel) ?*const @import("status_page.zig").Session {
         return self.status.page();
     }
 
-    /// How the panel's save is going, for info_save's questions.
     pub fn saveEffect(self: *const Panel) info_save.Effect {
         return self.save;
     }
 
-    /// Whether chat info covers the chat: the panel, or a footer choice shown on its own.
     pub fn covers(self: *const Panel, choice_shown: bool) bool {
         return self.open or choice_shown;
     }
 
-    /// Whether a read should watch the page for changes: something on screen or a save shows it.
     pub fn watched(self: *const Panel, footer_choice: bool) bool {
         return self.open or footer_choice or info_save.awaitingCurrent(self.save);
     }

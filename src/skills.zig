@@ -948,7 +948,6 @@ test "skills discovery reads no sibling resources and runs no script" {
     try tmp.dir.createDirPath(io, ".agents/skills/demo/scripts");
     try tmp.dir.symLink(io, "run.sh", ".agents/skills/demo/scripts/run.sh", .{});
     try tmp.dir.symLink(io, "helper.md", ".agents/skills/demo/helper.md", .{});
-    // An executable script that leaves a marker beside itself when run.
     try tmp.dir.writeFile(io, .{
         .sub_path = ".agents/skills/demo/scripts/mark.sh",
         .data = "#!/bin/sh\n: > \"$(dirname \"$0\")/ran\"\n",

@@ -9,16 +9,11 @@ pub const scan_interval_ns = reading.scan_interval_ns;
 
 pub const Prefetch = enum { allow_margin, defer_margin };
 
-/// Who paces the open chat's scans: itself, host_link, or a read host_link owes it now.
 pub const Pacing = enum { own, linked, owed };
 
-/// New rows a scan added below the view while the reader was not following the end. The count
-/// shows beside the feed until the reader follows the end again or jumps there.
 pub const Unseen = struct {
     count: usize = 0,
 
-    /// `scanned`: a scan added `rows` new rows. `viewed`: the view moved or drew. `jumped`: the
-    /// reader jumped to the end, or an opening read reset the feed.
     pub const Event = union(enum) { scanned: struct { rows: usize, following: bool }, viewed: struct { following: bool }, jumped };
 
     pub fn update(self: *Unseen, event: Event) void {
@@ -87,9 +82,7 @@ pub fn Policy(comptime Cursor: type) type {
             scan: Cycle = .{},
             window_provisional: ?Cursor = null,
             window_continuing: bool = false,
-            /// The window's last row holds a piece of a long item with more pieces after it.
             high_continues: bool = false,
-            /// The window's first row holds a later piece of a long item.
             low_continued: bool = false,
             selection_held: bool = false,
             action_named: bool = false,
@@ -168,7 +161,6 @@ pub fn Policy(comptime Cursor: type) type {
             novelty_after: ?Cursor = null,
             replace_from: ?Cursor = null,
             continuing: bool = false,
-            /// Reads the next piece of the long item at `from` from the reader's pieces, not a Host page.
             piece: bool = false,
         };
 
@@ -188,17 +180,13 @@ pub fn Policy(comptime Cursor: type) type {
             }
         };
 
-        /// Where the chat's scans stand and when the next one is due.
         pub const Pace = struct {
             cycle: Cycle = .{},
             next_ns: i96 = 0,
 
             pub const Event = union(enum) {
-                /// Scan at the next chance.
                 poll_now,
-                /// Scan no more until something asks: the chat has nothing to read.
                 hold,
-                /// A scan landed at this cursor; the next waits its interval unless a status is owed.
                 landed: struct { asked: Page, position: u64, ordinal: ?u64, end: ?u64, now_ns: i96, status_owed: bool },
             };
 
@@ -214,10 +202,6 @@ pub fn Policy(comptime Cursor: type) type {
                 }
             }
 
-            /// When the next scan is due. An unfinished catch-up sweep goes on the chat's own pace.
-            /// Otherwise a read host_link owes is due at once, and while host_link reads this chat it
-            /// paces the polls, so only a scan asked for now goes on the chat's own; when no Overview
-            /// links the chat, or the link cannot read, the chat polls on its own schedule.
             pub fn due(self: Pace, pacing: Pacing) i96 {
                 if (self.cycle.catchup != null) return self.next_ns;
                 return switch (pacing) {
@@ -227,17 +211,14 @@ pub fn Policy(comptime Cursor: type) type {
                 };
             }
 
-            /// The scan cycle the feed policy plans the next scan from.
             pub fn scanCycle(self: Pace) Cycle {
                 return self.cycle;
             }
 
-            /// Whether a catch-up sweep the last scan left unfinished still runs.
             pub fn sweeping(self: Pace) bool {
                 return self.cycle.catchup != null;
             }
 
-            /// The cursor the next scan reads from: the last landed row, and a sweep's frozen end.
             pub fn at(self: Pace) struct { position: u64, ordinal: ?u64, end: ?u64 } {
                 const cursor = self.cycle.cursor;
                 return .{
@@ -297,20 +278,15 @@ pub fn Policy(comptime Cursor: type) type {
             return .{ .rows = if (forwardAttaches(scan_start, replace_from, window_high, window_provisional)) .append else .{ .count_only = rows } };
         }
 
-        /// The window a landed page meets: its edges and first provisional row when the page lands.
         pub const Window = struct { low: ?Cursor, high: ?Cursor, provisional: ?Cursor, high_continues: bool = false };
 
-        /// How a landed page goes into the window, decided before any row is inserted.
         pub const Stage = struct {
-            /// What the window drops before the rows go in; a reveal also decides row order and settle.
             start: union(enum) { append, opening, replace_from: Cursor, reveal: Reveal },
             backward: bool,
 
             pub const Reveal = struct {
                 key: Cursor,
-                /// The revealed row's index in the page, inserted first so the rows around it grow outward.
                 target: usize,
-                /// The page began at the start of the feed.
                 first_page: bool,
             };
 
@@ -318,7 +294,6 @@ pub fn Policy(comptime Cursor: type) type {
                 return if (self.start == .reveal) self.start.reveal.key else null;
             }
 
-            /// The page row to insert at `step`, and whether it goes above the rows already in.
             pub fn row(self: Stage, step: usize, len: usize) struct { index: usize, prepend: bool } {
                 if (self.start == .reveal) {
                     const target = self.start.reveal.target;
@@ -331,18 +306,14 @@ pub fn Policy(comptime Cursor: type) type {
         };
 
         pub const Landing = union(enum) {
-            /// The window moved past the page's edge, so the page is stale.
             stale,
-            /// A scan that no longer attaches: only its new rows are counted.
             count_only,
             stage: Stage,
         };
 
-        /// Decides how a landed page meets the window. `rows` are the page's rows in page order, each with a `key`.
         pub fn land(read: Read, page: Page, reveal: ?Cursor, window: Window, rows: anytype) error{ActivityTargetMissing}!Landing {
             const edge = if (read == .fill_above) window.low else window.high;
             if (reveal == null and !applies(read, page.started_from, page.replace_from, edge, window.provisional)) return .stale;
-            // New rows never attach below a long item whose later pieces are still to load.
             if (read == .scan and (window.high_continues or applyScan(window.high, page.started_from, page.replace_from, window.provisional, 0).rows == .count_only)) return .count_only;
             const backward = page.direction == .backward;
             if (reveal) |key| {
@@ -360,13 +331,10 @@ pub fn Policy(comptime Cursor: type) type {
 
 pub const Jump = enum { follow, keep_frame };
 
-/// Whether a chat owes an opening read, which replaces the feed with its newest page. The chat
-/// changes it only through these two functions.
 pub const Opening = struct {
     owed: bool = true,
 
     pub const Event = union(enum) {
-        /// A new chat with no session yet has nothing to open.
         draft,
         accepted_message,
         created,
@@ -381,7 +349,6 @@ pub const Opening = struct {
         };
     }
 
-    /// At the end the feed follows new rows; elsewhere it keeps its frame until an opening read replaces it.
     pub fn jumpToEnd(self: *Opening, at_end: bool) Jump {
         self.owed = self.owed or !at_end;
         return if (at_end) .follow else .keep_frame;
@@ -391,7 +358,6 @@ pub const Opening = struct {
         return self.owed;
     }
 
-    /// The feed read a page takes: the owed opening read on an activity page, otherwise a scan.
     pub fn feedRead(self: *const Opening, activity_page: bool) Read {
         return if (self.owed and activity_page) .opening else .scan;
     }
@@ -751,7 +717,7 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
     const Case = struct {
         events: []const P.Pace.Event,
         next_ns: i96,
-        due: [3]i96, // own, linked, owed
+        due: [3]i96,
         at: struct { position: u64, ordinal: ?u64, end: ?u64 } = .{ .position = 0, .ordinal = null, .end = null },
     };
     const landed = struct {
@@ -863,7 +829,6 @@ test "feed_reads lands a page: stale or counted pages stay out, and staging name
     opening_replacing.replace_from = .{ .position = 7 };
     const middle: Key = .{ .position = 20 };
 
-    // A fill whose edge moved is stale unless it reveals; a scan whose start moved only counts its rows, reveal or not.
     try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_below, forward, null, moved, &rows));
     try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_above, backward, null, moved, &rows));
     try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, null, moved, &rows));

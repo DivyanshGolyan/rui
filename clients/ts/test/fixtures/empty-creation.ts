@@ -2,8 +2,6 @@ import type { AgentSpec, HostSettings } from "../../src/index.ts";
 import { WIRE_VERSION } from "../../src/transport.ts";
 import { configureWitness } from "./configure-witness.ts";
 
-// The Python fixture supplies either real Store engine and compares this report
-// with creation through the CLI and the actual terminal frontend.
 await configureWitness<{
 	binary: string; settings: HostSettings; binding: AgentSpec & { workspace: string; model: string };
 }>(async (rui, { binding }) => {

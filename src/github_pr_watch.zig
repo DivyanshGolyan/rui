@@ -274,7 +274,6 @@ pub const Watch = struct {
     failures: u8 = 0,
     poll_hold_ms: u64 = 0,
 
-    // At most one sample per minute in production, with bounded pages per sample.
     const max_discussion_events = 512;
     const max_discussion_pending_bytes = 96 * 1024;
     const max_discussion_scopes = 192;
@@ -432,7 +431,6 @@ pub const Watch = struct {
         var buffer: []workflow_attempt.Attempt = &.{};
         defer self.allocator.free(buffer);
         if (sample_.coverage == .complete) accepted: {
-            // Unavailable optional storage must not discard staged REST or discussion events.
             const needed = self.staged_len + bound + 1;
             if (needed > self.staged.len) self.staged = self.allocator.realloc(self.staged, needed) catch break :accepted;
             buffer = self.allocator.alloc(workflow_attempt.Attempt, bound) catch break :accepted;
@@ -443,7 +441,6 @@ pub const Watch = struct {
                 break :blk allocated;
             };
             if (same_head and self.workflow_coverage == .partial and !tracker.hasHead(change.head)) tracker.seedHead(change.head);
-            // The tracker rejects contradictory or over-capacity observations atomically.
             changes = tracker.observe(change.head, sample_.coverage, sample_.current, sample_.exact, buffer) catch break :accepted;
             coverage = if (sample_.attribution_incomplete) .partial else .complete;
         }
@@ -462,20 +459,17 @@ pub const Watch = struct {
             return;
         }
         self.reserveDiscussion() catch {
-            // Keep staged REST events; missing discussion storage cannot establish coverage.
             if (self.discussion_state) |*state| state.omit(&.{});
             return;
         };
         const state = &self.discussion_state.?;
         if (samples[0].scope == .decision) state.bind(samples[0].scope.decision) catch {
-            // Without an owned root identity, this poll cannot compare against the previous PR view.
             state.omit(&.{});
             return;
         };
         var used: usize = 0;
         for (samples) |discussion_sample| {
             const staged = state.observe(discussion_sample, self.discussion_events[used..], &self.discussion_ids) catch {
-                // The entire scope is degraded. Its previous baseline and pending events survive.
                 state.disarm(discussion_sample.scope);
                 continue;
             };
@@ -744,7 +738,6 @@ pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const
     return out.buffered();
 }
 
-// Explicit projections keep the internal row and private edit inputs off the wire.
 fn writeDiscussion(out: *std.Io.Writer, event: *const discussion_compare.Event) std.Io.Writer.Error!void {
     try out.print(",\"change\":\"{s}\",\"subject\":\"{s}\",\"details\":", .{ @tagName(event.change), @tagName(event.subject) });
     switch (event.subject) {
@@ -785,7 +778,6 @@ comptime {
     std.debug.assert(@sizeOf(Watch) <= 1024);
     std.debug.assert(@sizeOf(discussion_compare.Event) <= 1024);
     std.debug.assert(@sizeOf(discussion_compare.Record) <= 1024);
-    // Inline deletion has the largest projection, with four printable IDs.
     std.debug.assert(4 * 2 * discussion.max_node_id_bytes + 512 <= max_resolution_bytes);
 }
 
@@ -1327,7 +1319,6 @@ test "PRW-3 inline deletion retains exact owned references until acknowledgement
     try std.testing.expect(state.step(observed) == .wait_ms);
     readings[1].records = &.{};
     const decision = state.step(observed);
-    // At this point both the old baseline and the observation bytes are retired.
     @memset(raw, 'x');
     allocator.free(raw);
     const removed = try expectReport(decision);
