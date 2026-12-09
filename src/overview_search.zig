@@ -173,12 +173,12 @@ pub const Search = struct {
                 if (!self.opened) return effect;
                 switch (key) {
                     .previous, .next => {
+                        // Moving only moves the highlight; Enter or a click opens the chat at the hit.
                         if (self.count != 0) {
                             const index = self.selected orelse 0;
                             self.selected = if (key == .previous) (if (index == 0) self.count - 1 else index - 1) else (index + 1) % self.count;
-                            self.target = self.rows[self.selected.?].target;
                             if (self.selected.? + 4 >= self.count) self.phase = self.more();
-                        } else self.target = null;
+                        }
                         effect.follow = true;
                     },
                     .enter => {
@@ -368,6 +368,71 @@ pub fn oneLine(text: []u8) bool {
     return changed;
 }
 
+/// A press as search's routing reads it; src/tui_keys.zig says which keys are which.
+pub const Press = enum {
+    /// A paste's start or end.
+    paste_edge,
+    /// Closes search.
+    close,
+    /// Steps through the results from wherever the keyboard is.
+    step,
+    /// The app's own keys that leave the overview or refocus search.
+    app,
+    /// Moves focus; the query is one line, so a newline does too.
+    focus,
+    /// Typing.
+    text,
+    /// Any other key.
+    key,
+    /// Not a key or a paste edge.
+    other,
+};
+
+/// A press on the overview: whether search is open on the main layer, whether search holds the keyboard (the
+/// press came from the list, or no chat is open), and whether it is part of a paste.
+pub const Arrival = struct { open: bool, owns: bool, press: Press, pasted: bool };
+
+pub const Route = union(enum) {
+    /// The overview's own keys take it.
+    app,
+    /// Search takes it first; what happens when search leaves it.
+    search: enum { swallow, app },
+};
+
+/// Where a press on the overview goes. Search replaces the roster, so a key it leaves cannot act on a hidden
+/// selection: only the app's own keys, typed, pass on.
+pub fn route(arrival: Arrival) Route {
+    if (!arrival.open) return .app;
+    switch (arrival.press) {
+        .other => return .app,
+        .paste_edge => return if (arrival.owns) .{ .search = .swallow } else .app,
+        .close, .step => {},
+        .app, .focus, .text, .key => if (!arrival.owns) return .app,
+    }
+    return .{ .search = if (arrival.press == .app and !arrival.pasted) .app else .swallow };
+}
+
+pub const Take = enum {
+    close,
+    /// Search leaves it, so focus can move.
+    decline,
+    /// The editor takes it.
+    edit,
+    /// The editor takes it, and search leaves it when the editor does nothing with it.
+    edit_key,
+};
+
+/// What search does with a press routed to it. A pasted press is always text for the editor.
+pub fn take(press: Press, pasted: bool) Take {
+    if (pasted) return .edit;
+    return switch (press) {
+        .close => .close,
+        .focus => .decline,
+        .step, .app, .key => .edit_key,
+        .paste_edge, .text, .other => .edit,
+    };
+}
+
 fn typedAll(comptime text: []const u8) Event {
     return .{ .typed = .{ .text = text, .cursor = text.len } };
 }
@@ -520,4 +585,64 @@ test "overview search rejects an obsolete drawn result rather than opening a new
     try std.testing.expect(search.step(.take_target).target == null);
     _ = search.step(.{ .choose = .{ .generation = second.generation, .target = row.target } });
     try std.testing.expectEqual(row.target, search.step(.take_target).target.?);
+}
+
+test "overview search arrows only move the highlight; Enter or a click names the hit to open" {
+    var rows: [3]Row = undefined;
+    for (&rows, 0..) |*row, index| {
+        row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(index), 0, 0 }, .lower), .position = index + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
+    }
+    const Open = enum { none, enter, click };
+    for ([_]Action{ .previous, .next }) |direction| for (1..5) |moves| for (std.enums.values(Open)) |open| {
+        var search: Search = .{};
+        _ = search.step(.{ .open = false });
+        _ = search.step(typedAll("match"));
+        const work = search.step(.take_work).work.?;
+        _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &rows, .next = null, .catching_up = false } } });
+        for (0..moves) |_| _ = search.step(.{ .key = direction });
+        try std.testing.expect(search.step(.take_target).target == null);
+        const at = search.presentation().?.selected.?;
+        switch (open) {
+            .none => try std.testing.expect(search.step(.take_target).target == null),
+            .enter => {
+                _ = search.step(.{ .key = .enter });
+                try std.testing.expectEqual(rows[at].target, search.step(.take_target).target.?);
+            },
+            .click => {
+                _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[0].target } });
+                try std.testing.expectEqual(rows[0].target, search.step(.take_target).target.?);
+            },
+        }
+    };
+}
+
+test "while search is open it takes the list's keys, and leaves only the app's own keys and focus moves to the app" {
+    const Case = struct { arrival: Arrival, route: Route, take: Take };
+    for ([_]Case{
+        // Closed, every press is the app's.
+        .{ .arrival = .{ .open = false, .owns = true, .press = .key, .pasted = false }, .route = .app, .take = .edit_key },
+        .{ .arrival = .{ .open = false, .owns = true, .press = .close, .pasted = false }, .route = .app, .take = .close },
+        // Open and holding the keyboard: search first, and a key it leaves is swallowed unless it is the app's.
+        .{ .arrival = .{ .open = true, .owns = true, .press = .key, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit_key },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .text, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .app, .pasted = false }, .route = .{ .search = .app }, .take = .edit_key },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .app, .pasted = true }, .route = .{ .search = .swallow }, .take = .edit },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .focus, .pasted = false }, .route = .{ .search = .swallow }, .take = .decline },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .focus, .pasted = true }, .route = .{ .search = .swallow }, .take = .edit },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .close, .pasted = false }, .route = .{ .search = .swallow }, .take = .close },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .close, .pasted = true }, .route = .{ .search = .swallow }, .take = .edit },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .paste_edge, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit },
+        .{ .arrival = .{ .open = true, .owns = true, .press = .other, .pasted = false }, .route = .app, .take = .edit },
+        // Open beside a chat that holds the keyboard: only closing and stepping reach search.
+        .{ .arrival = .{ .open = true, .owns = false, .press = .close, .pasted = false }, .route = .{ .search = .swallow }, .take = .close },
+        .{ .arrival = .{ .open = true, .owns = false, .press = .step, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit_key },
+        .{ .arrival = .{ .open = true, .owns = false, .press = .key, .pasted = false }, .route = .app, .take = .edit_key },
+        .{ .arrival = .{ .open = true, .owns = false, .press = .text, .pasted = false }, .route = .app, .take = .edit },
+        .{ .arrival = .{ .open = true, .owns = false, .press = .app, .pasted = false }, .route = .app, .take = .edit_key },
+        .{ .arrival = .{ .open = true, .owns = false, .press = .paste_edge, .pasted = false }, .route = .app, .take = .edit },
+    }) |case| {
+        errdefer std.debug.print("case {any}\n", .{case.arrival});
+        try std.testing.expectEqualDeep(case.route, route(case.arrival));
+        try std.testing.expectEqual(case.take, take(case.arrival.press, case.arrival.pasted));
+    }
 }

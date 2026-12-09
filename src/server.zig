@@ -874,14 +874,26 @@ fn handOffWorker(handoff: anytype, stopping: bool) bool {
 
 fn acceptLocked(listener: std.posix.fd_t) !std.posix.fd_t {
     const fd = std.c.accept(listener, null, null);
-    if (fd < 0) return switch (std.posix.errno(fd)) {
+    if (fd < 0) return acceptFailure(std.posix.errno(fd));
+    errdefer _ = std.c.close(fd);
+    try setNonblocking(fd);
+    return fd;
+}
+
+/// A refused accept leaves the listener serving: no waiting client, or no room for one now, which
+/// intake retries after a cooldown; any other error fails intake.
+fn acceptFailure(err: std.posix.E) error{ NoClient, AcceptCapacity, IntakeAcceptFailed } {
+    return switch (err) {
         .AGAIN, .INTR, .CONNABORTED => error.NoClient,
         .MFILE, .NFILE, .NOBUFS, .NOMEM => error.AcceptCapacity,
         else => error.IntakeAcceptFailed,
     };
-    errdefer _ = std.c.close(fd);
-    try setNonblocking(fd);
-    return fd;
+}
+
+test "an accept with no client is none, one out of descriptors or memory waits for capacity, and any other fails intake" {
+    inline for (.{ .AGAIN, .INTR, .CONNABORTED }) |err| try std.testing.expectEqual(error.NoClient, acceptFailure(err));
+    inline for (.{ .MFILE, .NFILE, .NOBUFS, .NOMEM }) |err| try std.testing.expectEqual(error.AcceptCapacity, acceptFailure(err));
+    inline for (.{ .BADF, .INVAL, .NOTSOCK }) |err| try std.testing.expectEqual(error.IntakeAcceptFailed, acceptFailure(err));
 }
 
 fn setNonblocking(fd: std.posix.fd_t) !void {
@@ -1877,13 +1889,10 @@ const LineDispatchWait = struct {
             return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
         }
         // The loop asked for its turn's sync without waiting; lines hear the commits once it lands or fails.
-        const store = self.intake.store;
-        // No deadline: the Host loop waits for the sync with none, and a slow disk only delays it.
-        while (store.settledGeneration() != store.commitGeneration() and !store.isFenced()) {
-            threaded.io().sleep(.fromMilliseconds(1), .awake) catch {};
-        }
-        // A failed sync wakes the loop, whose next turn fences dispatch.
-        if (store.isFenced()) return;
+        // Wait on the sync's own ticket: it answers only after the helper thread has woken the lines,
+        // where the settled generation moves before that wake is written.
+        // A failed sync fences the Store and wakes the loop, whose next turn fences dispatch.
+        self.intake.store.settle() catch return;
         // Observe the wire before dispatch could block or run another turn.
         self.service_result = passLines(self.intake, 0);
         _ = lifecycle.advance(.ending);

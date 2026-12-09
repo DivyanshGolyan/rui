@@ -106,6 +106,8 @@ fetched: connections_cache.Fetched = .{},
 drawn: connections_cache.Drawn = .{},
 connection_notice: ?[]const u8 = null,
 connection_editor: ?*ConnectionEditor = null,
+/// The open form's last Test answer; the form shows it until its next Test starts.
+check_words: [max_check_words]u8 = undefined,
 /// What the dialog asked of the Host and has not heard back.
 requests: settings_requests.Requests = .{},
 connection_toolbar: Panel = .{},
@@ -709,11 +711,13 @@ fn connectionDraftChecked(self: *Self, ticket: u64, result: anyerror!DraftCheckO
     if (self.requests.check != ticket) return false;
     self.requests.check = null;
     const form = self.connection_editor orelse return false;
-    form.checked(draftCheckWords(result));
+    form.checked(draftCheckWords(result, &self.check_words));
     return true;
 }
 
-fn draftCheckWords(result: anyerror!DraftCheckOutcome) ?[]const u8 {
+const max_check_words = 192 + @import("outcome_code.zig").max_report_bytes;
+
+fn draftCheckWords(result: anyerror!DraftCheckOutcome, out: *[max_check_words]u8) ?[]const u8 {
     const answer = result catch |err| return switch (err) {
         error.Cancelled => null,
         error.UnsupportedConnectionCheckScope, error.UnsupportedHostConfiguration => "Test needs a local Host with matching launch settings.",
@@ -723,20 +727,34 @@ fn draftCheckWords(result: anyerror!DraftCheckOutcome) ?[]const u8 {
         error.Timeout => "Connection test timed out. Try again.",
         else => "Could not test this connection. Try again.",
     };
-    return switch (answer) {
-        .invalid => "Review the connection settings and try again.",
-        .credential_unavailable => "Could not obtain a key from the selected source.",
-        .observed => |observed| switch (observed) {
-            .available => "Model list available.",
-            .empty => "No usable model IDs. Enter a model ID manually.",
-            .unlisted => "No model list to check. Enter a model ID manually.",
-            .failed => |cause| switch (cause) {
-                .none, .unreadable => "Could not read the model list. Enter a model ID manually.",
-                .no_answer => "No answer from the model list address.",
-                .unauthorized => "Model list request rejected (401 or 403).",
-                .not_found => "Model list address returned 404. Enter a model ID manually.",
-                .refused => "Provider refused the model list request.",
-            },
+    const observed = switch (answer) {
+        .invalid => return "Review the connection settings and try again.",
+        .credential_unavailable => return "Could not obtain a key from the selected source.",
+        .observed => |observed| observed,
+    };
+    const listing: []const u8 = switch (observed.listing) {
+        .available => "Model list available.",
+        .empty => "No usable model IDs. Enter a model ID manually.",
+        .unlisted => "No model list to check. Enter a model ID manually.",
+        .failed => |cause| switch (cause) {
+            .none, .unreadable => "Could not read the model list. Enter a model ID manually.",
+            .no_answer => "No answer from the model list address.",
+            .unauthorized => "Model list request rejected (401 or 403).",
+            .not_found => "Model list address returned 404. Enter a model ID manually.",
+            .refused => "Provider refused the model list request.",
+        },
+    };
+    var report: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
+    return switch (observed.request) {
+        .untried => listing,
+        .accepted => std.fmt.bufPrint(out, "{s} Test request accepted.", .{listing}) catch unreachable,
+        .no_answer => std.fmt.bufPrint(out, "{s} No answer to the test request.", .{listing}) catch unreachable,
+        .rejected => |rejected| rejected: {
+            const line = rejected.report.joined(&report);
+            break :rejected if (line.len == 0)
+                std.fmt.bufPrint(out, "{s} Provider refused the test request (HTTP {d}).", .{ listing, rejected.status }) catch unreachable
+            else
+                std.fmt.bufPrint(out, "{s} Provider refused the test request (HTTP {d}): {s}", .{ listing, rejected.status, line }) catch unreachable;
         },
     };
 }
@@ -2113,10 +2131,30 @@ test "Connections Settings actions use the drawn saved revision across a refresh
 
 test "Connection draft Test settlement preserves the current form ticket" {
     var page: Self = .{ .requests = .{ .check = 2 } };
-    page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .available } } });
+    page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .{ .listing = .available } } } });
     try std.testing.expectEqual(@as(?u64, 2), page.requests.check);
     page.updateConnections(.{ .checked = .{ .ticket = 2, .result = error.Cancelled } });
     try std.testing.expectEqual(@as(?u64, null), page.requests.check);
-    try std.testing.expectEqualStrings("No model list to check. Enter a model ID manually.", draftCheckWords(.{ .observed = .unlisted }).?);
-    try std.testing.expectEqualStrings("Model list request rejected (401 or 403).", draftCheckWords(.{ .observed = .{ .failed = .unauthorized } }).?);
+}
+
+test "Connection draft Test words name the listing, then what the provider said to the test request" {
+    var out: [max_check_words]u8 = undefined;
+    const refusal = @import("failure_report.zig").Report.ofMessage("`input[3]` did not match any supported type");
+    const cases = [_]struct { result: anyerror!DraftCheckOutcome, words: ?[]const u8 }{
+        .{ .result = error.Cancelled, .words = null },
+        .{ .result = .invalid, .words = "Review the connection settings and try again." },
+        .{ .result = .{ .observed = .{ .listing = .unlisted } }, .words = "No model list to check. Enter a model ID manually." },
+        .{ .result = .{ .observed = .{ .listing = .{ .failed = .unauthorized } } }, .words = "Model list request rejected (401 or 403)." },
+        .{ .result = .{ .observed = .{ .listing = .available, .request = .accepted } }, .words = "Model list available. Test request accepted." },
+        .{ .result = .{ .observed = .{ .listing = .{ .failed = .not_found }, .request = .no_answer } }, .words = "Model list address returned 404. Enter a model ID manually. No answer to the test request." },
+        .{ .result = .{ .observed = .{ .listing = .available, .request = .{ .rejected = .{ .status = 401, .report = .{} } } } }, .words = "Model list available. Provider refused the test request (HTTP 401)." },
+        .{
+            .result = .{ .observed = .{ .listing = .available, .request = .{ .rejected = .{ .status = 400, .report = refusal } } } },
+            .words = "Model list available. Provider refused the test request (HTTP 400): `input[3]` did not match any supported type",
+        },
+    };
+    for (cases) |case| {
+        const words = draftCheckWords(case.result, &out);
+        if (case.words) |expected| try std.testing.expectEqualStrings(expected, words.?) else try std.testing.expectEqual(@as(?[]const u8, null), words);
+    }
 }

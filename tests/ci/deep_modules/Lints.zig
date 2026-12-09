@@ -10,6 +10,7 @@ const ModuleCycle = @import("ModuleCycle.zig");
 const References = @import("References.zig");
 const Roles = @import("Roles.zig");
 const Shell = @import("Shell.zig");
+const ShellDecision = @import("ShellDecision.zig");
 const Shallow = @import("Shallow.zig");
 const Tangle = @import("Tangle.zig");
 const TestCode = @import("TestCode.zig");
@@ -28,6 +29,7 @@ pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items,
     try found.appendSlice(arena, try Shallow.check(arena, sources, items, refs, &graph, &wrappers, scope));
     try found.appendSlice(arena, try Shell.state(arena, sources, items, refs, roles, scope));
     try found.appendSlice(arena, try Shell.read(arena, sources, items, refs, roles, scope));
+    try found.appendSlice(arena, try ShellDecision.check(arena, sources, items, refs, scope));
     return sorted(arena, found.items);
 }
 

@@ -246,7 +246,7 @@ pub const Effects = struct {
         reset,
     };
     pub const Focus = enum { main, list, settings, sign_in };
-    pub const Delivery = struct { under: Layer.Covered, pasted: bool, wide: bool = false, list_origin: bool = true };
+    pub const Delivery = struct { under: Layer.Covered, pasted: bool, list_origin: bool = true };
     pub const Route = union(enum) {
         pass,
         sign_in,
@@ -297,6 +297,14 @@ pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
         else => true,
     });
     return if (chat_shown) .session else .overview;
+}
+
+/// The narrowest screen, in columns, that shows the list beside an open chat; a narrower one shows them in turn.
+pub const split_at = 100;
+
+/// Whether a screen this many columns wide shows the list beside an open chat.
+pub fn sideBySide(width: u16) bool {
+    return width >= split_at;
 }
 
 pub fn sidebarResizeAllowed(state: State, facts: Facts) bool {
@@ -440,7 +448,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         return .{};
     }
     if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and input.key.intent == .overview)
-        return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .wide = facts.wide, .list_origin = state.listFocused() or !facts.session_open } } };
+        return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .list_origin = state.listFocused() or !facts.session_open } } };
     if (input == .key and !state.pasting and !facts.frame.modal) {
         const move: ?Intent = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.intent == .next) null else if (input.key.intent) |intent| switch (intent) {
             .next, .previous => intent,
@@ -489,8 +497,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
     if (state.layer != .main or input == .mouse) return .{};
     const delivery: Effects.Delivery = .{ .under = .main, .pasted = state.pasting };
     if (facts.frame.modal and facts.session_open) return .{ .route = .{ .session = delivery } };
-    if (state.listFocused()) return .{ .route = .{ .overview = .{ .under = .main, .pasted = state.pasting, .wide = facts.wide } } };
-    return .{ .route = if (facts.session_open) .{ .session = delivery } else .{ .overview = .{ .under = .main, .pasted = state.pasting, .wide = facts.wide } } };
+    if (state.listFocused()) return .{ .route = .{ .overview = .{ .under = .main, .pasted = state.pasting } } };
+    return .{ .route = if (facts.session_open) .{ .session = delivery } else .{ .overview = .{ .under = .main, .pasted = state.pasting } } };
 }
 
 pub fn currentFocus(state: State) Target {
@@ -874,7 +882,7 @@ test "App input list activation routes unchanged to its semantic owner" {
         var state: State = .{ .area = .list };
         for ([_]bool{ false, true }) |enter| {
             const result = step(&state, .{ .session_open = wide, .wide = wide }, .{ .key = .{ .intent = null, .enter = enter } });
-            try std.testing.expectEqual(Effects.Route{ .overview = .{ .under = .main, .pasted = false, .wide = wide } }, result.route);
+            try std.testing.expectEqual(Effects.Route{ .overview = .{ .under = .main, .pasted = false } }, result.route);
             try std.testing.expect(state.listFocused());
         }
         const resumed = step(&state, .{ .session_open = true, .wide = wide }, .focus_chat);
@@ -1156,4 +1164,32 @@ test "app_input keys go to the chat side from its input or buttons, and the list
     frame.markModal(true);
     try std.testing.expectEqual(@as(usize, 1), frame.count());
     try std.testing.expect(frame.isModal());
+}
+
+test "Escape in Settings closes the Keys page, then a choice, then goes to a cancellable Upgrade, and only then closes Settings" {
+    const Open = struct { reference: bool, choice: bool, upgrade: bool, page: Effects.Page, route: Effects.Route, stays: bool };
+    const app = Effects.Route{ .overview = .{ .under = .settings, .pasted = false } };
+    for ([_]Open{
+        .{ .reference = true, .choice = true, .upgrade = true, .page = .close_reference, .route = .swallow, .stays = true },
+        .{ .reference = false, .choice = true, .upgrade = true, .page = .cancel_choice, .route = .swallow, .stays = true },
+        .{ .reference = false, .choice = false, .upgrade = true, .page = .keep, .route = app, .stays = true },
+        .{ .reference = false, .choice = false, .upgrade = false, .page = .reset, .route = .swallow, .stays = false },
+    }) |open| {
+        var state: State = .{ .layer = .settings };
+        const facts: Facts = .{ .settings = .{ .reference_open = open.reference, .choice_open = open.choice, .upgrade_takes_escape = open.upgrade } };
+        const effects = step(&state, facts, .{ .key = .{ .intent = .escape } });
+        try std.testing.expectEqual(open.page, effects.page);
+        try std.testing.expectEqualDeep(open.route, effects.route);
+        try std.testing.expectEqual(open.stays, state.layer.settingsOpen());
+    }
+}
+
+test "a screen shows the list beside an open chat from the split width up" {
+    for ([_]struct { width: u16, wide: bool }{
+        .{ .width = 0, .wide = false },
+        .{ .width = 46, .wide = false },
+        .{ .width = split_at - 1, .wide = false },
+        .{ .width = split_at, .wide = true },
+        .{ .width = 140, .wide = true },
+    }) |case| try std.testing.expectEqual(case.wide, sideBySide(case.width));
 }

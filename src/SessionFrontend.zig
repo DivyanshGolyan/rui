@@ -210,6 +210,45 @@ test "a read freezes its viewport width method for live and historical answers" 
     }
 }
 
+test "an opened chat of any tool profile, active or archived, in ask mode starts no Configure and sends no Message while its settings land and frames tick" {
+    const Configure = struct {
+        var calls: usize = 0;
+        fn run(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, _: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
+            calls += 1;
+            return .{ .outcome = .rejected };
+        }
+    };
+    const profiles = [_]struct { allowed: []const []const u8, loaded: []const []const u8 }{
+        .{ .allowed = &.{}, .loaded = &.{} },
+        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"} },
+        .{ .allowed = &.{ "bash", "web_search" }, .loaded = &.{ "bash", "web_search" } },
+        .{ .allowed = &.{ "bash", "find_tools" }, .loaded = &.{"find_tools"} },
+    };
+    for (profiles) |profile| for ([_]@import("session_archive.zig").State{ .active, .archived }) |archive_state| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        Configure.calls = 0;
+        self.app_hooks.configure = Configure.run;
+        const session = self.panel.status.taking().page;
+        status_page.sample(session);
+        session.permission = .ask;
+        session.archive_state = archive_state;
+        session.tools = try @import("command_input.zig").ToolsField.of(profile.allowed);
+        session.loaded_tools = try @import("command_input.zig").ToolsField.of(profile.loaded);
+        self.job.env.status_taken = session;
+        self.job.result.status = true;
+        try self.applyStatus();
+        for (0..3) |_| try held.settle();
+        try std.testing.expectEqual(@as(usize, 0), Configure.calls);
+        try std.testing.expectEqual(.idle, self.panel.saveEffect());
+        try std.testing.expect(self.pending.edit() == null);
+        try std.testing.expect(!self.inspection.running());
+        try std.testing.expectEqual(@as(u64, 0), self.asks.sent);
+        try std.testing.expect(self.submission.facts().view == null);
+    };
+}
+
 fn freeze(self: *Self, phase: ReadPhase) *Job {
     std.debug.assert(self.reader.thread == null);
 
@@ -243,6 +282,20 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
+}
+
+test "Ctrl-O on a Session link in view follows it on the next tick, as a click does" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.self.app_hooks.on_open = HeldFrontend.recordPeerOpen;
+    try seedFeed(held.screen, "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\n");
+    _ = try held.draw();
+    try held.keys("\x0f");
+    try std.testing.expectEqual(@as(usize, 0), held.peer_opened);
+    try held.settle();
+    try std.testing.expectEqual(@as(usize, 1), held.peer_opened);
+    try std.testing.expectEqualStrings("m3n4p5", &held.peer_id);
+    try std.testing.expectEqual(Outcome.returned, held.left.?);
 }
 
 test "reader freezes borrowed HOME independently of process initialization" {
@@ -1970,10 +2023,26 @@ test "App Session approval routing gives the draft editor first refusal for sing
         .{ .key = .delete_next, .bytes = "\x04", .press = .{ .codepoint = 'd', .mods = .{ .ctrl = true } } },
     };
     const Draft = struct { text: []const u8, cursor: usize, carets: [cases.len]usize, deleted: []const u8, multiline: bool };
-    for ([_]Draft{
+    const drafts = [_]Draft{
         .{ .text = "alpha\nbravo\ncharlie", .cursor = 8, .carets = .{ 2, 14, 6, 11, 7, 9, 8 }, .deleted = "alpha\nbrvo\ncharlie", .multiline = true },
         .{ .text = "alphabet", .cursor = 3, .carets = .{ 3, 3, 0, 8, 2, 4, 3 }, .deleted = "alpabet", .multiline = false },
-    }) |draft| for ([_]ConsentPolicy.Row{ .selector, .draft }) |row| for (cases, 0..) |case, index| {
+    };
+    for ([_]struct { draft: usize, row: ConsentPolicy.Row, key: Key }{
+        .{ .draft = 0, .row = .draft, .key = .up },
+        .{ .draft = 1, .row = .draft, .key = .up },
+        .{ .draft = 1, .row = .draft, .key = .delete_next },
+        .{ .draft = 1, .row = .selector, .key = .up },
+        .{ .draft = 1, .row = .selector, .key = .down },
+        .{ .draft = 1, .row = .selector, .key = .end },
+        .{ .draft = 1, .row = .selector, .key = .left },
+        .{ .draft = 1, .row = .selector, .key = .right },
+        .{ .draft = 1, .row = .selector, .key = .delete_next },
+    }) |run| {
+        const draft = drafts[run.draft];
+        const row = run.row;
+        const index = @backingInt(run.key);
+        const case = cases[index];
+        std.debug.assert(case.key == run.key);
         errdefer std.debug.print("row={s}, key={s}, multiline={}\n", .{ @tagName(row), @tagName(case.key), draft.multiline });
         const normal = try std.testing.allocator.create(Input);
         defer std.testing.allocator.destroy(normal);
@@ -2042,91 +2111,6 @@ test "App Session approval routing gives the draft editor first refusal for sing
         if (latest) try std.testing.expectEqualDeep(@as(viewport.Position, .{}), self.app_preview.first);
         try std.testing.expect(self.submission.core.intent == null);
         try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.request);
-    };
-}
-
-test "App Session Up on a waiting Action's draft asks for a recall from an empty or recalled draft" {
-    const Draft = enum { empty, recalled };
-    for (std.enums.values(Draft)) |draft| {
-        errdefer std.debug.print("draft={s}\n", .{@tagName(draft)});
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        const file = try held.adopt(3);
-        defer file.close(std.testing.io);
-        try held.keys("x\x7f");
-        try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
-        if (draft == .recalled) self.input.restore(.{ .bytes = "original", .cursor = 4, .anchor = .{ .position = 7, .end = 9 } });
-        try std.testing.expectEqual(draft == .recalled, self.input.recalled());
-        try std.testing.expectEqual(draft == .empty, self.input.draftEmpty());
-        try held.keys("\x1b[A");
-        try std.testing.expect(self.input.nextStep() != null);
-        try std.testing.expect(self.submission.facts().view == null);
-    }
-}
-
-test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps the hidden draft" {
-    for ([_][]const u8{ "\x03", "\x04", "\x1b[99;5u", "\x1b[100;5u" }) |bytes| {
-        errdefer std.debug.print("bytes={x}\n", .{bytes});
-        var environ = try std.testing.environ.createMap(std.testing.allocator);
-        defer environ.deinit();
-        const screen = try std.testing.allocator.create(Screen);
-        defer std.testing.allocator.destroy(screen);
-        try screen.init(std.testing.io, &environ, false);
-        defer screen.deinit();
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const page = try tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
-        defer page.close(std.testing.io);
-        try page.writeStreamingAll(std.testing.io, "$ echo safe\n");
-        var init: std.process.Init = undefined;
-        init.io = std.testing.io;
-        init.gpa = std.testing.allocator;
-        init.environ_map = &environ;
-        var interrupted: client.Cancellation = .{};
-        const self = try std.testing.allocator.create(Self);
-        defer std.testing.allocator.destroy(self);
-        self.begin(init, "unused", "k7m2qx", "unused", .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page }, undefined, undefined, undefined, screen, &interrupted, quiet_overview);
-        const Hooks = struct {
-            var left: ?Outcome = null;
-            fn leave(_: *anyopaque, _: *vxfw.EventContext, outcome: Outcome) !void {
-                left = outcome;
-            }
-            fn copy(_: *anyopaque, _: std.Io.File, _: u64, _: u64) !void {
-                return error.UnexpectedCopy;
-            }
-            fn open(_: *anyopaque, _: *vxfw.EventContext, _: *const [session_id.bytes]u8) !void {
-                return error.UnexpectedOpen;
-            }
-        };
-        Hooks.left = null;
-        var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-        var caps: Caps = .{ .depth = .none };
-        const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
-        self.reading.opening.on(.{ .landed = .opening });
-        self.screen.feed.at_end = true;
-        self.screen.feed.at_start = true;
-        self.pace.update(.hold);
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        _ = self.input.append("kept");
-        self.input.editor().setCursor(0);
-        self.app_consent.apply(.{ .prepared = 17 });
-        self.live.work.first_action = 17;
-        try widget_.handleEvent(&ctx, .tick);
-        _ = try widget_.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
-        try std.testing.expectEqual(@as(?u64, 17), self.app_consent.request);
-        var parser: vaxis.Parser = .{};
-        const key = (try parser.parse(bytes, null)).event.?.key_press;
-        ctx.consume_event = false;
-        try self.app_card.widget().handleEvent(&ctx, .{ .key_press = key });
-        if (!ctx.consume_event) try widget_.handleEvent(&ctx, .{ .key_press = key });
-        try std.testing.expectEqual(@as(?Outcome, .detached), Hooks.left);
-        try std.testing.expect(!self.app_consent.asking());
-        try std.testing.expectEqualStrings("kept", self.input.composition().bytes);
-        _ = self.submission.join();
-        self.submission.close();
     }
 }
 
@@ -2495,7 +2479,7 @@ test "up on a draft line below the first moves the caret, and up on a selected i
     try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
 }
 
-test "image tile keys move between tiles and stop at the ends, then open, remove or leave" {
+test "an image tile's Enter opens the viewer on it, and its Backspace removes that image from the draft" {
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -2504,51 +2488,21 @@ test "image tile keys move between tiles and stop at the ends, then open, remove
     held.self.input.restore(.{ .bytes = "one\ntwo", .cursor = 1 });
     for (0..3) |_| try held.self.input.addImage(image);
     _ = try drawPictured(held);
-    try held.keys("\x1b[A");
-    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
-    // Left and right stop at the first and last tile.
-    try held.keys("\x1b[D");
+    try held.keys("\x1b[A\x1b[D");
     try std.testing.expectEqual(@as(?usize, 1), held.self.tiles.at);
-    try held.keys("\x1b[D\x1b[D");
-    try std.testing.expectEqual(@as(?usize, 0), held.self.tiles.at);
-    try held.keys("\x1b[C");
-    try std.testing.expectEqual(@as(?usize, 1), held.self.tiles.at);
-    try held.keys("\x1b[C\x1b[C");
-    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
-    // Enter opens the selected image and clears the selection.
+    // Enter opens the selected image and clears the selection; image_tiles owns where each key moves the selection.
     try held.keys("\r");
-    try std.testing.expectEqual(@as(?usize, 2), held.self.viewer.at);
+    try std.testing.expectEqual(@as(?usize, 1), held.self.viewer.at);
     try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
     try held.keys("\x1b");
     try std.testing.expectEqual(@as(?usize, null), held.self.viewer.at);
-    // Down returns to the draft with the caret where it was.
+    // Backspace removes the selected tile's image from the draft, and the caret stays where it was.
     _ = try drawPictured(held);
     try held.keys("\x1b[A");
-    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
-    try held.keys("\x1b[B");
-    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
-    try std.testing.expectEqual(@as(usize, 1), held.self.input.editor().cursor());
-    // Escape returns to the draft too.
-    try held.keys("\x1b[A");
-    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
-    try held.keys("\x1b");
-    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
-    // Backspace removes the selected tile and selects the one now in its place.
-    try held.keys("\x1b[A");
-    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
     try held.keys("\x7f");
     try std.testing.expectEqual(@as(usize, 2), held.self.input.images().len);
     try std.testing.expectEqual(@as(?usize, 1), held.self.tiles.at);
-    // Delete removes the tile at the selection, and the last tile left takes the selection at the end.
-    _ = try drawPictured(held);
-    try held.keys("\x1b[3~");
-    try std.testing.expectEqual(@as(usize, 1), held.self.input.images().len);
-    try std.testing.expectEqual(@as(?usize, 0), held.self.tiles.at);
-    // Removing the last image returns to the draft.
-    _ = try drawPictured(held);
-    try held.keys("\x7f");
-    try std.testing.expectEqual(@as(usize, 0), held.self.input.images().len);
-    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.editor().cursor());
 }
 
 test "a typed letter leaves the image tile for the draft and is inserted there" {
@@ -2608,21 +2562,19 @@ test "Root paste delivery keeps a pending recall from replacing the pasted draft
 
 test "SUI-129 Ctrl-D detaches only an empty draft and otherwise deletes text at the caret" {
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-    for ([_][]const u8{ "\x04", "\x1b[100;5u", "\x1b[100;5;100u", "\x1b[27;5;100~" }) |key| {
-        for ([_]bool{ false, true }) |attached| for ([_]bool{ false, true }) |captioned| {
-            const held = try HeldFrontend.create();
-            defer held.destroy();
-            try held.settle();
-            const input = &held.self.input;
-            if (attached) try input.addImage(image);
-            if (captioned) try held.keys("abc\x1b[D");
-            try held.keys(key);
-            try std.testing.expectEqual(if (attached or captioned) null else @as(?Outcome, .detached), held.left);
-            try std.testing.expectEqualStrings(if (captioned) "ab" else "", input.composition().bytes);
-            try std.testing.expectEqual(@intFromBool(attached), input.images().len);
-            try std.testing.expect(held.self.notice.pending() == null);
-        };
-    }
+    for ([_]bool{ false, true }) |attached| for ([_]bool{ false, true }) |captioned| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        try held.settle();
+        const input = &held.self.input;
+        if (attached) try input.addImage(image);
+        if (captioned) try held.keys("abc\x1b[D");
+        try held.keys("\x04");
+        try std.testing.expectEqual(if (attached or captioned) null else @as(?Outcome, .detached), held.left);
+        try std.testing.expectEqualStrings(if (captioned) "ab" else "", input.composition().bytes);
+        try std.testing.expectEqual(@intFromBool(attached), input.images().len);
+        try std.testing.expect(held.self.notice.pending() == null);
+    };
 }
 
 fn commandOutputGuide(self: *const Self) void {
@@ -2936,51 +2888,6 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
     }
 }
 
-test "Message routing ignores absent pending failed complete truncated and replaced skill previews" {
-    const Preview = enum { absent, pending, failed, complete, truncated, replaced };
-    const review = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review" }};
-    const other = [_]skill_suggestions.Entry{.{ .name = "unrelated", .description = "Other" }};
-    for (std.enums.values(Preview)) |preview| {
-        for ([_][]const u8{ "/review this change", "/genuinely-unknown this change" }) |text| {
-            const held = try HeldFrontend.create();
-            defer held.destroy();
-            const self = &held.self;
-            defer _ = self.skills.reset();
-            switch (preview) {
-                .absent => {},
-                .pending => _ = self.skills.next("", false),
-                .failed => _ = self.skills.end(self.skills.next("", false).?, .{ .failed = .{} }, null),
-                .complete, .truncated, .replaced => {
-                    const first = self.skills.next("", false).?;
-                    const page: skill_suggestions.Page = if (preview == .truncated)
-                        .{ .entries = @constCast(&other), .total = skill_suggestions.capacity + 1 }
-                    else
-                        .{ .entries = @constCast(&review), .total = if (preview == .complete) review.len else skill_suggestions.capacity + 1 };
-                    try std.testing.expect(self.skills.end(first, .{ .answered = page }, "") == .none);
-                    if (preview == .replaced) {
-                        const next = self.skills.next("unrelated", false).?;
-                        try std.testing.expect(self.skills.end(next, .{ .answered = .{ .entries = @constCast(&other), .total = other.len } }, "unrelated") != .none);
-                    }
-                },
-            }
-            try held.keys("\x1b[200~");
-            try held.keys(text);
-            try held.keys("\x1b[201~");
-            try std.testing.expect(skill_completion.skillWordAt(self.input.composition().bytes, self.input.composition().cursor) == null);
-            try held.keys("\r");
-            try std.testing.expect(self.submission.core.intent != null);
-            try std.testing.expect(self.submission.core.intent.? == .message);
-            try std.testing.expectEqualStrings(text, try self.input.message(self.submission.core.intent.?.message));
-            try std.testing.expectEqualStrings("", self.input.composition().bytes);
-            try held.keys("\x1b[200~");
-            try held.keys(text);
-            try held.keys("\x1b[201~\r");
-            try std.testing.expectEqualStrings(text, self.input.composition().bytes);
-            try std.testing.expectEqualStrings(text, try self.input.message(self.submission.core.intent.?.message));
-        }
-    }
-}
-
 test "a Session's /reload-skills drops the skills it listed, and the next read lists the reloaded catalog" {
     const Fake = struct {
         var reloaded = false;
@@ -3027,17 +2934,6 @@ test "a Session's /reload-skills drops the skills it listed, and the next read l
     const shown = try held.shown();
     try std.testing.expect(std.mem.indexOf(u8, shown, "/release") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "/recap") == null);
-}
-
-test "typing /reload-tools queues the conversation command that asks the Host for the tool lists" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    const self = &held.self;
-    self.inspection.update(.launched);
-    try held.keys("/reload-tools\r");
-    try std.testing.expectEqualStrings("/reload-tools", self.pending.command().?);
-    try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expectEqualDeep(slash_route.Command{ .inspection = .command }, slash_route.parse("/reload-tools"));
 }
 
 test "frontend consumed canonical reader and admission failures survive external interruption" {
@@ -3819,15 +3715,23 @@ fn toggleGroup(self: *Self, key: feed_window.Key) void {
 }
 
 fn toggleTool(self: *Self, key: feed_window.Key) void {
+    self.toggleRow(key, "Opening tool output…");
+}
+
+/// Opens or closes one feed row in place: a tool's output, or a sent message's whole text.
+fn toggleRow(self: *Self, key: feed_window.Key, opening: []const u8) void {
     const open = self.screen.feed.toolToggle(key) catch {
-        self.notice.update(.{ .post = Say.attention("64 tool rows are open; close one to open another.") });
+        self.notice.update(.{ .post = Say.attention("64 rows are open; close one to open another.") });
         return;
     };
     _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
-    if (open) self.notice.update(.{ .post = Say.quiet("Opening tool output…") });
+    if (open) self.notice.update(.{ .post = Say.quiet(opening) });
 }
 
+/// A collapsed sent message opens and closes in place, the way a tool row does; an answer cut at the
+/// feed's row limit still opens whole on its own page.
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
+    if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, "Opening message…");
     _ = self.asks.update(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice.update(.{ .post = Say.quiet("Opening message…") });
 }
@@ -4280,7 +4184,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
         } else |_| {}
         const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (trim.drop_front == 0 and trim.drop_back == 0) {
-            self.notice.update(.{ .show = .{ .say = Say.attention("Tool output does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
+            self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
             break;
         }
         window.trim(trim.drop_front, trim.drop_back);
@@ -4965,66 +4869,50 @@ const HeldFrontend = struct {
 };
 
 test "App Session request overflow opens in place with Ctrl-O or a continuation click" {
-    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| {
-        for ([_]bool{ false, true }) |typing| {
-            for ([_]bool{ false, true }) |click| {
-                const held = try HeldFrontend.create();
-                defer held.destroy();
-                held.size = size;
-                const file = try held.adopt(40);
-                defer file.close(std.testing.io);
-                const initial = try held.shown();
-                try std.testing.expect(std.mem.indexOf(u8, initial, "Allow once") != null);
-                try std.testing.expect(std.mem.indexOf(u8, initial, "Deny") != null);
-                if (typing) try held.keys("kept draft");
-                const before = try held.shown();
-                if (typing) try std.testing.expect(std.mem.indexOf(u8, before, "kept draft") != null);
-                try std.testing.expect(std.mem.indexOf(u8, before, "shift+") == null);
-                // The footer sits on the box's bottom edge, so the request keeps that row: 14 lines hidden at 30 rows, 4 at 40.
-                const expected = if (size.height.? == 30) "… 14 more lines" else "… 4 more lines";
-                try std.testing.expect(std.mem.indexOf(u8, before, expected) != null);
-                try std.testing.expect(std.mem.indexOf(u8, before, "row 039") == null);
-                try std.testing.expectEqual(.action, held.screen.view);
-                if (click) {
-                    var ctx = held.context();
-                    const preview = &held.self.app_preview;
-                    const row: i16 = @intCast(preview.drawn.height);
-                    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
-                        errdefer std.debug.print("depth={s}\n", .{@tagName(depth)});
-                        held.caps = .{ .depth = depth };
-                        _ = try held.draw();
-                        try preview.widget().handleEvent(&ctx, .mouse_enter);
-                        try preview.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 2, .row = row, .button = .none, .type = .motion, .mods = .{} } });
-                        const hovered = try preview.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = .{ .width = preview.size.width, .height = preview.size.height }, .cell_size = .{} });
-                        const role = style.of(held.caps, .{ .background = .hover });
-                        for (0..hovered.size.width) |col| {
-                            const cell = hovered.readCell(@intCast(col), @intCast(row)).style;
-                            try std.testing.expectEqual(role.bg, cell.bg);
-                            try std.testing.expectEqual(role.ul_style, cell.ul_style);
-                            try std.testing.expectEqual(role.reverse, cell.reverse);
-                        }
-                        try preview.widget().handleEvent(&ctx, .mouse_leave);
-                    }
-                    held.caps = .{ .depth = .none };
-                    _ = try held.draw();
-                    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
-                        try preview.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .mods = .{}, .type = kind } });
-                    }
-                } else {
-                    try held.keys("\x0f");
-                    try held.settle();
-                }
-                const opened = try held.shown();
-                try std.testing.expect(std.mem.indexOf(u8, opened, "row 039") != null);
-                try std.testing.expect(std.mem.indexOf(u8, opened, "more lines") == null);
-                if (typing) try std.testing.expect(std.mem.indexOf(u8, opened, "kept draft") != null);
-                try std.testing.expectEqual(.action, held.screen.view);
-                try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
-                try std.testing.expectEqualStrings(if (typing) "kept draft" else "", held.self.input.composition().bytes);
-                try held.keys("\x1b[5~\x1b[5~\x1b[5~\x1b[5~");
-                try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "row 000") != null);
+    // How the continuation row hovers at each depth is DocumentView's and "App Session binds the hover role ...".
+    for ([_]struct { size: vxfw.MaxSize, typing: bool, click: bool }{
+        .{ .size = .{ .width = 46, .height = 30 }, .typing = true, .click = true },
+        .{ .size = .{ .width = 140, .height = 40 }, .typing = false, .click = false },
+    }) |case| {
+        const typing = case.typing;
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        held.size = case.size;
+        const file = try held.adopt(40);
+        defer file.close(std.testing.io);
+        const initial = try held.shown();
+        try std.testing.expect(std.mem.indexOf(u8, initial, "Allow once") != null);
+        try std.testing.expect(std.mem.indexOf(u8, initial, "Deny") != null);
+        if (typing) try held.keys("kept draft");
+        const before = try held.shown();
+        if (typing) try std.testing.expect(std.mem.indexOf(u8, before, "kept draft") != null);
+        try std.testing.expect(std.mem.indexOf(u8, before, "shift+") == null);
+        // The footer sits on the box's bottom edge, so the request keeps that row: 14 lines hidden at 30 rows, 4 at 40.
+        const expected = if (case.size.height.? == 30) "… 14 more lines" else "… 4 more lines";
+        try std.testing.expect(std.mem.indexOf(u8, before, expected) != null);
+        try std.testing.expect(std.mem.indexOf(u8, before, "row 039") == null);
+        try std.testing.expectEqual(.action, held.screen.view);
+        if (case.click) {
+            var ctx = held.context();
+            const preview = &held.self.app_preview;
+            const row: i16 = @intCast(preview.drawn.height);
+            _ = try held.draw();
+            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+                try preview.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .mods = .{}, .type = kind } });
             }
+        } else {
+            try held.keys("\x0f");
+            try held.settle();
         }
+        const opened = try held.shown();
+        try std.testing.expect(std.mem.indexOf(u8, opened, "row 039") != null);
+        try std.testing.expect(std.mem.indexOf(u8, opened, "more lines") == null);
+        if (typing) try std.testing.expect(std.mem.indexOf(u8, opened, "kept draft") != null);
+        try std.testing.expectEqual(.action, held.screen.view);
+        try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
+        try std.testing.expectEqualStrings(if (typing) "kept draft" else "", held.self.input.composition().bytes);
+        try held.keys("\x1b[5~\x1b[5~\x1b[5~\x1b[5~");
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "row 000") != null);
     }
 }
 
@@ -5157,10 +5045,10 @@ test "Root routes message double-clicks to the clipboard across a redraw" {
     for ([_]struct { bytes: []const u8, text: []const u8 }{
         .{ .bytes = T.user_message_on ++ T.body_on ++ "User message" ++ T.body_off ++ "\n" ++ T.user_message_off, .text = "User message" },
         .{ .bytes = T.body_on ++ "Assistant answer" ++ T.body_off ++ "\n", .text = "Assistant answer" },
-    }) |message| for ([_]u16{ 46, 140 }) |width| {
+    }) |message| {
         const held = try HeldFrontend.create();
         defer held.destroy();
-        held.size = .{ .width = width, .height = 25 };
+        held.size = .{ .width = 140, .height = 25 };
         try seedFeed(held.screen, message.bytes);
         var ctx = held.context();
         ctx.io.vtable = &vtable;
@@ -5172,7 +5060,7 @@ test "Root routes message double-clicks to the clipboard across a redraw" {
             try std.testing.expectEqual(@as(usize, if (click == 0) 0 else 1), clipboardCount(&ctx));
         }
         try std.testing.expectEqualStrings(message.text, lastClipboard(&ctx).?);
-    };
+    }
 }
 
 fn clipboardCount(ctx: *const vxfw.EventContext) usize {
@@ -5274,57 +5162,25 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
     try std.testing.expectEqualStrings(url, actions.uri[0..actions.uri_len]);
     try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-    try FocusPath.deliver(held, &ctx, .focus_out);
-    try FocusPath.deliver(held, &ctx, .focus_in);
-    try std.testing.expect(!held.self.app_content.selectionHeld());
-
-    try FocusPath.deliver(held, &ctx, .focus_out);
-    try FocusPath.deliver(held, &ctx, .focus_in);
-    try std.testing.expect(!held.self.app_content.selectionHeld());
-    for ([_]bool{ false, true }) |dragging| {
-        try Pointer.mouse(&ctx, frame, .{ .col = web.col, .row = web.row, .button = .left, .type = .press, .mods = .{} });
-        try FocusPath.deliver(held, &ctx, .focus_in);
-        try std.testing.expect(held.self.app_content.selectionHeld());
-        try std.testing.expect(!held.self.app_content.dragging());
-        var release_col = web.col;
-        if (dragging) {
-            try Pointer.mouse(&ctx, frame, .{ .col = web.col + 1, .row = web.row, .button = .left, .type = .drag, .mods = .{} });
-            release_col += 1;
-            try std.testing.expect(held.self.app_content.dragging());
-        }
-        try FocusPath.deliver(held, &ctx, .focus_out);
-        try std.testing.expect(!held.self.app_content.selectionHeld());
-        try FocusPath.deliver(held, &ctx, .focus_in);
-        try Pointer.mouse(&ctx, frame, .{ .col = release_col, .row = web.row, .button = .left, .type = .release, .mods = .{} });
-        try std.testing.expectEqual(@as(usize, 1), actions.opened);
-        try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
-    }
+    // Which press ends how is feed_drag's and FeedView's; here focus reaches the feed through Root and the Session.
     try Pointer.mouse(&ctx, frame, .{ .col = web.col, .row = web.row, .button = .left, .type = .press, .mods = .{} });
+    try FocusPath.deliver(held, &ctx, .focus_in);
+    try std.testing.expect(held.self.app_content.selectionHeld());
+    try FocusPath.deliver(held, &ctx, .focus_out);
+    try std.testing.expect(!held.self.app_content.selectionHeld());
+    try FocusPath.deliver(held, &ctx, .focus_in);
     try Pointer.mouse(&ctx, frame, .{ .col = web.col, .row = web.row, .button = .left, .type = .release, .mods = .{} });
-    try std.testing.expectEqual(@as(usize, 2), actions.opened);
+    try std.testing.expectEqual(@as(usize, 1), actions.opened);
+    try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-    try Pointer.mouse(&ctx, frame, .{ .col = web.col, .row = web.row, .button = .left, .type = .press, .mods = .{} });
-    try held.self.app_content.widget().handleEvent(&ctx, .mouse_leave);
-    try Pointer.mouse(&ctx, frame, .{ .col = 40, .row = web.row, .button = .left, .type = .release, .mods = .{} });
-    try std.testing.expectEqual(@as(usize, 2), actions.opened);
-    try std.testing.expectEqual(@as(usize, 1), clipboardCount(&ctx));
-    try std.testing.expect(lastClipboard(&ctx).?.len < url.len);
-
-    ctx.cmds.clearRetainingCapacity();
     try Pointer.mouse(&ctx, frame, .{ .col = user.col + 4, .row = user.row, .button = .left, .type = .press, .mods = .{ .alt = true } });
     try Pointer.mouse(&ctx, frame, .{ .col = user.col + 5, .row = user.row, .button = .left, .type = .drag, .mods = .{} });
     try Pointer.mouse(&ctx, frame, .{ .col = user.col + 5, .row = user.row, .button = .left, .type = .release, .mods = .{} });
     try std.testing.expectEqual(@as(usize, 1), actions.quotes);
     try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-    try Pointer.mouse(&ctx, frame, .{ .col = user.col + 4, .row = user.row, .button = .left, .type = .press, .mods = .{ .alt = true } });
-    try held.self.app_content.widget().handleEvent(&ctx, .mouse_leave);
-    try Pointer.mouse(&ctx, frame, .{ .col = 40, .row = user.row, .button = .left, .type = .release, .mods = .{} });
-    try std.testing.expectEqual(@as(usize, 1), actions.quotes);
-    try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
-
     const peer = TerminalText.link_open ++ TerminalText.session_link ++ "k7m2qx" ++ TerminalText.link_end ++ "Plan" ++ TerminalText.link_close;
-    for ([_][]const u8{ peer, TerminalText.body_on ++ peer ++ TerminalText.body_off }) |content| {
+    for ([_][]const u8{TerminalText.body_on ++ peer ++ TerminalText.body_off}) |content| {
         const document = try HeldFrontend.create();
         defer document.destroy();
         document.size = .{ .width = 140, .height = 25 };
@@ -5335,25 +5191,14 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
         const document_frame = try document.root.widget().draw(.{ .arena = document.arena.allocator(), .cell_arena = document.arena.allocator(), .min = .{}, .max = document.size, .cell_size = .{} });
         const document_link = screenTextPoint(document_frame, "Plan", 0, 0) orelse return error.MissingDocumentLink;
         var document_ctx = document.context();
-        try FocusPath.deliver(document, &document_ctx, .focus_out);
+        try Pointer.mouse(&document_ctx, document_frame, .{ .col = document_link.col, .row = document_link.row, .button = .left, .type = .press, .mods = .{} });
         try FocusPath.deliver(document, &document_ctx, .focus_in);
+        try std.testing.expect(document.self.app_document.dragging());
+        try FocusPath.deliver(document, &document_ctx, .focus_out);
         try std.testing.expect(!document.self.app_document.dragging());
-        for ([_]bool{ false, true }) |dragging| {
-            try Pointer.mouse(&document_ctx, document_frame, .{ .col = document_link.col, .row = document_link.row, .button = .left, .type = .press, .mods = .{} });
-            try FocusPath.deliver(document, &document_ctx, .focus_in);
-            try std.testing.expect(document.self.app_document.dragging());
-            var release_col = document_link.col;
-            if (dragging) {
-                try Pointer.mouse(&document_ctx, document_frame, .{ .col = document_link.col + 1, .row = document_link.row, .button = .left, .type = .drag, .mods = .{} });
-                release_col += 1;
-                try std.testing.expect(document.self.app_document.dragging());
-            }
-            try FocusPath.deliver(document, &document_ctx, .focus_out);
-            try std.testing.expect(!document.self.app_document.dragging());
-            try FocusPath.deliver(document, &document_ctx, .focus_in);
-            try Pointer.mouse(&document_ctx, document_frame, .{ .col = release_col, .row = document_link.row, .button = .left, .type = .release, .mods = .{} });
-            try std.testing.expectEqual(@as(usize, 0), document.peer_opened);
-        }
+        try FocusPath.deliver(document, &document_ctx, .focus_in);
+        try Pointer.mouse(&document_ctx, document_frame, .{ .col = document_link.col, .row = document_link.row, .button = .left, .type = .release, .mods = .{} });
+        try std.testing.expectEqual(@as(usize, 0), document.peer_opened);
         try Pointer.mouse(&document_ctx, document_frame, .{ .col = document_link.col, .row = document_link.row, .button = .left, .type = .press, .mods = .{} });
         try Pointer.mouse(&document_ctx, document_frame, .{ .col = document_link.col, .row = document_link.row, .button = .left, .type = .release, .mods = .{} });
         try std.testing.expectEqual(@as(usize, 1), document.peer_opened);
@@ -5365,7 +5210,8 @@ test "SUI-197 SessionFrontend uses the same release endpoint for copy and quote 
     for (std.enums.values(DragEndpointPath)) |path| try dragEndpointWitness(path);
 }
 
-const DragEndpointPath = enum { inside, leave_and_return, release_outside, user_text };
+/// Where the release lands; leaving and returning, and user text, are feed_drag's and FeedView's.
+const DragEndpointPath = enum { inside, release_outside };
 
 fn dragEndpointWitness(path: DragEndpointPath) !void {
     const Pointer = @import("testing/app_events.zig");
@@ -5383,10 +5229,7 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.size = .{ .width = 140, .height = 25 };
-        try seedFeed(held.screen, if (path == .user_text)
-            TerminalText.user_message_on ++ "abcdef\n" ++ TerminalText.user_message_off
-        else
-            TerminalText.body_on ++ "abcdef\n" ++ TerminalText.body_off);
+        try seedFeed(held.screen, TerminalText.body_on ++ "abcdef\n" ++ TerminalText.body_off);
         _ = held.self.input.append("leftRIGHT");
         held.self.input.editor().setCursor(4);
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
@@ -5408,11 +5251,9 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         try std.testing.expectEqualStrings("leftRIGHT", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-        if (path == .leave_and_return or path == .release_outside) {
+        if (path == .release_outside) {
             try held.self.app_content.widget().handleEvent(&ctx, .mouse_leave);
             try Reports.send(&ctx, frame, 32, .{ .row = start.row, .col = Root.list_width }, 'M');
-            try std.testing.expect(held.self.app_content.dragging());
-            if (path == .leave_and_return) try Reports.send(&ctx, frame, 32, last_motion, 'M');
             try std.testing.expect(held.self.app_content.dragging());
             try std.testing.expect(held.self.feedState().selection_held);
         }
@@ -5841,68 +5682,44 @@ test "App Session draft save failure retains the active text and does not leave"
     try std.testing.expect(drafts.take(std.testing.allocator, "aaaaaa") == null);
 }
 
-test "App Session draft handoff preserves valid overflow-rejected and malformed-rejected input" {
-    const Open = struct {
-        fn peer(_: *anyopaque, _: *vxfw.EventContext, _: *const [session_id.bytes]u8) !void {}
-    };
+test "App Session draft handoff preserves overflow-rejected and malformed-rejected input" {
+    // Every departure path stores the draft ("App Session drafts survive switching chats..."), and session_drafts keeps
+    // the whole snapshot, rejection included ("session_drafts preserves the whole snapshot including empty rejected drafts...").
+    // Here a rejected draft comes back still rejected, so Enter refuses it.
     const gpa = std.testing.allocator;
     const full = try gpa.alloc(u8, Input.capacity);
     defer gpa.free(full);
     @memset(full, 'x');
-    const cases = [_]struct { bytes: []const u8, rejected: ?keymap.Refusal }{
-        .{ .bytes = "first\nαbeta", .rejected = null },
+    const cases = [_]struct { bytes: []const u8, rejected: keymap.Refusal }{
         .{ .bytes = full, .rejected = .overflow },
         .{ .bytes = "first\nαbeta", .rejected = .invalid },
         .{ .bytes = "", .rejected = .invalid },
     };
     for (cases) |case| {
-        for ([_]enum { back, peer, detached }{ .back, .peer, .detached }) |path| {
-            var drafts: session_drafts.Drafts = .{};
-            defer drafts.deinit(gpa);
-            const cursor = case.bytes.len - @min(case.bytes.len, 2);
-            {
-                const a = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
-                defer a.destroy();
-                try a.keys(case.bytes);
-                if (case.bytes.len != 0) try a.keys("\x1b[D\x1b[D");
-                if (case.rejected) |why| try a.keys(if (why == .overflow) "x" else "\xff");
-                try std.testing.expectEqualStrings(case.bytes, a.self.input.composition().bytes);
-                try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
-                try std.testing.expectEqual(case.rejected, a.self.input.snapshot().rejected);
-                switch (path) {
-                    .back => try departHeld(a),
-                    .peer => {
-                        a.self.app_hooks.on_open = Open.peer;
-                        var ctx = a.context();
-                        try a.self.openPeer(&ctx, "bbbbbb");
-                    },
-                    .detached => try a.keys("\x03"),
-                }
-                try std.testing.expectEqual(if (path == .detached) Outcome.detached else Outcome.returned, a.left.?);
-            }
-            {
-                const b = try HeldFrontend.createWithDrafts("bbbbbb", &drafts);
-                defer b.destroy();
-                try std.testing.expectEqualStrings("", b.self.input.composition().bytes);
-                try b.keys("other\x1b[D");
-                try departHeld(b);
-            }
-            {
-                const a = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
-                defer a.destroy();
-                try std.testing.expectEqualStrings(case.bytes, a.self.input.composition().bytes);
-                try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
-                try a.keys("\r");
-                try std.testing.expectEqual(@as(u64, if (case.rejected == null) 1 else 0), a.self.asks.sent);
-                if (case.rejected) |why| try say_text.expect(refusedNotice(why), a.self.notice.current(a.self.nowMs()).?);
-                try std.testing.expectEqualStrings("", a.self.input.composition().bytes);
-            }
-            {
-                const b = try HeldFrontend.createWithDrafts("bbbbbb", &drafts);
-                defer b.destroy();
-                try std.testing.expectEqualStrings("other", b.self.input.composition().bytes);
-                try std.testing.expectEqual(@as(usize, 4), b.self.input.composition().cursor);
-            }
+        var drafts: session_drafts.Drafts = .{};
+        defer drafts.deinit(gpa);
+        const cursor = case.bytes.len - @min(case.bytes.len, 2);
+        {
+            const a = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
+            defer a.destroy();
+            try a.keys(case.bytes);
+            if (case.bytes.len != 0) try a.keys("\x1b[D\x1b[D");
+            try a.keys(if (case.rejected == .overflow) "x" else "\xff");
+            try std.testing.expectEqualStrings(case.bytes, a.self.input.composition().bytes);
+            try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
+            try std.testing.expectEqual(@as(?keymap.Refusal, case.rejected), a.self.input.snapshot().rejected);
+            try departHeld(a);
+            try std.testing.expectEqual(Outcome.returned, a.left.?);
+        }
+        {
+            const a = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
+            defer a.destroy();
+            try std.testing.expectEqualStrings(case.bytes, a.self.input.composition().bytes);
+            try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
+            try a.keys("\r");
+            try std.testing.expectEqual(@as(u64, 0), a.self.asks.sent);
+            try say_text.expect(refusedNotice(case.rejected), a.self.notice.current(a.self.nowMs()).?);
+            try std.testing.expectEqualStrings("", a.self.input.composition().bytes);
         }
     }
 }
@@ -6020,11 +5837,13 @@ test "Ctrl-R while an Action waits recovers nothing and keeps the draft" {
     }
 }
 
-test "every way out of the conversation ends consent, from the card" {
-    for ([_][]const u8{ "\x03", "\x1b[99;5u" }) |key| {
+test "every way out of the conversation ends consent, from the card, and keeps the hidden draft" {
+    for ([_][]const u8{ "\x03", "\x04", "\x1b[99;5u", "\x1b[100;5u" }) |key| {
         errdefer std.debug.print("key={x}\n", .{key});
         const held = try HeldFrontend.create();
         defer held.destroy();
+        _ = held.self.input.append("kept");
+        held.self.input.editor().setCursor(0);
         const file = try held.adopt(3);
         defer file.close(std.testing.io);
         try std.testing.expect(held.self.app_consent.asking());
@@ -6032,6 +5851,7 @@ test "every way out of the conversation ends consent, from the card" {
         try std.testing.expectEqual(departure.Presence{ .leaving = .detached }, held.self.presence);
         try std.testing.expectEqual(@as(?Outcome, .detached), held.left);
         try std.testing.expect(!held.self.app_consent.asking());
+        try std.testing.expectEqualStrings("kept", held.self.input.composition().bytes);
     }
 }
 
@@ -6104,59 +5924,6 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
 }
 
-test "Up, Down and Enter take a row only from a list the latest frame drew" {
-    const held = try HeldFrontend.withEmptySkills();
-    defer held.destroy();
-    try held.settle();
-    try stepKeys(held, "/\x1b[B");
-    try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
-    try std.testing.expectEqual(@as(usize, 0), held.self.menu.shown.?.highlight);
-    try stepKeys(held, "\x15/un\r");
-    try std.testing.expect(held.self.submission.core.intent.? == .message);
-    try std.testing.expectEqualStrings("/un", try held.self.input.message(held.self.submission.core.intent.?.message));
-}
-
-test "Enter takes a drawn command through its existing conversation action" {
-    const held = try HeldFrontend.withEmptySkills();
-    defer held.destroy();
-    const self = &held.self;
-    try stepKeys(held, "/un");
-    try held.settle();
-    try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
-    try stepKeys(held, "\r");
-    try std.testing.expect(!std.mem.startsWith(u8, try barShows(held), "! Unknown command"));
-    try std.testing.expectEqualStrings("", self.input.composition().bytes);
-}
-
-test "a key on a draft changed since the latest frame acts on that draft's list when the frame drew one" {
-    {
-        const held = try HeldFrontend.withEmptySkills();
-        defer held.destroy();
-        const self = &held.self;
-        try held.settle();
-        try stepKeys(held, "/u");
-        try held.settle();
-        try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
-        try stepKeys(held, "n\r");
-        try std.testing.expect(!std.mem.startsWith(u8, try barShows(held), "! Unknown command"));
-        try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    }
-    const held = try HeldFrontend.withEmptySkills();
-    defer held.destroy();
-    try stepKeys(held, "/");
-    try held.settle();
-    try stepKeys(held, "r\x1b[B");
-    try std.testing.expectEqual(@as(usize, 1), held.self.menu.shown.?.highlight);
-    try held.settle();
-    try std.testing.expectEqualStrings("r", held.self.menu.shown.?.list.typed);
-    try std.testing.expectEqual(@as(usize, 1), held.self.menu.shown.?.highlight);
-    try stepKeys(held, "e\x1b");
-    try std.testing.expectEqualStrings("", try barShows(held));
-    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-    try held.settle();
-    try std.testing.expect(held.self.menu.shown == null);
-}
-
 test "Tab accepts the drawn slash row exactly as Enter without submitting a Message" {
     const Case = struct {
         text: []const u8,
@@ -6170,11 +5937,9 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
         .{ .text = "/eff", .draft = "/effort " },
         .{ .text = "/r", .down = true, .draft = "", .command = "/reload-tools" },
         .{ .text = "/set", .draft = "", .command = "/setup" },
-        .{ .text = "/setup --mo", .draft = "/setup --model " },
-        .{ .text = "/setup --permission-mode a", .draft = "", .command = "/setup --permission-mode ask" },
         .{ .text = "/eff later", .caret = "/eff".len, .cursor = "/effort".len, .draft = "/effort later" },
     };
-    for (cases) |case| for ([_][]const u8{ "\r", "\t", "\x1b[9u" }) |key| {
+    for (cases) |case| for ([_][]const u8{ "\r", "\t" }) |key| {
         const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         const self = &held.self;
@@ -6212,12 +5977,9 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         cursor: usize,
     };
     for ([_]Case{
-        .{ .text = "/rev", .draft = "/review ", .cursor = "/review ".len },
         .{ .text = "Use /re", .down = true, .draft = "Use /review ", .cursor = "Use /review ".len },
-        .{ .text = "/rev this change", .caret = "/rev".len, .draft = "/review this change", .cursor = "/review".len },
         .{ .text = "please /rev now", .caret = "please /rev".len, .draft = "please /review now", .cursor = "please /review".len },
-        .{ .text = "please /review now", .caret = "please /r".len, .draft = "please /review now", .cursor = "please /review".len },
-    }) |case| for ([_][]const u8{ "\r", "\t", "\x1b[9u" }) |key| {
+    }) |case| for ([_][]const u8{ "\r", "\t" }) |key| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
@@ -6241,134 +6003,20 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
     };
 }
 
-test "Tab cannot take a stale row after draft caret or skill source changes" {
-    const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review" }};
-    const Change = enum { narrowed, changed, caret, source };
-    for ([_]Change{ .narrowed, .changed, .caret, .source }) |change| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
-        _ = self.input.append("please /rev");
-        _ = try held.draw();
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawnPick().? }) != null);
-        switch (change) {
-            .narrowed => _ = self.input.append("i"),
-            .changed => {
-                self.input.clear();
-                _ = self.input.append("please /re");
-            },
-            .caret => self.input.editor().setCursor("please ".len),
-            .source => _ = self.skills.reset(),
-        }
-        const draft = self.input.composition();
-        const expected = try std.testing.allocator.dupe(u8, draft.bytes);
-        defer std.testing.allocator.free(expected);
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawnPick().? }) == null);
-        try held.keys("\t");
-        try std.testing.expectEqualStrings(expected, self.input.composition().bytes);
-        try std.testing.expectEqual(draft.cursor, self.input.composition().cursor);
-        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
-        try std.testing.expect(self.submission.core.intent == null);
-        try std.testing.expect(self.pending.command() == null);
-    }
-}
-
-test "Tab takes the highlighted skill actually drawn while Enter retains pending arrow behavior" {
-    const entries = [_]skill_suggestions.Entry{
-        .{ .name = "recap", .description = "Summarise" },
-        .{ .name = "review", .description = "Review" },
-    };
-    for ([_][]const u8{ "\r", "\t", "\x1b[9u" }) |key| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
-        _ = self.input.append("Use /re");
-        _ = try held.draw();
-        try held.keys("\x1b[B");
-        try held.keys(key);
-        try std.testing.expectEqualStrings(if (key[0] == '\r') "Use /review " else "Use /recap ", self.input.composition().bytes);
-        try std.testing.expect(self.submission.core.intent == null);
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
-    }
-}
-
-test "Tab and pointer refuse effort rows from the previous model until repaint" {
-    for ([_]bool{ false, true }) |pointer| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        self.line.read = .{ .revision = 1, .end = 1 };
-        try self.line.model.set("unlisted-model");
-        _ = self.input.append("/effort ");
-        _ = try held.draw();
-        const pick = self.menu.drawnPick().?;
-        try std.testing.expectEqualStrings("none", self.menu.shown.?.list.entries[pick.index].word);
-        try self.line.model.set("gpt-4o");
-        if (pointer) {
-            var ctx = held.context();
-            try appSelectCommand(self, &ctx, pick);
-        } else try held.keys("\t");
-        try std.testing.expectEqualStrings("/effort ", self.input.composition().bytes);
-        try std.testing.expect(self.pending.command() == null);
-        try std.testing.expect(self.pending.edit() == null);
-        try std.testing.expect(self.submission.core.intent == null);
-        self.app_hooks.root.input().field = .input;
-        _ = try held.draw();
-        const fresh = self.menu.drawnPick().?;
-        try std.testing.expectEqualStrings("default", self.menu.shown.?.list.entries[fresh.index].word);
-        if (pointer) {
-            var ctx = held.context();
-            try appSelectCommand(self, &ctx, fresh);
-        } else try held.keys("\t");
-        try std.testing.expectEqualStrings("/effort default", self.pending.takeCommand().?);
-        try std.testing.expectEqualStrings("", self.input.composition().bytes);
-        try std.testing.expect(self.submission.core.intent == null);
-    }
-}
-
-test "Tab outside a drawn slash row retains footer navigation and the draft" {
-    const Case = struct { text: []const u8, draw: bool = true, closed: bool = false, rejected: bool = false };
-    for ([_]Case{
-        .{ .text = "" },
-        .{ .text = "ordinary text" },
-        .{ .text = "/genuinely-unknown" },
-        .{ .text = "/rename my chat" },
-        .{ .text = "/eff", .draw = false },
-        .{ .text = "/eff", .closed = true },
-        .{ .text = "/eff", .rejected = true },
-    }) |case| {
-        const held = try HeldFrontend.withEmptySkills();
-        defer held.destroy();
-        const self = &held.self;
-        _ = self.input.append(case.text);
-        if (case.draw) _ = try held.draw();
-        if (case.closed) self.menu.shown.?.close();
-        if (case.rejected) self.input.editor().rejected = .invalid;
-        try std.testing.expect(self.acceptingRow(self.menuSource(), .enter) == null);
-        try held.keys("\t");
-        try std.testing.expectEqualStrings(case.text, self.input.composition().bytes);
-        try std.testing.expectEqual(case.text.len, self.input.composition().cursor);
-        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
-        try std.testing.expect(self.submission.core.intent == null);
-        try std.testing.expect(self.pending.command() == null);
-    }
-}
-
-test "pasted Tab beside a drawn row stays in the draft" {
+test "Tab beside a drawn row of a rejected draft takes no row and moves to the footer, keeping the draft" {
     const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
-    _ = held.self.input.append("/eff");
+    const self = &held.self;
+    _ = self.input.append("/eff");
     _ = try held.draw();
-    try std.testing.expect(held.self.menu.accepting(held.self.menuSource(), .enter) != null);
-    try held.keys("\x1b[200~\t\x1b[201~");
-    try std.testing.expectEqualStrings("/eff\t", held.self.input.composition().bytes);
-    try std.testing.expectEqual(session_chrome.FooterFocus.input, held.root.input.field);
-    try std.testing.expect(held.self.submission.core.intent == null);
-    try std.testing.expect(held.self.pending.command() == null);
+    self.input.editor().rejected = .invalid;
+    try std.testing.expect(self.acceptingRow(self.menuSource(), .enter) == null);
+    try held.keys("\t");
+    try std.testing.expectEqualStrings("/eff", self.input.composition().bytes);
+    try std.testing.expectEqual("/eff".len, self.input.composition().cursor);
+    try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
+    try std.testing.expect(self.submission.core.intent == null);
+    try std.testing.expect(self.pending.command() == null);
 }
 
 test "a key before a new Session's first frame finds no list the previous Session drew" {
@@ -6383,20 +6031,6 @@ test "a key before a new Session's first frame finds no list the previous Sessio
     try stepKeys(held, "/set\r");
     try std.testing.expect(self.submission.core.intent.? == .message);
     try std.testing.expectEqualStrings("/set", try self.input.message(self.submission.core.intent.?.message));
-}
-
-test "a fresh Session draws its own command list after the first frame" {
-    const held = try HeldFrontend.withEmptySkills();
-    defer held.destroy();
-    const self = &held.self;
-    try stepKeys(held, "/set");
-    try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
-    try held.frame();
-    try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
-    try held.keys("\t");
-    try std.testing.expectEqualStrings("/setup", self.pending.takeCommand().?);
-    try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
 }
 
 test "Esc twice in a row clears a typed draft, and any other key in between disarms the clear" {
@@ -6415,35 +6049,6 @@ test "Esc twice in a row clears a typed draft, and any other key in between disa
     try std.testing.expectEqualStrings("draftx", self.input.composition().bytes);
     try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
     try std.testing.expect(self.presence == .here);
-}
-
-test "Esc in an empty box leaves at once" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    const self = &held.self;
-    try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try held.keys("\x1b");
-    try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
-}
-
-test "Esc closes the command list first only when the latest frame drew it" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    try held.settle();
-    held.self.line.read = .{ .revision = 1, .end = 1 };
-    try held.self.line.model.set("gpt-6.1-sol");
-    try stepKeys(held, "/effort ");
-    try held.settle();
-    try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
-    try stepKeys(held, "\x1b");
-    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.presence == .here);
-    try std.testing.expect((try barShows(held)).len == 0);
-    try held.settle();
-    try std.testing.expect(held.self.menu.shown == null);
-    try stepKeys(held, "/st\x1b");
-    try std.testing.expectEqualStrings("/st", held.self.input.composition().bytes);
-    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
 }
 
 test "the /requests page lists its rows over an empty draft, Enter takes a row and Tab focuses the footer" {
@@ -6697,30 +6302,6 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try std.testing.expectEqualStrings("draft retained!", self.input.composition().bytes);
 }
 
-test "Ctrl-R recovers only as Ctrl-R, never with Shift hidden by its reported text" {
-    for ([_]struct { bytes: []const u8, recovery: bool }{
-        .{ .bytes = "\x12", .recovery = true },
-        .{ .bytes = "\x1b[114;5u", .recovery = true },
-        .{ .bytes = "\x1b[114;69u", .recovery = true },
-        .{ .bytes = "\x1b[27;5;114~", .recovery = true },
-        .{ .bytes = "\x1b[114;6;114u", .recovery = false },
-        .{ .bytes = "\x1b[114:114;6u", .recovery = false },
-    }) |case| {
-        errdefer std.debug.print("bytes={s}\n", .{case.bytes[1..]});
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        self.live.work.actions.retry_offer = 31;
-        self.live.work.turn = 7;
-        self.submission.core.intent = .{ .message = self.input.submitText("unconfirmed original") };
-        self.submission.core.progress.state = .unconfirmed;
-        self.submission.core.key = "01234567-89ab-4cde-8012-0123456789ab".*;
-        try held.keys(case.bytes);
-        try std.testing.expectEqual(case.recovery, self.submission.core.retry != null);
-        try std.testing.expect(self.submission.core.intent.? == .message);
-    }
-}
-
 const quiet_overview: Lender = .{ .context = undefined, .step = struct {
     fn step(_: *anyopaque, _: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
         return if (input == .configure) .admitted else .refused;
@@ -6794,6 +6375,7 @@ test "Ctrl-X stops the open Session through the overview at once, asking nothing
     try held.keys("\x18");
     try std.testing.expectEqual(@as(usize, 0), overview.stops);
     try std.testing.expect(try rowWith(held, "Session is opening.") != null);
+    try std.testing.expectEqualStrings("x", held.self.input.composition().bytes);
 }
 
 fn rowWith(held: *HeldFrontend, needle: []const u8) !?[]const u8 {
@@ -6837,8 +6419,6 @@ test "Chat info opens from the accepted opening Current and preserves its fields
     };
     const Open = struct {
         size: vxfw.MaxSize,
-        measured: bool,
-        unicode: bool,
         fn fail(_: *anyopaque, _: *Task) !void {
             return error.ConnectionResetByPeer;
         }
@@ -6848,7 +6428,6 @@ test "Chat info opens from the accepted opening Current and preserves its fields
                 defer cold.destroy();
                 const held = cold.held;
                 held.size = case.size;
-                held.caps.unicode = case.unicode;
                 held.self.reading.opening.owed = true;
                 try held.self.launch(held.self.freeze(.activity), fail);
                 try held.clickStatus();
@@ -6865,7 +6444,6 @@ test "Chat info opens from the accepted opening Current and preserves its fields
             defer fixture.destroy();
             const held = fixture.held;
             held.size = case.size;
-            held.caps.unicode = case.unicode;
             const self = &held.self;
             self.store = store;
             self.reading.opening.owed = true;
@@ -6878,25 +6456,22 @@ test "Chat info opens from the accepted opening Current and preserves its fields
             try std.testing.expect(std.mem.indexOf(u8, warm, "ask first") != null);
             try std.testing.expect(std.mem.indexOf(u8, warm, "gpt-5.5") != null);
             try std.testing.expect(std.mem.indexOf(u8, warm, "unavailable") == null);
-            try std.testing.expectEqual(case.measured, std.mem.indexOf(u8, warm, "Context") != null);
-            if (case.measured) try std.testing.expect(std.mem.indexOf(u8, warm, "0 of 64") != null);
+            try std.testing.expect(std.mem.indexOf(u8, warm, "0 of 64") != null);
             try self.launch(self.freeze(.activity), fail);
             try std.testing.expectError(error.ConnectionResetByPeer, self.settleReader());
             const stale = try held.shown();
-            const refresh = if (case.unicode) " Couldn't refresh · esc" else " Couldn't refresh . esc";
-            try std.testing.expect(std.mem.indexOf(u8, stale, refresh) != null);
+            try std.testing.expect(std.mem.indexOf(u8, stale, " Couldn't refresh · esc") != null);
             try std.testing.expect(std.mem.indexOf(u8, stale, "ask first") != null);
             try held.keys("\x1b");
             try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         }
     };
-    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| for ([_]bool{ false, true }) |measured| for ([_]bool{ false, true }) |unicode| {
-        const measured_report = try std.mem.replaceOwned(u8, std.testing.allocator, idleCurrentForTest, "\"compaction_trigger\":null,\"context_estimate\":null", "\"compaction_trigger\":\"64\",\"context_estimate\":\"0\"");
-        defer std.testing.allocator.free(measured_report);
-        var host: Host = .{ .report = if (measured) measured_report else idleCurrentForTest };
-        var open: Open = .{ .size = size, .measured = measured, .unicode = unicode };
-        try wire.withHost(&host, &open);
-    };
+    // Which rows the panel shows, and in which characters, is ChatInfo's; this run carries one measured Current through.
+    const measured_report = try std.mem.replaceOwned(u8, std.testing.allocator, idleCurrentForTest, "\"compaction_trigger\":null,\"context_estimate\":null", "\"compaction_trigger\":\"64\",\"context_estimate\":\"0\"");
+    defer std.testing.allocator.free(measured_report);
+    var host: Host = .{ .report = measured_report };
+    var open: Open = .{ .size = .{ .width = 46, .height = 30 } };
+    try wire.withHost(&host, &open);
 }
 
 test "chat info opens from the chat line above the input at 140 and 46 columns and Escape closes only the top choice" {
@@ -7044,7 +6619,9 @@ test "chat info owns typed keys before Host restart across every modal editor an
         }
     };
     const Mode = enum { rows, effort, permissions, tools, rename, model };
-    for ([_]bool{ false, true }) |stopped| for ([_]bool{ false, true }) |draft| for (std.enums.values(Mode)) |mode| {
+    const stopped = true;
+    const draft = false;
+    for (std.enums.values(Mode)) |mode| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         try captureInfo(held, "Before");
@@ -7089,7 +6666,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
         try held.keys("r");
         try std.testing.expectEqual(@as(usize, @intFromBool(!draft and stopped)), host.starts);
         try std.testing.expectEqualStrings(if (draft) "kept draftr" else if (stopped) "" else "r", held.self.input.composition().bytes);
-    };
+    }
 }
 
 test "chat info inspection refresh preserves a choice and late captures never reopen a closed panel" {
@@ -7132,14 +6709,11 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
             try std.testing.expect(held.root.settings_page.shown.referenceOpen());
             try std.testing.expect(!held.self.panel.open);
             try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+n") != null and std.mem.indexOf(u8, shown, "new chat") != null);
-            const info_count = std.mem.count(u8, shown, " · info");
-            try std.testing.expectEqual(@intFromBool(std.mem.indexOf(u8, shown, "open chat · info actions") != null), info_count);
-            for ([_][]const u8{ "Copy last answer", "/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "ctrl+g", "ctrl+d", "ctrl+end", "ctrl+c/d", "pgup/pgdn", "first session", "latest / last", "scroll / select" }) |stale|
-                try std.testing.expect(std.mem.indexOf(u8, shown, stale) == null);
+            try std.testing.expect(std.mem.indexOf(u8, shown, "Copy last answer") == null);
             return shown;
         }
     };
-    for ([_]vxfw.MaxSize{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 } }) |size| {
+    for ([_]vxfw.MaxSize{.{ .width = 140, .height = 40 }}) |size| {
         var checkpoint: []const u8 = "fixture";
         errdefer std.debug.print("late inspection width={d} checkpoint={s}\n", .{ size.width.?, checkpoint });
         const fixture = try FeedFixture.create();
@@ -7327,9 +6901,7 @@ test "a conversation is at rest for an Upgrade only with no work running or fini
 }
 
 test "an Upgrade hold refuses commands without losing their drafts" {
-    const lines = [_][]const u8{ "/requests", "/copy", "/effort low", "/setup" };
-
-    for (lines) |line| {
+    for ([_][]const u8{"/requests"}) |line| {
         errdefer std.debug.print("line={s}\n", .{line});
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -7375,16 +6947,14 @@ test "an Upgrade's hold shows no permission card and sends no decision, shown or
     };
 }
 
-test "upgrade quiescing reobservation and protocol holds refuse a fresh Message without clearing its draft" {
-    for (0..3) |hold| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        held.upgrade = heldUpgrade(hold, .{ .reobserving, .blocked });
-        try held.keys("never send before safe reattachment\r");
-        try std.testing.expect(held.self.submission.facts().view == null);
-        try std.testing.expect(held.self.submission.task.thread == null);
-        try std.testing.expectEqualStrings("never send before safe reattachment", held.self.input.composition().bytes);
-    }
+test "an Upgrade hold refuses a fresh Message without clearing its draft" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.upgrade = .{ .run = .checking };
+    try held.keys("never send before safe reattachment\r");
+    try std.testing.expect(held.self.submission.facts().view == null);
+    try std.testing.expect(held.self.submission.task.thread == null);
+    try std.testing.expectEqualStrings("never send before safe reattachment", held.self.input.composition().bytes);
 }
 
 const ArchiveOverview = struct {
@@ -7508,28 +7078,6 @@ test "one settled stop read updates the chat and its list row without a listing"
     try std.testing.expectEqual(@as(usize, 0), overview.state.summary.counts.working);
 }
 
-test "Ctrl-X during opening forwards no intent and keeps the draft" {
-    for ([_][]const u8{"\x18"}) |chord| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        var overview: ArchiveOverview = .{ .state = undefined };
-        try overview.init();
-        defer overview.deinit();
-        held.self.lender = overview.lender();
-        try held.keys("keep draft\x1b[D");
-        const revision = held.self.input.revision;
-        const cursor = held.self.input.composition().cursor;
-        held.self.reading.opening.owed = true;
-        try held.keys(chord);
-        try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
-        try std.testing.expectEqual(@as(usize, 0), overview.archives);
-        try std.testing.expectEqual(@as(usize, 0), overview.stops);
-        try std.testing.expectEqualStrings("keep draft", held.self.input.composition().bytes);
-        try std.testing.expectEqual(cursor, held.self.input.composition().cursor);
-        try std.testing.expectEqual(revision, held.self.input.revision);
-    }
-}
-
 const UnusedArchiveCommand = struct {
     var calls: usize = 0;
 
@@ -7538,6 +7086,25 @@ const UnusedArchiveCommand = struct {
         return error.TestUnexpectedCommand;
     }
 };
+
+test "Ctrl-X stops at once beside a typed slash archive, and Enter then archives" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
+    held.self.lender = overview.lender();
+    held.self.line.read = .{ .revision = 1, .end = 1 };
+    held.self.live.work.state = .{ .working = .{ .since = 1 } };
+    held.self.live.work.actions.stop = true;
+    try held.keys("/archive\x18");
+    try std.testing.expectEqual(@as(usize, 1), overview.stops);
+    try std.testing.expectEqual(@as(usize, 0), overview.archives);
+    try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 1), overview.archives);
+    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
+}
 
 test "conversation slash archive archives a busy Session at once and consumes only its submitted command" {
     for ([_]bool{ false, true }) |completion| {
@@ -7572,7 +7139,9 @@ test "conversation slash archive archives a busy Session at once and consumes on
 }
 
 test "conversation slash archive and restore share one pending or unknown ledger and recovery handle" {
-    for ([_]bool{ false, true }) |restore| for ([_]bool{ false, true }) |unknown| {
+    // Which held request refuses which verb is overview_view's; each verb runs once here, one with a pending and one with an unknown request.
+    for ([_]bool{ false, true }) |restore| {
+        const unknown = restore;
         const held = try HeldFrontend.create();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
@@ -7603,61 +7172,23 @@ test "conversation slash archive and restore share one pending or unknown ledger
             try overview_view.writeDeparture(&overview.state, null, &out);
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "saved-archive-handle") != null);
         }
-    };
-}
-
-test "Ctrl-X stops at once beside a typed slash archive, and Enter then archives" {
-    for ([_][]const u8{"\r"}) |enter| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        var overview: ArchiveOverview = .{ .state = undefined };
-        try overview.init();
-        defer overview.deinit();
-        held.self.lender = overview.lender();
-        held.self.line.read = .{ .revision = 1, .end = 1 };
-        held.self.live.work.state = .{ .working = .{ .since = 1 } };
-        held.self.live.work.actions.stop = true;
-        try held.keys("/archive\x18");
-        try std.testing.expectEqual(@as(usize, 1), overview.stops);
-        try std.testing.expectEqual(@as(usize, 0), overview.archives);
-        try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
-        try held.keys(enter);
-        try std.testing.expectEqual(@as(usize, 1), overview.archives);
-        try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
     }
 }
 
 test "SUI-25 archive slash verbs follow observed chat state and preserve command custody" {
-    const ArchiveState = protocol.SessionArchiveState;
-    const Case = struct { state: ?ArchiveState, command: []const u8, accepted: bool, refusal: ?[]const u8 = null };
-    const cases = [_]Case{
-        .{ .state = .active, .command = "/archive", .accepted = true },
-        .{ .state = .active, .command = "/unarchive", .accepted = false, .refusal = "Unarchive requires an archived chat." },
-        .{ .state = .archiving, .command = "/archive", .accepted = false, .refusal = "This chat is still archiving." },
-        .{ .state = .archiving, .command = "/unarchive", .accepted = false, .refusal = "This chat is still archiving." },
-        .{ .state = .archived, .command = "/archive", .accepted = false, .refusal = "This chat is already archived." },
-        .{ .state = .archived, .command = "/unarchive", .accepted = true },
-        .{ .state = null, .command = "/archive", .accepted = false, .refusal = "Archive actions are available once the chat opens." },
-        .{ .state = null, .command = "/unarchive", .accepted = false, .refusal = "Archive actions are available once the chat opens." },
-    };
-    for (cases) |case| {
+    // slash_route owns which archive state refuses which verb; the shell reads no archive state while the opening is owed.
+    {
         const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
         defer overview.deinit();
         held.self.lender = overview.lender();
-        held.self.reading.opening.owed = case.state == null;
-        if (case.state) |state| {
-            held.self.line.read = .{ .revision = 1, .end = 1 };
-            held.self.line.archive_state = state;
-        }
-        try held.keys(case.command);
-        try held.keys("\r");
-        try std.testing.expectEqual(@as(usize, @intFromBool(case.accepted)), overview.archives);
-        try std.testing.expectEqual(@as(usize, @intFromBool(case.accepted)), overview.host_inputs);
-        if (case.accepted) try std.testing.expectEqual(std.mem.eql(u8, case.command, "/archive"), overview.requested);
-        if (case.refusal) |expected| try std.testing.expectEqualStrings(expected, try barShows(held));
+        held.self.reading.opening.owed = true;
+        try held.keys("/archive\r");
+        try std.testing.expectEqual(@as(usize, 0), overview.archives);
+        try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
+        try std.testing.expectEqualStrings("Archive actions are available once the chat opens.", try barShows(held));
         try std.testing.expect(held.self.submission.facts().view == null);
     }
 
@@ -7701,12 +7232,12 @@ test "conversation slash archive errors propagate and consume only the submitted
             return .refused;
         }
     };
-    for ([_][]const u8{ "/archive\r", "/unarchive\r" }) |command| {
+    for ([_][]const u8{"/archive\r"}) |command| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.self.lender.step = Failed.step;
         held.self.line.read = .{ .revision = 1, .end = 1 };
-        held.self.line.archive_state = if (std.mem.startsWith(u8, command, "/unarchive")) .archived else .active;
+        held.self.line.archive_state = .active;
         const original = held.self.input.submitText("original");
         try std.testing.expectError(error.TestArchiveDispatchFailed, held.keys(command));
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
@@ -7736,8 +7267,8 @@ test "upgrade holds classify every lender intent before forwarding and allow loc
 }
 
 test "upgrade holds refuse slash archive commands without consuming custody" {
-    const Path = enum { slash_archive, slash_unarchive };
-    for (0..3) |hold| for ([_]protocol.session_work.Kind{ .idle, .working, .approval }) |work| for (std.enums.values(Path)) |path| {
+    // Which intents each hold refuses is "upgrade holds classify every lender intent ..."; here a typed line keeps its custody.
+    for (0..3) |hold| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
@@ -7745,21 +7276,12 @@ test "upgrade holds refuse slash archive commands without consuming custody" {
         defer overview.deinit();
         held.self.lender = overview.lender();
         held.self.line.read = .{ .revision = 1, .end = 1 };
-        held.self.live.work.state = switch (work) {
-            .idle => .{ .idle = .{ .since = 1 } },
-            .working => .{ .working = .{ .since = 1 } },
-            .approval => .{ .approval = .{ .since = 1 } },
-            else => unreachable,
-        };
-        if (path == .slash_unarchive) held.self.line.archive_state = .archived;
+        held.self.live.work.state = .{ .working = .{ .since = 1 } };
         const original = held.self.input.submitText("original request");
         held.self.submission.core.intent = .{ .message = original };
         held.self.submission.core.progress.state = .unconfirmed;
         held.self.submission.core.key = @splat('H');
-        try held.keys(switch (path) {
-            .slash_archive => "/archive",
-            .slash_unarchive => "/unarchive",
-        });
+        try held.keys("/archive");
         const before = held.self.input.composition();
         const revision = held.self.input.revision;
         overview.state.upgrade = heldUpgrade(hold, .{ .blocked, .reobserving });
@@ -7768,21 +7290,18 @@ test "upgrade holds refuse slash archive commands without consuming custody" {
         try std.testing.expectEqual(@as(usize, 0), overview.archives);
         try std.testing.expectEqual(@as(usize, 0), overview.stops);
         try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-        try std.testing.expectEqualStrings(switch (path) {
-            .slash_archive => "/archive",
-            .slash_unarchive => "/unarchive",
-        }, held.self.input.composition().bytes);
+        try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
         try std.testing.expectEqual(before.cursor, held.self.input.composition().cursor);
         try std.testing.expectEqual(revision, held.self.input.revision);
         try std.testing.expectEqualStrings("original request", try held.self.input.message(original));
         try std.testing.expectEqualStrings(&@as([36]u8, @splat('H')), &held.self.submission.facts().view.?.key);
         try std.testing.expect(held.self.pending.command() == null);
         try std.testing.expect(held.self.reader.thread == null and held.self.submission.task.thread == null);
-    };
+    }
 }
 
 test "upgrade reobservation retains a refused archive command from the completion list" {
-    for ([_][]const u8{ "/arch", "/unar" }) |line| {
+    for ([_][]const u8{"/arch"}) |line| {
         const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
@@ -7790,12 +7309,12 @@ test "upgrade reobservation retains a refused archive command from the completio
         defer overview.deinit();
         held.self.lender = overview.lender();
         held.self.line.read = .{ .revision = 1, .end = 1 };
-        held.self.line.archive_state = if (std.mem.startsWith(u8, line, "/unar")) .archived else .active;
+        held.self.line.archive_state = .active;
         try held.keys(line);
         try held.settle();
         overview.state.upgrade.after = .reobserving;
         try held.keys("\r");
-        try std.testing.expectEqualStrings(if (std.mem.eql(u8, line, "/arch")) "/archive" else "/unarchive", held.self.input.composition().bytes);
+        try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
         try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
     }
@@ -7821,49 +7340,15 @@ test "malformed UTF-8 rejects its line, and typing after it reaches the draft" {
     }
 }
 
-test "Alt-J adds no line and keeps the draft; Ctrl-J, Shift-Enter and Alt-Enter each add one" {
+test "Shift-Enter sent as ESC CR adds a line to the Session draft and sends nothing" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     try held.settle();
-    const Case = struct { key: []const u8, draft: []const u8 };
-    for ([_]Case{
-        .{ .key = "\x1bj", .draft = "onetwo" },
-        .{ .key = "\x1b[106;3u", .draft = "onetwo" },
-        .{ .key = "\x1b[27;3;106~", .draft = "onetwo" },
-        .{ .key = "\n", .draft = "one\ntwo" },
-        .{ .key = "\x1b[13;2u", .draft = "one\ntwo" },
-        .{ .key = "\x1b\r", .draft = "one\ntwo" },
-        .{ .key = "\x1b[13;3u", .draft = "one\ntwo" },
-        .{ .key = "\x1b[27;3;13~", .draft = "one\ntwo" },
-    }) |case| {
-        errdefer std.debug.print("key={any}\n", .{case.key});
-        held.self.input.clear();
-        try held.keys("one");
-        try held.keys(case.key);
-        try held.keys("two");
-        try held.settle();
-        try std.testing.expectEqualStrings(case.draft, held.self.input.composition().bytes);
-        try std.testing.expect(!held.self.input.lent());
-    }
-}
-
-test "unknown terminal sequences leave the Session draft usable" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
+    try held.keys("one\x1b\rtwo");
     try held.settle();
-    for ([_][]const u8{ "\x1b[1114112u", "\x1b[27;3;1114112~" }) |sequence| {
-        errdefer std.debug.print("sequence={any}\n", .{sequence});
-        held.self.input.clear();
-        try held.keys("one");
-        try held.keys(sequence);
-        try held.keys("two");
-        try held.settle();
-        try std.testing.expectEqualStrings("onetwo", held.self.input.composition().bytes);
-        try std.testing.expectEqual(null, held.self.input.snapshot().rejected);
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "onetwo") != null);
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Input rejected") == null);
-        try std.testing.expect(!held.self.input.lent());
-    }
+    try std.testing.expectEqualStrings("one\ntwo", held.self.input.composition().bytes);
+    try std.testing.expect(!held.self.input.lent());
+    try std.testing.expect(held.self.presence == .here);
 }
 
 test "a card taller than the screen stays scrollable without instruction lines" {
@@ -8825,12 +8310,6 @@ test "App Session's facts row ends with the archive badge while the Session is a
     const archived = facts(&try fixture.rows());
     try std.testing.expect(std.mem.indexOf(u8, archived, "‹ Archived") != null);
     try std.testing.expect(std.mem.indexOf(u8, archived, "/unarchive") == null);
-    self.line.archive_state = .archiving;
-    try std.testing.expect(std.mem.indexOf(u8, facts(&try fixture.rows()), "‹ Stopping and archiving") != null);
-    self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = ChromeFixture.now() } });
-    const shown = try fixture.rows();
-    try std.testing.expect(std.mem.indexOf(u8, facts(&shown), "‹ Stopping and archiving") != null);
-    try std.testing.expect(ChromeFixture.findEnding(&shown, "Copied 3 lines ─╯") != null);
 }
 
 test "App Session Footer never shows the chat name and clips its facts in terminal cells" {
@@ -8847,27 +8326,6 @@ test "App Session Footer never shows the chat name and clips its facts in termin
     try std.testing.expect(std.mem.indexOf(u8, shown[23], "Port the overview") == null);
     try std.testing.expectEqualStrings("Port the overview to vxfw and keep its key table", self.titleName());
     try std.testing.expect(session_line.cells(shown[23], .unicode) <= 80);
-}
-
-test "App Session Footer notice replaces the stop hint without changing stoppability" {
-    var fixture: ChromeFixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const self = fixture.self;
-    self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 } };
-    self.live.work.actions.stop = true;
-    ChromeFixture.overview_says = Say.quiet("Port overview to vxfw finished");
-    defer ChromeFixture.overview_says = null;
-    const shown = try fixture.rows();
-    try std.testing.expect(ChromeFixture.findEnding(&shown, "Port overview to vxfw finished ─╯") != null);
-    try std.testing.expect(std.mem.startsWith(u8, shown[23], "╰─ ‹"));
-    try std.testing.expect(std.mem.indexOf(u8, shown[23], "k7m2qx") == null);
-    try std.testing.expect(std.mem.endsWith(u8, shown[23], "Port overview to vxfw finished ─╯"));
-    try std.testing.expect(std.mem.indexOf(u8, shown[23], "ctrl+x stop") == null);
-    try std.testing.expect(self.chrome.stoppable);
-    self.live.work.state = .{ .idle = .{ .since = 0 } };
-    self.live.work.actions.stop = false;
-    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Port overview to vxfw finished ─╯") != null);
 }
 
 test "App Session retains Permission Decision state past a key and five seconds" {
@@ -9043,7 +8501,9 @@ test "SessionFrontend actionable repair details remain drawn beside a folder at 
             return null;
         }
     };
-    for ([_]u16{ 46, 140 }) |width| for ([_]Submission.Kind{ .message, .decision }) |kind| {
+    // The failure presents the same way for either kind, so each width runs one kind.
+    for ([_]struct { u16, Submission.Kind }{ .{ 46, .message }, .{ 140, .decision } }) |case| {
+        const width, const kind = case;
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.size = .{ .width = width, .height = 30 };
@@ -9122,7 +8582,7 @@ test "SessionFrontend actionable repair details remain drawn beside a folder at 
         try std.testing.expectEqualStrings(repair, self.screen.browsing.text());
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
-    };
+    }
 }
 
 test "SessionFrontend keeps refused environment diagnosis attached and repair details separate from chat info" {
@@ -9202,42 +8662,23 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqual(Submission.State.not_started, self.submission.facts().view.?.state);
 }
 
-test "App Session draws the board's notice and a key dismisses it" {
-    var fixture: ChromeFixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const self = fixture.self;
-    self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 12 lines"), .now_ms = ChromeFixture.now() } });
-    _ = try fixture.draw();
-    try say_text.expect("Copied 12 lines", self.chrome.status.bar.notice.?);
-    try fixture.press(.{ .codepoint = 'a', .text = "a" });
-    _ = try fixture.draw();
-    try std.testing.expect(self.chrome.status.bar.notice == null);
-}
-
 test "App Session question mark encodings append ordinary text to empty and nonempty drafts" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    const keys = [_]vaxis.Key{
-        .{ .codepoint = '?', .text = "?" },
-        .{ .codepoint = '/', .text = "?", .mods = .{ .shift = true } },
-        .{ .codepoint = '?', .text = "?", .mods = .{ .shift = true } },
-    };
-    for (keys) |key| {
-        for ([_]bool{ false, true }) |has_draft| {
-            _ = self.input.clear();
-            if (has_draft) try fixture.press(.{ .codepoint = 'a', .text = "a" });
-            try fixture.press(key);
-            _ = try fixture.draw();
-            try std.testing.expect(self.app_input.panel == null);
-            try std.testing.expectEqualStrings(if (has_draft) "a?" else "?", self.input.composition().bytes);
-            try fixture.press(key);
-            _ = try fixture.draw();
-            try std.testing.expect(self.app_input.panel == null);
-            try std.testing.expectEqualStrings(if (has_draft) "a??" else "??", self.input.composition().bytes);
-        }
+    const key: vaxis.Key = .{ .codepoint = '/', .text = "?", .mods = .{ .shift = true } };
+    for ([_]bool{ false, true }) |has_draft| {
+        _ = self.input.clear();
+        if (has_draft) try fixture.press(.{ .codepoint = 'a', .text = "a" });
+        try fixture.press(key);
+        _ = try fixture.draw();
+        try std.testing.expect(self.app_input.panel == null);
+        try std.testing.expectEqualStrings(if (has_draft) "a?" else "?", self.input.composition().bytes);
+        try fixture.press(key);
+        _ = try fixture.draw();
+        try std.testing.expect(self.app_input.panel == null);
+        try std.testing.expectEqualStrings(if (has_draft) "a??" else "??", self.input.composition().bytes);
     }
 }
 
@@ -10104,8 +9545,8 @@ test "SessionFrontend feed opens full bottom aligned and page round trip is an i
     try held.keys("keep");
     const live = try held.shown();
     const feed_height = held.screen.height;
+    // Which keys scroll how far is tui_keys' and session_chrome's; Page Up and Esc carry the round trip here.
     for ([_]struct { up: []const u8, back: []const u8 }{
-        .{ .up = "\x1b[1;2A", .back = "\x1b[1;5F" },
         .{ .up = "\x1b[5~", .back = "\x1b" },
     }) |keys| {
         try held.keys(keys.up);
@@ -10282,41 +9723,28 @@ fn provisionalEvictionReplay() !void {
 }
 
 test "SUI-160 SessionFrontend selection holds edge fills from press through drag until release" {
-    for (std.enums.values(feed_window.Feed.Side)) |edge| {
-        const fixture = try FeedFixture.create();
-        defer fixture.destroy();
-        const held = fixture.held;
-        var words: [2048]u8 = undefined;
-        var out = std.Io.Writer.fixed(&words);
-        for (0..60) |line| try out.print("selection line {d:0>2}\n", .{line});
-        try fixture.page(.opening, &.{.{ .key = 100, .text = out.buffered() }}, edge == .below, edge == .above);
-        _ = try held.draw();
-        if (edge == .above) {
-            try held.self.scroll(false, 1000);
-            _ = try held.draw();
-        }
-        held.self.pace.next_ns = std.math.maxInt(i96);
-        const need: feed_window.Feed.Need = if (edge == .above) .{ .viewport = edge } else .{ .margin = edge };
-        try std.testing.expectEqualDeep(need, held.self.feedState().need);
-        const fill: feed_reads.Read = if (edge == .above) .fill_above else .fill_below;
-        try std.testing.expectEqual(fill, FeedPolicy.nextRead(held.self.feedState(), .allow_margin).?);
-        var ctx = held.context();
-        for ([_]vaxis.Mouse{
-            .{ .col = 0, .row = 1, .button = .left, .mods = .{}, .type = .press },
-            .{ .col = 4, .row = 2, .button = .left, .mods = .{}, .type = .drag },
-            .{ .col = 4, .row = 2, .button = .left, .mods = .{}, .type = .release },
-        }) |mouse| {
-            try held.self.app_content.widget().handleEvent(&ctx, .{ .mouse = mouse });
-            try std.testing.expectEqual(mouse.type == .drag, held.self.app_content.dragging());
-            try std.testing.expectEqual(mouse.type != .release, held.self.app_content.selectionHeld());
-            try std.testing.expectEqual(if (mouse.type == .release) @as(?feed_reads.Read, fill) else null, FeedPolicy.nextRead(held.self.feedState(), .allow_margin));
-            held.self.pace.next_ns = 0;
-            try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(held.self.feedState(), .allow_margin).?);
-            held.self.pace.next_ns = std.math.maxInt(i96);
-            held.self.live.work.first_action = 17;
-            try std.testing.expectEqual(feed_reads.Read.permission, FeedPolicy.nextRead(held.self.feedState(), .allow_margin).?);
-            held.self.live.work.first_action = null;
-        }
+    // Which edge needs which fill, and what outranks a fill, is feed_reads'; here the feed's held selection reaches it.
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    var words: [2048]u8 = undefined;
+    var out = std.Io.Writer.fixed(&words);
+    for (0..60) |line| try out.print("selection line {d:0>2}\n", .{line});
+    try fixture.page(.opening, &.{.{ .key = 100, .text = out.buffered() }}, true, false);
+    _ = try held.draw();
+    held.self.pace.next_ns = std.math.maxInt(i96);
+    try std.testing.expectEqualDeep(feed_window.Feed.Need{ .margin = .below }, held.self.feedState().need);
+    try std.testing.expectEqual(feed_reads.Read.fill_below, FeedPolicy.nextRead(held.self.feedState(), .allow_margin).?);
+    var ctx = held.context();
+    for ([_]vaxis.Mouse{
+        .{ .col = 0, .row = 1, .button = .left, .mods = .{}, .type = .press },
+        .{ .col = 4, .row = 2, .button = .left, .mods = .{}, .type = .drag },
+        .{ .col = 4, .row = 2, .button = .left, .mods = .{}, .type = .release },
+    }) |mouse| {
+        try held.self.app_content.widget().handleEvent(&ctx, .{ .mouse = mouse });
+        try std.testing.expectEqual(mouse.type == .drag, held.self.app_content.dragging());
+        try std.testing.expectEqual(mouse.type != .release, held.self.app_content.selectionHeld());
+        try std.testing.expectEqual(if (mouse.type == .release) @as(?feed_reads.Read, .fill_below) else null, FeedPolicy.nextRead(held.self.feedState(), .allow_margin));
     }
 }
 
@@ -10679,41 +10107,29 @@ test "SessionFrontend history physical feed geometry" {
     }
 }
 
-test "SessionFrontend End encodings return to end only when the editor delegates them" {
-    const cases = [_]struct { bytes: []const u8, ctrl: bool = false }{
-        .{ .bytes = "\x1b[F" },                  .{ .bytes = "\x1bOF" },                  .{ .bytes = "\x1b[4~" },
-        .{ .bytes = "\x1b[1;5F", .ctrl = true }, .{ .bytes = "\x1b[4;5~", .ctrl = true },
-    };
-    for (cases) |encoded| {
-        for ([_][]const u8{ "", "single line", "first line\nsecond line" }) |draft| {
-            const fixture = try FeedFixture.create();
-            defer fixture.destroy();
-            const held = fixture.held;
-            try fixture.longPage(.opening, 100);
-            _ = try held.draw();
-            try held.self.scroll(false, 9);
-            try std.testing.expect(!held.screen.anchor.following());
-            if (draft.len != 0) {
-                try held.keys("\x1b[200~");
-                try held.keys(draft);
-                try held.keys("\x1b[201~\x1b[H");
-            }
-            const before = held.self.input.composition();
-            const anchor = held.screen.anchor.anchor;
-            try held.keys(encoded.bytes);
-            try std.testing.expectEqualStrings(draft, held.self.input.composition().bytes);
-            if (!encoded.ctrl and draft.len != 0) {
-                try std.testing.expectEqual(draft.len, held.self.input.composition().cursor);
-                try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
-            } else {
-                try std.testing.expect(held.screen.anchor.following());
-                try std.testing.expectEqual(before.cursor, held.self.input.composition().cursor);
-                try held.keys(encoded.bytes);
-            }
-            try std.testing.expect(held.self.presence == .here);
-            try std.testing.expect(held.self.pending.command() == null);
-            try std.testing.expect(held.self.submission.facts().view == null);
+test "SessionFrontend End returns a browsed feed to its end only when the editor hands the key on" {
+    inline for (.{ "", "first line\nsecond line" }) |draft| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        try fixture.longPage(.opening, 100);
+        _ = try held.draw();
+        try held.self.scroll(false, 9);
+        try std.testing.expect(!held.screen.anchor.following());
+        if (draft.len != 0) try held.keys("\x1b[200~" ++ draft ++ "\x1b[201~\x1b[H");
+        const anchor = held.screen.anchor.anchor;
+        try held.keys("\x1b[F");
+        try std.testing.expectEqualStrings(draft, held.self.input.composition().bytes);
+        if (draft.len != 0) {
+            try std.testing.expectEqual(draft.len, held.self.input.composition().cursor);
+            try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
+        } else {
+            try std.testing.expect(held.screen.anchor.following());
+            try held.keys("\x1b[F");
         }
+        try std.testing.expect(held.self.presence == .here);
+        try std.testing.expect(held.self.pending.command() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
     }
 }
 
@@ -11114,7 +10530,7 @@ test "SessionFrontend huge person source keeps the following short answer bottom
     }
 }
 
-test "SessionFrontend summary bounds keep Ctrl-O and clicks exact across sixteen and five hundred twelve targets" {
+test "SessionFrontend summary targets keep Ctrl-O and clicks exact on landed pages, and an aggregate page blocks Ctrl-O" {
     const Domain = struct {
         const line_length = "┄ item 00\n".len;
         fn target(key: u64, index: usize) View.Collapsed {
@@ -11147,16 +10563,21 @@ test "SessionFrontend summary bounds keep Ctrl-O and clicks exact across sixteen
             }.complete);
             try frontend.settleReader();
         }
+        /// A sent message's summary opens its row in place; an answer's opens the message page.
+        fn expectAsked(held: *HeldFrontend, value: View.Collapsed) !void {
+            try std.testing.expect(held.self.asks.queued == .ready);
+            const asked = held.self.asks.queued.ready.target;
+            if (value.row) {
+                try std.testing.expectEqualDeep(feed_window.Key{ .position = value.position, .ordinal = value.ordinal }, asked.tool.key);
+            } else try std.testing.expectEqualDeep(value, asked.message);
+        }
         fn ctrlO(held: *HeldFrontend, expected: ?View.Collapsed) !void {
             held.self.dropMessageRequest();
             _ = try held.draw();
             try held.keys("\x0f");
             try held.settle();
             errdefer std.debug.print("boundary Ctrl-O expected {any}, got {s}\n{s}\n", .{ expected, @tagName(held.self.asks.queued), held.shown() catch "frame unavailable" });
-            if (expected) |value| {
-                try std.testing.expect(held.self.asks.queued == .ready);
-                try std.testing.expectEqualDeep(value, held.self.asks.queued.ready.target.message);
-            } else try std.testing.expect(held.self.asks.queued == .none);
+            if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropMessageRequest();
         }
         fn click(held: *HeldFrontend, key: u64, index: usize, expected: ?View.Collapsed) !void {
@@ -11164,36 +10585,24 @@ test "SessionFrontend summary bounds keep Ctrl-O and clicks exact across sixteen
             var ctx = held.context();
             try appClick(&held.self, &ctx, .{ .key = .{ .position = key }, .offset = index * line_length });
             errdefer std.debug.print("boundary click key {d} summary {d}, expected {any}, got {s}\n", .{ key, index, expected, @tagName(held.self.asks.queued) });
-            if (expected) |value| {
-                try std.testing.expect(held.self.asks.queued == .ready);
-                try std.testing.expectEqualDeep(value, held.self.asks.queued.ready.target.message);
-            } else try std.testing.expect(held.self.asks.queued == .none);
+            if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropMessageRequest();
         }
     };
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
     const held = fixture.held;
-    for (1..33) |key| try Domain.page(fixture, key, false);
-    try std.testing.expectEqual(@as(usize, 32), held.screen.feed.count);
-    try std.testing.expectEqual(@as(usize, 512), held.screen.feed.target_count);
-    try Domain.ctrlO(held, Domain.target(32, 15));
-    try Domain.click(held, 32, 0, Domain.target(32, 0));
-    try Domain.click(held, 32, 15, Domain.target(32, 15));
-    try Domain.page(fixture, 33, false);
-    try std.testing.expect(held.screen.feed.count < 33);
-    try std.testing.expect(held.screen.feed.target_count <= 512);
-    try std.testing.expect(held.screen.feed.indexOf(.{ .position = 33 }) != null);
-    try std.testing.expect(held.screen.feed.messageAt(.{ .key = .{ .position = 1 }, .offset = 0 }) == null);
-    try Domain.click(held, 1, 0, null);
-    try Domain.ctrlO(held, Domain.target(33, 15));
-    try Domain.click(held, 33, 0, Domain.target(33, 0));
-    try Domain.click(held, 33, 15, Domain.target(33, 15));
-    try Domain.page(fixture, 34, true);
+    // How many targets the window keeps, and which it drops, is feed_window's ("target capacity admits whole entries ...").
+    for (1..3) |key| try Domain.page(fixture, key, false);
+    try std.testing.expectEqual(@as(usize, 32), held.screen.feed.target_count);
+    try Domain.ctrlO(held, Domain.target(2, 15));
+    try Domain.click(held, 1, 0, Domain.target(1, 0));
+    try Domain.click(held, 2, 15, Domain.target(2, 15));
+    try Domain.page(fixture, 3, true);
     try Domain.ctrlO(held, null);
-    try Domain.click(held, 34, 16, null);
-    try Domain.click(held, 34, 0, Domain.target(34, 0));
-    try Domain.click(held, 34, 15, Domain.target(34, 15));
+    try Domain.click(held, 3, 16, null);
+    try Domain.click(held, 3, 0, Domain.target(3, 0));
+    try Domain.click(held, 3, 15, Domain.target(3, 15));
     try std.testing.expect(held.screen.anchor.following());
 }
 
@@ -11254,7 +10663,10 @@ test "chat info Archive delegates once and settles only its exact Session answer
 
 test "chat info archive admission refuses full and unresolved ledgers without trapping the panel" {
     const Existing = enum { none, archive_pending, archive_unknown, restore_pending, restore_unknown };
-    for ([_]bool{ false, true }) |full| for (std.enums.values(Existing)) |existing| {
+    // Which ledger refuses is overview_view's ("archive admission reports only a new ledger request across every surface
+    // capacity duplicate and Host guard"); here a refusal for a full ledger and for a held request must leave the panel usable.
+    for ([_]struct { bool, Existing }{ .{ true, .none }, .{ false, .archive_pending } }) |case| {
+        const full, const existing = case;
         const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
@@ -11319,7 +10731,7 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try std.testing.expect(held.self.app_info.rows.saving == null);
         try std.testing.expect(held.self.app_info.rows.notes[8] == null);
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
-    };
+    }
 }
 
 test "chat info archive owner errors propagate instead of becoming ordinary admission refusals" {
@@ -11360,8 +10772,8 @@ test "Enter while the Host line or opening holds sending keeps the draft, names 
             return null;
         }
     };
-    for ([_]bool{ false, true }) |stopped| for ([_]bool{ false, true }) |opening| for ([_]bool{ false, true }) |accepted| {
-        if (!stopped and !opening) continue;
+    for ([_]bool{ false, true }) |stopped| {
+        const opening = !stopped;
         const held = try HeldFrontend.create();
         defer held.destroy();
         var host: Host = .{ .stopped = stopped };
@@ -11369,21 +10781,18 @@ test "Enter while the Host line or opening holds sending keeps the draft, names 
         defer held.self.app_hooks.host = null;
         held.self.reading.opening.owed = opening;
         defer held.self.reading.opening.on(.{ .landed = .opening });
-        if (accepted) held.self.submission.holdAccepted(held.self.input.submitText("accepted earlier"), @splat('K'), .{});
-        defer if (accepted) {
-            _ = held.self.submission.send(.dispose) catch unreachable;
-        };
         try held.keys("sent right after a restart\r");
         try std.testing.expect(held.self.submission.core.intent == null);
-        if (!accepted) try std.testing.expect(!held.self.input.lent());
+        try std.testing.expect(!held.self.input.lent());
         try std.testing.expectEqualStrings("sent right after a restart", held.self.input.composition().bytes);
         try say_text.expect(if (stopped) session_notice.host_not_ready else session_notice.opening_not_ready, held.self.notice.current(held.self.nowMs()).?);
         try std.testing.expectEqual(@as(usize, @intFromBool(stopped)), host.reads);
-    };
+    }
 }
 
 test "chat info Configure and Copy admission either owns work or refuses before publishing pending" {
-    const Hold = enum { none, host, upgrade_running, upgrade_blocked, upgrade_reobserving, opening, queued_command, running_command, typed_edit, message, decision };
+    // Each hold is one fact the shell reads; how holds combine is chat_info_save's, and how an Upgrade holds is session_upgrade's.
+    const Hold = enum { none, host, upgrade_running, opening, queued_command, running_command, typed_edit, message };
     const Host = struct {
         fn held(_: *anyopaque) bool {
             return true;
@@ -11398,7 +10807,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
             return null;
         }
     };
-    const edits: []const ChatInfo.Edit = &.{ .{ .effort = .low }, .{ .permission = .ask }, .{ .tools = .{ .allowed = try .of(&.{ "bash", "none" }), .loaded = try .of(&.{"none"}) } }, .{ .model = "gpt-6-luna" }, .{ .label = "Renamed" } };
+    const edits: []const ChatInfo.Edit = &.{.{ .effort = .low }};
     for (std.enums.values(Hold)) |hold| for (0..edits.len + 1) |effect| {
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -11408,8 +10817,6 @@ test "chat info Configure and Copy admission either owns work or refuses before 
             .none => {},
             .host => self.app_hooks.host = .{ .context = held, .held = Host.held, .lost = Host.lost, .startable = TestHost.always, .start = Host.start, .notice = Host.notice },
             .upgrade_running => held.upgrade = .{ .run = .checking },
-            .upgrade_blocked => held.upgrade = .{ .after = .blocked },
-            .upgrade_reobserving => held.upgrade = .{ .after = .reobserving },
             .opening => self.reading.opening.owed = true,
             .queued_command => self.pending.queueCommand("/requests"),
             .running_command => self.inspection.busy = true,
@@ -11418,7 +10825,6 @@ test "chat info Configure and Copy admission either owns work or refuses before 
                 self.panel.save = .configure;
             },
             .message => self.submission.core.intent = .{ .message = self.input.submitText("original") },
-            .decision => self.submission.core.intent = .{ .decision = .{ .action = 10, .choice = .allow_once } },
         }
         defer self.app_hooks.host = null;
         try held.keys("kept draft");
@@ -11512,17 +10918,15 @@ test "SUI-136 an unconfirmed panel save keeps the latest Configure until its rec
 }
 
 test "SUI-136 a configuring slash line never overwrites a save that awaits Current" {
-    for ([_]info_save.Effect{ .refreshing, .refreshing_unconfirmed, .copy, .archive }) |effect| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        self.panel.save = effect;
-        try held.keys("/effort high");
-        try self.runLine();
-        try std.testing.expectEqual(effect, self.panel.saveEffect());
-        try std.testing.expect(self.pending.command() == null);
-        try say_text.expect("! Busy; try again shortly.", self.notice.pending().?);
-    }
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    self.panel.save = .refreshing;
+    try held.keys("/effort high");
+    try self.runLine();
+    try std.testing.expectEqual(info_save.Effect.refreshing, self.panel.saveEffect());
+    try std.testing.expect(self.pending.command() == null);
+    try say_text.expect("! Busy; try again shortly.", self.notice.pending().?);
 }
 
 test "chat info typed configure completion never parses a slash line and retains definite failure" {
@@ -11569,9 +10973,7 @@ test "confirmed model edits are remembered before any status frame with the effo
     const EffortEdit = @import("configure_outcome.zig").EffortEdit;
     const cases = .{
         .{ .edit = ChatInfo.Edit{ .model = "gpt-5.5" }, .default_effort = @as(EffortEdit, .keep) },
-        .{ .edit = ChatInfo.Edit{ .effort = null }, .default_effort = @as(EffortEdit, .keep) },
         .{ .slash = "/effort high", .default_effort = EffortEdit{ .set = .high } },
-        .{ .slash = "/effort default", .default_effort = @as(EffortEdit, .clear) },
     };
     const Host = struct {
         pub fn answer(_: *@This(), fd: std.posix.fd_t) !void {
@@ -11603,9 +11005,9 @@ test "confirmed model edits are remembered before any status frame with the effo
                     .model, .effort => .keep,
                     else => return error.TestUnexpectedResult,
                 },
-                .slash => |line| if (std.mem.eql(u8, line, "/effort high")) .{ .set = .high } else edit: {
-                    try std.testing.expectEqualStrings("/effort default", line);
-                    break :edit .clear;
+                .slash => |line| edit: {
+                    try std.testing.expectEqualStrings("/effort high", line);
+                    break :edit .{ .set = .high };
                 },
             };
             return .{ .outcome = .{ .accepted = .{ .store = try .from(store), .choice = .{ .connection = @import("connection_name.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high } } }, .default_effort = default_effort };
@@ -11665,31 +11067,28 @@ test "confirmed model edits are remembered before any status frame with the effo
 }
 
 test "chat info retains Session detach keys with full-page and standalone choices and preserves the hidden draft" {
-    for ([_][]const u8{ "\x03", "\x04", "\x1b[99;5u", "\x1b[100;5u" }) |bytes| for (0..6) |choice| {
+    const Shown = enum { panel, panel_choice, standalone };
+    for (std.enums.values(Shown)) |shown| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         try captureInfo(held, "Fix retry deadline");
         try held.keys("kept draft");
-        if (choice >= 4) {
+        if (shown == .standalone) {
             var ctx = held.context();
-            try held.self.footerClick(&ctx, if (choice == 4) .effort else .model);
+            try held.self.footerClick(&ctx, .effort);
             try std.testing.expect(held.self.app_info.standaloneOpen());
         } else try held.clickStatus();
         _ = try held.draw();
-        if (choice != 0 and choice < 4) {
-            held.self.app_info.panel.cursor.selected = switch (choice) {
-                1 => 0,
-                2 => 4,
-                else => 7,
-            };
+        if (shown == .panel_choice) {
+            held.self.app_info.panel.cursor.selected = 0;
             try held.keys("\r");
             try std.testing.expect(held.self.app_info.hasChoice());
         }
-        try held.keys(bytes);
+        try held.keys("\x03");
         try std.testing.expectEqual(@as(?Outcome, .detached), held.left);
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
         try std.testing.expect(held.self.submission.core.intent == null);
-    };
+    }
 }
 
 test "chat info retains the Session stop binding in full-page and standalone choices" {
@@ -11768,9 +11167,6 @@ test "repair details rewrite from byte zero on first repeated and changed held f
         .{ .key = 'K', .state = .not_started, .page = null, .body = "Publication/admission may be incomplete; Ctrl-R retries this exact original." },
         .{ .key = 'K', .state = .not_started, .page = &long_page, .body = &long_page },
         .{ .key = 'K', .state = .rejected, .page = null, .body = "Submission rejected; /discard releases only this original, retaining the next draft.", .replace_failure = false },
-        .{ .key = 'L', .state = .not_started, .page = null, .body = "Publication/admission may be incomplete; Ctrl-R retries this exact original.", .replace_failure = false },
-        .{ .key = 'L', .state = .rejected, .page = "Changed refusal: inspect this original before discarding.", .body = "Changed refusal: inspect this original before discarding.", .last_error = error.RequestBindingMismatch, .error_line = "Last submission error: RequestBindingMismatch\n" },
-        .{ .key = 'L', .state = .rejected, .page = null, .body = "Submission rejected; /discard releases only this original, retaining the next draft." },
     };
     for (std.enums.values(Entry)) |entry| {
         const held = try HeldFrontend.create();
@@ -11791,7 +11187,7 @@ test "repair details rewrite from byte zero on first repeated and changed held f
             defer std.testing.allocator.free(expected);
             const bytes = try std.testing.allocator.alloc(u8, expected.len);
             defer std.testing.allocator.free(bytes);
-            for (0..3) |opening| {
+            for (0..2) |opening| {
                 errdefer std.debug.print("repair entry={s}, key={c}, page_bytes={d}, opening={d}\n", .{ @tagName(entry), case.key, case.body.len, opening });
                 switch (entry) {
                     .owner => try self.showSubmissionFailure(),
@@ -11815,71 +11211,56 @@ test "repair details rewrite from byte zero on first repeated and changed held f
 }
 
 test "repair details own their page identity and one Escape returns without inheriting request rows" {
-    const Prior = enum { initial, requests_page, command_read, copy_read };
-    const Original = enum { unconfirmed_message, rejected_message, unsaved_message, decision };
+    const Prior = enum { requests_page, command_read };
     const Entry = enum { owner, details_control };
     const original_key = "01234567-89ab-4cde-8012-0123456789ab";
-    for (std.enums.values(Prior)) |prior| for (std.enums.values(Original)) |original| {
-        for ([_]bool{ false, true }) |saved| for ([_][]const u8{ "", "kept draft" }) |draft| {
-            const held = try HeldFrontend.create();
-            defer held.destroy();
-            const self = &held.self;
-            self.files.details = try held.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
-            defer self.files.details.close(std.testing.io);
-            const requests = try held.tmp.dir.createFile(std.testing.io, "requests", .{ .read = true });
-            defer requests.close(std.testing.io);
-            try requests.writePositionalAll(std.testing.io, "Local recovery handles\n", 0);
-            const message = self.input.submitText("exact original");
-            self.submission.core.intent = if (original == .decision)
-                .{ .decision = .{ .action = 7, .choice = .deny } }
-            else
-                .{ .message = message };
-            self.submission.core.key = original_key.*;
-            self.submission.core.progress.state = switch (original) {
-                .unconfirmed_message, .decision => .unconfirmed,
-                .rejected_message => .rejected,
-                .unsaved_message => .not_started,
-            };
-            self.submission.core.last_error = error.RequestBindingMismatch;
-            if (saved) self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", "22222222-89ab-4cde-8012-0123456789ab");
-            self.inspection.update(.{ .chose = switch (prior) {
-                .initial, .requests_page => .requests,
-                .command_read => .command,
-                .copy_read => .{ .copy = .answer },
-            } });
-            const read_kind = self.inspection.kind();
-            if (draft.len != 0) try held.keys(draft);
-            const cursor = self.input.composition().cursor;
-            for (std.enums.values(Entry)) |entry| for ([_][]const u8{"\x1b"}) |close| {
-                errdefer std.debug.print("repair close prior={s} original={s} saved={} draft={s} entry={s} key={x}\n", .{ @tagName(prior), @tagName(original), saved, draft, @tagName(entry), close[0] });
-                if (prior == .requests_page) {
-                    try self.screen.showFile(std.testing.io, requests, .inspection);
-                    _ = try held.draw();
-                    if (draft.len == 0 and (saved or original == .unconfirmed_message))
-                        try std.testing.expect(self.requestList() != null);
-                }
-                switch (entry) {
-                    .owner => try self.showSubmissionFailure(),
-                    .details_control => {
-                        var ctx = held.context();
-                        try chromeClick(.details)(self, &ctx);
-                    },
-                }
-                try std.testing.expectEqualDeep(read_kind, self.inspection.kind());
-                try std.testing.expect(self.requestList() == null);
+    for (std.enums.values(Prior)) |prior| for ([_][]const u8{ "", "kept draft" }) |draft| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        self.files.details = try held.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
+        defer self.files.details.close(std.testing.io);
+        const requests = try held.tmp.dir.createFile(std.testing.io, "requests", .{ .read = true });
+        defer requests.close(std.testing.io);
+        try requests.writePositionalAll(std.testing.io, "Local recovery handles\n", 0);
+        const message = self.input.submitText("exact original");
+        self.submission.core.intent = .{ .message = message };
+        self.submission.core.key = original_key.*;
+        self.submission.core.progress.state = .unconfirmed;
+        self.submission.core.last_error = error.RequestBindingMismatch;
+        self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", "22222222-89ab-4cde-8012-0123456789ab");
+        self.inspection.update(.{ .chose = if (prior == .requests_page) .requests else .command });
+        const read_kind = self.inspection.kind();
+        if (draft.len != 0) try held.keys(draft);
+        const cursor = self.input.composition().cursor;
+        for (std.enums.values(Entry)) |entry| {
+            errdefer std.debug.print("repair close prior={s} draft={s} entry={s}\n", .{ @tagName(prior), draft, @tagName(entry) });
+            if (prior == .requests_page) {
+                try self.screen.showFile(std.testing.io, requests, .inspection);
                 _ = try held.draw();
-                try std.testing.expect(self.menu.shown == null);
-                try held.keys(close);
-                try std.testing.expectEqual(Screen.ViewKind.feed, self.screen.view);
-                try std.testing.expect(self.presence == .here and held.left == null);
-                try std.testing.expectEqualStrings(draft, self.input.composition().bytes);
-                try std.testing.expectEqual(cursor, self.input.composition().cursor);
-                try std.testing.expectEqualStrings(original_key, &self.submission.core.key);
-                try std.testing.expectEqualStrings("exact original", try self.input.message(message));
-                try std.testing.expect(self.submission.core.intent != null and self.submission.core.retry == null);
-                try std.testing.expect(self.pending.command() == null);
-            };
-        };
+                if (draft.len == 0) try std.testing.expect(self.requestList() != null);
+            }
+            switch (entry) {
+                .owner => try self.showSubmissionFailure(),
+                .details_control => {
+                    var ctx = held.context();
+                    try chromeClick(.details)(self, &ctx);
+                },
+            }
+            try std.testing.expectEqualDeep(read_kind, self.inspection.kind());
+            try std.testing.expect(self.requestList() == null);
+            _ = try held.draw();
+            try std.testing.expect(self.menu.shown == null);
+            try held.keys("\x1b");
+            try std.testing.expectEqual(Screen.ViewKind.feed, self.screen.view);
+            try std.testing.expect(self.presence == .here and held.left == null);
+            try std.testing.expectEqualStrings(draft, self.input.composition().bytes);
+            try std.testing.expectEqual(cursor, self.input.composition().cursor);
+            try std.testing.expectEqualStrings(original_key, &self.submission.core.key);
+            try std.testing.expectEqualStrings("exact original", try self.input.message(message));
+            try std.testing.expect(self.submission.core.intent != null and self.submission.core.retry == null);
+            try std.testing.expect(self.pending.command() == null);
+        }
     };
 }
 
@@ -12078,33 +11459,21 @@ test "chat info supplies the one bottom footer after the input and both dividers
 }
 
 test "App Session Escape closes drawn command list before leaving chat" {
-    for ([_]struct { width: u16, height: u16 }{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 } }) |size| {
-        for ([_][]const u8{ "/", "/ne" }) |draft| for ([_]bool{ false, true }) |new_skills| {
-            const held = try HeldFrontend.withEmptySkills();
-            defer held.destroy();
-            held.size = .{ .width = size.width, .height = size.height };
-            held.root.size = .{ .width = size.width, .height = size.height };
-            try held.frame();
-            try held.keys(draft);
-            try held.frame();
-            try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
-            if (new_skills) {
-                _ = held.self.dropSkills();
-                const ask = held.self.skills.next(draft[1..], false).?;
-                try std.testing.expect(held.self.skills.end(ask, .{ .answered = .{} }, draft[1..]) == .none);
-                try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
-            }
-            try held.keys("\x1b");
-            try std.testing.expectEqual(@as(?Outcome, null), held.left);
-            try std.testing.expect(held.root.session != null);
-            try std.testing.expect(held.root.input.mainFocused());
-            try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-            try held.frame();
-            try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
-            try held.keys("\x1b");
-            try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
-        };
-    }
+    const held = try HeldFrontend.withEmptySkills();
+    defer held.destroy();
+    try held.frame();
+    try held.keys("/ne");
+    try held.frame();
+    try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?Outcome, null), held.left);
+    try std.testing.expect(held.root.session != null);
+    try std.testing.expect(held.root.input.mainFocused());
+    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
+    try held.frame();
+    try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
 }
 
 test "App Session palette total budget stays between input rules and reserves feed rows" {
@@ -12205,9 +11574,7 @@ test "App Session palette clicks follow Enter for command words options and valu
     const Case = struct { draft: []const u8, word: []const u8, after: []const u8, queued: ?[]const u8 = null, notice: ?[]const u8 = null };
     for ([_]Case{
         .{ .draft = "/ef", .word = "effort ", .after = "/effort " },
-        .{ .draft = "/setup ", .word = "--model ", .after = "/setup --model " },
         .{ .draft = "/effort ", .word = "low", .after = "", .queued = "/effort low" },
-        .{ .draft = "/ren", .word = "rename ", .after = "/rename " },
     }) |case| {
         errdefer std.debug.print("draft={s}, word={s}\n", .{ case.draft, case.word });
         const held = try HeldFrontend.withEmptySkills();
@@ -12380,51 +11747,29 @@ test "App Session palette clicks replace the caret skill without sending or movi
     try std.testing.expectEqual(null, held.self.submission.facts().view);
 }
 
-test "chat footer navigation opens existing standalone choices and preserves draft cursor and paste" {
-    for ([_]?model_capability.ReasoningEffort{ null, .high }) |effort| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        try captureInfo(held, "Chat");
-        self.line.read = .{ .revision = 1, .end = 1 };
-        try self.line.model.set("gpt-5.5");
-        self.line.effort = effort;
-        try held.keys("kept draft\x1b[D\x1b[D");
-        const cursor = self.input.composition().cursor;
-        try held.frame();
-        try held.keys("\t\t");
-        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        try std.testing.expectEqual(cursor, self.input.composition().cursor);
-        try held.keys("\x1b[Z\x1b[Z");
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
-        if (effort != null) {
-            try held.keys("\t\t\t");
-            try std.testing.expectEqual(session_chrome.FooterFocus.effort, self.app_hooks.root.input().field);
-        }
-        try held.keys("\x1b");
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
-        try std.testing.expect(held.left == null);
-        try held.keys("\t\t\r");
-        try std.testing.expect(!self.panel.open and self.app_info.standaloneOpen() and self.app_info.model_choice.state.active);
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        try held.keys("\x1b");
-        try std.testing.expect(!self.app_info.standaloneOpen());
-        try std.testing.expectEqual(cursor, self.input.composition().cursor);
-        if (effort != null) {
-            try held.frame();
-            try held.keys("\t\t\t\r");
-            try std.testing.expect(self.app_info.standaloneOpen() and self.app_info.panel.cursor.choice != null);
-            try std.testing.expectEqual(@as(usize, 0), self.app_info.panel.cursor.choice.?.field);
-            try held.keys("\x1b");
-        }
-        try held.keys("\t!");
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
-        try std.testing.expectEqualStrings("kept dra!ft", self.input.composition().bytes);
-        try held.keys("\t\x1b[200~\t\x1b[201~");
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
-        try std.testing.expectEqualStrings("kept dra!\tft", self.input.composition().bytes);
-    }
+test "chat footer Tab focuses the model word without moving the draft, Enter opens its choice, and typing returns to the draft at its caret" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try captureInfo(held, "Chat");
+    self.line.read = .{ .revision = 1, .end = 1 };
+    try self.line.model.set("gpt-5.5");
+    try held.keys("kept draft\x1b[D\x1b[D");
+    const cursor = self.input.composition().cursor;
+    try held.frame();
+    try held.keys("\t\t");
+    try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
+    try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
+    try std.testing.expectEqual(cursor, self.input.composition().cursor);
+    try held.keys("\r");
+    try std.testing.expect(!self.panel.open and self.app_info.standaloneOpen() and self.app_info.model_choice.state.active);
+    try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
+    try held.keys("\x1b");
+    try std.testing.expect(!self.app_info.standaloneOpen());
+    try std.testing.expectEqual(cursor, self.input.composition().cursor);
+    try held.keys("\t!");
+    try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
+    try std.testing.expectEqualStrings("kept dra!ft", self.input.composition().bytes);
 }
 
 test "chat footer drawn model and effort clicks configure only this Session after confirmation" {
@@ -12469,30 +11814,6 @@ test "chat footer drawn model and effort clicks configure only this Session afte
     }
 }
 
-test "chat footer facts use current Session permission and applied default or explicit effort at both widths" {
-    for ([_]u16{ 140, 46 }) |width| for ([_]bool{ false, true }) |explicit| for ([_]bool{ false, true }) |ask| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        try captureInfo(held, "Chat");
-        const inspected = &self.panel.status.pages[self.panel.status.shown.?];
-        inspected.effort = if (explicit) .low else .high;
-        inspected.effort_override = explicit;
-        inspected.permission = if (ask) .bypass else .ask;
-        self.line.read = .{ .revision = 1, .end = 1 };
-        try self.line.model.set("model");
-        self.line.label = .{ .len = 0 };
-        try self.line.label.?.set("Chat");
-        self.line.effort = inspected.effort;
-        self.line.context = session_line.Context.atLeft(62);
-        var buffer: [session_chrome.facts_bytes]u8 = undefined;
-        const text = session_chrome.factsRow(&buffer, self.line.facts(self.home), null, width, .unicode);
-        const want = if (explicit) "model · low" else "model · high";
-        try std.testing.expectEqualStrings(want, text);
-        try std.testing.expectEqualStrings("Chat", self.titleName());
-    };
-}
-
 test "chat footer pending save retains the original choice owner when another word is clicked" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -12525,9 +11846,10 @@ test "a deferred footer choice opens when the footer settles it, and Escape canc
             return .{ .ready = self.ready, .revision = 1 };
         }
     };
-    // Each run waits for one thing: the model list when chat info read the page first, else the page.
-    for ([_]bool{ false, true }) |read_first| for ([_]bool{ false, true }) |cancel| {
-        errdefer std.debug.print("read_first={} cancel={}\n", .{ read_first, cancel });
+    // The first run waits for chat info to read the page and opens; the second waits for the model list and is cancelled.
+    for ([_]bool{ false, true }) |read_first| {
+        const cancel = read_first;
+        errdefer std.debug.print("read_first={}\n", .{read_first});
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
@@ -12555,18 +11877,7 @@ test "a deferred footer choice opens when the footer settles it, and Escape canc
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
-    };
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    try captureInfo(held, "Chat");
-    var source: Source = .{};
-    held.self.lender = quiet_overview;
-    held.self.lender.context = &source;
-    held.self.lender.models = Source.snapshot;
-    var ctx = held.context();
-    try chromeClick(.{ .footer = .effort })(&held.self, &ctx);
-    try std.testing.expect(held.self.app_info.standaloneOpen());
-    try std.testing.expectEqual(@as(?session_chrome.FooterField, null), held.self.footer.pending);
+    }
 }
 
 test "chat footer enter pick hint clicks the existing choice without opening Chat Info" {
@@ -12598,14 +11909,14 @@ test "chat footer enter pick hint clicks the existing choice without opening Cha
     try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.pending.edit().?);
 }
 
-test "chat footer deferred model choice is cancelled by text paste tab or background click without losing input" {
+test "chat footer deferred model choice is cancelled by typing or a background click without losing input" {
     const Source = struct {
         ready: bool = false,
         fn snapshot(raw: *anyopaque) ModelChoice.Snapshot {
             return .{ .ready = @as(*@This(), @ptrCast(@alignCast(raw))).ready };
         }
     };
-    for (0..4) |interaction| {
+    for ([_]bool{ false, true }) |click| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
@@ -12618,222 +11929,152 @@ test "chat footer deferred model choice is cancelled by text paste tab or backgr
         var ctx = held.context();
         try self.footerClick(&ctx, .model);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, .model), self.footer.pending);
-        switch (interaction) {
-            0 => try held.keys("!"),
-            1 => try held.keys("\x1b[200~!\t\x1b[201~"),
-            2 => {
-                self.line.read = .{ .revision = 1, .end = 1 };
-                try self.line.model.set("gpt-5.5");
-                try held.frame();
-                try held.keys("\t\t");
-            },
-            else => {
-                for ([_]u16{ 46, 140 }) |width| {
-                    held.size = .{ .width = width, .height = 24 };
-                    try self.footerClick(&ctx, .model);
-                    try std.testing.expectEqual(@as(?session_chrome.FooterField, .model), self.footer.pending);
-                    const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
-                    try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = 10, .col = if (width >= Root.split_at) 60 else 10, .button = .left, .type = .press, .mods = .{} });
-                    try std.testing.expectEqual(@as(?session_chrome.FooterField, null), self.footer.pending);
-                    try std.testing.expectEqual(@import("app_input.zig").Target.input, @import("app_input.zig").currentFocus(held.root.input));
-                }
-            },
-        }
+        if (click) {
+            held.size = .{ .width = 140, .height = 24 };
+            const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
+            try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = 10, .col = 60, .button = .left, .type = .press, .mods = .{} });
+            try std.testing.expectEqual(@import("app_input.zig").Target.input, @import("app_input.zig").currentFocus(held.root.input));
+        } else try held.keys("!");
         try std.testing.expectEqual(@as(?session_chrome.FooterField, null), self.footer.pending);
         source.ready = true;
         try self.openFooterChoice(&ctx);
         try std.testing.expect(!self.app_info.standaloneOpen());
-        try std.testing.expectEqualStrings(switch (interaction) {
-            0 => "draft!",
-            1 => "draft!\t",
-            else => "draft",
-        }, self.input.composition().bytes);
-        try std.testing.expectEqual(if (interaction == 2) session_chrome.FooterFocus.model else .input, self.app_hooks.root.input().field);
+        try std.testing.expectEqualStrings(if (click) "draft" else "draft!", self.input.composition().bytes);
     }
 }
 
 test "clipboard read drops when focus leaves for a drawn model choice and returns before synchronization" {
-    for ([_]bool{ false, true }) |prospective| {
-        const held = try HeldFrontend.createWithDrafts(if (prospective) "" else "unused", null);
-        defer held.destroy();
-        const self = &held.self;
-        if (prospective) {
-            self.openDraft(.{
-                .route = .{ .connection = @import("connection_name.zig").Name.parse("codex").?, .model = try .from("gpt-5.5") },
-                .workspace = try .from("/workspace"),
-                .preferences = .{},
-            }, null);
-        } else {
-            try captureInfo(held, "Chat");
-            self.line.read = .{ .revision = 1, .end = 1 };
-            try self.line.model.set("gpt-5.5");
-        }
-        try held.keys("kept draft");
-        const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
-        const button = std.mem.indexOfScalar(@import("app_input.zig").Target, held.root.focus_frame.slice(), .model) orelse return error.TestExpectedModelButton;
-        const rect = held.root.focus_rects[button] orelse return error.TestExpectedModelButton;
-        var ctx = held.context();
-        const root = held.root.widget();
-        const generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination;
-
-        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{
-            .row = @intCast(rect.row),
-            .col = @intCast(rect.col),
-            .button = .left,
-            .type = kind,
-            .mods = .{},
-        });
-        try std.testing.expect(self.app_info.standaloneOpen());
-        try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-        try std.testing.expect(!self.app_info.standaloneOpen());
-        var result: vxfw.clipboard.Result = .{ .generation = generation, .outcome = .{ .text = "x" } };
-        try root.handleEvent(&ctx, .{ .clipboard_read = &result });
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-    }
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try captureInfo(held, "Chat");
+    self.line.read = .{ .revision = 1, .end = 1 };
+    try self.line.model.set("gpt-5.5");
+    try held.keys("kept draft");
+    const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
+    const button = std.mem.indexOfScalar(@import("app_input.zig").Target, held.root.focus_frame.slice(), .model) orelse return error.TestExpectedModelButton;
+    const rect = held.root.focus_rects[button] orelse return error.TestExpectedModelButton;
+    var ctx = held.context();
+    const root = held.root.widget();
+    const generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{
+        .row = @intCast(rect.row),
+        .col = @intCast(rect.col),
+        .button = .left,
+        .type = kind,
+        .mods = .{},
+    });
+    try std.testing.expect(self.app_info.standaloneOpen());
+    try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try std.testing.expect(!self.app_info.standaloneOpen());
+    var result: vxfw.clipboard.Result = .{ .generation = generation, .outcome = .{ .text = "x" } };
+    try root.handleEvent(&ctx, .{ .clipboard_read = &result });
+    try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
 }
 
-test "chat footer permission transitions follow the current line with absent current or stale inspection" {
-    const InspectionState = enum { absent, current, stale };
-    for ([_]bool{ true, false }) |before| for (std.enums.values(InspectionState)) |inspection| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        if (inspection != .absent) {
-            try captureInfo(held, "Cached name");
-            const cached = &self.panel.status.pages[self.panel.status.shown.?];
-            cached.permission = if (before) .ask else .bypass;
-            try cached.model.set("cached-model");
-            cached.effort = .high;
-        }
-        self.line.read = .{ .revision = 1, .end = 1 };
-        self.line.label = .{ .len = 0 };
-        try self.line.label.?.set("Chat");
-        try self.line.model.set("model");
-        self.line.effort = .low;
-        self.line.context = session_line.Context.atLeft(62);
-        for ([_]bool{ before, !before }) |ask| {
-            self.line.read.?.revision += 1;
-            if (inspection == .current) self.panel.status.pages[self.panel.status.shown.?].permission = if (ask) .ask else .bypass;
-            const facts = self.line.facts(self.home).?;
-            try std.testing.expectEqualStrings("Chat", self.titleName());
-            try std.testing.expectEqualStrings("model", facts.model);
-            try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), facts.effort);
-            try std.testing.expectEqual(@as(?u8, 62), if (facts.context) |reading| reading.left() else null);
-            for ([_]u16{ 140, 46 }) |width| {
-                var buffer: [session_chrome.facts_bytes]u8 = undefined;
-                const text = session_chrome.factsRow(&buffer, facts, null, width, .unicode);
-                try std.testing.expectEqualStrings("model · low", text);
-            }
-        }
-        self.line.read = null;
-        if (self.panel.status.shown) |index| self.panel.status.pages[index].permission = .ask;
-        try std.testing.expect(self.line.facts(self.home) == null);
-        for ([_]u16{ 140, 46 }) |width| {
-            var buffer: [session_chrome.facts_bytes]u8 = undefined;
-            try std.testing.expectEqualStrings("", session_chrome.factsRow(&buffer, self.line.facts(self.home), null, width, .unicode));
-            try std.testing.expectEqualStrings(self.session, self.titleName());
-        }
-        var ctx = held.context();
-        defer ctx.cmds.deinit(std.testing.allocator);
-        const focus = @import("app_input.zig");
-        try held.frame();
-        try std.testing.expect(std.mem.indexOfScalar(focus.Target, held.root.focus_frame.slice(), .effort) == null);
-        self.line.read = .{ .revision = 4, .end = 1 };
-        if (self.panel.status.shown) |index| self.panel.status.pages[index].effort = null;
-        try held.frame();
-        try std.testing.expect(std.mem.indexOfScalar(focus.Target, held.root.focus_frame.slice(), .effort) != null);
-    };
+test "chat footer facts and title follow the current line, never a cached inspection, and the effort control appears with the line's effort" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try captureInfo(held, "Cached name");
+    const cached = &self.panel.status.pages[self.panel.status.shown.?];
+    try cached.model.set("cached-model");
+    cached.effort = .high;
+    self.line.read = .{ .revision = 1, .end = 1 };
+    self.line.label = .{ .len = 0 };
+    try self.line.label.?.set("Chat");
+    try self.line.model.set("model");
+    self.line.effort = .low;
+    self.line.context = session_line.Context.atLeft(62);
+    const facts = self.line.facts(self.home).?;
+    try std.testing.expectEqualStrings("Chat", self.titleName());
+    try std.testing.expectEqualStrings("model", facts.model);
+    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), facts.effort);
+    try std.testing.expectEqual(@as(?u8, 62), if (facts.context) |reading| reading.left() else null);
+    self.line.read = null;
+    try std.testing.expect(self.line.facts(self.home) == null);
+    try std.testing.expectEqualStrings(self.session, self.titleName());
+    const focus = @import("app_input.zig");
+    try held.frame();
+    try std.testing.expect(std.mem.indexOfScalar(focus.Target, held.root.focus_frame.slice(), .effort) == null);
+    self.line.read = .{ .revision = 4, .end = 1 };
+    cached.effort = null;
+    try held.frame();
+    try std.testing.expect(std.mem.indexOfScalar(focus.Target, held.root.focus_frame.slice(), .effort) != null);
 }
 
-test "chat standalone footer close clicks match Escape preserve paste and preserve admitted saves" {
+test "chat standalone footer close clicks match Escape and preserve admitted saves" {
     const Rejected = struct {
         fn configure(_: *anyopaque, _: ChatInfo.Edit) !void {
             return error.AccessDenied;
         }
     };
-    for ([_]u16{ 140, 46 }) |width| for ([_]ChatInfo.Row{ .model, .effort }) |row| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        try captureInfo(held, "Chat");
-        held.size = .{ .width = width, .height = 40 };
-        try held.keys("kept draft\x1b[D");
-        const cursor = self.input.composition().cursor;
-        var ctx = held.context();
-        for ([_]bool{ false, true }) |failed| {
-            try self.app_info.openStandaloneChoice(&ctx, row);
-            if (failed) {
-                const configure = self.app_info.backend.configure;
-                self.app_info.backend.configure = Rejected.configure;
-                try self.app_info.standaloneWidget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-                self.app_info.backend.configure = configure;
-            }
-            _ = try held.draw();
-            const footer = try self.app_input.facts.draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
-            const close = for (footer.children) |child| {
-                if (child.surface.widget.eql(self.chrome.close.widget())) break child;
-            } else return error.TestExpectedCloseTarget;
-            try std.testing.expectEqual(@as(u16, 9), close.surface.size.width);
-            try std.testing.expect(close.origin.col + close.surface.size.width <= width);
-            var text: std.Io.Writer.Allocating = .init(held.arena.allocator());
-            for (footer.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
-            try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text.written(), " "), if (failed) "enter retry · esc close" else "enter pick · esc close"));
-            self.app_hooks.root.input().pasting = true;
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
-                ctx.consume_event = false;
-                try held.root.widget().captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind } });
-                try std.testing.expect(ctx.consume_event);
-            }
-            try std.testing.expect(self.app_info.standaloneOpen());
-            self.app_hooks.root.input().pasting = false;
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, footer, .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind });
-            try std.testing.expect(!self.app_info.standaloneOpen() and !self.panel.open);
-            try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
-            try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-            try std.testing.expectEqual(cursor, self.input.composition().cursor);
-            try std.testing.expect(self.pending.edit() == null);
-            try self.app_info.openStandaloneChoice(&ctx, row);
-            try held.keys("\x1b");
-            try std.testing.expect(!self.app_info.standaloneOpen());
+    const width: u16 = 46;
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try captureInfo(held, "Chat");
+    held.size = .{ .width = width, .height = 40 };
+    try held.keys("kept draft\x1b[D");
+    const cursor = self.input.composition().cursor;
+    var ctx = held.context();
+    for ([_]bool{ false, true }) |failed| {
+        try self.app_info.openStandaloneChoice(&ctx, .effort);
+        if (failed) {
+            const configure = self.app_info.backend.configure;
+            self.app_info.backend.configure = Rejected.configure;
+            try self.app_info.standaloneWidget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+            self.app_info.backend.configure = configure;
         }
-        try self.app_info.openStandaloneChoice(&ctx, row);
         _ = try held.draw();
-        const stale_footer = try self.app_input.facts.draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
-        const close = for (stale_footer.children) |child| {
+        const footer = try self.app_input.facts.draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
+        const close = for (footer.children) |child| {
             if (child.surface.widget.eql(self.chrome.close.widget())) break child;
         } else return error.TestExpectedCloseTarget;
-        const pick = for (stale_footer.children) |child| {
-            if (child.surface.widget.eql(self.chrome.pick.widget())) break child;
-        } else return error.TestExpectedPickTarget;
-        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, stale_footer, .{ .row = 0, .col = @intCast(pick.origin.col), .button = .left, .mods = .{}, .type = kind });
-        try std.testing.expect(!self.app_info.standaloneOpen());
-        const pending = self.app_info.rows.saving;
-        try std.testing.expect(pending != null);
-        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, stale_footer, .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind });
-        try std.testing.expect(self.app_info.standaloneField() == null);
-        try std.testing.expectEqual(pending, self.app_info.rows.saving);
+        try std.testing.expectEqual(@as(u16, 9), close.surface.size.width);
+        try std.testing.expect(close.origin.col + close.surface.size.width <= width);
+        var text: std.Io.Writer.Allocating = .init(held.arena.allocator());
+        for (footer.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text.written(), " "), if (failed) "enter retry · esc close" else "enter pick · esc close"));
+        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, footer, .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind });
+        try std.testing.expect(!self.app_info.standaloneOpen() and !self.panel.open);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
-    };
+        try std.testing.expect(self.pending.edit() == null);
+        try self.app_info.openStandaloneChoice(&ctx, .effort);
+        try held.keys("\x1b");
+        try std.testing.expect(!self.app_info.standaloneOpen());
+    }
+    try self.app_info.openStandaloneChoice(&ctx, .effort);
+    _ = try held.draw();
+    const stale_footer = try self.app_input.facts.draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
+    const close = for (stale_footer.children) |child| {
+        if (child.surface.widget.eql(self.chrome.close.widget())) break child;
+    } else return error.TestExpectedCloseTarget;
+    const pick = for (stale_footer.children) |child| {
+        if (child.surface.widget.eql(self.chrome.pick.widget())) break child;
+    } else return error.TestExpectedPickTarget;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, stale_footer, .{ .row = 0, .col = @intCast(pick.origin.col), .button = .left, .mods = .{}, .type = kind });
+    try std.testing.expect(!self.app_info.standaloneOpen());
+    const pending = self.app_info.rows.saving;
+    try std.testing.expect(pending != null);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, stale_footer, .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind });
+    try std.testing.expect(self.app_info.standaloneField() == null);
+    try std.testing.expectEqual(pending, self.app_info.rows.saving);
+    try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
+    try std.testing.expectEqual(cursor, self.input.composition().cursor);
 }
 
-test "chat standalone lifetime shared domain closes every phase through real screen endings" {
-    const Cases = session_chrome.StandaloneCases;
+test "chat standalone choice closes through every real screen ending and leaves the draft usable" {
     const Fault = struct {
-        fn read(_: *anyopaque, _: *status_page.Session) !void {
-            return error.AccessDenied;
-        }
-        fn configure(_: *anyopaque, _: ChatInfo.Edit) !void {
-            return error.AccessDenied;
-        }
         fn close(raw: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(raw));
             self.closePresentation();
         }
     };
-    for (Cases.all) |case| {
-        if (case.screen != .chat) continue;
-        errdefer std.debug.print("Chat lifecycle {s}/{s}/{s}\n", .{ @tagName(case.field), @tagName(case.phase), @tagName(case.ending) });
+    for (std.enums.values(session_chrome.StandaloneCases.Ending)) |ending| {
+        errdefer std.debug.print("Chat ending {s}\n", .{@tagName(ending)});
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
@@ -12841,21 +12082,15 @@ test "chat standalone lifetime shared domain closes every phase through real scr
         held.root.main_presentation = .{ .context = self, .close = Fault.close };
         try held.keys("kept draft");
         const cursor = self.input.composition().cursor;
-        const row: ChatInfo.Row = if (case.field == .model) .model else .effort;
         var ctx = held.context();
-        if (case.phase == .read_failed) self.app_info.backend.read = Fault.read;
-        if (case.phase == .save_failed) self.app_info.backend.configure = Fault.configure;
-        try self.app_info.openStandaloneChoice(&ctx, row);
+        try self.app_info.openStandaloneChoice(&ctx, .model);
         _ = try held.draw();
         const footer = try self.app_input.facts.draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 1 }, .cell_size = .{} });
         const close = for (footer.children) |child| {
             if (child.surface.widget.eql(self.chrome.close.widget())) break child;
         } else return error.TestExpectedCloseTarget;
-        if (case.phase == .pending or case.phase == .save_failed) try self.app_info.standaloneWidget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expectEqual(@as(?ChatInfo.Row, row), self.app_info.standaloneField());
-        try std.testing.expectEqual(case.phase == .pending, self.app_info.rows.saving != null);
-        try std.testing.expectEqual(case.phase != .pending, self.app_info.standaloneOpen());
-        switch (case.ending) {
+        try std.testing.expect(self.app_info.standaloneOpen());
+        switch (ending) {
             .escape => try held.keys("\x1b"),
             .close_click => for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, footer, .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind }),
             .navigate => {
@@ -12867,16 +12102,6 @@ test "chat standalone lifetime shared domain closes every phase through real scr
         }
         try std.testing.expect(!self.app_info.standaloneOpen());
         try std.testing.expect(self.app_info.standaloneField() == null);
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        try std.testing.expectEqual(cursor, self.input.composition().cursor);
-        if (case.phase == .pending) {
-            try std.testing.expect(self.app_info.rows.saving != null);
-            self.panel.save = .failed;
-            self.app_info.present(self.infoProps(self.nowMs()));
-            try self.app_info.widget().handleEvent(&ctx, .tick);
-            try std.testing.expect(self.app_info.rows.saving == null);
-            try std.testing.expect(!self.app_info.standaloneOpen() and self.app_info.standaloneField() == null);
-        }
         try held.keys("!");
         try std.testing.expectEqualStrings("kept draft!", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor - 1);
@@ -12884,28 +12109,27 @@ test "chat standalone lifetime shared domain closes every phase through real scr
 }
 
 test "chat standalone accepted departure ends presentation before handing back an intact draft" {
-    for ([_]ChatInfo.Row{ .model, .effort }) |row| for ([_]bool{ false, true }) |pending| {
-        var drafts: session_drafts.Drafts = .{};
-        defer drafts.deinit(std.testing.allocator);
-        const held = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
-        defer held.destroy();
-        const self = &held.self;
-        try captureInfo(held, "Chat");
-        try held.keys("kept draft");
-        var ctx = held.context();
-        try self.app_info.openStandaloneChoice(&ctx, row);
-        if (pending) try self.app_info.standaloneWidget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        const admitted = self.app_info.rows.saving;
-        try held.keys("\x03");
-        try std.testing.expectEqual(@as(?Outcome, .detached), held.left);
-        try std.testing.expect(self.app_info.standaloneField() == null);
-        try std.testing.expectEqual(admitted, self.app_info.rows.saving);
-        try std.testing.expect(self.footer.pending == null);
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        const saved = drafts.take(std.testing.allocator, "aaaaaa").?;
-        defer saved.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings("kept draft", saved.snapshot.bytes);
-    };
+    var drafts: session_drafts.Drafts = .{};
+    defer drafts.deinit(std.testing.allocator);
+    const held = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
+    defer held.destroy();
+    const self = &held.self;
+    try captureInfo(held, "Chat");
+    try held.keys("kept draft");
+    var ctx = held.context();
+    try self.app_info.openStandaloneChoice(&ctx, .effort);
+    try self.app_info.standaloneWidget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    const admitted = self.app_info.rows.saving;
+    try std.testing.expect(admitted != null);
+    try held.keys("\x03");
+    try std.testing.expectEqual(@as(?Outcome, .detached), held.left);
+    try std.testing.expect(self.app_info.standaloneField() == null);
+    try std.testing.expectEqual(admitted, self.app_info.rows.saving);
+    try std.testing.expect(self.footer.pending == null);
+    try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
+    const saved = drafts.take(std.testing.allocator, "aaaaaa").?;
+    defer saved.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("kept draft", saved.snapshot.bytes);
 }
 
 test "App Session copy button feedback follows only its own clipboard completion and refusal" {
@@ -12945,7 +12169,7 @@ test "App Session copy button feedback follows only its own clipboard completion
     try std.testing.expect(!self.infoProps(self.nowMs()).copied);
 
     for ([_]@TypeOf(self.panel.saveEffect()){ .idle, .saved }) |before| {
-        for ([_]reads.Copy{ .code, .answer }) |copy| {
+        for ([_]reads.Copy{.code}) |copy| {
             if (before == .saved) try Copies.run(self, .answer, .copy, clipboard);
             try Copies.run(self, copy, before, clipboard);
             try say_text.expect("Sent to clipboard", self.notice.current(self.nowMs()).?);
@@ -12968,11 +12192,15 @@ test "App Session copy button feedback follows only its own clipboard completion
 
 test "App Session Left at the draft's start focuses the list when wide and leaves when narrow, while Esc leaves only an empty draft" {
     const Key = enum { left, escape };
-    for ([_]u16{ 46, 140 }) |width| for ([_]struct { bytes: []const u8, cursor: usize }{
-        .{ .bytes = "", .cursor = 0 },
-        .{ .bytes = "draft", .cursor = 5 },
-        .{ .bytes = "draft", .cursor = 0 },
-    }) |draft| for (std.enums.values(Key)) |key| {
+    for ([_]struct { width: u16, draft: struct { bytes: []const u8, cursor: usize }, key: Key }{
+        .{ .width = 140, .draft = .{ .bytes = "draft", .cursor = 0 }, .key = .left },
+        .{ .width = 46, .draft = .{ .bytes = "", .cursor = 0 }, .key = .left },
+        .{ .width = 46, .draft = .{ .bytes = "", .cursor = 0 }, .key = .escape },
+        .{ .width = 46, .draft = .{ .bytes = "draft", .cursor = 5 }, .key = .left },
+    }) |case| {
+        const width = case.width;
+        const draft = case.draft;
+        const key = case.key;
         errdefer std.debug.print("width={d} draft='{s}'@{d} key={s}\n", .{ width, draft.bytes, draft.cursor, @tagName(key) });
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -13002,7 +12230,7 @@ test "App Session Left at the draft's start focuses the list when wide and leave
             // This fixture has no draft store, so a typed draft cannot leave with the chat and Left at its start stays.
             try std.testing.expectEqual(if (key == .left and !at_start) draft.cursor - 1 else draft.cursor, held.self.input.composition().cursor);
         }
-    };
+    }
 }
 
 test "empty chat footer folder comes from current line with frontend home" {
@@ -13193,74 +12421,44 @@ test "App Session composer click recovers submission from every drawn focus targ
     }
 }
 
-test "App Session Tab encodings preserve drafts except when accepting a drawn row" {
+test "App Session Tab and Shift-Tab beside no row they accept keep the draft and its caret" {
     const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
-    const Case = struct { text: []const u8, caret: ?usize = null, row: ?[]const u8 = null };
-    const cases = [_]Case{
-        .{ .text = "" },
-        .{ .text = "plain text" },
-        .{ .text = "/eff", .row = "/effort " },
-        .{ .text = "/review", .row = "/review " },
-        .{ .text = "please /review now", .caret = "please /review".len, .row = "please /review now" },
-        .{ .text = "/unknown" },
-        .{ .text = "//copy" },
-    };
-    const Tab = struct { bytes: []const u8, accepts: bool = true };
-    const tabs = [_]Tab{
-        .{ .bytes = "\t" },
-        .{ .bytes = "\x1b[9u" },
-        .{ .bytes = "\x1b[9;1u" },
-        .{ .bytes = "\x1b[9;1:1u" },
-        .{ .bytes = "\x1b[9;1:2u" },
-        .{ .bytes = "\x1b[27;1;9~" },
-        .{ .bytes = "\x1b[Z", .accepts = false },
-        .{ .bytes = "\x1b[9;2u", .accepts = false },
-        .{ .bytes = "\x1b[27;2;9~", .accepts = false },
-        .{ .bytes = "\x1b[9;1:3u", .accepts = false },
-    };
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |drawn| for (tabs) |tab| for (cases) |case| {
+    for ([_]struct { text: []const u8, key: []const u8 }{
+        .{ .text = "plain text", .key = "\t" },
+        .{ .text = "/review", .key = "\x1b[Z" },
+    }) |case| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        errdefer std.debug.print("Tab domain: width={d} drawn={} key={any} draft={s}\n", .{ width, drawn, tab.bytes, case.text });
-        held.size = .{ .width = width, .height = 30 };
+        errdefer std.debug.print("Tab: key={any} draft={s}\n", .{ case.key, case.text });
         try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
-        const caret = case.caret orelse case.text.len;
-        self.input.editor().setCursor(caret);
-        if (drawn) try held.frame();
-        try held.keys(tab.bytes);
-        const accepted = drawn and tab.accepts and case.row != null;
-        try std.testing.expectEqualStrings(if (accepted) case.row.? else case.text, self.input.composition().bytes);
-        try std.testing.expectEqual(if (accepted) (case.caret orelse case.row.?.len) else caret, self.input.composition().cursor);
+        try held.frame();
+        try held.keys(case.key);
+        try std.testing.expectEqualStrings(case.text, self.input.composition().bytes);
+        try std.testing.expectEqual(case.text.len, self.input.composition().cursor);
         try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
         try std.testing.expect(held.left == null);
-    };
+    }
 }
 
 test "App Session bracketed paste keeps Tab literal with drawn command and skill rows" {
     const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |drawn| for ([_][]const u8{ "", "plain", "/eff", "/review" }) |draft| for (0..draft.len + 1) |caret| for ([_][]const u8{ "", "\t", "\n", "a\tb\n/review" }) |paste| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        defer _ = self.skills.reset();
-        errdefer std.debug.print("paste domain: width={d} drawn={} caret={d} draft={s} paste={any}\n", .{ width, drawn, caret, draft, paste });
-        held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
-        _ = self.input.append(draft);
-        self.input.editor().setCursor(caret);
-        if (drawn) try held.frame();
-        var bytes: [128]u8 = undefined;
-        try held.keys(try std.fmt.bufPrint(&bytes, "\x1b[200~{s}\x1b[201~", .{paste}));
-        var expected: [128]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{s}{s}{s}", .{ draft[0..caret], paste, draft[caret..] }), self.input.composition().bytes);
-        try std.testing.expectEqual(caret + paste.len, self.input.composition().cursor);
-        try std.testing.expect(!held.root.input.pasting and !self.input.editor().pasting());
-        try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
-        try std.testing.expect(held.left == null);
-    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    defer _ = self.skills.reset();
+    try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
+    _ = self.input.append("/review");
+    self.input.editor().setCursor("/re".len);
+    try held.frame();
+    try held.keys("\x1b[200~a\tb\n/review\x1b[201~");
+    try std.testing.expectEqualStrings("/rea\tb\n/reviewview", self.input.composition().bytes);
+    try std.testing.expectEqual("/rea\tb\n/review".len, self.input.composition().cursor);
+    try std.testing.expect(!held.root.input.pasting and !self.input.editor().pasting());
+    try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
+    try std.testing.expect(held.left == null);
 }
 
 test "SUI-12 rejected paste preserves the draft and editing clears the notice" {

@@ -225,6 +225,13 @@ pub fn UserBody(comptime Sink: type) type {
             var collapsed = false;
             if (self.whole) {
                 try self.escaped.finish();
+                // An opened message ends in the mark that closes it, where its summary stood.
+                if (target) |value| {
+                    try Text.writeBody(self.output(), "\n");
+                    try writeCollapsed(self.output(), value, Mark.summary ++ "┄ show less" ++ Mark.reset);
+                    try self.output().feed(Mark.reset);
+                    collapsed = true;
+                }
             } else if (self.length <= collapse_bytes and !collapses(self.small[0..self.length])) {
                 try self.escaped.feed(self.small[0..beforeBlankLines(self.small[0..self.length])]);
                 try self.escaped.finish();
@@ -360,6 +367,31 @@ fn repeat(comptime text: []const u8, comptime count: usize) *const [text.len * c
         for (0..count) |index| @memcpy(result[index * text.len ..][0..text.len], text);
         const final = result;
         return &final;
+    }
+}
+
+test "a long user Message opened in place shows all of its lines and ends in the mark that closes it" {
+    const Sink = struct {
+        bytes: [4096]u8 = undefined,
+        length: usize = 0,
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
+            self.length += bytes.len;
+        }
+    };
+    const text = "1\n2\n3\n4\n5\n6";
+    const target: Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = text.len, .digest = @splat(1) } }, .row = true };
+    for ([_]bool{ false, true }) |opened| {
+        var sink: Sink = .{};
+        var body: UserBody(*Sink) = undefined;
+        try body.init(&sink, text.len, opened);
+        try body.feed(text);
+        // Both ways end in a keyed mark: the summary that opens it, or the one that closes it.
+        try std.testing.expect(try body.finishMessage(target));
+        const shown = sink.bytes[0..sink.length];
+        try std.testing.expectEqual(opened, std.mem.indexOf(u8, shown, "6") != null);
+        try std.testing.expectEqual(opened, std.mem.indexOf(u8, shown, "┄ show less") != null);
+        try std.testing.expectEqual(!opened, std.mem.indexOf(u8, shown, "┄ 4 more lines") != null);
     }
 }
 
@@ -1238,10 +1270,11 @@ fn labelRow(sink: anytype, label: MessageLabel, colour: bool) !void {
 }
 
 pub fn message(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, sink: anytype, colour: bool) !void {
-    return messageWith(client.SessionReads.selected(requests, store, session), scratch, item, value, labels, tiles, sink, colour);
+    return messageWith(client.SessionReads.selected(requests, store, session), scratch, item, value, labels, tiles, false, sink, colour);
 }
 
-fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, sink: anytype, colour: bool) !void {
+/// `opened_in_place` draws the whole text of a message that would otherwise collapse, ending in a mark that closes it again.
+fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, opened_in_place: bool, sink: anytype, colour: bool) !void {
     if (!visibleMessage(value)) return;
     if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, colour);
     switch (value.origin) {
@@ -1260,7 +1293,7 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
             const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown, .row = item.value == .user };
             const opened = display orelse unreachable;
             var body: UserBody(@TypeOf(sink)) = undefined;
-            try body.init(sink, opened.length, false);
+            try body.init(sink, opened.length, opened_in_place);
             try stream(reads, &opened, &body);
             if (try body.finishMessage(block)) {
                 try sink.feed("\n");
@@ -1736,10 +1769,10 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             _ = held;
             return row;
         },
-        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, sink, colour),
+        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, fold == .open, sink, colour),
         .user => |value| {
             if (value.origin != .person) return row;
-            try messageWith(reads, scratch, item, value, .none, tiles, sink, colour);
+            try messageWith(reads, scratch, item, value, .none, tiles, fold == .open, sink, colour);
         },
         .assistant => |assistant| switch (assistant.content) {
             .value => |value| {
@@ -1803,7 +1836,7 @@ fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protoc
             value.state = .excluded;
             if (wrote) try sink.feed("\n");
             wrote = true;
-            try messageWith(reads, scratch, item, value, .lasting(false), false, sink, colour);
+            try messageWith(reads, scratch, item, value, .lasting(false), false, false, sink, colour);
             if (@hasDecl(std.meta.Child(@TypeOf(sink)), "excludedMessage")) sink.excludedMessage(value.key.slice());
         }
         cursor = page.continuation() orelse return wrote;

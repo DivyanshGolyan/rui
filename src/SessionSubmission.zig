@@ -628,6 +628,7 @@ test "first Message recovers only the sealed creation and settles its draft once
         try std.testing.expectEqualStrings("high", configuration.get("effort").?.string);
         try std.testing.expectEqualStrings("/workspace", configuration.get("workspace").?.string);
         try std.testing.expectEqualStrings("ask", configuration.get("preferences").?.object.get("permission_mode").?.string);
+        try std.testing.expect(configuration.get("tools") == null and configuration.get("loaded_tools") == null);
 
         self.close();
         const file = try std.Io.Dir.cwd().openFile(io, record, .{ .mode = .read_write });

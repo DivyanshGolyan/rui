@@ -380,6 +380,7 @@ test "provider interpretation closes failure variants without granting settlemen
         .{ .bytes = "data: " ++ overflow ++ "\n\n", .code = "malformed_provider_output" },
         .{ .bytes = "data: {\"type\":\"error\",\"code\":\"context_length_exceeded\"}\n\n", .code = "provider_context_overflow", .overflow = true },
         .{ .bytes = "data: {\"type\":\"response.output_item.future\"}\n\n", .code = "unsupported_provider_output" },
+        .{ .bytes = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":\"\"}}\n\n", .code = "continuation_unavailable" },
         .{ .bytes = item, .fault = true, .code = "response_metadata_failed" },
         .{ .bytes = item, .limit = 0, .code = "response_metadata_exhausted" },
     };

@@ -3815,6 +3815,51 @@
       }
     },
     {
+      "name": "message-open-in-place",
+      "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
+      "open": "Long sent message",
+      "cast": [
+        {
+          "label": "Long sent message",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Check these sixteen notes.\nNote line 01\nNote line 02\nNote line 03\nNote line 04\nNote line 05\nNote line 06\nNote line 07\nNote line 08\nNote line 09\nNote line 10\nNote line 11\nNote line 12\nNote line 13\nNote line 14\nNote line 15\nNote line 16"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "more lines"
+        },
+        {
+          "keys": [
+            "C-o"
+          ]
+        },
+        {
+          "wait": "show less"
+        },
+        {
+          "gone": "Opening message\u2026"
+        }
+      ],
+      "expect": [
+        "Note line 01",
+        "Note line 16",
+        "\u2504 show less"
+      ],
+      "absent": [
+        "more lines"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "tool-open-long",
       "open": "Long tool output",
       "cast": [
@@ -7530,7 +7575,7 @@
     },
     {
       "name": "focus-browse-wide",
-      "note": "Wide keyboard list selection settles through the existing open transition; the highlighted other chat is already in the main pane.",
+      "note": "Wide keyboard list moves only move the highlight: the open chat stays in the main pane until Enter.",
       "sizes": [
         "140x40"
       ],
@@ -7553,11 +7598,12 @@
         }
       ],
       "expect": [
-        "Alternate focus task",
+        "Alternate focus audit",
+        "Current focus task",
         "The retry draft is ready."
       ],
       "absent": [
-        "Current focus task",
+        "Alternate focus task",
         "Opening…"
       ],
       "absent_sidebar_regex": [
