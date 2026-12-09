@@ -9,6 +9,7 @@ pub const Entry = struct {
     lint: Lint,
     key: []const u8,
     measure: ?usize = null,
+    reason: ?[]const u8 = null,
 };
 
 pub const AllowList = struct {
@@ -32,15 +33,17 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Parsed {
         const lint = Lint.parse(line[0..split]) orelse return .{ .invalid = number };
         const rest = std.mem.trim(u8, line[split + 1 ..], " \t");
         if (rest.len == 0) return .{ .invalid = number };
+        if (lint == .@"shell-root") {
+            try list.append(a, root(rest) orelse return .{ .invalid = number });
+            continue;
+        }
         if (!lint.measured()) {
             try list.append(a, .{ .lint = lint, .key = rest });
             continue;
         }
         const last = std.mem.lastIndexOfScalar(u8, rest, ' ') orelse return .{ .invalid = number };
         const key = std.mem.trimEnd(u8, rest[0..last], " \t");
-        const digits = rest[last + 1 ..];
-        for (digits) |byte| if (!std.ascii.isDigit(byte)) return .{ .invalid = number };
-        const measure = std.fmt.parseInt(usize, digits, 10) catch return .{ .invalid = number };
+        const measure = count(rest[last + 1 ..]) orelse return .{ .invalid = number };
         try list.append(a, .{ .lint = lint, .key = key, .measure = measure });
     }
     std.mem.sort(Entry, list.items, {}, lessThan);
@@ -53,8 +56,29 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Parsed {
     return .{ .entries = .{ .entries = list.items[0..kept] } };
 }
 
+fn root(rest: []const u8) ?Entry {
+    var words = std.mem.tokenizeAny(u8, rest, " \t");
+    const key = words.next() orelse return null;
+    const measure = count(words.next() orelse return null) orelse return null;
+    const reason = std.mem.trim(u8, words.rest(), " \t");
+    if (reason.len == 0) return null;
+    return .{ .lint = .@"shell-root", .key = key, .measure = measure, .reason = reason };
+}
+
+fn count(digits: []const u8) ?usize {
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
+    return std.fmt.parseInt(usize, digits, 10) catch null;
+}
+
 pub fn covers(entry: Entry, d: Diagnostic) bool {
     return allows(entry, d.lint, d.key);
+}
+
+pub fn rootOf(entries: []const Entry, d: Diagnostic) ?Entry {
+    for (entries) |entry| {
+        if (entry.lint == .@"shell-root" and covers(entry, d)) return entry;
+    }
+    return null;
 }
 
 pub const Verdict = struct {
@@ -68,7 +92,12 @@ pub const Lowered = struct { entry: Entry, now: usize };
 pub fn judge(a: Allocator, current: []const Diagnostic, allowed: AllowList) Allocator.Error!Verdict {
     var new: std.ArrayList(Diagnostic) = .empty;
     for (current) |d| {
-        if (!anyEntryAllows(allowed.entries, d)) try new.append(a, d);
+        if (anyEntryAllows(allowed.entries, d)) continue;
+        const listed = rootOf(allowed.entries, d) orelse {
+            try new.append(a, d);
+            continue;
+        };
+        try new.append(a, try exceeded(a, d, listed));
     }
     var stale: std.ArrayList(Entry) = .empty;
     var lower: std.ArrayList(Lowered) = .empty;
@@ -91,15 +120,24 @@ pub fn judge(a: Allocator, current: []const Diagnostic, allowed: AllowList) Allo
     };
 }
 
-pub fn write(a: Allocator, current: []const Diagnostic) Allocator.Error![]const u8 {
+fn exceeded(a: Allocator, d: Diagnostic, listed: Entry) Allocator.Error!Diagnostic {
+    const note = try std.fmt.allocPrint(a, "`{s}` is a listed composition root ({s}); its count only falls ({d} allowed, {d} now); put the new decision in a core", .{ d.key, listed.reason.?, listed.measure.?, d.measure orelse 0 });
+    var shown = d;
+    shown.notes = try std.mem.concat(a, []const u8, &.{ d.notes, &.{note} });
+    return shown;
+}
+
+pub fn write(a: Allocator, current: []const Diagnostic, previous: AllowList) Allocator.Error![]const u8 {
     const entries = try a.alloc(Entry, current.len);
-    for (current, entries) |d, *entry| entry.* = .{ .lint = d.lint, .key = d.key, .measure = if (d.lint.measured()) d.measure else null };
+    for (current, entries) |d, *entry| entry.* = carried(d, previous);
     std.mem.sort(Entry, entries, {}, lessThan);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, header);
     for (entries, 0..) |entry, index| {
         if (index > 0 and sameEntry(entries[index - 1], entry)) continue;
-        if (entry.measure) |measure|
+        if (entry.reason) |reason|
+            try out.appendSlice(a, try std.fmt.allocPrint(a, "{s} {s} {d} {s}\n", .{ entry.lint.name(), entry.key, entry.measure.?, reason }))
+        else if (entry.measure) |measure|
             try out.appendSlice(a, try std.fmt.allocPrint(a, "{s} {s} {d}\n", .{ entry.lint.name(), entry.key, measure }))
         else
             try out.appendSlice(a, try std.fmt.allocPrint(a, "{s} {s}\n", .{ entry.lint.name(), entry.key }));
@@ -107,17 +145,25 @@ pub fn write(a: Allocator, current: []const Diagnostic) Allocator.Error![]const 
     return out.toOwnedSlice(a);
 }
 
+fn carried(d: Diagnostic, previous: AllowList) Entry {
+    const measure = if (d.lint.measured()) d.measure else null;
+    const listed = rootOf(previous.entries, d) orelse return .{ .lint = d.lint, .key = d.key, .measure = measure };
+    return .{ .lint = .@"shell-root", .key = d.key, .measure = measure, .reason = listed.reason };
+}
+
 const header =
     \\# Existing deep-modules diagnostics this tree allows. Regenerate with:
     \\#   zig build deep-modules -- --update-allow tests/ci/deep_modules.allow
     \\# An entry whose diagnostic is gone is stale and fails; a diagnostic not listed here fails.
     \\# A shell-decision entry ends with the decisions it allows: more fails, and fewer must be written down.
+    \\# A shell-root entry is a composition root accepted for good: its count works the same, then comes the reason.
+    \\# Regenerating keeps each root's reason; only a hand edit the owner approved turns a shell-decision into a root.
     \\# The policy ratchet tests/ci/deep_modules_allowance.py fails any growth past trusted main.
     \\
 ;
 
 fn allows(entry: Entry, lint: Lint, key: []const u8) bool {
-    if (entry.lint != lint) return false;
+    if (finding(entry.lint) != lint) return false;
     if (std.mem.eql(u8, entry.key, key)) return true;
     if (lint != .tangle and lint != .@"module-cycle") return false;
     var members = std.mem.splitScalar(u8, key, ',');
@@ -125,6 +171,10 @@ fn allows(entry: Entry, lint: Lint, key: []const u8) bool {
         if (!hasMember(entry.key, member)) return false;
     }
     return true;
+}
+
+fn finding(kind: Lint) Lint {
+    return if (kind == .@"shell-root") .@"shell-decision" else kind;
 }
 
 fn hasMember(list: []const u8, member: []const u8) bool {
@@ -302,7 +352,7 @@ test "write then parse gives the same entries back, sorted and once each" {
             break :measured d;
         },
     };
-    const text = try write(a, &current);
+    const text = try write(a, &current, .{ .entries = &.{} });
     const want_text = header ++
         "module-cycle x/y,a\n" ++
         "tangle b,c\n" ++
@@ -315,4 +365,95 @@ test "write then parse gives the same entries back, sorted and once each" {
     try std.testing.expectEqualStrings("x/y,a", list.entries[0].key);
     try std.testing.expectEqualStrings("b,c", list.entries[1].key);
     try std.testing.expectEqualStrings("T.x", list.entries[2].key);
+}
+
+test "a shell-root entry reads a key, a count and a reason, and refuses a line missing any" {
+    const Row = struct { text: []const u8, key: []const u8, measure: usize, reason: []const u8 };
+    const accepted = [_]Row{
+        .{ .text = "shell-root a.f 20 why", .key = "a.f", .measure = 20, .reason = "why" },
+        .{ .text = "shell-root a.f  20  wires the host; rules live in b ", .key = "a.f", .measure = 20, .reason = "wires the host; rules live in b" },
+        .{ .text = "shell-root a.f 0 why 7", .key = "a.f", .measure = 0, .reason = "why 7" },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (accepted) |row| {
+        const got = (try mustParse(a, row.text)).entries[0];
+        try std.testing.expectEqual(Lint.@"shell-root", got.lint);
+        try std.testing.expectEqualStrings(row.key, got.key);
+        try std.testing.expectEqual(@as(?usize, row.measure), got.measure);
+        try std.testing.expectEqualStrings(row.reason, got.reason.?);
+    }
+    const refused = [_][]const u8{
+        "shell-root a.f 20\n",
+        "shell-root a.f 20 \t\n",
+        "shell-root a.f\n",
+        "shell-root a.f why\n",
+        "shell-root a.f x why\n",
+        "shell-root a.f -1 why\n",
+        "shell-root a.f +5 why\n",
+        "shell-root a.f 1_0 why\n",
+        "shell-root a.f \u{b2} why\n",
+        "shell-root a.f 99999999999999999999999 why\n",
+        "shell-root 20 why\n",
+    };
+    for (refused) |text| try std.testing.expectEqual(@as(usize, 1), (try parse(a, text)).invalid);
+}
+
+test "a shell-root entry allows its shell-decision finding up to its count, asks to be lowered, and names its reason when exceeded" {
+    const Row = struct { allowed: []const u8, lint: Lint = .@"shell-decision", measure: usize, new: usize, lower: ?usize, stale: usize = 0 };
+    const rows = [_]Row{
+        .{ .allowed = "shell-root a.f 20 wires it", .measure = 20, .new = 0, .lower = null },
+        .{ .allowed = "shell-root a.f 20 wires it", .measure = 21, .new = 1, .lower = null },
+        .{ .allowed = "shell-root a.f 20 wires it", .measure = 12, .new = 0, .lower = 12 },
+        .{ .allowed = "shell-root a.g 20 wires it", .measure = 11, .new = 1, .lower = null, .stale = 1 },
+        .{ .allowed = "shell-root a.f 20 wires it", .lint = .@"field-leak", .measure = 0, .new = 1, .lower = null, .stale = 1 },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (rows) |row| {
+        var d = diag(row.lint, "a.f");
+        d.measure = row.measure;
+        const verdict = try judge(a, &.{d}, try mustParse(a, row.allowed));
+        try std.testing.expectEqual(row.new, verdict.new.len);
+        try std.testing.expectEqual(row.stale, verdict.stale.len);
+        try std.testing.expectEqual(@intFromBool(row.lower != null), verdict.lower.len);
+        if (row.lower) |now| try std.testing.expectEqual(now, verdict.lower[0].now);
+    }
+    var d = diag(.@"shell-decision", "a.f");
+    d.measure = 21;
+    d.notes = &.{"first"};
+    const verdict = try judge(a, &.{d}, try mustParse(a, "shell-root a.f 20 wires the host"));
+    const want = [_][]const u8{ "first", "`a.f` is a listed composition root (wires the host); its count only falls (20 allowed, 21 now); put the new decision in a core" };
+    try std.testing.expectEqual(want.len, verdict.new[0].notes.len);
+    for (want, verdict.new[0].notes) |w, got| try std.testing.expectEqualStrings(w, got);
+    const debt = try judge(a, &.{d}, try mustParse(a, "shell-decision a.f 20"));
+    try std.testing.expectEqual(@as(usize, 1), debt.new[0].notes.len);
+}
+
+test "write carries each root's reason by key, lowers its count, and never makes a root of a shell-decision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const previous = try mustParse(a,
+        \\shell-root m.f 20 wires the host
+        \\shell-root gone.f 30 was a root
+        \\shell-decision m.g 15
+        \\
+    );
+    var current: [3]Diagnostic = undefined;
+    for (&current, [_][]const u8{ "m.f", "m.g", "m.h" }, [_]usize{ 14, 15, 12 }) |*d, key, measure| {
+        d.* = diag(.@"shell-decision", key);
+        d.measure = measure;
+    }
+    const text = try write(a, &current, previous);
+    const want_text = header ++
+        "shell-decision m.g 15\n" ++
+        "shell-decision m.h 12\n" ++
+        "shell-root m.f 14 wires the host\n";
+    try std.testing.expectEqualStrings(want_text, text);
+    const list = try mustParse(a, text);
+    try std.testing.expectEqualStrings("wires the host", list.entries[2].reason.?);
+    try std.testing.expectEqualStrings(want_text, try write(a, &current, list));
 }

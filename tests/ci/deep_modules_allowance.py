@@ -20,11 +20,12 @@ RULE_FILES = {
     "Setters.zig": ("hand-set-flag", "scattered-transition"),
     "Shallow.zig": ("shallow-module",),
     "Shell.zig": ("shell-state", "core-read"),
-    "ShellDecision.zig": ("shell-decision",),
+    "ShellDecision.zig": ("shell-decision", "shell-root"),
 }
 CIRCLES = ("tangle", "module-cycle")
 # Lints whose entries end with the finding's size; an allowed size may shrink but never grow.
-MEASURED = ("shell-decision",)
+MEASURED = ("shell-decision", "shell-root")
+REASONED = ("shell-root",)
 
 
 def measured(text):
@@ -41,7 +42,12 @@ def measured(text):
         if not lint or not rest:
             raise ValueError(f"{ALLOWANCE}:{number}: expected `<lint> <key>`")
         size = None
-        if lint in MEASURED:
+        if lint in REASONED:
+            match = re.fullmatch(r"(\S+)\s+([0-9]+)\s+\S.*", rest)
+            if match is None:
+                raise ValueError(f"{ALLOWANCE}:{number}: expected `{lint} <key> <count> <reason>`")
+            rest, size = match.group(1), int(match.group(2))
+        elif lint in MEASURED:
             key, _, last = rest.rpartition(" ")
             if key.strip() and re.fullmatch(r"[0-9]+", last):
                 rest, size = key.strip(), int(last)

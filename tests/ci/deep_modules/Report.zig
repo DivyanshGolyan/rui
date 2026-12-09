@@ -1,5 +1,6 @@
 const std = @import("std");
 const dg = @import("Diagnostic.zig");
+const Allow = @import("Allow.zig");
 
 const Writer = std.Io.Writer;
 const Diagnostic = dg.Diagnostic;
@@ -35,14 +36,22 @@ pub fn summary(writer: *Writer, errors: usize, allowed: usize, stale: usize) Wri
     try writer.print(" ({d} allowed, {d} stale)\n", .{ allowed, stale });
 }
 
-pub fn excess(writer: *Writer, diagnostics: []const dg.Diagnostic) Writer.Error!void {
+pub fn excess(writer: *Writer, diagnostics: []const dg.Diagnostic, allowed: []const Allow.Entry) Writer.Error!void {
     var functions: usize = 0;
     var past: usize = 0;
+    var roots: usize = 0;
+    var rooted: usize = 0;
     for (diagnostics) |d| if (d.lint == .@"shell-decision") {
+        if (Allow.rootOf(allowed, d) != null) {
+            roots += 1;
+            rooted += d.measure orelse 0;
+            continue;
+        }
         functions += 1;
         past += (d.measure orelse 0) -| @import("ShellDecision.zig").most_decisions;
     };
     if (functions != 0) try writer.print("deep-modules: shell-decision: {d} decisions past the limit in {d} functions\n", .{ past, functions });
+    if (roots != 0) try writer.print("deep-modules: shell-root: {d} decisions in {d} composition roots\n", .{ rooted, roots });
 }
 
 fn line(writer: *Writer, comptime fmt: []const u8, args: anytype) Writer.Error!void {
@@ -309,4 +318,36 @@ test "advice asks one question per lint with a new finding" {
     try std.testing.expect(std.mem.indexOf(u8, written, "help[hand-set-flag]: which one place") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "help[field-leak]") == null);
     try std.testing.expect(std.mem.endsWith(u8, written, "only shrinks.\n"));
+}
+
+test "excess counts shell-decision debt past the limit, and composition roots apart in full" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var found: [3]Diagnostic = undefined;
+    for (&found, [_][]const u8{ "a.f", "a.g", "a.h" }, [_]usize{ 14, 12, 30 }) |*d, key, measure| {
+        d.* = .{ .lint = .@"shell-decision", .key = key, .message = "", .location = null, .notes = &.{}, .picture = .{ .lists = .{ .shown = 0, .hidden = 0, .lists = &.{} } }, .measure = measure };
+    }
+    const cases = [_]struct { allowed: []const u8, want: []const u8 }{
+        .{ .allowed = "", .want = "deep-modules: shell-decision: 26 decisions past the limit in 3 functions\n" },
+        .{
+            .allowed = "shell-decision a.f 14\nshell-root a.h 30 wires it\n",
+            .want = "deep-modules: shell-decision: 6 decisions past the limit in 2 functions\n" ++
+                "deep-modules: shell-root: 30 decisions in 1 composition roots\n",
+        },
+        .{
+            .allowed = "shell-root a.f 14 wires it\nshell-root a.g 12 wires it\nshell-root a.h 30 wires it\n",
+            .want = "deep-modules: shell-root: 56 decisions in 3 composition roots\n",
+        },
+    };
+    for (cases) |case| {
+        const allowed = switch (try Allow.parse(a, case.allowed)) {
+            .entries => |list| list,
+            .invalid => return error.UnexpectedInvalid,
+        };
+        var out: Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try excess(&out.writer, &found, allowed.entries);
+        try std.testing.expectEqualStrings(case.want, out.written());
+    }
 }

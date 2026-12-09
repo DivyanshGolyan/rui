@@ -102,6 +102,13 @@ const Run = struct {
         return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(max_file_bytes)) catch |err|
             return self.fail("cannot read {s}: {s}", .{ path, @errorName(err) });
     }
+
+    fn readAllow(self: *Run, path: []const u8, text: []const u8) Error!Allow.AllowList {
+        return switch (try Allow.parse(self.arena, text)) {
+            .entries => |list| list,
+            .invalid => |line| self.fail("{s}:{d}: expected `<lint> <key>`, `<lint> <key> <count>` for shell-decision, or `shell-root <key> <count> <reason>`", .{ path, line }),
+        };
+    }
 };
 
 fn findNode(sources: *const Sources, display: []const u8) ?Sources.NodeId {
@@ -111,11 +118,11 @@ fn findNode(sources: *const Sources, display: []const u8) ?Sources.NodeId {
     return null;
 }
 
-fn isListed(list: []const Diagnostic.Diagnostic, d: Diagnostic.Diagnostic) bool {
+fn listed(list: []const Diagnostic.Diagnostic, d: Diagnostic.Diagnostic) ?Diagnostic.Diagnostic {
     for (list) |item| {
-        if (item.lint == d.lint and std.mem.eql(u8, item.key, d.key)) return true;
+        if (item.lint == d.lint and std.mem.eql(u8, item.key, d.key)) return item;
     }
-    return false;
+    return null;
 }
 
 fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
@@ -138,7 +145,11 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
     const diagnostics = try Lints.run(arena, &sources, &items, &roles, scope);
 
     if (options.update_allow) |path| {
-        const text = try Allow.write(arena, diagnostics);
+        const previous = std.Io.Dir.cwd().readFileAlloc(run.io, path, arena, .limited(max_file_bytes)) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => return run.fail("cannot read {s}: {s}", .{ path, @errorName(err) }),
+        };
+        const text = try Allow.write(arena, diagnostics, try run.readAllow(path, previous));
         std.Io.Dir.cwd().writeFile(run.io, .{ .sub_path = path, .data = text }) catch |err|
             return run.fail("cannot write {s}: {s}", .{ path, @errorName(err) });
         try out.print("deep-modules: wrote {s} from {d} diagnostics\n", .{ path, diagnostics.len });
@@ -146,12 +157,7 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
     }
 
     var allowed: Allow.AllowList = .{ .entries = &.{} };
-    if (options.allow) |path| {
-        allowed = switch (try Allow.parse(arena, try run.readText(path))) {
-            .entries => |list| list,
-            .invalid => |line| return run.fail("{s}:{d}: expected `<lint> <key>`, or `<lint> <key> <count>` for shell-decision", .{ path, line }),
-        };
-    }
+    if (options.allow) |path| allowed = try run.readAllow(path, try run.readText(path));
     const verdict = try Allow.judge(arena, diagnostics, allowed);
     const stale: []const Allow.Entry = if (scope == null) verdict.stale else &.{};
     const lower: []const Allow.Lowered = if (scope == null) verdict.lower else &.{};
@@ -159,18 +165,19 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
     var printed: usize = 0;
     var new_lints: std.EnumSet(Diagnostic.Lint) = .empty;
     for (diagnostics) |d| {
-        if (!options.all and !isListed(verdict.new, d)) continue;
+        const new = listed(verdict.new, d);
+        if (!options.all and new == null) continue;
         if (printed > 0) try out.writeAll("\n");
-        try Report.render(out, d);
+        try Report.render(out, new orelse d);
         printed += 1;
-        if (isListed(verdict.new, d)) new_lints.insert(d.lint);
+        if (new != null) new_lints.insert(d.lint);
     }
     try Report.advice(out, new_lints);
     if (printed > 0 and stale.len + lower.len > 0) try out.writeAll("\n");
     for (stale) |entry| try out.print("remove stale allowance: {s} {s}\n", .{ entry.lint.name(), entry.key });
     for (lower) |lowered| try out.print("lower allowance: {s} {s} {d} -> {d}\n", .{ lowered.entry.lint.name(), lowered.entry.key, lowered.entry.measure.?, lowered.now });
     try Report.summary(out, verdict.new.len, diagnostics.len - verdict.new.len, stale.len);
-    try Report.excess(out, diagnostics);
+    try Report.excess(out, diagnostics, allowed.entries);
     const clean = verdict.new.len == 0 and stale.len == 0 and lower.len == 0;
     return if (clean) 0 else 1;
 }
