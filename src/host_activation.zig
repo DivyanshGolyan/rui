@@ -214,20 +214,52 @@ pub const Facts = struct {
     same_executable: ?bool = null,
     current: ?union(enum) { unreadable, changed, same: Same } = null,
     sources: ?bool = null,
-    check: ?union(enum) {
-        cancelled,
-        unavailable,
-        refused: start_report.Failure,
-        untyped,
-        bad_frame,
-        ok: settings_handoff.Digest,
-    } = null,
+    check: ?Check = null,
     before_stop: ?Reading = null,
     snapshot: ?Reading = null,
     stop: ?enum { failed, instance_changed, done } = null,
     retired: ?bool = null,
-    start: ?union(enum) { unavailable, refused: start_report.Failure, untyped, started } = null,
+    start: ?Start = null,
     proof: ?Outcome = null,
+};
+
+/// How a child `rui` run the activation waited for ended: whether it exited successfully, the
+/// typed refusal it printed if it failed, and what it wrote to stdout.
+pub const Run = struct {
+    succeeded: bool,
+    refusal: ?start_report.Failure = null,
+    stdout: []const u8 = "",
+};
+
+/// What the target's settings check said, or why it said nothing.
+pub const Check = union(enum) {
+    cancelled,
+    unavailable,
+    refused: start_report.Failure,
+    untyped,
+    bad_frame,
+    ok: settings_handoff.Digest,
+
+    /// A check that ran: a failure carries its refusal if it printed one; a success must hand
+    /// over a settings frame the Host accepts.
+    pub fn of(run: Run) Check {
+        if (!run.succeeded) return if (run.refusal) |failure| .{ .refused = failure } else .untyped;
+        settings_handoff.accept(run.stdout) catch return .bad_frame;
+        return .{ .ok = settings_handoff.digest(run.stdout) };
+    }
+};
+
+/// What starting the target Host said.
+pub const Start = union(enum) {
+    unavailable,
+    refused: start_report.Failure,
+    untyped,
+    started,
+
+    pub fn of(run: Run) Start {
+        if (run.succeeded) return .started;
+        return if (run.refusal) |failure| .{ .refused = failure } else .untyped;
+    }
 };
 
 pub const Effect = union(EffectTag) {
@@ -1012,4 +1044,41 @@ fn with(probe: Probe, comptime name: []const u8, value: Child(@FieldType(Probe, 
     var result = probe;
     @field(result, name) = value;
     return result;
+}
+
+test "a finished check or start says what its child run reported" {
+    const gpa = std.testing.allocator;
+    const settings = try gpa.create(@import("host_settings.zig").Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var frozen_failure: start_report.Failure = undefined;
+    var frame = try settings_handoff.freeze(gpa, "/host", settings, .automatic, &frozen_failure);
+    defer frame.deinit(gpa);
+    const refused: start_report.Failure = .init(.store_locked, "locked");
+
+    const Case = struct { run: Run, check: std.meta.Tag(Check), start: std.meta.Tag(Start) };
+    const cases = [_]Case{
+        .{ .run = .{ .succeeded = true, .stdout = frame.bytes }, .check = .ok, .start = .started },
+        // A success that hands over no settings frame, or a broken one, is no check.
+        .{ .run = .{ .succeeded = true }, .check = .bad_frame, .start = .started },
+        .{ .run = .{ .succeeded = true, .stdout = frame.bytes[0 .. frame.bytes.len / 2] }, .check = .bad_frame, .start = .started },
+        // A failure carries its typed refusal when it printed one, whatever else it wrote.
+        .{ .run = .{ .succeeded = false, .refusal = refused, .stdout = frame.bytes }, .check = .refused, .start = .refused },
+        .{ .run = .{ .succeeded = false, .stdout = frame.bytes }, .check = .untyped, .start = .untyped },
+        .{ .run = .{ .succeeded = false }, .check = .untyped, .start = .untyped },
+    };
+    for (cases, 0..) |case, at| {
+        errdefer std.debug.print("case {d}\n", .{at});
+        const check: Check = .of(case.run);
+        const start: Start = .of(case.run);
+        try std.testing.expectEqual(case.check, std.meta.activeTag(check));
+        try std.testing.expectEqual(case.start, std.meta.activeTag(start));
+        switch (check) {
+            .ok => |digest| try std.testing.expectEqualSlices(u8, &settings_handoff.digest(frame.bytes), &digest),
+            .refused => |failure| try std.testing.expectEqual(refused.code, failure.code),
+            else => {},
+        }
+        if (start == .refused) try std.testing.expectEqual(refused.code, start.refused.code);
+    }
 }

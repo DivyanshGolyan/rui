@@ -65,6 +65,8 @@ pub const State = struct {
     app_due: ?u64 = null,
     /// The line close count through which every closed line's claims were cut off.
     app_closes: u64 = 0,
+    /// Passes the Store's open group spans; see `groupEnd`.
+    held_passes: u8 = 0,
 
     pub fn retryOutlook(self: *const State, now_unix_ms: ?u64) @import("host_drain.zig").RetryOutlook {
         if (self.work) |work| if (!work.found.retry) return .none;
@@ -286,7 +288,68 @@ fn keyIs(kept: ?RetryKey, key: RetryKey) bool {
     return if (kept) |previous| std.meta.eql(previous, key) else false;
 }
 
+/// One pass of the execution loop. A pass first redoes what a lost Store connection took, and
+/// ends by closing its group, so the launches it parked start at the next pass, unless the group
+/// stays open for the next pass (`groupEnd`).
 pub fn run(state: *State, context: anytype) Outcome {
+    if (context.redoPending() and !context.redoLostPass()) return .terminate;
+    const outcome = pass(state, context);
+    const end = groupEnd(.{
+        .progressed = outcome == .continue_immediately,
+        .redo_pending = context.redoPending(),
+        .ending = context.executionEnding(),
+        .held_passes = state.held_passes,
+    });
+    if (end == .hold) {
+        state.held_passes += 1;
+        return outcome;
+    }
+    state.held_passes = 0;
+    if (!context.closePass()) return .terminate;
+    return outcome;
+}
+
+/// The most loop passes one MySQL group spans. A pass serves at most one model completion, so a
+/// lost group takes at most this many model responses with it, and dispatch sends those calls again.
+pub const max_group_passes = 16;
+
+pub const GroupFacts = struct {
+    progressed: bool,
+    redo_pending: bool,
+    ending: bool,
+    /// Passes the open group already spans, before this one.
+    held_passes: u8,
+};
+
+/// Whether a pass leaves the Store's group open for the next pass, so many chats' steps share one
+/// COMMIT. A pass that found nothing to do closes, so a loop about to wait has committed what it
+/// wrote and launches what parked on it; so does a Host that is ending, a lost connection about to
+/// be redone, and a group that spans `max_group_passes`. A loop that leaves with its group held
+/// leaves it to the Store's close, which commits it last.
+pub fn groupEnd(facts: GroupFacts) enum { hold, close } {
+    if (facts.redo_pending or facts.ending or !facts.progressed) return .close;
+    return if (facts.held_passes + 1 < max_group_passes) .hold else .close;
+}
+
+test "a group spans passes while each makes progress, up to the cap, and closes before the loop waits, ends or redoes" {
+    const last = max_group_passes - 1;
+    const Case = struct { redo: bool = false, progressed: bool = true, ending: bool = false, held: u8 = 0, hold: bool };
+    const cases = [_]Case{
+        .{ .hold = true },
+        .{ .held = last - 1, .hold = true },
+        .{ .held = last, .hold = false },
+        .{ .progressed = false, .hold = false },
+        .{ .ending = true, .hold = false },
+        .{ .redo = true, .hold = false },
+        .{ .redo = true, .progressed = false, .ending = true, .held = last, .hold = false },
+    };
+    for (cases) |case| {
+        const got = groupEnd(.{ .progressed = case.progressed, .redo_pending = case.redo, .ending = case.ending, .held_passes = case.held });
+        try std.testing.expectEqual(case.hold, got == .hold);
+    }
+}
+
+fn pass(state: *State, context: anytype) Outcome {
     var made_progress = serviceLifecycle(state, context);
     if (context.advanceModelAdmission()) made_progress = true;
     const now = context.now();
@@ -334,6 +397,12 @@ fn timestamp(ns: i96) std.Io.Clock.Timestamp {
 const SlotFacts = struct { free: usize, bash_open: bool, model_open: bool };
 
 const Recording = struct {
+    redo_pending: bool = false,
+    redo_fence: bool = false,
+    close_fence: bool = false,
+    ending: bool = false,
+    redos: usize = 0,
+    closes: usize = 0,
     now_ns: i96 = 0,
     auto_advance: i96 = 1,
     hint: bool = false,
@@ -488,6 +557,25 @@ const Recording = struct {
 
     fn dispatchFenced(self: *const Recording) bool {
         return self.fenced;
+    }
+
+    fn redoPending(self: *const Recording) bool {
+        return self.redo_pending;
+    }
+
+    fn redoLostPass(self: *Recording) bool {
+        self.redos += 1;
+        self.redo_pending = false;
+        return !self.redo_fence;
+    }
+
+    fn executionEnding(self: *const Recording) bool {
+        return self.ending;
+    }
+
+    fn closePass(self: *Recording) bool {
+        self.closes += 1;
+        return !self.close_fence;
     }
 
     fn appCallWaits(self: *const Recording) u64 {
@@ -712,6 +800,48 @@ fn idle() Recording {
         .bash_prep_open = false,
         .model_prep_open = true,
     };
+}
+
+test "a pass redoes a lost connection's work first, closes its group last, and stops when either fences" {
+    const Case = struct { redo: bool, redo_fence: bool, close_fence: bool, redos: usize, outcome: std.meta.Tag(Outcome), lifecycle: bool };
+    const cases = [_]Case{
+        .{ .redo = false, .redo_fence = false, .close_fence = false, .redos = 0, .outcome = .wait, .lifecycle = true },
+        .{ .redo = true, .redo_fence = false, .close_fence = false, .redos = 1, .outcome = .wait, .lifecycle = true },
+        .{ .redo = true, .redo_fence = true, .close_fence = false, .redos = 1, .outcome = .terminate, .lifecycle = false },
+        .{ .redo = false, .redo_fence = false, .close_fence = true, .redos = 0, .outcome = .terminate, .lifecycle = true },
+    };
+    for (cases) |case| {
+        var context = idle();
+        context.redo_pending = case.redo;
+        context.redo_fence = case.redo_fence;
+        context.close_fence = case.close_fence;
+        var state: State = .{};
+        try std.testing.expectEqual(case.outcome, std.meta.activeTag(run(&state, &context)));
+        try std.testing.expectEqual(case.redos, context.redos);
+        // A pass that could not redo builds nothing and leaves no group to close.
+        try std.testing.expectEqual(case.lifecycle, context.lifecycle_count != 0);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.lifecycle)), context.closes);
+    }
+}
+
+test "busy passes share one group up to the cap, and the first idle or ending pass closes it" {
+    var context = idle();
+    context.completions_available = 2 * max_group_passes;
+    var state: State = .{};
+    for (1..max_group_passes) |_| try std.testing.expectEqual(Outcome.continue_immediately, run(&state, &context));
+    try std.testing.expectEqual(@as(usize, 0), context.closes);
+    _ = run(&state, &context);
+    try std.testing.expectEqual(@as(usize, 1), context.closes);
+    _ = run(&state, &context);
+    context.ending = true;
+    _ = run(&state, &context);
+    try std.testing.expectEqual(@as(usize, 2), context.closes);
+    context.ending = false;
+    _ = run(&state, &context);
+    context.completions_available = 0;
+    try std.testing.expect(run(&state, &context) != .continue_immediately);
+    try std.testing.expectEqual(@as(usize, 3), context.closes);
+    try std.testing.expectEqual(@as(u8, 0), state.held_passes);
 }
 
 test "one production turn removes at most one provider completion" {

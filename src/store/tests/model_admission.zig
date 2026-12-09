@@ -305,6 +305,22 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn advanceRetainedCleanup(_: *@This(), _: std.Io.Clock.Timestamp, _: *std.Io.Clock.Timestamp) bool {
                     return false;
                 }
+                pub fn redoPending(_: *@This()) bool {
+                    return false;
+                }
+
+                pub fn redoLostPass(_: *@This()) bool {
+                    return true;
+                }
+
+                pub fn executionEnding(_: *@This()) bool {
+                    return false;
+                }
+
+                pub fn closePass(_: *@This()) bool {
+                    return true;
+                }
+
                 pub fn dispatchFenced(self: *@This()) bool {
                     return self.storage.isFenced();
                 }

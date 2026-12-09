@@ -270,6 +270,18 @@ def main():
         assert ready(host) == store_id, "the Store id changed across a Host restart"
         assert frame_host.post(sock, "inspect-session", request)["session"]["reference"] == session
         private(host)
+        # A lost connection is redone, not fenced: the Host reconnects and keeps serving.
+        connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
+        assert connection.isdecimal(), "expected one Host connection"
+        sql(f"KILL CONNECTION {connection}")
+        def served():
+            with contextlib.suppress(OSError, AssertionError):
+                return frame_host.post(sock, "inspect-session", request)["session"]["reference"] == session
+            return False
+        host_process.wait_for(served, "the Host to serve again after its MySQL connection was killed", timeout=10)
+        assert host.poll() is None, f"a lost connection ended the Host: {frame_host.output(host)!r}"
+        # Another owner took the Store meanwhile, so the reconnect finds the owner row moved and fences.
+        sql(f"UPDATE {database}.store SET epoch=epoch+1 WHERE slot=1")
         code = None
         for _ in range(5):
             connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
@@ -290,7 +302,7 @@ def main():
             f"missing named store_fenced exit: stdout={out!r} stderr={err[-4000:]!r}"
         preferences_bridge(rui, root / "preferences-bridge", good["store"], os.environ)
         released()
-        print("MySQL settings document: readiness, Session round trip, stable id, selector repair and refusal, private credentials, mysql_login, mysql_unreachable, store_locked, stdin close, store_fenced")
+        print("MySQL settings document: readiness, Session round trip, stable id, selector repair and refusal, private credentials, mysql_login, mysql_unreachable, store_locked, stdin close, lost connection redone, store_fenced")
     finally:
         primary = sys.exception()
         cleanup_errors = []

@@ -264,7 +264,7 @@ const Fixture = struct {
         self.records = @splat(.{});
         self.custody = .initialize(&self.records);
         self.probes = .{};
-        self.lifecycle = .init(std.testing.io, undefined, false, null);
+        self.lifecycle = .init(std.testing.io, undefined, false, null, null);
         self.host = .{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = &self.storage };
     }
 

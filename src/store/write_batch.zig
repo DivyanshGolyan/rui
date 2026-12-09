@@ -15,12 +15,16 @@ pub fn apply(phase: *Phase, savepoint: *bool, state: State) void {
     phase.* = state.phase;
     savepoint.* = state.savepoint;
 }
-pub const StartDecision = enum { start, assertion };
-pub fn startDecision(s: State) StartDecision {
+pub const StartDecision = enum { start, continue_open, assertion };
+/// What a drain's start does. A group that outlived the drain before it leaves its transaction
+/// open, so this drain writes into it; `group_outlived` is what says so, because an open phase
+/// with no group behind it is leaked state, which is what every phase but `.none` is here.
+pub fn startDecision(s: State, group_outlived: bool) StartDecision {
+    if (group_outlived) return if (s.phase == .open and !s.savepoint) .continue_open else .assertion;
     return if (s.phase == .none and !s.savepoint) .start else .assertion;
 }
 pub fn start(s: State) Step {
-    std.debug.assert(startDecision(s) == .start);
+    std.debug.assert(s.phase == .none and !s.savepoint);
     return .{ .before = s, .control = null, .then = .{ .phase = .ready, .savepoint = s.savepoint }, .failed = s };
 }
 pub const BeginDecision = union(enum) { step: Step, savepoint_open: Step, unreachable_phase };
@@ -104,24 +108,24 @@ pub fn rollback(s: State, in_transaction: bool) Rollback {
         .reset_second = true,
     };
 }
-pub const Finish = enum { nothing, commit, rollback_failed };
+pub const Finish = enum { nothing, commit, hold, rollback_failed };
 pub const FinishPlan = struct { before: State, result: Finish, then: State, failed: State };
 pub const FinishDecision = union(enum) { result: FinishPlan, unreachable_phase };
 pub fn finishReset(s: State) State {
     return .{ .phase = .none, .savepoint = s.savepoint };
 }
-pub fn finishDecision(s: State) FinishDecision {
+pub fn finishDecision(s: State, hold: bool) FinishDecision {
     const result: Finish = switch (s.phase) {
         .ready, .saved => .nothing,
-        .open => .commit,
+        .open => if (hold) .hold else .commit,
         .lost => .rollback_failed,
         .none, .first => return .unreachable_phase,
     };
-    const after = finishReset(s);
+    const after = if (result == .hold) s else finishReset(s);
     return .{ .result = .{ .before = s, .result = result, .then = after, .failed = after } };
 }
-pub fn finish(s: State) FinishPlan {
-    return switch (finishDecision(s)) {
+pub fn finish(s: State, hold: bool) FinishPlan {
+    return switch (finishDecision(s, hold)) {
         .result => |result| result,
         .unreachable_phase => unreachable,
     };
@@ -168,9 +172,13 @@ pub fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRoll
 }
 pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
     host.apply(plan.before);
+    // A held group keeps its open transaction, and with it the identities it took, its transaction
+    // second and the commits it has not announced: they belong to the group, not to this drain.
+    if (plan.result == .hold) return true;
     defer host.apply(finishReset(host.currentState()));
     switch (plan.result) {
         .nothing => {},
+        .hold => unreachable,
         .commit => host.finishCommit() catch |err| {
             host.finishFailure(err);
             return false;
@@ -189,8 +197,49 @@ pub fn closed(s: State) bool {
 pub fn admits(s: State) bool {
     return s.phase != .lost;
 }
-pub fn commitsWithWrites(s: State, engine_armed: bool, write_waiting: bool) bool {
-    return engine_armed and s.phase == .first and !write_waiting;
+/// What the Store knows about the transaction an Access or a drain is ending: whether anything
+/// would have to wait for its COMMIT, and how much it already holds. A group that stays open
+/// commits later: at a durability ticket, at an outside thread's settle, at a cap, or at the end
+/// of the pass that opened it.
+pub const Group = struct {
+    /// The engine spreads one transaction over several messages, so a group can outlive a drain.
+    batches: bool,
+    /// A job in this drain did not defer, so its caller is waiting to hear that its writes landed.
+    observed: bool,
+    /// Another thread's write is queued, and it would wait for the group's COMMIT to be answered.
+    foreign_waiting: bool,
+    fenced: bool,
+    /// The statement bytes this transaction has sent so far.
+    bytes: u64,
+    /// Commits this batch has not announced yet; the Store holds them for one drain at a time.
+    announcements: u8,
+    /// The execution loop holds no other Session's work, so nothing later in its pass would share
+    /// the group, and holding it would only add a COMMIT message.
+    alone: bool = false,
+};
+/// A group keeps MySQL's undo and row locks for everything it holds, and a lost group COMMIT
+/// discards all of it, so a group is bounded by the bytes it has sent: one wire batch's worth.
+pub const group_bytes_cap: u64 = 4 * 1024 * 1024;
+/// Whether the transaction may stay open past the writer that is ending. Both callers ask this
+/// one question at the two moments the transaction could close: an Access deciding whether its
+/// COMMIT rides its writes, and a drain deciding whether to hold.
+fn groups(g: Group) bool {
+    if (!g.batches or g.fenced or g.observed or g.foreign_waiting or g.alone) return false;
+    return g.announcements == 0 and g.bytes < group_bytes_cap;
+}
+/// Where alone an Access's writes can carry their own COMMIT: the batch's first write, with the
+/// drain armed to run it again. Cheap enough to ask before reading the facts `Group` needs.
+pub fn maybeCommitsWithWrites(s: State, engine_armed: bool) bool {
+    return engine_armed and s.phase == .first;
+}
+pub fn commitsWithWrites(s: State, engine_armed: bool, g: Group) bool {
+    return maybeCommitsWithWrites(s, engine_armed) and !g.foreign_waiting and !groups(g);
+}
+/// Whether the batch's transaction outlives the drain that is ending. Only an open batch holds:
+/// a lone write committed with its own message, and a lost one must never write again.
+pub fn holds(s: State, g: Group) bool {
+    if (s.phase != .open or s.savepoint) return false;
+    return groups(g);
 }
 pub fn defersAnnouncement(s: State) bool {
     return s.phase != .none;
@@ -302,6 +351,8 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         phases: u8 = 63,
         sp: ?bool = null,
         tx: ?bool = null,
+        /// Only a drain's start reads whether a group outlived the drain before it.
+        held: ?bool = null,
         event: Event,
         failures: u8 = 63,
         outcome: Outcome = .ok,
@@ -311,7 +362,8 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         after: After = .same,
     };
     const admitted = [_]Pattern{
-        .{ .phases = 1, .sp = false, .event = .start, .after = .ready_keep },
+        .{ .phases = 1, .sp = false, .held = false, .event = .start, .after = .ready_keep },
+        .{ .phases = 8, .sp = false, .held = true, .event = .start },
         .{ .phases = 1, .event = .begin, .failures = 59, .controls = .{ .begin, null } },
         .{ .phases = 1, .event = .begin, .failures = 4, .outcome = .failed, .controls = .{ .begin, null } },
         .{ .phases = 2, .event = .begin, .failures = 59, .controls = .{ .begin, null }, .after = .first_keep },
@@ -352,8 +404,12 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
     };
     const Excluded = struct { pattern: Pattern, function: []const u8 };
     const excluded = [_]Excluded{
-        .{ .pattern = .{ .phases = 62, .event = .start }, .function = "startBatch" },
-        .{ .pattern = .{ .phases = 1, .sp = true, .event = .start }, .function = "startBatch" },
+        // With no group behind it, every phase but `.none` at a drain's start is leaked state;
+        // with one, every phase but an open batch without a savepoint is.
+        .{ .pattern = .{ .phases = 62, .held = false, .event = .start }, .function = "startBatch" },
+        .{ .pattern = .{ .phases = 1, .sp = true, .held = false, .event = .start }, .function = "startBatch" },
+        .{ .pattern = .{ .phases = 55, .held = true, .event = .start }, .function = "startBatch" },
+        .{ .pattern = .{ .phases = 8, .sp = true, .held = true, .event = .start }, .function = "startBatch" },
         .{ .pattern = .{ .phases = 52, .event = .begin }, .function = "begin" },
         .{ .pattern = .{ .phases = 8, .sp = true, .event = .begin }, .function = "begin" },
         .{ .pattern = .{ .phases = 50, .event = .commit }, .function = "commit" },
@@ -361,9 +417,10 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         .{ .pattern = .{ .phases = 5, .sp = false, .event = .finish }, .function = "commitBatch" },
     };
     const Match = struct {
-        fn matches(p: Pattern, state: State, tx: bool, event: Event, failure: Failure) bool {
+        fn matches(p: Pattern, state: State, tx: bool, held: bool, event: Event, failure: Failure) bool {
             return p.phases & (@as(u8, 1) << @intCast(@backingInt(state.phase))) != 0 and
                 (p.sp == null or p.sp.? == state.savepoint) and (p.tx == null or p.tx.? == tx) and
+                (p.held == null or p.held.? == held) and
                 p.event == event and p.failures & (@as(u8, 1) << @intCast(@backingInt(failure))) != 0;
         }
         fn afterState(spec: After, input: State) State {
@@ -381,29 +438,31 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
             };
         }
     };
-    for (std.meta.tags(Phase)) |phase| for ([_]bool{ false, true }) |savepoint| for ([_]bool{ false, true }) |tx| for (std.meta.tags(Event)) |event| for (std.meta.tags(Failure)) |failure| {
+    for (std.meta.tags(Phase)) |phase| for ([_]bool{ false, true }) |savepoint| for ([_]bool{ false, true }) |tx| for ([_]bool{ false, true }) |held| for (std.meta.tags(Event)) |event| for (std.meta.tags(Failure)) |failure| {
         const input: State = .{ .phase = phase, .savepoint = savepoint };
         var count: usize = 0;
         var expected: Trace = undefined;
-        for (admitted) |pattern| if (Match.matches(pattern, input, tx, event, failure)) {
+        for (admitted) |pattern| if (Match.matches(pattern, input, tx, held, event, failure)) {
             count += 1;
             expected = .{ .outcome = pattern.outcome, .before = if (pattern.before_clear) .{ .phase = input.phase } else input, .controls = pattern.controls, .reload = pattern.reload, .after = Match.afterState(pattern.after, input) };
         };
-        for (excluded) |entry| if (Match.matches(entry.pattern, input, tx, event, failure)) {
+        for (excluded) |entry| if (Match.matches(entry.pattern, input, tx, held, event, failure)) {
             count += 1;
             try std.testing.expect(entry.function.len != 0);
             expected = .{ .outcome = .excluded, .before = input, .after = input };
         };
         std.testing.expectEqual(@as(usize, 1), count) catch |err| {
-            std.debug.print("SH-93 coverage phase={any} savepoint={} tx={} event={any} failure={any} matches={}\n", .{ phase, savepoint, tx, event, failure, count });
+            std.debug.print("SH-93 coverage phase={any} savepoint={} tx={} held={} event={any} failure={any} matches={}\n", .{ phase, savepoint, tx, held, event, failure, count });
             return err;
         };
         const row = .{ .state = input };
         var got: Trace = .{ .before = row.state, .after = row.state };
         var host: TestHost = .{ .state = row.state, .failure = failure, .transaction = tx };
         switch (event) {
-            .start => switch (startDecision(row.state)) {
+            .start => switch (startDecision(row.state, held)) {
                 .assertion => got.outcome = .excluded,
+                // The group's transaction is open, so this drain writes into it unchanged.
+                .continue_open => {},
                 .start => executeStart(&host, row.state) catch {
                     got.outcome = .failed;
                 },
@@ -426,7 +485,7 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
             .finish => {
                 if (row.state.savepoint) {
                     got.outcome = .excluded;
-                } else switch (finishDecision(row.state)) {
+                } else switch (finishDecision(row.state, false)) {
                     .unreachable_phase => got.outcome = .excluded,
                     .result => |plan| if (!executeFinish(&host, plan)) {
                         got.outcome = .failed;
@@ -465,7 +524,7 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
             try std.testing.expectEqual(@as(usize, if (got.outcome == .failed) 1 else 0), host.finish_failures);
         }
         std.testing.expectEqualDeep(expected, got) catch |err| {
-            std.debug.print("SH-93 phase={any} savepoint={} tx={} event={any} failure={any}\n", .{ phase, savepoint, tx, event, failure });
+            std.debug.print("SH-93 phase={any} savepoint={} tx={} held={} event={any} failure={any}\n", .{ phase, savepoint, tx, held, event, failure });
             return err;
         };
     };
@@ -557,7 +616,7 @@ test "SH-93 multi-write control traces" {
                 }
                 const final_phase = state.phase;
                 var finish_host: TestHost = .{ .state = state };
-                _ = executeFinish(&finish_host, finish(state));
+                _ = executeFinish(&finish_host, finish(state, false));
                 for (finish_host.controls[0..finish_host.control_count]) |control| {
                     actual[actual_len] = control;
                     actual_len += 1;
@@ -603,7 +662,7 @@ test "SH-93 executor effect order" {
             .begin => try executeBegin(&host, row.state),
             .commit => try executeCommit(&host, row.state),
             .rollback => executeRollback(&host, row.state, false) catch {},
-            .finish => _ = executeFinish(&host, finish(row.state)),
+            .finish => _ = executeFinish(&host, finish(row.state, false)),
         }
         var events: [16]TestEvent = undefined;
         for (host.events[0..host.event_count], 0..) |event, i| events[i] = event.?;
@@ -613,10 +672,10 @@ test "SH-93 executor effect order" {
 
 test "SH-93 executor probe reset and finish effects" {
     var callback_host: TestHost = .{ .state = .{ .phase = .open }, .announce_changes_to = .{ .phase = .first, .savepoint = true } };
-    try std.testing.expect(executeFinish(&callback_host, finish(callback_host.state)));
+    try std.testing.expect(executeFinish(&callback_host, finish(callback_host.state, false)));
     try std.testing.expectEqualDeep(State{ .savepoint = true }, callback_host.state);
     var failure_host: TestHost = .{ .state = .{ .phase = .open }, .failure = .control1, .failure_changes_to = .{ .phase = .first, .savepoint = true } };
-    try std.testing.expect(!executeFinish(&failure_host, finish(failure_host.state)));
+    try std.testing.expect(!executeFinish(&failure_host, finish(failure_host.state, false)));
     try std.testing.expectEqualDeep(State{ .savepoint = true }, failure_host.state);
     var begin_host: TestHost = .{ .state = .{ .phase = .ready } };
     try executeBegin(&begin_host, begin_host.state);
@@ -647,11 +706,11 @@ test "SH-93 executor probe reset and finish effects" {
     try std.testing.expectEqual(@as(usize, 0), failed.resets);
     try std.testing.expect(!failed.reload_called);
     var done: TestHost = .{ .state = .{ .phase = .open } };
-    try std.testing.expect(executeFinish(&done, finish(done.state)));
+    try std.testing.expect(executeFinish(&done, finish(done.state, false)));
     try std.testing.expectEqual(@as(usize, 1), done.announcements);
     try std.testing.expectEqualDeep(State{}, done.state);
     var commit_failed: TestHost = .{ .state = .{ .phase = .open }, .failure = .control1 };
-    try std.testing.expect(!executeFinish(&commit_failed, finish(commit_failed.state)));
+    try std.testing.expect(!executeFinish(&commit_failed, finish(commit_failed.state, false)));
     try std.testing.expectEqual(@as(usize, 1), commit_failed.finish_failures);
     try std.testing.expectEqual(@as(usize, 0), commit_failed.announcements);
     try std.testing.expectEqualDeep(State{}, commit_failed.state);
@@ -723,7 +782,7 @@ test "SH-93 plan outputs and probe decisions" {
             },
             .unreachable_phase => try std.testing.expect(phase == .ready or phase == .saved or phase == .lost),
         }
-        switch (finishDecision(s)) {
+        switch (finishDecision(s, false)) {
             .result => |plan| {
                 const result: Finish = switch (phase) {
                     .ready, .saved => .nothing,
@@ -736,9 +795,14 @@ test "SH-93 plan outputs and probe decisions" {
             },
             .unreachable_phase => try std.testing.expect(phase == .none or phase == .first),
         }
-        if (startDecision(s) == .start) {
-            try std.testing.expectEqualDeep(Step{ .before = s, .control = null, .then = .{ .phase = .ready, .savepoint = sp }, .failed = s }, start(s));
-        } else try std.testing.expect(phase != .none or sp);
+        for ([_]bool{ false, true }) |held| switch (startDecision(s, held)) {
+            .start => {
+                try std.testing.expect(!held and phase == .none and !sp);
+                try std.testing.expectEqualDeep(Step{ .before = s, .control = null, .then = .{ .phase = .ready, .savepoint = sp }, .failed = s }, start(s));
+            },
+            .continue_open => try std.testing.expect(held and phase == .open and !sp),
+            .assertion => try std.testing.expect(sp or (if (held) phase != .open else phase != .none)),
+        };
     };
 }
 
@@ -756,8 +820,91 @@ test "SH-94 a lone write commits with its message and a batch announces after it
         try std.testing.expectEqual(case.closed, closed(s));
         try std.testing.expectEqual(case.admits, admits(s));
         try std.testing.expectEqual(case.defer_announcement, defersAnnouncement(s));
-        for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |waiting| {
-            try std.testing.expectEqual(case.commits_armed and armed and !waiting, commitsWithWrites(s, armed, waiting));
-        };
+        for ([_]bool{ false, true }) |armed| {
+            try std.testing.expectEqual(case.commits_armed and armed, maybeCommitsWithWrites(s, armed));
+        }
     }
+}
+
+test "SH-199 one transaction stays open past an Access and past a drain only while nothing waits on its commit" {
+    const byte_counts = [_]u64{ 0, 1, group_bytes_cap - 1, group_bytes_cap, group_bytes_cap + 1 };
+    var held: usize = 0;
+    var inline_commits: usize = 0;
+    for (std.meta.tags(Phase)) |phase| for ([_]bool{ false, true }) |sp| for ([_]bool{ false, true }) |batches|
+        for ([_]bool{ false, true }) |observed| for ([_]bool{ false, true }) |foreign| for ([_]bool{ false, true }) |fenced|
+            for (byte_counts) |bytes| for ([_]u8{ 0, 1, 64 }) |announcements| for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |alone| {
+                const s: State = .{ .phase = phase, .savepoint = sp };
+                const g: Group = .{ .batches = batches, .observed = observed, .foreign_waiting = foreign, .fenced = fenced, .bytes = bytes, .announcements = announcements, .alone = alone };
+                // A loop holding one Session's work alone has nothing to share a group with.
+                const wants_open = batches and !observed and !foreign and !fenced and !alone and
+                    announcements == 0 and bytes < group_bytes_cap;
+                const want_hold = phase == .open and !sp and wants_open;
+                // An Access commits with its writes unless the drain can keep its transaction
+                // open for the next one, so exactly one of the two closes a first write.
+                const want_inline = armed and phase == .first and !foreign and !wants_open;
+                std.testing.expectEqual(want_hold, holds(s, g)) catch |err| {
+                    std.debug.print("SH-199 hold phase={any} savepoint={} group={any}\n", .{ phase, sp, g });
+                    return err;
+                };
+                std.testing.expectEqual(want_inline, commitsWithWrites(s, armed, g)) catch |err| {
+                    std.debug.print("SH-199 inline phase={any} savepoint={} armed={} group={any}\n", .{ phase, sp, armed, g });
+                    return err;
+                };
+                if (want_hold) held += 1;
+                if (want_inline) inline_commits += 1;
+            };
+    // An engine that sends every statement in its own message never holds, and its Accesses
+    // always commit with their writes, so both answers must be seen.
+    try std.testing.expect(held != 0 and inline_commits != 0);
+    try std.testing.expect(!holds(.{ .phase = .open }, groupFactsForTesting(.{ .batches = false })));
+    try std.testing.expect(commitsWithWrites(.{ .phase = .first }, true, groupFactsForTesting(.{ .batches = false })));
+    try std.testing.expect(!commitsWithWrites(.{ .phase = .first }, true, groupFactsForTesting(.{ .batches = true })));
+    try std.testing.expect(holds(.{ .phase = .open }, groupFactsForTesting(.{ .batches = true })));
+    // The byte cap closes a group at the next job boundary, never mid-Access.
+    try std.testing.expect(!holds(.{ .phase = .open }, groupFactsForTesting(.{ .batches = true, .bytes = group_bytes_cap })));
+    try std.testing.expect(commitsWithWrites(.{ .phase = .first }, true, groupFactsForTesting(.{ .batches = true, .bytes = group_bytes_cap })));
+    // One Session's work alone commits with its writes, as it did before groups.
+    var alone = groupFactsForTesting(.{ .batches = true });
+    alone.alone = true;
+    try std.testing.expect(commitsWithWrites(.{ .phase = .first }, true, alone));
+    try std.testing.expect(!holds(.{ .phase = .open }, alone));
+}
+
+fn groupFactsForTesting(overrides: struct { batches: bool, bytes: u64 = 0 }) Group {
+    comptime std.debug.assert(@import("builtin").is_test);
+    return .{
+        .batches = overrides.batches,
+        .observed = false,
+        .foreign_waiting = false,
+        .fenced = false,
+        .bytes = overrides.bytes,
+        .announcements = 0,
+    };
+}
+
+test "SH-199 a held batch commits nothing, announces nothing and stays open" {
+    for (std.meta.tags(Phase)) |phase| for ([_]bool{ false, true }) |sp| for ([_]bool{ false, true }) |hold| {
+        const s: State = .{ .phase = phase, .savepoint = sp };
+        switch (finishDecision(s, hold)) {
+            .unreachable_phase => try std.testing.expect(phase == .none or phase == .first),
+            .result => |plan| {
+                const result: Finish = switch (phase) {
+                    .ready, .saved => .nothing,
+                    .open => if (hold) .hold else .commit,
+                    .lost => .rollback_failed,
+                    .none, .first => unreachable,
+                };
+                const after: State = if (result == .hold) s else .{ .phase = .none, .savepoint = sp };
+                try std.testing.expectEqualDeep(FinishPlan{ .before = s, .result = result, .then = after, .failed = after }, plan);
+                var host: TestHost = .{ .state = s };
+                try std.testing.expectEqual(result != .rollback_failed, executeFinish(&host, plan));
+                if (result != .hold) continue;
+                try std.testing.expectEqualDeep(s, host.state);
+                try std.testing.expectEqual(@as(usize, 0), host.control_count);
+                try std.testing.expectEqual(@as(usize, 0), host.announcements);
+                try std.testing.expectEqual(@as(usize, 1), host.event_count);
+                try std.testing.expectEqual(TestEvent.apply, host.events[0].?);
+            },
+        }
+    };
 }

@@ -43,8 +43,13 @@ fn shows(phase: ReadPhase, inspection: Inspection) Shows {
 pub const Ended = struct {
     end: departure.ReadEnd,
     phase: ReadPhase,
-    /// The Host fenced the read or its transport failed, and a Host is linked to tell.
-    host_failure: bool,
+    /// The Host fenced the chat's reads.
+    fenced: bool,
+    /// The read failed in the Host's transport.
+    transport_failed: bool,
+    /// A Host is linked to tell of a failure.
+    host_linked: bool,
+
     /// What the panel waits to save: a configure that this read carries, a copy, or neither.
     panel: enum { configure, copy, other },
     /// The read put the copy on the clipboard.
@@ -54,6 +59,12 @@ pub const Ended = struct {
     /// The read stages a revealed Activity.
     reveal: bool,
     inspection: Inspection,
+
+    /// The read lost the Host: it was fenced, or failed in the Host's transport, and a Host is
+    /// linked to tell. A transport failure on a read that ended otherwise is not the Host's.
+    fn hostFailure(self: Ended) bool {
+        return (self.fenced or (self.end == .failed and self.transport_failed)) and self.host_linked;
+    }
 };
 
 /// What settling an ended read does, in the order the shell runs it. A lost Host or a reveal ends
@@ -112,7 +123,7 @@ pub fn apply(read: Applied) Apply {
 pub fn settle(ended: Ended) Settle {
     const complete = ended.end == .complete;
     return .{
-        .lose_host = ended.host_failure,
+        .lose_host = ended.hostFailure(),
         .abandon_recall = ended.phase == .recall and !complete,
         .panel = if (ended.phase != .inspection) .none else switch (ended.panel) {
             .configure => .configure,
@@ -121,7 +132,7 @@ pub fn settle(ended: Ended) Settle {
         },
         .settle_open = ended.phase == .tool,
         .capture_failed = ended.end == .failed and (ended.phase == .activity or ended.phase == .permission) and ended.status_read,
-        .then = if (ended.host_failure)
+        .then = if (ended.hostFailure())
             .lost
         else if (ended.reveal and ended.phase == .fill)
             .{ .reveal = .{ .unavailable = ended.end.preparationFailure() } }
@@ -190,17 +201,30 @@ test "a pending inspection or Upgrade supersedes the silent read it cancelled" {
     try std.testing.expectEqual(departure.Mode.inspection, settleMode(false, true));
 }
 
+test "a read loses the Host when fenced, or when it failed in the Host's transport, and only with a Host linked" {
+    const failed: departure.ReadEnd = .{ .failed = .{ .err = error.ConnectionResetByPeer, .progress = .{ .phase = .fill, .rendering = false } } };
+    const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .fill, .rendering = false } };
+    const ends = [_]departure.ReadEnd{ .complete, .absent, cancelled, failed };
+    for (ends) |end| for ([_]bool{ false, true }) |fenced| for ([_]bool{ false, true }) |transport_failed| for ([_]bool{ false, true }) |host_linked| {
+        const ended: Ended = .{ .end = end, .phase = .activity, .fenced = fenced, .transport_failed = transport_failed, .host_linked = host_linked, .panel = .other, .copied = false, .status_read = false, .reveal = false, .inspection = .other };
+        const lost = host_linked and (fenced or (transport_failed and std.meta.activeTag(end) == .failed));
+        const plan = settle(ended);
+        try std.testing.expectEqual(lost, plan.lose_host);
+        try std.testing.expectEqual(lost, plan.then == .lost);
+    };
+}
+
 test "a settled read loses the Host, routes the panel, opens, reveals or shows by what it knew when it ended" {
     const failed: departure.ReadEnd = .{ .failed = .{ .err = error.ConnectionResetByPeer, .progress = .{ .phase = .fill, .rendering = false } } };
     const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .fill, .rendering = false } };
-    const base: Ended = .{ .end = .complete, .phase = .activity, .host_failure = false, .panel = .other, .copied = false, .status_read = false, .reveal = false, .inspection = .other };
+    const base: Ended = .{ .end = .complete, .phase = .activity, .fenced = false, .transport_failed = false, .host_linked = true, .panel = .other, .copied = false, .status_read = false, .reveal = false, .inspection = .other };
     const Case = struct { name: []const u8, ended: Ended, want: Settle };
     const shown = Settle{ .lose_host = false, .abandon_recall = false, .panel = .none, .settle_open = false, .capture_failed = false, .then = Settle.Then{ .show = .{ .shows = .staged, .command_settled = false, .command_shown = false } } };
     const cases = [_]Case{
         .{ .name = "a completed scan shows its rows", .ended = base, .want = shown },
-        .{ .name = "a lost Host ends the settle", .ended = with(base, .{ .end = failed, .host_failure = true }), .want = with(shown, .{ .lose_host = true, .then = @as(Settle.Then, .lost) }) },
-        .{ .name = "a lost Host still settles an open", .ended = with(base, .{ .end = failed, .phase = .tool, .host_failure = true }), .want = with(shown, .{ .lose_host = true, .settle_open = true, .then = @as(Settle.Then, .lost) }) },
-        .{ .name = "a lost recall gives up its step", .ended = with(base, .{ .end = cancelled, .phase = .recall, .host_failure = true }), .want = with(shown, .{ .lose_host = true, .abandon_recall = true, .then = @as(Settle.Then, .lost) }) },
+        .{ .name = "a lost Host ends the settle", .ended = with(base, .{ .end = failed, .fenced = true }), .want = with(shown, .{ .lose_host = true, .then = @as(Settle.Then, .lost) }) },
+        .{ .name = "a lost Host still settles an open", .ended = with(base, .{ .end = failed, .phase = .tool, .fenced = true }), .want = with(shown, .{ .lose_host = true, .settle_open = true, .then = @as(Settle.Then, .lost) }) },
+        .{ .name = "a lost recall gives up its step", .ended = with(base, .{ .end = cancelled, .phase = .recall, .fenced = true }), .want = with(shown, .{ .lose_host = true, .abandon_recall = true, .then = @as(Settle.Then, .lost) }) },
         .{ .name = "a failed scan with no Host lost shows nothing and settles a command", .ended = with(base, .{ .end = failed }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .command_shown = false } } }) },
         .{ .name = "a failed status read captures the failure", .ended = with(base, .{ .end = failed, .phase = .permission, .status_read = true }), .want = with(shown, .{ .capture_failed = true, .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .command_shown = false } } }) },
         .{ .name = "a cancelled status read captures nothing", .ended = with(base, .{ .end = cancelled, .status_read = true }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .command_shown = false } } }) },
@@ -224,7 +248,7 @@ test "a settled read loses the Host, routes the panel, opens, reveals or shows b
     }
     for (std.enums.values(ReadPhase)) |phase| for ([_]departure.ReadEnd{ failed, cancelled }) |end| {
         errdefer std.debug.print("lost in phase={s} end={s}\n", .{ @tagName(phase), @tagName(end) });
-        const lost = settle(with(base, .{ .end = end, .phase = phase, .host_failure = true, .reveal = true }));
+        const lost = settle(with(base, .{ .end = end, .phase = phase, .fenced = true, .reveal = true }));
         try std.testing.expect(lost.lose_host and lost.then == .lost);
     };
 }

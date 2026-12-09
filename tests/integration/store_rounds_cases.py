@@ -25,6 +25,9 @@ IDLE_SECONDS = 5
 # Each commit spends one write round trip reading the obligation facts its writes changed, because the Host decides
 # `obligation_since` from them before it sends the UPDATE and COMMIT (#3493). That round trip replaced a recursive
 # UPDATE that MySQL took 10-18 ms to plan.
+# One agent's loop holds one Session's work at a time, so group commit (#3550) keeps no group open: each Access commits
+# with its writes and the dispatch survey rides that COMMIT, as before groups. Groups hold only while the loop has
+# another Session's work in custody, which this lane never has.
 BUDGET = {
     "first_commits": 4,
     "first_write_round_trips": 11,

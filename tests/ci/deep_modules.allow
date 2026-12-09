@@ -81,7 +81,7 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
-shell-decision HostLifecycle.activate 59
+shell-decision HostLifecycle.activate 54
 shell-decision HostLifecycle.checkDraftConnection 32
 shell-decision HostLifecycle.observe 18
 shell-decision InputCapture.Cursor.next 20
@@ -103,7 +103,7 @@ shell-decision SessionFrontend.appKey 19
 shell-decision SessionFrontend.freeze 15
 shell-decision SessionFrontend.runLine 12
 shell-decision SessionFrontend.settle 13
-shell-decision SessionFrontend.settleReader 89
+shell-decision SessionFrontend.settleReader 86
 shell-decision SessionFrontend.updateReaderPresentation 60
 shell-decision SessionFrontend.writeDeparture 16
 shell-decision SignIn.activateDrawn 33
@@ -139,7 +139,7 @@ shell-decision client.Capture.writeInputFile 29
 shell-decision client.connectRequest 20
 shell-decision client.discoverUpgradeHosts 53
 shell-decision client.runCapture 26
-shell-decision client.writeMessageRequest 51
+shell-decision client.writeMessageRequest 42
 shell-decision codex_credentials.Owner.publishBytesObserved 13
 shell-decision command_wait.Waiter.observe 13
 shell-decision command_wait.Waiter.step 16
@@ -147,8 +147,8 @@ shell-decision command_wait.wait 29
 shell-decision connection_check.probe 16
 shell-decision connection_check_worker.launch 23
 shell-decision draft_image_store.Store.open 11
-shell-decision failed_responses.exportRecord 38
-shell-decision failed_responses.retain 35
+shell-decision failed_responses.exportRecord 17
+shell-decision failed_responses.retain 28
 shell-decision github_observation_fetch.Fixture.get 13
 shell-decision github_observation_fetch.fetchInternal 72
 shell-decision github_transport.send 13
@@ -183,7 +183,7 @@ shell-decision mcp/auth_refresh.refresh 17
 shell-decision mcp/sign_in_flow.run 32
 shell-decision mcp/stdio_process.Child.read 12
 shell-decision mcp/test_server.serveAll 20
-shell-decision model_adapter.Preparation.steps 77
+shell-decision model_adapter.Preparation.steps 66
 shell-decision oauth/loopback.wait 24
 shell-decision os/clipboard_image.readLinuxSources 11
 shell-decision os/system_path.read 18
