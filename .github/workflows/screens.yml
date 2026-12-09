@@ -11,6 +11,9 @@ permissions:
   pull-requests: read
   actions: write
 
+# Captures restore main's build caches and never publish them.
+cache-mode: read
+
 jobs:
   capture:
     if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'edited' || github.event.changes.body != null) }}
