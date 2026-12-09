@@ -82,6 +82,8 @@ sidebar: SplitView = .{
 session: ?vxfw.Widget = null,
 session_keys: ?Keys = null,
 settings_page: AppSettings = .{},
+/// The Settings dialog's box, kept while one of its pages stays open.
+settings_hold: Dialog.Hold = .{},
 sign_in: ?vxfw.Widget = null,
 input: app_input.State = .{},
 size: vxfw.Size = .{},
@@ -619,6 +621,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     // The cover takes the keys it answers, so it shows only while the keyboard is in the chat.
     const chat_cover: ?vxfw.Widget = if (covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
+    // Settings measures its box afresh each time it opens.
+    if (!covering or signing) self.settings_hold = .{};
     session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
     // The list has no widget of its own to focus, so Root holds focus for it and shows the caret a list field drew.
@@ -636,7 +640,7 @@ fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.A
     const look: Dialog.Look = .of(self.appCaps());
     const fit = Dialog.bound(size);
     const content = try self.settings_page.widget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = fit.height }));
-    return Dialog.lay(ctx, self.backgroundWidget(), look, content, size, self.settings_page.edgeLabels());
+    return self.settings_hold.lay(ctx, self.backgroundWidget(), look, content, size, self.settings_page.edgeLabels(), @backingInt(self.settings_page.shownPage()));
 }
 
 fn backgroundWidget(self: *Self) vxfw.Widget {

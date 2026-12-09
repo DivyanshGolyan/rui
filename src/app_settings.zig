@@ -141,6 +141,16 @@ pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     return if (self.shown.connectionsOpen()) .{ .title = edges.title, .leave = comptime std.fmt.comptimePrint("{u} check · {u}/{u} move · {u} restart · esc", .{ keymap.letter(.check), keymap.letter(.up), keymap.letter(.down), keymap.letter(.restart) }) } else edges;
 }
 
+/// What the Settings dialog shows; the dialog keeps its box while this stays the same.
+pub const Page = enum { rows, choosing, keys, connections, editor };
+
+pub fn shownPage(self: *const Self) Page {
+    if (self.connection_editor != null) return .editor;
+    if (self.shown.connectionsOpen()) return .connections;
+    if (self.shown.referenceOpen()) return .keys;
+    return if (self.hasChoice()) .choosing else .rows;
+}
+
 /// Whether a reference shows over the rows with no connection editor over it.
 pub fn referenceShown(self: *const Self) bool {
     return self.shown.referenceOpen() and self.connection_editor == null;
@@ -341,9 +351,6 @@ fn bind(self: *Self) void {
     self.panel.present(.{
         .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
         .top_rule = false,
-        .natural_height = true,
-        .natural_width = true,
-        .bottom_gap = false,
         .unicode = caps.unicode,
         .fields = &self.fields,
         .custom_choice = custom_choice,
@@ -907,7 +914,6 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         .title = notice orelse "",
         .show_title = notice != null,
         .top_rule = false,
-        .natural_width = true,
         .actions = actions,
         .on_activate = clickEditorAction,
         .userdata = self,

@@ -101,7 +101,7 @@ backend: Backend,
 home: []const u8 = "",
 /// The last read of the Session, a runtime cache the panel draws from.
 read: ChatRead = .{},
-panel: Panel = .{ .props = .{ .title = "Chat", .action_gap = 1, .natural_height = true, .top_rule = false } },
+panel: Panel = .{ .props = .{ .title = "Chat", .action_gap = 1, .bottom_gap = true, .top_rule = false } },
 fields: [rename_row]Panel.Field = undefined,
 actions: [3][]const u8 = undefined,
 /// The effort labels the open effort choice shows; the panel points into them.
@@ -639,7 +639,8 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     panel_props.stacked_actions = action_width > size.width;
     panel_props.action_gap = 1;
     self.panel.present(panel_props);
-    var surface = try self.panel.widget().draw(ctx);
+    // Chat info fills the sidebar's width, so its rows and highlight reach the sidebar's edge.
+    var surface = try self.panel.widget().draw(ctx.withConstraints(.{ .width = size.width }, ctx.max));
     surface.widget = self.bodyWidget();
     return surface;
 }

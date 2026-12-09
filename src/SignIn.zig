@@ -60,6 +60,8 @@ issue: ?[]const u8 = null,
 paste: Paste = .none,
 /// What the screen last drew and where its panel is scrolled.
 layout: Layout = .{},
+/// The box the dialog keeps while one sign-in page stays open.
+hold: Dialog.Hold = .{},
 task: ClientTask = .{},
 exchange: std.Io.Mutex = .init,
 /// What the worker thread and the screen share while an attempt runs.
@@ -934,9 +936,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             .actions = labels,
             .action_gap = 1,
             .stacked_actions = button_width > room,
-            .natural_height = true,
-            .natural_width = true,
-            .bottom_gap = false,
             .top_rule = !Dialog.framed(size),
             .centered_heading = true,
             .style = .{
@@ -1011,7 +1010,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     self.layout.drawn.hits = hits.items;
     if (!focused_visible) self.layout.drawn.focused = null;
-    return Dialog.lay(ctx, self.widget(), look, child, size, .{});
+    return self.hold.lay(ctx, self.widget(), look, child, size, .{}, @backingInt(std.meta.activeTag(self.state.current())));
 }
 
 fn palette(self: *const Self) Dialog.Look {
