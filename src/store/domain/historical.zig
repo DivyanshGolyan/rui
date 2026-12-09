@@ -1173,7 +1173,7 @@ pub const RecordSeal = struct {
 
 pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
     return "(SELECT selected.operation_id FROM model_call selected @index(model_call_compaction_bases) " ++
-        "WHERE selected.session_ref=" ++ session ++ " AND selected.purpose=1 AND " ++
+        "WHERE selected.session_ref=" ++ session ++ " AND @seek(selected, model_call_compaction_bases, " ++ session ++ ") AND selected.purpose=1 AND " ++
         store_schema.resolutionIs("selected.resolution_code", .compacted) ++ " AND selected.admission_position<" ++ boundary ++
         " ORDER BY selected.admission_position DESC LIMIT 1)";
 }
