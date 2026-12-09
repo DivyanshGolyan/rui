@@ -115,10 +115,12 @@ pub const Request = struct {
         return self.opening or self.open_status or self.watch_status;
     }
 
-    /// The read carries the typed `/reload-skills` command; a chat-info edit's text is no command.
+    /// The read carries the typed `/reload-skills` command; a chat-info edit's text, or a read with no
+    /// command text, is no command.
     pub fn reloadsSkills(self: *const Request) bool {
-        if (self.info != null) return false;
-        return switch (slash_commands.parse(self.command_text[0..self.command_text_length])) {
+        const text = self.command_text[0..self.command_text_length];
+        if (self.info != null or text.len == 0 or text[0] != '/') return false;
+        return switch (slash_commands.parse(text)) {
             .command => |command| command.name == .@"reload-skills",
             else => false,
         };
@@ -197,7 +199,10 @@ test "only a typed /reload-skills command reloads skills; other commands and a c
         .{ .text = "", .info = false, .reloads = false },
         .{ .text = "/reload-skills", .info = true, .reloads = false },
     }) |case| {
-        var request: Request = .{};
+        // A Request is too large for a test thread's stack.
+        const request = try std.testing.allocator.create(Request);
+        defer std.testing.allocator.destroy(request);
+        request.* = .{};
         @memcpy(request.command_text[0..case.text.len], case.text);
         request.command_text_length = case.text.len;
         if (case.info) request.info = .{ .text = .{ .kind = .label, .length = case.text.len } };
