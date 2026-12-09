@@ -2340,9 +2340,11 @@ pub const Store = struct {
     }
 
     pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
-        if (self.syncer().givenUp(ticket)) return .redone;
-        if (self.durable(ticket)) return .durable;
-        return if (self.isFenced()) .lost else .pending;
+        return switch (self.syncer().state(ticket)) {
+            .given_up => .redone,
+            .durable => .durable,
+            .pending => if (self.isFenced()) .lost else .pending,
+        };
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {

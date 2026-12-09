@@ -133,6 +133,44 @@ pub const Admission = struct {
     }
 };
 
+pub const Header = struct {
+    pub const Stop = enum { more, request_line, end, too_large };
+    pub const Take = struct { bytes: usize, stop: Stop };
+
+    pub fn take(held: []const u8, routed: bool, arriving: []const u8) Take {
+        for (0..arriving.len) |index| {
+            if (held.len + index == protocol.max_header_bytes) return .{ .bytes = index, .stop = .too_large };
+            const taken = arriving[0 .. index + 1];
+            if (!routed and endsWith(held, taken, "\r\n")) return .{ .bytes = taken.len, .stop = .request_line };
+            if (endsWith(held, taken, "\r\n\r\n")) return .{ .bytes = taken.len, .stop = .end };
+        }
+        return .{ .bytes = arriving.len, .stop = .more };
+    }
+
+    fn endsWith(held: []const u8, taken: []const u8, suffix: []const u8) bool {
+        const length = held.len + taken.len;
+        if (length < suffix.len) return false;
+        for (suffix, length - suffix.len..) |byte, at| {
+            const actual = if (at < held.len) held[at] else taken[at - held.len];
+            if (actual != byte) return false;
+        }
+        return true;
+    }
+};
+
+pub const Line = struct {
+    asked: ?protocol.InstanceId,
+    host: protocol.InstanceId,
+    fenced: bool,
+    stopping: bool,
+
+    pub fn admit(line: Line) error{ HostInstanceChanged, CanonicalStoreFailure, HostStopping }!void {
+        if (line.asked) |asked| if (!std.mem.eql(u8, &asked, &line.host)) return error.HostInstanceChanged;
+        if (line.fenced) return error.CanonicalStoreFailure;
+        if (line.stopping) return error.HostStopping;
+    }
+};
+
 pub const Worker = struct {
     pub const State = enum { idle, requested, running, done };
     pub const Event = enum { hand_off, start, finish, collect };
@@ -311,4 +349,38 @@ test "a refused exchange names its status, error type and code by its failure an
         try std.testing.expectEqual(case.kind, refusal.kind);
         try std.testing.expectEqualStrings(case.code, refusal.code);
     }
+}
+
+test "a header ends its request line at the first CRLF, ends at the first blank line, and stops at its size limit" {
+    const full: [protocol.max_header_bytes]u8 = @splat('a');
+    const Row = struct { held: []const u8, routed: bool = true, arriving: []const u8, want: Header.Take };
+    for ([_]Row{
+        .{ .held = "", .arriving = "", .want = .{ .bytes = 0, .stop = .more } },
+        .{ .held = "", .routed = false, .arriving = "POST /v1/x HTTP/1.1\r\nA: b", .want = .{ .bytes = 21, .stop = .request_line } },
+        .{ .held = "", .routed = false, .arriving = "POST /v1/x HTTP/1.1\n", .want = .{ .bytes = 20, .stop = .more } },
+        .{ .held = "", .arriving = "POST /v1/x HTTP/1.1\r\nA: b\r\n\r\nbody", .want = .{ .bytes = 29, .stop = .end } },
+        .{ .held = "POST /v1/x HTTP/1.1\r\nA: b\r\n", .arriving = "\r\nbody", .want = .{ .bytes = 2, .stop = .end } },
+        .{ .held = "POST /v1/x HTTP/1.1\r", .routed = false, .arriving = "\nA", .want = .{ .bytes = 1, .stop = .request_line } },
+        .{ .held = "POST /v1/x HTTP/1.1\r\nA: b\r\n\r", .arriving = "\nbody", .want = .{ .bytes = 1, .stop = .end } },
+        .{ .held = "A: b\r\n", .arriving = "\n\r\n", .want = .{ .bytes = 3, .stop = .more } },
+        .{ .held = full[0 .. full.len - 1], .arriving = "ab", .want = .{ .bytes = 1, .stop = .too_large } },
+        .{ .held = &full, .arriving = "\r", .want = .{ .bytes = 0, .stop = .too_large } },
+        .{ .held = full[0 .. full.len - 4] ++ "\r\n\r", .arriving = "\n", .want = .{ .bytes = 1, .stop = .end } },
+    }) |row| try std.testing.expectEqual(row.want, Header.take(row.held, row.routed, row.arriving));
+}
+
+test "a line opens only on the Host instance it names, refusing a changed instance, then a fenced Store, then a stopping Host" {
+    const host: protocol.InstanceId = @splat(0xab);
+    const other: protocol.InstanceId = @splat(0xcd);
+    const Row = struct { asked: ?protocol.InstanceId, fenced: bool = false, stopping: bool = false, want: anyerror!void };
+    for ([_]Row{
+        .{ .asked = null, .want = {} },
+        .{ .asked = host, .want = {} },
+        .{ .asked = other, .want = error.HostInstanceChanged },
+        .{ .asked = other, .fenced = true, .stopping = true, .want = error.HostInstanceChanged },
+        .{ .asked = host, .fenced = true, .want = error.CanonicalStoreFailure },
+        .{ .asked = null, .fenced = true, .stopping = true, .want = error.CanonicalStoreFailure },
+        .{ .asked = host, .stopping = true, .want = error.HostStopping },
+        .{ .asked = null, .stopping = true, .want = error.HostStopping },
+    }) |row| try std.testing.expectEqual(row.want, (Line{ .asked = row.asked, .host = host, .fenced = row.fenced, .stopping = row.stopping }).admit());
 }
