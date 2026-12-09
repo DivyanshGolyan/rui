@@ -20,7 +20,14 @@ pub fn Feed(comptime Key: type) type {
             row: u32 = 0,
             pad: u32 = 0,
         };
-        pub const Trim = struct { drop_front: usize = 0, drop_back: usize = 0 };
+        pub const Trim = struct {
+            drop_front: usize = 0,
+            drop_back: usize = 0,
+
+            pub fn dropsNothing(self: Trim) bool {
+                return self.drop_front == 0 and self.drop_back == 0;
+            }
+        };
         pub const margin_screens = 3;
         pub const bank_screens = 4;
 

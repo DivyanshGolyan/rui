@@ -103,8 +103,7 @@ test -f "$release/THIRD_PARTY_NOTICES.md"
 
 @PUBLISH@
 published=1
-format=${version#0.}
-rui_publish "$prefix" "$release" "${format%%.*}" released-install
+rui_publish "$prefix" "$release" released-install
 
 if ! "$prefix/bin/rui" host restart --all; then
     printf '%s\n' 'Rui was installed, but some Hosts could not be restarted; follow the instructions above and retry rui host restart --all.' >&2

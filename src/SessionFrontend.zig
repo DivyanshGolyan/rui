@@ -242,6 +242,10 @@ test "an opened chat of any tool profile, active or archived, in ask mode starts
     };
 }
 
+fn scanAnswersOwedRead(self: *const Self, phase: ReadPhase, feed_read: feed_reads.Read) bool {
+    return phase == .activity and feed_read == .scan and !self.pace.sweeping();
+}
+
 fn piecesRoom(self: *Self) ?reads.Env.Pieced {
     const file = self.files.pieces orelse return null;
     return .{ .file = file, .cache = &self.pieces };
@@ -274,7 +278,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         job.request.feed_read = self.reading.opening.feedRead(phase == .activity);
         job.request.feed_page = FeedPolicy.request(job.request.feed_read, self.feedState());
     }
-    if (phase == .activity and job.request.feed_read == .scan and !self.pace.sweeping()) {
+    if (self.scanAnswersOwedRead(phase, job.request.feed_read)) {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
@@ -416,7 +420,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_select = appSelect, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -1051,6 +1055,17 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
     try self.afterInput(ctx);
 }
 
+fn appSelect(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.presence != .here or self.pagePlace() == .elsewhere) return;
+    if (self.screen.feed.indexOf(at.key) == null) return;
+    const shown = if (self.app_content.selectedSpot()) |spot| spot.key.order(at.key.item()) == .eq else false;
+    if (!shown) self.app_content.select(.{ .key = at.key.item() });
+    _ = @import("app_input.zig").step(self.app_hooks.root.input(), .{}, .focus_feed);
+    ctx.redraw = true;
+    try self.afterInput(ctx);
+}
+
 fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
@@ -1292,10 +1307,10 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, t
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
-        .tiles = .{
+        .tiles = if (tiles_shown == 0) null else .{
             .shown = tiles_shown,
             .selected = self.tiles.selected(tiles_shown),
-            .first_line = tiles_shown != 0 and self.input.editor().onFirstLine(),
+            .first_line = self.input.editor().onFirstLine(),
             .menu_pick = self.menu.drawnPick() != null,
         },
     };
@@ -2191,8 +2206,7 @@ pub fn stop(self: *Self) void {
 
 fn settle(self: *Self, restored: anyerror!void) Settled {
     var skills_error = self.dropSkills();
-    const reader = self.joinReader();
-    self.answering_read = null;
+    const reader = self.joinReader().end;
     if (self.panel.saveEffect() == .configure) {
         if (reader != .absent and self.job.request.phase == .inspection and self.configureJob()) {
             self.settleConfigure() catch |err| {
@@ -2954,7 +2968,12 @@ fn busy(self: *const Self) session_upgrade.Busy {
 
 fn quiesceUpgrade(self: *Self) !void {
     std.debug.assert(!self.inspectionQueued());
-    defer self.after_upgrade.update(.{ .quiesced = .{ .addressed = self.session.len != 0 } });
+    const settled = self.settleOldWork();
+    self.after_upgrade.update(.{ .quiesced = .{ .addressed = self.session.len != 0 } });
+    return settled;
+}
+
+fn settleOldWork(self: *Self) !void {
     _ = self.submission.send(.quiesce) catch unreachable;
     const end = try self.submission.advance();
     if (end != .absent) {
@@ -3563,13 +3582,20 @@ fn toggleGroup(self: *Self, key: feed_window.Key) void {
     };
 }
 
+fn openFullNotice(full: error{ OpenRowsFull, OpenPartsFull }) []const u8 {
+    return switch (full) {
+        error.OpenRowsFull => "64 rows are open; close one to open another.",
+        error.OpenPartsFull => "64 parts are open; close one to open another.",
+    };
+}
+
 fn toggleTool(self: *Self, key: feed_window.Key) void {
     self.toggleRow(key, null, "Opening tool output…");
 }
 
 fn toggleRow(self: *Self, key: feed_window.Key, part: ?tool_fold.Side, opening: []const u8) void {
-    const shown = self.screen.feed.toggle(key, part) catch {
-        self.notice.update(.{ .post = Say.attention(if (part == null) "64 rows are open; close one to open another." else "64 parts are open; close one to open another.") });
+    const shown = self.screen.feed.toggle(key, part) catch |full| {
+        self.notice.update(.{ .post = Say.attention(openFullNotice(full)) });
         return;
     };
     _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = shown.open, .parts = shown.parts } }, .asked = self.pageAsked() } });
@@ -3815,15 +3841,15 @@ fn heldFailure(self: *const Self) ?@TypeOf(self.failures).Kept {
     return self.failures.current(held.key, held.state);
 }
 
-fn answerChatRead(self: *Self, end: ReadEnd) !void {
-    const ticket = self.answering_read orelse return;
-    self.answering_read = null;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
+fn answerChatRead(self: *Self, joined: Joined) !void {
+    const ticket = joined.answers orelse return;
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = joined.end == .complete } });
 }
 
 fn settleReader(self: *Self) !void {
-    const end = self.joinReader();
-    try self.answerChatRead(end);
+    const joined = self.joinReader();
+    try self.answerChatRead(joined);
+    const end = joined.end;
     const request = &self.job.request;
     const phase = request.phase;
     const fenced = self.reading.diagnostic.fenced();
@@ -3840,9 +3866,10 @@ fn settleReader(self: *Self) !void {
             else => .other,
         },
         .copied = self.job.result.copied == .clipboard,
-        .status_read = request.opening or request.open_status or request.watch_status,
+        .status_read = request.readsStatus(),
         .reveal = request.reveal != null,
         .inspection = inspection,
+        .reloads_skills = request.reloadsSkills(),
     });
     if (plan.lose_host) _ = self.hostFailure();
     if (plan.abandon_recall) self.input.abandonStep();
@@ -3883,10 +3910,7 @@ fn settleReader(self: *Self) !void {
                 .page => try self.showInspection(),
             }
             if (show.command_settled) self.inspection.update(.ended);
-            if (show.command_shown and request.info == null) switch (slash_commands.parse(request.command_text[0..request.command_text_length])) {
-                .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
-                else => {},
-            };
+            if (show.reload_skills) if (self.dropSkills()) |err| return err;
             try self.applyReader(end, attached);
         },
     }
@@ -4050,9 +4074,12 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
             const index = shown orelse return;
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
-        } else |_| {}
+        } else |err| switch (err) {
+            error.OpenRowsFull, error.OpenPartsFull => |full| return self.notice.update(.{ .post = Say.attention(openFullNotice(full)) }),
+            error.WindowFull => {},
+        }
         const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
-        if (trim.drop_front == 0 and trim.drop_back == 0) {
+        if (trim.dropsNothing()) {
             self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
             break;
         }
@@ -4067,7 +4094,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
         if (inserted) |_| return true else |_| {}
         var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (backward) trim.drop_front = 0 else trim.drop_back = 0;
-        if (trim.drop_front == 0 and trim.drop_back == 0) {
+        if (trim.dropsNothing()) {
             if (backward or window.count == 0 or !self.screen.anchor.following()) return false;
             trim.drop_front = 1;
         }
@@ -4161,7 +4188,7 @@ test "a landed reveal selects its row and opens a closed tool row or a collapsed
             .{ .key = 50, .text = "plain answer\n" },
             .{ .key = 70, .text = peer_summary, .target = peer_long },
         }, true, true);
-        if (case.open_before) held.screen.feed.tools.setOpen(.{ .position = case.landed.? }, true);
+        if (case.open_before) try held.screen.feed.tools.setOpen(.{ .position = case.landed.? }, true);
         const before = held.self.app_content.selectedSpot();
         held.self.landOn(if (case.landed) |at| .{ .position = at } else null, case.near);
         if (case.landed) |at| {
@@ -4279,8 +4306,12 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
     screen.feed.settle(.backward, true, .{ .complete = true, .low = screen.feed.low orelse key, .high = key, .at_start = true, .at_end = true });
 }
 
-fn joinReader(self: *Self) ReadEnd {
-    if (self.reader.thread == null) return .absent;
+const Joined = struct { end: ReadEnd, answers: ?host_link.Ticket = null };
+
+fn joinReader(self: *Self) Joined {
+    const answers = self.answering_read;
+    self.answering_read = null;
+    if (self.reader.thread == null) return .{ .end = .absent };
     const joined = self.reader.joinRead();
     const progress: ReadEnd.Progress = .{ .phase = self.job.request.phase, .rendering = self.job.result.rendering };
     const end: ReadEnd = if (joined.outcome) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
@@ -4292,7 +4323,7 @@ fn joinReader(self: *Self) ReadEnd {
             .recoverable = end.preparationFailure(),
         } });
     }
-    return end;
+    return .{ .end = end, .answers = answers };
 }
 
 fn presentReadDiagnostic(self: *Self) !void {
@@ -9486,7 +9517,7 @@ test "SessionFrontend feed reload keeps a message opened in place open and repla
     _ = try held.draw();
     held.self.openCollapsed(target);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 40 }, .open = true } }, held.self.asks.queued.ready.target);
-    held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
+    try held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
     try fixture.page(.fill_above, &.{.{ .key = 40, .text = summary, .target = target }}, true, false);
@@ -9840,7 +9871,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expect(!window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     var position: u64 = 100;
-    while (!window.tools.openFull()) : (position += 1) window.tools.setOpen(.{ .position = position }, true);
+    while (!window.tools.openFull()) : (position += 1) try window.tools.setOpen(.{ .position = position }, true);
     try Step.enter(held, key);
     try std.testing.expect(self.asks.queued == .none);
     try std.testing.expect(!window.tools.isOpen(key));
@@ -10349,6 +10380,23 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
     try Domain.click(held, 3, 0, Domain.target(3, 0));
     try Domain.click(held, 3, 15, Domain.target(3, 15));
     try std.testing.expect(held.screen.anchor.following());
+}
+
+test "a click off a row's caret selects the row and puts the keys on the feed; Enter then opens it" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    try fixture.page(.opening, &.{
+        .{ .key = 10, .text = tool_fold.heading_marker ++ "✓ List files\n" },
+        .{ .key = 50, .text = "plain answer\n" },
+    }, true, true);
+    var ctx = held.context();
+    try appSelect(&held.self, &ctx, .{ .key = .{ .position = 10 }, .offset = 4 });
+    try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = 10 } }, held.self.app_content.selectedSpot().?);
+    try std.testing.expectEqual(@import("app_input.zig").Field.feed, held.self.app_hooks.root.input().field);
+    try std.testing.expect(held.self.asks.queued == .none);
+    try held.keys("\r");
+    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 10 }, .open = true } }, held.self.asks.queued.ready.target);
 }
 
 test "chat info captures keys before a waiting permission card without deciding it" {

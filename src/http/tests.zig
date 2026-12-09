@@ -1054,21 +1054,9 @@ test "https by name: the lookup runs, every address is tried, and the name is ve
     defer harness.destroy();
     var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
-    try launchRacing(harness, &stream, &sink, &.{try refusedAddress()});
+    try launchRacing(harness, &stream, &sink, &.{Resolver.Address.literal("127.0.0.1", try @import("testing/refused.zig").refusedPort()).?});
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
-}
-
-fn refusedAddress() !Resolver.Address {
-    var address = Resolver.Address.literal("127.0.0.1", 0).?;
-    const listener = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    if (listener < 0) return error.SocketFailed;
-    defer _ = std.c.close(listener);
-    if (std.c.bind(listener, @ptrCast(&address.storage), address.length) != 0) return error.BindFailed;
-    if (!os.socket.listen(listener, 1)) return error.ListenFailed;
-    var length = address.length;
-    if (std.c.getsockname(listener, @ptrCast(&address.storage), &length) != 0) return error.SocketFailed;
-    return address;
 }
 
 /// A loopback listener whose accept queue is full, so a further connect to

@@ -44,7 +44,10 @@ pub const Active = struct {
     }
 
     fn destroy(self: *Active, results: tool_result.Results) void {
-        const closing = self.attempt.close();
+        self.release(results, self.attempt.close());
+    }
+
+    fn release(self: *Active, results: tool_result.Results, closing: action_attempt.Closing) void {
         if (self.running) |*running| running.deinit();
         self.freeLocal(results.allocator);
         closing.finish();
@@ -162,14 +165,17 @@ pub const Calls = struct {
                 .waiting => {},
                 .progress => progress = true,
                 .ended => |ended| {
-                    switch (ended) {
-                        .answer => |answer| {
+                    const handed: ?action_attempt.Closing = switch (ended) {
+                        .answer => |answer| handed: {
                             reportRefusal(servers, active, answer);
-                            finishAnswer(self, results, active, answer);
+                            break :handed finishAnswer(self, results, active, answer);
                         },
-                        .stopped => |sent| settleStop(active, sent),
-                    }
-                    active.destroy(results);
+                        .stopped => |sent| handed: {
+                            settleStop(active, sent);
+                            break :handed null;
+                        },
+                    };
+                    active.release(results, handed orelse active.attempt.close());
                     entry.* = null;
                     progress = true;
                 },
@@ -197,32 +203,39 @@ fn reportRefusal(servers: Servers, active: *const Active, answer: @import("mcp/r
     signed.refused(generation, .unauthorized);
 }
 
-fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: @import("mcp/result_text.zig").Ended) void {
-    const outcome = if (answer.ended == .outcome) answer.ended.outcome else return complete(results, &active.attempt, active.profile, answer);
-    const task = if (outcome == .task) outcome.task else return complete(results, &active.attempt, active.profile, answer);
+fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: result_text.Ended) ?action_attempt.Closing {
+    const task = runningTask(answer) orelse {
+        complete(results, &active.attempt, active.profile, answer);
+        return null;
+    };
     const handed: server_mcp_tasks.Handed = .{ .binding = active.attempt.binding, .server = answer.server_name, .task = task };
-    switch (task.status) {
-        .working => {},
-        .input_required => {
-            settle(active, .indeterminate, @import("mcp_action_text.zig").task_question);
-            calls.tasks.cancel(results, handed);
-            return;
-        },
-        .completed, .failed, .cancelled => return complete(results, &active.attempt, active.profile, answer),
+    if (task.status == .input_required) {
+        settle(active, .indeterminate, @import("mcp_action_text.zig").task_question);
+        calls.tasks.cancel(results, handed);
+        return null;
     }
-    active.attempt.handToServer(.{ .server = answer.server_name, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms }) catch |err| switch (err) {
-        error.SupersededByControl => {
-            settleStop(active, true);
-            calls.tasks.cancel(results, handed);
-            return;
-        },
-        error.InvalidActionTask => return complete(results, &active.attempt, active.profile, answer),
-        else => {
-            _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP task hand-off", .fault = .{ .store = err } } });
-            return;
-        },
+    const closing = active.attempt.handToServer(.{ .server = answer.server_name, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms }) catch |err| {
+        switch (err) {
+            error.SupersededByControl => {
+                settleStop(active, true);
+                calls.tasks.cancel(results, handed);
+            },
+            error.InvalidActionTask => complete(results, &active.attempt, active.profile, answer),
+            else => _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP task hand-off", .fault = .{ .store = err } } }),
+        }
+        return null;
     };
     calls.tasks.adopt(results, handed);
+    return closing;
+}
+
+fn runningTask(answer: result_text.Ended) ?@import("mcp/reply.zig").Task {
+    const outcome = if (answer.ended == .outcome) answer.ended.outcome else return null;
+    const task = if (outcome == .task) outcome.task else return null;
+    return switch (task.status) {
+        .working, .input_required => task,
+        .completed, .failed, .cancelled => null,
+    };
 }
 
 fn settle(active: *Active, code: store.ActionResolutionCode, text: []const u8) void {
