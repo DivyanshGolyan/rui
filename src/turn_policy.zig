@@ -102,10 +102,9 @@ fn accepts(candidate: Candidate, shape: OutputShape) bool {
     };
 }
 
-/// What a codec decodes an Operation's response as: with compaction instructions the Host writes the summary, an
-/// ordinary assistant response.
-pub fn decodedAs(purpose: Purpose, has_instructions: bool) Purpose {
-    return if (purpose == .compaction and !has_instructions) .compaction else .assistant_response;
+/// What a codec decodes an Operation's response as: a summary the Host writes is an ordinary assistant response.
+pub fn decodedAs(purpose: Purpose, host_compacts: bool) Purpose {
+    return if (purpose == .compaction and !host_compacts) .compaction else .assistant_response;
 }
 
 pub fn completesTurn(output: OutputFact, pending_messages: u64) bool {

@@ -21,7 +21,7 @@ const Caps = @import("terminal.zig").Caps;
 const style = @import("widget_style.zig");
 const display_text = @import("display_text.zig");
 const tile_layout = @import("tile_layout.zig");
-const Reveal = @import("message_reveal.zig").Reveal(resident.Key);
+const Reveal = @import("message_reveal.zig").Reveal(resident.Key, @import("tool_fold.zig").Side);
 
 pub const Props = struct {
     caps: Caps = .{},
@@ -472,9 +472,12 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     var tiles: std.ArrayList(vxfw.SubSurface) = .empty;
     for (rows, 0..) |first, r| {
         const at = first orelse continue;
-        const band = self.window.document.tileBand(at.offset, self.layout().width) orelse continue;
+        // A step's output tiles sit where its text does, inset under the step's words.
+        const inset = self.window.lineInset(at.offset, self.layout(), self.presentation());
+        const band = self.window.document.tileBand(at.offset, self.layout().width -| inset) orelse continue;
         if (at.row != band.top or !bandOnScreen(rows[r..], at.offset, band.top)) continue;
-        const text = band.text;
+        var text = band.text;
+        text.x += inset;
         const images = self.imagesAt(at.offset) orelse resident.Images{};
         const held = images.slice();
         const slots: usize = if (held.len > 0) held.len else @min(@max(images.total, 1), resident.max_row_images);
@@ -936,15 +939,18 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// The item the feed's keys are on: the one showing its time and copy mark.
-pub fn selectedItem(self: *const Self) ?resident.Key {
-    return self.reveal.revealed();
+/// Where the feed's keys are: the item showing its time and copy mark, or one of its parts.
+pub fn selectedSpot(self: *const Self) ?Window.Spot {
+    const at = self.reveal.spot() orelse return null;
+    return .{ .key = at.key, .part = at.part };
 }
 
-/// Puts the keys on item `key` and scrolls the least that shows it whole.
-pub fn select(self: *Self, key: resident.Key) void {
-    self.reveal = Reveal.update(self.reveal, .{ .select = key }, 0).state;
-    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, key, self.window.edges());
+/// Puts the keys on `at` and scrolls the least that shows its item whole, or its part's line when the item is taller
+/// than the view.
+pub fn select(self: *Self, at: Window.Spot) void {
+    self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
+    const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
+    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, at.key, line, self.window.edges());
 }
 
 pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
@@ -1093,13 +1099,15 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
             cell.style = Hover.underlined(cell.style);
         };
     };
-    const selected: ?resident.Key = if (self.props.keys) self.reveal.revealed() else null;
+    const selected: ?Reveal.Spot = if (self.props.keys) self.reveal.spot() else null;
+    // The line the keys light: a tool part's `┄` mark line when they are on a part.
+    const part_line: ?usize = if (selected) |at| if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.offset else null else null else null;
     for (lines.items) |line| {
         const rect = targets.items[line.target];
         // A tool or step heading lights across the feed; a message shows its time and copy mark instead, since a tint
         // across the feed would spill past its bubble.
         const heading = line.fold != null or self.window.document.toolHeading(line.offset);
-        const on_item = heading and if (selected) |key| if (self.window.pointAt(line.offset)) |point| point.key.order(key) == .eq else false else false;
+        const on_item = if (part_line) |offset| line.offset == offset else heading and if (selected) |at| if (self.window.pointAt(line.offset)) |point| point.key.order(at.key) == .eq else false else false;
         if (!on_item and (!line.lit or !self.hover.contains(rect))) continue;
         for (surface.buffer[@as(usize, @intCast(rect.row)) * surface.size.width ..][0 .. @as(usize, rect.height) * surface.size.width]) |*cell| {
             cell.style = Hover.look(cell.style, if (on_item) self.look.selected_style else self.look.hover_style);
@@ -1917,7 +1925,8 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     const cases = [_]Case{
         .{ .width = 48, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
         .{ .width = 48, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
-        .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 9 }, .text = "zig build\n  build ok" },
+        // The open step's later line sits under the step's words, four cells in.
+        .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 13 }, .text = "zig build\n  build ok" },
         .{ .width = 48, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
         .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 4, 7 }, .text = "Read the project configuration file" },
         .{ .width = 20, .from = .{ 3, 4 }, .to = .{ 5, 16 }, .text = "configuration file\nRun zig build" },
@@ -1965,7 +1974,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     anchor.anchor = .{ .at = .{ .key = .{ .position = 30 }, .line = 1 } };
     const open = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings(" ", testCell(open, 0, 0));
-    try std.testing.expectEqualStrings("b", testCell(open, 0, 2));
+    try std.testing.expectEqualStrings("b", testCell(open, 0, 6));
     try window.toggleGroup(.{ .position = 20 });
     const closed = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings("✓", testCell(closed, 0, 0));

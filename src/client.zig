@@ -630,13 +630,10 @@ pub const SessionReads = struct {
 
 fn readFirstLine(requests: Requests, fd: std.posix.fd_t, expected_length: ?u64, buffer: []u8) !protocol_reply.ActivityPrefixReply {
     const head = try readResponseHeadUntil(requests, fd, .{}, null);
-    if (head.status != 200) {
-        if (head.kind != .command_json) return error.InvalidResponse;
+    if (try head.whole(expected_length) == .refused) {
         var reply_buffer: ReplyBuffer = .{};
         return .{ .failure = try protocol_reply.decodeReadFailure(try readCommandBodyUntil(requests, fd, head, &reply_buffer, .{}, null), false) };
     }
-    if (head.kind != .content_bytes or head.total != head.content_length or head.next != head.content_length) return error.InvalidResponse;
-    if (expected_length) |length| if (head.content_length != length) return error.ContentBindingMismatch;
     const wanted: usize = @intCast(@min(head.content_length, buffer.len));
     var filled: usize = 0;
     const line = while (filled != wanted) {
@@ -652,13 +649,10 @@ fn readFirstLine(requests: Requests, fd: std.posix.fd_t, expected_length: ?u64, 
 
 fn readPublicContentResponse(requests: Requests, fd: std.posix.fd_t, expected: ?protocol_reply.CommandObservation.ContentReference, sink: anytype) !?protocol_reply.ReadFailure {
     const head = try readResponseHeadUntil(requests, fd, .{}, null);
-    if (head.status != 200) {
-        if (head.kind != .command_json) return error.InvalidResponse;
+    if (try head.whole(if (expected) |reference| reference.bytes else null) == .refused) {
         var reply_buffer: ReplyBuffer = .{};
         return try protocol_reply.decodeReadFailure(try readCommandBodyUntil(requests, fd, head, &reply_buffer, .{}, null), false);
     }
-    if (head.kind != .content_bytes or head.total != head.content_length or head.next != head.content_length) return error.InvalidResponse;
-    if (expected) |reference| if (head.content_length != reference.bytes) return error.ContentBindingMismatch;
     var hash = protocol.contentHasher();
     var remaining = head.content_length;
     var window: [protocol.content_window_bytes]u8 = undefined;
@@ -2140,6 +2134,12 @@ const CaptureRouting = struct {
         defer std.crypto.secureZero(u8, &bytes);
         const text = @import("private_file.zig").readAt(io, parent, route_name, &bytes) catch return error.InvalidRequestRecord;
         @import("private_file.zig").validateDirectory(io, parent) catch return error.InvalidRequestRecord;
+        return parse(text);
+    }
+
+    /// A saved routing file's text: this format, and exactly one absolute place, a Host directory or a
+    /// runtime hint, that fits its bound.
+    fn parse(text: []const u8) error{InvalidRequestRecord}!CaptureRouting {
         const Fields = struct { format: u8, host_directory: []const u8, runtime_hint: []const u8 };
         var storage: [2048]u8 = undefined;
         defer std.crypto.secureZero(u8, &storage);
@@ -2153,6 +2153,38 @@ const CaptureRouting = struct {
         return result;
     }
 };
+
+test "a capture's routing file names exactly one absolute place in this format" {
+    const long = "/" ++ @as([CaptureRouting.Path.max_bytes]u8, @splat('a'));
+    const fits = "/" ++ @as([CaptureRouting.Path.max_bytes - 1]u8, @splat('a'));
+    const long_hint = "/" ++ @as([CaptureRouting.Runtime.max_bytes]u8, @splat('a'));
+    const fitting_hint = "/" ++ @as([CaptureRouting.Runtime.max_bytes - 1]u8, @splat('a'));
+    const Row = struct { text: []const u8, host: ?[]const u8 = null, runtime: ?[]const u8 = null };
+    for ([_]Row{
+        .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"\"}", .host = "/h/rui", .runtime = "" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"/run/user/1\"}", .host = "", .runtime = "/run/user/1" },
+        .{ .text = "{\"format\":2,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"/run/user/1\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"h/rui\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"run/user/1\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"" ++ long ++ "\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"" ++ fits ++ "\",\"runtime_hint\":\"\"}", .host = fits, .runtime = "" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"" ++ long_hint ++ "\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"" ++ fitting_hint ++ "\"}", .host = "", .runtime = fitting_hint },
+        .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"\",\"extra\":1}" },
+        .{ .text = "not json" },
+        .{ .text = "" },
+    }) |row| {
+        const got = CaptureRouting.parse(row.text);
+        if (row.host) |host| {
+            const routing = try got;
+            try std.testing.expectEqualStrings(host, routing.host_directory.slice());
+            try std.testing.expectEqualStrings(row.runtime.?, routing.runtime_hint.slice());
+        } else try std.testing.expectError(error.InvalidRequestRecord, got);
+    }
+}
 
 /// Evidence for a caller that must reopen the exact capture, including fields
 /// omitted from MutationTarget and the separately saved Host placement.
@@ -3524,7 +3556,55 @@ const ResponseHead = struct {
     kind: ResponseKind,
     total: ?u64 = null,
     next: ?u64 = null,
+
+    /// What a head promising a whole content body says: a refusal (its JSON body says why), or the whole
+    /// content in one response, `expected` bytes long when a reference names its length.
+    fn whole(head: ResponseHead, expected: ?u64) error{ InvalidResponse, ContentBindingMismatch }!enum { refused, content } {
+        if (head.status != 200) return if (head.kind == .command_json) .refused else error.InvalidResponse;
+        if (head.kind != .content_bytes or head.total != head.content_length or head.next != head.content_length) return error.InvalidResponse;
+        if (expected) |length| if (head.content_length != length) return error.ContentBindingMismatch;
+        return .content;
+    }
 };
+
+test "a whole-content head is a refusal, the whole content at its bound length, or invalid" {
+    const Want = error{ InvalidResponse, ContentBindingMismatch }!@typeInfo(@typeInfo(@TypeOf(ResponseHead.whole)).@"fn".return_type.?).error_union.payload;
+    const Row = struct { head: ResponseHead, expected: ?u64, want: Want };
+    const whole: ResponseHead = .{ .status = 200, .content_length = 5, .kind = .content_bytes, .total = 5, .next = 5 };
+    var partial = whole;
+    partial.next = 3;
+    var unsized = whole;
+    unsized.total = null;
+    var wrong_kind = whole;
+    wrong_kind.kind = .result_text;
+    var unnumbered = whole;
+    unnumbered.next = null;
+    var empty = whole;
+    empty.content_length = 0;
+    empty.total = 0;
+    empty.next = 0;
+    for ([_]Row{
+        .{ .head = .{ .status = 404, .content_length = 30, .kind = .command_json }, .expected = 5, .want = .refused },
+        .{ .head = .{ .status = 409, .content_length = 30, .kind = .content_bytes }, .expected = null, .want = error.InvalidResponse },
+        .{ .head = .{ .status = 500, .content_length = 0, .kind = .result_text }, .expected = null, .want = error.InvalidResponse },
+        .{ .head = .{ .status = 200, .content_length = 30, .kind = .command_json }, .expected = null, .want = error.InvalidResponse },
+        .{ .head = wrong_kind, .expected = null, .want = error.InvalidResponse },
+        .{ .head = partial, .expected = null, .want = error.InvalidResponse },
+        .{ .head = unsized, .expected = null, .want = error.InvalidResponse },
+        .{ .head = unnumbered, .expected = null, .want = error.InvalidResponse },
+        // An invalid head is invalid before its length is compared.
+        .{ .head = partial, .expected = 6, .want = error.InvalidResponse },
+        .{ .head = wrong_kind, .expected = 6, .want = error.InvalidResponse },
+        .{ .head = whole, .expected = null, .want = .content },
+        .{ .head = whole, .expected = 5, .want = .content },
+        .{ .head = whole, .expected = 6, .want = error.ContentBindingMismatch },
+        .{ .head = empty, .expected = 0, .want = .content },
+        .{ .head = empty, .expected = null, .want = .content },
+    }) |row| {
+        const got = row.head.whole(row.expected);
+        if (row.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
+    }
+}
 
 fn readResponseHead(fd: std.posix.fd_t) !ResponseHead {
     return readResponseHeadUntil(.{ .io = std.Io.Threaded.global_single_threaded.io() }, fd, ResponseTiming.transfer, null);

@@ -2,6 +2,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const keymap = @import("keymap.zig");
 const session_keys = @import("session_keys.zig");
+const sign_in_keys = @import("sign_in_keys.zig");
 const tui_keys = @import("tui_keys.zig");
 const Key = keymap.Key;
 const Press = keymap.Press;
@@ -79,6 +80,31 @@ pub fn sessionInput(event: vaxis.vxfw.Event, command_key: bool) session_keys.Inp
         },
         else => unreachable,
     };
+}
+
+/// A key as the sign-in screen reads it: its copy letter, or a named key from the key table.
+pub fn signInPress(value: vaxis.Key) sign_in_keys.Press {
+    if (isLetter(value, .copy_code)) return .{ .key = .copy_code, .text = value.text };
+    const key: sign_in_keys.Press.Key = switch (classify(value)) {
+        .key => |name| switch (name) {
+            .ctrl_c => .quit,
+            .escape => .escape,
+            .shift_tab => .shift_tab,
+            .up => .up,
+            .down => .down,
+            .left => .left,
+            .right => .right,
+            else => .other,
+        },
+        .edit => |edit| switch (edit) {
+            .tab => .tab,
+            .delete_previous => .backspace,
+            else => .other,
+        },
+        .enter => .enter,
+        else => .other,
+    };
+    return .{ .key = key, .text = value.text };
 }
 
 pub fn classify(value: vaxis.Key) Press {
@@ -327,7 +353,7 @@ test "the Host start letter and the image paste key match their own chord alone,
     try std.testing.expect(isLetter(.{ .codepoint = keymap.letter(.start_host) }, .start_host));
     try std.testing.expect(!isLetter(.{ .codepoint = keymap.letter(.start_host), .mods = .{ .ctrl = true } }, .start_host));
     try std.testing.expect(!isLetter(.{ .codepoint = 'R' }, .start_host));
-    try std.testing.expect(!isLetter(.{ .codepoint = keymap.letter(.check) }, .start_host));
+    try std.testing.expect(!isLetter(.{ .codepoint = keymap.letter(.copy_code) }, .start_host));
     const Case = struct { key: vaxis.Key, command_key: bool, pastes: bool };
     for ([_]Case{
         .{ .key = .{ .codepoint = 'v', .mods = .{ .ctrl = true } }, .command_key = true, .pastes = true },
@@ -344,4 +370,22 @@ test "the Host start letter and the image paste key match their own chord alone,
         errdefer std.debug.print("key={any} command_key={}\n", .{ case.key, case.command_key });
         try std.testing.expectEqual(case.pastes, isPasteImage(case.key, case.command_key));
     }
+}
+
+test "the sign-in screen reads its keys from the key table and its copy letter" {
+    const Row = struct { key: vaxis.Key, want: sign_in_keys.Press.Key };
+    const rows = [_]Row{
+        .{ .key = .{ .codepoint = 'c', .mods = .{ .ctrl = true } }, .want = .quit },
+        .{ .key = .{ .codepoint = vaxis.Key.escape }, .want = .escape },
+        .{ .key = .{ .codepoint = vaxis.Key.tab }, .want = .tab },
+        .{ .key = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .want = .shift_tab },
+        .{ .key = .{ .codepoint = vaxis.Key.enter }, .want = .enter },
+        .{ .key = .{ .codepoint = vaxis.Key.backspace }, .want = .backspace },
+        .{ .key = .{ .codepoint = vaxis.Key.up }, .want = .up },
+        .{ .key = .{ .codepoint = vaxis.Key.right }, .want = .right },
+        .{ .key = .{ .codepoint = keymap.letter(.copy_code), .text = "c" }, .want = .copy_code },
+        .{ .key = .{ .codepoint = 'x', .text = "x" }, .want = .other },
+        .{ .key = .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } }, .want = .other },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.want, signInPress(row.key).key);
 }

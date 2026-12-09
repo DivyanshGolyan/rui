@@ -606,17 +606,52 @@ fn readStdin(buffer: []u8) ?usize {
     return std.posix.read(std.Io.File.stdin().handle, buffer) catch 0;
 }
 
-fn planLogout(init: std.process.Init, provider: []const u8, connection_name: ?[]const u8, fixture_endpoint: ?[]const u8) !void {
-    if (!std.mem.eql(u8, provider, "chatgpt")) {
-        stderr.diagnostic("rui: rui auth logout signs out of chatgpt only; Rui keeps no sign-in to end for another provider.\n", .{});
-        return usage();
+/// What `rui auth logout` signs out of: only chatgpt has sign-ins to end, either one named account or the
+/// default ones.
+const LogoutTarget = union(enum) {
+    other_provider,
+    bad_name,
+    named: []const u8,
+    default,
+
+    fn of(provider: []const u8, connection_name: ?[]const u8) LogoutTarget {
+        if (!std.mem.eql(u8, provider, "chatgpt")) return .other_provider;
+        const given = connection_name orelse return .default;
+        return if (@import("connection.zig").signInName(given)) .{ .named = given } else .bad_name;
     }
-    if (connection_name) |given| {
-        if (!@import("connection.zig").signInName(given)) {
+};
+
+test "logout ends chatgpt sign-ins only, a named account when the name is valid" {
+    const Row = struct { provider: []const u8, name: ?[]const u8, want: LogoutTarget };
+    for ([_]Row{
+        .{ .provider = "chatgpt", .name = null, .want = .default },
+        .{ .provider = "chatgpt", .name = "work", .want = .{ .named = "work" } },
+        .{ .provider = "chatgpt", .name = "Work", .want = .bad_name },
+        .{ .provider = "chatgpt", .name = "", .want = .bad_name },
+        .{ .provider = "chatgpt", .name = "codex", .want = .bad_name },
+        .{ .provider = "chatgpt", .name = "chatgpt", .want = .bad_name },
+        .{ .provider = "openai", .name = null, .want = .other_provider },
+        .{ .provider = "openai", .name = "Bad Name", .want = .other_provider },
+        .{ .provider = "", .name = "work", .want = .other_provider },
+    }) |row| {
+        const got = LogoutTarget.of(row.provider, row.name);
+        try std.testing.expectEqual(std.meta.activeTag(row.want), std.meta.activeTag(got));
+        if (row.want == .named) try std.testing.expectEqualStrings(row.want.named, got.named);
+    }
+}
+
+fn planLogout(init: std.process.Init, provider: []const u8, connection_name: ?[]const u8, fixture_endpoint: ?[]const u8) !void {
+    switch (LogoutTarget.of(provider, connection_name)) {
+        .other_provider => {
+            stderr.diagnostic("rui: rui auth logout signs out of chatgpt only; Rui keeps no sign-in to end for another provider.\n", .{});
+            return usage();
+        },
+        .bad_name => {
             stderr.diagnostic("rui auth logout: --connection names an account: a lowercase letter then lowercase letters, digits and '-', at most {d} bytes, and not codex or chatgpt. Nothing was changed.\n", .{@import("connection.zig").max_name_bytes});
             return usage();
-        }
-        return namedLogout(init, given, fixture_endpoint);
+        },
+        .named => |given| return namedLogout(init, given, fixture_endpoint),
+        .default => {},
     }
     const issuer = try planIssuer(init, .{ .provider = .chatgpt }, fixture_endpoint);
     var browser_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2777,23 +2812,62 @@ fn takeCapture(step: *?client.Step, stepped: anytype) !client.CapturedRecord {
 fn takeReply(step: *?client.Step, stepped: anytype, captured: *const client.CapturedRecord) !protocol_reply.MutationReply {
     holdStore(captured.selector());
     const reply = takeStep(step, stepped) catch |err| {
-        if (step.*) |failed| {
-            if (failed.mayHaveReachedHost()) {
-                recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
-                reportUnconfirmed(captured.identity().*, captured.replay, err);
-                if (err == error.Cancelled or err == error.Canceled) return err;
-                return error.CallerFailure;
-            }
-            if (failed == .connect or failed == .endpoint) {
-                if (captured.paths) |*paths| return readTransportFailureAt(std.Io.Threaded.global_single_threaded.io(), paths, err);
-                return hostTransportFailure(std.Io.Threaded.global_single_threaded.io(), captured.selector(), err);
-            }
-            if (failed == .store) return storeFailure(err);
+        const loss = ReplyLoss.of(step.*, err);
+        if (loss == .unconfirmed or loss == .cancelled) {
+            recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
+            reportUnconfirmed(captured.identity().*, captured.replay, err);
         }
-        return err;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return switch (loss) {
+            .unconfirmed => error.CallerFailure,
+            .cancelled, .as_is => err,
+            .transport => if (captured.paths) |*paths| readTransportFailureAt(io, paths, err) else hostTransportFailure(io, captured.selector(), err),
+            .store => storeFailure(err),
+        };
     };
     step.* = if (reply.answer) |_| null else |_| .admission_response;
     return reply;
+}
+
+/// How a mutation that failed at `step` with `err` is reported: once the request may have reached the
+/// Host its outcome is unknown (a cancel stays a cancel); before that, a failure to reach the Host or the
+/// Store is explained as such, and anything else passes through.
+const ReplyLoss = enum {
+    unconfirmed,
+    cancelled,
+    transport,
+    store,
+    as_is,
+
+    fn of(step: ?client.Step, err: anyerror) ReplyLoss {
+        const failed = step orelse return .as_is;
+        if (failed.mayHaveReachedHost()) return if (err == error.Cancelled or err == error.Canceled) .cancelled else .unconfirmed;
+        return switch (failed) {
+            .connect, .endpoint => .transport,
+            .store => .store,
+            else => .as_is,
+        };
+    }
+};
+
+test "a mutation's lost reply is unconfirmed once it may have reached the Host, explained before that" {
+    const Row = struct { step: ?client.Step, err: anyerror, want: ReplyLoss };
+    const rows = [_]Row{
+        .{ .step = null, .err = error.OutOfMemory, .want = .as_is },
+        .{ .step = .upload, .err = error.BrokenPipe, .want = .unconfirmed },
+        .{ .step = .admission_response, .err = error.EndOfStream, .want = .unconfirmed },
+        .{ .step = .upload, .err = error.Cancelled, .want = .cancelled },
+        .{ .step = .admission_response, .err = error.Canceled, .want = .cancelled },
+        .{ .step = .connect, .err = error.ConnectionRefused, .want = .transport },
+        .{ .step = .endpoint, .err = error.FileNotFound, .want = .transport },
+        .{ .step = .connect, .err = error.Cancelled, .want = .transport },
+        .{ .step = .store, .err = error.AccessDenied, .want = .store },
+        .{ .step = .capture, .err = error.OutOfMemory, .want = .as_is },
+        .{ .step = .stdin_read, .err = error.Cancelled, .want = .as_is },
+        .{ .step = .input_file_read, .err = error.FileNotFound, .want = .as_is },
+        .{ .step = .input_parse, .err = error.InvalidJson, .want = .as_is },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.want, ReplyLoss.of(row.step, row.err));
 }
 
 fn captureTarget(init: std.process.Init, parsed: *const cli_args.Parsed, directory_buffer: []u8) !client.CaptureTarget {
@@ -3453,11 +3527,38 @@ fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void
         }
         if (!traversal.advance(&page)) break;
     }
-    if (asked == 0) stderr.diagnostic("rui: no Session in this Store has work to stop.\n", .{});
-    if (failed != 0) {
-        stderr.diagnostic("rui: {d} of {d} stops failed.\n", .{ failed, asked });
-        return error.CallerFailure;
+    switch (StopAllEnd.of(asked, failed)) {
+        .none_to_stop => stderr.diagnostic("rui: no Session in this Store has work to stop.\n", .{}),
+        .stopped => {},
+        .some_failed => {
+            stderr.diagnostic("rui: {d} of {d} stops failed.\n", .{ failed, asked });
+            return error.CallerFailure;
+        },
     }
+}
+
+/// How `rui session stop --all` ends once every page is walked: nothing had work to stop, every stop was
+/// asked for, or some failed (which fails the caller).
+const StopAllEnd = enum {
+    none_to_stop,
+    stopped,
+    some_failed,
+
+    fn of(asked: usize, failed: usize) StopAllEnd {
+        if (failed != 0) return .some_failed;
+        return if (asked == 0) .none_to_stop else .stopped;
+    }
+};
+
+test "stopping every Session ends by how many stops were asked and failed" {
+    const Row = struct { asked: usize, failed: usize, want: StopAllEnd };
+    for ([_]Row{
+        .{ .asked = 0, .failed = 0, .want = .none_to_stop },
+        .{ .asked = 1, .failed = 0, .want = .stopped },
+        .{ .asked = 5, .failed = 0, .want = .stopped },
+        .{ .asked = 1, .failed = 1, .want = .some_failed },
+        .{ .asked = 5, .failed = 2, .want = .some_failed },
+    }) |row| try std.testing.expectEqual(row.want, StopAllEnd.of(row.asked, row.failed));
 }
 
 fn interruptModel(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
@@ -3486,12 +3587,50 @@ fn sendCapturedMutation(sender: client.Requests, captured: *client.CapturedRecor
     try writeMutationReply(io, reply, presentation, replay);
 }
 
+/// Where an Action's tool process publishes to: the address, Store and sender handle the Host gave it.
+const PublishTarget = struct {
+    address: []const u8,
+    store: []const u8,
+    handle: []const u8,
+
+    fn of(address: ?[]const u8, store: ?[]const u8, handle: ?[]const u8) error{InvalidRuiAddress}!PublishTarget {
+        const target: PublishTarget = .{
+            .address = address orelse return error.InvalidRuiAddress,
+            .store = store orelse return error.InvalidRuiAddress,
+            .handle = handle orelse return error.InvalidRuiAddress,
+        };
+        if (target.handle.len != 32) return error.InvalidRuiAddress;
+        return target;
+    }
+};
+
+test "an action publishes only with the address, Store and a whole sender handle the Host gave it" {
+    const handle = "0123456789abcdef0123456789abcdef";
+    const Row = struct { address: ?[]const u8, store: ?[]const u8, handle: ?[]const u8, ok: bool };
+    for ([_]Row{
+        .{ .address = "a", .store = "s", .handle = handle, .ok = true },
+        .{ .address = null, .store = "s", .handle = handle, .ok = false },
+        .{ .address = "a", .store = null, .handle = handle, .ok = false },
+        .{ .address = "a", .store = "s", .handle = null, .ok = false },
+        .{ .address = "a", .store = "s", .handle = handle[1..], .ok = false },
+        .{ .address = "a", .store = "s", .handle = handle ++ "0", .ok = false },
+        .{ .address = "a", .store = "s", .handle = "", .ok = false },
+    }) |row| {
+        const got = PublishTarget.of(row.address, row.store, row.handle);
+        if (row.ok) {
+            const target = try got;
+            try std.testing.expectEqualStrings(row.address.?, target.address);
+            try std.testing.expectEqualStrings(row.store.?, target.store);
+            try std.testing.expectEqualStrings(row.handle.?, target.handle);
+        } else try std.testing.expectError(error.InvalidRuiAddress, got);
+    }
+}
+
 fn publishAction(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
-    const address = init.environ_map.get("RUI_ADDRESS") orelse return error.InvalidRuiAddress;
-    const store = init.environ_map.get("RUI_STORE") orelse return error.InvalidRuiAddress;
-    const handle = init.environ_map.get("RUI_SENDER_HANDLE") orelse return error.InvalidRuiAddress;
-    if (handle.len != 32) return error.InvalidRuiAddress;
-    try client.validatePeer(store, address);
+    const target = try PublishTarget.of(init.environ_map.get("RUI_ADDRESS"), init.environ_map.get("RUI_STORE"), init.environ_map.get("RUI_SENDER_HANDLE"));
+    const store = target.store;
+    const handle = target.handle;
+    try client.validatePeer(store, target.address);
     var bytes: [protocol.max_action_value_bytes + 1]u8 = undefined;
     var len: usize = 0;
     while (len < bytes.len) {
@@ -3955,23 +4094,70 @@ fn writeMutationReply(io: std.Io, reply: protocol_reply.MutationReply, presentat
     const answer = reply.answer catch |err| {
         recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
         reportUnconfirmed(reply.context, replay, err);
-        presentMutationOutput(io, reply, presentation) catch |presentation_error| {
-            if (presentation_error != err) recordExit(.unclassified);
-        };
-        return if (err == error.CanonicalStoreFailure) err else error.CallerFailure;
+        const end = MutationEnd.unanswered(err, failureOf(presentMutationOutput(io, reply, presentation)));
+        if (end.unclassified) recordExit(.unclassified);
+        return end.err;
     };
-    if (answer.result != .accepted) {
+    const accepted = answer.result == .accepted;
+    if (!accepted) {
         recordExit(caller_exit.forCode(.saved_refusal, savedRejectionCode(answer)));
         var bytes: [4096]u8 = undefined;
         var notice = std.Io.Writer.fixed(&bytes);
         try writeSavedRejection(&notice, reply);
         stderr.diagnosticBytes(notice.buffered());
     }
-    presentMutationOutput(io, reply, presentation) catch |err| {
-        if (err == error.MutationNotAccepted) return error.CallerFailure;
-        return err;
-    };
-    if (answer.result != .accepted and presentation == .json) return error.CallerFailure;
+    if (MutationEnd.answered(accepted, presentation, failureOf(presentMutationOutput(io, reply, presentation)))) |err| return err;
+}
+
+fn failureOf(result: anyerror!void) ?anyerror {
+    result catch |err| return err;
+    return null;
+}
+
+/// How reporting a mutation reply ends, from its answer and how presenting its output went.
+const MutationEnd = struct {
+    const Unanswered = struct { unclassified: bool, err: anyerror };
+
+    /// A reply with no answer fails the caller (a canonical Store failure keeps its name); output that
+    /// failed for another reason than the missing answer also marks the exit unclassified.
+    fn unanswered(err: anyerror, presented: ?anyerror) Unanswered {
+        return .{
+            .unclassified = if (presented) |failed| failed != err else false,
+            .err = if (err == error.CanonicalStoreFailure) err else error.CallerFailure,
+        };
+    }
+
+    /// An answered reply fails the caller when its output failed, or when JSON output carried a refusal.
+    fn answered(accepted: bool, presentation: MutationPresentation, presented: ?anyerror) ?anyerror {
+        if (presented) |err| return if (err == error.MutationNotAccepted) error.CallerFailure else err;
+        return if (!accepted and presentation == .json) error.CallerFailure else null;
+    }
+};
+
+test "a mutation reply's end follows its answer, its presentation and how the output went" {
+    const Unanswered = struct { err: anyerror, presented: ?anyerror, unclassified: bool, want: anyerror };
+    for ([_]Unanswered{
+        .{ .err = error.EndOfStream, .presented = null, .unclassified = false, .want = error.CallerFailure },
+        .{ .err = error.EndOfStream, .presented = error.EndOfStream, .unclassified = false, .want = error.CallerFailure },
+        .{ .err = error.EndOfStream, .presented = error.BrokenPipe, .unclassified = true, .want = error.CallerFailure },
+        .{ .err = error.CanonicalStoreFailure, .presented = null, .unclassified = false, .want = error.CanonicalStoreFailure },
+        .{ .err = error.CanonicalStoreFailure, .presented = error.BrokenPipe, .unclassified = true, .want = error.CanonicalStoreFailure },
+    }) |row| {
+        const end = MutationEnd.unanswered(row.err, row.presented);
+        try std.testing.expectEqual(row.unclassified, end.unclassified);
+        try std.testing.expectEqual(row.want, end.err);
+    }
+    const Answered = struct { accepted: bool, presentation: MutationPresentation, presented: ?anyerror, want: ?anyerror };
+    for ([_]Answered{
+        .{ .accepted = true, .presentation = .json, .presented = null, .want = null },
+        .{ .accepted = true, .presentation = .human, .presented = null, .want = null },
+        .{ .accepted = false, .presentation = .json, .presented = null, .want = error.CallerFailure },
+        .{ .accepted = false, .presentation = .human, .presented = null, .want = null },
+        .{ .accepted = false, .presentation = .interactive_configuration, .presented = null, .want = null },
+        .{ .accepted = false, .presentation = .human, .presented = error.MutationNotAccepted, .want = error.CallerFailure },
+        .{ .accepted = true, .presentation = .human, .presented = error.BrokenPipe, .want = error.BrokenPipe },
+        .{ .accepted = false, .presentation = .json, .presented = error.BrokenPipe, .want = error.BrokenPipe },
+    }) |row| try std.testing.expectEqual(row.want, MutationEnd.answered(row.accepted, row.presentation, row.presented));
 }
 
 fn presentMutationOutput(io: std.Io, reply: protocol_reply.MutationReply, presentation: MutationPresentation) !void {

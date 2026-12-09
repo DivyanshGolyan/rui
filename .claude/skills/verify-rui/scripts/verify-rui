@@ -2362,6 +2362,20 @@ def cast_entries(entries):
             yield {**entry, "label": entry["label"].replace("{n}", str(n))}
 
 
+def needs_closure(needed, needs):
+    """The states reachable through `needs`, given each earlier state's own closure."""
+    return set(needs).union(*(needed[need] for need in needs))
+
+
+def chosen_sizes(override, state_sizes, pinned):
+    """A run's --sizes picks among a state's own sizes, in the state's order (its first is where it launches); a state that names its sizes is never drawn at one it left out."""
+    if override is None:
+        return state_sizes
+    if not pinned:
+        return override
+    return [size for size in state_sizes if size in override] or state_sizes
+
+
 def validate_scenario(data, sizes=None):
     def require(ok, message):
         if not ok:
@@ -2378,13 +2392,21 @@ def validate_scenario(data, sizes=None):
     normalized_states = []
     states = data.get("states")
     require(isinstance(states, list) and bool(states), "states must be a nonempty list")
-    names, labels = set(), set()
+    # Labels are unique across the scenario, but a state sees only its own cast's and those of the states it needs,
+    # because each selected state runs in a fresh Store.
+    names, labels, owned, needed = set(), set(), {}, {}
     for state in states:
         require(isinstance(state, dict), "state must be an object")
         name = state.get("name")
         require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name), "invalid state name")
         require(name not in names, f"duplicate state {name}")
+        needs = state.get("needs", [])
+        require(isinstance(needs, list) and all(need in names for need in needs),
+                f"{name}: needs must name earlier states")
         names.add(name)
+        needed[name] = needs_closure(needed, needs)
+        visible = set().union(*(owned[need] for need in needed[name]))
+        owned[name] = set()
         require(isinstance(state.get("theme", "night"), str) and state.get("theme", "night") in THEMES, f"{name}: invalid theme")
         require(type(state.get("record", False)) is bool, f"{name}: record must be boolean")
         require(state.get("upgrade") in (None, "current", "available", "updating", "failure", "chat"), f"{name}: invalid upgrade scenario")
@@ -2459,9 +2481,9 @@ def validate_scenario(data, sizes=None):
             require(isinstance(label, str) and bool(label) and "\n" not in label, f"{name}: invalid cast label")
             require(isinstance(workspace, str) and bool(workspace) and not pathlib.PurePath(workspace).is_absolute()
                     and ".." not in pathlib.PurePath(workspace).parts, f"{name}: workspace must be relative to HOME")
-            require("sender" not in entry or isinstance(entry["sender"], str) and entry["sender"] in labels,
+            require("sender" not in entry or isinstance(entry["sender"], str) and entry["sender"] in visible,
                     f"{name}: sender must name an earlier cast")
-            require("creator" not in entry or isinstance(entry["creator"], str) and entry["creator"] in labels,
+            require("creator" not in entry or isinstance(entry["creator"], str) and entry["creator"] in visible,
                     f"{name}: creator must name an earlier cast")
             require(not ("creator" in entry and "sender" in entry), f"{name}: creator and sender are exclusive")
             require("attached" not in entry or "creator" in entry and type(entry["attached"]) is bool,
@@ -2492,7 +2514,9 @@ def validate_scenario(data, sizes=None):
             for expanded in cast_entries([entry]):
                 require(expanded["label"] not in labels and expanded["label"] != "overview", f"{name}: duplicate/reserved cast label {expanded['label']}")
                 labels.add(expanded["label"])
-        require(isinstance(state.get("open"), str) and (state["open"] == "overview" or state["open"] in labels), f"{name}: unknown cast label in open: {state.get('open')}")
+                owned[name].add(expanded["label"])
+                visible.add(expanded["label"])
+        require(isinstance(state.get("open"), str) and (state["open"] == "overview" or state["open"] in visible), f"{name}: unknown cast label in open: {state.get('open')}")
         steps = state.get("steps")
         require(isinstance(steps, list), f"{name}: steps must be a list")
         suspended = False
@@ -2521,12 +2545,14 @@ def validate_scenario(data, sizes=None):
                 require(isinstance(value, dict) and set(value) <= {"label", "creator", "attached", "mode", "tools", "messages"}, f"{name}: invalid birth")
                 require(isinstance(value.get("label"), str) and value["label"] and value["label"] not in labels
                         and "\n" not in value["label"], f"{name}: invalid birth label")
-                require(value.get("creator") in labels and type(value.get("attached", True)) is bool
+                require(value.get("creator") in visible and type(value.get("attached", True)) is bool
                         and value.get("mode") in ("ask", "bypass"), f"{name}: invalid birth provenance")
                 require(isinstance(value.get("messages"), list) and len(value["messages"]) == 1
                         and isinstance(value["messages"][0], str) and value["messages"][0], f"{name}: birth requires one task")
                 require("tools" not in value or isinstance(value["tools"], str), f"{name}: invalid birth tools")
                 labels.add(value["label"])
+                owned[name].add(value["label"])
+                visible.add(value["label"])
             elif action == "mouse":
                 require(isinstance(value, dict) and set(value) <= {"at", "do", "button"}
                         and "at" in value and "do" in value, f"{name}: invalid mouse step")
@@ -2558,7 +2584,7 @@ def validate_scenario(data, sizes=None):
                             f"{name}: serve must be a nonempty list of distinct providers from {', '.join(SERVABLE_PROVIDERS)}")
                 suspended = value == "suspend" if value in ("suspend", "resume") else suspended
             else:
-                require(isinstance(value, dict) and isinstance(value.get("to"), str) and value["to"] in labels and isinstance(value.get("text"), str)
+                require(isinstance(value, dict) and isinstance(value.get("to"), str) and value["to"] in visible and isinstance(value.get("text"), str)
                         and type(value.get("wait", True)) is bool, f"{name}: invalid send or unknown cast label")
         regexes = state.get("expect_regex", [])
         require(isinstance(regexes, list) and all(isinstance(pattern, str) for pattern in regexes), f"{name}: expect_regex must be a list")
@@ -2572,11 +2598,16 @@ def validate_scenario(data, sizes=None):
             for pattern in patterns:
                 re.compile(pattern)
         require(type(state.get("expect_sidebar_rule", False)) is bool, f"{name}: expect_sidebar_rule must be boolean")
+        waited = [value for step in steps if isinstance(step, dict)
+                  for key, value in step.items() if key in ("wait", "gone") and isinstance(value, str)]
+        foreign = sorted({text for text in [*waited, *frame_expectations(state)]
+                          if text in labels and text not in visible})
+        require(not foreign, f"{name}: waits for chats of states it does not need: {', '.join(foreign)}")
         for text in frame_absences(state):
             match = re.fullmatch(r"\{session:(.+)\}", text)
-            require(match is None or match.group(1) in labels,
+            require(match is None or match.group(1) in visible,
                     f"{name}: unknown cast label in absent: {text}")
-        normalized_states.append({**state, "sizes": override or state_sizes, "expect": frame_expectations(state),
+        normalized_states.append({**state, "sizes": chosen_sizes(override, state_sizes, "sizes" in state), "expect": frame_expectations(state),
                                   "absent": frame_absences(state)})
     if any(state.get("comparison") for state in states):
         for side in ("before", "after"):
@@ -3461,10 +3492,6 @@ def frames_index(out, frames, png):
                                     'img{max-width:100%}iframe{width:100%;height:900px;border:0}</style>' + "\n".join(sections))
 
 
-def frame_capture_selected(state, selected):
-    return state["name"] in selected
-
-
 def frame_pause_owned_host(run):
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     from host_process import wait_for
@@ -3775,6 +3802,287 @@ def recipe_source(sha, scenario):
     return "file", HERE.with_name("frames.json")
 
 
+def needed_states(states, selected):
+    """The selected states and every state their `needs` reach: these are driven, the rest only seeded."""
+    needs = {state["name"]: state.get("needs", []) for state in states}
+    driven, pending = set(), list(selected)
+    while pending:
+        name = pending.pop()
+        if name not in driven:
+            driven.add(name)
+            pending.extend(needs[name])
+    return driven
+
+
+def frame_state(args, run, build, out, state, records, *, capture, shot_clock=None):
+    """Drive one state in `run`. A captured state appends its records; a state only needed by a later one is driven
+    the same way and saves nothing. Returns whether anything failed."""
+    failed = False
+    timing = getattr(args, "timing", False)
+    state_started = time.monotonic_ns()
+    if shot_clock is not None:
+        shot_clock.reset()
+    if state.get("upgrade"):
+        frame_pause_owned_host(run)
+    state = {**state, **state.get("comparison", {}).get(getattr(args, "comparison_side", "after"), {}),
+             "comparison_side": getattr(args, "comparison_side", "after")}
+
+    def capture_failure(target, state, size, reason):
+        try:
+            frame = target.frame
+        except (Exception, SystemExit):
+            with target.condition:
+                frame = target.capture.frame
+        if frame is None:
+            raise FrameFailure("Rui produced no committed frame")
+        actual = (frame.columns, frame.lines)
+        if actual != size:
+            reason = f"{reason} (last committed frame is {size_name(actual)}; requested {size_name(size)})"
+        return frame_capture(run, argparse.Namespace(frame=frame), out, state, size, reason)
+
+    upgrade_scope = contextlib.ExitStack()
+    parent_run = run
+    state_sizes = state["sizes"]
+    cols, rows = state_sizes[0]
+    target = None
+    upgrade_fixture = None
+    reason = None
+    exiting = False
+    opened = False
+    failure_capture = None
+    first_record = len(records)
+    try:
+        run, state, upgrade_fixture = upgrade_scope.enter_context(frame_upgrade_run(run, state, build))
+        run._shot_clock = shot_clock
+        try:
+            if not getattr(run, "_upgrade_seeded", False):
+                seed_cast(run, state.get("cast", []), ordered=getattr(args, "shots_fixture", False))
+        finally:
+            if shot_clock is not None:
+                shot_clock.reset()
+        run._shot_open_label = state["open"]
+        steps = state["steps"]
+        launch_size = state_sizes[0]
+        if state.get("upgrade") and launch_size[0] < 100:
+            launch_size = (140, launch_size[1])
+        target = FrameTerminal(run, state, launch_size)
+        opened = True
+        stopped_marker = next((step["wait"] for step in state["steps"]
+                               if "The Host stopped." in step.get("wait", "")), None)
+        first_wait = steps[0].get("wait") if steps else None
+        frame_initial_ready(target, None if state.get("full_overview") else first_wait,
+                            allow_exit=bool(stopped_marker))
+        if state.get("full_overview"):
+            frame_steps(run, target, [{"keys": ["Esc"]}])
+            target.wait(lambda c: is_full_overview(c.frame), "committed full overview")
+        if getattr(args, "shots_fixture", False):
+            target.settle_shot(allow_exit=bool(stopped_marker))
+        frame_drive_upgrade(run, target, state, upgrade_fixture)
+        exiting = frame_steps(run, target, steps, exiting=bool(stopped_marker))
+        if launch_size != state_sizes[0]:
+            frame_upgrade_viewport(run, target, state)
+            target.resize(state_sizes[0])
+        frame_upgrade_viewport(run, target, state)
+        frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
+    except (Exception, SystemExit) as error:
+        reason = str(error)
+        failed = True
+        print(f"verify-rui: {state['name']}: {reason}", file=sys.stderr)
+        if opened and capture:
+            try:
+                failure_capture = capture_failure(target, state, state_sizes[0], reason)
+            except (Exception, SystemExit):
+                pass
+    try:
+        if capture:
+            for index, size in enumerate(state_sizes):
+                if failure_capture and index == 0:
+                    records.append(failure_capture)
+                    continue
+                try:
+                    if index > 0:
+                        if target is None:
+                            raise FrameFailure("terminal did not launch")
+                        frame_upgrade_viewport(run, target, state)
+                        target.resize(size)
+                        frame_upgrade_viewport(run, target, state)
+                        frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
+                    capture_target = target
+                    if getattr(args, "shots_fixture", False):
+                        capture_target = argparse.Namespace(frame=target.settle_shot(allow_exit=exiting))
+                    record = frame_capture(run, capture_target, out, state, size, reason)
+                except (Exception, SystemExit) as error:
+                    failed = True
+                    failure_reason = reason or str(error)
+                    try:
+                        if target is None:
+                            raise FrameFailure("terminal did not launch")
+                        record = capture_failure(target, state, size, failure_reason)
+                    except (Exception, SystemExit):
+                        record = {"name": state["name"], "size": size_name(size), "files": {}, "status": "failed", "ok": False,
+                                  "reason": failure_reason, "sha": args.sha, "note": state.get("note", "")}
+                failed = failed or not record["ok"]
+                if not record["ok"] and reason is None:
+                    print(f"verify-rui: {state['name']}@{record['size']}: {record['reason']}", file=sys.stderr)
+                records.append(record)
+            if reason is None:
+                try:
+                    frame_upgrade_journey(run, target, state, upgrade_fixture, out, state_sizes[-1])
+                except (Exception, SystemExit) as error:
+                    failed = True
+                    for record in records[first_record:]:
+                        record.update(ok=False, status="failed", reason=record["reason"] or f"native retry journey: {error}")
+                    print(f"verify-rui: {state['name']}: native retry journey failed: {error}", file=sys.stderr)
+    finally:
+        try:
+            try:
+                frame_resume_settled_shot(run)
+            finally:
+                try:
+                    frame_restore_served(run)
+                except (Exception, SystemExit) as error:
+                    failed = True
+                    for record in records[first_record:]:
+                        record.update(ok=False, status="failed", reason=record["reason"] or str(error))
+                    print(f"verify-rui: {state['name']}: default Host restore failed: {error}", file=sys.stderr)
+                if opened:
+                    try:
+                        try:
+                            frame_finish_held_upgrade(run, target, upgrade_fixture)
+                        finally:
+                            target.close()
+                    except (Exception, SystemExit) as error:
+                        failed = True
+                        for record in records[first_record:]:
+                            record.update(ok=False, status="failed", reason=record["reason"] or str(error))
+                        print(f"verify-rui: {state['name']}: disposal failed: {error}", file=sys.stderr)
+        finally:
+            try:
+                upgrade_scope.close()
+            except (Exception, SystemExit) as error:
+                failed = True
+                for record in records[first_record:]:
+                    record.update(ok=False, status="failed", reason=record["reason"] or str(error))
+                print(f"verify-rui: {state['name']}: upgrade disposal failed: {error}", file=sys.stderr)
+                frames_index(out, records, False)
+                raise SystemExit(1)
+            finally:
+                run = parent_run
+                if capture and timing:
+                    append_jsonl(out / "state-timings.jsonl", {
+                        "name": state["name"], "elapsed_ns": time.monotonic_ns() - state_started})
+    return failed
+
+
+@contextlib.contextmanager
+def frame_run(args, scenario, chain):
+    """A fresh run (synthetic HOME, Store, fixture provider and Host) for one selected state and the states it needs,
+    so no other state's chats, archives or Host changes reach its picture."""
+    clock_dir = shot_clock = None
+    fixture_env = {}
+    if getattr(args, "shots_fixture", False):
+        clock_dir = pathlib.Path(tempfile.mkdtemp(prefix="rui-shots-clock-"))
+        try:
+            shot_clock = ShotsClock(clock_dir / "clock", sum(sum(1 for _ in cast_entries(state.get("cast", [])))
+                                                             for state in chain))
+        except ValueError:
+            shutil.rmtree(clock_dir)
+            raise
+        fixture_env = shots_fixture_env(shot_clock.path)
+    output = io.StringIO()
+    try:
+        try:
+            with contextlib.redirect_stdout(output):
+                cmd_new(argparse.Namespace(sha=args.sha, seed=0, no_sessions=True, answers="realistic", label="frames",
+                                           default_model=FRAME_MODEL,
+                                           active_capacity=scenario.get("active_capacity", 2), host_setenv=[],
+                                           frame_env=fixture_env))
+        except BaseException:
+            candidates = sorted((CACHE / "runs").glob(f"*-{build_run_tag(args.sha)}-{os.getpid()}"))
+            if candidates and not args.keep:
+                with contextlib.redirect_stdout(sys.stderr):
+                    try:
+                        cmd_cleanup(argparse.Namespace(run=str(candidates[-1]), no_export=True))
+                    except SystemExit:
+                        pass
+            raise
+        run = Run(output.getvalue().strip())
+        run._shot_clock = shot_clock
+        run.project = run.home / "code/rui"
+        run.project.mkdir(parents=True, exist_ok=True)
+        (run.project / "README.md").write_text("verify-rui project\n")
+        (run.project / "src").mkdir(exist_ok=True)
+        run.meta["project"] = str(run.project)
+        atomic_write(run.root / "run.json", json.dumps(run.meta, indent=1) + "\n")
+        run.cleanup_failed = False
+        try:
+            yield run, shot_clock
+        finally:
+            if not args.keep:
+                with contextlib.redirect_stdout(sys.stderr):
+                    try:
+                        cmd_cleanup(argparse.Namespace(run=str(run.root), no_export=True))
+                    except SystemExit as error:
+                        run.cleanup_failed = bool(error.code)
+    finally:
+        if clock_dir is not None and not args.keep:
+            shutil.rmtree(clock_dir)
+
+
+def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
+    """Each selected state runs in its own fresh run, so states split across child `frames` runs, and their outputs
+    merge into one directory. Upgrade states share one child: an Upgrade is global to the user."""
+    order = [state["name"] for state in scenario["states"] if state["name"] in selected]
+    groups = [[] for _ in range(jobs)]
+    for name in (name for name in order if scenario_state(scenario, name).get("upgrade")):
+        groups[0].append(name)
+    for name in (name for name in order if not scenario_state(scenario, name).get("upgrade")):
+        groups[min(range(jobs), key=lambda k: (len(groups[k]), k))].append(name)
+    out = (pathlib.Path(args.out) if args.out else
+           CACHE / "frames" / f"{time.strftime('%Y%m%dT%H%M%S')}-{args.sha[:7]}-{os.getpid()}").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    children = []
+    for index, group in enumerate(group for group in groups if group):
+        shard = out / f".shard-{index}"
+        argv = [sys.executable, str(pathlib.Path(__file__).resolve()), "frames", args.sha, "--only", ",".join(group),
+                "--out", str(shard), "--jobs", "1"]
+        for flag, value in (("--scenario", args.scenario), ("--sizes", args.sizes)):
+            if value:
+                argv += [flag, value]
+        argv += [flag for flag, on in (("--no-png", args.no_png), ("--record", getattr(args, "record", False)),
+                                       ("--keep", args.keep)) if on]
+        children.append((shard, spawn(argv, stdout=subprocess.DEVNULL)))
+    failed = False
+    records = []
+    for (shard, child), group in zip(children, (group for group in groups if group)):
+        code = child.wait()
+        failed = code != 0 or failed
+        if not (shard / "frames.json").exists():
+            failed = True
+            records += [{"name": name, "size": size_name(size), "files": {}, "status": "failed", "ok": False,
+                         "reason": f"capture process exited {code} without output", "sha": args.sha,
+                         "note": scenario_state(scenario, name).get("note", "")}
+                        for name in group for size in scenario_state(scenario, name)["sizes"]]
+            shutil.rmtree(shard, ignore_errors=True)
+            continue
+        for record in json.loads((shard / "frames.json").read_text()):
+            for name in record["files"].values():
+                if (shard / name).exists():
+                    shutil.move(shard / name, out / name)
+            records.append(record)
+        shutil.copyfile(shard / "scenario.json", out / "scenario.json")
+        shutil.rmtree(shard)
+    records.sort(key=lambda record: order.index(record["name"]))
+    frames_index(out, records, not args.no_png)
+    print(out)
+    if failed:
+        raise SystemExit(1)
+
+
+def scenario_state(scenario, name):
+    return next(state for state in scenario["states"] if state["name"] == name)
+
+
 def run_frames(args):
     try:
         kind, where = recipe_source(getattr(args, "sha", None), args.scenario)
@@ -3805,286 +4113,77 @@ def run_frames(args):
         probe = subprocess.run(["node", str(HERE.with_name("frames_png.js")), "--check"], capture_output=True, text=True)
         if probe.returncode:
             die("frames requires node and Playwright with Chromium; use --no-png")
-    clock_dir = None
-    try:
-        if getattr(args, "shots_fixture", False):
-            clock_dir = pathlib.Path(tempfile.mkdtemp(prefix="rui-shots-clock-"))
-            cast_count = sum(sum(1 for _ in cast_entries(state.get("cast", [])))
-                             for state in scenario["states"])
-            shot_clock = ShotsClock(clock_dir / "clock", cast_count)
-            fixture_env = shots_fixture_env(shot_clock.path)
-        else:
-            shot_clock = None
-            fixture_env = {}
-    except ValueError as error:
-        if clock_dir is not None:
-            shutil.rmtree(clock_dir)
-        die(str(error))
-    output = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(output):
-            cmd_new(argparse.Namespace(sha=args.sha, seed=0, no_sessions=True, answers="realistic", label="frames",
-                                       default_model=FRAME_MODEL,
-                                       active_capacity=scenario.get("active_capacity", 2), host_setenv=[],
-                                       frame_env=fixture_env))
-    except BaseException:
-        candidates = sorted((CACHE / "runs").glob(f"*-{build_run_tag(args.sha)}-{os.getpid()}"))
-        if candidates and not args.keep:
-            with contextlib.redirect_stdout(sys.stderr):
-                try:
-                    cmd_cleanup(argparse.Namespace(run=str(candidates[-1]), no_export=True))
-                except SystemExit:
-                    pass
-        if clock_dir is not None and not args.keep:
-            shutil.rmtree(clock_dir)
-        raise
-    run = Run(output.getvalue().strip())
-    run._shot_clock = shot_clock
-    run.project = run.home / "code/rui"
-    run.project.mkdir(parents=True, exist_ok=True)
-    (run.project / "README.md").write_text("verify-rui project\n")
-    (run.project / "src").mkdir(exist_ok=True)
-    run.meta["project"] = str(run.project)
-    atomic_write(run.root / "run.json", json.dumps(run.meta, indent=1) + "\n")
-    out = pathlib.Path(args.out).resolve() if args.out else run.evidence / "frames"
-    records = []
+    by_name = {state["name"]: state for state in scenario["states"]}
+    jobs = min(getattr(args, "jobs", None) or 1, len(selected))
+    if getattr(args, "comparison_side", None) or getattr(args, "shots_fixture", False) or getattr(args, "timing", False):
+        jobs = 1  # child processes carry only the command-line options
+    if jobs > 1:
+        return frames_in_parallel(args, scenario, selected, jobs)
+    out = (pathlib.Path(args.out) if args.out else
+           CACHE / "frames" / f"{time.strftime('%Y%m%dT%H%M%S')}-{args.sha[:7]}-{os.getpid()}").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "scenario.json").write_text(json.dumps(scenario_snapshot(scenario), indent=2) + "\n")
+    records, evidence = [], {}
     failed = False
-
-    def capture_failure(target, state, size, reason):
+    for state in scenario["states"]:
+        if state["name"] not in selected:
+            continue
+        chain = [by_name[name] for name in sorted(needed_states(scenario["states"], {state["name"]}),
+                                                   key=[s["name"] for s in scenario["states"]].index)]
         try:
-            frame = target.frame
-        except (Exception, SystemExit):
-            with target.condition:
-                frame = target.capture.frame
-        if frame is None:
-            raise FrameFailure("Rui produced no committed frame")
-        actual = (frame.columns, frame.lines)
-        if actual != size:
-            reason = f"{reason} (last committed frame is {size_name(actual)}; requested {size_name(size)})"
-        return frame_capture(run, argparse.Namespace(frame=frame), out, state, size, reason)
-
-    try:
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "scenario.json").write_text(json.dumps(scenario_snapshot(scenario), indent=2) + "\n")
-        last = max(i for i, state in enumerate(scenario["states"]) if state["name"] in selected)
-        parent_paused = False
-        cast_ordinal = 0
-        for state in scenario["states"][:last + 1]:
-            if shot_clock is not None:
-                shot_clock.ordinal = cast_ordinal
-                cast_ordinal += sum(1 for _ in cast_entries(state.get("cast", [])))
-            if state.get("upgrade") and state["name"] not in selected:
-                continue
-            if shot_clock is not None:
-                shot_clock.reset()
-            state_started = time.monotonic_ns() if getattr(args, "timing", False) else None
-            if state.get("upgrade") and not parent_paused:
-                frame_pause_owned_host(run)
-                parent_paused = True
-            elif not state.get("upgrade") and parent_paused:
-                launch_host(run)
-                append_jsonl(run.evidence / "upgrade-host-lifecycle.jsonl", {"event": "parent-restored", "store": str(run.store)})
-                parent_paused = False
-            state = {**state, **state.get("comparison", {}).get(getattr(args, "comparison_side", "after"), {}),
-                     "comparison_side": getattr(args, "comparison_side", "after")}
-            upgrade_scope = contextlib.ExitStack()
-            parent_run = run
-            state_sizes = state["sizes"]
-            cols, rows = state_sizes[0]
-            target = None
-            upgrade_fixture = None
-            reason = None
-            exiting = False
-            opened = False
-            failure_capture = None
-            first_record = len(records)
-            is_selected = frame_capture_selected(state, selected)
-            try:
-                run, state, upgrade_fixture = upgrade_scope.enter_context(frame_upgrade_run(run, state, build))
-                run._shot_clock = shot_clock
-                try:
-                    if not getattr(run, "_upgrade_seeded", False):
-                        seed_cast(run, state.get("cast", []), ordered=getattr(args, "shots_fixture", False))
-                finally:
+            with frame_run(args, scenario, chain) as (run, shot_clock):
+                for position, member in enumerate(chain):
                     if shot_clock is not None:
-                        shot_clock.reset()
-                run._shot_open_label = state["open"]
-                steps = state["steps"]
-                launch_size = state_sizes[0]
-                if state.get("upgrade") and launch_size[0] < 100:
-                    launch_size = (140, launch_size[1])
-                target = FrameTerminal(run, state, launch_size)
-                opened = True
-                stopped_marker = next((step["wait"] for step in state["steps"]
-                                       if "The Host stopped." in step.get("wait", "")), None)
-                first_wait = steps[0].get("wait") if steps else None
-                frame_initial_ready(target, None if state.get("full_overview") else first_wait,
-                                    allow_exit=bool(stopped_marker))
-                if state.get("full_overview"):
-                    frame_steps(run, target, [{"keys": ["Esc"]}])
-                    target.wait(lambda c: is_full_overview(c.frame), "committed full overview")
-                if getattr(args, "shots_fixture", False):
-                    target.settle_shot(allow_exit=bool(stopped_marker))
-                frame_drive_upgrade(run, target, state, upgrade_fixture)
-                exiting = frame_steps(run, target, steps, exiting=bool(stopped_marker))
-                if launch_size != state_sizes[0]:
-                    frame_upgrade_viewport(run, target, state)
-                    target.resize(state_sizes[0])
-                frame_upgrade_viewport(run, target, state)
-                frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
-            except (Exception, SystemExit) as error:
-                reason = str(error)
-                if is_selected:
-                    failed = True
-                    print(f"verify-rui: {state['name']}: {reason}", file=sys.stderr)
-                else:
-                    print(f"verify-rui: warning: {state['name']}: {reason} "
-                          "(not selected; its failure does not fail this run)", file=sys.stderr)
-                if opened and is_selected:
-                    try:
-                        failure_capture = capture_failure(target, state, state_sizes[0], reason)
-                    except (Exception, SystemExit):
-                        pass
-            try:
-                if is_selected:
-                    for index, size in enumerate(state_sizes):
-                        if failure_capture and index == 0:
-                            records.append(failure_capture)
-                            continue
-                        try:
-                            if index > 0:
-                                if target is None:
-                                    raise FrameFailure("terminal did not launch")
-                                frame_upgrade_viewport(run, target, state)
-                                target.resize(size)
-                                frame_upgrade_viewport(run, target, state)
-                                frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
-                            capture_target = target
-                            if getattr(args, "shots_fixture", False):
-                                capture_target = argparse.Namespace(frame=target.settle_shot(allow_exit=exiting))
-                            record = frame_capture(run, capture_target, out, state, size, reason)
-                        except (Exception, SystemExit) as error:
-                            failed = True
-                            failure_reason = reason or str(error)
-                            try:
-                                if target is None:
-                                    raise FrameFailure("terminal did not launch")
-                                record = capture_failure(target, state, size, failure_reason)
-                            except (Exception, SystemExit):
-                                record = {"name": state["name"], "size": size_name(size), "files": {}, "status": "failed", "ok": False,
-                                          "reason": failure_reason, "sha": args.sha, "note": state.get("note", "")}
-                        failed = failed or not record["ok"]
-                        if not record["ok"] and reason is None:
-                            print(f"verify-rui: {state['name']}@{record['size']}: {record['reason']}", file=sys.stderr)
-                        records.append(record)
-                    if reason is None:
-                        try:
-                            frame_upgrade_journey(run, target, state, upgrade_fixture, out, state_sizes[-1])
-                        except (Exception, SystemExit) as error:
-                            failed = True
-                            for record in records[first_record:]:
-                                record.update(ok=False, status="failed", reason=record["reason"] or f"native retry journey: {error}")
-                            print(f"verify-rui: {state['name']}: native retry journey failed: {error}", file=sys.stderr)
-            finally:
-                try:
-                    try:
-                        frame_resume_settled_shot(run)
-                    finally:
-                        try:
-                            frame_restore_served(run)
-                        except (Exception, SystemExit) as error:
-                            if is_selected:
-                                failed = True
-                                for record in records[first_record:]:
-                                    record.update(ok=False, status="failed", reason=record["reason"] or str(error))
-                                print(f"verify-rui: {state['name']}: default Host restore failed: {error}", file=sys.stderr)
-                            else:
-                                print(f"verify-rui: warning: {state['name']}: default Host restore failed: {error} "
-                                      "(not selected; its failure does not fail this run)", file=sys.stderr)
-                        if opened:
-                            try:
-                                try:
-                                    frame_finish_held_upgrade(run, target, upgrade_fixture)
-                                finally:
-                                    target.close()
-                            except (Exception, SystemExit) as error:
-                                if is_selected:
-                                    failed = True
-                                    for record in records[first_record:]:
-                                        record.update(ok=False, status="failed", reason=record["reason"] or str(error))
-                                    print(f"verify-rui: {state['name']}: disposal failed: {error}", file=sys.stderr)
-                                else:
-                                    print(f"verify-rui: warning: {state['name']}: disposal failed: {error} "
-                                          "(not selected; its failure does not fail this run)", file=sys.stderr)
-                finally:
-                    try:
-                        upgrade_scope.close()
-                    except (Exception, SystemExit) as error:
-                        if is_selected:
-                            failed = True
-                            for record in records[first_record:]:
-                                record.update(ok=False, status="failed", reason=record["reason"] or str(error))
-                        print(f"verify-rui: {state['name']}: upgrade disposal failed: {error}", file=sys.stderr)
-                        if is_selected:
-                            frames_index(out, records, False)
-                        raise SystemExit(1)
-                    finally:
-                        run = parent_run
-                        if state_started is not None and is_selected:
-                            append_jsonl(out / "state-timings.jsonl", {
-                                "name": state["name"], "elapsed_ns": time.monotonic_ns() - state_started})
-                if is_selected:
-                    frames_index(out, records, False)
-        if not args.no_png:
-            movies = []
-            jobs_path = out / "render-jobs.jsonl"
-            states = {state["name"]: state for state in scenario["states"]}
-            with open(jobs_path, "w") as jobs:
-                for record in records:
-                    state = states[record["name"]]
-                    if "html" in record["files"]:
-                        render_job(jobs, out / record["files"]["html"])
-                    if record["size"] == size_name(state["sizes"][0]) and (
-                            getattr(args, "record", False) or state.get("record", False)):
-                        try:
-                            stem = f"{record['name']}@{record['size']}"
-                            concat = recording_jobs(run.evidence / "frames-pty" / state["name"], state["sizes"][0],
-                                                    state.get("theme", "night"), out / (stem + ".recording"), jobs)
-                            movies.append((record, concat, out / (stem + ".gif")))
-                        except Exception as error:
-                            failed = True
-                            record.update(ok=False, status="failed", reason=record["reason"] or f"recording replay failed: {error}")
-                            print(f"verify-rui: {record['name']}: recording replay failed: {error}", file=sys.stderr)
-            result = subprocess.run(["node", str(HERE.with_name("frames_png.js")), str(jobs_path)], capture_output=True, text=True)
-            if result.returncode:
-                failed = True
-                print("verify-rui: PNG rendering failed: " + " ".join(result.stderr.strip().splitlines()), file=sys.stderr)
+                        shot_clock.ordinal = sum(sum(1 for _ in cast_entries(earlier.get("cast", [])))
+                                                 for earlier in chain[:position])
+                    failed = frame_state(args, run, build, out, member, records, capture=member is state,
+                                         shot_clock=shot_clock) or failed
+                evidence[state["name"]] = run.evidence / "frames-pty" / state["name"]
+            failed = failed or run.cleanup_failed
+        except ValueError as error:
+            die(str(error))
+        frames_index(out, records, False)
+    if not args.no_png:
+        movies = []
+        jobs_path = out / "render-jobs.jsonl"
+        states = {state["name"]: state for state in scenario["states"]}
+        with open(jobs_path, "w") as jobs:
             for record in records:
-                png = f"{record['name']}@{record['size']}.png"
-                if (out / png).exists():
-                    record["files"]["png"] = png
-                elif "html" in record["files"]:
-                    record.update(ok=False, status="failed", reason=record["reason"] or "PNG rendering failed")
-            for record, concat, gif in movies:
-                try:
-                    mp4 = encode_recording(concat, gif)
-                    record["files"]["gif"] = gif.name
-                    if mp4:
-                        record["files"]["mp4"] = mp4.name
-                except Exception as error:
-                    failed = True
-                    record.update(ok=False, status="failed", reason=record["reason"] or f"recording encoding failed: {error}")
-                    print(f"verify-rui: {record['name']}: recording encoding failed: {error}", file=sys.stderr)
-        frames_index(out, records, not args.no_png)
-    finally:
-        if not args.keep:
-            with contextlib.redirect_stdout(sys.stderr):
-                try:
-                    cmd_cleanup(argparse.Namespace(run=str(run.root), no_export=True))
-                except SystemExit as error:
-                    failed = failed or bool(error.code)
-        if clock_dir is not None and not args.keep:
-            shutil.rmtree(clock_dir)
+                state = states[record["name"]]
+                if "html" in record["files"]:
+                    render_job(jobs, out / record["files"]["html"])
+                if record["size"] == size_name(state["sizes"][0]) and (
+                        getattr(args, "record", False) or state.get("record", False)):
+                    try:
+                        stem = f"{record['name']}@{record['size']}"
+                        concat = recording_jobs(evidence[record["name"]], state["sizes"][0],
+                                                state.get("theme", "night"), out / (stem + ".recording"), jobs)
+                        movies.append((record, concat, out / (stem + ".gif")))
+                    except Exception as error:
+                        failed = True
+                        record.update(ok=False, status="failed", reason=record["reason"] or f"recording replay failed: {error}")
+                        print(f"verify-rui: {record['name']}: recording replay failed: {error}", file=sys.stderr)
+        result = subprocess.run(["node", str(HERE.with_name("frames_png.js")), str(jobs_path)], capture_output=True, text=True)
+        if result.returncode:
+            failed = True
+            print("verify-rui: PNG rendering failed: " + " ".join(result.stderr.strip().splitlines()), file=sys.stderr)
+        for record in records:
+            png = f"{record['name']}@{record['size']}.png"
+            if (out / png).exists():
+                record["files"]["png"] = png
+            elif "html" in record["files"]:
+                record.update(ok=False, status="failed", reason=record["reason"] or "PNG rendering failed")
+        for record, concat, gif in movies:
+            try:
+                mp4 = encode_recording(concat, gif)
+                record["files"]["gif"] = gif.name
+                if mp4:
+                    record["files"]["mp4"] = mp4.name
+            except Exception as error:
+                failed = True
+                record.update(ok=False, status="failed", reason=record["reason"] or f"recording encoding failed: {error}")
+                print(f"verify-rui: {record['name']}: recording encoding failed: {error}", file=sys.stderr)
+    frames_index(out, records, not args.no_png)
     print(out)
     if failed:
         raise SystemExit(1)
@@ -4143,7 +4242,18 @@ def render_paired_frames(out, pairs):
 def revision_scenario(sha, sizes):
     raw = subprocess.check_output(["git", "-C", str(HERE.parents[4]), "show",
                                    f"{sha}:.claude/skills/verify-rui/scripts/frames.json"], text=True)
-    return validate_scenario(json.loads(raw), sizes)
+    return validate_scenario(ordered_needs(json.loads(raw)), sizes)
+
+
+def ordered_needs(data):
+    """A recipe from before `needs` relied on scenario order, so each of its states needs every earlier ordinary
+    state, as the shared run drove them."""
+    states = data.get("states") if isinstance(data, dict) else None
+    if isinstance(states, list) and all(isinstance(state, dict) and "needs" not in state for state in states):
+        data = {**data, "states": [{**state, "needs": [earlier.get("name") for earlier in states[:index]
+                                                       if not earlier.get("upgrade")]}
+                                   for index, state in enumerate(states)]}
+    return data
 
 
 def cmd_frames(args):
@@ -4184,7 +4294,8 @@ def cmd_frames(args):
         out.mkdir(parents=True, exist_ok=True)
         failed = False
         for side, sha in (("before", base), ("after", head)):
-            child = argparse.Namespace(**{**vars(args), "sha": sha, "out": str(out / side), "before": None})
+            # One side runs in this process: parallel children would not carry the comparison side.
+            child = argparse.Namespace(**{**vars(args), "sha": sha, "out": str(out / side), "before": None, "jobs": 1})
             child.comparison_side = side
             child.scenario = str(before_path if side == "before" else after_path)
             if side == "before":
@@ -4505,6 +4616,30 @@ def screens_parts(body):
     return body.rstrip() + "\n\n", "", ""
 
 
+SCREEN_MEDIA_TYPES = {".png": "image/png", ".gif": "image/gif", ".mp4": "video/mp4"}
+
+
+def upload_screens(media, prefix, files):
+    """PUT each file under PREFIX in the rui-screens R2 bucket, whose public URL is MEDIA; returns that folder's URL."""
+    account, key, secret = (os.environ.get(name, "") for name in
+                            ("R2_ACCOUNT_ID", "R2_SCREENS_ACCESS_KEY_ID", "R2_SCREENS_SECRET_ACCESS_KEY"))
+    if not (re.fullmatch(r"[0-9a-f]{32}", account) and key and secret):
+        raise ValueError("RUI_SCREENS_MEDIA_URL needs R2_ACCOUNT_ID, R2_SCREENS_ACCESS_KEY_ID and R2_SCREENS_SECRET_ACCESS_KEY")
+    for name, source in files.items():
+        kind = SCREEN_MEDIA_TYPES.get(pathlib.Path(name).suffix)
+        if kind is None:
+            raise ValueError(f"no media type for {name}")
+        url = f"https://{account}.r2.cloudflarestorage.com/rui-screens/{prefix}/{quote(name)}"
+        # The key pair goes in on stdin, never on the command line.
+        result = subprocess.run(["curl", "--fail", "--silent", "--show-error", "--retry", "3", "--config", "-",
+                                 "--aws-sigv4", "aws:amz:auto:s3", "-H", f"Content-Type: {kind}",
+                                 "--upload-file", str(source), url],
+                                input=f'user = "{key}:{secret}"\n', text=True, capture_output=True)
+        if result.returncode:
+            raise ValueError(f"upload of {name} failed: {result.stderr.strip()}")
+    return f"{media}/{prefix}"
+
+
 def cmd_publish(args):
     try:
         out = pathlib.Path(args.directory).resolve()
@@ -4527,6 +4662,11 @@ def cmd_publish(args):
             raise ValueError("capture HEAD does not match PR head")
 
         gen = str(time.time_ns())
+        # With a public media store, images go there and stay; pr-screens then carries only the manifests.
+        media = os.environ.get("RUI_SCREENS_MEDIA_URL", "").rstrip("/")
+        meta = {"head": head, "base": base}
+        if media:
+            meta["media"] = upload_screens(media, f"pr-{args.pr}/{head}/{gen}", files)
 
         diff = {"changed": [], "new": [], "removed": [], "same_count": 0, "same": [], "failed": []}
         def published_record(record):
@@ -4569,13 +4709,13 @@ def cmd_publish(args):
                     git("checkout", "-q", "--orphan", "publish")
                 target = work / f"pr-{args.pr}" / head / gen
                 target.mkdir(parents=True, exist_ok=False)
-                for name, source in files.items():
+                for name, source in ({} if media else files).items():
                     dest = target / name
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(source, dest)
                 (target / "shots.json").write_text(json.dumps(shots, indent=2) + "\n")
                 (target / "diff.json").write_text(json.dumps(diff, indent=2) + "\n")
-                (target / "shots-meta.json").write_text(json.dumps({"head": head, "base": base}, indent=2) + "\n")
+                (target / "shots-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
                 git("add", "-A")
                 git("commit", "-q", "--allow-empty", "-m", f"Publish screens for PR #{args.pr}")
                 pushed = git("push", "origin", "HEAD:refs/heads/pr-screens", check=False)
@@ -4623,6 +4763,8 @@ def main():
     p.add_argument("--no-png", action="store_true")
     p.add_argument("--record", action="store_true", help="record committed transitions at each state's first size as GIF")
     p.add_argument("--keep", action="store_true")
+    p.add_argument("--jobs", type=int, default=os.cpu_count() or 1,
+                   help="states captured at once, each in its own run (default: one per CPU)")
     p.set_defaults(func=cmd_frames)
     p = sub.add_parser("shots", help="capture a build's own screen recipe")
     p.add_argument("build", nargs="?", metavar="BUILD")

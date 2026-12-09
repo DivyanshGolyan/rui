@@ -191,7 +191,6 @@ pub fn intentOf(name: ?keymap.Key) ?app_input.Intent {
 /// The Keys page heading for a screen's rows.
 pub fn screenTitle(screen: keymap.Screen) []const u8 {
     return switch (screen) {
-        .connections => "Connections",
         .sign_in => "Sign-in",
         .host_stopped_chat => "Chat with Host stopped",
     };

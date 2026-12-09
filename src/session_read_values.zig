@@ -82,5 +82,6 @@ pub const Files = struct { scratch: std.Io.File, action: std.Io.File, inspection
 
 pub const Target = union(enum) {
     message: View.Collapsed,
-    tool: struct { key: Key, open: bool },
+    /// One tool row read again: open or closed, and which of its parts show whole.
+    tool: struct { key: Key, open: bool, parts: @import("tool_fold.zig").Parts = .{} },
 };

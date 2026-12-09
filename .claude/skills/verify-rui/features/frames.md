@@ -23,7 +23,7 @@ The scenario fields, cast entries and step kinds are defined by `scripts/frames.
 - Wait for resulting content, not only for the absence of a transient loading notice, which may not have appeared yet. Use content waits before acting on asynchronously loaded transcripts or Session lists. Do not add sleeps.
 - Suspend delays the real admission protocol rather than mocking it, so Enter shows the optimistic Message before the roughly five-second mutation inactivity deadline. No provider hold can delay admission.
 - A Host restart is restored after the state's capture to the default `codex` Host, so later states see the usual provider set.
-- `--only` still runs every predecessor step, so side effects stay cumulative; unselected predecessors produce no saved captures.
+- Every selected state runs in its own fresh run (HOME, Store, fixture and Host), after the states its `needs` names, which are driven but not captured. A state sees only its own cast and its needed states' casts; validation rejects any other label. `--jobs N` (default: one per CPU) captures N states at once.
 - `first_frame: true` checks the last committed frame of the steps without readiness polling, so a later refresh cannot hide a wrong first frame.
 - Style checks run on the saved capture: `expect_dim`, `expect_background` and `expect_style` (see `scripts/frames.json` for their fields).
 - For answer-markdown changes, capture `chat,chat-scrolled,chat-top,markdown,markdown-wrapped,day-chat,no-color` at both sizes. Tool-fold states start narrow so selection survives the sidebar appearing.

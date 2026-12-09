@@ -87,6 +87,8 @@ pub const Colours = struct {
     failure: vaxis.Color = .default,
     band: vaxis.Color = .default,
     user_band: vaxis.Color = .default,
+    /// The well a tool's output sits in, set apart from the band its input shares with the tool's line.
+    well: vaxis.Color = .default,
     selection: vaxis.Color = .default,
     no_depth: bool = false,
 };
@@ -518,12 +520,13 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const line = self.lineMarker(offset) orelse return null;
             return switch (line.marker) {
                 .heading, .row => line.end,
-                .output => null,
+                .input, .output => null,
             };
         }
 
         fn headingOpen(self: *const Self, offset: usize) bool {
-            return self.markerAt(self.nextLine(offset) orelse return false) == .output;
+            const next = self.markerAt(self.nextLine(offset) orelse return false) orelse return false;
+            return next == .input or next == .output;
         }
 
         pub fn toolIsOpen(self: *const Self, offset: usize) bool {
@@ -549,6 +552,9 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             plain,
             user_message,
             code,
+            /// What a tool was asked: on the tool's band, in full ink.
+            input,
+            /// What a tool sent back: in the well below, quiet.
             output,
             selected,
 
@@ -566,7 +572,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 result.bg = switch (kind) {
                     .plain => base.bg,
                     .user_message => colours.user_band,
-                    .code, .output => colours.band,
+                    .code, .input => colours.band,
+                    .output => colours.well,
                     .selected => colours.selection,
                 };
                 if (kind == .output) result.fg = colours.quiet;
@@ -587,6 +594,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
         fn lineKind(self: *const Self, offset: usize, mark: ?LineMarker) Line {
             if (mark) |value| switch (value.marker) {
+                .input => return .input,
                 .output => return .output,
                 .row => {},
                 .heading => if (self.headingOpen(offset)) return .selected,
@@ -662,6 +670,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             // Geometry depends on the line kind and its text cells alone, so measuring, drawing and selection agree at every colour depth.
             const geometry = self.lineBox(window.width, offset, kind);
             const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry, suffix);
+            if (commit and can_colour and (kind == .input or kind == .output)) paintSpine(window, body_row, used, geometry.band.x, colours.selection);
             if (commit and kind == .user_message) {
                 if (top) paintCap(window, row, 1, geometry.band, can_colour, base, colours);
                 if (tile_rows != 0) paintCap(window, band_row, tile_rows, geometry.band, can_colour, base, colours);
@@ -682,6 +691,17 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var style = base;
             if (colour) style.bg = colours.user_band else style.reverse = true;
             window.child(.{ .x_off = band.x, .y_off = @intCast(from_row), .width = band.width, .height = @intCast(to_row - from_row) }).fill(.{ .style = style });
+        }
+
+        /// The open tool line's colour runs down the first cell beside its Input and Output, so the parts read as the tool's own.
+        /// Only the background changes: a mark hung in that cell (`┄`) keeps its glyph.
+        fn paintSpine(window: vaxis.Window, row: i17, rows: u16, column: u16, colour: vaxis.Color) void {
+            var at: i32 = @max(row, 0);
+            while (at < @min(@as(i32, row) + rows, window.height)) : (at += 1) {
+                var cell = window.readCell(column, @intCast(at)) orelse continue;
+                cell.style.bg = colour;
+                window.writeCell(column, @intCast(at), cell);
+            }
         }
 
         fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8) u16 {
@@ -2108,7 +2128,7 @@ test "wrapped code keeps its own indent across widths clipping and scripts witho
     }
 }
 
-test "one line band owner covers adjacent code, selected tool, output and plain rows" {
+test "one line band owner covers adjacent code, selected tool, its input band, its output well and plain rows" {
     const Sink = struct {
         bytes: [1024]u8 = undefined,
         length: usize = 0,
@@ -2119,17 +2139,17 @@ test "one line band owner covers adjacent code, selected tool, output and plain 
     };
     var input: Sink = .{};
     try input.feed("before\n\x1b[40m  abcdefghijkl\n\x1b[0m\x1b[40m\n\x1b[0m");
-    try input.feed(tool_fold.heading_marker ++ "✓ A\n" ++ tool_fold.output_marker ++ "    out\n" ++ tool_fold.output_marker ++ "    err\n" ++ tool_fold.more_marker ++ "    … 2 more lines\n");
+    try input.feed(tool_fold.heading_marker ++ "✓ A\n" ++ tool_fold.input_marker ++ "  in\n" ++ tool_fold.output_marker ++ "    out\n" ++ tool_fold.output_marker ++ "    err\n" ++ tool_fold.output_marker ++ "    ┄ 2 more lines\n");
     try input.feed(tool_fold.heading_marker ++ "✓ B\nafter\n");
     const plain: vaxis.Style = .{ .fg = .{ .index = 255 }, .bg = .{ .index = 19 } };
-    const colours: Colours = .{ .band = .{ .index = 61 }, .selection = .{ .index = 62 }, .quiet = .{ .index = 63 } };
+    const colours: Colours = .{ .band = .{ .index = 61 }, .selection = .{ .index = 62 }, .quiet = .{ .index = 63 }, .well = .{ .index = 64 } };
     var view: Sized(1024, true) = undefined;
     try prepareAtEverySplit(1024, input.bytes[0..input.length], &view);
     for (8..18) |width_value| {
         const width: u16 = @intCast(width_value);
         const code_rows = (12 + width_value - 3) / (width_value - 2);
         const selected = 2 + code_rows;
-        const plain_start = selected + 4;
+        const plain_start = selected + 5;
         for ([_]bool{ false, true }) |colour| {
             var screen: TestScreen = undefined;
             const window = screen.window(width, 14);
@@ -2138,10 +2158,12 @@ test "one line band owner covers adjacent code, selected tool, output and plain 
             for (0..14) |row| for (0..width) |column| {
                 const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
                 const band = row > 0 and row < plain_start;
-                const expected = if (!colour or !band) plain.bg else if (row == selected) colours.selection else colours.band;
+                const well = row > selected + 1 and row < plain_start;
+                const part = row > selected and column == 0;
+                const expected = if (!colour or !band) plain.bg else if (row == selected or part) colours.selection else if (well) colours.well else colours.band;
                 try std.testing.expectEqual(expected, cell.style.bg);
                 if (view.cellOffset(cell) != null) {
-                    const quiet = colour and (row > selected and row <= selected + 3);
+                    const quiet = colour and well;
                     try std.testing.expectEqual(if (quiet) colours.quiet else plain.fg, cell.style.fg);
                 }
             };

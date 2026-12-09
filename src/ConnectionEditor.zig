@@ -40,7 +40,7 @@ backend: Backend,
 look: Look,
 panel: Panel = .{},
 fields: [std.enums.values(Field).len]Panel.Field = undefined,
-action_words: [3][]const u8 = undefined,
+action_words: [4][]const u8 = undefined,
 label_bank: [connection.max_label_bytes]u8 = undefined,
 url_bank: [endpoint_bytes]u8 = undefined,
 // Descriptor text is bounded by the Host's whole entry. Pasted keys are validated by the save owner.
@@ -209,6 +209,7 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
     } else if (index >= self.fields.len) {
         const at = index - self.fields.len;
         const cancel_index: usize = if (self.form.screen == .remove) 0 else if (self.backend.check != null) 2 else 1;
+        if (self.form.screen == .edit and at == cancel_index + 1) return self.confirmRemoval();
         if (at == cancel_index) self.cancel() else try self.perform(if (self.form.screen != .remove and at == 1) .check else .save);
     }
 }
@@ -235,6 +236,17 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !voi
         self.issue = null;
         self.failure = null;
     }
+}
+
+/// Remove on the edit form turns the form into the removal question for the same connection, in place.
+fn confirmRemoval(self: *Self) void {
+    const target = self.form.screen.edit.target;
+    self.updateCheck(.invalidate);
+    self.wipeSource();
+    self.form = .opened(.{ .remove = target });
+    self.issue = null;
+    self.failure = null;
+    self.panel.place(self.fields.len);
 }
 
 const Action = enum { save, check };
@@ -383,10 +395,21 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const save_label = if (self.form.screen == .add) "Save connection" else "Save changes";
     const offers_check = !removing and self.backend.check != null;
     const test_label = if (self.form.check == .pending) "Testing…" else "Test connection";
-    self.action_words = if (removing) .{ "Cancel", "Remove connection", "" } else .{ save_label, if (offers_check) test_label else "Cancel", "Cancel" };
-    const actions = self.action_words[0..if (self.form.submitted) @as(usize, 0) else if (offers_check) 3 else 2];
+    // An edit ends with Remove, apart at the row's right end; it asks before anything is removed.
+    const offers_remove = self.form.screen == .edit;
+    var count: usize = 0;
+    for ([_]?[]const u8{
+        if (removing) "Cancel" else save_label,
+        if (removing) "Remove connection" else if (offers_check) test_label else "Cancel",
+        if (offers_check) "Cancel" else null,
+        if (offers_remove) "Remove" else null,
+    }) |word| if (word) |shown| {
+        self.action_words[count] = shown;
+        count += 1;
+    };
+    const actions = self.action_words[0..if (self.form.submitted) @as(usize, 0) else count];
     // The action row starts at column 3 and leaves five cells between buttons.
-    var action_width: usize = 3 + 5 * (actions.len -| 1);
+    var action_width: usize = 3 + 5 * (actions.len -| 1) + if (offers_remove) @as(usize, 5) else 0;
     for (actions) |action| action_width += ctx.stringWidth(action);
     const first_choice: usize = if (self.form.screen == .add) 1 else 0;
     self.panel.present(.{
@@ -402,7 +425,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .style = self.look.style,
         .fields = &self.fields,
         .actions = actions,
-        .stacked_actions = actions.len == 3 and action_width > ctx.max.size().width,
+        .stacked_actions = actions.len >= 3 and action_width > ctx.max.size().width,
+        .apart_last_action = offers_remove,
         .userdata = self,
         .on_activate = activate,
         .on_pick = pick,

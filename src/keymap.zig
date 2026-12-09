@@ -154,20 +154,13 @@ pub const list = [_]Reference{
 
 /// A letter that acts on one screen only. Each row is the one owner of its letter: the screen reads the letter with
 /// `letter`, and the Keys page lists the row under the screen's title, so the page and the screen cannot disagree.
-pub const Screen = enum { connections, sign_in, host_stopped_chat };
+pub const Screen = enum { sign_in, host_stopped_chat };
 
-pub const Local = enum { check, up, down, restart, add, edit, remove, copy_code, start_host };
+pub const Local = enum { copy_code, start_host };
 
 pub const LocalRow = struct { screen: Screen, action: Local, letter: u21, meaning: []const u8 };
 
 pub const screen_rows = [_]LocalRow{
-    .{ .screen = .connections, .action = .check, .letter = 'c', .meaning = "check" },
-    .{ .screen = .connections, .action = .up, .letter = 'u', .meaning = "up" },
-    .{ .screen = .connections, .action = .down, .letter = 'd', .meaning = "down" },
-    .{ .screen = .connections, .action = .restart, .letter = 'r', .meaning = "restart" },
-    .{ .screen = .connections, .action = .add, .letter = 'a', .meaning = "add" },
-    .{ .screen = .connections, .action = .edit, .letter = 'e', .meaning = "edit" },
-    .{ .screen = .connections, .action = .remove, .letter = 'x', .meaning = "remove" },
     .{ .screen = .sign_in, .action = .copy_code, .letter = 'c', .meaning = "copy code" },
     .{ .screen = .host_stopped_chat, .action = .start_host, .letter = 'r', .meaning = "start Host" },
 };
@@ -205,7 +198,6 @@ test "each screen key names one action, and a screen's letters are distinct" {
     for (screen_rows, 0..) |row, index| for (screen_rows[index + 1 ..]) |other| {
         if (row.screen == other.screen) try std.testing.expect(row.letter != other.letter);
     };
-    try std.testing.expectEqual(@as(u21, 'c'), letter(.check));
     try std.testing.expectEqual(@as(u21, 'c'), letter(.copy_code));
     try std.testing.expectEqual(@as(u21, 'r'), letter(.start_host));
 }
