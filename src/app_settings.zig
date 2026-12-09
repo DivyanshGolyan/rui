@@ -862,12 +862,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (self.connection_info) |*info| {
-        if (input == .key_press and input.key_press.matchExact(vaxis.Key.escape, .{})) {
-            self.connection_info = null;
-            return ctx.consumeAndRedraw();
-        }
-        if (input == .key_press) if (@import("keypress.zig").named(input.key_press)) |name| if (@import("tui_keys.zig").focus.get(name)) |direction| {
-            return info.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
+        if (input == .key_press) if (@import("keypress.zig").named(input.key_press)) |name| {
+            if (name == .escape) {
+                self.connection_info = null;
+                return ctx.consumeAndRedraw();
+            }
+            if (@import("tui_keys.zig").focus.get(name)) |direction| return info.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };
         try info.panel.widget().handleEvent(ctx, input);
         if (input == .key_press) ctx.consumeEvent();
