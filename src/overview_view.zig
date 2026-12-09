@@ -5752,6 +5752,23 @@ test "SUI-101 creator tree folding and expansion" {
     try creatorHiddenOpenCase();
 }
 
+test "a tree key folds or expands only the list in front and unpasted, and never opens, replaces or reselects a chat" {
+    for ([_]bool{ false, true }) |under| for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |folded| for ([_]Action{ .collapse_tree, .expand_tree }) |action| {
+        var state = try opened(&.{
+            session("a1b2c3", .{ .working = ago(10) }, .{ .label = "A", .descendant_count = 1 }),
+            session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = "a1b2c3".* }),
+        });
+        defer testRelease(&state);
+        selectCursor(&state, .{ .row = "a1b2c3".* });
+        if (folded) _ = try press(&state, .collapse_tree);
+        const selected = state.cursor.selected;
+        try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .{ .action = action }, .under = under, .pasted = pasted, .wide = wide } }));
+        const now_folded = if (under or pasted) folded else action == .collapse_tree;
+        try expectOrder(&state, if (now_folded) &.{"A"} else &.{ "A", "Child" });
+        try std.testing.expectEqual(selected, state.cursor.selected);
+    };
+}
+
 test "the person folds at most as many chats as the overview holds, forgetting the oldest fold of a chat it no longer holds" {
     const root = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Root", .subtree_state_change_at = test_now_s - 1, .descendant_count = 1 });
     const leaf = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = "a1b2c3".* });
