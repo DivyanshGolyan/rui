@@ -310,7 +310,7 @@ test "Action settlement reports whether stop replaced text and parts" {
                 .{ tools.Runner.bash, 0, false }, .{ tools.Runner.bash, 0, true },
                 .{ tools.Runner.bash, 1, false }, .{ tools.Runner.bash, 1, true },
                 .{ tools.Runner.bash, 2, false }, .{ tools.Runner.bash, 2, true },
-                .{ tools.Runner.mcp, 1, false },
+                .{ tools.Runner.mcp, 1, false }, .{ tools.Runner.mcp, 1, true },
             };
             inline for (cases) |case| {
                 const runner = case[0];
