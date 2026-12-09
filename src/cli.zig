@@ -2777,23 +2777,62 @@ fn takeCapture(step: *?client.Step, stepped: anytype) !client.CapturedRecord {
 fn takeReply(step: *?client.Step, stepped: anytype, captured: *const client.CapturedRecord) !protocol_reply.MutationReply {
     holdStore(captured.selector());
     const reply = takeStep(step, stepped) catch |err| {
-        if (step.*) |failed| {
-            if (failed.mayHaveReachedHost()) {
-                recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
-                reportUnconfirmed(captured.identity().*, captured.replay, err);
-                if (err == error.Cancelled or err == error.Canceled) return err;
-                return error.CallerFailure;
-            }
-            if (failed == .connect or failed == .endpoint) {
-                if (captured.paths) |*paths| return readTransportFailureAt(std.Io.Threaded.global_single_threaded.io(), paths, err);
-                return hostTransportFailure(std.Io.Threaded.global_single_threaded.io(), captured.selector(), err);
-            }
-            if (failed == .store) return storeFailure(err);
+        const loss = ReplyLoss.of(step.*, err);
+        if (loss == .unconfirmed or loss == .cancelled) {
+            recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
+            reportUnconfirmed(captured.identity().*, captured.replay, err);
         }
-        return err;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return switch (loss) {
+            .unconfirmed => error.CallerFailure,
+            .cancelled, .as_is => err,
+            .transport => if (captured.paths) |*paths| readTransportFailureAt(io, paths, err) else hostTransportFailure(io, captured.selector(), err),
+            .store => storeFailure(err),
+        };
     };
     step.* = if (reply.answer) |_| null else |_| .admission_response;
     return reply;
+}
+
+/// How a mutation that failed at `step` with `err` is reported: once the request may have reached the
+/// Host its outcome is unknown (a cancel stays a cancel); before that, a failure to reach the Host or the
+/// Store is explained as such, and anything else passes through.
+const ReplyLoss = enum {
+    unconfirmed,
+    cancelled,
+    transport,
+    store,
+    as_is,
+
+    fn of(step: ?client.Step, err: anyerror) ReplyLoss {
+        const failed = step orelse return .as_is;
+        if (failed.mayHaveReachedHost()) return if (err == error.Cancelled or err == error.Canceled) .cancelled else .unconfirmed;
+        return switch (failed) {
+            .connect, .endpoint => .transport,
+            .store => .store,
+            else => .as_is,
+        };
+    }
+};
+
+test "a mutation's lost reply is unconfirmed once it may have reached the Host, explained before that" {
+    const Row = struct { step: ?client.Step, err: anyerror, want: ReplyLoss };
+    const rows = [_]Row{
+        .{ .step = null, .err = error.OutOfMemory, .want = .as_is },
+        .{ .step = .upload, .err = error.BrokenPipe, .want = .unconfirmed },
+        .{ .step = .admission_response, .err = error.EndOfStream, .want = .unconfirmed },
+        .{ .step = .upload, .err = error.Cancelled, .want = .cancelled },
+        .{ .step = .admission_response, .err = error.Canceled, .want = .cancelled },
+        .{ .step = .connect, .err = error.ConnectionRefused, .want = .transport },
+        .{ .step = .endpoint, .err = error.FileNotFound, .want = .transport },
+        .{ .step = .connect, .err = error.Cancelled, .want = .transport },
+        .{ .step = .store, .err = error.AccessDenied, .want = .store },
+        .{ .step = .capture, .err = error.OutOfMemory, .want = .as_is },
+        .{ .step = .stdin_read, .err = error.Cancelled, .want = .as_is },
+        .{ .step = .input_file_read, .err = error.FileNotFound, .want = .as_is },
+        .{ .step = .input_parse, .err = error.InvalidJson, .want = .as_is },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.want, ReplyLoss.of(row.step, row.err));
 }
 
 fn captureTarget(init: std.process.Init, parsed: *const cli_args.Parsed, directory_buffer: []u8) !client.CaptureTarget {
@@ -3955,23 +3994,70 @@ fn writeMutationReply(io: std.Io, reply: protocol_reply.MutationReply, presentat
     const answer = reply.answer catch |err| {
         recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
         reportUnconfirmed(reply.context, replay, err);
-        presentMutationOutput(io, reply, presentation) catch |presentation_error| {
-            if (presentation_error != err) recordExit(.unclassified);
-        };
-        return if (err == error.CanonicalStoreFailure) err else error.CallerFailure;
+        const end = MutationEnd.unanswered(err, failureOf(presentMutationOutput(io, reply, presentation)));
+        if (end.unclassified) recordExit(.unclassified);
+        return end.err;
     };
-    if (answer.result != .accepted) {
+    const accepted = answer.result == .accepted;
+    if (!accepted) {
         recordExit(caller_exit.forCode(.saved_refusal, savedRejectionCode(answer)));
         var bytes: [4096]u8 = undefined;
         var notice = std.Io.Writer.fixed(&bytes);
         try writeSavedRejection(&notice, reply);
         stderr.diagnosticBytes(notice.buffered());
     }
-    presentMutationOutput(io, reply, presentation) catch |err| {
-        if (err == error.MutationNotAccepted) return error.CallerFailure;
-        return err;
-    };
-    if (answer.result != .accepted and presentation == .json) return error.CallerFailure;
+    if (MutationEnd.answered(accepted, presentation, failureOf(presentMutationOutput(io, reply, presentation)))) |err| return err;
+}
+
+fn failureOf(result: anyerror!void) ?anyerror {
+    result catch |err| return err;
+    return null;
+}
+
+/// How reporting a mutation reply ends, from its answer and how presenting its output went.
+const MutationEnd = struct {
+    const Unanswered = struct { unclassified: bool, err: anyerror };
+
+    /// A reply with no answer fails the caller (a canonical Store failure keeps its name); output that
+    /// failed for another reason than the missing answer also marks the exit unclassified.
+    fn unanswered(err: anyerror, presented: ?anyerror) Unanswered {
+        return .{
+            .unclassified = if (presented) |failed| failed != err else false,
+            .err = if (err == error.CanonicalStoreFailure) err else error.CallerFailure,
+        };
+    }
+
+    /// An answered reply fails the caller when its output failed, or when JSON output carried a refusal.
+    fn answered(accepted: bool, presentation: MutationPresentation, presented: ?anyerror) ?anyerror {
+        if (presented) |err| return if (err == error.MutationNotAccepted) error.CallerFailure else err;
+        return if (!accepted and presentation == .json) error.CallerFailure else null;
+    }
+};
+
+test "a mutation reply's end follows its answer, its presentation and how the output went" {
+    const Unanswered = struct { err: anyerror, presented: ?anyerror, unclassified: bool, want: anyerror };
+    for ([_]Unanswered{
+        .{ .err = error.EndOfStream, .presented = null, .unclassified = false, .want = error.CallerFailure },
+        .{ .err = error.EndOfStream, .presented = error.EndOfStream, .unclassified = false, .want = error.CallerFailure },
+        .{ .err = error.EndOfStream, .presented = error.BrokenPipe, .unclassified = true, .want = error.CallerFailure },
+        .{ .err = error.CanonicalStoreFailure, .presented = null, .unclassified = false, .want = error.CanonicalStoreFailure },
+        .{ .err = error.CanonicalStoreFailure, .presented = error.BrokenPipe, .unclassified = true, .want = error.CanonicalStoreFailure },
+    }) |row| {
+        const end = MutationEnd.unanswered(row.err, row.presented);
+        try std.testing.expectEqual(row.unclassified, end.unclassified);
+        try std.testing.expectEqual(row.want, end.err);
+    }
+    const Answered = struct { accepted: bool, presentation: MutationPresentation, presented: ?anyerror, want: ?anyerror };
+    for ([_]Answered{
+        .{ .accepted = true, .presentation = .json, .presented = null, .want = null },
+        .{ .accepted = true, .presentation = .human, .presented = null, .want = null },
+        .{ .accepted = false, .presentation = .json, .presented = null, .want = error.CallerFailure },
+        .{ .accepted = false, .presentation = .human, .presented = null, .want = null },
+        .{ .accepted = false, .presentation = .interactive_configuration, .presented = null, .want = null },
+        .{ .accepted = false, .presentation = .human, .presented = error.MutationNotAccepted, .want = error.CallerFailure },
+        .{ .accepted = true, .presentation = .human, .presented = error.BrokenPipe, .want = error.BrokenPipe },
+        .{ .accepted = false, .presentation = .json, .presented = error.BrokenPipe, .want = error.BrokenPipe },
+    }) |row| try std.testing.expectEqual(row.want, MutationEnd.answered(row.accepted, row.presentation, row.presented));
 }
 
 fn presentMutationOutput(io: std.Io, reply: protocol_reply.MutationReply, presentation: MutationPresentation) !void {

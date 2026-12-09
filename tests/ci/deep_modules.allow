@@ -139,8 +139,6 @@ shell-decision cli.sessionRequests
 shell-decision cli.sessions
 shell-decision cli.setup
 shell-decision cli.stopSession
-shell-decision cli.takeReply
-shell-decision cli.writeMutationReply
 shell-decision client.Capture.writeConfiguration
 shell-decision client.Capture.writeInputFile
 shell-decision client.CaptureRouting.read
