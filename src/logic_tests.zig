@@ -389,6 +389,7 @@ const cores = .{
     .{ "tool_proposal.zig", @import("tool_proposal.zig") },
     .{ "tool_record.zig", @import("tool_record.zig") },
     .{ "tool_schema.zig", @import("tool_schema.zig") },
+    .{ "transcript_read.zig", @import("transcript_read.zig") },
     .{ "transport_policy.zig", @import("transport_policy.zig") },
     .{ "tui_keys.zig", @import("tui_keys.zig") },
     .{ "tui_settle.zig", @import("tui_settle.zig") },

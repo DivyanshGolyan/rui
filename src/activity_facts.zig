@@ -175,7 +175,21 @@ pub const Item = struct {
     pub const Assistant = struct { content: content_value.Available, final: bool = false };
     /// `content` is a completed Turn's answer text, or `unavailable` once a database team deleted it (#2371).
     pub const TurnEnded = struct { session: Bounded(session_id.bytes), turn: u64, operation: u64, ending: turn_ending.TurnEnding, code: Bounded(outcome_code.max_bytes), content: ?content_value.Available, report: failure_report.Report = .empty };
-    pub const Stop = struct { key: Bounded(idempotency_key.max_bytes), turn: ?u64, cutoff: u64, completion: mutation_answer.SessionStopCompletion };
+    pub const Stop = struct {
+        key: Bounded(idempotency_key.max_bytes),
+        turn: ?u64,
+        cutoff: u64,
+        completion: mutation_answer.SessionStopCompletion,
+
+        /// Where a message admitted before this stop stands against it: admitted after its cutoff, still queued so
+        /// the stop excluded it, or settled. Read back from the stop, the first settled message ends what it excluded.
+        pub fn reach(self: Stop, message: Message) Reach {
+            if (message.admission > self.cutoff) return .after;
+            return if (message.state == .queued) .excluded else .settled;
+        }
+
+        pub const Reach = enum { after, excluded, settled };
+    };
     pub const ApprovalRequested = struct {
         session: Bounded(session_id.bytes),
         action: u64,
@@ -345,3 +359,21 @@ pub const Search = struct {
         count: usize = 0,
     };
 };
+
+test "a stop excludes the messages still queued by its cutoff, and a settled one ends what it excluded" {
+    const stop: Item.Stop = .{ .key = .{}, .turn = null, .cutoff = 5, .completion = .completed };
+    const Row = struct { admission: u64, state: @FieldType(Item.Message, "state"), reach: Item.Stop.Reach };
+    const rows = [_]Row{
+        .{ .admission = 1, .state = .queued, .reach = .excluded },
+        .{ .admission = 5, .state = .queued, .reach = .excluded },
+        .{ .admission = 5, .state = .applied, .reach = .settled },
+        .{ .admission = 4, .state = .excluded, .reach = .settled },
+        .{ .admission = 6, .state = .queued, .reach = .after },
+        .{ .admission = 6, .state = .applied, .reach = .after },
+        .{ .admission = 9, .state = .excluded, .reach = .after },
+    };
+    for (rows) |row| {
+        const message: Item.Message = .{ .admission = row.admission, .key = .{}, .turn = null, .state = row.state, .content = .unavailable, .admitted_at = 0 };
+        try std.testing.expectEqual(row.reach, stop.reach(message));
+    }
+}

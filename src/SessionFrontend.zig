@@ -3146,20 +3146,21 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
             job.request.recall = step;
             try self.launch(job, reads.recall);
         },
-        .feed => |feed| switch (feed.read) {
-            .permission => try self.launch(self.freeze(.permission), reads.permission),
-            .hint => {
-                const job = self.freeze(.hint);
-                job.request.hint_first = self.line.firstMessage().?;
-                // A worker that cannot start has no result to retry.
-                self.launch(job, reads.readTitleHint) catch self.hint.update(.unavailable);
-            },
-            else => {
-                const job = self.freeze(if (feed.read == .fill_above or feed.read == .fill_below) .fill else .activity);
-                job.request.feed_read = feed.read;
-                job.request.feed_page = feed.page;
-                try self.launch(job, feedReader(feed.page));
-            },
+        .feed => |feed| {
+            const job = self.freeze(feed.read.phase());
+            switch (feed.read) {
+                .permission => try self.launch(job, reads.permission),
+                .hint => {
+                    job.request.hint_first = self.line.firstMessage().?;
+                    // A worker that cannot start has no result to retry.
+                    self.launch(job, reads.readTitleHint) catch self.hint.update(.unavailable);
+                },
+                else => {
+                    job.request.feed_read = feed.read;
+                    job.request.feed_page = feed.page;
+                    try self.launch(job, feedReader(feed.page));
+                },
+            }
         },
     };
     return .{ .phase = .active, .changed = changed };

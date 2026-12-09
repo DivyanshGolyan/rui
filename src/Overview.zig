@@ -2208,16 +2208,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.connection_failures.record(result.answered.failed);
             }
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
-            if (self.state.hasLeft()) switch (result) {
-                .failed => |problem| return problem.cause,
-                .unconfirmed => |uncertain| return uncertain.original,
-                .answered => |published| switch (published) {
-                    .committed, .unchanged => {},
-                    .conflict, .reserved => return error.ConnectionSettingsChanged,
-                    .failed => |problem| return problem.cause,
-                    .unconfirmed => |uncertain| return uncertain.cause,
-                },
-            };
+            if (self.state.hasLeft()) if (result.departureError()) |err| return err;
         },
         .restart => {
             if (outcome) |_| {
