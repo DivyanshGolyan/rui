@@ -350,6 +350,14 @@ pub const SavedConnections = struct {
         return self.entries[0..self.len];
     }
 
+    /// Whether the Host would add a new connection under `name` (the same rule as its add, `addRefusal`).
+    pub fn admitsNew(self: *const SavedConnections, name: served_connection.Name) bool {
+        const listed = for (self.slice()) |entry| {
+            if (entry.name.eql(name)) break true;
+        } else false;
+        return addRefusal(listed, self.isRetired(name), name.slice()) == null;
+    }
+
     pub fn isRetired(self: *const SavedConnections, name: served_connection.Name) bool {
         for (self.retired[0..self.retired_len]) |reserved| {
             if (reserved.eql(name)) return true;
@@ -357,6 +365,33 @@ pub const SavedConnections = struct {
         return false;
     }
 };
+
+/// Why the Host refuses to add a connection named `name`, or null when it adds it: a saved connection has the name, or
+/// the name was removed or belongs to a built-in provider.
+pub fn addRefusal(listed: bool, retired: bool, name: []const u8) ?enum { conflict, reserved } {
+    if (listed) return .conflict;
+    if (retired or std.meta.stringToEnum(protocol.Provider, name) != null) return .reserved;
+    return null;
+}
+
+test "a new connection's name is refused when saved, removed or built in, and the editor's pick follows the same rule" {
+    var connections: SavedConnections = .{};
+    connections.entries[0] = .{ .name = served_connection.Name.parse("work").?, .label = .{}, .revision = @splat(0), .credential = .keyless };
+    connections.len = 1;
+    connections.retired[0] = served_connection.Name.parse("old").?;
+    connections.retired_len = 1;
+    const Case = struct { name: []const u8, want: @typeInfo(@TypeOf(addRefusal)).@"fn".return_type.? };
+    var cases: std.ArrayList(Case) = .empty;
+    defer cases.deinit(std.testing.allocator);
+    try cases.appendSlice(std.testing.allocator, &.{ .{ .name = "work", .want = .conflict }, .{ .name = "old", .want = .reserved }, .{ .name = "free", .want = null } });
+    for (std.enums.values(protocol.Provider)) |provider| try cases.append(std.testing.allocator, .{ .name = @tagName(provider), .want = .reserved });
+    for (cases.items) |case| {
+        const name = served_connection.Name.parse(case.name).?;
+        const refusal = addRefusal(connections.slice().len > 0 and connections.entries[0].name.eql(name), connections.isRetired(name), case.name);
+        try std.testing.expectEqual(case.want, refusal);
+        try std.testing.expectEqual(case.want == null, connections.admitsNew(name));
+    }
+}
 
 /// `dir` is the local Host settings directory selected by the caller.
 pub fn inspectSavedConnections(init: std.process.Init, dir: []const u8, failure: *start_report.Failure) !SavedConnections {
@@ -614,8 +649,10 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
     };
     switch (change) {
         .add => {
-            if (revision != null) return .{ .settled = .{ .conflict = revision } };
-            if (retired or std.meta.stringToEnum(protocol.Provider, name) != null) return .{ .settled = .reserved };
+            if (addRefusal(revision != null, retired, name)) |refusal| return .{ .settled = switch (refusal) {
+                .conflict => .{ .conflict = revision },
+                .reserved => .reserved,
+            } };
         },
         .remove, .edit => {
             const expected = if (change == .remove) change.remove else change.edit.expected;
@@ -686,7 +723,7 @@ pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator
         .settled => |settled| switch (settled) {
             .unchanged => "",
             .conflict => return error.ConnectionSuperseded,
-            .reserved => return invalid(failure, "connections", "that route ID is reserved"),
+            .reserved => return invalid(failure, "connections", "that connection name is reserved"),
             else => unreachable,
         },
         .write => |write| written: {

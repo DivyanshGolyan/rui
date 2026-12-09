@@ -635,8 +635,8 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
                 .remove => "Removal saved. Chats stay readable.",
             },
             .unchanged => "No changes to save.",
-            .conflict => if (kind == .add) "That route ID is already in use." else "Connection changed. Reopen it to edit.",
-            .reserved => "That route ID is reserved.",
+            .conflict => if (kind == .add) "That name is taken. Change the name and save again." else "Connection changed. Reopen it to edit.",
+            .reserved => "That name is taken. Change the name and save again.",
             .failed => "Could not save. Exit Rui for private key cleanup instructions.",
             .unconfirmed => "Save could not be confirmed. Review settings.",
         },
@@ -661,12 +661,19 @@ fn openConnectionEditor(self: *Self, screen: @import("connection_form.zig").Scre
         .context = self,
         .submit = submitConnection,
         .cancel = cancelConnection,
+        .free = freeConnectionName,
         .check = if (edit.check != null) .{ .submit = submitConnectionCheck, .cancel = cancelConnectionCheck } else null,
     }, .{ .style = keys_panel.panel(caps).style, .unicode = caps.unicode }) catch {
         self.connection_notice = "Could not open the connection editor.";
         return;
     };
     self.connection_notice = null;
+}
+
+fn freeConnectionName(raw: *anyopaque, name: connection.Name) bool {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const saved = if (self.fetched.saved) |*snapshot| snapshot else return true;
+    return saved.admitsNew(name);
 }
 
 fn closeConnectionEditor(self: *Self) void {
