@@ -2496,6 +2496,7 @@ while True:
             def wait(self):
                 return 0
 
+        scenario = self.helper["validate_scenario"](scenario)
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / "out"
             args = types.SimpleNamespace(sha="a" * 40, scenario=None, sizes=None, no_png=True, record=False,
@@ -2507,6 +2508,35 @@ while True:
             self.assertEqual([r["name"] for r in records], ["one", "up-a", "two", "up-b", "three"])
             self.assertEqual((out / "two@100x30.txt").read_text(), "two")
             self.assertFalse(list(out.glob(".shard-*")))
+
+        class Crashed:
+            def __init__(self, argv, **_kwargs):
+                Path(argv[argv.index("--out") + 1]).mkdir(parents=True)
+
+            def wait(self):
+                return 2
+
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "out"
+            args.out = str(out)
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                self.helper["frames_in_parallel"](args, scenario, {"one", "two"}, 2, Crashed)
+            records = json.loads((out / "frames.json").read_text())
+            self.assertEqual([(r["name"], r["ok"]) for r in records], [("one", False), ("two", False)])
+            self.assertIn("exited 2 without output", records[0]["reason"])
+            self.assertFalse(list(out.glob(".shard-*")))
+
+    def test_a_recipe_from_before_needs_runs_each_state_after_every_earlier_ordinary_state(self):
+        legacy = {"sizes": ["100x30"], "states": [
+            {"name": "first", "open": "Fix it", "cast": [
+                {"label": "Fix it", "workspace": "code/rui", "mode": "bypass", "messages": ["hello"]}], "steps": []},
+            {"name": "upgrade", "upgrade": "current", "open": "overview", "steps": []},
+            {"name": "later", "open": "Fix it", "steps": [{"wait": "Fix it"}]},
+        ]}
+        data = self.helper["validate_scenario"](self.helper["ordered_needs"](legacy))
+        self.assertEqual([state["needs"] for state in data["states"]], [[], ["first"], ["first"]])
+        current = {**legacy, "states": [*legacy["states"][:2], {**legacy["states"][2], "needs": ["first"]}]}
+        self.assertIs(self.helper["ordered_needs"](current), current)
 
     def test_needs_name_earlier_states(self):
         for needs in (["later"], ["missing"], ["self"], "earlier"):

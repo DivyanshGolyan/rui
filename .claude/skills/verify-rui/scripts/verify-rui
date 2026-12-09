@@ -4045,10 +4045,16 @@ def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
         children.append((shard, spawn(argv, stdout=subprocess.DEVNULL)))
     failed = False
     records = []
-    for shard, child in children:
-        failed = child.wait() != 0 or failed
+    for (shard, child), group in zip(children, (group for group in groups if group)):
+        code = child.wait()
+        failed = code != 0 or failed
         if not (shard / "frames.json").exists():
             failed = True
+            records += [{"name": name, "size": size_name(size), "files": {}, "status": "failed", "ok": False,
+                         "reason": f"capture process exited {code} without output", "sha": args.sha,
+                         "note": scenario_state(scenario, name).get("note", "")}
+                        for name in group for size in scenario_state(scenario, name)["sizes"]]
+            shutil.rmtree(shard, ignore_errors=True)
             continue
         for record in json.loads((shard / "frames.json").read_text()):
             for name in record["files"].values():
@@ -4100,6 +4106,8 @@ def run_frames(args):
             die("frames requires node and Playwright with Chromium; use --no-png")
     by_name = {state["name"]: state for state in scenario["states"]}
     jobs = min(getattr(args, "jobs", None) or 1, len(selected))
+    if getattr(args, "comparison_side", None) or getattr(args, "shots_fixture", False) or getattr(args, "timing", False):
+        jobs = 1  # child processes carry only the command-line options
     if jobs > 1:
         return frames_in_parallel(args, scenario, selected, jobs)
     out = (pathlib.Path(args.out) if args.out else
@@ -4225,7 +4233,18 @@ def render_paired_frames(out, pairs):
 def revision_scenario(sha, sizes):
     raw = subprocess.check_output(["git", "-C", str(HERE.parents[4]), "show",
                                    f"{sha}:.claude/skills/verify-rui/scripts/frames.json"], text=True)
-    return validate_scenario(json.loads(raw), sizes)
+    return validate_scenario(ordered_needs(json.loads(raw)), sizes)
+
+
+def ordered_needs(data):
+    """A recipe from before `needs` relied on scenario order, so each of its states needs every earlier ordinary
+    state, as the shared run drove them."""
+    states = data.get("states") if isinstance(data, dict) else None
+    if isinstance(states, list) and all(isinstance(state, dict) and "needs" not in state for state in states):
+        data = {**data, "states": [{**state, "needs": [earlier.get("name") for earlier in states[:index]
+                                                       if not earlier.get("upgrade")]}
+                                   for index, state in enumerate(states)]}
+    return data
 
 
 def cmd_frames(args):
@@ -4266,7 +4285,8 @@ def cmd_frames(args):
         out.mkdir(parents=True, exist_ok=True)
         failed = False
         for side, sha in (("before", base), ("after", head)):
-            child = argparse.Namespace(**{**vars(args), "sha": sha, "out": str(out / side), "before": None})
+            # One side runs in this process: parallel children would not carry the comparison side.
+            child = argparse.Namespace(**{**vars(args), "sha": sha, "out": str(out / side), "before": None, "jobs": 1})
             child.comparison_side = side
             child.scenario = str(before_path if side == "before" else after_path)
             if side == "before":
