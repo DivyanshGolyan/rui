@@ -83,15 +83,16 @@ pub fn Lines(comptime Sink: type) type {
                     if (c == '"') {
                         self.state = .string;
                     } else {
-                        self.state = .raw;
                         self.depth = 0;
-                        try self.rawByte(c);
+                        self.state = (try self.rawByte(c)) orelse .raw;
                     }
                 },
                 .string => if (try self.stringByte(c)) {
                     self.state = .after;
                 },
-                .raw => try self.rawByte(c),
+                .raw => if (try self.rawByte(c)) |next| {
+                    self.state = next;
+                },
                 .after => if (!space(c)) switch (c) {
                     ',' => self.state = .members,
                     '}' => self.state = .done,
@@ -101,36 +102,31 @@ pub fn Lines(comptime Sink: type) type {
             }
         }
 
-        /// One byte of a raw value; at depth 0 a `,` or `}` ends it and acts as it would after a value.
-        fn rawByte(self: *Self, c: u8) !void {
+        /// One byte of a raw value; at depth 0 a `,` or `}` ends it, and so does a space: the state that follows then.
+        fn rawByte(self: *Self, c: u8) !?State {
             if (self.raw_string) {
                 if (self.raw_escape) {
                     self.raw_escape = false;
                 } else if (c == '\\') {
                     self.raw_escape = true;
                 } else if (c == '"') self.raw_string = false;
-                return self.rawOut(c);
+                try self.rawOut(c);
+                return null;
             }
             switch (c) {
                 '"' => self.raw_string = true,
                 '{', '[' => self.depth += 1,
                 '}', ']' => if (self.depth == 0) {
                     if (c == ']') return Error.NotObject;
-                    self.state = .done;
-                    return;
+                    return .done;
                 } else {
                     self.depth -= 1;
                 },
-                ',' => if (self.depth == 0) {
-                    self.state = .members;
-                    return;
-                },
-                else => if (self.depth == 0 and space(c)) {
-                    self.state = .after;
-                    return;
-                },
+                ',' => if (self.depth == 0) return .members,
+                else => if (self.depth == 0 and space(c)) return .after,
             }
             try self.rawOut(c);
+            return null;
         }
 
         fn rawOut(self: *Self, c: u8) !void {

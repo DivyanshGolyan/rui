@@ -928,7 +928,7 @@ pub const Window = struct {
 
     /// The feed item the keys move to from `from`: a drawn entry, where a closed run's header stands for its whole run.
     /// Null when no item lies that way; an item no longer held counts as none, so the step starts at the newest.
-    pub fn item(self: *const Window, from: ?Key, step: ItemStep) ?Key {
+    fn item(self: *const Window, from: ?Key, step: ItemStep) ?Key {
         const start: ?usize = if (step == .newest) null else if (from) |key| self.indexOf(key) else null;
         var index: usize = start orelse self.count;
         if (start == null or step == .previous) {

@@ -3628,7 +3628,7 @@ fn feedKey(self: *Self, key: session_keys.FeedKey) void {
         .toggle, .open, .close => {
             const at = current orelse return;
             if (at.part) |side| if (window.partLine(at.key, side) != null) {
-                const open = window.partsOf(at.key).of(side);
+                const open = feed_window.Tools.partsIn(window.openTools().parts, at.key).of(side);
                 if ((key == .open and open) or (key == .close and !open)) return;
                 return self.togglePart(at.key, side);
             };
