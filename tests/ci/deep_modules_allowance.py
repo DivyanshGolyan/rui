@@ -9,6 +9,7 @@ from caller_errors import git
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = "tests/ci/deep_modules.allow"
 DIAGNOSTIC = "tests/ci/deep_modules/Diagnostic.zig"
+RULES = "tests/ci/deep_modules"
 CIRCLES = ("tangle", "module-cycle")
 
 
@@ -43,13 +44,22 @@ def lint_names(source):
     return {quoted or bare for quoted, bare in re.findall(r'^\s*(?:@"([^"]+)"|([A-Za-z_]\w*)),\s*$', match.group(1), re.M)}
 
 
-def growth(trusted, current, known=None):
+def reported(source):
+    """The lints a deep-modules source file reports, read from its `.lint = .name` lines."""
+    return {quoted or bare for quoted, bare in re.findall(r'\.lint = \.(?:@"([^"]+)"|([A-Za-z_]\w*))', source)}
+
+
+def growth(trusted, current, known=None, rewritten=frozenset()):
+    """Each lint whose allowance grew past trusted main. A lint the merge base lacks, or whose rule this
+    change rewrites, may take any count: its findings moved because the rule moved, not the code."""
     if trusted is None:
         return []
     before, after = sizes(trusted), sizes(current)
     failures = []
     for lint, (count, members) in sorted(after.items()):
         if known is not None and lint not in known:
+            continue
+        if lint in rewritten:
             continue
         base_count, base_members = before.get(lint, (0, 0))
         grew = []
@@ -76,11 +86,24 @@ def known_lints(root, base):
     return lint_names(git(root, "show", f"{base}:{DIAGNOSTIC}"))
 
 
+def rewritten_rules(root, base):
+    """The lints whose rule this change rewrites: those that a deep-modules source file changed since the
+    merge base reports. Test files rewrite no rule."""
+    lints = set()
+    for name in git(root, "diff", "--name-only", base, "--", RULES).splitlines():
+        path = root / name
+        if path.suffix != ".zig" or path.stem.endswith("Test") or not path.is_file():
+            continue
+        lints |= reported(path.read_text())
+    return lints
+
+
 def check(root=ROOT, base=None):
     if base is None:
         base = git(root, "merge-base", "HEAD", "origin/main")
     trusted = trusted_text(root, base)
-    return base, trusted, growth(trusted, (root / ALLOWANCE).read_text(), known_lints(root, base))
+    current = (root / ALLOWANCE).read_text()
+    return base, trusted, growth(trusted, current, known_lints(root, base), rewritten_rules(root, base))
 
 
 def main():

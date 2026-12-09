@@ -116,6 +116,20 @@ class NewLintTest(unittest.TestCase):
         self.assertEqual(len(failures), 1)
 
 
+class RewrittenRuleTest(unittest.TestCase):
+    def test_reported_reads_the_lints_a_source_file_reports(self):
+        source = 'return .{ .lint = .@"shell-decision", .key = k };\nconst d = .{ .lint = .tangle };\n'
+        self.assertEqual(allowance.reported(source), {"shell-decision", "tangle"})
+        self.assertEqual(allowance.reported("const x = 1;\n"), set())
+
+    def test_a_lint_whose_rule_changed_may_grow_and_others_may_not(self):
+        known = allowance.lint_names(DIAGNOSTIC)
+        current = "field-leak T.x\nfield-leak T.y\ntangle a,b,c\n"
+        failures = allowance.growth("field-leak T.x\ntangle a,b\n", current, known, {"field-leak"})
+        self.assertEqual(len(failures), 1)
+        self.assertTrue(failures[0].startswith("tangle"))
+
+
 class CheckTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -158,6 +172,25 @@ class CheckTest(unittest.TestCase):
         self.commit("field-leak T.x\nhand-set-flag T.a\nhand-set-flag T.b\n")
         self.assertEqual(allowance.check(self.root)[2], [])
         self.commit("field-leak T.x\nfield-leak T.y\nhand-set-flag T.a\n")
+        self.assertEqual(len(allowance.check(self.root)[2]), 1)
+
+    def test_check_lets_a_change_to_a_lint_rule_grow_that_lint_only(self):
+        rules = self.root / allowance.RULES
+        rules.mkdir(parents=True, exist_ok=True)
+        (rules / "FieldLeak.zig").write_text('const d = .{ .lint = .@"field-leak" };\n')
+        (rules / "FieldLeakTest.zig").write_text('const d = .{ .lint = .tangle };\n')
+        run_git(self.root, "add", "-A")
+        self.commit("field-leak T.x\ntangle a,b\n")
+        self.base()
+        (rules / "FieldLeakTest.zig").write_text('const d = .{ .lint = .tangle };\n// more\n')
+        run_git(self.root, "add", "-A")
+        self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b\n")
+        self.assertEqual(len(allowance.check(self.root)[2]), 1)
+        (rules / "FieldLeak.zig").write_text('const d = .{ .lint = .@"field-leak" };\n// stricter\n')
+        run_git(self.root, "add", "-A")
+        self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b\n")
+        self.assertEqual(allowance.check(self.root)[2], [])
+        self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b,c\n")
         self.assertEqual(len(allowance.check(self.root)[2]), 1)
 
     def test_check_bootstraps_when_the_file_is_absent_at_the_merge_base(self):
