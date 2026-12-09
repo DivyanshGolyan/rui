@@ -65,6 +65,17 @@ pub const Candidate = enum {
             },
         };
     }
+
+    /// What settlement does with an output: keeps it, refuses it as contradictory, or asks again. A Host summary
+    /// that calls a tool is asked again: an Open Responses request can only ask in words not to call one.
+    pub const Verdict = enum { accepted, contradictory, ask_again };
+
+    pub fn judge(candidate: Candidate, shape: OutputShape) Verdict {
+        if (accepts(candidate, shape)) return .accepted;
+        const acted = shape.calls != 0 or shape.web_searches != 0;
+        const compacted = shape.compactions != 0 or shape.empty_compactions != 0;
+        return if (candidate == .host_summary and acted and !compacted) .ask_again else .contradictory;
+    }
 };
 
 /// The counts settlement reads from a candidate output's items and parts.
@@ -77,17 +88,6 @@ pub const OutputShape = struct {
     message_text_bytes: u64 = 0,
     refusals: u64 = 0,
 };
-
-/// What settlement does with a candidate output: keeps it, refuses it as contradictory, or asks again. A Host summary
-/// that calls a tool is asked again: an Open Responses request can only ask in words not to call one.
-pub const Verdict = enum { accepted, contradictory, ask_again };
-
-pub fn judge(candidate: Candidate, shape: OutputShape) Verdict {
-    if (accepts(candidate, shape)) return .accepted;
-    const acted = shape.calls != 0 or shape.web_searches != 0;
-    const compacted = shape.compactions != 0 or shape.empty_compactions != 0;
-    return if (candidate == .host_summary and acted and !compacted) .ask_again else .contradictory;
-}
 
 /// Whether `shape` is an acceptable output for `candidate`. A provider compaction is exactly one non-empty compaction
 /// item and no Actions; a Host summary is exactly one message with text, no refusal, and nothing else that acts or
@@ -314,11 +314,11 @@ test "each candidate accepts exactly its own output shape, and a Host summary th
     const summary: OutputShape = .{ .messages = 1, .message_text_bytes = 5 };
     const anchor: OutputShape = .{ .compactions = 1, .messages = 1, .message_text_bytes = 5 };
     const answer_with_call: OutputShape = .{ .calls = 1, .messages = 1, .message_text_bytes = 5 };
-    const a: Verdict = .accepted;
-    const c: Verdict = .contradictory;
-    const again: Verdict = .ask_again;
+    const a: Candidate.Verdict = .accepted;
+    const c: Candidate.Verdict = .contradictory;
+    const again: Candidate.Verdict = .ask_again;
     // Columns follow Candidate: assistant_response, provider_compaction, host_summary.
-    const cases = [_]struct { shape: OutputShape, verdicts: [3]Verdict }{
+    const cases = [_]struct { shape: OutputShape, verdicts: [3]Candidate.Verdict }{
         .{ .shape = summary, .verdicts = .{ a, c, a } },
         .{ .shape = anchor, .verdicts = .{ c, a, c } },
         .{ .shape = answer_with_call, .verdicts = .{ a, c, again } },
@@ -336,7 +336,7 @@ test "each candidate accepts exactly its own output shape, and a Host summary th
         .{ .shape = .{ .empty_compactions = 1, .calls = 1 }, .verdicts = .{ c, c, c } },
     };
     for (cases) |case| for (std.enums.values(Candidate), case.verdicts) |candidate, expected| {
-        try std.testing.expectEqual(expected, judge(candidate, case.shape));
+        try std.testing.expectEqual(expected, candidate.judge(case.shape));
     };
 }
 
