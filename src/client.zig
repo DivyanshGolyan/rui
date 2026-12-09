@@ -788,19 +788,60 @@ pub fn stopHost(io: std.Io, input: HostStopInput, reply_buffer: *ReplyBuffer) !H
         .unavailable
     else
         err;
-    if (result.status == 200 and std.mem.eql(u8, result.body, protocol.host_stop_ack)) return .acknowledged;
-    if (result.status == 200) if (drainUntil(result.body)) |until| return .{ .draining = until };
-    if (result.status == 409) {
-        const Failure = struct { version: []const u8, type: []const u8, code: []const u8 };
-        var parse_storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
-        var arena = std.heap.FixedBufferAllocator.init(&parse_storage);
-        const failure = std.json.parseFromSliceLeaky(Failure, arena.allocator(), result.body, .{ .ignore_unknown_fields = false }) catch return error.InvalidHostStopResponse;
-        if (std.mem.eql(u8, failure.version, protocol.wire_version) and
-            std.mem.eql(u8, failure.type, "invocation_error") and
-            std.mem.eql(u8, failure.code, "host_instance_changed")) return .instance_changed;
+    return stopReply(result.status, result.body);
+}
+
+/// What a Host's answer to a stop or drain request means; anything not named here is a protocol fault.
+fn stopReply(status: u16, body: []const u8) error{InvalidHostStopResponse}!HostStopResult {
+    switch (status) {
+        200 => {
+            if (std.mem.eql(u8, body, protocol.host_stop_ack)) return .acknowledged;
+            if (drainUntil(body)) |until| return .{ .draining = until };
+        },
+        409 => {
+            const Failure = struct { version: []const u8, type: []const u8, code: []const u8 };
+            var parse_storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
+            var arena = std.heap.FixedBufferAllocator.init(&parse_storage);
+            const failure = std.json.parseFromSliceLeaky(Failure, arena.allocator(), body, .{ .ignore_unknown_fields = false }) catch return error.InvalidHostStopResponse;
+            if (std.mem.eql(u8, failure.version, protocol.wire_version) and
+                std.mem.eql(u8, failure.type, "invocation_error") and
+                std.mem.eql(u8, failure.code, "host_instance_changed")) return .instance_changed;
+        },
+        503 => return .unavailable,
+        else => {},
     }
-    if (result.status == 503) return .unavailable;
     return error.InvalidHostStopResponse;
+}
+
+test "a stop reply is an acknowledgement, a drain deadline, a changed instance, unavailable, or a fault" {
+    var drain_buffer: [256]u8 = undefined;
+    const drain = try std.fmt.bufPrint(&drain_buffer, "{s}{d}{s}", .{ protocol.host_drain_reply[0], 42, protocol.host_drain_reply[2] });
+    const changed = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\"}";
+    const other_code = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"busy\"}";
+    const other_type = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_error\",\"code\":\"host_instance_changed\"}";
+    const old_wire = "{\"version\":\"0\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\"}";
+    const extra_field = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\",\"x\":1}";
+    const Want = error{InvalidHostStopResponse}!HostStopResult;
+    const Row = struct { status: u16, body: []const u8, want: Want };
+    for ([_]Row{
+        .{ .status = 200, .body = protocol.host_stop_ack, .want = .acknowledged },
+        .{ .status = 200, .body = drain, .want = .{ .draining = 42 } },
+        .{ .status = 200, .body = "ok", .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = changed, .want = .instance_changed },
+        .{ .status = 409, .body = other_code, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = other_type, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = old_wire, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = extra_field, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = "not json", .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = protocol.host_stop_ack, .want = error.InvalidHostStopResponse },
+        .{ .status = 503, .body = "", .want = .unavailable },
+        .{ .status = 503, .body = protocol.host_stop_ack, .want = .unavailable },
+        .{ .status = 500, .body = protocol.host_stop_ack, .want = error.InvalidHostStopResponse },
+        .{ .status = 404, .body = "", .want = error.InvalidHostStopResponse },
+    }) |row| {
+        const got = stopReply(row.status, row.body);
+        if (row.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
+    }
 }
 
 fn drainUntil(body: []const u8) ?u64 {
@@ -1815,24 +1856,83 @@ test "SQLite Host lock evidence preserves free held and failed probes" {
 fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
     var body: protocol.RequestBuffer = .{};
     const unknown = paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice());
-    body.appendShape(protocol.host_info_request, .{if (unknown) "" else paths.store_identity.slice()}) catch unreachable;
+    const store: ?[]const u8 = if (unknown) null else paths.store_identity.slice();
+    body.appendShape(protocol.host_info_request, .{store orelse ""}) catch unreachable;
     var reply_buffer: ReplyBuffer = .{};
     const until = hostObservationDeadline(io, deadline);
-    const reply = sendSource(.{ .io = io }, paths, "/v1/host-info", .{}, body.len, null, body.slice(), null, null, &reply_buffer, until).get() catch |err| return switch (err) {
+    const reply = sendSource(.{ .io = io }, paths, "/v1/host-info", .{}, body.len, null, body.slice(), null, null, &reply_buffer, until).get() catch |err| return hostInfoFailure(err);
+    return hostInfoStatus(reply.status, reply.body, store);
+}
+
+/// The Host status a failed host-info exchange stands for.
+fn hostInfoFailure(err: anyerror) protocol_reply.HostStatus {
+    return switch (err) {
         error.AccessDenied, error.PermissionDenied => .access_failure,
         error.WrongWireVersion, error.InvalidResponse, error.ResponseHeaderTooLarge, error.ResponseTooLarge, error.InvalidCharacter, error.Overflow => .incompatible,
         else => .owned_unavailable,
     };
-    if (reply.status == 503) return if (protocol_reply.validHostUnavailable(reply.body)) .owned_unavailable else .incompatible;
-    if (reply.status != 200) return .incompatible;
-    if (paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice())) {
+}
+
+/// The Host status a host-info reply stands for. `store` is the Store the client asked about; null asks the
+/// Host to name its own (a MySQL Store the client has not identified yet), and then the reply must carry a valid one.
+fn hostInfoStatus(status: u16, body: []const u8, store: ?[]const u8) protocol_reply.HostStatus {
+    if (status == 503) return if (protocol_reply.validHostUnavailable(body)) .owned_unavailable else .incompatible;
+    if (status != 200) return .incompatible;
+    const expected = store orelse learned: {
         var memory: [protocol.max_host_info_response_bytes * 2]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&memory);
-        const hint = std.json.parseFromSliceLeaky(struct { store: []const u8 }, fixed.allocator(), reply.body, .{ .ignore_unknown_fields = true }) catch return .incompatible;
+        const hint = std.json.parseFromSliceLeaky(struct { store: []const u8 }, fixed.allocator(), body, .{ .ignore_unknown_fields = true }) catch return .incompatible;
         if (!@import("store_id.zig").valid(hint.store)) return .incompatible;
-        return protocol_reply.parseHostInfo(reply.body, hint.store) catch .incompatible;
-    }
-    return protocol_reply.parseHostInfo(reply.body, paths.store_identity.slice()) catch .incompatible;
+        break :learned hint.store;
+    };
+    return protocol_reply.parseHostInfo(body, expected) catch .incompatible;
+}
+
+test "a failed host-info exchange reads as an access failure, an incompatible Host, or an owned but unavailable one" {
+    const Row = struct { err: anyerror, want: std.meta.Tag(protocol_reply.HostStatus) };
+    for ([_]Row{
+        .{ .err = error.AccessDenied, .want = .access_failure },
+        .{ .err = error.PermissionDenied, .want = .access_failure },
+        .{ .err = error.WrongWireVersion, .want = .incompatible },
+        .{ .err = error.InvalidResponse, .want = .incompatible },
+        .{ .err = error.ResponseHeaderTooLarge, .want = .incompatible },
+        .{ .err = error.ResponseTooLarge, .want = .incompatible },
+        .{ .err = error.InvalidCharacter, .want = .incompatible },
+        .{ .err = error.Overflow, .want = .incompatible },
+        .{ .err = error.ConnectionRefused, .want = .owned_unavailable },
+        .{ .err = error.FileNotFound, .want = .owned_unavailable },
+        .{ .err = error.Timeout, .want = .owned_unavailable },
+    }) |row| try std.testing.expectEqual(row.want, std.meta.activeTag(hostInfoFailure(row.err)));
+}
+
+test "a host-info reply is ready only on 200 for the Store asked about, or for a valid Store the Host names" {
+    const host_reply = @import("host_reply.zig");
+    const named = "0123456789abcdef0123456789abcdef";
+    const other = "fedcba9876543210fedcba9876543210";
+    var info: host_reply.HostInfo = .{ .store = named, .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };
+    var ready: protocol.ResponseBuffer = .{};
+    try ready.render(host_reply.renderHostInfo, .{info});
+    info.store = "not-a-store-id";
+    var unnamed: protocol.ResponseBuffer = .{};
+    try unnamed.render(host_reply.renderHostInfo, .{info});
+    const fenced = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}";
+    const Row = struct { status: u16, body: []const u8, store: ?[]const u8, want: std.meta.Tag(protocol_reply.HostStatus) };
+    for ([_]Row{
+        .{ .status = 200, .body = ready.slice(), .store = named, .want = .ready },
+        .{ .status = 200, .body = ready.slice(), .store = null, .want = .ready },
+        .{ .status = 200, .body = ready.slice(), .store = other, .want = .incompatible },
+        .{ .status = 200, .body = unnamed.slice(), .store = null, .want = .incompatible },
+        .{ .status = 200, .body = "not json", .store = null, .want = .incompatible },
+        .{ .status = 200, .body = "{}", .store = null, .want = .incompatible },
+        .{ .status = 200, .body = "not json", .store = named, .want = .incompatible },
+        .{ .status = 503, .body = fenced, .store = named, .want = .owned_unavailable },
+        .{ .status = 503, .body = fenced, .store = null, .want = .owned_unavailable },
+        .{ .status = 503, .body = "", .store = named, .want = .incompatible },
+        .{ .status = 503, .body = ready.slice(), .store = named, .want = .incompatible },
+        .{ .status = 500, .body = ready.slice(), .store = named, .want = .incompatible },
+        .{ .status = 404, .body = "", .store = null, .want = .incompatible },
+    }) |row| try std.testing.expectEqual(row.want, std.meta.activeTag(hostInfoStatus(row.status, row.body, row.store)));
+    try std.testing.expectEqualStrings(named, hostInfoStatus(200, ready.slice(), null).ready.store.slice());
 }
 
 pub fn resolveMysqlIdentity(io: std.Io, paths: *platform.Paths) !void {
@@ -3412,6 +3512,45 @@ fn sendSource(
     return .{ .done = reply };
 }
 
+const RequestHeadFields = struct {
+    route: []const u8,
+    length: u64,
+    environment_bytes: ?u64,
+    instance: ?*const protocol.InstanceId,
+    drop_reply: ?[]const u8,
+};
+
+/// A POST's HTTP head: the body is the environment block, when there is one, then `length` bytes.
+fn requestHead(buffer: []u8, fields: RequestHeadFields) error{NoSpaceLeft}![]const u8 {
+    var out = std.Io.Writer.fixed(buffer);
+    const environment_bytes = fields.environment_bytes orelse 0;
+    out.print("POST {s} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{ fields.route, environment_bytes + fields.length }) catch return error.NoSpaceLeft;
+    if (fields.environment_bytes) |bytes| out.print("X-Rui-Environment-Bytes: {d}\r\n", .{bytes}) catch return error.NoSpaceLeft;
+    if (fields.instance) |id| out.print("X-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)}) catch return error.NoSpaceLeft;
+    if (fields.drop_reply) |drop| out.print("X-Rui-Test-Drop-Reply: {s}\r\n", .{drop}) catch return error.NoSpaceLeft;
+    out.writeAll("\r\n") catch return error.NoSpaceLeft;
+    return out.buffered();
+}
+
+test "a request head carries the environment, Host instance and test drop headers only when given" {
+    const prefix = "POST /r HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: ";
+    const wire = "\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n";
+    const id: protocol.InstanceId = @splat(0xab);
+    const hex = "abababababababababababababababab";
+    const Row = struct { fields: RequestHeadFields, want: []const u8 };
+    var buffer: [512]u8 = undefined;
+    for ([_]Row{
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = null }, .want = prefix ++ "7" ++ wire ++ "\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = 3, .instance = null, .drop_reply = null }, .want = prefix ++ "10" ++ wire ++ "X-Rui-Environment-Bytes: 3\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 0, .environment_bytes = 0, .instance = null, .drop_reply = null }, .want = prefix ++ "0" ++ wire ++ "X-Rui-Environment-Bytes: 0\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = &id, .drop_reply = null }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Host-Instance: " ++ hex ++ "\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = "after" }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Test-Drop-Reply: after\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = 3, .instance = &id, .drop_reply = "after" }, .want = prefix ++ "10" ++ wire ++ "X-Rui-Environment-Bytes: 3\r\nX-Rui-Host-Instance: " ++ hex ++ "\r\nX-Rui-Test-Drop-Reply: after\r\n\r\n" },
+    }) |row| try std.testing.expectEqualStrings(row.want, try requestHead(&buffer, row.fields));
+    var small: [16]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, requestHead(&small, .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = null }));
+}
+
 fn uploadRequest(
     requests: Requests,
     fd: std.posix.fd_t,
@@ -3425,20 +3564,15 @@ fn uploadRequest(
     until: ?i128,
 ) !void {
     var header_buffer: [512]u8 = undefined;
-    const environment_bytes = if (environment) |value| value.bytes() else 0;
-    var used = (try std.fmt.bufPrint(&header_buffer, "POST {s} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{ route, environment_bytes + length })).len;
-    if (environment != null) {
-        used += (try std.fmt.bufPrint(header_buffer[used..], "X-Rui-Environment-Bytes: {d}\r\n", .{environment_bytes})).len;
-    }
-    if (instance) |id| {
-        used += (try std.fmt.bufPrint(header_buffer[used..], "X-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)})).len;
-    }
-    if (requests.drop_reply) |drop| {
-        std.debug.assert(std.meta.eql(timing, ResponseTiming.mutation));
-        used += (try std.fmt.bufPrint(header_buffer[used..], "X-Rui-Test-Drop-Reply: {s}\r\n", .{drop})).len;
-    }
-    used += (try std.fmt.bufPrint(header_buffer[used..], "\r\n", .{})).len;
-    try writeAllRequest(requests, fd, header_buffer[0..used], until);
+    if (requests.drop_reply != null) std.debug.assert(std.meta.eql(timing, ResponseTiming.mutation));
+    const head = try requestHead(&header_buffer, .{
+        .route = route,
+        .length = length,
+        .environment_bytes = if (environment) |value| value.bytes() else null,
+        .instance = instance,
+        .drop_reply = requests.drop_reply,
+    });
+    try writeAllRequest(requests, fd, head, until);
     var buffer: [protocol.content_window_bytes]u8 = undefined;
     if (environment) |value| try value.upload(requests, fd, &buffer, until);
     const source = file orelse return writeAllRequest(requests, fd, bytes.?, until);

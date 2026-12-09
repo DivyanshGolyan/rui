@@ -35,6 +35,17 @@ pub fn summary(writer: *Writer, errors: usize, allowed: usize, stale: usize) Wri
     try writer.print(" ({d} allowed, {d} stale)\n", .{ allowed, stale });
 }
 
+/// How far the shell-decision findings sit past the limit, summed: the number the paydown drives to zero.
+pub fn excess(writer: *Writer, diagnostics: []const dg.Diagnostic) Writer.Error!void {
+    var functions: usize = 0;
+    var past: usize = 0;
+    for (diagnostics) |d| if (d.lint == .@"shell-decision") {
+        functions += 1;
+        past += (d.measure orelse 0) -| @import("ShellDecision.zig").most_decisions;
+    };
+    if (functions != 0) try writer.print("deep-modules: shell-decision: {d} decisions past the limit in {d} functions\n", .{ past, functions });
+}
+
 fn line(writer: *Writer, comptime fmt: []const u8, args: anytype) Writer.Error!void {
     try writer.writeAll("    ");
     try writer.print(fmt ++ "\n", args);

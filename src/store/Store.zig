@@ -590,6 +590,8 @@ pub const Store = struct {
     /// The execution loop calls this before waiting. One sync covers the commits of the turn;
     /// the loop does not wait for it, and lines hear the commits once it lands.
     pub fn requestSyncForLines(self: *Store) error{StoreFenced}!void {
+        // Lines of a lost group are synced after the loop's next pass redoes them.
+        if (self.redoPending()) return;
         const subscriber = self.commitSubscriber().load(.acquire) orelse return;
         const has_lines = subscriber.has_lines orelse return;
         if (!has_lines(subscriber.context) or self.settledGeneration() == self.commitGeneration()) return;
