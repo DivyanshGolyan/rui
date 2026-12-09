@@ -1179,7 +1179,7 @@ fn serveOpened(
     defer if (intake_wake_owned) for (intake_wake) |fd| {
         _ = std.c.close(fd);
     };
-    var lifecycle: server_host.Lifecycle = .init(io, lease, settings.execution.paused.value, intake_wake[1]);
+    var lifecycle: server_host.Lifecycle = .init(io, lease, settings.execution.paused.value, intake_wake[1], storage.redoFlag());
     var probes: server_host.Probes = .init(io, hooks);
     var execution_state: execution_owner.Execution = undefined;
     var scratch_used: std.atomic.Value(u64) = .init(0);

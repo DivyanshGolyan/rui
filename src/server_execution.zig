@@ -1159,6 +1159,9 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .fenced = false,
         };
         run.shared.lifecycle.resetDispatchWake();
+        // With one Session's work or none in custody, nothing else would share a group, so each
+        // Access commits with its writes and a launch need not wait for the group to close.
+        run.shared.store.passAlone(run.slots.occupied <= 1);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
@@ -1380,6 +1383,49 @@ const NativeTurn = struct {
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
         return callAdvanceRetainedCleanup(self.run, observed, retry_at);
+    }
+
+    /// A connection lost since the last pass took writes this loop built on.
+    pub fn redoPending(self: *const NativeTurn) bool {
+        return self.run.shared.store.redoPending();
+    }
+
+    /// Drops everything the loop holds that has not launched, because it may rest on writes a lost
+    /// connection took with it: parked launches, preparations, and Bash not yet started. What did
+    /// launch stays: its launch was committed first. Then the Store lets the loop in again, and
+    /// dispatch redoes the dropped work from what the Store holds, as a restarted Host would: an
+    /// unsettled model call goes again through retry admission, an Action admitted but not settled
+    /// is recovered as uncertain, and work whose admission was lost is admitted again. False when
+    /// the Store fenced.
+    pub fn redoLostPass(self: *NativeTurn) bool {
+        releaseSlots(self.run, self.workspace, .redo);
+        // The pass's scans and keys were read from rows that may be gone; start them over, as a
+        // new loop does, so uncertain Actions and retries are scanned again.
+        self.workspace.turn_state = .{ .capacity_was_full = self.run.calls.slots.items.len == 0 };
+        self.run.shared.store.finishRedo() catch |err| {
+            self.fenced = true;
+            self.run.shared.lifecycle.fenceDispatch("lost Store connection", err);
+            return false;
+        };
+        return true;
+    }
+
+    /// On MySQL the pass's Accesses share one transaction. It commits here at the latest, with
+    /// the dispatch survey riding its COMMIT, and lands the tickets this pass's launches parked
+    /// on, so they start at the next pass. False when the Store fenced; a lost connection is
+    /// redone at the next pass's start instead.
+    pub fn executionEnding(self: *const NativeTurn) bool {
+        return self.run.shared.lifecycle.executionEnding();
+    }
+
+    pub fn closePass(self: *NativeTurn) bool {
+        self.run.shared.store.closeGroup() catch |err| {
+            if (self.run.shared.store.redoPending()) return true;
+            self.fenced = true;
+            self.run.shared.lifecycle.fenceDispatch("pass group commit", err);
+            return false;
+        };
+        return true;
     }
 
     pub fn dispatchFenced(self: *const NativeTurn) bool {
@@ -2768,7 +2814,8 @@ fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
 
 const ParkedStep = enum { launch, wait, discard };
 
-/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch.
+/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch; one
+/// whose group was lost and redone drops the launch, and the loop redoes its work.
 fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8) ParkedStep {
     const allowed = run.shared.lifecycle.launchAllowed();
     const state = run.shared.store.ticketState(ticket);
@@ -2781,7 +2828,7 @@ fn parkedStep(allowed: bool, state: store_module.TicketState) ParkedStep {
     return switch (state) {
         .durable => .launch,
         .pending => .wait,
-        .lost => .discard,
+        .lost, .redone => .discard,
     };
 }
 
@@ -2790,9 +2837,11 @@ test "a parked launch starts only while launching is allowed and its ticket is d
         .{ true, .durable, .launch },
         .{ true, .pending, .wait },
         .{ true, .lost, .discard },
+        .{ true, .redone, .discard },
         .{ false, .durable, .discard },
         .{ false, .pending, .discard },
         .{ false, .lost, .discard },
+        .{ false, .redone, .discard },
     };
     inline for (cases) |case| try std.testing.expectEqual(@as(ParkedStep, case[2]), parkedStep(case[0], case[1]));
 }
@@ -3890,34 +3939,80 @@ fn advanceRetainedCleanup(
     return made_progress;
 }
 
-fn shutdownExecution(run: *Run, workspace: *Workspace) void {
+/// Why the loop lets go of its slots: the Host is stopping, or a lost Store connection took writes
+/// that work not yet launched rested on (`redoLostPass`), which keeps launched work running.
+const Release = enum { shutdown, redo };
+
+const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_request, finish, drop_failure, drop_transfer, discard_bash, stop_bash };
+
+/// What letting go of one slot does, by its kind; on a redo, a provider transfer is dropped only
+/// while it still waits for its launch to be durable.
+fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release, awaiting_sync: bool) SlotRelease {
+    return switch (kind) {
+        .free, .bash_prepared_cleanup, .named_scratch => .keep,
+        .model_preparing => .cancel_preparation,
+        .model_authenticating => if (why == .redo) .flag_cancelled else .drop_auth_request,
+        .model_refreshing => if (why == .redo) .flag_cancelled else .finish,
+        .model_failure_preparing => .drop_failure,
+        .provider => if (why == .shutdown or awaiting_sync) .drop_transfer else .keep,
+        .bash_preparing => .discard_bash,
+        .bash => if (why == .shutdown) .stop_bash else .keep,
+    };
+}
+
+test "a redo lets go only of work not yet launched, and a shutdown of everything" {
+    try std.testing.expectEqual(SlotRelease.keep, slotRelease(.bash, .redo, false));
+    try std.testing.expectEqual(SlotRelease.stop_bash, slotRelease(.bash, .shutdown, false));
+    try std.testing.expectEqual(SlotRelease.keep, slotRelease(.provider, .redo, false));
+    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .redo, true));
+    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .shutdown, false));
+    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_authenticating, .redo, false));
+    try std.testing.expectEqual(SlotRelease.drop_auth_request, slotRelease(.model_authenticating, .shutdown, false));
+    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_refreshing, .redo, false));
+    try std.testing.expectEqual(SlotRelease.finish, slotRelease(.model_refreshing, .shutdown, false));
+    try std.testing.expectEqual(SlotRelease.discard_bash, slotRelease(.bash_preparing, .redo, false));
+}
+
+fn releaseSlots(run: *Run, workspace: *Workspace, why: Release) void {
     workspace.model_admission.deinit();
     for (run.slots.entries) |*entry| {
         const slot = &entry.slot;
-        switch (slot.*) {
-            .free => {},
-            .model_preparing => {
+        const awaiting_sync = switch (slot.*) {
+            .provider => |*active| active.awaiting_sync != 0,
+            else => false,
+        };
+        switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {
+            .keep => {},
+            .cancel_preparation => {
                 workspace.model_preparation.cancel();
                 finishCustodyNow(run, slot);
             },
-            .model_authenticating => {
+            .flag_cancelled => switch (slot.*) {
+                .model_authenticating => |*active| active.cancelled = true,
+                .model_refreshing => |*active| active.cancelled = true,
+                else => unreachable,
+            },
+            .drop_auth_request => {
                 workspace.model_preparation.request.deinit(run.shared.io, run.scratch_budget.?);
                 finishCustodyNow(run, slot);
             },
-            .model_refreshing => finishCustodyNow(run, slot),
-            .model_failure_preparing => |*active| {
-                active.deinit();
+            .finish => finishCustodyNow(run, slot),
+            .drop_failure => {
+                slot.model_failure_preparing.deinit();
                 finishCustodyNow(run, slot);
             },
-            .bash_preparing => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
-            .bash => |*active| active.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
-            .bash_prepared_cleanup, .named_scratch => {},
-            .provider => |*active| {
-                active.transfer.deinit();
+            .drop_transfer => {
+                slot.provider.transfer.deinit();
                 finishCustodyNow(run, slot);
             },
+            .discard_bash => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+            .stop_bash => slot.bash.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
         }
     }
+}
+
+fn shutdownExecution(run: *Run, workspace: *Workspace) void {
+    releaseSlots(run, workspace, .shutdown);
     if (comptime test_pause.enabled) run.shared.probes.reach(.host_shutdown_signalled, .{});
     var retained_cleanup_at = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     while (run.slots.occupied != 0) {

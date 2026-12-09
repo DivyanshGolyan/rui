@@ -3,27 +3,43 @@
 (* Who may write a MySQL Store, and what a Host may conclude after it      *)
 (* loses its connection around a COMMIT.                                   *)
 (*                                                                         *)
-(* Code it describes (map and sync commit in the verify-mysql-ownership *)
-(* skill under .claude/skills):                                           *)
+(* Code it describes (map and sync commit in the verify-mysql-ownership    *)
+(* skill under .claude/skills):                                            *)
 (*   src/store/engine/mysql_open.zig  open, reclaim                        *)
-(*   src/store/engine/Mysql.zig       appendControls (fence), lost,       *)
+(*   src/store/engine/Mysql.zig       appendControls (fence), lost,        *)
 (*                                    settleLostCommit, recover, reconnect *)
-(*   src/store/Store.zig              recoverRerun, armRerun, fence        *)
+(*   src/store/Store.zig              recoverRerun, armRerun, fence,       *)
+(*                                    groupHolds, closeGroup               *)
+(*   src/store/write_batch.zig        commitsWithWrites, holds             *)
 (*                                                                         *)
-(* One write batch is one message: START TRANSACTION, the fence           *)
+(* One transaction covers one Access or a group of them. A lone armed      *)
+(* Access is one message: START TRANSACTION, the fence                     *)
 (*   UPDATE store SET commit_seq=commit_seq+1                              *)
 (*     WHERE slot=1 AND epoch=<seen> AND commit_seq=<seen>                 *)
-(* with its guard, the batch's writes and COMMIT (`appendCommit`). The     *)
-(* server runs it whole or, when the fence's guard fails, runs nothing     *)
-(* past it. A server session outlives its client's connection until the   *)
-(* server ends it (KILL, wait_timeout, a reset), and it may still run a    *)
-(* message it received; that is the race this model exists for.           *)
+(* with its guard, the Access's writes and COMMIT (`appendCommit`). A      *)
+(* group spreads one transaction over several messages: the first carries  *)
+(* the fence and one Access's writes, each later one another Access's      *)
+(* writes under `SAVEPOINT rui_write`, and the last carries the COMMIT     *)
+(* alone (`closeGroup`). The server runs a message whole or, when the      *)
+(* fence's guard fails, runs nothing past it. The open transaction holds   *)
+(* the `store` row, so no other session's fence and no other Host's epoch  *)
+(* raise commits while a group is open: they wait for it.                  *)
+(*                                                                         *)
+(* A group that outlives the drain that opened it holds Accesses whose     *)
+(* callers have returned, so the queue can no longer replay them: the      *)
+(* Store disarms rerun (`armRerun` with `group_outlived`). A group lost    *)
+(* with nothing saved is given up instead (`rewind`): the Host reconnects, *)
+(* checks the owner row still reads what it last saw, and redoes the       *)
+(* group's work from the Store, so its Accesses are written again. A       *)
+(* server session outlives its client's connection until the server ends   *)
+(* it (KILL, wait_timeout, a reset), and it may still run a message it     *)
+(* received; that is the race this model exists for.                       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-    WorkA,        \* write batches Host "A" runs; it may open first
-    WorkB,        \* write batches Host "B" runs: a restart's new Host,
+    WorkA,        \* Accesses Host "A" writes; it may open first
+    WorkB,        \* Accesses Host "B" writes: a restart's new Host,
                   \* or a second Host pointed at the same database
     MaxSessions,  \* bound on server sessions ever opened
     MaxLosses,    \* bound on lost connections in one behaviour
@@ -36,7 +52,9 @@ CONSTANTS
     \* All FALSE describes the code.
     BreakFenceEpoch,    \* the fence compares commit_seq only
     BreakLockWait,      \* reclaim reads commit_seq without waiting for GET_LOCK
-    BreakSettleEpoch    \* settleLostCommit ignores a changed epoch
+    BreakSettleEpoch,   \* settleLostCommit ignores a changed epoch
+    BreakGroupArm,      \* a group stays armed after it outlives its drain
+    BreakRedoCheck      \* a lost group COMMIT is redone without settling it
 
 None == 0
 Hosts == {"A", "B"}
@@ -45,33 +63,38 @@ Work == [h \in Hosts |-> IF h = "A" THEN WorkA ELSE WorkB]
 VARIABLES
     dbEpoch,    \* store.epoch
     dbSeq,      \* store.commit_seq
-    log,        \* committed batches: <<host, batch, fence epoch, epoch at commit>>
+    log,        \* committed Accesses: <<host, access, fence epoch, epoch at commit>>
     lock,       \* session holding GET_LOCK(database), or None
     sess,       \* [1..MaxSessions -> session]
     nextSid,    \* next unused session id
     owner,      \* [epoch -> Host that opened it]
     pc,         \* each Host's phase
-    mode,       \* "settle" (lost COMMIT) or "recover" (lost before COMMIT)
+    mode,       \* "settle" (lost COMMIT), "recover" (lost before COMMIT, armed)
+                \* or "rewind" (lost before COMMIT, not armed)
     epoch,      \* State.epoch
     seq,        \* State.commit_seq
     conn,       \* the session this Host's connection reaches, or None
     held,       \* State.connection_id: the session the Host took GET_LOCK on
-    batch,      \* the batch this Host is running
-    rerun,      \* the batch is on its second run, so no longer armed
-    outcome,    \* [Hosts -> [batch -> what the Host told its caller]]
+    batch,      \* the next Access this Host writes
+    gfrom,      \* first Access in the Host's open transaction, None when none is
+    gto,        \* last Access whose writes the Host put in it, None when none is
+    outlived,   \* Store.group_outlived: it outlived the drain that opened it
+    rerun,      \* its writes are on their second run, so no longer armed
+    outcome,    \* [Hosts -> [access -> what the Host told its caller]]
     losses
 
 vars == <<dbEpoch, dbSeq, log, lock, sess, nextSid, owner, pc, mode, epoch,
-          seq, conn, held, batch, rerun, outcome, losses>>
+          seq, conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
 Sids == 1..MaxSessions
-NoMsg == [b |-> 0, e |-> 0, c |-> 0, h |-> "none"]
+NoTxn == [open |-> FALSE, h |-> "none", e |-> 0, from |-> 0, to |-> 0]
+NoMsg == [k |-> "none", f |-> 0, t |-> 0, e |-> 0, c |-> 0, h |-> "none"]
 Outcomes == {"none", "saved", "notSaved", "unknown"}
 MaxWork == CHOOSE n \in {Work[h] : h \in Hosts} : \A h \in Hosts : Work[h] <= n
 
 Init ==
     /\ dbEpoch = 0 /\ dbSeq = 0 /\ log = <<>> /\ lock = None
-    /\ sess = [s \in Sids |-> [alive |-> FALSE, msg |-> NoMsg, reply |-> "none"]]
+    /\ sess = [s \in Sids |-> [alive |-> FALSE, msg |-> NoMsg, reply |-> "none", txn |-> NoTxn]]
     /\ nextSid = 1
     /\ owner = <<>>
     /\ pc = [h \in Hosts |-> "down"]
@@ -81,22 +104,44 @@ Init ==
     /\ conn = [h \in Hosts |-> None]
     /\ held = [h \in Hosts |-> None]
     /\ batch = [h \in Hosts |-> 1]
+    /\ gfrom = [h \in Hosts |-> None]
+    /\ gto = [h \in Hosts |-> None]
+    /\ outlived = [h \in Hosts |-> FALSE]
     /\ rerun = [h \in Hosts |-> FALSE]
     /\ outcome = [h \in Hosts |-> [b \in 1..MaxWork |-> "none"]]
     /\ losses = 0
 
 Attached(s) == \E h \in Hosts : conn[h] = s
-NewSession == [sess EXCEPT ![nextSid] = [alive |-> TRUE, msg |-> NoMsg, reply |-> "none"]]
-Tell(h, what) == outcome' = [outcome EXCEPT ![h][batch[h]] = what]
+NewSession ==
+    [sess EXCEPT ![nextSid] = [alive |-> TRUE, msg |-> NoMsg, reply |-> "none", txn |-> NoTxn]]
+\* An open transaction holds the `store` row the fence updates, so another
+\* session's fence and another Host's epoch raise wait for it to end.
+RowHeld(s) == \E t \in Sids : t # s /\ sess[t].alive /\ sess[t].txn.open
+AnyRowHeld == \E t \in Sids : sess[t].alive /\ sess[t].txn.open
+\* The transaction's Accesses commit together, so they hear one answer.
+TellGroup(h, what) ==
+    outcome' = [outcome EXCEPT ![h] =
+        [b \in 1..MaxWork |-> IF gfrom[h] <= b /\ b <= gto[h] THEN what ELSE outcome[h][b]]]
+\* `armRerun`: the queue may replay the drain it is finishing, but never a
+\* transaction that outlived one, whose earlier Accesses answered their callers
+\* and are gone, nor one already on its second run.
+Armed(h) == ~rerun[h] /\ (BreakGroupArm \/ ~outlived[h])
+\* `recoverRerun` replays the drain being finished: the whole transaction while
+\* it has not outlived its drain, and its last Access alone once it has.
+Drain(h) == IF outlived[h] THEN gto[h] ELSE gfrom[h]
 \* The Store fences: the Host drains and exits; its connection closes.
 FenceWith(h, what) ==
-    /\ Tell(h, what)
+    /\ TellGroup(h, what)
     /\ pc' = [pc EXCEPT ![h] = "fenced"]
     /\ conn' = [conn EXCEPT ![h] = None]
+\* COMMIT publishes every Access the transaction holds.
+LogGroup(l, h, from, to, e, ep) ==
+    l \o [i \in 1..(to - from + 1) |-> <<h, from + i - 1, e, ep>>]
 
-(* mysql_open.open: GET_LOCK(db, 0), then one transaction raises epoch.    *)
+(* mysql_open.open: GET_LOCK(db, 0), then one transaction raises epoch. It  *)
+(* updates the `store` row, so it waits for an open transaction to end.     *)
 HostOpens(h) ==
-    /\ pc[h] = "down" /\ lock = None /\ nextSid \in Sids
+    /\ pc[h] = "down" /\ lock = None /\ nextSid \in Sids /\ ~AnyRowHeld
     /\ sess' = NewSession
     /\ nextSid' = nextSid + 1
     /\ lock' = nextSid
@@ -107,102 +152,201 @@ HostOpens(h) ==
     /\ conn' = [conn EXCEPT ![h] = nextSid]
     /\ held' = [held EXCEPT ![h] = nextSid]
     /\ pc' = [pc EXCEPT ![h] = "ready"]
-    /\ UNCHANGED <<dbSeq, log, mode, batch, rerun, outcome, losses>>
+    /\ UNCHANGED <<dbSeq, log, mode, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
-(* GET_LOCK(db, 0) answers 0: `store_locked`.                              *)
+(* GET_LOCK(db, 0) answers 0: `store_locked`.                               *)
 HostRefused(h) ==
     /\ pc[h] = "down" /\ lock # None
     /\ pc' = [pc EXCEPT ![h] = "refused"]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, sess, nextSid, owner, mode, epoch,
-                   seq, conn, held, batch, rerun, outcome, losses>>
+                   seq, conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
-(* appendCommit: fence, writes and COMMIT leave as one message.            *)
+(* An armed lone Access rides its own COMMIT (`commitsWithWrites`,          *)
+(* `appendCommit`): fence, writes and COMMIT leave as one message.          *)
 HostSendsBatch(h) ==
     /\ pc[h] = "ready" /\ batch[h] <= Work[h] /\ conn[h] # None
+    /\ gfrom[h] = None /\ Armed(h)
     /\ sess' = [sess EXCEPT ![conn[h]].msg =
-                  [b |-> batch[h], e |-> epoch[h], c |-> seq[h], h |-> h]]
+                  [k |-> "whole", f |-> batch[h], t |-> batch[h],
+                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+    /\ gfrom' = [gfrom EXCEPT ![h] = batch[h]]
+    /\ gto' = [gto EXCEPT ![h] = batch[h]]
+    /\ batch' = [batch EXCEPT ![h] = batch[h] + 1]
     /\ pc' = [pc EXCEPT ![h] = "committing"]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
-                   conn, held, batch, rerun, outcome, losses>>
+                   conn, held, outlived, rerun, outcome, losses>>
 
-(* The server runs a message it holds, whether or not anyone still reads  *)
-(* the answer. The fence's guard stops the message before COMMIT.          *)
+(* An Access that does not commit with its writes sends them alone: with    *)
+(* the fence ahead of them when the transaction is new, else under          *)
+(* `SAVEPOINT rui_write`, which only a group that outlived its drain does.  *)
+HostWritesAccess(h) ==
+    /\ pc[h] = "ready" /\ batch[h] <= Work[h] /\ conn[h] # None
+    /\ \/ gfrom[h] = None
+       \/ outlived[h] /\ ~rerun[h]
+    /\ sess' = [sess EXCEPT ![conn[h]].msg =
+                  [k |-> "writes", f |-> batch[h], t |-> batch[h],
+                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+    /\ gfrom' = [gfrom EXCEPT ![h] = IF gfrom[h] = None THEN batch[h] ELSE gfrom[h]]
+    /\ gto' = [gto EXCEPT ![h] = batch[h]]
+    /\ batch' = [batch EXCEPT ![h] = batch[h] + 1]
+    /\ pc' = [pc EXCEPT ![h] = "writing"]
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
+                   conn, held, outlived, rerun, outcome, losses>>
+
+(* recoverRerun: the queue replays the drain it is finishing on a fresh      *)
+(* transaction, and the COMMIT follows the writes, never riding them,       *)
+(* because a replay is not armed. A replayed batch never holds.             *)
+HostResends(h) ==
+    /\ pc[h] = "ready" /\ rerun[h] /\ gfrom[h] # None /\ conn[h] # None
+    /\ sess' = [sess EXCEPT ![conn[h]].msg =
+                  [k |-> "writes", f |-> gfrom[h], t |-> gto[h],
+                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+    /\ pc' = [pc EXCEPT ![h] = "writing"]
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
+                   conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
+
+(* The writes' own OK arrives. The Access answers its caller provisionally: *)
+(* true in Host memory, durable only once the transaction commits.          *)
+HostWrote(h) ==
+    /\ pc[h] = "writing" /\ conn[h] # None /\ sess[conn[h]].reply = "ok"
+    /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
+    /\ pc' = [pc EXCEPT ![h] = "ready"]
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
+                   conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
+
+(* The fence changed no row while opening the transaction: OwnershipLost.   *)
+HostWriteFenced(h) ==
+    /\ pc[h] = "writing" /\ conn[h] # None /\ sess[conn[h]].reply = "fenced"
+    /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
+    /\ FenceWith(h, "unknown")
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
+                   held, batch, gfrom, gto, outlived, rerun, losses>>
+
+(* `write_batch.holds` and `group_outlived`: the drain that wrote the        *)
+(* transaction's last Access ended with it still open, so that Access has    *)
+(* answered its caller and the queue can no longer replay the transaction.  *)
+HostHolds(h) ==
+    /\ pc[h] = "ready" /\ gfrom[h] # None /\ ~outlived[h] /\ ~rerun[h]
+    /\ outlived' = [outlived EXCEPT ![h] = TRUE]
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, sess, nextSid, owner, pc, mode,
+                   epoch, seq, conn, held, batch, gfrom, gto, rerun, outcome, losses>>
+
+(* `closeGroup`: a durability ticket, an outside thread's settle, the byte   *)
+(* cap or the loop's pass end sends the group's COMMIT on its own.         *)
+HostCommitsGroup(h) ==
+    /\ pc[h] = "ready" /\ gfrom[h] # None /\ conn[h] # None
+    /\ sess' = [sess EXCEPT ![conn[h]].msg =
+                  [k |-> "commit", f |-> None, t |-> None,
+                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+    /\ pc' = [pc EXCEPT ![h] = "committing"]
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
+                   conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
+
+(* The server runs a message it holds, whether or not anyone still reads     *)
+(* the answer. A message that carries the fence waits for another session's  *)
+(* open transaction to end, and the fence's guard stops it before its        *)
+(* writes. Only COMMIT publishes, and it publishes the whole transaction.    *)
 ServerRuns(s) ==
     LET m == sess[s].msg
+        t == sess[s].txn
         fenceHolds == /\ BreakFenceEpoch \/ m.e = dbEpoch
                       /\ m.c = dbSeq
-    IN /\ sess[s].alive /\ m.b # 0
-       /\ IF fenceHolds
-          THEN /\ dbSeq' = dbSeq + 1
-               /\ log' = Append(log, <<m.h, m.b, m.e, dbEpoch>>)
-               /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "ok"]
-          ELSE /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "fenced"]
-               /\ UNCHANGED <<dbSeq, log>>
+    IN /\ sess[s].alive /\ m.k # "none"
+       /\ CASE m.k = "whole" ->
+                 /\ ~RowHeld(s)
+                 /\ IF fenceHolds
+                    THEN /\ dbSeq' = dbSeq + 1
+                         /\ log' = LogGroup(log, m.h, m.f, m.t, m.e, dbEpoch)
+                         /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "ok"]
+                    ELSE /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "fenced"]
+                         /\ UNCHANGED <<dbSeq, log>>
+            [] m.k = "writes" /\ ~t.open ->
+                 /\ ~RowHeld(s)
+                 /\ IF fenceHolds
+                    THEN sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "ok",
+                                    ![s].txn = [open |-> TRUE, h |-> m.h, e |-> m.e,
+                                                from |-> m.f, to |-> m.t]]
+                    ELSE sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "fenced"]
+                 /\ UNCHANGED <<dbSeq, log>>
+            [] m.k = "writes" /\ t.open ->
+                 \* The fence ran with the transaction's first message; these
+                 \* writes go under a savepoint and only this session can send them.
+                 /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "ok", ![s].txn.to = m.t]
+                 /\ UNCHANGED <<dbSeq, log>>
+            [] m.k = "commit" /\ t.open ->
+                 /\ dbSeq' = dbSeq + 1
+                 /\ log' = LogGroup(log, t.h, t.from, t.to, t.e, dbEpoch)
+                 /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "ok", ![s].txn = NoTxn]
+            [] OTHER ->
+                 /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "fenced"]
+                 /\ UNCHANGED <<dbSeq, log>>
        /\ UNCHANGED <<dbEpoch, lock, nextSid, owner, pc, mode, epoch, seq, conn,
-                      held, batch, rerun, outcome, losses>>
+                      held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
-(* The server ends a session no Host reads: its open transaction rolls    *)
-(* back, an unrun message is dropped and GET_LOCK frees.                   *)
+(* The server ends a session no Host reads: its open transaction rolls      *)
+(* back, an unrun message is dropped and GET_LOCK frees.                    *)
 ServerEndsSession(s) ==
     /\ sess[s].alive /\ ~Attached(s)
-    /\ sess' = [sess EXCEPT ![s] = [alive |-> FALSE, msg |-> NoMsg, reply |-> "none"]]
+    /\ sess' = [sess EXCEPT ![s] = [alive |-> FALSE, msg |-> NoMsg, reply |-> "none", txn |-> NoTxn]]
     /\ lock' = IF lock = s THEN None ELSE lock
     /\ UNCHANGED <<dbEpoch, dbSeq, log, nextSid, owner, pc, mode, epoch, seq,
-                   conn, held, batch, rerun, outcome, losses>>
+                   conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
-(* The lock no longer excludes the session that took it (see            *)
-(* LockMayVanish). Counted as a loss to keep behaviours finite.            *)
+(* The lock no longer excludes the session that took it (see               *)
+(* LockMayVanish). Counted as a loss to keep behaviours finite.             *)
 ServerForgetsLock ==
     /\ LockMayVanish /\ lock # None /\ losses < MaxLosses
     /\ lock' = None
     /\ losses' = losses + 1
     /\ UNCHANGED <<dbEpoch, dbSeq, log, sess, nextSid, owner, pc, mode, epoch,
-                   seq, conn, held, batch, rerun, outcome>>
+                   seq, conn, held, batch, gfrom, gto, outlived, rerun, outcome>>
 
-(* COMMIT's own OK arrives (`committed`).                                  *)
+(* COMMIT's own OK arrives (`committed`): every Access the transaction      *)
+(* holds is saved together.                                                 *)
 HostCommitted(h) ==
     /\ pc[h] = "committing" /\ conn[h] # None /\ sess[conn[h]].reply = "ok"
     /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
     /\ seq' = [seq EXCEPT ![h] = seq[h] + 1]
-    /\ Tell(h, "saved")
-    /\ batch' = [batch EXCEPT ![h] = batch[h] + 1]
+    /\ TellGroup(h, "saved")
+    /\ gfrom' = [gfrom EXCEPT ![h] = None]
+    /\ gto' = [gto EXCEPT ![h] = None]
+    /\ outlived' = [outlived EXCEPT ![h] = FALSE]
     /\ rerun' = [rerun EXCEPT ![h] = FALSE]
     /\ pc' = [pc EXCEPT ![h] = "ready"]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, conn,
-                   held, losses>>
+                   held, batch, losses>>
 
-(* The fence changed no row: OwnershipLost. Nothing of this run saved,   *)
-(* but an earlier run of the batch may have, so the Host claims nothing.  *)
+(* The fence changed no row: OwnershipLost. Nothing of this run saved,     *)
+(* but an earlier run may have, so the Host claims nothing.                 *)
 HostFenceFailed(h) ==
     /\ pc[h] = "committing" /\ conn[h] # None /\ sess[conn[h]].reply = "fenced"
     /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
     /\ FenceWith(h, "unknown")
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
-                   held, batch, rerun, losses>>
+                   held, batch, gfrom, gto, outlived, rerun, losses>>
 
-(* `lost`: the connection drops. The session lives on until the server    *)
-(* ends it. Lost while committing is CommitOutcomeUnknown and settles;     *)
-(* lost before COMMIT is StoreConnectionLost, rerun only while armed.      *)
+(* `lost`: the connection drops. The session lives on until the server      *)
+(* ends it. Lost while committing is CommitOutcomeUnknown and settles;      *)
+(* lost before COMMIT is StoreConnectionLost, rerun while armed and         *)
+(* otherwise given up and redone (`Store.fence` with `rewinds`).            *)
 HostLosesConnection(h) ==
     /\ losses < MaxLosses
     /\ \/ /\ pc[h] = "committing"
           /\ pc' = [pc EXCEPT ![h] = "reconnect"]
           /\ mode' = [mode EXCEPT ![h] = "settle"]
           /\ UNCHANGED outcome
-       \/ /\ pc[h] = "ready" /\ batch[h] <= Work[h]
-          /\ IF rerun[h]
-             THEN /\ pc' = [pc EXCEPT ![h] = "fenced"]
-                  /\ Tell(h, "notSaved")
-                  /\ UNCHANGED mode
-             ELSE /\ pc' = [pc EXCEPT ![h] = "reconnect"]
-                  /\ mode' = [mode EXCEPT ![h] = "recover"]
-                  /\ UNCHANGED outcome
+       \/ /\ pc[h] \in {"ready", "writing"}
+          /\ \/ gfrom[h] # None
+             \/ batch[h] <= Work[h]
+          /\ pc' = [pc EXCEPT ![h] = "reconnect"]
+          /\ mode' = [mode EXCEPT ![h] = IF Armed(h) THEN "recover" ELSE "rewind"]
+          /\ UNCHANGED outcome
     /\ conn' = [conn EXCEPT ![h] = None]
     /\ losses' = losses + 1
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, sess, nextSid, owner, epoch, seq,
-                   held, batch, rerun>>
+                   held, batch, gfrom, gto, outlived, rerun>>
 
-(* reclaim, first message: IS_USED_LOCK and the epoch on a new session.   *)
+(* reclaim, first message: IS_USED_LOCK and the epoch on a new session.     *)
 HostReclaimReads(h) ==
     /\ pc[h] = "reconnect" /\ nextSid \in Sids
     /\ sess' = NewSession
@@ -214,36 +358,65 @@ HostReclaimReads(h) ==
             /\ pc' = [pc EXCEPT ![h] = "lockWait"]
             /\ UNCHANGED outcome
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, owner, mode, epoch, seq, held,
-                   batch, rerun, losses>>
+                   batch, gfrom, gto, outlived, rerun, losses>>
+
+(* `rewindLost` and the loop's redo: nothing of the group landed, so the    *)
+(* Host gives it up and writes its Accesses again, from the first one the   *)
+(* lost transaction held. Their callers were never told they were saved.    *)
+Redo(h) ==
+    /\ batch' = [batch EXCEPT ![h] = IF gfrom[h] = None THEN batch[h] ELSE gfrom[h]]
+    /\ gfrom' = [gfrom EXCEPT ![h] = None]
+    /\ gto' = [gto EXCEPT ![h] = None]
+    /\ outlived' = [outlived EXCEPT ![h] = FALSE]
+    /\ rerun' = [rerun EXCEPT ![h] = FALSE]
+    /\ pc' = [pc EXCEPT ![h] = "ready"]
+    /\ UNCHANGED <<outcome, seq, conn>>
 
 Decide(h, readEpoch, readSeq) ==
     IF mode[h] = "settle"
-    THEN IF readEpoch # epoch[h] /\ ~BreakSettleEpoch
-         THEN /\ FenceWith(h, "unknown") /\ UNCHANGED <<seq, batch, rerun>>
+    THEN IF BreakRedoCheck /\ ~Armed(h) /\ readEpoch = epoch[h]
+         THEN Redo(h)
+         ELSE IF readEpoch # epoch[h] /\ ~BreakSettleEpoch
+         THEN /\ FenceWith(h, "unknown")
+              /\ UNCHANGED <<seq, batch, gfrom, gto, outlived, rerun>>
          ELSE IF readSeq = seq[h] + 1
          THEN \* Landed: success, the reads after COMMIT are sent again.
-              /\ Tell(h, "saved")
+              /\ TellGroup(h, "saved")
               /\ seq' = [seq EXCEPT ![h] = seq[h] + 1]
-              /\ batch' = [batch EXCEPT ![h] = batch[h] + 1]
+              /\ gfrom' = [gfrom EXCEPT ![h] = None]
+              /\ gto' = [gto EXCEPT ![h] = None]
+              /\ outlived' = [outlived EXCEPT ![h] = FALSE]
               /\ rerun' = [rerun EXCEPT ![h] = FALSE]
               /\ pc' = [pc EXCEPT ![h] = "ready"]
-              /\ UNCHANGED conn
+              /\ UNCHANGED <<batch, conn>>
          ELSE IF readSeq = seq[h]
-         THEN \* Not landed: `replaced`; recoverRerun runs it again if armed.
-              IF rerun[h]
-              THEN /\ FenceWith(h, "notSaved") /\ UNCHANGED <<seq, batch, rerun>>
+         THEN \* Not landed: `replaced`; recoverRerun replays the drain if armed.
+              IF ~Armed(h)
+              THEN Redo(h)
               ELSE /\ rerun' = [rerun EXCEPT ![h] = TRUE]
+                   /\ gfrom' = [gfrom EXCEPT ![h] = Drain(h)]
+                   /\ outlived' = [outlived EXCEPT ![h] = FALSE]
                    /\ pc' = [pc EXCEPT ![h] = "ready"]
-                   /\ UNCHANGED <<outcome, seq, batch, conn>>
-         ELSE /\ FenceWith(h, "unknown") /\ UNCHANGED <<seq, batch, rerun>>
+                   /\ UNCHANGED <<outcome, seq, batch, gto, conn>>
+         ELSE /\ FenceWith(h, "unknown")
+              /\ UNCHANGED <<seq, batch, gfrom, gto, outlived, rerun>>
+    ELSE IF mode[h] = "rewind"
+    THEN IF readEpoch = epoch[h] /\ readSeq = seq[h]
+         THEN Redo(h)
+         ELSE /\ FenceWith(h, "unknown")
+              /\ UNCHANGED <<seq, batch, gfrom, gto, outlived, rerun>>
     ELSE IF readEpoch = epoch[h] /\ readSeq = seq[h]
          THEN /\ rerun' = [rerun EXCEPT ![h] = TRUE]
+              /\ gfrom' = [gfrom EXCEPT ![h] = IF gfrom[h] = None THEN None ELSE Drain(h)]
+              /\ outlived' = [outlived EXCEPT ![h] = FALSE]
               /\ pc' = [pc EXCEPT ![h] = "ready"]
-              /\ UNCHANGED <<outcome, seq, batch, conn>>
-         ELSE /\ FenceWith(h, "unknown") /\ UNCHANGED <<seq, batch, rerun>>
+              /\ UNCHANGED <<outcome, seq, batch, gto, conn>>
+         ELSE /\ FenceWith(h, "unknown")
+              /\ UNCHANGED <<seq, batch, gfrom, gto, outlived, rerun>>
 
-(* reclaim, second message: KILL the old session (if it held the lock),   *)
-(* GET_LOCK(db, 10) waits for its end, then epoch and commit_seq.          *)
+(* reclaim, second message: KILL the old session (if it held the lock),     *)
+(* GET_LOCK(db, 10) waits for its end, then epoch and commit_seq. The read  *)
+(* takes its own snapshot, so no open transaction blocks it.                *)
 HostReclaimsLock(h) ==
     /\ pc[h] = "lockWait"
     /\ BreakLockWait \/ lock = None
@@ -252,14 +425,14 @@ HostReclaimsLock(h) ==
     /\ Decide(h, dbEpoch, dbSeq)
     /\ UNCHANGED <<dbEpoch, dbSeq, log, sess, nextSid, owner, mode, epoch, losses>>
 
-(* GET_LOCK(db, 10) times out: StoreLocked, the Store fences.             *)
+(* GET_LOCK(db, 10) times out: StoreLocked, the Store fences.               *)
 HostLockTimesOut(h) ==
     /\ pc[h] = "lockWait" /\ lock # None
     /\ FenceWith(h, "unknown")
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, sess, nextSid, owner, mode, epoch,
-                   seq, held, batch, rerun, losses>>
+                   seq, held, batch, gfrom, gto, outlived, rerun, losses>>
 
-(* The reconnect's own connection drops, after GET_LOCK may have run.     *)
+(* The reconnect's own connection drops, after GET_LOCK may have run.       *)
 HostLosesReclaim(h) ==
     /\ pc[h] = "lockWait" /\ losses < MaxLosses
     /\ lock' \in IF lock = None THEN {None, conn[h]} ELSE {lock}
@@ -267,19 +440,19 @@ HostLosesReclaim(h) ==
     /\ pc' = [pc EXCEPT ![h] = "reconnect"]
     /\ losses' = losses + 1
     /\ UNCHANGED <<dbEpoch, dbSeq, log, sess, nextSid, owner, mode, epoch, seq,
-                   held, batch, rerun, outcome>>
+                   held, batch, gfrom, gto, outlived, rerun, outcome>>
 
-(* All batches done: RELEASE_ALL_LOCKS and close.                         *)
+(* Every Access saved and nothing held open: RELEASE_ALL_LOCKS and close.   *)
 HostCloses(h) ==
-    /\ pc[h] = "ready" /\ batch[h] > Work[h]
+    /\ pc[h] = "ready" /\ batch[h] > Work[h] /\ gfrom[h] = None
     /\ lock' = IF lock = conn[h] THEN None ELSE lock
     /\ sess' = [sess EXCEPT ![conn[h]].alive = FALSE]
     /\ conn' = [conn EXCEPT ![h] = None]
     /\ pc' = [pc EXCEPT ![h] = "closed"]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, nextSid, owner, mode, epoch, seq, held,
-                   batch, rerun, outcome, losses>>
+                   batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
-\* Every Host stopped and no session holds an unrun batch: an end, not a deadlock.
+\* Every Host stopped and no session holds an unrun message: an end, not a deadlock.
 Finished ==
     /\ \A h \in Hosts : pc[h] \in {"closed", "fenced", "refused", "down"}
     /\ \A s \in Sids : ~sess[s].alive \/ sess[s].msg = NoMsg
@@ -288,6 +461,8 @@ Finished ==
 Next ==
     \/ \E h \in Hosts :
           \/ HostOpens(h) \/ HostRefused(h) \/ HostSendsBatch(h)
+          \/ HostWritesAccess(h) \/ HostResends(h) \/ HostWrote(h)
+          \/ HostWriteFenced(h) \/ HostHolds(h) \/ HostCommitsGroup(h)
           \/ HostCommitted(h) \/ HostFenceFailed(h) \/ HostLosesConnection(h)
           \/ HostReclaimReads(h) \/ HostReclaimsLock(h) \/ HostLockTimesOut(h)
           \/ HostLosesReclaim(h) \/ HostCloses(h)
@@ -298,15 +473,17 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-(* Rules. Each is one sentence a reader can check against the contract.   *)
+(* Rules. Each is one sentence a reader can check against the contract.     *)
 
 InLog(h, b) == \E i \in 1..Len(log) : log[i][1] = h /\ log[i][2] = b
 
 TypeOK ==
     /\ \A h \in Hosts : \A b \in 1..MaxWork : outcome[h][b] \in Outcomes
     /\ lock \in Sids \cup {None}
+    /\ \A h \in Hosts : (gfrom[h] = None) <=> (gto[h] = None)
+    /\ \A h \in Hosts : gfrom[h] # None => gfrom[h] <= gto[h]
 
-\* A batch is saved at most once, however often it runs.
+\* An Access is saved at most once, however often its transaction runs.
 SavedOnce ==
     \A h \in Hosts : \A b \in 1..Work[h] :
         Cardinality({i \in 1..Len(log) : log[i][1] = h /\ log[i][2] = b}) <= 1
@@ -319,11 +496,17 @@ SavedMeansSaved ==
 NotSavedMeansNotSaved ==
     \A h \in Hosts : \A b \in 1..Work[h] : outcome[h][b] = "notSaved" => ~InLog(h, b)
 
-\* A batch runs again only while nothing of it is saved.
+\* A transaction's Accesses run again only while nothing of them is saved.
 RerunOnlyUnsaved ==
     \A h \in Hosts :
-        (rerun[h] /\ batch[h] <= Work[h] /\ pc[h] = "ready")
-            => ~InLog(h, batch[h])
+        (rerun[h] /\ pc[h] = "ready" /\ gfrom[h] # None)
+            => \A b \in gfrom[h]..gto[h] : ~InLog(h, b)
+
+\* A Host's saved Accesses are a prefix of its work: a group never lands later
+\* Accesses while losing earlier ones whose callers it already answered.
+NoGapInSavedWork ==
+    \A h \in Hosts : \A b \in 1..Work[h] :
+        InLog(h, b) => \A c \in 1..b : InLog(h, c)
 
 \* Only the Host that opened the Store last writes it: once another Host
 \* opens, nothing the earlier one sent can commit.

@@ -1,4 +1,5 @@
 const std = @import("std");
+const message_operands = @import("message_operands.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const socket_os = @import("os").socket;
 const platform = @import("platform.zig");
@@ -679,12 +680,7 @@ fn completeContentEOF(requests: Requests, fd: std.posix.fd_t, actual: [32]u8, ex
     if (try readRequest(requests, fd, &tail, ResponseTiming.transfer.deadline(std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds, until, true)) != 0) return error.InvalidResponse;
 }
 
-pub const MessageOperand = union(enum) {
-    text: []const u8,
-    text_file: []const u8,
-    image: []const u8,
-    image_bytes: []const u8,
-};
+pub const MessageOperand = message_operands.Operand;
 
 pub const OperandStdin = union(enum) { process, file: std.Io.File, none };
 
@@ -3182,21 +3178,7 @@ const Capture = struct {
 
     fn writeMessageOperands(self: *Capture, operands: []const MessageOperand, input_stdin: OperandStdin) !void {
         const InputCapture = @import("InputCapture.zig");
-        if (operands.len > @import("input_parts.zig").max_parts) return error.TooManyInputParts;
-        var explicit_text = false;
-        var selected_stdin = false;
-        var has_image = false;
-        for (operands) |operand| switch (operand) {
-            .text => explicit_text = true,
-            .text_file => |path| {
-                explicit_text = true;
-                if (std.mem.eql(u8, path, "-")) {
-                    if (selected_stdin) return error.DuplicateStdin;
-                    selected_stdin = true;
-                }
-            },
-            .image, .image_bytes => has_image = true,
-        };
+        const survey: message_operands.Survey = try .of(operands);
         const spool = try self.scratchFile("spool");
         const index = self.scratchFile("index") catch |err| {
             spool.close(self.io);
@@ -3211,16 +3193,13 @@ const Capture = struct {
             .file => |file| file,
             .none => null,
         };
-        if (!selected_stdin) if (stdin) |file| if (!(file.isTty(self.io) catch false)) {
+        if (!survey.selected_stdin) if (stdin) |file| if (!(file.isTty(self.io) catch false)) {
             var first: [1]u8 = undefined;
             const count = file.readStreaming(self.io, &.{&first}) catch |err| switch (err) {
                 error.EndOfStream => 0,
                 else => return err,
             };
-            if (count != 0) {
-                if (explicit_text) return error.UnselectedStdin;
-                try self.appendTextStream(&snapshot, file, first[0..count], true);
-            }
+            if (try survey.takesPiped(count != 0)) try self.appendTextStream(&snapshot, file, first[0..count], true);
         };
         for (operands) |operand| switch (operand) {
             .text => |text| {
@@ -3244,10 +3223,9 @@ const Capture = struct {
                 try captureImageSource(&snapshot, .{ .length = bytes.len, .context = &source, .next = ImageBytes.next });
             },
         };
-        if (!has_image and snapshot.length == 0) return error.EmptyMessageInput;
-        if (!has_image and snapshot.length > protocol.max_sqlite_content_bytes) return error.ContentTooLarge;
+        try survey.check(snapshot.length);
         var cursor = (try snapshot.seal()).cursor();
-        if (!has_image) {
+        if (!survey.has_image) {
             try self.writeRequest(protocol.message_request.text, .{});
             try self.write("\"");
             while (try cursor.next()) |part| try self.writePartText(part.range);

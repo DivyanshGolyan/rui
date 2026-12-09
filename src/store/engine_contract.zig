@@ -66,6 +66,7 @@ const transition = @import("transition.zig");
 const ViewRounds = shared_fixtures.ViewRounds;
 const wire = @import("wire/mysql_connection.zig");
 const wire_request = @import("../wire_request.zig");
+const write_batch = @import("write_batch.zig");
 const ms = @import("mysql_session_tests.zig");
 const mt = @import("mysql_testing.zig");
 const pt = @import("pin_tests.zig");
@@ -2746,7 +2747,17 @@ fn sh2_store_mysql_live_a_write_that_loses() !void {
         }
     };
     if (storage.queue().write(Twice.held, .{ &storage, 9000200 })) |_| return error.TestUnexpectedResult else |_| {}
-    try std.testing.expect(storage.isFenced());
+    // The run again lost its connection too: the write is answered lost and the Store gives the
+    // unsaved transaction up instead of fencing, reconnecting when the redo starts.
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expect(storage.redoPending());
+    try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
+    try storage.finishRedo();
+    try std.testing.expectEqual(@as(u64, 2), state.testing_shape.reconnects);
+    state.testing_drop_armed = false;
+    try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
+    try storage.queue().write(mt.insertHeld, .{ &storage, 9000200 });
+    try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
 }
 
 fn sh27_store_mysql_live_get_lock_excludes_a() !void {
@@ -2983,6 +2994,225 @@ test "SH-108 every row a write dates carries its transaction's one second" {
             try sh108_every_round_of_a_write_access_dates(case);
         }
     }.run);
+}
+
+fn sh200_a_transaction_counts_the_bytes_it_sent(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const length = 4096;
+    var payloads: [2][length]u8 = undefined;
+    for (&payloads, 0..) |*payload, which| for (payload, 0..) |*byte, index| {
+        byte.* = @intCast((index * 7 + which * 101) % 251);
+    };
+    // Imports one payload per round, so the count can be read before anything was sent and after
+    // each message of one transaction.
+    const Importing = struct {
+        pub const Guards = error{};
+        storage: *Store,
+        payloads: [2][]const u8,
+        values: [2]content_domain.Import,
+        sent: [3]u64 = @splat(0),
+
+        pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
+            b.sent[ran] = b.storage.engine.groupBytes();
+            if (ran == b.payloads.len) return .commit;
+            _ = try content_domain.importBytes(r, &b.values[ran], b.payloads[ran]);
+            return .round;
+        }
+    };
+    var importing: Importing = .{
+        .storage = &storage,
+        .payloads = .{ &payloads[0], &payloads[1] },
+        .values = .{ .ofBytes(&payloads[0], false), .ofBytes(&payloads[1], false) },
+    };
+    {
+        const entry = try store_core.enter(&storage, .none);
+        defer entry.release();
+        try TestingScript(Importing).run(&entry, &importing);
+    }
+    // A transaction that is one message per statement sends nothing it has to hold, so it counts
+    // nothing; MySQL holds a group open and counts what it holds.
+    if (case.engine == .sqlite) {
+        try std.testing.expectEqual([3]u64{ 0, 0, 0 }, importing.sent);
+        return;
+    }
+    try std.testing.expectEqual(@as(u64, 0), importing.sent[0]);
+    // Each payload reaches the server as hex, so its statement is at least twice its bytes.
+    try std.testing.expect(importing.sent[1] >= 2 * length);
+    try std.testing.expect(importing.sent[2] >= importing.sent[1] + 2 * length);
+    try std.testing.expect(importing.sent[2] < write_batch.group_bytes_cap);
+    // The COMMIT ends the transaction, so the next group starts from nothing.
+    try std.testing.expectEqual(@as(u64, 0), storage.engine.groupBytes());
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "SH-200 a transaction counts the statement bytes it has sent, and counts from zero again after its COMMIT" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try sh200_a_transaction_counts_the_bytes_it_sent(case);
+        }
+    }.run);
+}
+
+/// Configures one Session through the Store's own entry point, so each one is a drain of its own.
+fn configureInPass(storage: *Store, workspace: []const u8, n: usize) !void {
+    var key: [32]u8 = undefined;
+    var command = try completeConfiguration(try std.fmt.bufPrint(&key, "pass-{d}", .{n}), "", workspace, "model");
+    const configured = try storage.configure(&command, .{});
+    try std.testing.expect(configured == .accepted);
+}
+
+fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+    // One transaction per pass is a MySQL win: SQLite sends every statement in its own message,
+    // so its Accesses commit as they always did.
+    const batches = case.engine == .mysql;
+    const Closer = enum { pass_boundary, durability_ticket, settle };
+    var configured: usize = 0;
+    for (std.meta.tags(Closer)) |closer| {
+        {
+            // The execution loop defers its own commits, which is what lets an Access leave the
+            // transaction open for the next Access of the pass.
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            for (0..3) |_| {
+                try configureInPass(&storage, workspace, configured);
+                configured += 1;
+                try std.testing.expectEqual(batches, storage.engine.inTransaction());
+                try std.testing.expectEqual(batches, storage.engine.groupBytes() != 0);
+                try std.testing.expect(storage.engine.groupBytes() < write_batch.group_bytes_cap);
+            }
+            switch (closer) {
+                .pass_boundary => try storage.closeGroup(),
+                .durability_ticket => {
+                    // The loop's launch parks on the group instead of committing it; the pass
+                    // boundary's COMMIT lands its ticket.
+                    const ticket = try storage.durableTicket();
+                    try std.testing.expectEqual(batches, storage.engine.inTransaction());
+                    // SQLite's ticket lands when its syncer thread's sync does.
+                    if (batches) try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
+                    try storage.closeGroup();
+                    if (!batches) try std.testing.expect(storage.syncerForTesting().wait(ticket));
+                    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
+                },
+                .settle => try storage.settle(),
+            }
+            try std.testing.expect(!storage.engine.inTransaction());
+            try std.testing.expectEqual(@as(u64, 0), storage.engine.groupBytes());
+        }
+        // Outside a pass nothing defers, so each Access commits with its own message as before.
+        try configureInPass(&storage, workspace, configured);
+        configured += 1;
+        try std.testing.expect(!storage.engine.inTransaction());
+        try std.testing.expectEqual(@as(u64, 0), storage.engine.groupBytes());
+    }
+    try std.testing.expect(!storage.isFenced());
+    for (0..configured) |n| {
+        var key: [32]u8 = undefined;
+        try std.testing.expect(try storage.commandExists(try std.fmt.bufPrint(&key, "pass-{d}", .{n})));
+    }
+}
+
+test "SH-201 a pass of Accesses shares one MySQL transaction, which a settle or the pass boundary commits, and which a ticket waits for" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try sh201_a_pass_of_accesses_shares_one_transaction(case);
+        }
+    }.run);
+}
+
+fn sh202_store_mysql_live_a_lost_group_commit() !void {
+    const sessions = 50;
+    // A drop on the group's COMMIT, either side of it, or on a write in the middle of the group.
+    const Loss = enum { before_commit, after_commit, mid_group };
+    for (std.meta.tags(Loss)) |loss| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: mt.Store = undefined;
+        try mt.openLive(&storage, &tmp);
+        defer storage.close() catch {};
+        var root: [protocol.max_store_bytes]u8 = undefined;
+        const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+        const state = storage.engine.mysql.state;
+        const seq = state.commit_seq;
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        var configured: usize = 0;
+        var ticket: ?store_core.Ticket = null;
+        const closed = closed: for (0..sessions) |n| {
+            if (loss == .mid_group and n == sessions / 2) state.testing_drop = .next_pass;
+            configureInPass(&storage, workspace, n) catch |err| {
+                // The write that met the drop fails; the Store gave the group up, not itself.
+                try std.testing.expect(loss == .mid_group);
+                break :closed @as(anyerror!void, err);
+            };
+            configured += 1;
+            // The first Session's launch parks on the group's COMMIT instead of committing it.
+            if (n == 0) {
+                ticket = try storage.durableTicket();
+                try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket.?));
+                try std.testing.expect(storage.engine.inTransaction());
+            }
+        } else {
+            try std.testing.expect(storage.engine.inTransaction());
+            state.testing_drop = switch (loss) {
+                .before_commit => .before_commit,
+                .after_commit => .after_commit,
+                .mid_group => unreachable,
+            };
+            break :closed @as(anyerror!void, storage.closeGroup());
+        };
+        try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
+        // Never a fence: the Store reconnected and still owns the Store.
+        try std.testing.expect(!storage.isFenced());
+        if (loss == .after_commit) {
+            // The COMMIT landed: every Session is saved, and the parked launch may start.
+            try closed;
+            try std.testing.expect(!storage.redoPending());
+            try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket.?));
+            try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+            try std.testing.expectEqual(@as(u64, sessions), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
+            continue;
+        }
+        if (closed) |_| return error.TestUnexpectedResult else |_| {}
+        try std.testing.expect(configured == @as(usize, if (loss == .mid_group) sessions / 2 else sessions));
+        // The group is gone whole: no Session of it was saved, its launch is dropped, never
+        // started, and the loop builds nothing more until it has dropped what rested on it.
+        try std.testing.expect(storage.redoPending());
+        try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket.?));
+        try std.testing.expect(!storage.engine.inTransaction());
+        try std.testing.expectError(error.StoreFenced, storage.durableTicket());
+        try std.testing.expectError(error.StoreFenced, storage.commandExists("pass-0"));
+        try storage.finishRedo();
+        try std.testing.expect(!storage.redoPending());
+        try std.testing.expectEqual(seq, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+        try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
+        // Redone from the Store: every Session's work is done again and saved.
+        for (0..sessions) |n| try configureInPass(&storage, workspace, n);
+        try storage.closeGroup();
+        try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket.?));
+        try std.testing.expectEqual(@as(u64, sessions), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
+        for (0..sessions) |n| {
+            var key: [32]u8 = undefined;
+            try std.testing.expect(try storage.commandExists(try std.fmt.bufPrint(&key, "pass-{d}", .{n})));
+        }
+        try std.testing.expect(!storage.isFenced());
+        try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
+    }
+}
+
+test "SH-202 a lost group COMMIT saves the whole pass or gives it up and redoes it, never fencing" {
+    if (!try mt.available()) return error.SkipZigTest;
+    try sh202_store_mysql_live_a_lost_group_commit();
 }
 
 test "SH-3 a read step the engine fails fences the Store" {
