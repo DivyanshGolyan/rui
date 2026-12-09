@@ -347,7 +347,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                             .none => {},
                             .user_start => self.user_start_pending = true,
                             .user_end => {
-                                if (self.length != 0 and !self.user_start_pending and self.styles[self.length - 1] & user_message_bit != 0) self.styles[self.length - 1] |= user_end_bit;
+                                self.closeLastMessage();
                                 self.user_start_pending = false;
                                 self.tiles_pending = false;
                             },
@@ -516,6 +516,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (!self.escapeOwed()) return;
             try self.escape();
             self.settle();
+        }
+
+        fn closeLastMessage(self: *Self) void {
+            if (self.length == 0 or self.user_start_pending or self.styles[self.length - 1] & user_message_bit == 0) return;
+            self.styles[self.length - 1] |= user_end_bit;
         }
 
         fn settle(self: *Self) void {
@@ -2425,6 +2430,26 @@ fn bandLines() !void {
     try unfinished.append(TerminalText.user_message_on ++ "unfinished");
     try std.testing.expectEqual(@as(@TypeOf(unfinished.lineKind(0, null)), .user_message), unfinished.lineKind(0, null));
     try std.testing.expectEqual(@as(@TypeOf(unfinished.lineKind(0, null)), .plain), unfinished.lineKind(unfinished.length, null));
+}
+
+test "closing the last sent message after a settle leaves its measure current, so no settle is owed" {
+    for ([_][]const u8{ "\n", "" }) |ending| {
+        var document: Sized(512, true) = .{};
+        try document.append(TerminalText.user_message_on ++ "short\n" ++ TerminalText.user_message_off ++ TerminalText.user_message_on);
+        for (0..3) |_| try document.append("a sent line long enough that its message is measured when settled\n");
+        try document.append("last");
+        try document.append(ending);
+        try document.prepare();
+        const measured = document.measured;
+        try std.testing.expect(measured.count == 1);
+        try document.append(TerminalText.user_message_off);
+        try std.testing.expect(!document.escapeOwed());
+        document.settle();
+        try std.testing.expectEqual(measured.count, document.measured.count);
+        try std.testing.expectEqualSlices(u32, measured.heads[0..1], document.measured.heads[0..1]);
+        try std.testing.expectEqualSlices(u32, measured.ends[0..1], document.measured.ends[0..1]);
+        try std.testing.expectEqualSlices(u16, measured.cells[0..1], document.measured.cells[0..1]);
+    }
 }
 
 pub fn testBandPadding() !void {
