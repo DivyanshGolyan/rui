@@ -80,7 +80,6 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
-shell-decision FeedView.mouse
 shell-decision HostLifecycle.ActivationDriver.perform
 shell-decision HostLifecycle.observe
 shell-decision HostLifecycle.proveDraftCheckContext
