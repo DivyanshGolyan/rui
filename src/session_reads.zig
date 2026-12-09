@@ -1986,7 +1986,7 @@ test "session_reads with tiles off reads no image bytes and keeps no row images"
 const ImageToolResult = struct {
     fn tail() ![1]FakeHost.Tail {
         const line = try protocol.ToolLine.plain("Read");
-        return .{.{ .value = .{ .tool_result = .{ .content = .{ .value = value_reads.PartsHost.value }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 1 } } } }};
+        return .{.{ .value = .{ .tool_result = .{ .content = .{ .value = value_reads.PartsHost.value }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 1 }, .call = 1, .input = .unavailable } } }};
     }
 
     fn parts() [3]content_value.Part {
@@ -3271,7 +3271,7 @@ test "peer activity joins settled work through the feed scan" {
     const sent = try protocol.ToolLine.fromParts("Messaged ", peer, "");
     const search = try protocol.ToolLine.plain("Search");
     const tail = [_]FakeHost.Tail{
-        .{ .value = .{ .tool_result = .{ .content = .{ .value = FakeHost.textValue() }, .presentation = .{ .line = sent, .code = .succeeded, .sign = .sent, .publication_position = 1 } } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = FakeHost.textValue() }, .presentation = .{ .line = sent, .code = .succeeded, .sign = .sent, .publication_position = 1 }, .call = 1, .input = .unavailable } } },
         .{ .value = .{ .received = FakeHost.received(2, peer) } },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .failed, .sign = .failed, .publication_position = 3 }, .action = .{ .kind = .search } } } },
     };

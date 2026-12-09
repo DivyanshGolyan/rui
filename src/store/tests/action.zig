@@ -515,6 +515,21 @@ test "Bash proposals retain exact order permission provenance denial and stop te
                 const p = item.value.tool_result.presentation;
                 try std.testing.expectEqual(item.position, p.publication_position.?);
                 try std.testing.expectEqualStrings(if (item.ordinal == 1) "Run first command" else "Run second command", p.line.?.words.slice());
+                // A result names its call, whose arguments it carries as input and whose position reads them.
+                const result = item.value.tool_result;
+                const call = for (activity.items[0..activity.count]) |other| {
+                    if (other.position == result.call and other.value == .call) break other.value.call;
+                } else return error.TestUnexpectedResult;
+                try std.testing.expectEqual(item.ordinal - 1, call.call_ordinal);
+                const input = result.input.value.text;
+                try std.testing.expectEqual(call.fields[2].?.length, input.length);
+                try std.testing.expectEqualSlices(u8, &call.fields[2].?.digest, &input.digest);
+                var input_reader: ContentReader = undefined;
+                input_reader.open(try storage.openActivityContent(&.{ .session = session, .position = result.call, .ordinal = 0 }));
+                defer input_reader.close();
+                var bytes: [128]u8 = undefined;
+                const count = try input_reader.read(0, &bytes);
+                try std.testing.expectEqualStrings(if (item.ordinal == 1) "{\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}" else "{\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}", bytes[0..count]);
                 results += 1;
             };
             try std.testing.expectEqual(@as(usize, 2), results);

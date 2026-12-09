@@ -608,7 +608,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
         .{ .user = .{ .admission = max, .key = key, .turn = max, .state = Worst.tag(@FieldType(protocol.ActivityItem.Message, "state")), .content = .{ .value = reference }, .admitted_at = max, .origin = .{ .peer = peer } } },
         .{ .assistant = .{ .content = .{ .value = reference }, .final = false } },
         .{ .call = .{ .position = max, .operation = max, .turn = max, .call_ordinal = max, .action = max, .rejection = Worst.tag(protocol.ProposalRejection), .fields = @splat(field), .description = .{ .bytes = @splat(1), .len = CallText.max_description_bytes }, .tool = .{ .bytes = @splat(1), .len = CallText.max_tool_bytes }, .server = .{ .bytes = @splat(1), .len = CallText.max_server_bytes } } },
-        .{ .tool_result = .{ .content = .{ .value = reference }, .presentation = presentation } },
+        .{ .tool_result = .{ .content = .{ .value = reference }, .presentation = presentation, .call = 1, .input = .unavailable } },
         .{ .hosted_call = .{ .presentation = presentation, .action = hosted_worst } },
         .{ .turn_ended = .{ .session = .{ .bytes = session.bytes[0..6].*, .len = 6 }, .turn = max, .operation = max, .ending = Worst.tag(protocol.TurnEnding), .code = code, .content = .{ .value = reference }, .report = worst_report } },
         .{ .stop = .{ .key = key, .turn = max, .cutoff = max, .completion = Worst.tag(protocol.SessionStopCompletion) } },
