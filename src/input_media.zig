@@ -201,8 +201,6 @@ const Jpeg = struct {
     const Stage = enum { marker_start, marker, length_hi, length_lo, payload, entropy, entropy_marker, done };
     const TablePhase = enum { header, quant, counts, symbols };
 
-    /// What one byte did: the stage and table phase it leaves the stream in, and the
-    /// frame dimensions when it closed a frame header.
     const Move = struct {
         stage: Stage,
         phase: TablePhase,
@@ -266,7 +264,6 @@ const Jpeg = struct {
         return .length_hi;
     }
 
-    /// The one decision table: the stage and table phase that each byte moves the stream to.
     fn step(self: *Jpeg, byte: u8) Error!Move {
         switch (self.stage) {
             .done => return error.MalformedImage,
@@ -325,7 +322,6 @@ const Jpeg = struct {
         }
     }
 
-    /// The only writer of `stage` and `table_phase`: each byte is one move.
     fn feed(self: *Jpeg, byte: u8) Error!?[2]u32 {
         const move = try self.step(byte);
         self.stage = move.stage;
@@ -480,14 +476,11 @@ const JpegRow = struct {
     from_phase: Jpeg.TablePhase,
     prefix: []const u8,
     byte: u8,
-    /// Each row is a whole image: the SOI, then `prefix`, then `byte`. The destination stage is not
-    /// read from private fields; a wrong destination changes whether a later byte of a scan is refused.
     err: ?Error = null,
 };
 
 const jpeg_frame = "\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00";
 const jpeg_sos = "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00";
-// Jpeg.feed starts after the Scanner has consumed the SOI signature, so the bodies here omit it.
 const jpeg_scanned = jpeg_tables ++ jpeg_frame ++ jpeg_sos;
 const jpeg_dht_counts = "\xff\xc4\x00\x26\x00\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 
@@ -523,7 +516,6 @@ const jpeg_rows = [_]JpegRow{
     .{ .from = .done, .from_phase = .header, .prefix = jpeg_fixture[2..], .byte = 0x00, .err = error.MalformedImage },
 };
 
-/// The first error a scan of `bytes` meets when fed `window` bytes at a time, or null when none.
 fn firstError(bytes: []const u8, window: usize) ?Error {
     var scanner = Scanner.init(bytes.len, null, .{}) catch |err| return err;
     var at: usize = 0;

@@ -42,7 +42,6 @@ pub const marks = std.enums.EnumArray(Mark, struct { unicode: []const u8, ascii:
 pub const Cause = struct {
     words: []const u8,
     place: ?[]const u8 = null,
-    /// The failure's own report says why, in Rui's or the provider's words, and is shown after the cause.
     detail: bool = false,
 };
 

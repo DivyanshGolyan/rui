@@ -1,23 +1,14 @@
-//! What one model admission takes from the Session the ready set picked: queued input up to a cutoff, which opens a
-//! Turn or joins the open one, or the open Turn's continuation. Whether the Session takes either now is
-//! `readiness_rule`'s answer; this rule adds the connection's gate and which queued inputs one Turn takes together.
-//! store/domain/model_admission.zig reads the facts; its scoped selection statements derive the same answer in SQL and
-//! are this rule's test oracle.
 const std = @import("std");
 const readiness_rule = @import("readiness_rule.zig");
 
 pub const Kind = enum { message, open_turn_message, tool_continuation };
 
-/// The picked Session's own facts, as `readiness_rule` reads them, with its open Turn's key and input range.
 pub const Facts = struct {
-    /// A history import into the Session is not sealed.
     importing: bool,
-    /// A parent's stop is owed to the Session and not settled.
     owed: bool,
     turn: ?Turn,
 };
 
-/// The Session's open Turn.
 pub const Turn = struct {
     id: u64,
     first_admission: u64,
@@ -26,22 +17,17 @@ pub const Turn = struct {
 };
 
 pub const Picked = struct {
-    /// Its connection is served and no rate-limit pause holds it.
     admitted: bool,
     facts: Facts,
-    /// Its input that no Turn took and no stop covers.
     queue: Queue,
 };
 
-/// One queued input.
 pub const Queued = struct {
     admission: u64,
-    /// The admission retries a Turn, whose input is already in the Conversation.
     retry: bool,
     skills: u64,
 };
 
-/// The Session's queued input, folded in any order.
 pub const Queue = struct {
     oldest: ?Queued = null,
     count: u64 = 0,
@@ -59,27 +45,21 @@ pub const Queue = struct {
         queue.skills += input.skills;
     }
 
-    /// A Turn takes every queued input, unless the oldest is a retry, which it takes alone.
     fn batch(queue: *const Queue, oldest: Queued, turn: ?u64) Selection {
         if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .selected = 1, .session_retry = true, .skills = oldest.skills, .turn = turn };
         return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .selected = queue.count, .session_retry = queue.retry, .skills = queue.skills, .turn = turn };
     }
 };
 
-/// What one admission takes: queued input from `first_admission` to `cutoff`, or the open Turn's continuation.
 pub const Selection = struct {
     first_admission: u64,
     cutoff: u64,
-    /// Queued inputs the Turn binds; 0 for a continuation.
     selected: u64,
-    /// The inputs include a retry admission.
     session_retry: bool,
     skills: u64,
-    /// The open Turn the admission joins or continues; null opens a Turn.
     turn: ?u64,
 };
 
-/// What an admission of `kind` takes from the picked Session now; null when it takes nothing.
 pub fn select(kind: Kind, picked: Picked) ?Selection {
     if (!picked.admitted) return null;
     const oldest = picked.queue.oldest;

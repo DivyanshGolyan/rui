@@ -1,7 +1,6 @@
 #!/bin/sh
 
 transport_report_failure() {
-    # A diagnostic failure must keep the build stage's status.
     tail -100 "$2" >&2 || :
     exit "$1"
 }

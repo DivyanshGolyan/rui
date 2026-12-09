@@ -12,19 +12,14 @@ pub const Attempt = enum {
     existing,
     recheck,
 
-    /// Whether this attempt keeps the connection a previous API attempt saved: only a retry or recheck of what was
-    /// last frozen for OpenAI does. A new key, or any ChatGPT or Codex attempt, starts without it.
-    /// `frozen` is the provider the last attempt was frozen for, null when none was.
     pub fn keepsSaved(self: Attempt, frozen: ?Provider) bool {
         const provider = frozen orelse return false;
         return self != .key and provider == .openai;
     }
 };
-/// The API form's fields whose pasted text was refused and not yet acknowledged.
 pub const Refused = struct {
     fields: std.EnumSet(Field) = .empty,
 
-    /// The field Connect stops at, names and moves focus to: the first refused one in the form's order.
     pub fn first(self: Refused) ?Field {
         var fields = self.fields.iterator();
         return fields.next();
@@ -51,7 +46,6 @@ pub const Failure = enum {
         };
     }
 
-    /// What the page and the departure report say about this failure.
     pub fn words(self: Failure) []const u8 {
         return switch (self) {
             .expired => "ChatGPT sign-in expired. Retry or choose another method.",
@@ -85,7 +79,6 @@ pub const Page = union(enum) {
 };
 pub const Code = @import("bounded.zig").Bounded(64);
 pub const Link = []const u8;
-/// What a sign-in screen draws from: the worker's reported code and browser link, and saved-login readiness.
 pub const Seen = struct {
     code: Code = .{},
     browser_link: Link = "",
@@ -111,45 +104,36 @@ pub const Action = union(enum) {
     recheck,
     close,
 };
-/// What the person saw when a key arrived: the attempt and page last drawn, and the control drawn focused with its
-/// action. Keys act on what was drawn, so a key that arrives before the next draw cannot act on a page or control the
-/// person has not seen. The screen builds it from its layout for each key and keeps none.
 pub const Shown = struct {
     attempt: u64,
     page: std.meta.Tag(Page),
     focused: ?struct { control: Control, action: Action },
 
-    /// Whether this draw is of the attempt and page the person is on now.
     pub fn current(self: Shown, state: State) bool {
         return self.attempt == state.attempt and self.page == std.meta.activeTag(state.page);
     }
 
-    /// The action Enter takes: the drawn focused control's, while the draw is current and focus has not moved since.
     pub fn focusedAction(self: Shown, state: State) ?Action {
         if (!self.current(state)) return null;
         const focused = self.focused orelse return null;
         return if (focused.control == state.focus) focused.action else null;
     }
 
-    /// Whether keys may edit the API form: on a current draw of the API page, while no worker reads the frozen form.
     pub fn formEditable(self: Shown, state: State, worker_running: bool) bool {
         return self.current(state) and self.page == .api and !worker_running;
     }
 
-    /// The field typing and pastes go to: the focused field, while the form is editable.
     pub fn activeField(self: Shown, state: State, worker_running: bool) ?Field {
         if (!self.formEditable(state, worker_running)) return null;
         const action = self.focusedAction(state) orelse return null;
         return if (action == .field) action.field else null;
     }
 
-    /// Whether the callback address is the drawn focused control.
     pub fn onCallback(self: Shown, state: State) bool {
         const action = self.focusedAction(state) orelse return false;
         return action == .callback;
     }
 
-    /// Where a paste starting now goes: the active field, else the callback address, else nowhere.
     pub fn pasteTarget(self: Shown, state: State, worker_running: bool) Paste {
         if (self.activeField(state, worker_running)) |field| return .{ .field = field };
         return if (self.onCallback(state)) .callback else .ignore;
@@ -164,13 +148,11 @@ pub const Input = union(enum) {
     connected,
     invalid: Field,
 };
-/// Where the bytes of an open bracketed paste go. Focus loss mid-paste ignores the rest of it.
 pub const Paste = union(enum) {
     none,
     ignore,
     field: Field,
     callback,
-    /// paste_start carries the target the focus gives this paste.
     pub const Event = union(enum) { reset, focus_out, paste_start: Paste, paste_end };
     pub fn next(self: Paste, what: Event) Paste {
         return switch (what) {
@@ -186,17 +168,14 @@ pub const State = struct {
     attempt: u64 = 0,
     focus: Control = .chatgpt,
 
-    /// The page the person is on.
     pub fn current(self: State) Page {
         return self.page;
     }
 
-    /// The control the person is on.
     pub fn focused(self: State) Control {
         return self.focus;
     }
 
-    /// Counts the sign-in attempts started, so a stale draw or answer is recognised.
     pub fn attemptNumber(self: State) u64 {
         return self.attempt;
     }

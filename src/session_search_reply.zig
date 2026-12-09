@@ -1,4 +1,3 @@
-//! Bounded wire representation of corpus-search pages.
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const search = @import("session_search.zig");

@@ -1,9 +1,3 @@
-//! An MCP server's browser sign-in, blocking, off the Host's loop. `begin` finds
-//! where to sign in (the server's resource metadata, then its authorization
-//! server's), gets a client id, and makes the link the person opens; `finish`
-//! takes the browser's callback, redeems its code and stores the sign-in in the
-//! server's record file, where every Host reads it. `run` is both, with the
-//! browser's way back between them; `signOut` ends a stored sign-in.
 const std = @import("std");
 const http = @import("http");
 const os = @import("os");
@@ -21,7 +15,6 @@ const response_limit = 64 * 1024;
 const Url = Bounded(auth_record.max_url_bytes);
 pub const max_link_bytes = 8 * 1024;
 
-/// How the Host reaches the server and its authorization server.
 pub const Net = struct {
     trust: http.Trust = .system,
     proxy: ?http.Proxy = null,
@@ -29,7 +22,6 @@ pub const Net = struct {
     total_ns: u64 = 60 * std.time.ns_per_s,
 };
 
-/// Everything a step needs; large, so the caller keeps it off the stack.
 pub const Room = struct {
     response: [response_limit]u8,
     arena: [4 * response_limit]u8,
@@ -45,9 +37,7 @@ pub const Room = struct {
     }
 };
 
-/// A sign-in waiting for the browser: what `finish` needs, and the link.
 pub const Pending = struct {
-    // Where to sign in, with which client, for which scope: the record to store, without tokens.
     resource: Url = .{},
     issuer: Url = .{},
     client_id: Bounded(auth_record.max_client_bytes) = .{},
@@ -105,24 +95,14 @@ pub const Pending = struct {
 };
 
 pub const BeginError = discovery.MetadataError || error{
-    /// No resource or authorization server metadata answered.
     NoMetadata,
-    /// The authorization server offers no registration Rui can use: the person
-    /// must register a client and configure its id.
     NoRegistration,
     RegistrationRefused,
-    /// The configured client has a secret, but the token endpoint takes it in
-    /// no way Rui sends one.
     ClientAuthUnsupported,
     InvalidUrl,
     TooLong,
 };
 
-/// Finds where `configured` (the server URL in settings) signs in and gets a
-/// client (`client` when the person registered one, else Rui registers), so
-/// `pending` holds the link. `scope` is what the server's 401 asked
-/// for, if it said; `random` makes the state and PKCE verifier; `port` is the
-/// loopback port the browser will return to.
 pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?[]const u8, port: u16, random: *const [2 * authorize.secret_bytes]u8, net: Net, room: *Room, pending: *Pending) BeginError!void {
     defer room.wipe();
     pending.* = .{
@@ -140,8 +120,6 @@ pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?
         };
     } else return error.NoMetadata;
 
-    // Each fetch reuses the response buffer the metadata's values borrow: keep
-    // what later steps need before the next one.
     try fill(&pending.resource, resource.resource);
     try fill(&pending.issuer, resource.issuer);
     var scope_writer: std.Io.Writer = .fixed(&room.form);
@@ -198,10 +176,7 @@ pub const FinishError = error{
     IssuerMismatch,
     IssuerMissing,
     MissingCode,
-    /// The person or the server declined the sign-in.
     Declined,
-    /// The token endpoint did not answer; the code may still be good, but a
-    /// callback is redeemed once, so the person signs in again.
     Unanswered,
     InvalidGrant,
     InvalidClient,
@@ -210,17 +185,11 @@ pub const FinishError = error{
     InvalidAnswer,
     OutOfMemory,
     TooLong,
-    /// The record file could not be written.
     NotStored,
 };
 
-/// Redeems the browser's callback (`received`: the request target or the whole
-/// address) and stores the sign-in at `path`, replacing any there. Only this
-/// attempt's callback ends `pending`; anything else is refused and it waits on.
 pub fn finish(io: std.Io, pending: *Pending, received: []const u8, path: []const u8, net: Net, room: *Room, now_seconds: i64) FinishError!void {
     defer room.wipe();
-    // Text that is not this attempt's callback (a stray request to the listener,
-    // a wrong paste) leaves the attempt waiting; its own callback ends it.
     const query = try authorize.callbackQuery(pending.port, &pending.state, received);
     defer pending.wipe();
     const callback = try grant.readCallback(query, pending.issuer.slice(), pending.promised_iss, &room.decoded);
@@ -228,7 +197,6 @@ pub fn finish(io: std.Io, pending: *Pending, received: []const u8, path: []const
         .code => |code| code,
         .refused => return error.Declined,
     };
-    // The sign-in this one replaces, so its token is revoked once the new one is kept.
     room.previous = if (auth_file.read(path, &room.file) catch null) |previous| previous.* else .{ .generation = 0 };
     const form = grant.exchange(pending.client(), code, &pending.verifier, pending.port, pending.resource.slice(), &room.form, &room.authorization) catch return error.TooLong;
     var fields: [2]http.Field = undefined;
@@ -240,25 +208,18 @@ pub fn finish(io: std.Io, pending: *Pending, received: []const u8, path: []const
     if (room.previous.revocation()) |previous| _ = revoke(io, previous, net, room);
 }
 
-/// How the person's answer may arrive besides the browser's own return.
 pub const Wait = struct {
     paste: loopback.Paste,
     cancelled: *const fn () bool,
     wait_ns: i96,
-    /// Opens the link in the person's browser, where there is one.
     opener: ?os.LinkOpener = null,
 };
 
-/// What `run` shows the person while it waits.
 pub const Shown = union(enum) {
     link: []const u8,
-    /// A pasted line that was not the address the browser ended on; it names
-    /// the port that address starts with.
     stray_paste: u16,
 };
 
-/// Everything one whole sign-in holds; large and secret, so the caller keeps
-/// it off the stack, and `run` wipes it as it ends.
 pub const Rooms = struct {
     flow: Room,
     pending: Pending,
@@ -268,15 +229,12 @@ pub const Rooms = struct {
 
 pub const RunError = BeginError || FinishError || error{
     TimedOut,
-    /// Input ended and nothing listens, so no answer can arrive.
     NoAnswerSource,
     LoginInterrupted,
     LinkTooLong,
-    /// Waiting for the answer failed: the listener or the paste could not be read.
     WaitFailed,
 };
 
-/// `err` as the `RunError` it is, or `WaitFailed` for the wait's own failures.
 fn narrow(err: anyerror) RunError {
     inline for (@typeInfo(RunError).error_set.error_names.?) |name| {
         if (err == @field(anyerror, name)) return @field(RunError, name);
@@ -284,14 +242,10 @@ fn narrow(err: anyerror) RunError {
     return error.WaitFailed;
 }
 
-/// Signs in to the server at `configured` and stores the sign-in at `path`:
-/// shows the link, then waits for the browser to return to the listener or
-/// for the person to paste the address it ended on.
 pub fn run(io: std.Io, configured: []const u8, client: ?grant.Client, path: []const u8, net: Net, wait: Wait, rooms: *Rooms, display: anytype) RunError!void {
     defer std.crypto.secureZero(u8, std.mem.asBytes(rooms));
     var listener = loopback.listen(io, &registration.redirect_ports);
     defer if (listener) |*server| server.deinit(io);
-    // With no listener the person pastes, so any registered port serves.
     const port = if (listener) |server| server.socket.address.getPort() else registration.redirect_ports[0];
     var random: [2 * authorize.secret_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &random);
@@ -312,7 +266,6 @@ pub fn run(io: std.Io, configured: []const u8, client: ?grant.Client, path: []co
     }
 }
 
-/// Redeems the first address that is this attempt's callback; others are strays.
 fn Judge(comptime display: anytype) type {
     return struct {
         io: std.Io,
@@ -335,12 +288,8 @@ fn Judge(comptime display: anytype) type {
 }
 
 pub const SignedOut = enum {
-    /// No sign-in was stored.
     absent,
-    /// The authorization server confirmed the token is revoked.
     revoked,
-    /// The tokens are gone here, but the server offers no revocation or did not
-    /// confirm it, so they may stay valid there until they expire.
     unconfirmed,
 };
 
@@ -370,9 +319,7 @@ pub fn signOut(io: std.Io, path: []const u8, net: Net, room: *Room) SignOutError
 const sign_out_attempts = 3;
 
 pub const SignOutError = error{
-    /// The record file could not be read.
     Unreadable,
-    /// The record file could not be changed; the tokens are still there.
     NotStored,
 };
 
@@ -384,7 +331,6 @@ fn revoke(io: std.Io, revocation: auth_record.Revocation, net: Net, room: *Room)
     return answer.status == 200;
 }
 
-/// The header fields that carry a form to a token or revocation endpoint.
 fn formFields(form: grant.Form, buffer: *[2]http.Field) []const http.Field {
     buffer[0] = .{ .name = "content-type", .value = grant.content_type };
     const value = form.authorization orelse return buffer[0..1];
@@ -398,7 +344,6 @@ fn fill(field: anytype, value: []const u8) error{TooLong}!void {
 
 const Answer = struct { status: u16, body: []const u8 };
 
-/// A metadata document's body, or null when this address has none.
 fn get(io: std.Io, url: []const u8, net: Net, room: *Room) ?[]const u8 {
     const answer = send(io, .{ .url = url, .method = .get, .fields = &.{}, .body = "" }, net, room) orelse return null;
     return if (answer.status == 200) answer.body else null;
@@ -430,10 +375,6 @@ fn reply(buffer: []u8, status: []const u8, body: []const u8) []const u8 {
     return std.fmt.bufPrint(buffer, "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body }) catch unreachable;
 }
 
-/// A server that signs in by dynamic registration and revokes: its resource
-/// metadata, its authorization server's, the registration, the tokens and the
-/// revocation, in that order. Every exchange first tries HTTP/2 prior
-/// knowledge, which the HTTP/1.1 answer turns down, so each answer is served twice.
 const Fixture = struct {
     const not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     script: Script,
@@ -447,7 +388,6 @@ const Fixture = struct {
     const Served = enum { resource, server, registered, tokens, tokens_two, revoked };
     const sign_in = [_]Served{ .resource, .server, .registered, .tokens };
 
-    /// Serves `order`, each answer twice.
     fn start(self: *Fixture, order: []const Served) !void {
         self.answers[0] = not_found;
         self.script = .{ .reply = not_found, .more = self.answers[0 .. 1 + 2 * order.len] };
@@ -460,7 +400,6 @@ const Fixture = struct {
         const tokens = reply(&self.texts[3], "200 OK", "{\"access_token\":\"access.one\",\"token_type\":\"Bearer\",\"expires_in\":600,\"refresh_token\":\"refresh-one\",\"scope\":\"files:read\"}");
         const tokens_two = reply(&self.texts[5], "200 OK", "{\"access_token\":\"access.two\",\"token_type\":\"Bearer\",\"refresh_token\":\"refresh-two\"}");
         const revoked = reply(&self.texts[4], "200 OK", "");
-        // The resource's metadata is not under its path, so its root is tried first.
         for (order, 0..) |answer, index| {
             const bytes = switch (answer) {
                 .resource => prm,
@@ -525,8 +464,6 @@ test "a sign-in finds the authorization server, registers, links the browser and
 
     const path = try fixture.recordPath();
 
-    // Text that is not this attempt's callback is refused before anything is
-    // sent, and the attempt still takes its own.
     var strays: [4][256]u8 = undefined;
     for ([_]struct { []const u8, anyerror }{
         .{ "/favicon.ico", error.NotCallbackAddress },
@@ -535,7 +472,6 @@ test "a sign-in finds the authorization server, registers, links the browser and
         .{ "/auth/callback?code=c", error.StateMismatch },
         .{ "/auth/callback?state=x&state=y", error.StateMismatch },
         .{ try std.fmt.bufPrint(&strays[0], "/auth/callback?code=c&state={s}&state={s}", .{ &pending.state, &pending.state }), error.StateMismatch },
-        // This attempt's state with a repeated code is refused, and the attempt is left whole.
         .{ try std.fmt.bufPrint(&strays[1], "/auth/callback?code=c&code=d&state={s}", .{&pending.state}), error.InvalidCallback },
     }) |case| try std.testing.expectError(case[1], finish(io, pending, case[0], path, .{}, room, 1_000));
 
@@ -554,7 +490,6 @@ test "a sign-in finds the authorization server, registers, links the browser and
     try std.testing.expectEqual(@as(i64, 1_600), stored.expires_at);
 }
 
-/// Pastes this attempt's callback, after a stray line, once the link is shown.
 const TestPerson = struct {
     var pasted: [1024]u8 = undefined;
     var pasted_len: usize = 0;
@@ -643,7 +578,6 @@ test "a configured client signs in without registering, and its secret goes to t
     try finish(io, pending, try std.fmt.bufPrint(&callback, "/auth/callback?code=code-1&state={s}&iss=http%3A%2F%2F127.0.0.1%3A{d}", .{ &pending.state, fixture.script.port }), path, .{}, room, 1_000);
     const sent = fixture.sent();
     try std.testing.expect(std.mem.startsWith(u8, sent, "POST /token"));
-    // client_secret_basic: base64("own-app:own-secret").
     try std.testing.expect(std.mem.indexOf(u8, sent, "Basic b3duLWFwcDpvd24tc2VjcmV0") != null or std.mem.indexOf(u8, sent, "basic b3duLWFwcDpvd24tc2VjcmV0") != null);
     const stored = (try auth_file.read(path, &room.file)).?;
     try std.testing.expectEqualStrings("own-app", stored.client().id);

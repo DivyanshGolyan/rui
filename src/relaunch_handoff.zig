@@ -12,7 +12,6 @@ const store_owner_hex_len = @import("draft_image_store.zig").owner_hex_len;
 pub const Entry = struct {
     id: []const u8,
     snapshot: Input.Snapshot,
-    /// Each held image's digest in lowercase hex, naming its file in the handed-over draft image store.
     images: []const []const u8 = &.{},
 
     pub fn jsonStringify(self: Entry, json: anytype) !void {
@@ -40,7 +39,6 @@ pub const Prospect = struct {
     images: []const []const u8 = &.{},
 };
 
-/// The draft image store the relaunching TUI keeps open and locked across exec: its owner name and descriptor.
 pub const ImageStore = struct {
     owner: []const u8,
     fd: i32,
@@ -97,7 +95,6 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, store: []const u8) !std
 fn parse(gpa: std.mem.Allocator, source: anytype, store: []const u8) !std.json.Parsed(Payload) {
     const parsed = try std.json.parseFromTokenSource(Payload, gpa, source, .{
         .allocate = .alloc_always,
-        // A handoff from a build that copied images inline still restores every draft's text, without its images.
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -141,14 +138,12 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
     }
 }
 
-/// Each image names a file in the handed-over store by its digest, so images need that store.
 fn validateImages(payload: Payload, images: []const []const u8) !void {
     if (images.len == 0) return;
     if (images.len > Input.max_images or payload.image_store == null) return error.InvalidHandoffDraft;
     for (images) |name| if (parseDigest(name) == null) return error.InvalidHandoffDraft;
 }
 
-/// The digest a lowercase hex image name spells, or null when it spells none.
 pub fn parseDigest(name: []const u8) ?[32]u8 {
     var digest: [32]u8 = undefined;
     if (name.len != digest_hex_len) return null;
@@ -256,7 +251,6 @@ noinline fn retained(path: []const u8) void {
     _ = stderr.writeReceipt(out.buffered());
 }
 
-/// The file name of a handoff `path` names: only a valid name directly inside HOME's handoff directory.
 fn handoffName(home: []const u8, path: []const u8) error{InvalidHandoffPath}![]const u8 {
     var memory: [std.Io.Dir.max_path_bytes + directory_name.len + 1]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&memory);
@@ -288,7 +282,6 @@ test "a handoff path is accepted only as a valid name directly inside HOME's han
         const got = handoffName(row.home, row.path);
         if (row.want) |want| try std.testing.expectEqualStrings(want, try got) else try std.testing.expectError(error.InvalidHandoffPath, got);
     }
-    // The expected directory is joined into a fixed buffer: the longest HOME still fits, one byte more is refused.
     const longest: [std.Io.Dir.max_path_bytes]u8 = @splat('a');
     try std.testing.expectEqualStrings(name, try handoffName(&longest, &longest ++ "/.rui-relaunch/" ++ name));
     const too_long: [std.Io.Dir.max_path_bytes + 1]u8 = @splat('a');
@@ -357,7 +350,6 @@ test "handoff exact versioned bytes and owned round trip" {
 test "handoff carries up to the most images a draft holds by digest, in order, needs their store, and refuses one more" {
     const gpa = std.testing.allocator;
     const one = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-    // Held on the heap: a draft's full image list is too large for the stack.
     const most = try gpa.alloc([]const u8, Input.max_images);
     defer gpa.free(most);
     @memset(most, one);

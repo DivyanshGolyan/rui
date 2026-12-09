@@ -1,4 +1,3 @@
-//! How a retained failed provider response's files are named.
 const std = @import("std");
 const attempt = @import("attempt.zig");
 
@@ -8,7 +7,6 @@ pub const Part = enum {
     body_tmp,
     metadata_tmp,
 
-    /// A file left half-written by a retention that stopped.
     pub fn temporary(self: Part) bool {
         return self == .body_tmp or self == .metadata_tmp;
     }
@@ -25,7 +23,6 @@ pub fn nameFor(buffer: *NameBuffer, sequence: u64, binding: attempt.AttemptBindi
     }) catch unreachable;
 }
 
-/// A retained file's name, or null for any name retention never writes.
 pub fn parse(name: []const u8) ?Name {
     const prefix = "response-";
     if (!std.mem.startsWith(u8, name, prefix)) return null;

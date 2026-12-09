@@ -81,7 +81,6 @@ const Exchange = struct {
 
     const Change = union(enum) { sent, lost: Failure, answered: OwnedReply };
 
-    /// The outgoing allocation is no longer needed after any transition.
     fn transition(self: *Exchange, change: Change) ?[]u8 {
         const previous = self.wait;
         const delivery: Delivery = switch (previous) {
@@ -150,7 +149,6 @@ exchanges: [max_requests]?Exchange,
 cancels: Cancels,
 owned_bytes: usize,
 inbound: std.ArrayList(u8),
-// stderr is diagnostic data. Keep a prefix and keep draining after it is full.
 diagnostic: [4096]u8 = undefined,
 diagnostic_len: usize,
 
@@ -222,12 +220,10 @@ pub fn wakeAt(self: *const Connection) ?u64 {
     return if (self.status == .probing) @min(self.probe_due_ms, child_due.?) else child_due;
 }
 
-/// Snapshot for the event loop. A disabled slot has fd -1. Rebuild after each step.
 pub fn pollfds(self: *const Connection) [3]std.posix.pollfd {
     return self.child.pollfds(self.nextWrite() != null);
 }
 
-/// Queueing copies the wire bytes. Call arguments are the validated, split MCP tool arguments.
 pub fn queue(self: *Connection, request: Request) !Ticket {
     if (self.status != .ready or !self.child.acceptsWrites()) return error.ConnectionNotReady;
     if (self.next_id > max_request_id) return error.RequestIdsExhausted;
@@ -263,8 +259,6 @@ fn encode(self: *Connection, body: anytype) !Frame {
     var writer: std.Io.Writer = .fixed(allocated);
     try body.write(&writer);
     const count = compactLine(allocated[0..len]);
-    // Shared encoders keep the original HTTP JSON spelling. Only stdio drops
-    // line breaks outside strings, before appending its frame delimiter.
     if (std.mem.indexOfAny(u8, allocated[0..count], "\r\n") != null) return error.InvalidFrame;
     allocated[count] = '\n';
     return .{ .allocation = allocated, .len = count + 1 };
@@ -322,8 +316,6 @@ fn fromTicket(self: *Connection, ticket: Ticket) ?*?Exchange {
 
 const Output = union(enum) { cancel, exchange: usize };
 
-/// A partly written frame cannot be overtaken. A cancellation can pass frames
-/// that have never reached stdin, including an Action awaiting authorization.
 fn nextWrite(self: *const Connection) ?Output {
     if (!self.child.acceptsWrites()) return null;
     var oldest: ?usize = null;
@@ -344,8 +336,6 @@ pub fn mayAdvanceCall(self: *const Connection, ticket: Ticket) bool {
     };
 }
 
-/// The caller holds the Action dispatch handoff for each invocation. Queueing,
-/// polling, and stepping the connection cannot write any part of a call.
 pub fn advanceCall(self: *Connection, ticket: Ticket, now_ms: u64) WriteProgress {
     const slot = self.fromTicket(ticket) orelse return .ended;
     const exchange = &slot.*.?;
@@ -388,10 +378,6 @@ fn writeCancel(self: *Connection, now_ms: u64) void {
     if (self.cancels.offset == writer.buffered().len) self.cancels.pop();
 }
 
-/// Transfers a terminal reply (whose caller must deinit it) or the status of a
-/// request that ended before a complete response. Drain a subscription's
-/// earlier notices with takeNotice before taking its terminal completion.
-/// A foreign ticket is inert.
 pub fn take(self: *Connection, ticket: Ticket) ?Completion {
     const slot = self.fromTicket(ticket) orelse return null;
     const exchange = &slot.*.?;
@@ -407,7 +393,6 @@ pub fn takeNotice(self: *Connection, ticket: Ticket) ?Notice {
     return slot.*.?.notices.pop();
 }
 
-/// Cancel and release a ticket whose caller no longer needs its outcome.
 pub fn discard(self: *Connection, ticket: Ticket, now_ms: u64) void {
     self.cancel(ticket, now_ms);
     var completion = self.take(ticket) orelse return;
@@ -458,8 +443,6 @@ fn transition(self: *Connection, next: State, now_ms: u64) void {
     };
 }
 
-/// Advance bounded read work, one eligible control write, and child timers.
-/// The event loop supplies time and serializes all access to a generation.
 pub fn step(self: *Connection, now_ms: u64) void {
     self.child.service(.{ .poll = now_ms });
     if (self.status == .closed) return;
@@ -574,8 +557,6 @@ fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
     }
 }
 
-/// The transport delivers ordered wire notices. The shared listen line owns
-/// whether an acknowledgment or change advances the subscription.
 fn keepNotice(self: *Connection, id: u64, notice: Notice, now_ms: u64) void {
     const exchange = self.subscriber(id) orelse return;
     if (!exchange.notices.push(notice)) self.retire(.buffer_full, now_ms);

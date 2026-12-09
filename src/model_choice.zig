@@ -50,7 +50,6 @@ const fallback_entries = blk: {
 const fallback: picker.Menu = .{ .entries = &fallback_entries };
 
 props: Props = .{},
-/// What the person opened and focused, and the notes the picker shows; the step core decides it.
 state: step.State = .{},
 source: ?Source = null,
 revision: u64 = 0,
@@ -62,8 +61,6 @@ editor: Editor = .initLocked(&.{}, .line_refusals_release),
 pasting: bool = false,
 hits: []const usize = &.{},
 hover: Hover = .{},
-/// Copy of the focused entry id, taken while the menu it names is still valid.
-/// A replaced source frees its old entries, so a rebind finds the row by id here.
 kept_bytes: [catalog.max_model_bytes]u8 = undefined,
 kept_len: usize = 0,
 
@@ -82,7 +79,6 @@ fn keepFocus(self: *Self) void {
     self.kept_len = id.len;
 }
 
-/// Points the open picker at a replacement of its source the step chose, and keeps the query.
 fn bind(self: *Self, menu: *const picker.Menu, revision: u64, bound: step.Bound) void {
     self.menu = menu;
     self.revision = revision;
@@ -100,7 +96,6 @@ pub fn isActive(self: *const Self) bool {
     return self.state.active;
 }
 
-/// Whether the open picker takes a typed model ID.
 pub fn takesTyped(self: *const Self) bool {
     return self.state.active and self.state.accept_typed;
 }
@@ -207,12 +202,10 @@ fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     return surface;
 }
 
-/// The provider the picker opens on and picks for; it stays readable after a pick closes the picker.
 pub fn pickProvider(self: *const Self) *const connection.Name {
     return &self.state.provider;
 }
 
-/// Whether the picker that closed with a pick was the startup one, which takes a typed model ID.
 pub fn pickedForStartup(self: *const Self) bool {
     return !self.state.active and self.state.accept_typed;
 }
@@ -546,7 +539,6 @@ test "Model choice marks the current value in quiet ink on its row's own backgro
     const quiet: vaxis.Style = .{ .fg = .{ .index = 5 }, .dim = true };
     choice.present(.{ .unicode = true, .userdata = &fixture, .on_pick = Fixture.pickModel, .ground = ground, .selection = selection, .quiet = quiet });
     choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.2");
-    // The cursor opens on the current value (row 1): its mark is quiet ink on the selection tint, and the id is at column 5.
     var drawn = try choice.widget().draw(draw_ctx);
     var on_selection = quiet;
     on_selection.bg = selection.bg;
@@ -554,7 +546,6 @@ test "Model choice marks the current value in quiet ink on its row's own backgro
     try std.testing.expectEqual(on_selection, drawn.readCell(3, 1).style);
     try std.testing.expectEqualStrings("g", drawn.readCell(5, 1).char.grapheme);
     try std.testing.expectEqual(selection, drawn.readCell(5, 1).style);
-    // Moved down, the current row is not lit: its mark keeps the ground and nothing else is tinted by it.
     try press(&choice, &ctx, vaxis.Key.down);
     drawn = try choice.widget().draw(draw_ctx);
     var on_ground = quiet;
@@ -564,7 +555,6 @@ test "Model choice marks the current value in quiet ink on its row's own backgro
     try std.testing.expectEqual(ground, drawn.readCell(5, 1).style);
     try std.testing.expectEqualStrings(" ", drawn.readCell(3, 2).char.grapheme);
     try std.testing.expectEqual(selection, drawn.readCell(5, 2).style);
-    // ASCII shows the same mark column with a plus.
     choice.present(.{ .unicode = false, .userdata = &fixture, .on_pick = Fixture.pickModel, .ground = ground, .selection = selection, .quiet = quiet });
     choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.2");
     drawn = try choice.widget().draw(draw_ctx);
@@ -584,7 +574,6 @@ test "SUI-246 Model choice lights the row Enter picks from the moment it opens, 
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 6 }, .cell_size = .{} };
     const Step = enum { opened, typed, moved };
-    // Each step: what happens, the one lit row, and what Enter then picks.
     const cases = [_]struct { step: Step, lit: u16, picks: []const u8 }{
         .{ .step = .opened, .lit = 1, .picks = "gpt-5.2" },
         .{ .step = .typed, .lit = 0, .picks = "gpt-5.3" },
@@ -732,10 +721,8 @@ test "Model choice opened over a held menu while its list reads stays open on th
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    // The open lands while the Host's list is still being read: the held menu is what the picker shows.
     choice.openSource(.{ .context = &reading, .read = Reading.read }, provider_route.nameOf(.codex), "held-b");
     try std.testing.expect(choice.state.active);
-    // The read lands and replaces the held menu: the picker stays open, and Enter picks the entry focused on the held menu.
     reading.menu = &replaced;
     reading.revision = 2;
     try std.testing.expect(choice.validate());
@@ -749,12 +736,10 @@ const swap_old = [_]picker.Entry{
     .{ .id = "old-b", .known = false, .catalogued = false, .providers = swap_providers },
 };
 const swap_new_a: picker.Entry = .{ .id = "new-a", .known = false, .catalogued = false, .providers = swap_providers };
-/// Replacements that still list the focused old-b.
 const swap_retained = [_][]const picker.Entry{
     &.{ swap_new_a, swap_old[1] },
     &.{ swap_old[1], swap_old[0] },
 };
-/// Replacements that drop the focused old-b.
 const swap_removed = [_][]const picker.Entry{
     &.{swap_old[0]},
     &.{},
@@ -849,10 +834,8 @@ test "Model choice keeps a focused entry the replacement still lists, by keyboar
             try std.testing.expect(choice.validate());
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
             if (operation == 0) {
-                // Keyboard: the focus did not move, so Enter picks the row the user already sees.
                 try press(&choice, &ctx, vaxis.Key.enter);
             } else {
-                // Mouse: every replacement row is drawn in order, so old-b sits at its index in the replacement.
                 _ = try choice.widget().draw(draw_ctx);
                 const y = for (entries, 0..) |entry, index| {
                     if (std.mem.eql(u8, entry.id, "old-b")) break index;
@@ -881,7 +864,6 @@ test "Model choice cancels when a replacement drops its focused entry, by keyboa
             if (operation == 0) {
                 try press(&choice, &ctx, vaxis.Key.enter);
             } else {
-                // The click lands on the row the old list drew at y = 1, which the replacement no longer lists.
                 try choice.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 1, .col = 4 } });
             }
             try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
@@ -1043,7 +1025,6 @@ test "Model choice Panel field keeps its input visible and compacts indented mat
             try std.testing.expectEqualStrings(" ", screen.readCell(0, @intCast(7 + y)).?.char.grapheme);
             try std.testing.expectEqualStrings(if (std.mem.eql(u8, entries[index].id, choice.state.current)) "✓" else " ", screen.readCell(3, @intCast(7 + y)).?.char.grapheme);
             try std.testing.expectEqualStrings("m", screen.readCell(5, @intCast(7 + y)).?.char.grapheme);
-            // The mark is quiet ink on its row's background, and the id starts two cells after the mark, at column 5.
             const mark_style = screen.readCell(3, @intCast(7 + y)).?.style;
             try std.testing.expectEqual(choice.props.quiet.dim, mark_style.dim);
             try std.testing.expectEqual(choice.props.quiet.fg, mark_style.fg);

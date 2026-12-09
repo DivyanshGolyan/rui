@@ -172,8 +172,6 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),
                 .target = target,
-                // The RSQL collector only exports data. Native Mac CI executes
-                // these unit roots separately from the optimized product actors.
                 .optimize = if (collecting_store or debug_macos_units) .Debug else .ReleaseSafe,
                 .strip = darwin.unitStrip(test_filters.len, target),
             }),
@@ -198,7 +196,6 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     runs.set(.native_pair, native.final);
     if (test_filters.len != 0) runs.set(native_group.filtered, native.final);
     const test_step = b.step(root(.filtered).target, "Run unit, Store, and protocol tests");
-    // Compile the same owner with the product option off as a separate root.
     const pause_product = b.addTest(.{
         .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,
         .name = "pause-product-compile-out",
@@ -315,8 +312,6 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     });
     _ = product.useOs(b, signal_stack_probe_root);
     const signal_stack_probe = ci.run(b.addExecutable(.{
-        // The handler's stack behaviour depends on codegen, so outside the PR tier the probe is
-        // built with LLVM like the shipped binaries.
         .use_llvm = if (pr_ci) false else null,
         .name = "rui-signal-stack-probe",
         .root_module = signal_stack_probe_root,
@@ -325,8 +320,6 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     test_step.dependOn(&signal_stack_probe.step);
     native_step.dependOn(&signal_stack_probe.step);
 
-    // The platform owner is a module of its own, so no other root runs its
-    // tests. They take milliseconds, so they run whole under any filter.
     const run_os_tests = ci.run(b.addTest(.{
         .name = "unit-os",
         .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,
@@ -336,8 +329,6 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     test_step.dependOn(&run_os_tests.step);
     native_step.dependOn(&run_os_tests.step);
 
-    // Value modules shared with other build modules are modules of their own,
-    // so no other root runs their tests either; they run with the logic cores.
     for ([_]struct { []const u8, *std.Build.Module }{
         .{ "unit-http1", product.addHttp1Root(b, target) },
         .{ "unit-url", product.addUrlRoot(b, target) },

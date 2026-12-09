@@ -21,7 +21,6 @@ pub const Layer = union(enum) {
 };
 
 pub const Target = enum { list, settings_row, feed, input, back, connection, model, effort, info, latest, details, needs, tools, stop };
-/// Where the chat's keys go: the feed's items, the chat box, or a footer choice.
 pub const Field = enum { feed, input, model, effort };
 pub const FooterField = enum { connection, model, effort };
 pub const FooterFocus = Field;
@@ -62,7 +61,6 @@ pub const Frame = struct {
     pub fn count(self: *const Frame) usize {
         return self.len;
     }
-    /// A modal candidate holds the keyboard: Tab and the root's own keys stay inside it.
     pub fn isModal(self: *const Frame) bool {
         return self.modal;
     }
@@ -71,7 +69,6 @@ pub const Frame = struct {
     }
 };
 
-/// What a key means to the focus and app rules. tui_keys maps keys to intents; this file never sees a key.
 pub const Intent = enum { exit, escape, overview, next, previous };
 
 pub fn tabNext(order: []const Target, current: Target, reverse: bool) ?Target {
@@ -120,7 +117,6 @@ pub const State = struct {
     pasting: bool = false,
     clipboard_generation: u64 = 0,
 
-    /// A bracketed paste is arriving: its keys are text, not commands.
     pub fn inPaste(self: State) bool {
         return self.pasting;
     }
@@ -129,18 +125,14 @@ pub const State = struct {
         return self.layer.signInOpen();
     }
 
-    /// The first-run sign-in: it covers the main screen while no default chat setting exists yet, so Esc cannot
-    /// leave it and the overview waits behind it.
     pub fn firstRunSignIn(self: State, has_default: bool) bool {
         return self.signInOpen() and !self.settingsOpen() and !has_default;
     }
 
-    /// No dialog covers the panes.
     pub fn onMain(self: State) bool {
         return self.layer == .main;
     }
 
-    /// Whether keys go to the chat side (its input or a chat button) rather than the list side.
     pub fn chatKeys(self: State) bool {
         return switch (self.area) {
             .main, .button => true,
@@ -148,12 +140,10 @@ pub const State = struct {
         };
     }
 
-    /// The list's Settings row has the keyboard.
     pub fn onSettingsRow(self: State) bool {
         return self.area == .settings_row;
     }
 
-    /// The list itself has the keyboard, so the root shows the caret a list field drew.
     pub fn listCaret(self: State) bool {
         return self.area == .list;
     }
@@ -163,12 +153,10 @@ pub const State = struct {
         return self.clipboard_generation;
     }
 
-    /// Whether keys go to the chat's draft: the main screen, its main area, and the draft field.
     pub fn draftFocused(self: State) bool {
         return self.layer == .main and self.mainFocused() and self.field == .input;
     }
 
-    /// The footer field that holds focus, while the main area has it.
     pub fn mainField(self: State) ?Field {
         return if (self.mainFocused()) self.field else null;
     }
@@ -237,24 +225,16 @@ pub const Input = union(enum) {
     pub const Mouse = enum { click, list_click, chat_click, divider_press, wheel, motion };
 };
 
-/// A mouse event as the root read it: what the terminal reported, and where on the drawn screen it fell.
 pub const Pointer = struct {
-    /// A wheel or trackpad scroll.
     wheel: bool,
     motion: bool,
-    /// A press of the left button without Alt.
     left_press: bool,
-    /// Inside the drawn screen.
     inside: bool,
-    /// The side of the side-by-side panes under it; null when no split is drawn there.
     side: ?Side,
-    /// The one pane in front shows the list.
     list_pane: bool,
 
     pub const Side = enum { list, divider, chat };
 
-    /// What the event means to the app: a scroll or a move whatever else it was; a press on the list, the divider or
-    /// the chat; or else a plain click, which only a drawn target under it turns into an activation.
     pub fn mouse(self: Pointer) Input.Mouse {
         if (self.wheel) return .wheel;
         if (self.motion) return .motion;
@@ -297,7 +277,6 @@ pub const Effects = struct {
 
 pub const Pane = enum { overview, session, settings, sign_in };
 
-/// The pane in front: a covering layer's page, or else the main column's pane.
 pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
     return switch (state.layer) {
         .main => backgroundPane(state, session_open, wide),
@@ -306,34 +285,28 @@ pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
     };
 }
 
-/// How the root lays its panes out: the pane in the main column, and whether the list sits beside it.
 pub const Layout = struct {
     split: bool,
     pane: Pane,
 
-    /// Whether the list is on screen: beside the pane in front, or as that pane.
     pub fn showsList(self: Layout) bool {
         return self.split or self.pane == .overview;
     }
 };
 
-/// The layout the root's focus and clicks follow: a dialog's own pane when one is open.
 pub fn layout(state: State, session_open: bool, wide: bool) Layout {
     const pane = mainPane(state, session_open, wide);
     return .{ .split = wide and pane != .overview, .pane = pane };
 }
 
-/// The layout the root draws: a covering dialog keeps the panes behind it as they were.
 pub fn drawnLayout(state: State, session_open: bool, wide: bool) Layout {
     if (state.onMain()) return layout(state, session_open, wide);
     const pane = backgroundPane(state, session_open, wide);
     return .{ .split = wide and pane != .overview, .pane = pane };
 }
 
-/// What a focus owner projects for one frame: how many candidates it wrote, and whether one is modal.
 pub const Projection = struct { len: usize, modal: bool = false };
 
-/// The main column's pane, which a covering layer draws over without changing.
 pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
     const chat_shown = session_open and (wide or switch (state.area) {
         .list, .settings_row => false,
@@ -342,10 +315,8 @@ pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
     return if (chat_shown) .session else .overview;
 }
 
-/// The narrowest screen, in columns, that shows the list beside an open chat; a narrower one shows them in turn.
 pub const split_at = 100;
 
-/// Whether a screen this many columns wide shows the list beside an open chat.
 pub fn sideBySide(width: u16) bool {
     return width >= split_at;
 }
@@ -363,7 +334,6 @@ fn navigated(layer: Layer, page: Effects.Page) Effects {
     return .{ .page = page, .focus = top, .redraw = true };
 }
 
-/// The one transition for the input state: every write to `area` and `layer` happens in `transition`.
 pub fn step(state: *State, facts: Facts, input: Input) Effects {
     const could_paste = state.clipboardDestination() != null;
     const effects = transition(state, facts, input);
@@ -518,7 +488,6 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
 
     if (state.layer == .main and input == .mouse and !facts.frame.modal and facts.mouse_target != null and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click)) {
         const target = facts.mouse_target.?;
-        // A click in the feed acts on what it hits and leaves the keys in the chat box; only Shift+Tab gives the feed the keys.
         const focus = focusFor(if (target == .connection or target == .model or target == .effort or target == .feed) .input else target, .{ .redraw = true });
         state.area = focus.area;
         return focus.effects;
@@ -561,7 +530,6 @@ pub fn currentFocus(state: State) Target {
 
 const Focused = struct { area: Area, effects: Effects };
 
-/// Where focus lands for `target`, and the effects that go with it. Callers store `area`.
 fn focusFor(target: Target, base: Effects) Focused {
     var effects = base;
     switch (target) {
@@ -907,7 +875,6 @@ test "Layer answers settings and sign-in open from the one union" {
 pub const DraftKey = enum { left, other };
 pub const DraftTake = enum { edit, list };
 
-/// Left with the caret at the start of the draft goes back to the list and keeps the draft; anywhere else it moves the caret.
 pub fn draftKey(at_start: bool, key: DraftKey) DraftTake {
     return if (at_start and key == .left) .list else .edit;
 }

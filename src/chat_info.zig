@@ -62,20 +62,14 @@ pub const Backend = struct {
     choose_draft: ?*const fn (*anyopaque, DraftEdit) anyerror!void = null,
 };
 
-/// What the chat screen gives the panel each frame.
 pub const Props = struct {
     caps: Caps = .{},
-    /// The copy action shows that its answer was just copied.
     copied: bool = false,
-    /// The settings of a chat not created yet, which the panel edits instead of a Session.
     draft: ?DraftChoice = null,
-    /// How the panel's last save, archive or copy stands.
     save: SaveState = .idle,
-    /// The Configure an unconfirmed save waits on.
     configure_latest: ?@import("configure_outcome.zig").Original = null,
 };
 
-/// Takes the screen's props and lays the panel out from them.
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
     self.bind();
@@ -99,12 +93,10 @@ rows: info_rows.State = .{},
 props: Props = .{},
 backend: Backend,
 home: []const u8 = "",
-/// The last read of the Session, a runtime cache the panel draws from.
 read: ChatRead = .{},
 panel: Panel = .{ .props = .{ .title = "Chat", .action_gap = 1, .bottom_gap = true, .top_rule = false } },
 fields: [rename_row]Panel.Field = undefined,
 actions: [3][]const u8 = undefined,
-/// The effort labels the open effort choice shows; the panel points into them.
 effort_choices: setting_words.EffortChoices = .{},
 editing: chat_edit.Editing = .none,
 model_choice: ModelChoice = .{},
@@ -158,7 +150,6 @@ pub fn standaloneUnconfirmed(self: *const Self) bool {
     return info_rows.standaloneUnconfirmed(self.rows);
 }
 
-/// A save, archive or copy from the panel is out.
 pub fn saving(self: *const Self) bool {
     return self.rows.saving != null;
 }
@@ -181,7 +172,6 @@ fn drawStandalone(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     return surface;
 }
 
-/// Whether a read of the Session has landed.
 pub fn hasRead(self: *const Self) bool {
     return self.read.ready;
 }
@@ -216,7 +206,6 @@ fn cancelEdit(self: *Self) void {
 
 pub fn capture(self: *Self, outcome: enum { failed, retained, shown }) void {
     self.read.capture_failed = outcome == .failed;
-    // A status re-read updates the values only: a save's outcome stays until its owner clears it.
     if (outcome == .shown and !self.hasChoice() and self.rows.saving == null) self.readSession();
 }
 
@@ -468,7 +457,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
-    // A click elsewhere closes the tools checklist, and its draft goes with it.
     if (self.panel.listCursor(tools_row) == null) self.editing.listClosed();
     if (self.editing.chosen()) |selected| {
         if (input == .key_press and input.key_press.matches(' ', .{})) {
@@ -639,7 +627,6 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     panel_props.stacked_actions = action_width > size.width;
     panel_props.action_gap = 1;
     self.panel.present(panel_props);
-    // Chat info fills the sidebar's width, so its rows and highlight reach the sidebar's edge.
     var surface = try self.panel.widget().draw(ctx.withConstraints(.{ .width = size.width }, ctx.max));
     surface.widget = self.bodyWidget();
     return surface;
@@ -659,8 +646,6 @@ fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const refresh_label = if (caps.unicode) " Couldn't refresh · esc " else " Couldn't refresh . esc ";
     const show_refresh = self.read.ready and self.read.failed() and
         ctx.max.size().width >= ctx.stringWidth(refresh_label) + 2;
-    // Only the labels: on the composer box's bottom edge the chat chrome turns the ground around them into the box's line,
-    // leaving one ground cell either side of each, so the name starts two cells in and esc ends one cell early.
     const footer: Footer = .{
         .left = try Panel.displayText(ctx.arena, name, caps.unicode),
         .right = if (show_refresh) refresh_label else "esc ",
@@ -1334,7 +1319,6 @@ test "Chat info footer draws only quiet labels, leaving the edge cells around th
         page.present(fixture.props());
         const surface = try page.footerWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
         const plain = widget_style.of(fixture.props().caps, .{ .colour = .quiet });
-        // The name starts two cells in and esc ends one cell early: the chat chrome draws the box's line around them.
         for (surface.buffer, 0..) |cell, col| {
             try std.testing.expectEqual(plain, cell.style);
             const expected = if (col >= 2 and col < 2 + page.title().len) page.title()[col - 2] else if (col >= width - 4 and col < width - 1) "esc"[col - (width - 4)] else ' ';
@@ -1690,7 +1674,6 @@ test "Chat info Rename recovers refused input without reopening its field" {
         try std.testing.expectEqual(@as(u3, 0), page.rename_editor.area.partial_length);
         try std.testing.expect(!page.rename_editor.pasting());
         for ([_]u16{ 99, 46 }) |width| {
-            // A key with no meaning here types nothing and says nothing.
             try std.testing.expectEqual(fault != .unbound, std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 12), "couldn't be entered") != null);
         }
         if (caret == 0) try press(&page, &ctx, vaxis.Key.right);
@@ -1782,7 +1765,6 @@ test "Chat info drops the tools draft when a click closes the tools checklist" {
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.editing.chosen() != null and page.panel.listCursor(tools_row) != null);
     _ = try page.widget().draw(draw_ctx);
-    // The Effort row, above the open checklist.
     try page.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 98, .row = 1, .button = .left, .type = .press, .mods = .{} } });
     try std.testing.expect(page.panel.listCursor(tools_row) == null);
     const tools_before = page.read.session.tools;
@@ -1889,7 +1871,6 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     const picker = @import("model_picker.zig");
     const entries = comptime blk: {
         var result: [10]picker.Entry = undefined;
-        // The picker opens focused on the session model, so the replacement lists it: the focus stays put.
         for (&result, 0..) |*entry, index| entry.* = .{ .id = if (index == 0) "gpt-6.1-sol" else std.fmt.comptimePrint("model-{d}", .{index}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
         break :blk result;
     };
@@ -1914,12 +1895,10 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     page.model_choice.revision = live.revision;
     const first = try page.standaloneWidget().draw(ctx);
     try std.testing.expect(first.size.height > 0);
-    // A revision bump while the menu is still held rebinds the open picker: it stays open on the same menu.
     live.revision += 1;
     const rebound = try page.standaloneWidget().draw(ctx);
     try std.testing.expect(rebound.size.height > 0);
     try std.testing.expect(page.standaloneOpen());
-    // Releasing the held menu ends the borrow: the draw is empty and does not fall through to the page.
     live.menu = null;
     const closed = try page.standaloneWidget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), closed.size.height);
@@ -1999,7 +1978,6 @@ test "SUI-136 a status re-read keeps an unconfirmed outcome in the panel and the
         try press(&page, &ctx, vaxis.Key.enter);
         fixture.state_value = .unconfirmed;
         try tick(&page, &fixture, &ctx);
-        // The Host may have applied the edit; the re-read shows its value beside the notice.
         fixture.session.permission = .ask;
         page.capture(.shown);
         try std.testing.expectEqualStrings(" · not confirmed · /requests", page.rows.notes[row].?);

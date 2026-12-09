@@ -1,7 +1,3 @@
-//! A press over the chat feed that the person holds and drags: whether it copies or quotes, where
-//! it began and where it reached, the link it may click, its phase and its edge scrolling. The feed
-//! view finds spots and runs the copy; every rule for the held press is here.
-
 const std = @import("std");
 const copy_gesture = @import("copy_gesture.zig");
 const interruption = @import("interruption.zig");
@@ -13,29 +9,21 @@ pub const Button = struct {
     left: bool,
     modified: bool = false,
 
-    /// A plain left click: what links, reveals and opens answer to.
     pub fn plain(self: Button) bool {
         return self.left and !self.modified;
     }
 };
 
-/// `Spot` is a place in the feed's text, `Quote` what a quote inserts into, `Link` the link-click
-/// machine, `View` the feed position the drag was last drawn from and `Size` the feed's size.
 pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type, comptime View: type, comptime Size: type) type {
     return struct {
         const Self = @This();
 
         pub const Purpose = union(enum) { copy, quote: Quote };
-        /// What a cancel did: dropped the press, held it as cancelled until release, or left it alone.
         pub const Cancel = enum { dropped, cancelled, kept };
-        /// What a pointer event does to a cancelled copy: swallow it, end the press, or pass it on.
         pub const Stale = enum { pass, consume, consume_and_end, end };
-        /// What a drag does: nothing, swallow it, or move the head (first move starts the drag).
         pub const Drag = enum { ignore, consume, start, update };
         pub const LinkHit = Link.Hit;
         pub const LinkTarget = @FieldType(Link.Hit, "target");
-        /// What a release finishes: nothing, a copy of the dragged range, a pressed link (opened when it
-        /// is still under the pointer), or a click at the press (`plain` when both press and release were).
         pub const Release = union(enum) { none, copy, link: ?LinkTarget, click: struct { plain: bool } };
 
         purpose: Purpose = .copy,
@@ -50,8 +38,6 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
         view: ?View = null,
         row: u32 = 0,
 
-        /// A left press at `at`; `button.plain` when no modifier is held, `fresh` when the drawn frame is current,
-        /// `hit` the link under the pointer.
         pub fn begin(purpose: Purpose, button: Button, fresh: bool, at: text_drag.Cell, size: Size, spot: Spot, hit: ?LinkHit) Self {
             const plain = button.plain();
             var self: Self = .{ .purpose = purpose, .plain = plain and fresh, .press = at, .size = size, .anchor = spot, .head = spot, .phase = copy_gesture.step(.idle, .press).phase };
@@ -70,7 +56,6 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             return self.purpose == .quote;
         }
 
-        /// What a quote inserts into; null for a copy.
         pub fn quoted(self: *const Self) ?Quote {
             return switch (self.purpose) {
                 .copy => null,
@@ -82,7 +67,6 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             return self.phase == .dragging;
         }
 
-        /// Pressed or dragging: the person still holds the button.
         pub fn holding(self: *const Self) bool {
             return self.phase == .pressed or self.phase == .dragging;
         }
@@ -91,7 +75,6 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             return self.phase == .cancelled;
         }
 
-        /// A quote is dropped outright; a copy waits, cancelled, for its release.
         pub fn cancel(self: *Self) Cancel {
             if (self.purpose != .copy) return .dropped;
             const transition = copy_gesture.step(self.phase, .cancel);
@@ -102,7 +85,6 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             return .cancelled;
         }
 
-        /// A pointer event while a copy is cancelled: drags and the release are swallowed until the press ends.
         pub fn stale(self: *Self, input: copy_gesture.Input) Stale {
             if (self.purpose != .copy or self.phase != .cancelled) return .pass;
             const transition = copy_gesture.step(self.phase, input);
@@ -115,19 +97,16 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             };
         }
 
-        /// Whether bare motion shows the button is up, so a copy's press is over.
         pub fn retiredByMotion(self: *const Self) bool {
             if (self.purpose != .copy) return false;
             return copy_gesture.step(self.phase, .motion).effect == .retire;
         }
 
-        /// Whether a new press replaces this one.
         pub fn replacedByPress(self: *const Self) bool {
             if (self.purpose == .quote) return true;
             return copy_gesture.step(self.phase, .press).effect == .restart;
         }
 
-        /// Whether a copy drawn at another size, or a quote whose frame went stale, ends.
         pub fn outdated(self: *const Self, size: Size, current: bool) bool {
             return (self.purpose == .copy and self.size.width != 0 and !std.meta.eql(self.size, size)) or !current;
         }
@@ -146,8 +125,6 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             };
         }
 
-        /// The feed was drawn from `view` at `row`. While dragging, a moved view means the head follows
-        /// the edge the pointer is held at: the returned edge names which one; the caller finds its spot.
         pub fn redrawn(self: *Self, view: ?View, row: u32) text_drag.Edge {
             const moved = !std.meta.eql(self.view, view) or self.row != row;
             self.view = view;
@@ -159,7 +136,6 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             self.head = head;
         }
 
-        /// The head reached `head`, drawn from `view` at `row`; `edge_row` is the pointer's row in a feed `height` tall.
         pub fn reached(self: *Self, head: Spot, view: ?View, row: u32, edge_row: i32, height: u16, now_ms: u64) void {
             self.head = head;
             self.view = view;
@@ -167,8 +143,6 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             self.edge_scroll.held(edge_row, height, now_ms);
         }
 
-        /// Ends the press with `button` let go at `at`, over the link `hit`. A quote finishes only when it
-        /// was dragged and let go by the left button (or none).
         pub fn release(self: *Self, at: text_drag.Cell, button: Button, hit: ?LinkHit) Release {
             const was_dragging = self.phase == .dragging;
             const transition = copy_gesture.step(self.phase, .{ .release = std.meta.eql(at, self.press) });

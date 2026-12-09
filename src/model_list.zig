@@ -123,8 +123,6 @@ pub const Entry = struct {
     policy: ?*const connection.Connection = null,
 };
 
-/// The Host's refusal memory as a reply reads it: a model the connection refused at its current epoch.
-/// Fixtures and fake lists pass `unrefused`.
 pub const Unrefused = struct {
     pub fn modelRefused(_: Unrefused, _: connection.Name, _: []const u8) bool {
         return false;

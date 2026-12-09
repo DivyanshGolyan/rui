@@ -66,8 +66,6 @@ function body(store: string, request: SessionSearchRequest): string {
 	} satisfies Schemas["SessionSearchRequest"]);
 }
 
-// Six JSON bytes per escaped source byte, 16 hits with up to 8 witnesses each,
-// 160 bytes per snippet, 100 per label and 512 per cursor fit within 256 KiB.
 const maxPageBytes = 256 * 1024;
 
 function invalid(): never {

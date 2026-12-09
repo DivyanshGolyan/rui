@@ -10,7 +10,6 @@ pub const Snippet = Bounded(160);
 pub const capacity = 64;
 pub const session_limit = 1024;
 
-/// Where a matched Activity sits in its chat's transcript.
 pub const Activity = struct { position: u64, ordinal: u64 };
 
 pub const Target = struct {
@@ -18,12 +17,10 @@ pub const Target = struct {
     position: u64,
     ordinal: u64,
 
-    /// The chat the match is in.
     pub fn chat(self: Target) Reference {
         return self.session;
     }
 
-    /// The matched Activity within its chat.
     pub fn activity(self: Target) Activity {
         return .{ .position = self.position, .ordinal = self.ordinal };
     }
@@ -34,7 +31,6 @@ pub const Row = struct {
     label: ?Label,
     snippet: Snippet,
     highlight: struct { offset: u16, length: u16 } = .{ .offset = 0, .length = 0 },
-    /// `label`: the chat's own name matched, and `snippet` is that name.
     kind: enum { user, assistant, call, label } = .user,
     archived: bool,
 };
@@ -65,14 +61,11 @@ pub const Presentation = struct {
     limited: bool,
 };
 
-/// What a key does in search besides editing the query. The shell's editor, the one the chat box uses,
-/// owns editing and reports the query it holds as `typed`.
 pub const Action = enum { previous, next, enter, refresh };
 
 pub const Event = union(enum) {
     open: bool,
     close,
-    /// The query and caret as the editor holds them after an edit or caret move.
     typed: struct { text: []const u8, cursor: usize },
     key: Action,
     choose: Choice,
@@ -98,7 +91,6 @@ pub const Effect = struct {
     cancel: bool = false,
 };
 
-/// Owns the search interaction, including requests and their selected targets.
 pub const Search = struct {
     const Phase = enum { idle, loading, ready, paging, building, failed, unsupported };
     opened: bool = false,
@@ -132,8 +124,6 @@ pub const Search = struct {
             .status = switch (self.phase) {
                 .idle => .idle,
                 .loading => .loading,
-                // A page can come back empty with more to read: the Host scans a slice of candidates per page.
-                // Until a row arrives or the Host says it has no more, the search is still searching.
                 .paging => if (self.count == 0) .loading else .ready,
                 .ready => .ready,
                 .building => .building,
@@ -175,7 +165,6 @@ pub const Search = struct {
                 if (!self.opened) return effect;
                 switch (key) {
                     .previous, .next => {
-                        // Moving only moves the highlight; Enter or a click opens the chat at the hit.
                         if (self.count != 0) {
                             const index = self.selected orelse 0;
                             self.selected = if (key == .previous) (if (index == 0) self.count - 1 else index - 1) else (index + 1) % self.count;
@@ -358,7 +347,6 @@ pub const Search = struct {
     }
 };
 
-/// The query stays one line: a pasted line break or tab separates words like a space.
 pub fn oneLine(text: []u8) bool {
     var changed = false;
     for (text) |*byte| if (byte.* == '\n' or byte.* == '\r' or byte.* == '\t') {
@@ -368,39 +356,24 @@ pub fn oneLine(text: []u8) bool {
     return changed;
 }
 
-/// A press as search's routing reads it; src/tui_keys.zig says which keys are which.
 pub const Press = enum {
-    /// A paste's start or end.
     paste_edge,
-    /// Closes search.
     close,
-    /// Steps through the results from wherever the keyboard is.
     step,
-    /// The app's own keys that leave the overview or refocus search.
     app,
-    /// Moves focus; the query is one line, so a newline does too.
     focus,
-    /// Typing.
     text,
-    /// Any other key.
     key,
-    /// Not a key or a paste edge.
     other,
 };
 
-/// A press on the overview: whether search is open on the main layer, whether search holds the keyboard (the
-/// press came from the list, or no chat is open), and whether it is part of a paste.
 pub const Arrival = struct { open: bool, owns: bool, press: Press, pasted: bool };
 
 pub const Route = union(enum) {
-    /// The overview's own keys take it.
     app,
-    /// Search takes it first; what happens when search leaves it.
     search: enum { swallow, app },
 };
 
-/// Where a press on the overview goes. Search replaces the roster, so a key it leaves cannot act on a hidden
-/// selection: only the app's own keys, typed, pass on.
 pub fn route(arrival: Arrival) Route {
     if (!arrival.open) return .app;
     switch (arrival.press) {
@@ -414,15 +387,11 @@ pub fn route(arrival: Arrival) Route {
 
 pub const Take = enum {
     close,
-    /// Search leaves it, so focus can move.
     decline,
-    /// The editor takes it.
     edit,
-    /// The editor takes it, and search leaves it when the editor does nothing with it.
     edit_key,
 };
 
-/// What search does with a press routed to it. A pasted press is always text for the editor.
 pub fn take(press: Press, pasted: bool) Take {
     if (pasted) return .edit;
     return switch (press) {
@@ -651,10 +620,8 @@ test "overview search arrows only move the highlight; Enter or a click names the
 test "while search is open it takes the list's keys, and leaves only the app's own keys and focus moves to the app" {
     const Case = struct { arrival: Arrival, route: Route, take: Take };
     for ([_]Case{
-        // Closed, every press is the app's.
         .{ .arrival = .{ .open = false, .owns = true, .press = .key, .pasted = false }, .route = .app, .take = .edit_key },
         .{ .arrival = .{ .open = false, .owns = true, .press = .close, .pasted = false }, .route = .app, .take = .close },
-        // Open and holding the keyboard: search first, and a key it leaves is swallowed unless it is the app's.
         .{ .arrival = .{ .open = true, .owns = true, .press = .key, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit_key },
         .{ .arrival = .{ .open = true, .owns = true, .press = .text, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit },
         .{ .arrival = .{ .open = true, .owns = true, .press = .app, .pasted = false }, .route = .{ .search = .app }, .take = .edit_key },
@@ -665,7 +632,6 @@ test "while search is open it takes the list's keys, and leaves only the app's o
         .{ .arrival = .{ .open = true, .owns = true, .press = .close, .pasted = true }, .route = .{ .search = .swallow }, .take = .edit },
         .{ .arrival = .{ .open = true, .owns = true, .press = .paste_edge, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit },
         .{ .arrival = .{ .open = true, .owns = true, .press = .other, .pasted = false }, .route = .app, .take = .edit },
-        // Open beside a chat that holds the keyboard: only closing and stepping reach search.
         .{ .arrival = .{ .open = true, .owns = false, .press = .close, .pasted = false }, .route = .{ .search = .swallow }, .take = .close },
         .{ .arrival = .{ .open = true, .owns = false, .press = .step, .pasted = false }, .route = .{ .search = .swallow }, .take = .edit_key },
         .{ .arrival = .{ .open = true, .owns = false, .press = .key, .pasted = false }, .route = .app, .take = .edit_key },

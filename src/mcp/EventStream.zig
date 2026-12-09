@@ -23,7 +23,6 @@ name_len: u8 = 0,
 data_field: bool = false,
 after_cr: bool = false,
 has_data: bool = false,
-/// Marks of the byte order mark read so far; meaningful only in `.bom`.
 bom_read: u2 = 0,
 
 pub const Step = struct {
@@ -31,13 +30,11 @@ pub const Step = struct {
     dispatched: bool,
 };
 
-/// What one byte did: the state it leaves the stream in, and whether it closed an event.
 const Move = struct {
     state: State,
     dispatched: bool = false,
 };
 
-/// The only writer of `state`: each byte is one transition, and it is assigned here once.
 pub fn next(self: *EventStream, input: []const u8, data: *std.Io.Writer) Error!Step {
     var at: usize = 0;
     while (at < input.len) {
@@ -50,7 +47,6 @@ pub fn next(self: *EventStream, input: []const u8, data: *std.Io.Writer) Error!S
     return .{ .used = at, .dispatched = false };
 }
 
-/// The one decision table for a byte in each state.
 fn transition(self: *EventStream, state: State, byte: u8, data: *std.Io.Writer) Error!Move {
     if (state == .bom) return self.bomByte(byte, data);
     if (self.after_cr) {
@@ -86,13 +82,10 @@ fn transition(self: *EventStream, state: State, byte: u8, data: *std.Io.Writer) 
             return .{ .state = .value };
         },
         .skip => return .{ .state = .skip },
-        .bom => unreachable, // routed to bomByte above
+        .bom => unreachable,
     }
 }
 
-/// Reads the byte order mark one byte at a time. A byte that breaks a partial mark is an ordinary
-/// byte: the marks read so far become name bytes, and the byte goes on through `transition` in `.name`.
-/// A stream that opens with some other byte goes on through `transition` in `.line_start`.
 fn bomByte(self: *EventStream, byte: u8, data: *std.Io.Writer) Error!Move {
     if (byte == bom[self.bom_read]) {
         self.bom_read += 1;
@@ -114,7 +107,6 @@ fn isData(self: *const EventStream) bool {
     return self.name_len == 4 and std.mem.eql(u8, self.name[0..4], "data");
 }
 
-/// Opens the value of a field whose name is complete; returns the state the line continues in.
 fn startValue(self: *EventStream, data: *std.Io.Writer) Error!State {
     self.data_field = self.isData();
     if (!self.data_field) return .skip;
@@ -128,7 +120,6 @@ fn addValue(self: *EventStream, data: *std.Io.Writer, byte: u8) Error!void {
     data.writeByte(byte) catch return error.EventTooLarge;
 }
 
-/// A line ends the stream at line_start; a blank line at line_start closes the pending event.
 fn endLine(self: *EventStream, state: State, data: *std.Io.Writer) Error!Move {
     switch (state) {
         .line_start => {
@@ -136,10 +127,9 @@ fn endLine(self: *EventStream, state: State, data: *std.Io.Writer) Error!Move {
             self.has_data = false;
             return .{ .state = .line_start, .dispatched = true };
         },
-        // The line ends here, so the value state startValue returns is not needed.
         .name => _ = try self.startValue(data),
         .value_start, .value, .skip => {},
-        .bom => unreachable, // routed to bomByte before any line end is read
+        .bom => unreachable,
     }
     self.data_field = false;
     return .{ .state = .line_start };
@@ -212,12 +202,10 @@ fn eventByte(event: Event) u8 {
     };
 }
 
-/// Each row feeds `prefix` to a fresh stream, then one byte of `event`; the outcome is read from `next`.
 const Row = struct {
     prefix: []const u8,
     event: Event,
     dispatched: bool,
-    /// Everything the stream has written, prefix included.
     data: []const u8,
 };
 

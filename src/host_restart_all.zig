@@ -133,9 +133,7 @@ pub fn discover(init: std.process.Init, allocator: std.mem.Allocator, home: []co
 
 pub const Scope = union(enum) {
     all,
-    /// Ordinary start: only an older foreign Host is handed over to the selected build.
     store: []const u8,
-    /// An explicit restart of one Store's Host, under the same policy as `all`: a same-build Host restarts when its saved settings changed.
     chosen: []const u8,
 };
 
@@ -147,14 +145,11 @@ pub const Options = struct {
     progress: ?HostLifecycle.Progress = null,
 };
 
-/// What restarting one Store's Host came to, in the words the upgrade report uses for the same outcome.
 pub const StoreRestart = struct {
     words: protocol.Bounded(64) = .{},
     category: activation.Category = .failed,
-    /// Set when the restart left the Host's state unconfirmed or failed, so a caller that has left can say so.
     failure: ?anyerror = null,
 
-    /// A restart that did not happen, with the reason in words.
     pub fn unavailable(reason: []const u8) StoreRestart {
         var out: StoreRestart = .{};
         out.words.set(reason) catch unreachable;
@@ -162,7 +157,6 @@ pub const StoreRestart = struct {
     }
 };
 
-/// Restarts this Store's Host so it reads its saved settings. A Host already serving them reads as "no saved change to apply".
 pub fn restartSelected(init: std.process.Init, allocator: std.mem.Allocator, home: []const u8, store: []const u8, cancellation: ?*const client.Cancellation) !StoreRestart {
     var batch = try restart(init, allocator, .{ .home = home, .scope = .{ .chosen = store }, .cancellation = cancellation });
     defer batch.deinit(allocator);

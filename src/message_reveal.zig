@@ -1,22 +1,15 @@
-//! Which message in a chat feed shows its time and copy mark, which part of it the keys are on, and when a copy's
-//! confirmation ends.
-//! A pure machine: the feed decodes clicks into events, runs the copy effect and draws the state.
 const std = @import("std");
 
-/// How long the copy mark reads as done after a copy.
 pub const copied_ms: u64 = 1500;
 const double_click_ms: u64 = 300;
 
-/// The reveal machine over one feed's message keys, and the parts within an item the keys can stand on.
 pub fn Reveal(comptime Key: type, comptime Part: type) type {
     return struct {
         const Mark = union(enum) {
             hidden,
             shown: Key,
-            /// The message's text went to the clipboard; its mark reads as done until `until_ms`.
             copied: struct { key: Key, until_ms: u64 },
 
-            /// The message whose time and copy mark show, if any.
             fn revealed(state: Mark) ?Key {
                 return switch (state) {
                     .hidden => null,
@@ -26,12 +19,10 @@ pub fn Reveal(comptime Key: type, comptime Part: type) type {
             }
         };
 
-        /// Where the feed's keys stand: an item, or one part of it.
         pub const Spot = struct { key: Key, part: ?Part = null };
 
         pub const State = struct {
             mark: Mark = .hidden,
-            /// The part of the revealed item the keys are on; null means the item itself.
             part: ?Part = null,
             previous: ?struct { key: Key, at_ms: u64 } = null,
 
@@ -39,7 +30,6 @@ pub fn Reveal(comptime Key: type, comptime Part: type) type {
                 return state.mark.revealed();
             }
 
-            /// Where the keys stand, if on an item.
             pub fn spot(state: State) ?Spot {
                 return .{ .key = state.revealed() orelse return null, .part = state.part };
             }
@@ -54,20 +44,15 @@ pub fn Reveal(comptime Key: type, comptime Part: type) type {
         };
 
         pub const Event = union(enum) {
-            /// A plain click on a message.
             message: struct { key: Key, copyable: bool },
-            /// A click on the copy mark drawn for this message.
             copy: Key,
-            /// The keys moved onto this item or one of its parts: it shows its time and copy mark, whatever showed before.
             select: Spot,
-            /// A plain click anywhere else in the feed.
             elsewhere,
             tick,
         };
 
         pub const Effect = union(enum) {
             none,
-            /// Put this message's text on the clipboard.
             copy: Key,
         };
 
@@ -101,7 +86,6 @@ pub fn Reveal(comptime Key: type, comptime Part: type) type {
             return .{ .state = .{ .mark = .{ .copied = .{ .key = key, .until_ms = now_ms +| copied_ms } } }, .effect = .{ .copy = key } };
         }
 
-        /// The next instant `update(.tick)` must run, or null when nothing is timed.
         pub fn deadline(state: State) ?u64 {
             return switch (state.mark) {
                 .copied => |done| done.until_ms,
@@ -214,7 +198,6 @@ test "the keys moving onto an item or its part show its time and copy mark, and 
         .{ .before = .{ .mark = .{ .shown = 7 } }, .key = 7, .after = 7, .done = false },
         .{ .before = .{ .mark = .{ .copied = .{ .key = 7, .until_ms = 900 } } }, .key = 7, .after = 7, .done = true },
         .{ .before = .{ .mark = .{ .copied = .{ .key = 3, .until_ms = 900 } } }, .key = 7, .after = 7, .done = false },
-        // The keys step onto a part of the item, and back onto the item itself.
         .{ .before = .{ .mark = .{ .shown = 7 } }, .key = 7, .part = 1, .after = 7, .done = false },
         .{ .before = .{ .mark = .{ .shown = 7 }, .part = 1 }, .key = 7, .after = 7, .done = false },
         .{ .before = .{ .mark = .{ .copied = .{ .key = 7, .until_ms = 900 } } }, .key = 7, .part = 2, .after = 7, .done = true },

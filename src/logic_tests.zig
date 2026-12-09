@@ -2,8 +2,6 @@ const std = @import("std");
 const core_boundary = @import("core_boundary.zig");
 const plain_value = @import("plain_value.zig");
 
-/// Client files that only decode input, run effects, draw and keep the clock and terminal. The
-/// deep-modules lints `shell-state` and `core-read` check them; a file joins once it passes.
 const shells = .{
     .{ "AppScreen.zig", @import("AppScreen.zig") },
     .{ "TerminalApp.zig", @import("TerminalApp.zig") },
@@ -15,10 +13,6 @@ const shells = .{
     .{ "SignIn.zig", @import("SignIn.zig") },
 };
 
-/// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
-/// A widget joins once it keeps only what its own host needs (hover, pressed, measured sizes, the
-/// props its parent passed down) and anything the person chose lives in a core. A running task,
-/// its stop handle and its result slot are runtime, not state.
 const per_client = .{
     .{ "app_settings.zig", @import("app_settings.zig") },
     .{ "BackgroundTools.zig", @import("BackgroundTools.zig") },
@@ -78,8 +72,6 @@ const per_client = .{
     .{ "upgrade_kept.zig", @import("upgrade_kept.zig") },
 };
 
-/// Values client cores exchange with their shells, which another client must be able to send and
-/// receive: each is plain and survives a JSON round trip (src/plain_value.zig).
 const plain = .{
     @import("app_input.zig").Input,
     @import("app_input.zig").Effects,
@@ -457,8 +449,6 @@ test "positional I/O errors retain provenance across the whole domain" {
     }
 }
 
-// A client core is any core a shell imports. None of their public types holds an allocator, so a
-// client on any host embeds them with memory it chose (the overview's storage, say).
 test "client cores hold no allocator" {
     inline for (cores) |core| {
         const held = comptime publicAllocator(core[1]);
@@ -476,8 +466,6 @@ fn importedByShell(comptime path: []const u8) bool {
     return false;
 }
 
-/// The `shells` names, read from this file's text: naming the tuple itself would compile the shells,
-/// whose modules this portable build does not wire.
 const shell_paths = blk: {
     @setEvalBranchQuota(1_000_000);
     const source = @embedFile("logic_tests.zig");
@@ -499,8 +487,6 @@ fn publicAllocator(comptime module: type) ?[]const u8 {
     return allocatorIn(module, &seen);
 }
 
-/// The public types declared inside `T`, which a client can name even when no field holds one.
-/// Only the core's own types: a library type a field names (`std.Io.Writer`) keeps its own decls.
 fn declaredAllocator(comptime T: type, comptime names: []const [:0]const u8, comptime seen: *[]const type) ?[]const u8 {
     if (!std.mem.startsWith(u8, @typeName(T), @typeName(seen.*[0]))) return null;
     for (names) |name| {
@@ -556,8 +542,6 @@ test "functional cores stay within the core boundary" {
     }
 }
 
-// Which key means what belongs to the terminal client alone (src/tui_keys.zig), so another client binds its own keys to the
-// same actions. The cores that decide what a key does take intents and actions and cannot name a key at all.
 test "only tui_keys binds keys to actions" {
     inline for (.{ "session_keys.zig", "app_input.zig", "overview_view.zig", "overview_search.zig" }) |core| {
         const source = @embedFile(core);
@@ -575,7 +559,6 @@ test "client core values are plain" {
 }
 
 fn importNames(comptime importer: []const u8) [cores.len][]const u8 {
-    // The boundary test builds a list of all registered paths for each core.
     @setEvalBranchQuota(4 * cores.len * cores.len);
     const directory = importer[0..if (std.mem.lastIndexOfScalar(u8, importer, '/')) |slash| slash + 1 else 0];
     var up: []const u8 = "";

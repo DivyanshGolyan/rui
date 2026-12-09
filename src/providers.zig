@@ -373,8 +373,6 @@ pub const Headers = struct {
         self.length = 2;
     }
 
-    /// Appends a connection's own headers after the credential's. The caller has checked them: literal values only,
-    /// at most `max_extra_headers`, none of them host-owned names.
     fn addExtra(self: *Headers, extra: []const connection.Header) error{UnservedHeader}!void {
         if (extra.len > connection.max_extra_headers) return error.UnservedHeader;
         for (extra) |header| {
@@ -428,8 +426,6 @@ pub const Served = struct {
         };
     }
 
-    /// Every header a request to this connection carries besides the codec's: the credential's, then the
-    /// connection's own extras. Model calls and model listings both come through here.
     pub fn requestHeaders(self: Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
         try self.credential.fields(url, ca_file, lease, shared, headers);
         if (self.policy) |own| try headers.addExtra(own.headers);
@@ -848,14 +844,12 @@ test "each route says how its model list reads, and a provider's list is live on
     try std.testing.expectEqual(providers.get(provider_route.nameOf(.openai)).?, providers.liveList(provider_route.nameOf(.openai)).?);
     try std.testing.expectEqual(providers.get(provider_route.nameOf(.chatgpt)).?, providers.liveList(provider_route.nameOf(.chatgpt)).?);
     try std.testing.expectEqual(@as(usize, 2), providers.liveLists());
-    // A route with no list format is never listed, whatever its credential.
     providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .list = null }) catch unreachable;
     providers.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:9/chat", .credential = plan, .list = .chatgpt_plan }) catch unreachable;
     try std.testing.expect(providers.liveList(provider_route.nameOf(.openai)) == null and providers.liveList(provider_route.nameOf(.chatgpt)) == null);
     providers.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = keyed, .list = null }) catch unreachable;
     try std.testing.expect(providers.liveList(provider_route.nameOf(.codex)) == null);
     try std.testing.expectEqual(@as(usize, 0), providers.liveLists());
-    // A keyless route lists by the format it names, not by its credential.
     providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .list = .openai }) catch unreachable;
     try std.testing.expectEqual(providers.get(provider_route.nameOf(.openai)).?, providers.liveList(provider_route.nameOf(.openai)).?);
     try std.testing.expectEqual(@as(usize, 1), providers.liveLists());

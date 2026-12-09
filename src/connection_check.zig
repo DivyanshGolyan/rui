@@ -13,14 +13,11 @@ const protocol = @import("protocol.zig");
 const pages = @import("os/pages.zig");
 const listing_slot = @import("listing_slot.zig");
 
-/// What a draft connection's Test observed. Resolved credentials never leave the check, and of the provider's
-/// data only a refused test request's own code and message do, read as a Turn's failure reads them.
 pub const Result = struct {
     listing: Listing,
     request: Request = .untried,
 };
 
-/// Evidence from model discovery alone.
 pub const Listing = union(enum) {
     available,
     empty,
@@ -28,9 +25,7 @@ pub const Listing = union(enum) {
     failed: protocol.ModelRefreshCause,
 };
 
-/// The answer to one real request in the connection's request format: one instruction, one user message, one tool.
 pub const Request = union(enum) {
-    /// No model ID to send it with: the list gave none and the connection's allowed models name none outright.
     untried,
     accepted,
     no_answer,
@@ -58,7 +53,6 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
     };
     if (model.len == 0) if (namedModel(served.policy)) |named| model.set(named) catch {};
     if (model.len == 0) return .{ .listing = listing };
-    // The listing can fail and the request still answer: a server need not list models to serve them.
     const request: Request = send(allocator, io, served, ca_file, deadline, cancel, model.slice()) catch |err| switch (err) {
         error.Cancelled => return error.Cancelled,
         else => .no_answer,
@@ -66,7 +60,6 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
     return .{ .listing = listing, .request = request };
 }
 
-/// The first allowed model the connection names outright, for a Test without a usable model list.
 fn namedModel(policy: ?*const connection.Connection) ?[]const u8 {
     const candidate = policy orelse return null;
     for (candidate.models.allow orelse return null) |pattern| {
@@ -79,7 +72,6 @@ fn namedModel(policy: ?*const connection.Connection) ?[]const u8 {
 fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), model: *ModelId) !Listing {
     if (cancel.load(.acquire)) return error.Cancelled;
     const discovery = served.modelDiscovery() orelse return .unlisted;
-    // The custom endpoint editor can only test key and keyless candidates. Sign-in has its own owner.
     if (served.credential.leased()) return error.ListingUnavailable;
     const url = try discovery.url(allocator);
     defer allocator.free(url);
@@ -102,7 +94,6 @@ fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.S
     return listEvidence(allocator, discovery.listing, served.policy, body, model);
 }
 
-/// One Reactor for one fetch, with no background driver or model work.
 const Isolated = struct {
     mapped: pages.Mapped(provider.Reactor),
     reactor: *provider.Reactor,
@@ -176,10 +167,8 @@ fn readRejection(allocator: std.mem.Allocator, codec: protocol.Codec, body: []co
     return report;
 }
 
-/// A cap for codecs that must name one (Messages' `max_tokens`); a one-word reply needs little.
 const output_limit: u32 = 1024;
 
-/// A Turn always names an effort; the test asks for the least that still reasons.
 const effort: codec_abi.Effort = .low;
 
 fn requestSettings(model: []const u8) codec_abi.Settings {
@@ -199,7 +188,6 @@ const Item = struct {
     handles: []const []const u8 = &.{},
 };
 
-/// The test request in `codec`'s own shape, built by the encoder every Turn uses.
 pub fn encodeRequest(codec: protocol.Codec, model: []const u8, out: *std.Io.Writer) !void {
     std.debug.assert(model.len <= codec_abi.max_model_bytes);
     var encoder = codecs.resumeFrom(codecs.initialCarry(codec, effort));
@@ -233,7 +221,6 @@ pub fn encodeRequest(codec: protocol.Codec, model: []const u8, out: *std.Io.Writ
     }
 }
 
-/// Writes one handle's bytes through the cursors a Turn's request writer uses, so the escaping is the Turn's.
 fn writeContent(bytes: []const u8, escape: codec_abi.Escape, out: *std.Io.Writer) !void {
     const Sink = struct {
         out: *std.Io.Writer,
@@ -279,11 +266,9 @@ test "a draft's test request is the codec's own request with one instruction, on
         defer parsed.deinit();
         const request = parsed.value.object;
         try std.testing.expectEqualStrings("model-a", request.get("model").?.string);
-        // At the top level, or declared in the input where the codec declares tools there.
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "\"name\":\"check\""));
         try std.testing.expect(std.mem.indexOf(u8, out.written(), instruction) != null);
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"" ++ user_message ++ "\"") != null);
-        // Nothing beyond what a Turn sends: no compaction request and no forbidden tool choice.
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "compaction_trigger") == null);
         try std.testing.expect(request.get("tool_choice") == null);
     }

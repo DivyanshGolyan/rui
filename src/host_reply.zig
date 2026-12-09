@@ -268,7 +268,6 @@ pub const HostInfo = struct {
     custody_occupied: u64,
     paused: bool,
     connections: []const @import("provider_route.zig").Entry,
-    /// Each connection's usage and account, in `connections` order; a missing entry reports neither.
     facts: []const protocol.UsageFact = &.{},
     doublewrite: ?[]const u8,
     settings_digest: ?@import("host_settings_handoff.zig").Digest,

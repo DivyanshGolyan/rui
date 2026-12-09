@@ -1,13 +1,8 @@
-//! The callback line the person pastes on the browser sign-in page, typed into a locked, wiped page of memory and
-//! handed line by line to the worker that checks it, plus the link and what the worker last said about it. An
-//! editor buffer the screen keeps, like the other text editors.
 const std = @import("std");
 const core = @import("sign_in.zig");
 const authorize_core = @import("oauth/authorize.zig");
 const plan_login = @import("chatgpt_plan_login.zig");
 
-/// A change to the entry: the person typed, erased, confirmed or cleared, or the worker saw a stray paste (one that is
-/// not the callback).
 pub const Edit = union(enum) { append: []const u8, erase, confirm, clear, stray };
 
 pub const Browser = struct {
@@ -30,7 +25,6 @@ pub const Browser = struct {
         self.failure = null;
     }
 
-    /// Moves the confirmed lines into `buffer` for the worker and wipes them here.
     pub fn take(browser: *Browser, buffer: []u8) ?usize {
         const moved = @min(browser.confirmed, buffer.len);
         if (moved == 0) return null;
@@ -88,12 +82,10 @@ pub const Browser = struct {
         }
     }
 
-    /// Records how the worker's browser sign-in failed, in the page's words.
     pub fn fail(browser: *Browser, failure: plan_login.Failure) void {
         browser.failure = failureOf(failure);
     }
 
-    /// Bytes typed after the last confirmed line.
     pub fn typed(browser: *const Browser) usize {
         return browser.len - browser.confirmed;
     }
@@ -105,7 +97,6 @@ pub const Browser = struct {
     }
 };
 
-/// The page's failure for how the browser sign-in failed.
 fn failureOf(failure: plan_login.Failure) core.Failure {
     return switch (failure) {
         .invalid_host_id => .host_id,

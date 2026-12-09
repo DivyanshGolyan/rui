@@ -79,7 +79,6 @@ prepare_dependencies() {
         case "$prepared" in *" $expected "*) continue ;; esac
         archive=
         if [[ ! -d "$packages/$expected" ]]; then
-            # The second loop's zig fetch re-hashes the tree, so the source only needs to be available, not trusted.
             if [[ -n ${RUI_PACKAGE_SOURCES:-} && -d "$RUI_PACKAGE_SOURCES/$expected" ]]; then
                 archive=$RUI_PACKAGE_SOURCES/$expected
                 printf 'Reusing verified pinned %s dependency ...\n' "$name"

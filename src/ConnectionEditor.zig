@@ -1,4 +1,3 @@
-//! Settings' custom endpoint form. The caller owns the local target, worker, and publication outcome.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -16,11 +15,8 @@ const Self = @This();
 
 pub const Backend = struct {
     context: *anyopaque,
-    /// Copy the change synchronously into the caller's worker. Pasted keys need wipe-on-release custody.
-    /// A successful return transfers custody to the worker. The form clears its credential input then.
     submit: *const fn (*anyopaque, connection.Name, host.ConnectionChange) anyerror!void,
     cancel: *const fn (*anyopaque) void,
-    /// Whether a new connection may be saved under `name`: no saved, removed or built-in connection has it.
     free: *const fn (*anyopaque, connection.Name) bool,
     check: ?struct {
         submit: *const fn (*anyopaque, connection.Name, host.ConnectionChange) anyerror!void,
@@ -34,7 +30,6 @@ const Field = form_core.Field;
 const Authentication = form_core.Authentication;
 const RequestFormat = form_core.RequestFormat;
 
-/// What the person chose in this form.
 form: form_core.State,
 backend: Backend,
 look: Look,
@@ -43,7 +38,6 @@ fields: [std.enums.values(Field).len]Panel.Field = undefined,
 action_words: [4][]const u8 = undefined,
 label_bank: [connection.max_label_bytes]u8 = undefined,
 url_bank: [endpoint_bytes]u8 = undefined,
-// Descriptor text is bounded by the Host's whole entry. Pasted keys are validated by the save owner.
 source_bank: [connection.max_document_bytes]u8 = undefined,
 label: Editor = undefined,
 url: Editor = undefined,
@@ -79,7 +73,6 @@ pub fn destroy(self: *Self, gpa: std.mem.Allocator) void {
     gpa.destroy(self);
 }
 
-/// A definite refusal allows a correction. An ambiguous result stays with the caller's original publication.
 pub fn reject(self: *Self, failure: Failure) void {
     self.issue = null;
     self.failure = failure;
@@ -181,7 +174,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             }
         }
-        // Enter acts on a control from the currently drawn frame, including its exact removal target.
         if (key.matchExact(vaxis.Key.enter, .{})) {
             const choosing = self.panel.choosing();
             const index = self.panel.cursorRow();
@@ -219,7 +211,6 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !voi
     if (field == @backingInt(Field.format)) {
         const format: RequestFormat = @fromBackingInt(@intCast(index));
         if (self.form.format == null or self.form.format.? == format) return;
-        // The request shape is what Test checks, so a different shape needs a new test.
         self.updateCheck(.invalidate);
         self.form.format = format;
         self.issue = null;
@@ -231,14 +222,12 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !voi
         self.updateCheck(.invalidate);
         self.wipeSource();
         self.form.authentication = mode;
-        // Tab can traverse the form before the selected source is painted.
         self.fields[@backingInt(Field.source)].selectable = mode.sourceLabel() != null;
         self.issue = null;
         self.failure = null;
     }
 }
 
-/// Remove on the edit form turns the form into the removal question for the same connection, in place.
 fn confirmRemoval(self: *Self) void {
     const target = self.form.screen.edit.target;
     self.updateCheck(.invalidate);
@@ -351,7 +340,6 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     const prefix = "Request URL: ";
     const width = Panel.valueEnd(ctx.max.size().width) -| 3;
     if (width <= prefix.len) return null;
-    // At most two lines: a long URL keeps its end, where the path Rui adds shows.
     const limit: u16 = @intCast(@min(@as(usize, width) * 2 - prefix.len, std.math.maxInt(u16)));
     const visible = line.fit(ctx, request, limit).text;
     if (visible.len == request.len) return try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, request });
@@ -369,7 +357,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .{ .label = "Name", .value = self.labelValue(), .selectable = !removing },
         .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
         .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = !removing },
-        // The key source keeps its row whatever the sign-in, so choosing one never moves the rows below.
         .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
         .{ .label = "Request format", .value = if (self.form.format) |format| RequestFormat.labels[@backingInt(format)] else "", .visible = self.form.format != null },
     };
@@ -378,7 +365,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     for (std.enums.values(Field), &self.fields) |field, *row| {
         if (self.form.submitted) row.selectable = false;
         if (self.editor(field)) |input| {
-            // A field that can be typed into keeps the whole value width from the first frame, so typing never widens the dialog.
             row.reserve = width;
             const shown = try view(ctx, input, field == .source and self.form.authentication.masked(), active == field, width);
             if (field != .label or !self.label_kept_outside_editor or input.text().len != 0) row.value = shown.text;
@@ -395,7 +381,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const save_label = if (self.form.screen == .add) "Save connection" else "Save changes";
     const offers_check = !removing and self.backend.check != null;
     const test_label = if (self.form.check == .pending) "Testing…" else "Test connection";
-    // An edit ends with Remove, apart at the row's right end; it asks before anything is removed.
     const offers_remove = self.form.screen == .edit;
     var count: usize = 0;
     for ([_]?[]const u8{
@@ -408,7 +393,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         count += 1;
     };
     const actions = self.action_words[0..if (self.form.submitted) @as(usize, 0) else count];
-    // The action row starts at column 3 and leaves five cells between buttons.
     var action_width: usize = 3 + 5 * (actions.len -| 1) + if (offers_remove) @as(usize, 5) else 0;
     for (actions) |action| action_width += ctx.stringWidth(action);
     const first_choice: usize = if (self.form.screen == .add) 1 else 0;
@@ -417,7 +401,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .show_title = false,
         .status = status orelse "",
         .overlay_choices = true,
-        // Name, Base URL, Authentication, then its longest list and the list's bottom rule.
         .reserve_rows = if (removing) 0 else @intCast(3 + Authentication.labels.len - first_choice + 1),
         .action_gap = 1,
         .top_rule = false,
@@ -439,7 +422,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// The form's name, which the dialog writes on its box edge.
 pub fn title(self: *const Self) []const u8 {
     return switch (self.form.screen) {
         .add => "Add custom endpoint",
@@ -489,7 +471,6 @@ const TestDriver = struct {
 
     fn previewDraws(self: *TestDriver, width: u16, request: []const u8) !bool {
         const surface = try self.frame(width, 30);
-        // The status line may wrap: join the rows, each without its trailing blanks.
         var text: std.Io.Writer.Allocating = .init(self.arena.allocator());
         for (0..surface.size.height) |row_index| {
             var cells: std.Io.Writer.Allocating = .init(self.arena.allocator());
@@ -520,7 +501,6 @@ const TestDriver = struct {
 const TestBackend = struct {
     want_name: []const u8 = "edge-1",
     want: host.ConnectionChange,
-    /// Names a new connection may not take.
     taken: []const []const u8 = &.{},
     submitted: usize = 0,
     cancelled: usize = 0,
@@ -612,7 +592,6 @@ test "Connection editor saves the request format it shows: Open Responses for a 
         try drive.paste("http://localhost:8700/v1");
         try std.testing.expectEqual(@as(?RequestFormat, .open_responses), drive.editor.form.format);
         if (pick_openai) {
-            // A click on the row opens the list; a click on an item picks it.
             try drive.row("Open Responses");
             try drive.row("OpenAI Responses");
             try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.format);
@@ -833,7 +812,6 @@ test "Connection editor ignores a system shortcut in a text field and still take
     var drive = try TestDriver.init(.add, &fixture);
     defer drive.deinit();
     _ = try drive.frame(46, 30);
-    // Cmd-Shift-4 (a macOS screenshot) and Option-x reach Rui as keys with modifiers it binds to nothing.
     for ([_]vaxis.Key{ .{ .codepoint = '4', .mods = .{ .super = true, .shift = true } }, .{ .codepoint = 'x', .mods = .{ .alt = true } } }) |shortcut| {
         try drive.send(.{ .key_press = shortcut });
         _ = try drive.frame(46, 30);

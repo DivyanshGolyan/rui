@@ -1,5 +1,3 @@
-//! The overview's chat list rows for one frame: the list widget asks these for each row, marker
-//! and target. Built per draw from the overview's state; host-only.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const view = @import("overview_view.zig");

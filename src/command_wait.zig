@@ -1,8 +1,3 @@
-//! `rui wait`: the shell that waits for a command to settle. Once a read names the command's
-//! Session, it follows that Session through `host_link`, re-reading only when the Host's live
-//! line says the Session changed, or on host_link's polling schedule when the line is refused.
-//! While host_link cannot read (before the Session is known, or while it recovers a line), the
-//! wait reads the command directly (`request_wait.DirectReads` decides when).
 const std = @import("std");
 const client = @import("client.zig");
 const host_link = @import("host_link.zig");
@@ -52,7 +47,6 @@ pub fn wait(io: std.Io, paths: *const platform.Paths, key: []const u8, timeout_s
 const Observed = union(enum) {
     settled: WaitResult,
     pending,
-    // An unavailable Host, or one that moved to a new instance: read again later.
     unavailable,
 };
 
@@ -109,7 +103,6 @@ const Waiter = struct {
         return .pending;
     }
 
-    /// Feeds one event to host_link, then runs every effect it asks for until none is left.
     fn step(self: *Waiter, first: host_link.Event) !void {
         var queue: [16]host_link.Event = undefined;
         var head: usize = 0;
@@ -171,7 +164,6 @@ const Waiter = struct {
                 };
             },
             .read_host => |ticket| return .{ .host_read = hostRead(self.io, self.paths, ticket, self.until) },
-            // `rui wait` never starts a Host (start_available is false), so this cannot arrive.
             .start_host => return null,
         }
     }
@@ -182,8 +174,6 @@ const Waiter = struct {
         return .{ .closed = self.line_ticket orelse return null };
     }
 
-    /// A direct read: a settled, failed or unreachable read ends the wait, and an unavailable
-    /// Host is read again later.
     fn readDirect(self: *Waiter) !void {
         switch (try self.observe(null)) {
             .settled => |result| self.result = result,
@@ -192,7 +182,6 @@ const Waiter = struct {
         self.direct.read(nowMs(self.io));
     }
 
-    /// Sleeps until the line has bytes, host_link's deadline, or 100 ms (to see a cancellation).
     fn waitForEvent(self: *Waiter) !void {
         const now = nowNs(self.io);
         var until = self.until;
