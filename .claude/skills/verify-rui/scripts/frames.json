@@ -6139,7 +6139,7 @@
     },
     {
       "name": "search-lands-tool",
-      "note": "Enter on a search hit in a tool call lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+      "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
       "open": "overview",
       "needs": [
         "start"
@@ -6170,7 +6170,7 @@
           }
         },
         {
-          "text": "unknown option"
+          "text": "excerpt"
         },
         {
           "sleep": 1.5
@@ -6187,6 +6187,9 @@
         },
         {
           "wait": "Fail with an excerpt"
+        },
+        {
+          "wait": "Bash failed. Exit code: 1."
         },
         {
           "gone": "Opening tool output…"
