@@ -7,6 +7,7 @@ const TestHost = if (@import("builtin").is_test) @import("server_host_testing.zi
 const tool_delivery = @import("tool_delivery.zig");
 const tool_result = @import("tool_result.zig");
 const action_publication = @import("action_publication.zig");
+const TurnAdmission = @import("execution_turn.zig").Admission;
 
 pub const Parts = struct {
     store: *store.Store,
@@ -26,10 +27,30 @@ pub const Labels = struct {
 
 pub const Admission = union(enum) {
     attempt: Attempt,
+    declined: Declined,
+};
+
+pub const Declined = enum {
     busy,
     none,
     refused,
     unattached,
+
+    pub const Caller = enum { bash, hosted_call };
+
+    pub fn answer(self: Declined, caller: Caller) TurnAdmission {
+        return switch (caller) {
+            .bash => switch (self) {
+                .busy, .none => .no_work,
+                .refused => .retry_later,
+                .unattached => .admitted,
+            },
+            .hosted_call => switch (self) {
+                .busy, .refused => .retry_later,
+                .none, .unattached => .admitted,
+            },
+        };
+    }
 };
 
 pub const Stop = union(enum) {
@@ -56,19 +77,19 @@ pub const Launch = union(enum) {
 };
 
 pub fn admit(parts: Parts, call: store.ReadyAction, timeout_ms: u64, labels: Labels) Admission {
-    const token = parts.custody.reserve() orelse return .busy;
+    const token = parts.custody.reserve() orelse return .{ .declined = .busy };
     var admission = (parts.store.admitActionAttempt(call, timeout_ms, parts.probes.storeFaults(.attempt_admission)) catch |err| {
         parts.custody.releaseUnused(token) catch unreachable;
         parts.lifecycle.fenceDispatch(labels.admission, err);
-        return .refused;
+        return .{ .declined = .refused };
     }) orelse {
         parts.custody.releaseUnused(token) catch unreachable;
-        return .none;
+        return .{ .declined = .none };
     };
     const binding = parts.custody.attach(token, &admission.permit) catch |err| {
         parts.custody.releaseUnused(token) catch unreachable;
         parts.lifecycle.fenceDispatch(labels.custody, err);
-        return .unattached;
+        return .{ .declined = .unattached };
     };
     return .{ .attempt = .{ .parts = parts, .token = token, .labels = labels, .binding = binding, .background_after_ms = parts.background_after_ms } };
 }
@@ -304,11 +325,33 @@ const Fixture = struct {
 
 const admit_timeout_ms = 300_000;
 
+fn declinedOf(admission: Admission) !Declined {
+    return switch (admission) {
+        .declined => |declined| declined,
+        .attempt => error.TestUnexpectedAdmission,
+    };
+}
+
 fn admittedAttempt(fx: *Fixture) !Attempt {
     return switch (admit(fx.parts(), fx.selected, admit_timeout_ms, test_labels)) {
         .attempt => |attempt| attempt,
         else => error.TestUnexpectedAdmission,
     };
+}
+
+test "a declined admission answers each caller's turn: bash waits for work, a hosted call retries a busy or refused admission" {
+    const Row = struct { declined: Declined, caller: Declined.Caller, answer: TurnAdmission };
+    const rows = [_]Row{
+        .{ .declined = .busy, .caller = .bash, .answer = .no_work },
+        .{ .declined = .none, .caller = .bash, .answer = .no_work },
+        .{ .declined = .refused, .caller = .bash, .answer = .retry_later },
+        .{ .declined = .unattached, .caller = .bash, .answer = .admitted },
+        .{ .declined = .busy, .caller = .hosted_call, .answer = .retry_later },
+        .{ .declined = .none, .caller = .hosted_call, .answer = .admitted },
+        .{ .declined = .refused, .caller = .hosted_call, .answer = .retry_later },
+        .{ .declined = .unattached, .caller = .hosted_call, .answer = .admitted },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.answer, row.declined.answer(row.caller));
 }
 
 test "EXR-95 an admission that yields no attempt leaves no Store effect and holds no custody, and an admitted attempt holds custody until Closing.finish" {
@@ -320,20 +363,20 @@ test "EXR-95 an admission that yields no attempt leaves no Store effect and hold
         switch (case) {
             .busy => {
                 for (0..fx.records.len) |_| _ = fx.custody.reserve().?;
-                try std.testing.expectEqual(std.meta.Tag(Admission).busy, std.meta.activeTag(admit(fx.parts(), fx.selected, admit_timeout_ms, test_labels)));
+                try std.testing.expectEqual(Declined.busy, try declinedOf(admit(fx.parts(), fx.selected, admit_timeout_ms, test_labels)));
                 try std.testing.expectEqual(fx.records.len, fx.custody.occupied());
                 try fx.expectStillReady();
             },
             .none => {
                 var first = try admittedAttempt(&fx);
-                try std.testing.expectEqual(std.meta.Tag(Admission).none, std.meta.activeTag(admit(fx.parts(), fx.selected, admit_timeout_ms, test_labels)));
+                try std.testing.expectEqual(Declined.none, try declinedOf(admit(fx.parts(), fx.selected, admit_timeout_ms, test_labels)));
                 try std.testing.expectEqual(@as(usize, 1), fx.custody.occupied());
                 _ = first.settle(.{ .text = .{ .code = .succeeded, .text = "done" } });
                 fx.release(&first);
                 try std.testing.expectEqual(@as(usize, 0), fx.custody.occupied());
             },
             .refused => {
-                try std.testing.expectEqual(std.meta.Tag(Admission).refused, std.meta.activeTag(admit(fx.parts(), fx.selected, 0, test_labels)));
+                try std.testing.expectEqual(Declined.refused, try declinedOf(admit(fx.parts(), fx.selected, 0, test_labels)));
                 try std.testing.expectEqual(@as(usize, 0), fx.custody.occupied());
                 try std.testing.expect(fx.stopping());
                 try fx.expectStillReady();
