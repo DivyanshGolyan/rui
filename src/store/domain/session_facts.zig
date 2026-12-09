@@ -182,6 +182,10 @@ pub const Derived = struct {
     ids: []const change_ring.Id,
     heads: [batch]?session_head.Head = @splat(null),
 
+    pub fn found(derived: *const Derived, heads: []session_head.Head) error{CorruptStore}!void {
+        for (heads, derived.heads[0..heads.len]) |*head, read| head.* = read orelse return error.CorruptStore;
+    }
+
     pub fn queue(derived: *Derived, reader: anytype, sessions: []const change_ring.Id) void {
         derived.* = .{ .ids = sessions };
         reader.readEach(session_facts, named(sessions), batch, derived);

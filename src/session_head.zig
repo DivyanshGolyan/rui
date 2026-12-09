@@ -152,6 +152,15 @@ pub const Claim = union(enum) {
         };
     }
 
+    pub fn unfolded(claims: []const Claim, places: []usize) usize {
+        var count: usize = 0;
+        for (claims, 0..) |claim, at| if (claim.write() == .derive) {
+            places[count] = at;
+            count += 1;
+        };
+        return count;
+    }
+
     pub fn write(claim: Claim) Write {
         return switch (claim) {
             .unread => .keep,
@@ -390,6 +399,19 @@ test "a claim folds what its writes state into the head it read, and derives a h
         .{ .claim = .of(true, opened), .changes = &.{ .check, .{ .derived = .idle } }, .write = .{ .set = .idle } },
         .{ .claim = .of(true, null), .changes = &.{.check}, .write = .derive },
     };
+    var claims: [cases.len]Claim = undefined;
+    for (cases, &claims) |case, *claim| {
+        claim.* = case.claim;
+        for (case.changes) |change| claim.* = claim.after(change);
+    }
+    var places: [cases.len]usize = undefined;
+    const unfolded = Claim.unfolded(&claims, &places);
+    var expected: usize = 0;
+    for (cases, 0..) |case, at| if (case.write == .derive) {
+        try std.testing.expectEqual(at, places[expected]);
+        expected += 1;
+    };
+    try std.testing.expectEqual(expected, unfolded);
     for (cases) |case| {
         var claim = case.claim;
         for (case.changes) |change| claim = claim.after(change);
