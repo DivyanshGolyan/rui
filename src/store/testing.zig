@@ -589,6 +589,7 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
 }
 
 fn rederiveHeads(storage: *Store) !void {
+    if (storage.queue().owned()) return;
     const sql = "UPDATE session SET head=NULL WHERE head IS NOT NULL";
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, .{}) else try sqliteExec(storage.sqliteDatabase(), sql, .{});
     try @import("opening.zig").deriveHeads(storage);
