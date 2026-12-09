@@ -18,6 +18,7 @@ const tool_set = @import("tool_set.zig");
 const output_format = @import("../../output_format.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const turn_policy = @import("../../turn_policy.zig");
+const settlement_rule = @import("../../settlement_rule.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const rsql = @import("../rsql.zig");
@@ -1372,11 +1373,12 @@ pub const SettleSuccess = struct {
         const output = t.input.output;
         const binding = t.input.binding;
         const row = try currentAttempt(&t.facts, binding);
-        if (!t.success_found.get()) return error.CorruptStore;
-        if (t.success.frozen_revision == null) return error.StaleAttemptBinding;
-        if (t.success.invalid_owner) return error.CorruptStore;
-        if (t.success.importing != (t.input.imported != null)) return error.StaleAttemptBinding;
-        if (t.input.imported) |item| if (!t.import_next.fits or !std.mem.eql(u8, &row.session.ref, item.session)) return error.StaleAttemptBinding;
+        try settlement_rule.admits(.{
+            .found = t.success_found.get(),
+            .frozen = t.success.frozen_revision != null,
+            .invalid_owner = t.success.invalid_owner,
+            .importing = t.success.importing,
+        }, if (t.input.imported) |item| .{ .next = t.import_next.fits, .same_session = std.mem.eql(u8, &row.session.ref, item.session) } else null);
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
         try validateCandidate(io, output, .of(purpose, if (t.success.host_wrote) .host else .provider));
         try t.input.batch.checkReads();
@@ -2285,36 +2287,34 @@ fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.C
 }
 
 noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.Io.File, arguments: OutputMetadataRecord) !?tool_record.Description {
-    if (facts.tool) |*tool| if (tool.runner() == .imported) {
-        var name: tool_record.Description = .{ .len = 0 };
-        try name.set(tool.name);
-        return name;
-    };
-    if (facts.tool) |*tool| if (tool.runner().takesForeignArguments()) {
-        var fallback: tool_record.Description = .{ .len = 0 };
-        try fallback.set(tool.name);
-        if (facts.invalid_json_arguments) return fallback;
-        var source: output_format.JsonStringSource = .{
-            .encoded = .{ .io = io, .file = file, .position = arguments.start, .end = try arguments.end() },
-        };
-        const range = try mcp_arguments.descriptionRange(&source) orelse return fallback;
-        source = .{ .encoded = .{ .io = io, .file = file, .position = arguments.start, .end = try arguments.end() } };
-        for (0..@intCast(range.start)) |_| _ = try source.take();
-        var encoded: [6 * tool_presentation.max_description_bytes]u8 = undefined;
-        if (range.length > encoded.len) return error.CorruptOutputMetadata;
-        const contents = encoded[0..@intCast(range.length)];
-        for (contents) |*byte| byte.* = try source.take();
-        var description: tool_record.Description = .{ .len = 0 };
-        var decoded = std.Io.Writer.fixed(&description.bytes);
-        try mcp_document.writeDecoded(&decoded, contents);
-        const words = saved_label.readWords(saved_label.max_bytes, decoded.buffered()) orelse return fallback;
-        try description.set(words.slice());
-        return description;
-    };
-    const label = facts.label() orelse return null;
-    var saved: tool_record.Description = .{ .len = 0 };
-    try saved.set(label);
-    return saved;
+    switch (facts.lineSource()) {
+        .none => return null,
+        .text => |text| {
+            var line: tool_record.Description = .{ .len = 0 };
+            try line.set(text);
+            return line;
+        },
+        .description => |name| {
+            var fallback: tool_record.Description = .{ .len = 0 };
+            try fallback.set(name);
+            var source: output_format.JsonStringSource = .{
+                .encoded = .{ .io = io, .file = file, .position = arguments.start, .end = try arguments.end() },
+            };
+            const range = try mcp_arguments.descriptionRange(&source) orelse return fallback;
+            source = .{ .encoded = .{ .io = io, .file = file, .position = arguments.start, .end = try arguments.end() } };
+            for (0..@intCast(range.start)) |_| _ = try source.take();
+            var encoded: [6 * tool_presentation.max_description_bytes]u8 = undefined;
+            if (range.length > encoded.len) return error.CorruptOutputMetadata;
+            const contents = encoded[0..@intCast(range.length)];
+            for (contents) |*byte| byte.* = try source.take();
+            var description: tool_record.Description = .{ .len = 0 };
+            var decoded = std.Io.Writer.fixed(&description.bytes);
+            try mcp_document.writeDecoded(&decoded, contents);
+            const words = saved_label.readWords(saved_label.max_bytes, decoded.buffered()) orelse return fallback;
+            try description.set(words.slice());
+            return description;
+        },
+    }
 }
 
 noinline fn inspectOutputCall(io: std.Io, source: std.Io.File, name: OutputMetadataRecord, arguments: OutputMetadataRecord, offered: *const tool_record.Offered) !tool_defs.CallFacts {

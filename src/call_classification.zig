@@ -73,6 +73,22 @@ pub const CallFacts = struct {
         return arguments.description.slice();
     }
 
+    pub const LineSource = union(enum) {
+        text: []const u8,
+        description: []const u8,
+        none,
+    };
+
+    pub fn lineSource(self: *const CallFacts) LineSource {
+        if (self.tool) |*tool| {
+            const runner = tool.runner();
+            if (runner == .imported) return .{ .text = tool.name };
+            if (runner.takesForeignArguments()) return if (self.invalid_json_arguments) .{ .text = tool.name } else .{ .description = tool.name };
+        }
+        const text = self.label() orelse return .none;
+        return .{ .text = text };
+    }
+
     pub fn subject(self: *const CallFacts) ?[]const u8 {
         if (self.messageAgentArguments()) |arguments| return arguments.id.slice();
         if (self.read_transcript) if (self.transcript_id) |*id| return id.slice();
@@ -855,6 +871,42 @@ pub fn isBashDescriptorError(err: anyerror) bool {
         error.InvalidDescriptorShape, error.InvalidUtf8 => true,
         else => false,
     };
+}
+
+test "a saved call's line comes from its tool's name, its foreign description or its label" {
+    var described: BashArguments = .{};
+    try described.description.set("list the tree");
+    const Source = CallFacts.LineSource;
+    const Case = struct { owner: ?records.Owner, name: []const u8 = "tool", bash: ?BashCheck = null, invalid_json: bool = false, line: Source };
+    const cases = [_]Case{
+        .{ .owner = null, .line = .none },
+        .{ .owner = null, .bash = .{ .accepted = described }, .line = .{ .text = "list the tree" } },
+        .{ .owner = .imported, .name = "shell", .line = .{ .text = "shell" } },
+        .{ .owner = .imported, .name = "shell", .invalid_json = true, .bash = .{ .accepted = described }, .line = .{ .text = "shell" } },
+        .{ .owner = .mcp, .name = "fs_read", .line = .{ .description = "fs_read" } },
+        .{ .owner = .mcp, .name = "fs_read", .invalid_json = true, .line = .{ .text = "fs_read" } },
+        .{ .owner = .app, .name = "open_tab", .line = .{ .description = "open_tab" } },
+        .{ .owner = .app, .name = "open_tab", .invalid_json = true, .line = .{ .text = "open_tab" } },
+        .{ .owner = .provider, .name = "web_search", .line = .none },
+        .{ .owner = .rui, .name = "search_sessions", .line = .{ .text = "Search sessions" } },
+        .{ .owner = .rui, .name = "bash", .bash = .{ .accepted = described }, .line = .{ .text = "list the tree" } },
+        .{ .owner = .rui, .name = "bash", .bash = .{ .accepted = .{} }, .line = .none },
+        .{ .owner = .rui, .name = "bash", .invalid_json = true, .line = .none },
+    };
+    for (cases) |case| {
+        const facts: CallFacts = .{
+            .tool = if (case.owner) |owner| .{ .name = case.name, .owner = owner } else null,
+            .bash = case.bash,
+            .invalid_json_arguments = case.invalid_json,
+        };
+        const line = facts.lineSource();
+        try std.testing.expectEqual(std.meta.activeTag(case.line), std.meta.activeTag(line));
+        switch (case.line) {
+            .text => |text| try std.testing.expectEqualStrings(text, line.text),
+            .description => |name| try std.testing.expectEqualStrings(name, line.description),
+            .none => {},
+        }
+    }
 }
 
 test "MCP argument validation preserves source read failures" {

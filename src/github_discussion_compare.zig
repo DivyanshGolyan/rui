@@ -137,9 +137,9 @@ pub const Read = struct {
                 self.stopped = true;
                 continue;
             }
-            const start = ids.used;
+            const start = ids.mark();
             buffer[count] = ids.copy(record) catch {
-                ids.used = start;
+                ids.rewind(start);
                 self.stopped = true;
                 break;
             };
