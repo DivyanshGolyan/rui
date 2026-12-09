@@ -532,6 +532,15 @@ pub const Runner = enum {
         };
     }
 
+    /// Whether a call to the tool waits for the person's approval when the session asks before acting.
+    /// Core tools never ask, and an imported call already ran, or was lost, in its source.
+    pub fn asksFirst(self: Runner) bool {
+        return switch (self) {
+            .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
+            .core, .imported => false,
+        };
+    }
+
     /// The offer comes from the frozen tool set of the model operation.
     pub fn resultProfile(self: Runner, bash_offered: bool) Profile {
         return switch (self) {
@@ -1029,6 +1038,16 @@ test "result profiles follow runner and frozen Bash offer" {
         try std.testing.expectEqualDeep(Profile{ .excerpt_bytes = 0, .retain = false }, Runner.read_image.resultProfile(offer));
         try std.testing.expectEqualDeep(Profile{ .excerpt_bytes = 0, .retain = false }, Runner.core.resultProfile(offer));
     }
+}
+
+test "only core tools and imported calls run without asking first" {
+    const cases = [_]struct { Runner, bool }{
+        .{ .bash, true },  .{ .read_image, true }, .{ .github_pr_watch, true },
+        .{ .core, false }, .{ .mcp, true },        .{ .provider, true },
+        .{ .app, true },   .{ .timer, true },      .{ .imported, false },
+    };
+    comptime std.debug.assert(cases.len == @typeInfo(Runner).@"enum".field_names.len);
+    for (cases) |case| try std.testing.expectEqual(case[1], case[0].asksFirst());
 }
 
 test "all result profiles fit the shared excerpt maximum" {

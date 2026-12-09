@@ -274,7 +274,7 @@ shell-decision store/domain/model_settlement.Batch.queueReads 12
 shell-decision store/domain/model_settlement.SettleFailure.settle 18
 shell-decision store/domain/model_settlement.SettleFailure.step 14
 shell-decision store/domain/model_settlement.SettleSuccess.settleFacts 16
-shell-decision store/domain/model_settlement.SettleSuccess.step 82
+shell-decision store/domain/model_settlement.SettleSuccess.step 74
 shell-decision store/domain/model_settlement.Settlement.importBag 12
 shell-decision store/domain/model_settlement.Settlement.recordItem 14
 shell-decision store/domain/model_settlement.collectItems 26
