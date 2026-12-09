@@ -1643,6 +1643,9 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
     try meter.stop(.saveHostToolSet);
     meter.start();
+    try opening.deriveHeads(&storage);
+    try meter.stop(.deriveHeads);
+    meter.start();
     const saved = (try replies.keep(storage.readHostToolSetSet())).?;
     try meter.stop(.readHostToolSetSet);
     meter.start();

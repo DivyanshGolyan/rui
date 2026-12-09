@@ -591,10 +591,15 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
 
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
+    const edits = &storage.identities().hand_edits;
+    const seen = edits.seen;
+    defer edits.seen = seen;
+    edits.left(storage.engine.totalChanges());
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const table = try tableRows(storage, arena_state.allocator(), "session");
     const at = columnIndex(table.names, "session_ref");
+    const stored_at = columnIndex(table.names, "head");
     var start: usize = 0;
     while (start < table.rows.len) : (start += 8) {
         const rows = table.rows[start..@min(table.rows.len, start + 8)];
@@ -602,8 +607,9 @@ fn rederiveHeads(storage: *Store) !void {
         for (rows, ids[0..rows.len]) |row, *id| id.* = row[at].?[0..change_ring.id_bytes].*;
         var heads: [8]?session_head.Head = undefined;
         try store_core.deriveHeadsForTesting(storage, ids[0..rows.len], heads[0..rows.len]);
-        for (ids[0..rows.len], heads[0..rows.len]) |*id, head| {
+        for (ids[0..rows.len], heads[0..rows.len], rows) |*id, head, row| {
             const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
+            if (row[stored_at]) |stored| if (std.mem.eql(u8, stored, bytes.slice())) continue;
             const sql = "UPDATE session SET head=?1 WHERE session_ref=?2";
             const args = .{ Blob{ .bytes = bytes.slice() }, @as([]const u8, id) };
             if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
