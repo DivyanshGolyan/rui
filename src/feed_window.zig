@@ -334,7 +334,7 @@ pub const Window = struct {
         return false;
     }
 
-    pub fn toggle(self: *const Window, key: Key, part: ?tool_fold.Side) error{OpenToolsFull}!Shown {
+    pub fn toggle(self: *const Window, key: Key, part: ?tool_fold.Side) error{ OpenRowsFull, OpenPartsFull }!Shown {
         if (part) |side| return .{ .open = true, .parts = try self.tools.partToggle(key, side) };
         return .{ .open = try self.tools.toolToggle(key), .parts = self.tools.partsOf(key) };
     }
@@ -345,10 +345,12 @@ pub const Window = struct {
         return .{ .rows = self.tools.openRows(), .parts = self.tools.openParts() };
     }
 
-    pub fn showTool(self: *Window, key: Key, open: bool, parts: tool_fold.Parts, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!?usize {
+    pub fn showTool(self: *Window, key: Key, open: bool, parts: tool_fold.Parts, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) (Error || error{ OpenRowsFull, OpenPartsFull })!?usize {
+        var tools = self.tools;
+        try tools.setOpen(key, open);
+        try tools.setParts(key, parts);
         const index = self.firstOfItem(key) orelse {
-            self.tools.setOpen(key, open);
-            self.tools.setParts(key, parts);
+            self.tools = tools;
             return null;
         };
         var end = index + 1;
@@ -364,8 +366,7 @@ pub const Window = struct {
             self.high = key;
             self.at_end = false;
         }
-        self.tools.setOpen(key, open);
-        self.tools.setParts(key, parts);
+        self.tools = tools;
         return index;
     }
 
@@ -1572,13 +1573,42 @@ test "feed_window open keys survive trimming either edge and reloading" {
     while (window.toggle(.{ .position = position }, null)) |shown| : (position += 1) {
         try testing.expect(shown.open);
         try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, shown.open, .{}, .{ .bytes = "" }, .{}, &.{}, 1));
-    } else |err| try testing.expectEqual(error.OpenToolsFull, err);
+    } else |err| try testing.expectEqual(error.OpenRowsFull, err);
     try testing.expectEqual(Opened.capacity, window.tools.openRows().count);
-    try testing.expectError(error.OpenToolsFull, window.toggle(.{ .position = position }, null));
+    try testing.expectError(error.OpenRowsFull, window.toggle(.{ .position = position }, null));
     try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
     try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 100 }, false, .{}, .{ .bytes = "" }, .{}, &.{}, 1));
     try testing.expect(!window.tools.openFull());
     try testing.expect((try window.toggle(.{ .position = position }, null)).open);
+}
+
+test "feed_window refuses showing a tool open once the open rows filled after its toggle, and keeps the row as it was" {
+    var window: Window = .{};
+    try window.append(&.{ testEntry(10, "first"), testEntry(20, "second") });
+    window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 20 }, .at_start = true, .at_end = true });
+    var position: u64 = 100;
+    while (window.tools.openRows().count + 1 < Opened.capacity) : (position += 1) try window.tools.setOpen(.{ .position = position }, true);
+    const first = try window.toggle(.{ .position = 10 }, null);
+    const second = try window.toggle(.{ .position = 20 }, null);
+    try testing.expect((try window.showTool(.{ .position = 10 }, first.open, first.parts, .{ .bytes = "first open" }, .{}, &.{}, 1)) != null);
+    try testing.expectError(error.OpenRowsFull, window.showTool(.{ .position = 20 }, second.open, second.parts, .{ .bytes = "second open" }, .{}, &.{}, 1));
+    try testing.expect(!toolIsOpen(&window, .{ .position = 20 }));
+    try testing.expectEqualStrings("second\n", window.text(.{ .position = 20 }).bytes);
+}
+
+test "feed_window names the parts cap when an open row's part is refused while the open rows are full" {
+    var window: Window = .{};
+    try window.append(&.{testEntry(10, "first")});
+    window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 10 }, .at_start = true, .at_end = true });
+    try window.tools.setOpen(.{ .position = 10 }, true);
+    var position: u64 = 100;
+    while (!window.tools.openFull()) : (position += 1) try window.tools.setOpen(.{ .position = position }, true);
+    while (window.tools.openParts().count + 1 < OpenParts.capacity) : (position += 1) try window.tools.setParts(.{ .position = position }, .{ .input = true });
+    const first = try window.toggle(.{ .position = 10 }, .input);
+    const other = try window.toggle(.{ .position = 20 }, .input);
+    try window.tools.setParts(.{ .position = 20 }, other.parts);
+    try testing.expectError(error.OpenPartsFull, window.showTool(.{ .position = 10 }, first.open, first.parts, .{ .bytes = "first input" }, .{}, &.{}, 1));
+    try testing.expectEqualStrings("first\n", window.text(.{ .position = 10 }).bytes);
 }
 
 fn toolIsOpen(window: *const Window, key: Key) bool {
@@ -2382,7 +2412,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             var window: Window = .{};
             try window.append(&entries);
             if (group_open) try window.toggleGroup(.{ .position = 20 });
-            if (step_open) window.tools.setOpen(.{ .position = 20 }, true);
+            if (step_open) try window.tools.setOpen(.{ .position = 20 }, true);
             var total: u32 = 0;
             for (window.heightsWith(layout, presentation)) |entry| for (entry.lines) |rows| {
                 total += rows;
@@ -2445,10 +2475,10 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
             .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
-        if (step_open) window.tools.setOpen(edit_key, true);
+        if (step_open) try window.tools.setOpen(edit_key, true);
         var plain: Window = .{};
         try plain.append(&.{.{ .key = edit_key, .text = edit, .tight = true }});
-        if (step_open) plain.tools.setOpen(edit_key, true);
+        if (step_open) try plain.tools.setOpen(edit_key, true);
 
         var screen: vaxis.Screen = .{ .width = width, .height = 8, .width_method = .unicode, .buf = cells[0 .. @as(usize, width) * 8] };
         const target: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 8, .screen = &screen };
@@ -2822,7 +2852,7 @@ test "feed_window pins a sent message opened in place by its first line, marked 
     const mark = std.mem.indexOf(u8, prepared.text(), "┄").?;
     const target: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } } };
     try window.append(&.{.{ .key = key, .text = Text.fromDocument(&prepared), .messages = &.{.{ .offset = mark, .target = target }} }});
-    window.tools.setOpen(key, true);
+    try window.tools.setOpen(key, true);
     const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
     _ = window.heights(layout);
     try testing.expectEqual(@as(u2, 0), window.rowsWith(.{ .first = 0, .line = 0, .row = 1 }, layout, .{}).pin.count);
@@ -2860,7 +2890,7 @@ test "feed_window pins the first step of an open run by its own heading row, bel
         .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&edit), .tight = true, .at = 125, .joins_group = true },
     });
     try window.toggleGroup(read_key);
-    window.tools.setOpen(read_key, true);
+    try window.tools.setOpen(read_key, true);
     const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
     _ = window.heights(layout);
     const top: Feed.Visible = .{ .first = 1, .line = 3 };
@@ -2893,7 +2923,7 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         try prepared.prepare();
         var window: Window = .{};
         try window.append(&.{.{ .key = .{ .position = 10, .piece = 1 }, .text = Text.fromDocument(&prepared), .pieces = 3, .head_lines = @intCast(case.pinned.len) }});
-        window.tools.setOpen(item, true);
+        try window.tools.setOpen(item, true);
         const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
         try testing.expectEqual(@as(usize, 4), window.heights(layout)[0].lines.len);
         const rows = window.rowsWith(.{ .first = 0, .line = 1 }, layout, .{});
