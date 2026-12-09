@@ -56,7 +56,7 @@ FORMAT_RULE = ("only src/store/history.zig, src/store/schema.zig and src/store/m
                "history.openAt or history.build (src/store/history.zig)")
 FORMAT_WRITERS = {
     ("src/store/mysql_dialect_check.zig", "format insert"): 9,
-    ("src/store/mysql_testing.zig", "format update"): 4,
+    ("src/store/mysql_testing.zig", "format update"): 1,
     ("src/store/sqlite_tests/archive_membership.zig", "format insert"): 1,
     ("src/store/sqlite_tests/archive_membership.zig", "user_version"): 1,
     ("src/store/sqlite_tests/context_window_migration.zig", "format insert"): 1,
