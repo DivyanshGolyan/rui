@@ -3983,6 +3983,80 @@
       ]
     },
     {
+      "name": "feed-keys-part",
+      "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose line is lit; Enter opens the output in place.",
+      "open": "Feed keys part",
+      "cast": [
+        {
+          "label": "Feed keys part",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Show long tool output."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Printed thirty-two numbered lines."
+        },
+        {
+          "keys": [
+            "BTab"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Up"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "more lines"
+        },
+        {
+          "gone": "Opening tool output…"
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "show less"
+        }
+      ],
+      "expect": [
+        "✓ Print thirty-two lines",
+        "  output line 32",
+        "  ┄ show less"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "message-open-in-place",
       "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
       "open": "Long sent message",
