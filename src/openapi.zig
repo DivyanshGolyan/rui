@@ -1929,6 +1929,8 @@ test "Connection schema accepts what the connection parser accepts and refuses e
         const format = leaf.json_schema.format orelse continue;
         if (std.mem.eql(u8, format, "connection-list")) break leaf.pattern;
     } else return error.MissingConnectionLeaf;
+    const connection = @import("connection.zig");
+    const schema = document.schemas.get("Connection").?;
     const base =
         \\{"name": "gateway", "label": "Gateway", "base_url": "https://gateway.example/v1",
         \\ "credential": {"kind": "key", "source": {"kind": "saved"}, "placement": "bearer"},
@@ -1936,16 +1938,36 @@ test "Connection schema accepts what the connection parser accepts and refuses e
         \\ "formats": [{"family": "responses", "dialect": "openai-responses/3", "web_search": false}],
         \\ "assign": [], "models": {"list": "openai"}}
     ;
-    const key = "{\"kind\": \"key\", \"source\": {\"kind\": \"saved\"}, \"placement\": \"bearer\"}";
-    const cases = [_]struct { from: []const u8 = "", to: []const u8 = "", accepted: bool }{
+    // The Host serves a keyless connection only on this machine, and each sign-in only at Rui's own endpoints.
+    const keyless =
+        \\{"name": "local", "label": "Local", "base_url": "http://localhost:8800/v1", "credential": {"kind": "none"},
+        \\ "headers": [], "refusals": [], "formats": [{"family": "responses", "dialect": "open-responses/1", "web_search": false}],
+        \\ "assign": [], "models": {"list": "openai"}}
+    ;
+    const device =
+        \\{"name": "device", "label": "Device", "base_url": "https://chatgpt.com/backend-api/codex",
+        \\ "credential": {"kind": "openai-device", "client_id": "c", "audience": "https://chatgpt.com/backend-api/codex"},
+        \\ "headers": [{"name": "x-account", "from": {"kind": "claim", "name": "account_id"}}], "refusals": [],
+        \\ "formats": [{"family": "responses", "dialect": "openai-responses/2", "web_search": true}], "assign": [], "models": {"list": "catalog"}}
+    ;
+    const oauth_issued =
+        \\{"name": "signed", "label": "Signed", "base_url": "https://api.openai.com/v1",
+        \\ "credential": {"kind": "oauth", "authorize_url": "https://auth.openai.com/oauth/authorize", "token_url": "https://auth.openai.com/oauth/token",
+        \\  "client_id": {"issued_at_sign_in": "https://auth.openai.com/register"}, "scopes": "read write", "required_scope": "write",
+        \\  "audience": "https://api.openai.com/v1", "link": [{"name": "team", "from": {"kind": "literal", "value": "t"}}, {"name": "host", "from": {"kind": "host_id"}}]},
+        \\ "headers": [], "refusals": [], "formats": [{"family": "responses", "dialect": "openai-responses/3", "web_search": true}],
+        \\ "assign": [], "models": {"list": "chatgpt_plan"}}
+    ;
+    const cases = [_]struct { whole: []const u8 = "", from: []const u8 = "", to: []const u8 = "", accepted: bool }{
         .{ .accepted = true },
         .{ .from = "{\"kind\": \"saved\"}, \"placement\": \"bearer\"", .to = "{\"kind\": \"file\", \"path\": \"/k\"}, \"placement\": \"x-api-key\"", .accepted = true },
         .{ .from = "{\"kind\": \"saved\"}", .to = "{\"kind\": \"env\", \"name\": \"GATEWAY_KEY\"}", .accepted = true },
         .{ .from = "{\"kind\": \"saved\"}", .to = "{\"kind\": \"command\", \"command\": \"pass gateway\"}", .accepted = true },
-        .{ .from = key, .to = "{\"kind\": \"none\"}", .accepted = true },
-        .{ .from = key ++ ",\n \"headers\": []", .to = "{\"kind\": \"openai-device\", \"client_id\": \"c\", \"audience\": \"https://gateway.example/v1\"},\n \"headers\": [{\"name\": \"x-account\", \"from\": {\"kind\": \"claim\", \"name\": \"account_id\"}}]", .accepted = true },
-        .{ .from = key, .to = "{\"kind\": \"oauth\", \"authorize_url\": \"https://auth.example/authorize\", \"token_url\": \"https://auth.example/token\", \"client_id\": {\"issued_at_sign_in\": \"https://auth.example/register\"}, \"scopes\": \"read write\", \"required_scope\": \"write\", \"audience\": \"https://gateway.example/v1\", \"link\": [{\"name\": \"team\", \"from\": {\"kind\": \"literal\", \"value\": \"t\"}}, {\"name\": \"host\", \"from\": {\"kind\": \"host_id\"}}]}", .accepted = true },
-        .{ .from = key, .to = "{\"kind\": \"oauth\", \"authorize_url\": \"https://auth.example/authorize\", \"token_url\": \"https://auth.example/token\", \"client_id\": \"c\", \"scopes\": \"write\", \"required_scope\": \"write\", \"audience\": \"https://gateway.example/v1\", \"link\": []}", .accepted = true },
+        .{ .whole = keyless, .accepted = true },
+        .{ .whole = device, .accepted = true },
+        .{ .whole = oauth_issued, .accepted = true },
+        .{ .whole = oauth_issued, .from = "{\"issued_at_sign_in\": \"https://auth.openai.com/register\"}", .to = "\"c\"", .accepted = true },
+        .{ .whole = oauth_issued, .from = "{\"issued_at_sign_in\": \"https://auth.openai.com/register\"}", .to = "{\"issued_at_sign_in\": \"r\", \"extra\": 1}", .accepted = false },
         .{ .from = "\"headers\": [], \"refusals\": []", .to = "\"headers\": [{\"name\": \"x-team\", \"from\": {\"kind\": \"literal\", \"value\": \"a\"}}], \"refusals\": [{\"status\": 403, \"body_contains\": \"x\", \"means\": \"key_rejected\"}]", .accepted = true },
         .{ .from = "\"web_search\": false}],\n \"assign\": [], \"models\": {\"list\": \"openai\"}", .to = "\"path\": \"/responses\", \"web_search\": true}],\n \"assign\": [{\"models\": \"all\", \"family\": \"responses\"}, {\"models\": [\"gpt-*\"], \"family\": \"responses\"}], \"models\": {\"list\": \"catalog\", \"allow\": [\"gpt-*\"]}", .accepted = true },
         .{ .from = "\"openai-responses/3\"", .to = "\"openai-responses/9\"", .accepted = false },
@@ -1963,16 +1985,23 @@ test "Connection schema accepts what the connection parser accepts and refuses e
         .{ .from = ", \"web_search\": false", .to = "", .accepted = false },
     };
     for (cases) |case| {
-        const text = if (case.from.len == 0) base else try std.mem.replaceOwned(u8, document.arena, base, case.from, case.to);
-        if (case.from.len != 0) try std.testing.expect(!std.mem.eql(u8, text, base));
-        try applySettingsSample(&document, pattern, try document.array(&.{try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})}), case.accepted);
+        const start = if (case.whole.len == 0) base else case.whole;
+        const text = if (case.from.len == 0) start else try std.mem.replaceOwned(u8, document.arena, start, case.from, case.to);
+        if (case.from.len != 0) try std.testing.expect(!std.mem.eql(u8, text, start));
+        errdefer std.debug.print("connection schema witness: {s}\n", .{text});
+        const parsed = try connection.parse(document.arena, text, @import("provider.zig").hostField);
+        try std.testing.expectEqual(case.accepted, parsed == .ok);
+        try std.testing.expectEqual(case.accepted, conforms(document.schemas, schema, try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})));
     }
+    // The settings list names the schema: a served entry passes the Host's settings, and its write-back conforms.
+    try applySettingsSample(&document, pattern, try document.array(&.{try std.json.parseFromSliceLeaky(Value, document.arena, base, .{})}), true);
     // Every request format a connection can name is in the schema, under its own family.
-    inline for (comptime std.meta.tags(@import("connection.zig").Codec)) |dialect| {
-        const family = comptime @tagName(@import("connection.zig").codecFamily(dialect));
+    inline for (comptime std.meta.tags(connection.Codec)) |dialect| {
+        const family = comptime @tagName(connection.codecFamily(dialect));
         const format = "{\"family\": \"" ++ family ++ "\", \"dialect\": \"" ++ @tagName(dialect) ++ "\", \"web_search\": false}";
         const text = try std.mem.replaceOwned(u8, document.arena, base, "{\"family\": \"responses\", \"dialect\": \"openai-responses/3\", \"web_search\": false}", format);
-        try applySettingsSample(&document, pattern, try document.array(&.{try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})}), true);
+        try std.testing.expect(try connection.parse(document.arena, text, @import("provider.zig").hostField) == .ok);
+        try std.testing.expect(conforms(document.schemas, schema, try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})));
     }
 }
 
