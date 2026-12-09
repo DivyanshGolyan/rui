@@ -77,13 +77,6 @@ def _split_card_row(row):
     return None
 
 
-def card_inside(line):
-    """A full-width list row with the card's sides taken off and trailing ground trimmed; other lines unchanged."""
-    if line.startswith(CARD_LEFT_GLYPHS) and line.rstrip().endswith(CARD_RIGHT_GLYPHS):
-        return line.rstrip()[1:-1].rstrip()
-    return line
-
-
 def pane_content(row):
     return split_pane_row(row)[2]
 

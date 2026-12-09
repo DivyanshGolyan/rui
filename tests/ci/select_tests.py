@@ -120,7 +120,7 @@ FIXTURES = {
     "upgrade-integration": ((I + "upgrade_integration.py",), (), (UPGRADE, "src/HostLifecycle.zig", "src/host_activation.zig", "src/Installation.zig")),
     "terminal-restoration-integration": ((I + "terminal_restoration_integration.py",), ("src/terminal_notice_test.zig",), ()),
     "canonical-failure-integration": ((I + "canonical_failure_integration.py",), (), ()),
-    "overview-integration": ((I + "overview_integration.py", I + "overview_fixture.py", I + "overview_groups_cases.py", I + "overview_counts_cases.py", I + "overview_inspect_cases.py", I + "overview_tree_counts_cases.py"), (), ("src/host_identity.c",)),
+    "overview-integration": ((I + "overview_integration.py", I + "overview_fixture.py", I + "overview_inspect_cases.py", I + "overview_tree_counts_cases.py"), (), ("src/host_identity.c",)),
     "human-cli-integration": ((I + "human_cli_integration.py",), ("src/terminal_notice_test.zig",), ()),
 }
 FIXTURE_COVERS = {"human-cli-integration": {"canonical-failure-integration", "terminal-restoration-integration"},
