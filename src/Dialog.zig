@@ -246,3 +246,26 @@ test "a held dialog box only grows while its page stays open, keeps its top edge
         if (!std.meta.eql(content.size, step.box)) try std.testing.expectEqual(content.size, held.surface.children[0].surface.size);
     }
 }
+
+test "A dialog's content sits centred on the screen, and its box reaches three columns and two rows past it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const blank: vxfw.Text = .{ .text = "" };
+    const Row = struct { screen: vxfw.Size, content: vxfw.Size, at: vxfw.RelativePoint };
+    for ([_]Row{
+        .{ .screen = .{ .width = 80, .height = 24 }, .content = .{ .width = 72, .height = 6 }, .at = .{ .row = 9, .col = 4 } },
+        .{ .screen = .{ .width = 81, .height = 25 }, .content = .{ .width = 72, .height = 6 }, .at = .{ .row = 9, .col = 4 } },
+        .{ .screen = .{ .width = 40, .height = 10 }, .content = .{ .width = 34, .height = 6 }, .at = .{ .row = 2, .col = 3 } },
+        .{ .screen = .{ .width = 39, .height = 9 }, .content = .{ .width = 39, .height = 9 }, .at = .{ .row = 0, .col = 0 } },
+        .{ .screen = .{ .width = 7, .height = 3 }, .content = .{ .width = 4, .height = 2 }, .at = .{ .row = 0, .col = 1 } },
+    }) |row| {
+        const content = try vxfw.Surface.init(a, blank.widget(), row.content);
+        const layer = try lay(.{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = row.screen.width, .height = row.screen.height }, .cell_size = .{} }, blank.widget(), .of(.{}), content, row.screen, .{});
+        try std.testing.expectEqual(row.at, layer.children[0].origin);
+        if (!framed(row.screen)) continue;
+        const box = layer.children[1];
+        try std.testing.expectEqual(vxfw.RelativePoint{ .row = row.at.row - 2, .col = row.at.col - 3 }, box.origin);
+        try std.testing.expectEqual(vxfw.Size{ .width = row.content.width + 6, .height = row.content.height + 4 }, box.surface.size);
+    }
+}

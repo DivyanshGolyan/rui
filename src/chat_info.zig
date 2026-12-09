@@ -2444,6 +2444,39 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
     };
 }
 
+test "Chat info saves nothing while it reads, draws, ticks and opens then cancels the tools checklist of any tool profile" {
+    const profiles = [_]struct { allowed: []const []const u8, loaded: []const []const u8 }{
+        .{ .allowed = &.{}, .loaded = &.{} },
+        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"} },
+        .{ .allowed = &.{ "bash", "web_search" }, .loaded = &.{ "bash", "web_search" } },
+        .{ .allowed = &.{ "bash", "find_tools" }, .loaded = &.{"find_tools"} },
+    };
+    for ([_]u16{ 140, 46 }) |width| for (profiles) |profile| {
+        var fixture: Fixture = .{};
+        fixture.init();
+        fixture.session.permission = .ask;
+        fixture.session.tools = try .of(profile.allowed);
+        fixture.session.loaded_tools = try .of(profile.loaded);
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
+        page.refresh();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        for (0..3) |_| {
+            try tick(&page, &fixture, &ctx);
+            _ = try dump(&page, arena.allocator(), width, 30);
+        }
+        page.panel.cursor.selected = 2;
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expect(page.hasChoice());
+        try press(&page, &ctx, vaxis.Key.escape);
+        try tick(&page, &fixture, &ctx);
+        try std.testing.expect(!page.hasChoice());
+        try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
+        try std.testing.expect(fixture.edit == null);
+    };
+}
+
 test "SUI-4 Chat info saves explicit empty restricted and singleton MCP tools" {
     const cases = [_]struct { allowed: []const []const u8, loaded: []const []const u8, remove_bash: bool, expected: []const u8 }{
         .{ .allowed = &.{}, .loaded = &.{}, .remove_bash = false, .expected = "" },

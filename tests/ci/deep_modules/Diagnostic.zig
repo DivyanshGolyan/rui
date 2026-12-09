@@ -11,6 +11,7 @@ pub const Lint = enum {
     @"shallow-module",
     @"shell-state",
     @"core-read",
+    @"shell-decision",
 
     pub fn name(lint: Lint) []const u8 {
         return @tagName(lint);
@@ -29,6 +30,7 @@ pub const Lint = enum {
             .@"scattered-transition" => "where is the one decision table for this state? Give the state's own type one transition function that takes what happened and returns the next state; the handlers call it.",
             .@"shell-state" => "which core decides with this fact? Move it into that core's State and have the shell report what happened as an Event.",
             .@"core-read" => "what does the shell need to know? Have the core hand it out as a value (its View, an Effect, facts), so the core alone decides from its State.",
+            .@"shell-decision" => "which pure function should make these decisions? Gather the facts first, pass them to a core that returns what to do, and leave this function to carry it out.",
         };
     }
 };

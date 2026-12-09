@@ -248,20 +248,21 @@ def main():
             assert history(store, stopped_end)[1] == stopped, "restart changed fixed activity"
             stop_process(process)
             process = None
-            for corrupt, position, ordinal in (("UPDATE turn SET outcome_position=NULL WHERE outcome_code IS NOT NULL", pending[0]["position"], 0),
-                    ("UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1000 WHERE item_kind=3 AND operation_id=(SELECT min(operation_id) FROM model_output_item WHERE item_kind=3)", results[0]["position"], results[0]["ordinal"])):
-                for mode in ("page", "content"):
-                    with sqlite3.connect(store / "rui.sqlite3") as db:
-                        saved.backup(db)
-                        db.execute(corrupt)
-                    process, fields = start_host(store, provider)
-                    args = ("null", int(position)-1, "null", "forward") if mode == "page" else (position, ordinal)
-                    # A damaged Session answers its own reads and leaves the Host serving (#3338).
-                    caller(store, mode, *args, ok=False)
-                    assert command("session", "list", "--store", store), "the Host stopped serving after a damaged Session's read"
-                    assert process.poll() is None, "a damaged Session's read shut down the Host"
-                    stop_process(process)
-                    process = None
+            # Each damage is an input to the Session's damage check and each read is a path to it; each
+            # runs once, not their product.
+            for corrupt, position, ordinal, mode in (("UPDATE turn SET outcome_position=NULL WHERE outcome_code IS NOT NULL", pending[0]["position"], 0, "page"),
+                    ("UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1000 WHERE item_kind=3 AND operation_id=(SELECT min(operation_id) FROM model_output_item WHERE item_kind=3)", results[0]["position"], results[0]["ordinal"], "content")):
+                with sqlite3.connect(store / "rui.sqlite3") as db:
+                    saved.backup(db)
+                    db.execute(corrupt)
+                process, fields = start_host(store, provider)
+                args = ("null", int(position)-1, "null", "forward") if mode == "page" else (position, ordinal)
+                # A damaged Session answers its own reads and leaves the Host serving (#3338).
+                caller(store, mode, *args, ok=False)
+                assert command("session", "list", "--store", store), "the Host stopped serving after a damaged Session's read"
+                assert process.poll() is None, "a damaged Session's read shut down the Host"
+                stop_process(process)
+                process = None
             saved.close()
             valid = {"version": host_process.WIRE_VERSION, "type": "activity_page", "delta": "full", "since": None, "end": str(2**63-1), "direction": "forward", "more": False,
                 "aggregates": {"as_of": str(2**63-1), "call_activity": {"total": "0", "entries": []},

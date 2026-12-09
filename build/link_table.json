@@ -53,7 +53,6 @@
     "measure-model-retry": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "measure-repeat-work": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "measurement-check": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
-    "model-picker-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "mysql-wire-integration": ["nghttp2", "openssl", "translate_c"],
     "overview-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "peer-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],

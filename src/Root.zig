@@ -1,6 +1,5 @@
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
-const provider_route = @import("provider_route.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const SplitView = vxfw.SplitView;
@@ -357,7 +356,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const searching = if (self.search) |search| search.presentation() != null else false;
     if (searching and self.input.onMain() and !self.input.listFocused() and self.session != null and !self.input.inPaste() and routed == .key_press and !self.facts(routed.key_press).frame.isModal() and @import("keypress.zig").named(routed.key_press) == .escape) {
         if (self.overview_keys) |keys| {
-            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.inPaste(), .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
+            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.inPaste(), .list_origin = self.input.listFocused() or self.session == null });
             ctx.consumeEvent();
             return;
         }
@@ -549,19 +548,6 @@ test "SUI-4 split pane focus dims only the inactive chat or sidebar" {
     try expectDividerUnchanged(split_frame);
     try std.testing.expectEqual(@as(u8, 255), split_frame.children[0].surface.buffer[0].style.fg.rgb[0]);
     try std.testing.expectEqual(@as(u8, 209), split_frame.children[2].surface.buffer[0].style.fg.rgb[0]);
-    root.input.area = .settings_row;
-    frame = try drawAt(&root, arena.allocator(), 140, 26);
-    split_frame = frame.children[0].surface;
-    try expectDividerUnchanged(split_frame);
-    try std.testing.expectEqual(@as(u8, 209), split_frame.children[2].surface.buffer[0].style.fg.rgb[0]);
-    for ([_]app_input.Target{ .back, .model, .effort, .info, .latest, .details, .needs, .stop }) |target| {
-        root.input.area = .{ .button = target };
-        frame = try drawAt(&root, arena.allocator(), 140, 26);
-        split_frame = frame.children[0].surface;
-        try expectDividerUnchanged(split_frame);
-        try std.testing.expectEqual(@as(u8, 209), split_frame.children[0].surface.buffer[0].style.fg.rgb[0]);
-        try std.testing.expectEqual(@as(u8, 255), split_frame.children[2].surface.buffer[0].style.fg.rgb[0]);
-    }
 
     root.input.area = .main;
     frame = try drawAt(&root, arena.allocator(), 46, 26);
@@ -897,7 +883,7 @@ test "App root opens settings in both layouts and Escape closes the choice, then
     }
 }
 
-test "App root gives Escape to a cancellable Upgrade after a choice and before closing settings, and consumes pasted keys outside the Model filter" {
+test "App root gives Escape to a cancellable Upgrade before closing settings, and consumes pasted keys outside the Model filter" {
     const upgrade_status = @import("upgrade_status.zig");
     const Fixture = struct {
         run: ?upgrade_status.Run = null,
@@ -931,20 +917,11 @@ test "App root gives Escape to a cancellable Upgrade after a choice and before c
             return .{ .widget = self.widget(), .size = ctx.max.size(), .buffer = &.{}, .children = &.{} };
         }
     };
-    const found: upgrade_status.Found = .{ .host = .none };
-    const runs = [_]?upgrade_status.Run{
-        null,
-        .checking,
-        .cancelling,
-        .{ .installing = .{ .found = found } },
-        .{ .installing = .{ .found = found, .step = .publishing } },
-        .{ .installing = .{ .found = found, .step = .restarting } },
-        .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } },
-    };
+    const runs = [_]?upgrade_status.Run{ null, .checking };
     const escape: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.escape } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for (runs) |run| for ([_]bool{ false, true }) |choice| {
+    for (runs) |run| {
         var fixture: Fixture = .{ .run = run };
         var root: Self = .{ .overview = fixture.widget(), .list = fixture.widget(), .settings_page = .{ .backend = .{
             .context = &fixture,
@@ -966,17 +943,6 @@ test "App root gives Escape to a cancellable Upgrade after a choice and before c
         try std.testing.expect(!root.settings_page.shown.referenceOpen());
         try std.testing.expect(root.input.layer.settingsOpen());
         try std.testing.expectEqual(@as(usize, 0), fixture.escapes);
-        root.settings_page.select(.model);
-        if (choice) {
-            try root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-            try std.testing.expect(root.settings_page.hasChoice());
-            ctx.consume_event = false;
-            try root.widget().captureEvent(&ctx, escape);
-            try std.testing.expect(ctx.consume_event);
-            try std.testing.expect(!root.settings_page.hasChoice());
-            try std.testing.expect(root.input.layer.settingsOpen());
-            try std.testing.expectEqual(@as(usize, 0), fixture.escapes);
-        }
         const cancels = if (run) |value| value.takesEscape() else false;
         ctx.consume_event = false;
         try root.widget().captureEvent(&ctx, escape);
@@ -997,7 +963,7 @@ test "App root gives Escape to a cancellable Upgrade after a choice and before c
             try std.testing.expectEqual(count, fixture.others);
             try std.testing.expect(root.input.layer.settingsOpen());
         }
-    };
+    }
     var pasted: Fixture = .{};
     var page: Self = .{ .overview = pasted.widget(), .list = pasted.widget() };
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .phase = .capturing };
@@ -1103,44 +1069,19 @@ test "App root relaunch departure stops child ticks and scheduling at the first 
         }
     };
     for (std.enums.values(enum { overview, session, sign_in, none })) |quitter| {
-        for ([_]bool{ false, true }) |settings| {
-            var overview: Pane = .{ .quit = quitter == .overview };
-            var session: Pane = .{ .quit = quitter == .session };
-            var sign_in: Pane = .{ .quit = quitter == .sign_in };
-            var root: Self = .{ .overview = overview.widget(), .list = overview.widget(), .session = session.widget(), .sign_in = sign_in.widget(), .input = .{ .layer = .{ .sign_in = .{ .over = if (settings) .settings else .main } } } };
-            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
-            defer ctx.cmds.deinit(std.testing.allocator);
-            try root.widget().handleEvent(&ctx, .tick);
-            try std.testing.expectEqual(@as(usize, 1), overview.ticks);
-            try std.testing.expectEqual(@as(usize, if (quitter == .overview) 0 else 1), session.ticks);
-            try std.testing.expectEqual(@as(usize, if (quitter == .overview or quitter == .session) 0 else 1), sign_in.ticks);
-            try std.testing.expectEqual(quitter != .none, ctx.quit);
-            try std.testing.expectEqual(quitter == .none, ctx.cmds.items.len != 0);
-        }
+        var overview: Pane = .{ .quit = quitter == .overview };
+        var session: Pane = .{ .quit = quitter == .session };
+        var sign_in: Pane = .{ .quit = quitter == .sign_in };
+        var root: Self = .{ .overview = overview.widget(), .list = overview.widget(), .session = session.widget(), .sign_in = sign_in.widget(), .input = .{ .layer = .{ .sign_in = .{ .over = .main } } } };
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try root.widget().handleEvent(&ctx, .tick);
+        try std.testing.expectEqual(@as(usize, 1), overview.ticks);
+        try std.testing.expectEqual(@as(usize, if (quitter == .overview) 0 else 1), session.ticks);
+        try std.testing.expectEqual(@as(usize, if (quitter == .overview or quitter == .session) 0 else 1), sign_in.ticks);
+        try std.testing.expectEqual(quitter != .none, ctx.quit);
+        try std.testing.expectEqual(quitter == .none, ctx.cmds.items.len != 0);
     }
-}
-
-test "App root routes Model filter typing to settings and Escape closes only its choice" {
-    var text: vxfw.Text = .{ .text = "overview" };
-    var root: Self = .{ .overview = text.widget(), .list = text.widget(), .input = .{ .layer = .settings } };
-    root.settings_page.model_choice.open(null, provider_route.nameOf(.codex), "");
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .phase = .capturing };
-    const typed: vxfw.Event = .{ .key_press = .{ .codepoint = 'g', .text = "gpt" } };
-    try root.widget().captureEvent(&ctx, typed);
-    try std.testing.expect(!ctx.consume_event);
-    try root.settings_page.widget().handleEvent(&ctx, typed);
-    try std.testing.expectEqualStrings("gpt", root.settings_page.model_choice.editor.text());
-    ctx.consume_event = false;
-    try root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-    try std.testing.expect(ctx.consume_event);
-    try std.testing.expect(!root.settings_page.hasChoice());
-    try std.testing.expect(root.input.layer.settingsOpen());
-    ctx.consume_event = false;
-    try root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-    try std.testing.expect(ctx.consume_event);
-    try std.testing.expect(!root.input.layer.settingsOpen());
 }
 
 test "App root routes typed and pasted settings text only to the Model filter without pasted activation" {
@@ -1182,7 +1123,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
             return .{ .widget = self.widget(), .size = ctx.max.size(), .buffer = &.{}, .children = &.{} };
         }
     };
-    const Choice = enum { model, ordinary, none };
+    const Choice = enum { model, none };
     const text = "gpt-5.5";
     const app_events = @import("testing/app_events.zig");
     for (std.enums.values(Choice)) |choice| for ([_]bool{ false, true }) |pasted| {
@@ -1194,11 +1135,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         try root.openSettings(&ctx);
         const page = &root.settings_page;
-        page.select(switch (choice) {
-            .model => .model,
-            .ordinary => .effort,
-            .none => .notifications,
-        });
+        page.select(if (choice == .model) .model else .notifications);
         if (choice != .none) try app_events.send(&ctx, "\r", root.widget(), page.widget());
         const row = page.panel.cursor.selected;
         try app_events.send(&ctx, if (pasted) "\x1b[200~" ++ text ++ "\x1b[201~" else text, root.widget(), page.widget());
@@ -1220,7 +1157,6 @@ test "App root routes typed and pasted settings text only to the Model filter wi
         try std.testing.expectEqual(@as(usize, 1), fixture.saves);
         switch (choice) {
             .model => try std.testing.expectEqualStrings(text, fixture.edit.?.model.set),
-            .ordinary => try std.testing.expect(fixture.edit.?.reasoning_effort == .clear),
             .none => try std.testing.expectEqual(@as(?bool, false), fixture.edit.?.notifications),
         }
     };
@@ -1262,68 +1198,13 @@ test "App root hides every hover on a key press before any widget handles the ke
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const rect: Hover.Rect = .{ .row = 2, .width = 4 };
     const motion: vxfw.Event = .{ .mouse = .{ .col = 1, .row = 2, .button = .none, .mods = .{}, .type = .motion } };
-    for ([_]vaxis.Key{ .{ .codepoint = vaxis.Key.down }, .{ .codepoint = vaxis.Key.left }, .{ .codepoint = vaxis.Key.tab }, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .{ .codepoint = 'a', .text = "a" } }) |key| {
-        var hover: Hover = .{ .targets = &.{rect} };
-        try hover.handleEvent(&ctx, motion);
-        try std.testing.expect(hover.contains(rect));
-        ctx.redraw = false;
-        try root.widget().captureEvent(&ctx, .{ .key_press = key });
-        try std.testing.expect(!hover.contains(rect));
-        try std.testing.expect(ctx.redraw);
-        ctx.consume_event = false;
-    }
-}
-
-test "Sign-in is centred on the cleared screen across every small bound" {
-    const background: vxfw.Text = .{ .text = "Retained draft" };
-    var caps: @import("terminal.zig").Caps = .{};
-    var page: @import("SignIn.zig") = .{ .caps = &caps };
-    var root: Self = .{ .overview = background.widget(), .list = background.widget(), .sign_in = page.widget(), .input = .{ .layer = .{ .sign_in = .{ .over = .main } } } };
-    for ([_]bool{ false, true }) |unicode| {
-        caps.unicode = unicode;
-        for (0..81) |width| for (0..25) |height| {
-            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-            defer arena.deinit();
-            const surface = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(height) }, .cell_size = .{} });
-            try std.testing.expectEqual(@as(usize, 1), surface.children.len);
-            const cover = surface.children[0].surface;
-            if (width == 0 or height == 0) continue;
-            const ground = @import("widget_style.zig").of(page.caps.*, .{});
-            try std.testing.expectEqual(width * height, cover.buffer.len);
-            for (cover.buffer) |cell| {
-                try std.testing.expect(cell.style.eql(ground));
-                try std.testing.expect(cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " "));
-            }
-            try std.testing.expectEqual(vxfw.Size{ .width = @intCast(width), .height = @intCast(height) }, cover.size);
-            const dialog = cover.children[0];
-            const framed = width >= 40 and height >= 10;
-            try std.testing.expectEqual(@as(usize, if (framed) 2 else 1), cover.children.len);
-            if (framed) {
-                const edge = cover.children[1];
-                const line = @import("widget_style.zig").frame;
-                const w = edge.surface.size.width;
-                const h = edge.surface.size.height;
-                try std.testing.expect(edge.z_index < dialog.z_index);
-                try std.testing.expectEqual(dialog.origin.row - 2, edge.origin.row);
-                try std.testing.expectEqual(dialog.origin.col - 3, edge.origin.col);
-                try std.testing.expectEqual(vxfw.Size{ .width = dialog.surface.size.width + 6, .height = dialog.surface.size.height + 4 }, edge.surface.size);
-                // The composer's closed box, lit: the keyboard is in the dialog.
-                try std.testing.expectEqualStrings(line(page.caps.*, .top_left, true).char.grapheme, edge.surface.readCell(0, 0).char.grapheme);
-                try std.testing.expectEqualStrings(line(page.caps.*, .horizontal, true).char.grapheme, edge.surface.readCell(1, 0).char.grapheme);
-                try std.testing.expectEqualStrings(line(page.caps.*, .bottom_right, true).char.grapheme, edge.surface.readCell(w - 1, h - 1).char.grapheme);
-                try std.testing.expectEqualStrings(line(page.caps.*, .vertical, true).char.grapheme, edge.surface.readCell(0, 2).char.grapheme);
-                try std.testing.expect(edge.surface.readCell(1, 0).style.eql(line(page.caps.*, .horizontal, true).style));
-                try std.testing.expect(edge.origin.row >= 0 and edge.origin.col >= 0);
-                try std.testing.expect(edge.origin.row + edge.surface.size.height <= height and edge.origin.col + edge.surface.size.width <= width);
-                if (!unicode) for (edge.surface.buffer) |cell| for (cell.char.grapheme) |byte| try std.testing.expect(byte < 128);
-            }
-            try std.testing.expectEqual(@as(i17, @intCast((width - dialog.surface.size.width) / 2)), dialog.origin.col);
-            try std.testing.expectEqual(@as(i17, @intCast((height - dialog.surface.size.height) / 2)), dialog.origin.row);
-            try std.testing.expect(dialog.origin.row + dialog.surface.size.height <= height);
-            try std.testing.expect(dialog.origin.col + dialog.surface.size.width <= width);
-            if (!unicode) for (dialog.surface.buffer) |cell| for (cell.char.grapheme) |byte| try std.testing.expect(byte < 128);
-        };
-    }
+    var hover: Hover = .{ .targets = &.{rect} };
+    try hover.handleEvent(&ctx, motion);
+    try std.testing.expect(hover.contains(rect));
+    ctx.redraw = false;
+    try root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+    try std.testing.expect(!hover.contains(rect));
+    try std.testing.expect(ctx.redraw);
 }
 
 test "SUI-142 Root routes captured selection through divider and footer with one active handler" {

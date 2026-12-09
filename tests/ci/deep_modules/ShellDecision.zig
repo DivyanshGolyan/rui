@@ -1,0 +1,187 @@
+//! `shell-decision`: a function that does I/O and also makes many decisions.
+//!
+//! Functional core, imperative shell: the code that touches the world (files, sockets, the Store,
+//! threads, the clock) should have few paths, so a handful of integration tests cover it, and the
+//! decisions belong in pure functions that take values and return values. A function does I/O
+//! when it names an `io` value, a `std` namespace that reaches the operating system, or a C
+//! function, or when it calls or names a first-party function that does. Its decisions are its `if`s,
+//! `while`s, `switch`es, `orelse`s, `catch`es, `and`s and `or`s. A `switch` counts once, since it
+//! carries out a decision its operand already holds. `try`, `catch unreachable`, `orelse
+//! unreachable` and a `catch |e| return e` that passes the error on unchanged decide nothing.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+const Bodies = @import("Bodies.zig");
+const Circle = @import("Circle.zig");
+const Diagnostic = @import("Diagnostic.zig");
+const Items = @import("Items.zig");
+const References = @import("References.zig");
+const Sources = @import("Sources.zig");
+const TestCode = @import("TestCode.zig");
+const ItemId = Items.ItemId;
+const NodeId = Sources.NodeId;
+
+/// The most decisions a function that does I/O may make.
+pub const most_decisions = 10;
+
+/// `std` namespaces that reach the operating system.
+const system = [_][]const u8{ "std.posix", "std.os", "std.c", "std.process", "std.Thread", "std.net", "std.time", "std.fs", "std.Io" };
+
+/// Plain values inside those namespaces, which cores may use too (src/core_boundary.zig).
+const values = [_][]const u8{
+    "std.Io.Writer",               "std.Io.Reader",               "std.Io.Timestamp",          "std.Io.Clock.Timestamp",
+    "std.Io.Duration",             "std.Io.Limit",                "std.Io.Dir.max_path_bytes", "std.Io.net.HostName.max_len",
+    "std.Io.net.Ip4Address.parse", "std.Io.net.Ip6Address.parse", "std.fs.path",               "std.posix.PATH_MAX",
+    "std.time.ns_per_",            "std.time.us_per_",            "std.time.ms_per_",          "std.time.s_per_",
+    "std.time.epoch",
+};
+
+/// Why a function counts as doing I/O: what it names itself, or the first-party function it calls.
+const Reason = union(enum) { names: []const u8, calls: ItemId };
+
+pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
+    const bodies = try Bodies.collect(arena, sources, items);
+    const reasons = try doesIo(arena, sources, items, refs);
+    const test_functions = try TestCode.functions(arena, sources, items);
+    var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
+    for (items.list, reasons, 0..) |item, reason, index| {
+        const why = reason orelse continue;
+        if (test_functions[index]) continue;
+        if (scope) |within| if (!sources.isWithin(item.home, within)) continue;
+        const ast = &sources.files[@backingInt(item.file)].ast;
+        const count = decisions(ast, bodies.nodes[index]);
+        if (count <= most_decisions) continue;
+        try found.append(arena, try diagnostic(arena, sources, items, @fromBackingInt(@intCast(index)), count, why));
+    }
+    return found.items;
+}
+
+/// Each function's reason for doing I/O, or null when it does none that this tool can see.
+fn doesIo(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]?Reason {
+    const reasons = try arena.alloc(?Reason, items.list.len);
+    for (items.list, reasons) |item, *slot| {
+        slot.* = null;
+        if (item.kind != .function) continue;
+        const ast = &sources.files[@backingInt(item.file)].ast;
+        if (namesIo(ast, item.decl, bindsC(ast, items, item.file))) |what| slot.* = .{ .names = what };
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (refs) |reference| {
+            if (reasons[@backingInt(reference.holder)] != null) continue;
+            if (items.get(reference.holder).kind != .function) continue;
+            if (reasons[@backingInt(reference.item)] == null) continue;
+            reasons[@backingInt(reference.holder)] = .{ .calls = reference.item };
+            changed = true;
+        }
+    }
+    return reasons;
+}
+
+/// Whether the file declares `c` as something other than a Zig file: a translated C module.
+fn bindsC(ast: *const Ast, items: *const Items.Items, file: Sources.FileId) bool {
+    const found = Items.lookup(items, items.files[@backingInt(file)], "c") orelse return false;
+    const decl = ast.fullVarDecl(items.get(found).decl) orelse return false;
+    const init = decl.ast.init_node.unwrap() orelse return false;
+    return std.mem.indexOf(u8, ast.getNodeSource(init), ".zig\"") == null;
+}
+
+/// The first thing in `decl`'s text that does I/O: an `io` value, a `std` namespace that reaches
+/// the operating system, a non-value `std.Io` declaration, or, when the file binds `c` to a
+/// translated C module, a call to a C function (`c.name(`).
+pub fn namesIo(ast: *const Ast, decl: Ast.Node.Index, binds_c: bool) ?[]const u8 {
+    const last = ast.lastToken(decl);
+    var token = ast.firstToken(decl);
+    while (token <= last) : (token += 1) {
+        if (ast.tokenTag(token) != .identifier) continue;
+        const text = ast.tokenSlice(token);
+        if (std.mem.eql(u8, text, "io")) return "io";
+        if (token > 0 and ast.tokenTag(token - 1) == .period) continue;
+        if (binds_c and std.mem.eql(u8, text, "c") and token + 3 <= last and ast.tokenTag(token + 1) == .period and ast.tokenTag(token + 3) == .l_paren) return "a C function";
+        if (!std.mem.eql(u8, text, "std")) continue;
+        var buffer: [128]u8 = undefined;
+        const path = dotted(ast, token, last, &buffer);
+        if (startsWithAny(&values, path)) continue;
+        for (system) |namespace| {
+            if (std.mem.startsWith(u8, path, namespace) and (path.len == namespace.len or path[namespace.len] == '.')) return namespace;
+        }
+    }
+    return null;
+}
+
+/// The dotted name that starts at `token`, such as `std.Io.Dir.cwd`, cut to fit `buffer`.
+fn dotted(ast: *const Ast, token: Ast.TokenIndex, last: Ast.TokenIndex, buffer: []u8) []const u8 {
+    var len: usize = 0;
+    var at = token;
+    while (true) {
+        const part = ast.tokenSlice(at);
+        if (len + part.len + 1 > buffer.len) break;
+        if (len > 0) {
+            buffer[len] = '.';
+            len += 1;
+        }
+        @memcpy(buffer[len..][0..part.len], part);
+        len += part.len;
+        if (at + 2 > last or ast.tokenTag(at + 1) != .period or ast.tokenTag(at + 2) != .identifier) break;
+        at += 2;
+    }
+    return buffer[0..len];
+}
+
+fn startsWithAny(list: []const []const u8, text: []const u8) bool {
+    for (list) |entry| if (std.mem.startsWith(u8, text, entry)) return true;
+    return false;
+}
+
+/// The decisions among a function's body nodes.
+pub fn decisions(ast: *const Ast, nodes: []const Ast.Node.Index) usize {
+    var count: usize = 0;
+    for (nodes) |node| {
+        count += switch (ast.nodeTag(node)) {
+            .if_simple, .@"if", .while_simple, .while_cont, .@"while", .@"switch", .switch_comma, .bool_and, .bool_or => 1,
+            .@"orelse" => @intFromBool(!isUnreachable(ast, ast.nodeData(node).node_and_node[1])),
+            .@"catch" => @intFromBool(!passesOn(ast, node)),
+            else => 0,
+        };
+    }
+    return count;
+}
+
+fn isUnreachable(ast: *const Ast, node: Ast.Node.Index) bool {
+    return ast.nodeTag(node) == .unreachable_literal;
+}
+
+/// `catch unreachable`, or `catch |e| return e`: the error is not handled here.
+fn passesOn(ast: *const Ast, node: Ast.Node.Index) bool {
+    const handler = ast.nodeData(node).node_and_node[1];
+    if (isUnreachable(ast, handler)) return true;
+    if (ast.nodeTag(handler) != .@"return") return false;
+    const operand = ast.nodeData(handler).opt_node.unwrap() orelse return false;
+    if (ast.nodeTag(operand) != .identifier) return false;
+    const pipe = ast.nodeMainToken(node) + 1;
+    if (ast.tokenTag(pipe) != .pipe) return false;
+    return std.mem.eql(u8, ast.tokenSlice(pipe + 1), ast.tokenSlice(ast.nodeMainToken(operand)));
+}
+
+fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Items, function: ItemId, count: usize, why: Reason) Allocator.Error!Diagnostic.Diagnostic {
+    const item = items.get(function);
+    const file = &sources.files[@backingInt(item.file)];
+    const name = try Circle.itemName(arena, items, function);
+    const at = sources.locate(item.file, file.ast.firstToken(item.decl));
+    const reason = switch (why) {
+        .names => |what| try std.fmt.allocPrint(arena, "it does I/O through `{s}`", .{what}),
+        .calls => |callee| try std.fmt.allocPrint(arena, "it reaches I/O through `{s}.{s}`", .{ Circle.moduleLabel(sources, items.get(callee).home), try Circle.itemName(arena, items, callee) }),
+    };
+    const notes = try arena.alloc([]const u8, 1);
+    notes[0] = reason;
+    return .{
+        .lint = .@"shell-decision",
+        .key = try std.fmt.allocPrint(arena, "{s}.{s}", .{ Circle.moduleLabel(sources, item.home), name }),
+        .message = try std.fmt.allocPrint(arena, "`{s}` does I/O and makes {d} decisions; a function that does I/O makes at most {d}", .{ name, count, most_decisions }),
+        .location = .{ .file = file.path, .line = at.line, .column = at.column },
+        .notes = notes,
+        .picture = .{ .lists = .{ .shown = 0, .hidden = 0, .lists = &.{} } },
+    };
+}

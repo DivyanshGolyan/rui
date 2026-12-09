@@ -326,3 +326,45 @@ test "Sign-in published failures retry existing credentials before either OAuth 
         } else try std.testing.expectEqual(expected, retry.start);
     };
 }
+
+test "Back and Close leave each page for the one before it, through stopping while an attempt runs" {
+    const Want = struct { effect: std.meta.Tag(Effect), page: Page, focus: Control };
+    const Row = struct { page: Page, back: Want, close: Want };
+    const stays: Page = .{ .stopping = .method };
+    const rows = [_]Row{
+        .{ .page = .account, .back = .{ .effect = .close, .page = .account, .focus = .back }, .close = .{ .effect = .close, .page = .account, .focus = .back } },
+        .{ .page = .method, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .none, .page = .account, .focus = .chatgpt } },
+        .{ .page = .api, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .none, .page = .account, .focus = .chatgpt } },
+        .{ .page = .{ .failed = .{ .failure = .login, .retry = .browser } }, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .none, .page = .account, .focus = .chatgpt } },
+        .{ .page = .browser, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
+        .{ .page = .device, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
+        .{ .page = .{ .saving = .existing }, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
+        .{ .page = .{ .saving = .key }, .back = .{ .effect = .cancel, .page = .{ .stopping = .account }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
+        .{ .page = .{ .saving = .recheck }, .back = .{ .effect = .cancel, .page = .{ .stopping = .account }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
+        .{ .page = stays, .back = .{ .effect = .none, .page = stays, .focus = .back }, .close = .{ .effect = .none, .page = stays, .focus = .back } },
+        .{ .page = .pending, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .close, .page = .pending, .focus = .back } },
+        .{ .page = .connected, .back = .{ .effect = .close, .page = .connected, .focus = .back }, .close = .{ .effect = .close, .page = .connected, .focus = .back } },
+    };
+    for (rows) |row| for ([_]Action{ .back, .close }) |action| {
+        const want = if (action == .back) row.back else row.close;
+        var state: State = .{ .page = row.page, .focus = .back };
+        try std.testing.expectEqual(want.effect, std.meta.activeTag(act(&state, action)));
+        try std.testing.expectEqualDeep(want.page, state.page);
+        try std.testing.expectEqual(want.focus, state.focus);
+    };
+}
+
+test "Tab moves to the page's next control and Shift-Tab to the one before, wrapping at either end" {
+    for ([_]Page{ .account, .method, .api, .browser, .device, .pending }) |page| {
+        var state: State = .{ .page = page };
+        const controls = state.controls();
+        for (controls, 0..) |control, at| {
+            state.focus = control;
+            _ = state.step(.{ .move = true });
+            try std.testing.expectEqual(controls[(at + 1) % controls.len], state.focus);
+            state.focus = control;
+            _ = state.step(.{ .move = false });
+            try std.testing.expectEqual(controls[(at + controls.len - 1) % controls.len], state.focus);
+        }
+    }
+}
