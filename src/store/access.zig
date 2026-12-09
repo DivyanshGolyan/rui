@@ -624,10 +624,14 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             slot.borrowed = .of(S.Args, args);
             if (comptime S.kind == .write and !reads_only and S.guarded) {
                 const e = &a.store.engine;
+                // `runWrite` checks every write's row count as its result is read, before a later
+                // message can carry a COMMIT. Only a COMMIT riding this message needs the server to
+                // stop it first.
+                const commit_may_ride = store_core.commitsWithWrites(a.store);
                 const bound = switch (S.expect) {
-                    .exact => |exact| e.guard(false, exact.rows),
-                    .at_most => |rows| e.guard(true, rows),
-                    .counted => e.guard(false, target.counted),
+                    .exact => |exact| e.guard(false, exact.rows, commit_may_ride),
+                    .at_most => |rows| e.guard(true, rows, commit_may_ride),
+                    .counted => e.guard(false, target.counted, commit_may_ride),
                 };
                 if (bound) a.guarded |= @as(Guarded, 1) << @intCast(a.queued);
             }
