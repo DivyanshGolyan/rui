@@ -510,14 +510,15 @@ jobs:
       - name: Require renderer mutation anchors before starting Linux
         if: ${{ github.event_name == 'pull_request' && steps.select.outputs.change_kind == 'normal' }}
         run: python3 -B tests/ci/renderer_mutation_test.py MutationGateTests.test_every_protection_anchor_occurs_exactly_once_in_current_source
-      - name: Require screen evidence before starting Linux
+      # Tests do not wait for screens: screens.yml captures the named states beside them and admission reads its comment.
+      - name: Require named screens before starting Linux
         if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.shape.outputs.screens_required == 'true' }}
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 tests/ci/pr_shape.py --screens
+        run: python3 tests/ci/pr_shape.py --screens-named
   policy:
     needs: plan
     # A ready PR runs policy inside its single job.
