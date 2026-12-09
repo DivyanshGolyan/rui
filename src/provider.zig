@@ -43,6 +43,19 @@ pub const hostField = host_headers.hostField;
 
 const content_type: http.Field = .{ .name = host_headers.content_type, .value = "application/json", .borrowed = true };
 
+/// The headers every model request carries, in order: the content type, the codec's own, then `extra`
+/// (the credential's and the connection's). A Turn and a connection check's test request both send these.
+/// The fields borrow `headers`' and `extra`'s bytes.
+pub fn requestFields(codec: protocol.Codec, headers: *const codec_abi.Headers, extra: []const http.Field, out: *[http.max_fields]http.Field) error{TooManyProviderHeaders}![]http.Field {
+    const count = 1 + @as(usize, headers.count) + extra.len;
+    if (count > out.len) return error.TooManyProviderHeaders;
+    out[0] = content_type;
+    for (out[1..][0..headers.count], 0..) |*field, index|
+        field.* = .{ .name = codecs.headerName(codec, headers.name(index)), .value = headers.value(index) };
+    @memcpy(out[1 + headers.count ..][0..extra.len], extra);
+    return out[0..count];
+}
+
 test "the host-owned header list agrees with its owners" {
     for (http.owned_fields) |owned| try std.testing.expect(host_headers.hostField(owned));
     for (std.enums.values(protocol.Codec)) |codec| {
@@ -856,13 +869,9 @@ pub const Transfer = struct {
         retained_response: *?named_scratch.Owner,
     ) !void {
         errdefer if (options.credential) |shared| reactor.credentials.release(shared);
-        var count = 1 + request.headers.count + options.fields.len;
-        if (count + @intFromBool(options.routing != null) > http.max_fields) return error.TooManyProviderHeaders;
         var fields: [http.max_fields]http.Field = undefined;
-        fields[0] = content_type;
-        for (fields[1..][0..request.headers.count], 0..) |*field, index|
-            field.* = .{ .name = codecs.headerName(request.codec, request.headers.name(index)), .value = request.headers.value(index) };
-        @memcpy(fields[1 + request.headers.count ..][0..options.fields.len], options.fields);
+        var count = (try requestFields(request.codec, &request.headers, options.fields, &fields)).len;
+        if (count + @intFromBool(options.routing != null) > http.max_fields) return error.TooManyProviderHeaders;
         const response = ResponseCapture.init(
             reactor.io,
             reactor.scratch_path,

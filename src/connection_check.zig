@@ -3,7 +3,7 @@ const codec_abi = @import("codec_abi.zig");
 const codecs = @import("codecs.zig");
 const connection = @import("connection.zig");
 const failure_report = @import("failure_report.zig");
-const host_headers = @import("host_headers.zig");
+const request_encoding = @import("request_encoding.zig");
 const http = @import("http");
 const models = @import("model_list.zig");
 const output_decode = @import("output_decode.zig");
@@ -151,19 +151,7 @@ fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Serve
     var codec_headers: codec_abi.Headers = .{ .count = 0 };
     codecs.requestHeaders(served.codec, &settings, &codec_headers);
     var fields: [http.max_fields]http.Field = undefined;
-    var count: usize = 0;
-    fields[count] = .{ .name = host_headers.content_type, .value = "application/json", .borrowed = true };
-    count += 1;
-    for (0..codec_headers.count) |index| {
-        if (count == fields.len) return error.TooManyProviderHeaders;
-        fields[count] = .{ .name = codecs.headerName(served.codec, codec_headers.name(index)), .value = codec_headers.value(index) };
-        count += 1;
-    }
-    for (headers.fields()) |field| {
-        if (count == fields.len) return error.TooManyProviderHeaders;
-        fields[count] = field;
-        count += 1;
-    }
+    const sent = try provider.requestFields(served.codec, &codec_headers, headers.fields(), &fields);
 
     var isolated: Isolated = undefined;
     try isolated.start(allocator, io, ca_file, request_slot_index, served.endpoint, &credentials);
@@ -171,7 +159,7 @@ fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Serve
     const response = try allocator.alloc(u8, max_error_bytes);
     defer @import("secret_value.zig").wipeAndFree(allocator, response, .of(u8), @returnAddress());
     var fetch: provider.ListingFetch = undefined;
-    try isolated.reactor.startProbe(isolated.slot, &fetch, fields[0..count], body.written(), response);
+    try isolated.reactor.startProbe(isolated.slot, &fetch, sent, body.written(), response);
     defer isolated.reactor.endListing(isolated.slot);
     const answered = try isolated.reactor.waitForProbe(isolated.slot, deadline, cancel);
     const status = answered.stream.status() orelse return .no_answer;
@@ -239,12 +227,31 @@ pub fn encodeRequest(codec: protocol.Codec, model: []const u8, out: *std.Io.Writ
         try codecs.encodeItem(&encoder, &header, &pieces);
         for (pieces.slice()) |piece| switch (piece) {
             .literal => |bytes| try out.writeAll(bytes),
-            .content => |content| switch (content.escape) {
-                .verbatim => try out.writeAll(each.handles[content.handle]),
-                .json_string_v1 => try std.json.Stringify.encodeJsonStringChars(each.handles[content.handle], .{}, out),
-            },
+            .content => |content| try writeContent(each.handles[content.handle], content.escape, out),
             .base64 => return error.Declined,
         };
+    }
+}
+
+/// Writes one handle's bytes through the cursors a Turn's request writer uses, so the escaping is the Turn's.
+fn writeContent(bytes: []const u8, escape: codec_abi.Escape, out: *std.Io.Writer) !void {
+    const Sink = struct {
+        out: *std.Io.Writer,
+        pub fn write(self: @This(), chunk: []const u8) !void {
+            try self.out.writeAll(chunk);
+        }
+    };
+    const source: request_encoding.MemorySource = .{ .bytes = bytes };
+    var unbounded: usize = std.math.maxInt(usize);
+    switch (escape) {
+        .verbatim => {
+            var cursor: request_encoding.RawCursor = .{};
+            while (!try cursor.advance(source, Sink{ .out = out }, &unbounded)) {}
+        },
+        .json_string_v1 => {
+            var cursor: request_encoding.JsonCursor = .{};
+            while (!try cursor.advance(source, Sink{ .out = out }, &unbounded)) {}
+        },
     }
 }
 
@@ -284,6 +291,27 @@ test "a draft's test request is the codec's own request with one instruction, on
     defer plain.deinit();
     try encodeRequest(.@"open-responses/1", "m", &plain.writer);
     try std.testing.expect(std.mem.indexOf(u8, plain.written(), "additional_tools") == null);
+}
+
+test "a test request writes handles with a Turn's own cursors and sends a Turn's own headers" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeContent("a\"\\\n\x01é", .json_string_v1, &out.writer);
+    try writeContent("{\"raw\":1}", .verbatim, &out.writer);
+    try writeContent("", .json_string_v1, &out.writer);
+    try std.testing.expectEqualStrings("a\\\"\\\\\\n\\u0001é{\"raw\":1}", out.written());
+
+    var settings = requestSettings("m");
+    var codec_headers: codec_abi.Headers = .{ .count = 0 };
+    codecs.requestHeaders(.@"open-responses/1", &settings, &codec_headers);
+    const extra = [_]http.Field{.{ .name = "authorization", .value = "Bearer x", .sensitive = true }};
+    var fields: [http.max_fields]http.Field = undefined;
+    const sent = try provider.requestFields(.@"open-responses/1", &codec_headers, &extra, &fields);
+    try std.testing.expectEqual(@as(usize, 1 + codec_headers.count + extra.len), sent.len);
+    try std.testing.expectEqualStrings("content-type", sent[0].name);
+    try std.testing.expectEqualStrings("accept", sent[1].name);
+    try std.testing.expectEqualStrings("text/event-stream", sent[1].value);
+    try std.testing.expectEqualStrings("authorization", sent[sent.len - 1].name);
 }
 
 test "a Test without a usable list sends its request with the first allowed model named outright" {
