@@ -150,7 +150,7 @@ shell-decision draft_image_store.Store.open 11
 shell-decision failed_responses.exportRecord 38
 shell-decision failed_responses.retain 35
 shell-decision github_observation_fetch.Fixture.get 13
-shell-decision github_observation_fetch.fetchInternal 82
+shell-decision github_observation_fetch.fetchInternal 72
 shell-decision github_transport.send 13
 shell-decision history_memo.Table.begin 15
 shell-decision host_coordinator.restart 12
