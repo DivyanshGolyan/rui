@@ -6,6 +6,7 @@ const store_core = @import("Store.zig");
 const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
 const transition = @import("transition.zig");
+const change_ring = @import("../change_ring.zig");
 const head_derivation = @import("domain/head_derivation.zig");
 
 const Store = store_core.Store;
