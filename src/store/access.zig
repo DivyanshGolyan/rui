@@ -489,7 +489,9 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 }
             }
             const commits = a.bindCommit();
-            if (commits and transacts) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
+            // A held Access's writes carry the dispatch survey as a COMMIT does, so the loop's next
+            // dispatch read finds it kept instead of sending its own message. Nothing queued, no message.
+            if (transacts and (commits or (a.store.engine.batches() and a.queued != 0))) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;
             if (commits) {
                 if (a.store.engine.settleCommit()) |_| {
