@@ -61,12 +61,24 @@ pub const State = struct {
     armed: bool = false,
     rerunnable: bool = false,
     replaced: bool = false,
+    /// The statement bytes this transaction has sent through its batch and as long queries,
+    /// counted where each leaves: `sendPass` and `bind`. A group that spans a loop pass is
+    /// bounded by it, because MySQL holds the undo and row locks of everything the group wrote.
+    group_bytes: u64 = 0,
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
     testing_drop: if (is_test) enum { none, before_commit, after_commit, next_pass } else void = if (is_test) .none else {},
 
     fn endTransaction(s: *State) void {
         s.begin = .none;
         s.replacement = .none;
+        s.group_bytes = 0;
+    }
+
+    /// Counts statement bytes against the open transaction. A message sent before the BEGIN belongs
+    /// to no group and counts nothing; the message that carries the BEGIN counts whole, reads bound
+    /// ahead of it included, which overstates the group rather than letting it grow unbounded.
+    fn countGroupBytes(s: *State, n: usize) void {
+        if (s.begin != .none) s.group_bytes +|= n;
     }
 };
 
@@ -376,6 +388,7 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
             try self.finishPass();
         }
         const w = self.state.connection.beginQuery(n) catch return self.lost();
+        self.state.countGroupBytes(n);
         literal.write(S.mysql, S.Args, args, bound, w) catch return self.lost();
         self.state.connection.endQuery() catch return self.lost();
         self.state.long_query = true;
@@ -420,6 +433,7 @@ fn sendPass(self: *Mysql) Failure!void {
         self.state.connection.disconnect();
     }
     if (!self.state.long_query and self.state.connection.batchLen() != 0) {
+        self.state.countGroupBytes(self.state.connection.batchLen());
         self.state.connection.sendBatch() catch return self.lost();
         if (self.state.inline_commit == .buffered) self.state.inline_commit = .sent;
         if (is_test and self.state.inline_commit == .sent and self.state.testing_drop == .after_commit) {
@@ -641,6 +655,10 @@ pub fn queueCommit(self: *Mysql) Failure!void {
 
 pub fn commitArmed(self: *const Mysql) bool {
     return self.state.armed;
+}
+
+pub fn groupBytes(self: *const Mysql) u64 {
+    return self.state.group_bytes;
 }
 
 pub fn appendCommit(self: *Mysql) bool {

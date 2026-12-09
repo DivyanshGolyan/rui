@@ -66,6 +66,7 @@ const transition = @import("transition.zig");
 const ViewRounds = shared_fixtures.ViewRounds;
 const wire = @import("wire/mysql_connection.zig");
 const wire_request = @import("../wire_request.zig");
+const write_batch = @import("write_batch.zig");
 const ms = @import("mysql_session_tests.zig");
 const mt = @import("mysql_testing.zig");
 const pt = @import("pin_tests.zig");
@@ -2972,6 +2973,67 @@ test "SH-108 every row a write dates carries its transaction's one second" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh108_every_round_of_a_write_access_dates(case);
+        }
+    }.run);
+}
+
+fn sh200_a_transaction_counts_the_bytes_it_sent(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const length = 4096;
+    var payloads: [2][length]u8 = undefined;
+    for (&payloads, 0..) |*payload, which| for (payload, 0..) |*byte, index| {
+        byte.* = @intCast((index * 7 + which * 101) % 251);
+    };
+    // Imports one payload per round, so the count can be read before anything was sent and after
+    // each message of one transaction.
+    const Importing = struct {
+        pub const Guards = error{};
+        storage: *Store,
+        payloads: [2][]const u8,
+        values: [2]content_domain.Import,
+        sent: [3]u64 = @splat(0),
+
+        pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
+            b.sent[ran] = b.storage.engine.groupBytes();
+            if (ran == b.payloads.len) return .commit;
+            _ = try content_domain.importBytes(r, &b.values[ran], b.payloads[ran]);
+            return .round;
+        }
+    };
+    var importing: Importing = .{
+        .storage = &storage,
+        .payloads = .{ &payloads[0], &payloads[1] },
+        .values = .{ .ofBytes(&payloads[0], false), .ofBytes(&payloads[1], false) },
+    };
+    {
+        const entry = try store_core.enter(&storage, .none);
+        defer entry.release();
+        try TestingScript(Importing).run(&entry, &importing);
+    }
+    // A transaction that is one message per statement sends nothing it has to hold, so it counts
+    // nothing; MySQL holds a group open and counts what it holds.
+    if (case.engine == .sqlite) {
+        try std.testing.expectEqual([3]u64{ 0, 0, 0 }, importing.sent);
+        return;
+    }
+    try std.testing.expectEqual(@as(u64, 0), importing.sent[0]);
+    // Each payload reaches the server as hex, so its statement is at least twice its bytes.
+    try std.testing.expect(importing.sent[1] >= 2 * length);
+    try std.testing.expect(importing.sent[2] >= importing.sent[1] + 2 * length);
+    try std.testing.expect(importing.sent[2] < write_batch.group_bytes_cap);
+    // The COMMIT ends the transaction, so the next group starts from nothing.
+    try std.testing.expectEqual(@as(u64, 0), storage.engine.groupBytes());
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "SH-200 a transaction counts the statement bytes it has sent, and counts from zero again after its COMMIT" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try sh200_a_transaction_counts_the_bytes_it_sent(case);
         }
     }.run);
 }
