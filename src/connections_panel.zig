@@ -15,8 +15,8 @@ const max_line = 96;
 const lines_per_connection = 10;
 /// The widest account row the narrowest (40-column) dialog leaves after the row's border and indent.
 const max_account_cells = 37;
-// One more line for the selected connection's buttons.
-const max_lines = connection.max_served * (lines_per_connection + 1) + connection.max_list * 3 + 3;
+// Plus the selected connection's buttons, and the tail: Add, the Host group and the notice, each after a blank line.
+const max_lines = connection.max_served * (lines_per_connection + 1) + connection.max_list * 3 + 10;
 const bar_cells = 10;
 const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
@@ -26,6 +26,10 @@ pub const Moved = enum { moving, up, down, first, last, absent, failed, uncertai
 
 /// What the last "restart now" came to; the Host belongs to no one connection, so its line sits under them all.
 pub const Host = union(enum) { none, running, done: []const u8 };
+
+/// What follows the connections: whether Add connection and Restart Host are offered, the last restart, and the page's
+/// notice line, which is kept (empty) whenever the page can change anything so a passing notice never grows the page.
+pub const Tail = struct { add: bool = false, restart: bool = false, host: Host = .none, notice: ?[]const u8 = null };
 
 /// What Settings knows about one connection beyond the Host's facts.
 pub const Note = struct { check: Check = .idle, moved: ?Moved = null };
@@ -38,8 +42,11 @@ pub const Rows = struct {
     spans: [projection.max_rows]Panel.Block = undefined,
     len: usize = 0,
     span_count: usize = 0,
-    /// The line kept empty under the selected connection for its buttons, which the list draws over it.
+    /// Lines kept empty for buttons, which the list draws over them: the selected connection's, Add connection's
+    /// and Restart Host's.
     button_row: ?usize = null,
+    add_row: ?usize = null,
+    restart_row: ?usize = null,
 
     fn add(self: *Rows, label: []const u8, comptime format: []const u8, args: anytype) void {
         var out: std.Io.Writer = .fixed(&self.lines[self.len]);
@@ -94,19 +101,34 @@ pub const Rows = struct {
         return rows.fields[0..rows.len];
     }
 
-    /// Adds the Host's own line under the blocks, after a blank row; it belongs to no connection.
-    pub fn withHost(rows: *Rows, shown: []const Panel.Field, host: Host, unicode: bool) []const Panel.Field {
+    /// Ends the list: an Add connection line, then the Host's own group (a heading, its Restart Host line and what the
+    /// last restart came to), then the page's notice. Each part follows a blank line and starts at the names' edge; the
+    /// Host's lines sit one step in, as a connection's do.
+    pub fn withTail(rows: *Rows, shown: []const Panel.Field, tail: Tail, unicode: bool) []const Panel.Field {
         std.debug.assert(shown.len == rows.len);
-        switch (host) {
-            .none => return shown,
-            .running => {
-                if (rows.len > 0) rows.add("", "", .{});
-                rows.add("", "{s}", .{if (unicode) "restarting the Host…" else "restarting the Host..."});
-            },
-            .done => |words| {
-                if (rows.len > 0) rows.add("", "", .{});
-                rows.add("", "Host: {s}", .{words});
-            },
+        rows.add_row = null;
+        rows.restart_row = null;
+        if (tail.add) {
+            if (rows.len > 0) rows.add("", "", .{});
+            rows.add_row = rows.len;
+            rows.add("", "", .{});
+        }
+        if (tail.restart or tail.host != .none) {
+            if (rows.len > 0) rows.add("", "", .{});
+            rows.add("Host", "", .{});
+            if (tail.restart) {
+                rows.restart_row = rows.len;
+                rows.add("", "", .{});
+            }
+            switch (tail.host) {
+                .none => {},
+                .running => rows.add("", "  {s}", .{if (unicode) "restarting the Host…" else "restarting the Host..."}),
+                .done => |words| rows.add("", "  {s}", .{words}),
+            }
+        }
+        if (tail.notice) |notice| {
+            if (rows.len > 0) rows.add("", "", .{});
+            rows.add("", "{s}", .{notice});
         }
         return rows.fields[0..rows.len];
     }
@@ -437,7 +459,7 @@ test "SUI-252 a reorder result sits under the connection it moved, says whether 
     }
 }
 
-test "SUI-254 the Host's restart line sits under every connection after a blank row, and fits the narrowest dialog for every outcome the restart reports" {
+test "SUI-254 the Host's group sits under every connection after a blank row, its restart line one step in, and fits the narrowest dialog for every outcome the restart reports" {
     const now: u64 = 1_800_000_000;
     const facts = [_]protocol.ConnectionFact{
         served("work", "API key", .key_file, null),
@@ -447,13 +469,14 @@ test "SUI-254 the Host's restart line sits under every connection after a blank 
     var rows: Rows = .{};
     var buffer: [128]u8 = undefined;
     const plain = buildServed(&rows, &facts, &.{}, now, true).len;
-    try std.testing.expectEqual(plain, rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .none, true).len);
-    const running = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .running, true);
-    try std.testing.expectEqual(plain + 2, running.len);
+    try std.testing.expectEqual(plain, rows.withTail(buildServed(&rows, &facts, &.{}, now, true), .{}, true).len);
+    const running = rows.withTail(buildServed(&rows, &facts, &.{}, now, true), .{ .host = .running }, true);
+    try std.testing.expectEqual(plain + 3, running.len);
     try std.testing.expectEqualStrings("|", text(running[plain], &buffer));
-    try std.testing.expectEqualStrings("|restarting the Host…", text(running[plain + 1], &buffer));
-    const ascii = rows.withHost(buildServed(&rows, &facts, &.{}, now, false), .running, false);
-    for (ascii[plain + 1].value) |byte| try std.testing.expect(byte < 0x80);
+    try std.testing.expectEqualStrings("Host|", text(running[plain + 1], &buffer));
+    try std.testing.expectEqualStrings("|  restarting the Host…", text(running[plain + 2], &buffer));
+    const ascii = rows.withTail(buildServed(&rows, &facts, &.{}, now, false), .{ .host = .running }, false);
+    for (ascii[plain + 2].value) |byte| try std.testing.expect(byte < 0x80);
     // Every word the report can give for the Host's own outcome fits, wherever it falls.
     const outcomes = [_]activation.Outcome{
         .not_needed,                                        .superseded,                   .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } },
@@ -461,21 +484,21 @@ test "SUI-254 the Host's restart line sits under every connection after a blank 
         .cancelled,                                         .{ .failed = .stopping },      .{ .unconfirmed = .verifying },
     };
     for (outcomes) |outcome| {
-        const done = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .{ .done = activation.words(outcome) }, true);
+        const done = rows.withTail(buildServed(&rows, &facts, &.{}, now, true), .{ .host = .{ .done = activation.words(outcome) } }, true);
         for (done) |field| try std.testing.expect(rowCells(field) <= 40);
     }
     for (std.enums.values(activation.Limitation)) |limitation| {
-        const done = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .{ .done = activation.words(.{ .unsupported = .of(limitation) }) }, true);
+        const done = rows.withTail(buildServed(&rows, &facts, &.{}, now, true), .{ .host = .{ .done = activation.words(.{ .unsupported = .of(limitation) }) } }, true);
         for (done) |field| try std.testing.expect(rowCells(field) <= 40);
     }
     for (std.enums.values(activation.Stage)) |stage| {
         for ([_]activation.Outcome{ .{ .failed = stage }, .{ .unconfirmed = stage } }) |outcome| {
-            const done = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .{ .done = activation.words(outcome) }, true);
+            const done = rows.withTail(buildServed(&rows, &facts, &.{}, now, true), .{ .host = .{ .done = activation.words(outcome) } }, true);
             for (done) |field| try std.testing.expect(rowCells(field) <= 40);
         }
     }
     for ([_]activation.TargetStep{ .resolving, .checking }) |step| {
-        const done = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .{ .done = activation.words(.{ .target_unusable = step }) }, true);
+        const done = rows.withTail(buildServed(&rows, &facts, &.{}, now, true), .{ .host = .{ .done = activation.words(.{ .target_unusable = step }) } }, true);
         for (done) |field| try std.testing.expect(rowCells(field) <= 40);
     }
 }
@@ -574,5 +597,29 @@ test "SUI-183 a bar names the part used, and only a window at its limit reads 10
         var buffer: [128]u8 = undefined;
         try std.testing.expectEqualStrings("|  updated just now", text(shown[1], &buffer));
         try std.testing.expectEqualStrings(case[1], text(shown[2], &buffer));
+    }
+}
+
+test "the list ends with Add connection, then the Host group with Restart Host, then the notice, each after one blank line" {
+    const now: u64 = 1_800_000_000;
+    const facts = [_]protocol.ConnectionFact{served("work", "API key", .key_file, null)};
+    var buffer: [128]u8 = undefined;
+    const Case = struct { tail: Tail, lines: []const []const u8, add: bool, restart: bool };
+    for ([_]Case{
+        .{ .tail = .{}, .lines = &.{}, .add = false, .restart = false },
+        .{ .tail = .{ .add = true }, .lines = &.{ "|", "|" }, .add = true, .restart = false },
+        .{ .tail = .{ .restart = true }, .lines = &.{ "|", "Host|", "|" }, .add = false, .restart = true },
+        .{ .tail = .{ .add = true, .restart = true, .host = .{ .done = "restarted" }, .notice = "" }, .lines = &.{ "|", "|", "|", "Host|", "|", "|  restarted", "|", "|" }, .add = true, .restart = true },
+        .{ .tail = .{ .notice = "Saving to Host settings..." }, .lines = &.{ "|", "|Saving to Host settings..." }, .add = false, .restart = false },
+    }) |case| {
+        var rows: Rows = .{};
+        const plain = buildServed(&rows, &facts, &.{}, now, true).len;
+        const all = rows.withTail(rows.fields[0..plain], case.tail, true);
+        try std.testing.expectEqual(plain + case.lines.len, all.len);
+        for (case.lines, all[plain..]) |want, field| try std.testing.expectEqualStrings(want, text(field, &buffer));
+        try std.testing.expectEqual(case.add, rows.add_row != null);
+        try std.testing.expectEqual(case.restart, rows.restart_row != null);
+        if (rows.add_row) |at| try std.testing.expectEqualStrings("|", text(all[at], &buffer));
+        if (rows.restart_row) |at| try std.testing.expectEqualStrings("Host|", text(all[at - 1], &buffer));
     }
 }

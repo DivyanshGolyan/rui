@@ -109,7 +109,6 @@ connection_editor: ?*ConnectionEditor = null,
 check_words: [max_check_words]u8 = undefined,
 /// What the dialog asked of the Host and has not heard back.
 requests: settings_requests.Requests = .{},
-connection_toolbar: Panel = .{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 /// The preferences last read from the backend.
@@ -187,15 +186,11 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
 }
 
 const Button = connections_cache.Button;
-const page_buttons = Button.page.len;
-const per_connection_buttons = Button.per_connection.len;
-const page_labels = labelsOf(&Button.page);
-const per_connection_labels = labelsOf(&Button.per_connection);
 
-fn labelsOf(comptime buttons: []const Button) [buttons.len][]const u8 {
-    var labels: [buttons.len][]const u8 = undefined;
-    for (buttons, &labels) |button, *label| label.* = button.label();
-    return labels;
+/// `buttons` as the list draws them, each idle unless `live` has its bit; Remove sits apart at the row's end.
+fn controlsOf(comptime buttons: []const Button, live: u8, out: *[buttons.len]Panel.KeyList.Control) []const Panel.KeyList.Control {
+    for (buttons, out) |button, *control| control.* = .{ .label = button.label(), .id = @backingInt(button), .idle = button.bit() & live == 0, .apart = button == .remove };
+    return out;
 }
 
 /// Which buttons act now, one bit per `Button`: Add and the selected connection's Edit and Remove need the settings
@@ -215,13 +210,6 @@ fn liveButtons(self: *const Self, list: []const connection_projection.Row, serve
     if (at < served and backend.check_connection != null) live |= Button.check.bit();
     if (at < served and backend.move_connection != null) live |= Button.up.bit() | Button.down.bit();
     return live;
-}
-
-/// Whether the open Connections reference draws its top row of buttons: it does when the page can add a connection or
-/// restart the Host.
-fn connectionsToolbar(self: *const Self) bool {
-    const backend = self.backend orelse return false;
-    return self.shown.connectionsOpen() and (backend.edit_connections != null or backend.restart_host != null);
 }
 
 /// What a Connections button does when pressed by a click or by Enter.
@@ -800,14 +788,9 @@ fn editorAction(self: *Self, action: EditorAction) void {
     self.connection_notice = null;
 }
 
-fn clickPageButton(raw: *anyopaque, _: *vxfw.EventContext, at: usize) !void {
+fn clickButton(raw: *anyopaque, id: usize) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.pressButton(Button.page[at]);
-}
-
-fn clickConnectionButton(raw: *anyopaque, at: usize) void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    self.pressButton(Button.per_connection[at]);
+    self.pressButton(@fromBackingInt(@intCast(id)));
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -860,8 +843,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             };
         }
-        // With a toolbar the page is two child surfaces, each taking its own clicks; passing one on too would press twice.
-        if (input == .mouse and self.connectionsToolbar()) return;
         return self.reference_list.widget().handleEvent(ctx, input);
     }
     self.bind();
@@ -929,51 +910,52 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     else
         self.connection_rows.placeholder(&unavailable_rows);
     self.drawn.restart = self.restartView();
+    const backend = self.backend;
+    const offers_add = backend != null and backend.?.edit_connections != null;
+    const offers_restart = backend != null and backend.?.restart_host != null;
+    const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
+    // The notice line stays, empty, whenever the page can change anything, so a passing notice never grows the dialog.
+    const shown_notice = notice orelse if (offers_add or offers_restart) @as(?[]const u8, "") else null;
+    const all = self.connection_rows.withTail(fields, .{
+        .add = offers_add,
+        .restart = offers_restart,
+        .host = self.hostLine(),
+        .notice = shown_notice,
+    }, caps.unicode);
+    var per_connection: [Button.per_connection.len]Panel.KeyList.Control = undefined;
+    var add: [1]Panel.KeyList.Control = undefined;
+    var restart: [1]Panel.KeyList.Control = undefined;
+    var rows: [3]Panel.KeyList.ButtonRow = undefined;
+    var count: usize = 0;
+    // A connection's buttons sit one step in, under its own lines; Add starts at the names' edge, and Restart Host one
+    // step in under the Host heading.
+    if (self.connection_rows.button_row) |row| {
+        rows[count] = .{ .row = row, .col = 3, .controls = controlsOf(&Button.per_connection, live, &per_connection) };
+        count += 1;
+    }
+    if (self.connection_rows.add_row) |row| {
+        rows[count] = .{ .row = row, .col = 1, .controls = controlsOf(&.{.add}, live, &add) };
+        count += 1;
+    }
+    if (self.connection_rows.restart_row) |row| {
+        // Restart Host keeps what it reports, the Host line under it, in view with it.
+        rows[count] = .{ .row = row, .col = 3, .controls = controlsOf(&.{.restart}, live, &restart), .through = row + 1 };
+        count += 1;
+    }
     self.reference_list.present(.{
-        .fields = self.connection_rows.withHost(fields, self.hostLine(), caps.unicode),
+        .fields = all,
         .blocks = self.connection_rows.blocks(),
         .single_column = true,
         .style = keys.style,
         .strong = keys.strong,
-        .buttons = if (self.connection_rows.button_row) |row| .{
-            .row = row,
-            .labels = &per_connection_labels,
-            .idle = ~(live >> page_buttons) & ((@as(u8, 1) << per_connection_buttons) - 1),
-            .focused = if (self.shown.button) |at| if (at >= page_buttons) at - page_buttons else null else null,
-            .userdata = self,
-            .pressed = clickConnectionButton,
-        } else null,
+        .buttons = if (count > 0) .{ .rows = rows[0..count], .focused = self.shown.button, .userdata = self, .pressed = clickButton } else null,
+        // The notice is the list's last line; it stays on screen however far the connections scroll.
+        .pin_last = shown_notice != null,
     }, self.pickable());
-    if (!self.connectionsToolbar()) {
-        var surface = try self.reference_list.widget().draw(ctx);
-        surface.widget = self.widget();
-        return surface;
-    }
-    const size = ctx.max.size();
-    const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
-    // The notice row stays when it is empty and every action shows, dimmed when it does nothing now, so the page is as
-    // large from its first frame as it ever gets and a selected row or a passing notice never reshapes the dialog.
-    const toolbar_height: u16 = @min(size.height, 2);
-    const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
-    const on_page = if (self.shown.button) |at| at < page_buttons else false;
-    if (on_page) self.connection_toolbar.place(self.shown.button.?);
-    self.connection_toolbar.present(.{
-        .title = notice orelse "",
-        .top_rule = false,
-        .actions = &page_labels,
-        .idle_actions = ~live & ((@as(u8, 1) << page_buttons) - 1),
-        .keyboard = on_page,
-        .on_activate = clickPageButton,
-        .userdata = self,
-        .style = keys.style,
-        .unicode = caps.unicode,
-    });
-    const toolbar = try self.connection_toolbar.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = toolbar_height }));
-    const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
-    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = toolbar };
-    children[1] = .{ .origin = .{ .row = toolbar_height, .col = 0 }, .surface = content };
     // The page ends where the list ends, so the dialog's box is no larger than what it shows.
-    return .{ .widget = self.widget(), .size = .{ .width = @max(toolbar.size.width, content.size.width), .height = toolbar_height + content.size.height }, .buffer = &.{}, .children = children };
+    var surface = try self.reference_list.widget().draw(ctx);
+    surface.widget = self.widget();
+    return surface;
 }
 
 const Fixture = struct {
@@ -2064,8 +2046,8 @@ test "SUI-255 Restart Host restarts the Host from the open Connections reference
     const Shown = struct { view: RestartView, words: []const u8, line: []const u8 };
     const shown = [_]Shown{
         .{ .view = .running, .words = "", .line = "restarting the Host…" },
-        .{ .view = .{ .done = .restarted }, .words = "restarted", .line = "Host: restarted" },
-        .{ .view = .{ .done = .failed }, .words = "stop failed", .line = "Host: stop failed" },
+        .{ .view = .{ .done = .restarted }, .words = "restarted", .line = "  restarted" },
+        .{ .view = .{ .done = .failed }, .words = "stop failed", .line = "  stop failed" },
     };
     // The Host line shows whether or not the Host's facts could be read, so a restart that left no readable Host still says why.
     for ([_]bool{ true, false }) |readable| for (shown) |case| {

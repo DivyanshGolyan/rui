@@ -94,8 +94,6 @@ pub const Props = struct {
     idle_actions: u8 = 0,
     /// An opened value list floats over the rows below its field, in a box of its own, instead of pushing them down.
     overlay_choices: bool = false,
-    /// Whether the keyboard is on this panel; when it is elsewhere no action shows the keyboard's underline.
-    keyboard: bool = true,
     /// Rows the panel keeps however few it draws, so a list that floats over them later fits without the panel growing.
     reserve_rows: u16 = 0,
     /// A quiet line between the fields and the actions, kept even when empty, so the actions never move.
@@ -430,7 +428,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const row = self.visible(self.rowOf(self.props.fields.len + at)) orelse continue;
             if (self.props.stacked_actions) col = @min(3, size.width);
             const start = col;
-            const selected = self.props.keyboard and self.cursor.choice == null and self.props.custom_choice == null and self.cursor.selected == self.props.fields.len + at;
+            const selected = self.cursor.choice == null and self.props.custom_choice == null and self.cursor.selected == self.props.fields.len + at;
             const displayed = try displayText(ctx.arena, action, self.props.unicode);
             if (self.actionIdle(at)) {
                 col = paint(ctx, surface, displayed, col, row, quietOn(self.props.style.quiet, self.props.style.ground));
@@ -1102,22 +1100,46 @@ pub const KeyList = struct {
     hover: Hover = .{},
     total_rows: usize = 0,
     viewport_height: usize = 0,
-    /// A row of buttons the list draws over one of its own (empty) rows: the selected entry's actions.
+    /// Buttons the list draws over rows its parent keeps empty: a selected entry's actions, or a page's own.
     buttons: ?Buttons = null,
     /// Where each button was last drawn, so a click names the button it hit.
-    button_rects: []const Hover.Rect = &.{},
+    button_rects: []const Placed = &.{},
+    /// When the rows overflow, the last one stays on the bottom line while the rest scroll: a page's notice is read
+    /// wherever the list is scrolled.
+    pin_last: bool = false,
 
-    pub const Buttons = struct {
+    pub const Control = struct {
+        label: []const u8,
+        /// The parent's name for the button, passed back when it is pressed.
+        id: usize,
+        /// Drawn in quiet ink and never pressed: it does nothing now.
+        idle: bool = false,
+        /// Sits at the row's right end, apart from the others, as a destructive action does.
+        apart: bool = false,
+    };
+
+    pub const ButtonRow = struct {
         /// The field the buttons sit on; its label and value stay empty.
         row: usize,
-        labels: []const []const u8,
-        /// Bit N set when button N does nothing now: drawn in quiet ink, never pressed.
-        idle: u8 = 0,
-        /// The button Tab moved the keyboard onto, underlined as every control's keyboard cursor is.
+        /// The column the first button starts at: a name's edge, or a name's own lines' edge one step in.
+        col: u16,
+        controls: []const Control,
+        /// The last row kept in view with a focused button on this row, such as the lines it reports into.
+        through: ?usize = null,
+    };
+
+    pub const Buttons = struct {
+        rows: []const ButtonRow,
+        /// The id of the button Tab moved the keyboard onto, underlined as every control's keyboard cursor is.
         focused: ?usize = null,
         userdata: *anyopaque,
         pressed: *const fn (*anyopaque, usize) void,
     };
+
+    pub const Placed = struct { rect: Hover.Rect, id: usize, idle: bool };
+
+    /// Cells between two buttons on one row.
+    const button_gap = 3;
 
     pub const Picked = struct {
         selected: usize = 0,
@@ -1142,6 +1164,7 @@ pub const KeyList = struct {
         self.single_column = next.single_column;
         self.blocks = next.blocks;
         self.buttons = next.buttons;
+        self.pin_last = next.pin_last;
         self.picked = picked;
     }
 
@@ -1166,9 +1189,9 @@ pub const KeyList = struct {
             },
             .mouse => |mouse| {
                 if (mouse.button != .left or mouse.type != .press) return;
-                if (self.buttons) |buttons| for (self.button_rects, 0..) |rect, at| {
-                    if (!rect.contains(mouse.col, mouse.row)) continue;
-                    if (at >= 8 or buttons.idle & (@as(u8, 1) << @intCast(at)) == 0) buttons.pressed(buttons.userdata, at);
+                if (self.buttons) |buttons| for (self.button_rects) |placed| {
+                    if (!placed.rect.contains(mouse.col, mouse.row)) continue;
+                    if (!placed.idle) buttons.pressed(buttons.userdata, placed.id);
                     ctx.consumeAndRedraw();
                     return;
                 };
@@ -1239,26 +1262,33 @@ pub const KeyList = struct {
             const right: usize = if (field.right) |text| 2 + ctx.stringWidth(text) else 0;
             natural = @max(natural, margin + key + gap + ctx.stringWidth(field.value) + right);
         };
-        if (self.buttons) |buttons| {
-            var row_width: usize = 3;
-            for (buttons.labels, 0..) |label, at| row_width += ctx.stringWidth(label) + if (at == 0) @as(usize, 0) else 5;
-            natural = @max(natural, row_width + 1);
-        }
+        if (self.buttons) |buttons| for (buttons.rows) |button_row| {
+            var row_width: usize = button_row.col;
+            // A button apart keeps at least twice the usual gap, so it reads as separate even in the narrowest box.
+            for (button_row.controls, 0..) |control, at| row_width += ctx.stringWidth(control.label) + if (at == 0) @as(usize, 0) else if (control.apart) @as(usize, 2 * button_gap) else @as(usize, button_gap);
+            natural = @max(natural, row_width);
+        };
         const size: vxfw.Size = .{ .width = @intCast(@min(available.width, @max(natural, ctx.min.width))), .height = @intCast(@min(available.height, @max(self.total_rows, ctx.min.height))) };
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
         @memset(surface.buffer, .{ .style = self.style.ground });
-        self.viewport_height = size.height;
-        self.button_rects = &.{};
-        const at = key_list_step.settle(self.shape(), self.position());
+        // A pinned last row leaves the scrolling rows one line, and one row, fewer.
+        const pinned = self.pin_last and columns == 1 and size.height >= 2 and self.total_rows > size.height;
+        const scroll_height: u16 = if (pinned) size.height - 1 else size.height;
+        if (pinned) self.total_rows -= 1;
+        self.viewport_height = scroll_height;
+        var placed: std.array_list.Managed(Placed) = .init(ctx.arena);
+        var at = key_list_step.settle(self.shape(), self.position());
+        if (self.focusedRows()) |kept| at = key_list_step.keep(self.shape(), at, kept);
         self.row_offset = at.row_offset;
         const targets = try ctx.arena.alloc(Hover.Rect, self.blocks.len);
-        for (self.blocks, targets) |block, *rect| rect.* = blockRect(block, at.row_offset, size.width, size.height);
+        for (self.blocks, targets) |block, *rect| rect.* = blockRect(block, at.row_offset, size.width, scroll_height);
         self.hover.targets = targets;
         for (self.fields, 0..) |field, index| {
             const logical_row = index / columns;
-            if (logical_row < at.row_offset) continue;
-            const row: u16 = @intCast(logical_row - at.row_offset);
-            if (row >= size.height) break;
+            const row: u16 = if (pinned and index + 1 == self.fields.len) size.height - 1 else row: {
+                if (logical_row < at.row_offset or logical_row - at.row_offset >= scroll_height) continue;
+                break :row @intCast(logical_row - at.row_offset);
+            };
             const tint = self.tintAt(at.selected, index, targets);
             if (tint != null) fillRow(surface, row, tinted(self.style.ground, tint));
             const column = index % columns;
@@ -1278,30 +1308,43 @@ pub const KeyList = struct {
             const gap: usize = if (self.single_column and field.label.len == 0) 0 else key_gap;
             const value: u16 = @intCast(@min(start + margin + own_key + gap, value_limit));
             _ = paintTo(ctx, surface, field.value, value, row, tinted(self.style.ground, tint), value_limit);
-            if (self.buttons) |buttons| if (buttons.row == index) try self.drawButtons(ctx, surface, buttons, row, tinted(self.style.ground, tint));
+            if (self.buttons) |buttons| for (buttons.rows) |button_row| {
+                if (button_row.row == index) try self.drawButtons(ctx, surface, buttons, button_row, row, tinted(self.style.ground, tint), &placed);
+            };
         }
+        self.button_rects = placed.items;
         return surface;
     }
 
-    /// The buttons start where a block's own lines do (two cells in from the name) and keep five cells apart, as a
-    /// Panel's actions do. A button that acts takes the pointer's tint and the keyboard's underline (lit.control).
-    fn drawButtons(self: *KeyList, ctx: vxfw.DrawContext, surface: vxfw.Surface, buttons: Buttons, row: u16, base: vaxis.Style) std.mem.Allocator.Error!void {
-        const rects = try ctx.arena.alloc(Hover.Rect, buttons.labels.len);
-        var col: u16 = @min(3, surface.size.width);
-        for (buttons.labels, rects, 0..) |label, *rect, at| {
-            const width: u16 = @intCast(@min(ctx.stringWidth(label), surface.size.width - col));
-            rect.* = .{ .row = row, .col = col, .width = width };
-            const idle = at < 8 and buttons.idle & (@as(u8, 1) << @intCast(at)) != 0;
-            const drawn = if (idle) quietOn(self.style.quiet, base) else drawn: {
-                const control = lit.control(.{ .cursor = buttons.focused == at, .hovered = self.hover.contains(rect.*) });
-                var look_ = if (control.tint == .hover) tinted(base, self.style.hover) else base;
-                if (control.underline) look_.ul_style = .single;
-                break :drawn look_;
+    /// The rows of the button the keyboard is on, through the rows it reports into.
+    fn focusedRows(self: *const KeyList) ?Block {
+        const buttons = self.buttons orelse return null;
+        const focused = buttons.focused orelse return null;
+        for (buttons.rows) |button_row| for (button_row.controls) |control| {
+            if (control.id == focused) return .{ .first = button_row.row, .end = @max(button_row.row, button_row.through orelse button_row.row) + 1 };
+        };
+        return null;
+    }
+
+    /// The buttons start at the row's own column and keep `button_gap` cells apart; one marked apart sits at the row's
+    /// right end, where a name's right label ends. A button that acts takes the pointer's tint and the keyboard's
+    /// underline (lit.control).
+    fn drawButtons(self: *KeyList, ctx: vxfw.DrawContext, surface: vxfw.Surface, buttons: Buttons, button_row: ButtonRow, row: u16, base: vaxis.Style, placed: *std.array_list.Managed(Placed)) std.mem.Allocator.Error!void {
+        var col: u16 = @min(button_row.col, surface.size.width);
+        for (button_row.controls) |control| {
+            const width: u16 = @intCast(@min(ctx.stringWidth(control.label), surface.size.width));
+            const start: u16 = if (control.apart) @max(col, surface.size.width - width) else col;
+            const rect: Hover.Rect = .{ .row = row, .col = start, .width = @min(width, surface.size.width - start) };
+            const drawn = if (control.idle) quietOn(self.style.quiet, base) else drawn: {
+                const look_ = lit.control(.{ .cursor = buttons.focused == control.id, .hovered = self.hover.contains(rect) });
+                var style_ = if (look_.tint == .hover) tinted(base, self.style.hover) else base;
+                if (look_.underline) style_.ul_style = .single;
+                break :drawn style_;
             };
-            col = paintTo(ctx, surface, label, col, row, drawn, surface.size.width);
-            col = @intCast(@min(@as(u32, col) + 5, surface.size.width));
+            const end = paintTo(ctx, surface, control.label, start, row, drawn, surface.size.width);
+            try placed.append(.{ .rect = rect, .id = control.id, .idle = control.idle });
+            col = @intCast(@min(@as(u32, end) + button_gap, surface.size.width));
         }
-        self.button_rects = rects;
     }
 };
 
@@ -1990,40 +2033,94 @@ test "Panel floating list covers the rows below without moving them, keeps the p
     try std.testing.expectEqual(@as(?usize, null), fixture.picked);
 }
 
-test "KeyList buttons sit on their row, a click presses a live one and never an idle one, and the focused one is underlined" {
+test "KeyList buttons sit on their rows, apart at the right end, a click presses a live one and never an idle one, and the focused one is underlined" {
     const Presses = struct {
         last: ?usize = null,
-        fn pressed(raw: *anyopaque, at: usize) void {
+        fn pressed(raw: *anyopaque, id: usize) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.last = at;
+            self.last = id;
         }
     };
     var presses: Presses = .{};
     var fields: [48]Field = undefined;
     var blocks: [16]Block = undefined;
-    const rows = testBlockFields(&fields, &blocks, 2);
-    // The first block's status row holds the buttons for this test; a parent keeps that row empty.
+    var rows = testBlockFields(&fields, &blocks, 2);
+    // The first block's status row holds its buttons; a page button sits on a row of its own after the blocks.
     fields[1] = .{ .label = "", .value = "" };
-    const labels: []const []const u8 = &.{ "Edit", "Remove", "Check" };
-    for ([_]u8{ 0b000, 0b010, 0b111 }) |idle| for ([_]?usize{ null, 0, 2 }) |focused| {
-        var list: KeyList = .{ .fields = fields[0..rows], .blocks = blocks[0..2], .style = .{ .quiet = .{ .fg = .{ .index = 8 } } }, .buttons = .{ .row = 1, .labels = labels, .idle = idle, .focused = focused, .userdata = &presses, .pressed = Presses.pressed } };
+    fields[rows] = .{ .label = "", .value = "" };
+    rows += 1;
+    for ([_][3]bool{ .{ false, false, false }, .{ false, true, false }, .{ true, true, true } }) |idle| for ([_]?usize{ null, 10, 12, 20 }) |focused| {
+        const controls = [_]KeyList.Control{ .{ .label = "Edit", .id = 10, .idle = idle[0] }, .{ .label = "Check", .id = 11, .idle = idle[1] }, .{ .label = "Remove", .id = 12, .idle = idle[2], .apart = true } };
+        const page = [_]KeyList.Control{.{ .label = "Add", .id = 20 }};
+        const button_rows = [_]KeyList.ButtonRow{ .{ .row = 1, .col = 3, .controls = &controls }, .{ .row = rows - 1, .col = 1, .controls = &page } };
+        var list: KeyList = .{ .fields = fields[0..rows], .blocks = blocks[0..2], .style = .{ .quiet = .{ .fg = .{ .index = 8 } } }, .buttons = .{ .rows = &button_rows, .focused = focused, .userdata = &presses, .pressed = Presses.pressed } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         const surface = try list.widget().draw(testContext(&arena, 20));
-        try std.testing.expectEqual(labels.len, list.button_rects.len);
-        for (labels, list.button_rects, 0..) |label, rect, at| {
-            try std.testing.expectEqual(@as(i17, 1), rect.row);
-            try std.testing.expectEqualStrings(label[0..1], surface.readCell(@intCast(rect.col), 1).char.grapheme);
-            const is_idle = idle & (@as(u8, 1) << @intCast(at)) != 0;
-            const cell = surface.readCell(@intCast(rect.col), 1).style;
-            if (is_idle) try std.testing.expectEqual(list.style.quiet.fg, cell.fg);
-            try std.testing.expectEqual(!is_idle and focused == at, cell.ul_style == .single);
+        try std.testing.expectEqual(controls.len + page.len, list.button_rects.len);
+        // Edit starts at its row's column; Remove ends at the right edge; Add starts at the names' edge.
+        try std.testing.expectEqual(@as(i17, 3), list.button_rects[0].rect.col);
+        try std.testing.expectEqual(@as(i17, surface.size.width - 6), list.button_rects[2].rect.col);
+        try std.testing.expectEqual(@as(i17, 1), list.button_rects[3].rect.col);
+        for (list.button_rects) |placed| {
+            const label = for (controls ++ page) |control| {
+                if (control.id == placed.id) break control.label;
+            } else unreachable;
+            const col: u16 = @intCast(placed.rect.col);
+            const row: u16 = @intCast(placed.rect.row);
+            try std.testing.expectEqualStrings(label[0..1], surface.readCell(col, row).char.grapheme);
+            const cell = surface.readCell(col, row).style;
+            if (placed.idle) try std.testing.expectEqual(list.style.quiet.fg, cell.fg);
+            try std.testing.expectEqual(!placed.idle and focused == placed.id, cell.ul_style == .single);
             presses.last = null;
-            try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 1, .col = @intCast(rect.col) } });
-            try std.testing.expectEqual(if (is_idle) null else @as(?usize, at), presses.last);
+            try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(row), .col = @intCast(col) } });
+            try std.testing.expectEqual(if (placed.idle) null else @as(?usize, placed.id), presses.last);
             // A click on a button never moves the selection.
             try std.testing.expectEqual(@as(usize, 0), list.picked.selected);
         }
+    };
+}
+
+test "a list taller than its box keeps the focused button and the rows it reports into on screen, and a pinned notice on the bottom line" {
+    const Ignore = struct {
+        fn pressed(_: *anyopaque, _: usize) void {}
+    };
+    var ignore: u8 = 0;
+    var fields: [64]Field = undefined;
+    var blocks: [16]Block = undefined;
+    for ([_]usize{ 0, 3, 7 }) |selected| for ([_]?usize{ null, 10, 20, 30 }) |focused| for ([_]bool{ false, true }) |pin| {
+        var rows = testBlockFields(&fields, &blocks, 8);
+        fields[blocks[selected].end - 1] = .{ .label = "", .value = "" };
+        const tail = [_]Field{ .{ .label = "", .value = "" }, .{ .label = "", .value = "" }, .{ .label = "", .value = "" }, .{ .label = "Host", .value = "" }, .{ .label = "", .value = "" }, .{ .label = "", .value = "  restarted" }, .{ .label = "", .value = "" }, .{ .label = "", .value = "notice" } };
+        @memcpy(fields[rows .. rows + tail.len], &tail);
+        const add_row = rows + 1;
+        const restart_row = rows + 4;
+        rows += tail.len;
+        const edit = [_]KeyList.Control{.{ .label = "Edit", .id = 10 }};
+        const add = [_]KeyList.Control{.{ .label = "Add", .id = 20 }};
+        const restart = [_]KeyList.Control{.{ .label = "Restart", .id = 30 }};
+        const button_rows = [_]KeyList.ButtonRow{ .{ .row = blocks[selected].end - 1, .col = 3, .controls = &edit }, .{ .row = add_row, .col = 1, .controls = &add }, .{ .row = restart_row, .col = 3, .controls = &restart, .through = restart_row + 1 } };
+        var list: KeyList = .{ .fields = fields[0..rows], .blocks = blocks[0..8], .pin_last = pin, .picked = .{ .selected = selected }, .buttons = .{ .rows = &button_rows, .focused = focused, .userdata = &ignore, .pressed = Ignore.pressed } };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const height = 8;
+        const surface = try list.widget().draw(testContext(&arena, height));
+        var text: std.array_list.Managed(u8) = .init(arena.allocator());
+        for (0..height) |row| {
+            for (0..surface.size.width) |col| try text.appendSlice(surface.readCell(@intCast(col), @intCast(row)).char.grapheme);
+            try text.append('\n');
+        }
+        // The selection stays where it was put, on screen unless a focused button below needs the room.
+        try std.testing.expectEqual(selected, list.picked.selected);
+        if (focused) |id| {
+            const placed = for (list.button_rects) |placed| {
+                if (placed.id == id) break placed;
+            } else return error.FocusedButtonOffScreen;
+            if (pin) try std.testing.expect(placed.rect.row < height - 1);
+            if (id == 30) try std.testing.expect(std.mem.indexOf(u8, text.items, "restarted") != null);
+        } else try std.testing.expect(list.hover.targets[selected].height > 0);
+        const last_line = text.items[(height - 1) * (surface.size.width + 1) ..];
+        if (pin) try std.testing.expect(std.mem.indexOf(u8, last_line, "notice") != null);
     };
 }

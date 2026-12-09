@@ -5835,7 +5835,7 @@
     },
     {
       "name": "settings-connections-restart",
-      "note": "Settings Connections reference after Restart Host is clicked: a Host line under the connections says what the restart came to, and the bottom edge names Tab",
+      "note": "Settings Connections reference after Restart Host is clicked: the Host group under the connections says what the restart came to, and the bottom edge names Tab",
       "open": "overview",
       "steps": [
         {
@@ -5882,12 +5882,12 @@
         },
         {"mouse": {"at": "Restart Host", "do": "click"}},
         {
-          "wait": "Host:"
+          "wait": "application-owned Host"
         }
       ],
       "expect": [
         "codex",
-        "Host:",
+        "application-owned Host",
         "tab · esc"
       ],
       "absent": [
