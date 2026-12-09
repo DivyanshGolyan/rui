@@ -524,7 +524,7 @@ fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     const pick = self.menu.drawnPick() orelse return false;
     const row = self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
-    return (slash_menu.Tab{ .row = row, .typed = self.input.composition().bytes.len != 0, .asking = self.app_consent.asking() }).takes();
+    return (slash_menu.Tab{ .row = row, .typed = self.input.textTyped(), .asking = self.app_consent.asking() }).takes();
 }
 
 fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input.zig").Target).len]Root.Candidate) Root.Projection {
@@ -1173,6 +1173,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .has_effort = self.hasEffort(),
         .saving = self.app_info.saving(),
         .draft_empty = self.input.draftEmpty(),
+        .text_typed = self.input.textTyped(),
         .recalled = self.input.recalled(),
         .browsing = self.input.browsing(),
         .settled = self.settledView(),
