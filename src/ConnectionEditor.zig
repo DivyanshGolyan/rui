@@ -284,7 +284,10 @@ fn perform(self: *Self, action: Action) !void {
     switch (action) {
         .check => {
             const start_check = self.backend.check orelse return;
-            const request = try Request.capture(self.gpa, name, change);
+            const request = Request.capture(self.gpa, name, change) catch {
+                self.updateCheck(.failed_to_submit);
+                return;
+            };
             start_check.submit(self.backend.context, request) catch {
                 request.destroy(self.gpa);
                 self.updateCheck(.failed_to_submit);
