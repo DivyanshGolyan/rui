@@ -20,8 +20,9 @@ pub const Layer = union(enum) {
     }
 };
 
-pub const Target = enum { list, settings_row, input, back, connection, model, effort, info, latest, details, needs, tools, stop };
-pub const Field = enum { input, model, effort };
+pub const Target = enum { list, settings_row, feed, input, back, connection, model, effort, info, latest, details, needs, tools, stop };
+/// Where the chat's keys go: the feed's items, the chat box, or a footer choice.
+pub const Field = enum { feed, input, model, effort };
 pub const FooterField = enum { connection, model, effort };
 pub const FooterFocus = Field;
 pub const FooterInput = union(enum) { enter, escape, text, click: ?FooterField, other };
@@ -35,7 +36,7 @@ pub fn footerInput(focus: FooterFocus, has_effort: bool, input: FooterInput) Foo
     return switch (input) {
         .click => |field| .{ .focus = .input, .open_choice = field, .forward = field == null },
         .enter => switch (focus) {
-            .input => .{ .focus = .input, .forward = true },
+            .feed, .input => .{ .focus = focus, .forward = true },
             .model => .{ .focus = .input, .open_choice = .model },
             .effort => .{ .focus = .input, .open_choice = if (has_effort) .effort else null },
         },
@@ -299,6 +300,14 @@ pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
     return if (chat_shown) .session else .overview;
 }
 
+/// The narrowest screen, in columns, that shows the list beside an open chat; a narrower one shows them in turn.
+pub const split_at = 100;
+
+/// Whether a screen this many columns wide shows the list beside an open chat.
+pub fn sideBySide(width: u16) bool {
+    return width >= split_at;
+}
+
 pub fn sidebarResizeAllowed(state: State, facts: Facts) bool {
     return state.layer == .main and facts.wide and facts.session_open and !facts.frame.modal and !state.pasting;
 }
@@ -335,8 +344,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             return .{ .footer = decision };
         },
         .footer_tab => |interaction| {
-            const order = [_]Target{ .input, .model, .effort };
-            const target = tabNext(order[0..if (interaction.has_effort) @as(usize, 3) else 2], currentFocus(state.*), interaction.reverse).?;
+            const order = [_]Target{ .feed, .input, .model, .effort };
+            const target = tabNext(order[0..if (interaction.has_effort) @as(usize, 4) else 3], currentFocus(state.*), interaction.reverse).?;
             const focus = focusFor(target, .{});
             state.area = focus.area;
             return focus.effects;
@@ -467,7 +476,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
 
     if (state.layer == .main and input == .mouse and !facts.frame.modal and facts.mouse_target != null and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click)) {
         const target = facts.mouse_target.?;
-        const focus = focusFor(if (target == .connection or target == .model or target == .effort) .input else target, .{ .redraw = true });
+        // A click in the feed acts on what it hits and leaves the keys in the chat box; only Shift+Tab gives the feed the keys.
+        const focus = focusFor(if (target == .connection or target == .model or target == .effort or target == .feed) .input else target, .{ .redraw = true });
         state.area = focus.area;
         return focus.effects;
     }
@@ -499,6 +509,7 @@ pub fn currentFocus(state: State) Target {
         .settings_row => .settings_row,
         .button => |target| target,
         .main => switch (state.field) {
+            .feed => .feed,
             .input => .input,
             .model => .model,
             .effort => .effort,
@@ -520,8 +531,9 @@ fn focusFor(target: Target, base: Effects) Focused {
             effects.focus = .list;
             return .{ .area = .settings_row, .effects = effects };
         },
-        .input, .model, .effort => {
+        .feed, .input, .model, .effort => {
             effects.field = switch (target) {
+                .feed => .feed,
                 .input => .input,
                 .model => .model,
                 .effort => .effort,
@@ -1174,4 +1186,14 @@ test "Escape in Settings closes the Keys page, then a choice, then goes to a can
         try std.testing.expectEqualDeep(open.route, effects.route);
         try std.testing.expectEqual(open.stays, state.layer.settingsOpen());
     }
+}
+
+test "a screen shows the list beside an open chat from the split width up" {
+    for ([_]struct { width: u16, wide: bool }{
+        .{ .width = 0, .wide = false },
+        .{ .width = 46, .wide = false },
+        .{ .width = split_at - 1, .wide = false },
+        .{ .width = split_at, .wide = true },
+        .{ .width = 140, .wide = true },
+    }) |case| try std.testing.expectEqual(case.wide, sideBySide(case.width));
 }

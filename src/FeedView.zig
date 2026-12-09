@@ -32,11 +32,14 @@ pub const Props = struct {
     thumbnails: ?Thumbnails = null,
     /// The screen's colour setting; false draws every role in the plain style.
     colour: bool = true,
+    /// The feed's items have the keys, so the row Enter acts on in the selected item is lit.
+    keys: bool = false,
 };
 
 const Look = struct {
     style: vaxis.Style = .{},
     hover_style: vaxis.Style = .{ .ul_style = .single },
+    selected_style: vaxis.Style = .{ .reverse = true },
     colours: viewport.Colours = .{},
     method: vaxis.gwidth.Method = .unicode,
     quiet: vaxis.Style = .{},
@@ -46,6 +49,7 @@ const Look = struct {
         return .{
             .style = style.of(caps, .{}),
             .hover_style = style.of(caps, .{ .background = .hover }),
+            .selected_style = style.of(caps, .{ .background = .selection }),
             .colours = style.colours(caps),
             .method = caps.width,
             .quiet = style.of(caps, .{ .colour = .quiet }),
@@ -896,6 +900,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
+/// The item the feed's keys are on: the one showing its time and copy mark.
+pub fn selectedItem(self: *const Self) ?resident.Key {
+    return self.reveal.revealed();
+}
+
+/// Puts the keys on item `key` and scrolls the least that shows it whole.
+pub fn select(self: *Self, key: resident.Key) void {
+    self.reveal = Reveal.update(self.reveal, .{ .select = key }, 0).state;
+    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, key, self.window.edges());
+}
+
 pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     _ = try self.revealEvent(ctx, .tick, now_ms);
 }
@@ -1042,11 +1057,16 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
             cell.style = Hover.underlined(cell.style);
         };
     };
+    const selected: ?resident.Key = if (self.props.keys) self.reveal.revealed() else null;
     for (lines.items) |line| {
         const rect = targets.items[line.target];
-        if (!line.lit or !self.hover.contains(rect)) continue;
+        // A tool or step heading lights across the feed; a message shows its time and copy mark instead, since a tint
+        // across the feed would spill past its bubble.
+        const heading = line.fold != null or self.window.document.toolHeading(line.offset);
+        const on_item = heading and if (selected) |key| if (self.window.pointAt(line.offset)) |point| point.key.order(key) == .eq else false else false;
+        if (!on_item and (!line.lit or !self.hover.contains(rect))) continue;
         for (surface.buffer[@as(usize, @intCast(rect.row)) * surface.size.width ..][0 .. @as(usize, rect.height) * surface.size.width]) |*cell| {
-            cell.style = Hover.look(cell.style, self.look.hover_style);
+            cell.style = Hover.look(cell.style, if (on_item) self.look.selected_style else self.look.hover_style);
         }
     }
     peer_hover.paint(surface);

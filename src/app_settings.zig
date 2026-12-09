@@ -495,7 +495,7 @@ fn askCheck(self: *Self) void {
     check(backend.context, name);
 }
 
-/// `r` restarts the Host so it reads what was saved; the Host's line shows the outcome.
+/// `r`, or a saved connection change, restarts the Host so it reads what was saved; the Host's line shows the outcome.
 fn askRestart(self: *Self) void {
     const backend = self.backend orelse return;
     const restart = backend.restart_host orelse return;
@@ -637,8 +637,8 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
     self.connection_notice = switch (result) {
         .answered => |answer| switch (answer) {
             .committed => switch (kind) {
-                .add => "Connection saved. Restart to load it.",
-                .edit => "Changes saved. Restart to apply them.",
+                .add => "Connection saved.",
+                .edit => "Changes saved.",
                 .remove => "Removal saved. Chats stay readable.",
             },
             .unchanged => "No changes to save.",
@@ -650,6 +650,9 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
         .failed => "Could not save the connection.",
         .unconfirmed => "Save could not be confirmed. Review settings.",
     };
+    // The Host reads its connections only when it starts, so a saved change restarts it right away; the Host line shows
+    // the restart and its outcome.
+    if (result == .answered and result.answered == .committed) self.askRestart();
     const form = self.connection_editor orelse return;
     const refusal: ?Failure = switch (result) {
         .failed => |failure| if (failure.refusal) |refusal| refusal else .init(.settings_invalid, if (failure.cause == error.InvalidApiKey) "API key must be nonempty visible ASCII within the Host's key limit." else self.connection_notice.?),
@@ -2171,4 +2174,23 @@ test "a dimmed Connections action's letter stays with the page instead of closin
     page.drawn.actions = &.{ .add, .edit, .remove };
     // With no saved row selected Edit and Remove are dimmed, yet their letters are the page's, as Add's is.
     for ([_]EditorAction{ .add, .edit, .remove }) |action| try std.testing.expect(page.takesKey(.{ .codepoint = action.shortcut(), .text = &.{} }));
+}
+
+test "a saved connection change restarts the Host so it is usable right away; anything else leaves the Host alone" {
+    const committed: host_settings.ConnectionPublication = .{ .committed = .{ .name = connection.Name.parse("work").?, .expected = .retired } };
+    const Case = struct { kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result, restarts: usize };
+    for ([_]Case{
+        .{ .kind = .add, .result = .{ .answered = committed }, .restarts = 1 },
+        .{ .kind = .edit, .result = .{ .answered = committed }, .restarts = 1 },
+        .{ .kind = .remove, .result = .{ .answered = committed }, .restarts = 1 },
+        .{ .kind = .edit, .result = .{ .answered = .unchanged }, .restarts = 0 },
+        .{ .kind = .add, .result = .{ .answered = .reserved }, .restarts = 0 },
+        .{ .kind = .add, .result = .{ .answered = .{ .conflict = null } }, .restarts = 0 },
+    }) |case| {
+        var fixture: Fixture = .{};
+        var page: Self = .{ .backend = fixture.backend() };
+        page.connectionEdited(case.kind, case.result);
+        try std.testing.expectEqual(case.restarts, fixture.restarts);
+        if (case.restarts == 1) try std.testing.expect(std.mem.indexOf(u8, page.connection_notice.?, "Restart") == null);
+    }
 }

@@ -197,7 +197,7 @@ pub fn focusWidget(self: *Self, target: app_input.Target) ?vxfw.Widget {
         .needs => self.status.key.widget(),
         .stop => self.status.stop.widget(),
         .tools => self.tools.widget(),
-        .list, .settings_row, .input => null,
+        .list, .settings_row, .feed, .input => null,
     };
 }
 

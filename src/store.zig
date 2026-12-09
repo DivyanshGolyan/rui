@@ -72,6 +72,7 @@ pub const ControlTracePhase = store_core.ControlTracePhase;
 pub const DispatchPermit = model_admission_domain.DispatchPermit;
 pub const Faults = store_core.Faults;
 pub const HistoricalContent = historical_domain.HistoricalContent;
+pub const HistoricalEntry = historical_domain.HistoricalEntry;
 pub const HistoricalInput = historical_domain.HistoricalInput;
 pub const HistoricalInputPart = historical_domain.HistoricalInputPart;
 pub const HistoricalReader = historical_domain.HistoricalReader;

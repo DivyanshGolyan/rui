@@ -916,6 +916,52 @@ pub const Window = struct {
         doc.append(std.fmt.bufPrint(&buf, fmt, args) catch unreachable) catch unreachable;
     }
 
+    pub const ItemStep = enum { newest, previous, next };
+
+    /// The feed item the keys move to from `from`: a drawn entry, where a closed run's header stands for its whole run.
+    /// Null when no item lies that way; an item no longer held counts as none, so the step starts at the newest.
+    pub fn item(self: *const Window, from: ?Key, step: ItemStep) ?Key {
+        const start: ?usize = if (step == .newest) null else if (from) |key| self.indexOf(key) else null;
+        var index: usize = start orelse self.count;
+        if (start == null or step == .previous) {
+            while (index > 0) {
+                index -= 1;
+                if (self.isItem(index)) return self.entries[index].key;
+            }
+            return null;
+        }
+        while (index + 1 < self.count) {
+            index += 1;
+            if (self.isItem(index)) return self.entries[index].key;
+        }
+        return null;
+    }
+
+    fn isItem(self: *const Window, index: usize) bool {
+        return self.entries[index].length != 0 and self.roleOf(index) != .hidden;
+    }
+
+    pub const Act = union(enum) { group: Key, tool: Key, message: View.Collapsed };
+
+    /// What opening or closing item `key` acts on, and whether it is open now. A run's first item stands for the run.
+    pub fn itemAct(self: *const Window, key: Key) ?struct { act: Act, open: bool } {
+        const index = self.indexOf(key) orelse return null;
+        const entry = self.entries[index];
+        if (entry.length == 0) return null;
+        switch (self.roleOf(index)) {
+            .first => |head| return .{ .act = .{ .group = key }, .open = head.open },
+            .hidden => return null,
+            .plain, .member => {},
+        }
+        if (self.document.toolHeading(entry.offset)) return .{ .act = .{ .tool = key }, .open = self.tools.isOpen(key) };
+        var found: ?View.Collapsed = null;
+        for (self.targets[0..self.target_count]) |target| {
+            if (target.point.key.order(key) == .eq) found = target.target;
+        }
+        const target = found orelse return null;
+        return .{ .act = .{ .message = target }, .open = target.row and self.tools.isOpen(key) };
+    }
+
     pub fn indexOf(self: *const Window, key: Key) ?usize {
         for (self.entries[0..self.count], 0..) |entry, i| if (entry.key.order(key) == .eq) return i;
         return null;
@@ -2352,4 +2398,64 @@ test "an open Activity group follows its growing head without spending fold slot
         try testing.expect(!window.groupOpen(previous));
         try testing.expect(window.groupOpen(head));
     }
+}
+
+test "feed_window items: the keys step over drawn rows, a closed run is one item, and each item names what opening it acts on" {
+    const fold = @import("tool_fold.zig");
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker);
+    try read.append("Read the project configuration file\n");
+    try read.prepare();
+    var build: viewport.Sized(256, true) = .{};
+    try build.append(fold.heading_marker);
+    try build.append("Run zig build\n");
+    try build.prepare();
+    var lone: viewport.Sized(256, true) = .{};
+    try lone.append(fold.heading_marker);
+    try lone.append("Edit b.zig\n");
+    try lone.prepare();
+    const entries = [_]Entry{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .joins_group = true },
+        .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+        .{ .key = .{ .position = 50 }, .text = Text.fromDocument(&lone), .tight = true, .at = 180 },
+    };
+    var window: Window = .{};
+    try window.append(&entries);
+    const at = struct {
+        fn key(position: u64) Key {
+            return .{ .position = position };
+        }
+    }.key;
+    // Closed run: its first step stands for the run, and the hidden step is never an item.
+    const Step = struct { from: ?u64, step: Window.ItemStep, to: ?u64 };
+    for ([_]Step{
+        .{ .from = null, .step = .newest, .to = 50 },
+        .{ .from = 30, .step = .newest, .to = 50 },
+        .{ .from = null, .step = .previous, .to = 50 },
+        .{ .from = 50, .step = .previous, .to = 40 },
+        .{ .from = 40, .step = .previous, .to = 20 },
+        .{ .from = 20, .step = .previous, .to = 10 },
+        .{ .from = 10, .step = .previous, .to = null },
+        .{ .from = 20, .step = .next, .to = 40 },
+        .{ .from = 50, .step = .next, .to = null },
+        .{ .from = 99, .step = .next, .to = 50 },
+    }) |case| {
+        const got = window.item(if (case.from) |from| at(from) else null, case.step);
+        try testing.expectEqual(case.to, if (got) |key| key.position else null);
+    }
+    try testing.expectEqualDeep(Window.Act{ .group = at(20) }, window.itemAct(at(20)).?.act);
+    try testing.expect(!window.itemAct(at(20)).?.open);
+    try testing.expectEqual(null, window.itemAct(at(30)));
+    try testing.expectEqualDeep(Window.Act{ .tool = at(50) }, window.itemAct(at(50)).?.act);
+    try testing.expect(!window.itemAct(at(50)).?.open);
+    try testing.expectEqual(null, window.itemAct(at(40)));
+    // Open run: every step is an item, the run's first step still folds it, a later step opens its own output.
+    try window.toggleGroup(at(20));
+    try testing.expectEqual(@as(?u64, 30), window.item(at(20), .next).?.position);
+    try testing.expect(window.itemAct(at(20)).?.open);
+    try testing.expectEqualDeep(Window.Act{ .tool = at(30) }, window.itemAct(at(30)).?.act);
+    _ = try window.showTool(at(50), true, Text.fromDocument(&lone), .{});
+    try testing.expect(window.itemAct(at(50)).?.open);
 }

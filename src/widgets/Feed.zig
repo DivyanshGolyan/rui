@@ -79,6 +79,22 @@ pub fn Feed(comptime Key: type) type {
             self.move(entries, height, amount, edges);
         }
 
+        /// Scrolls the least that shows entry `key`: its top at the view's top when it lies above or is taller than
+        /// the view, otherwise its bottom at the view's bottom. An entry already in full view stays put.
+        pub fn show(self: *Self, entries: []const Entry, height: u32, key: Key, edges: Edges) void {
+            if (height == 0) return;
+            const layout = self.measure(entries, height);
+            var start: u64 = 0;
+            const rows = for (entries) |entry| {
+                if (order(entry.key, key) == .eq) break entryRows(entry);
+                start += entryRows(entry);
+            } else return;
+            if (start >= layout.top and start + rows <= layout.top + height) return;
+            const top = if (start < layout.top or rows > height) start else start + rows - height;
+            self.banked_rows = 0;
+            self.move(entries, height, @as(i64, @intCast(top)) - @as(i64, @intCast(layout.top)), edges);
+        }
+
         pub fn prepend(self: *Self, entries: []const Entry, height: u32, edges: Edges) void {
             self.spend(entries, height, edges, .above);
         }
@@ -478,4 +494,35 @@ test "Feed hidden keyed entries have no height and never become scroll anchors" 
     view.scroll(entries[0..1], 2, -8, .{ .start = false, .end = false });
     try std.testing.expectEqual(@as(i64, -8), view.banked_rows);
     try std.testing.expectEqual(@as(usize, 1), view.visible(entries[0..1], 2).first);
+}
+
+test "Feed show scrolls the least that brings an entry into full view" {
+    const F = Feed(i32);
+    // Ten entries of two rows each: twenty rows in all, a view of four rows.
+    const entries: []const F.Entry = &.{
+        .{ .key = 1, .lines = &.{2} }, .{ .key = 2, .lines = &.{2} }, .{ .key = 3, .lines = &.{2} }, .{ .key = 4, .lines = &.{2} },      .{ .key = 5, .lines = &.{2} },
+        .{ .key = 6, .lines = &.{2} }, .{ .key = 7, .lines = &.{2} }, .{ .key = 8, .lines = &.{2} }, .{ .key = 9, .lines = &.{ 3, 3 } }, .{ .key = 10, .lines = &.{2} },
+    };
+    const all: F.Edges = .{ .start = true, .end = true };
+    const Case = struct { name: []const u8, anchor: F.Anchor, key: i32, first: usize, line: u32 = 0, row: u32 = 0, follows: bool = false };
+    for ([_]Case{
+        .{ .name = "an entry in full view stays put", .anchor = .{ .at = .{ .key = 3 } }, .key = 4, .first = 2 },
+        .{ .name = "an entry above comes in at the top", .anchor = .{ .at = .{ .key = 5 } }, .key = 2, .first = 1 },
+        .{ .name = "an entry cut at the top comes in whole", .anchor = .{ .at = .{ .key = 3, .row = 1 } }, .key = 3, .first = 2 },
+        .{ .name = "an entry below comes in at the bottom", .anchor = .{ .at = .{ .key = 1 } }, .key = 5, .first = 3 },
+        .{ .name = "an entry taller than the view shows from its top", .anchor = .{ .at = .{ .key = 1 } }, .key = 9, .first = 8 },
+        .{ .name = "the newest entry below follows the end again", .anchor = .{ .at = .{ .key = 1 } }, .key = 10, .first = 8, .line = 1, .row = 1, .follows = true },
+        .{ .name = "a key no longer held leaves the view alone", .anchor = .{ .at = .{ .key = 3 } }, .key = 42, .first = 2 },
+    }) |case| {
+        var feed: F = .{ .anchor = case.anchor };
+        feed.show(entries, 4, case.key, all);
+        const visible = feed.visible(entries, 4);
+        std.testing.expectEqual(case.first, visible.first) catch |err| {
+            std.debug.print("case: {s}\n", .{case.name});
+            return err;
+        };
+        try std.testing.expectEqual(case.line, visible.line);
+        try std.testing.expectEqual(case.row, visible.row);
+        try std.testing.expectEqual(case.follows, feed.following());
+    }
 }

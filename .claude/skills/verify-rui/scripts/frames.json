@@ -3815,6 +3815,173 @@
       }
     },
     {
+      "name": "feed-keys-open",
+      "note": "Shift+Tab puts the keys on the newest feed item; Up moves to the long sent message and Enter opens it in place.",
+      "open": "Feed keys",
+      "cast": [
+        {
+          "label": "Feed keys",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Check these sixteen notes.\nNote line 01\nNote line 02\nNote line 03\nNote line 04\nNote line 05\nNote line 06\nNote line 07\nNote line 08\nNote line 09\nNote line 10\nNote line 11\nNote line 12\nNote line 13\nNote line 14\nNote line 15\nNote line 16"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "more lines"
+        },
+        {
+          "keys": [
+            "BTab"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Up"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "show less"
+        },
+        {
+          "gone": "Opening message\u2026"
+        }
+      ],
+      "expect": [
+        "Note line 01",
+        "Note line 16",
+        "\u2504 show less"
+      ],
+      "absent": [
+        "more lines"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "feed-keys-selected",
+      "note": "Shift+Tab then Up: the keys sit on the long sent message; its summary row is lit and its time and copy mark show.",
+      "open": "Feed keys selected",
+      "cast": [
+        {
+          "label": "Feed keys selected",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Check these sixteen notes.\nNote line 01\nNote line 02\nNote line 03\nNote line 04\nNote line 05\nNote line 06\nNote line 07\nNote line 08\nNote line 09\nNote line 10\nNote line 11\nNote line 12\nNote line 13\nNote line 14\nNote line 15\nNote line 16"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "more lines"
+        },
+        {
+          "keys": [
+            "BTab"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Up"
+          ]
+        },
+        {
+          "sleep": 0.5
+        }
+      ],
+      "expect": [
+        "Note line 01",
+        "more lines"
+      ],
+      "absent": [
+        "show less"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "feed-keys-tool",
+      "note": "Shift+Tab then Up: the keys sit on a tool row, whose heading is lit; Enter opens its output in place.",
+      "open": "Feed keys tool",
+      "cast": [
+        {
+          "label": "Feed keys tool",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Show long tool output."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Printed thirty-two numbered lines."
+        },
+        {
+          "keys": [
+            "BTab"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Up"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "more lines"
+        },
+        {
+          "gone": "Opening tool output\u2026"
+        }
+      ],
+      "expect": [
+        "\u2713 Print thirty-two lines",
+        "    output line 18"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "message-open-in-place",
       "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
       "open": "Long sent message",

@@ -2423,33 +2423,41 @@ const CapturedConfiguration = struct {
     }
 };
 
-fn readCapturedBinding(io: std.Io, file: *std.Io.File) !struct { saved: protocol_reply.MutationIdentity, target: protocol_reply.MutationTarget } {
-    const Fields = struct {
-        version: protocol_reply.JsonString(8),
-        kind: protocol_reply.JsonString(32),
-        store: protocol_reply.JsonString(protocol.max_store_bytes),
-        key: protocol_reply.JsonString(protocol.max_key_bytes),
-        session: ?protocol_reply.JsonString(protocol.max_session_bytes) = null,
-        configuration: ?CapturedConfiguration = null,
-        preset: ?protocol_reply.JsonString(protocol.max_preset_name_bytes) = null,
-        require_model: ?bool = null,
-        archived: bool = true,
-        pinned: ?bool = null,
-        retry_offer: ?protocol_reply.JsonString(20) = null,
-        reload_skills: ?bool = null,
-        text: ?struct { state: protocol_reply.JsonString(8), value: CapturedText } = null,
-        parts: ?CapturedParts = null,
-        action: ?protocol_reply.JsonString(20) = null,
-        decision: ?protocol_reply.JsonString(16) = null,
-        target: ?struct { session: protocol_reply.JsonString(protocol.max_session_bytes), turn: protocol_reply.JsonString(20), operation: protocol_reply.JsonString(20) } = null,
-    };
+/// A saved request record as written to disk.
+const CapturedFields = struct {
+    version: protocol_reply.JsonString(8),
+    kind: protocol_reply.JsonString(32),
+    store: protocol_reply.JsonString(protocol.max_store_bytes),
+    key: protocol_reply.JsonString(protocol.max_key_bytes),
+    session: ?protocol_reply.JsonString(protocol.max_session_bytes) = null,
+    configuration: ?CapturedConfiguration = null,
+    preset: ?protocol_reply.JsonString(protocol.max_preset_name_bytes) = null,
+    require_model: ?bool = null,
+    archived: bool = true,
+    pinned: ?bool = null,
+    retry_offer: ?protocol_reply.JsonString(20) = null,
+    reload_skills: ?bool = null,
+    text: ?struct { state: protocol_reply.JsonString(8), value: CapturedText } = null,
+    parts: ?CapturedParts = null,
+    action: ?protocol_reply.JsonString(20) = null,
+    decision: ?protocol_reply.JsonString(16) = null,
+    target: ?struct { session: protocol_reply.JsonString(protocol.max_session_bytes), turn: protocol_reply.JsonString(20), operation: protocol_reply.JsonString(20) } = null,
+};
+const CapturedBinding = struct { saved: protocol_reply.MutationIdentity, target: protocol_reply.MutationTarget };
+
+fn readCapturedBinding(io: std.Io, file: *std.Io.File) !CapturedBinding {
     var input: [protocol.content_window_bytes]u8 = undefined;
     var file_reader = file.reader(io, &input);
     var storage: [2048]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
     var reader = std.json.Reader.init(fixed.allocator(), &file_reader.interface);
     defer reader.deinit();
-    const fields = std.json.parseFromTokenSourceLeaky(Fields, fixed.allocator(), &reader, .{ .allocate = .alloc_if_needed, .max_value_len = protocol.max_store_bytes }) catch return file_reader.err orelse error.InvalidRequestRecord;
+    const fields = std.json.parseFromTokenSourceLeaky(CapturedFields, fixed.allocator(), &reader, .{ .allocate = .alloc_if_needed, .max_value_len = protocol.max_store_bytes }) catch return file_reader.err orelse error.InvalidRequestRecord;
+    return capturedBinding(fields);
+}
+
+/// What a saved request names and targets, or InvalidRequestRecord when a field doesn't belong to its kind.
+fn capturedBinding(fields: CapturedFields) error{ SavedRequestWireVersionMismatch, InvalidRequestRecord }!CapturedBinding {
     if (!fields.version.eql(protocol.wire_version)) return error.SavedRequestWireVersionMismatch;
     const kind = std.meta.stringToEnum(protocol.CommandKind, fields.kind.slice()) orelse return error.InvalidRequestRecord;
     var saved: protocol_reply.MutationIdentity = .{ .store = fields.store.value, .key = fields.key.value, .kind = kind };
@@ -2500,15 +2508,21 @@ fn readCapturedBinding(io: std.Io, file: *std.Io.File) !struct { saved: protocol
 }
 
 fn readCapturedIdentity(io: std.Io, file: *std.Io.File, handle: []const u8) !protocol_reply.MutationIdentity {
-    const header_bytes = 6 * (protocol.max_store_bytes + protocol.max_key_bytes + protocol.max_session_bytes) + 256;
-    var buffer: [header_bytes]u8 = undefined;
+    var buffer: [captured_header_bytes]u8 = undefined;
     const count = try file.readPositionalAll(io, &buffer, 0);
-    const prefix = buffer[0..count];
+    return capturedIdentity(buffer[0..count], handle);
+}
+
+const captured_header_bytes = 6 * (protocol.max_store_bytes + protocol.max_key_bytes + protocol.max_session_bytes) + 256;
+
+/// The identity at the head of a saved request record, read without parsing its (possibly large) body.
+fn capturedIdentity(prefix: []const u8, handle: []const u8) !protocol_reply.MutationIdentity {
+    const count = prefix.len;
     const kind_marker = std.mem.indexOf(u8, prefix, ",\"configuration\"") orelse
         std.mem.indexOf(u8, prefix, ",\"text\"") orelse
         std.mem.indexOf(u8, prefix, ",\"decision\"") orelse
         if (count > 0 and prefix[count - 1] == '}') count - 1 else return error.InvalidRequestRecord;
-    var head: [header_bytes]u8 = undefined;
+    var head: [captured_header_bytes]u8 = undefined;
     if (kind_marker + 1 > head.len) return error.InvalidRequestRecord;
     @memcpy(head[0..kind_marker], prefix[0..kind_marker]);
     head[kind_marker] = '}';
@@ -4115,6 +4129,12 @@ test "upgrade Host observation headers preserve strict framing and the current w
         .{ .from = "Content-Type: application/json", .to = "Content-Type: application/json\r\nBad Name: x" },
         .{ .from = "Content-Type: application/json", .to = "Content-Type: application/json\r\nX-Extension: \x01" },
         .{ .from = "X-Rui-Wire-Version:", .to = released_field ++ "\r\nX-Rui-Wire-Version:" },
+        .{ .from = wire_field, .to = wire_field ++ "\r\n" ++ wire_field },
+        .{ .from = "X-Rui-Wire-Version:", .to = "X-Rui-Wire-Version :" },
+        .{ .from = "Content-Type: application/json", .to = "Content-Type: text/html" },
+        .{ .from = "HTTP/1.1 200 OK", .to = "HTTP/1.1 bogus OK" },
+        .{ .from = "HTTP/1.1 200 OK", .to = "HTTP/1.1 0200 OK" },
+        .{ .from = "HTTP/1.1 200 OK", .to = "HTTP/1.1 200" },
     }) |case| {
         const bad = try std.mem.replaceOwned(u8, std.testing.allocator, good, case.from, case.to);
         defer std.testing.allocator.free(bad);

@@ -136,7 +136,7 @@ pub const list = [_]Reference{
     .{ .key = "esc", .meaning = "back", .keys = &.{.{ .key = .escape }} },
     .{ .key = "⇧enter", .meaning = "new line", .keys = &.{.newline} },
     .{ .key = "tab", .meaning = "next focus", .keys = &.{.{ .key = .tab }} },
-    .{ .key = "⇧tab", .meaning = "previous focus", .keys = &.{.{ .key = .shift_tab }} },
+    .{ .key = "⇧tab", .meaning = "previous focus · chat items", .keys = &.{.{ .key = .shift_tab }} },
     .{ .key = "ctrl+x", .meaning = "stop", .keys = &.{.{ .key = .ctrl_x }} },
     .{ .key = "↑↓", .meaning = "earlier/later message", .keys = &.{ .{ .key = .up }, .{ .key = .down } } },
     .{ .key = "⇧↑↓", .meaning = "scroll", .keys = &.{ .{ .key = .shift_up }, .{ .key = .shift_down } }, .aliases = &.{ .page_up, .page_down, .home, .end, .ctrl_end } },

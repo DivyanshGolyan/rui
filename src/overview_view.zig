@@ -352,6 +352,18 @@ pub const StopResult = struct {
 pub const ActionStop = struct { reference: Reference, action: u64 };
 pub const ActionStopResult = struct { request: ActionStop, outcome: StopOutcome };
 
+/// The overview's requests that change a chat on the Host.
+pub const Mutation = enum { stop, stop_action, pin, archive };
+
+/// The refusal a mutation reads as when its Host call ends with no answer, so it never reads as done.
+pub fn unanswered(mutation: Mutation) []const u8 {
+    return switch (mutation) {
+        .stop, .stop_action => "stop_request_failed",
+        .pin => "pin_request_failed",
+        .archive => "archive_request_failed",
+    };
+}
+
 pub const Viewport = struct { first: usize, end: usize };
 const ViewRows = struct { first: Reference, last: Reference };
 const Focus = struct { first: usize, end: usize };
@@ -378,6 +390,8 @@ pub const Event = union(enum) {
 
     layout: Laid,
     launch_start: LaunchIntent,
+    /// A relaunch handed back the new-chat composer's draft; `composer_open` says whether it was open.
+    relaunched: struct { composer_open: bool },
     launch_size: struct { size: Size, wide: bool },
     launch_poll,
     presentation_start: u64,
@@ -1315,6 +1329,30 @@ pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool
 
 pub const IntentAdmission = enum { admitted, refused };
 
+/// What holds the chat's intents back from the lender.
+pub const IntentHolds = struct {
+    /// The chat has no Session yet.
+    prospective: bool = false,
+    host_held: bool = false,
+    upgrade: session_upgrade.Phase = .active,
+};
+
+/// Whether an intent reaches the lender: `refused` says nothing, `said` names the Upgrade that holds it.
+pub const HeldAdmission = union(enum) { forward, refused, said: state_marks.Say };
+
+/// Intents that reach the Host wait while the chat has no Session, the Host is held or an Upgrade holds; the chat's own
+/// intents (configuring, its reads, cancelling an Upgrade) always go through.
+pub fn admitIntent(intent: std.meta.Tag(ConversationInput), holds: IntentHolds) HeldAdmission {
+    const host_intent = switch (intent) {
+        .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
+        .stop, .stop_action, .archive, .unarchive, .pin => true,
+    };
+    if (!host_intent) return .forward;
+    if (holds.prospective or holds.host_held) return .refused;
+    if (holds.upgrade != .active) return .{ .said = session_upgrade.refusal(holds.upgrade) };
+    return .forward;
+}
+
 pub const Effects = struct {
     intent_admission: IntentAdmission = .refused,
     remember_chat: ?configure_outcome.Confirmed = null,
@@ -2155,6 +2193,21 @@ pub const State = struct {
         return self.statuses_shown;
     }
 
+    /// Whether the terminal's status records need work now: owed, and the overview not yet left.
+    pub fn statusesDue(self: *const State) bool {
+        return !self.left and self.statusesOwed();
+    }
+
+    /// The work statuses that are due need, given whether the person keeps notifications on: with them off,
+    /// shown records are cleared and the rest forgotten, so turning them on again sends only what is new.
+    pub fn statusWork(self: *const State, notifies: bool) StatusWork {
+        if (!self.statusesDue()) return .none;
+        if (notifies) return .send;
+        return if (self.statuses_shown) .clear else .forget;
+    }
+
+    pub const StatusWork = enum { none, clear, forget, send };
+
     pub fn unsettledStatuses(self: *const State) Unsettled {
         return .{ .state = self, .left = self.unsettled };
     }
@@ -2647,6 +2700,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             },
             .explicit_session, .restoring => {},
         },
+        .relaunched => |restored| if (restored.composer_open) effects.add(.{ .compose = null }),
         .launch_size => |frame| {
             state.size = frame.size;
             state.started(.{ .sized = .{ .width = frame.size.width, .wide = frame.wide } });
@@ -13231,5 +13285,69 @@ test "SUI-138 Archived membership follows whichever Host read is newer, the wind
         try std.testing.expectEqual(ArchiveState.archived, state.find(other).?.archive_state);
         try std.testing.expectEqual(@as(?u64, 41), state.find(other).?.archive_seq);
         try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
+    }
+}
+
+test "holds refuse every intent that reaches the Host, an Upgrade saying why, and let the chat's own intents through" {
+    const Tag = std.meta.Tag(ConversationInput);
+    for (std.enums.values(Tag)) |intent| for (std.enums.values(session_upgrade.Phase)) |upgrade| for (0..4) |bits| {
+        const holds: IntentHolds = .{ .prospective = bits & 1 != 0, .host_held = bits & 2 != 0, .upgrade = upgrade };
+        errdefer std.debug.print("intent={s} holds={any}\n", .{ @tagName(intent), holds });
+        const host_intent = switch (intent) {
+            .stop, .stop_action, .archive, .unarchive, .pin => true,
+            else => false,
+        };
+        const want: HeldAdmission = if (!host_intent)
+            .forward
+        else if (bits != 0)
+            .refused
+        else if (upgrade != .active)
+            .{ .said = session_upgrade.refusal(upgrade) }
+        else
+            .forward;
+        try std.testing.expectEqualDeep(want, admitIntent(intent, holds));
+    };
+}
+
+test "a chat change whose Host call ends with no answer reads as refused with its own code" {
+    for ([_]struct { Mutation, []const u8 }{
+        .{ .stop, "stop_request_failed" },
+        .{ .stop_action, "stop_request_failed" },
+        .{ .pin, "pin_request_failed" },
+        .{ .archive, "archive_request_failed" },
+    }) |case| try std.testing.expectEqualStrings(case[1], unanswered(case[0]));
+}
+
+test "with notifications off, shown records are cleared and unsent ones forgotten; with them on, unsettled ones are sent" {
+    const ref = "b4n8wd".*;
+    const working = session(&ref, .{ .working = ago(0) }, .{ .label = "Busy", .turn = 1 });
+    const idle = session(&ref, .{ .idle = ago(0) }, .{ .label = "Busy" });
+    var records: [8]StatusRecord = undefined;
+    const Case = struct { work: bool, shown: bool, left: bool, notifies: bool, expected: State.StatusWork };
+    for ([_]Case{
+        .{ .work = false, .shown = false, .left = false, .notifies = true, .expected = .none },
+        .{ .work = false, .shown = false, .left = false, .notifies = false, .expected = .none },
+        .{ .work = true, .shown = false, .left = false, .notifies = true, .expected = .send },
+        .{ .work = true, .shown = false, .left = false, .notifies = false, .expected = .forget },
+        .{ .work = true, .shown = true, .left = false, .notifies = true, .expected = .send },
+        .{ .work = true, .shown = true, .left = false, .notifies = false, .expected = .clear },
+        .{ .work = true, .shown = true, .left = true, .notifies = false, .expected = .none },
+        .{ .work = true, .shown = false, .left = true, .notifies = true, .expected = .none },
+    }) |case| {
+        errdefer std.debug.print("case {any}\n", .{case});
+        var state = try opened(&.{if (case.work) working else idle});
+        defer testRelease(&state);
+        if (case.shown) _ = sentRecords(&state, &records);
+        if (case.left) _ = try step(&state, .leave);
+        try std.testing.expectEqual(case.expected, state.statusWork(case.notifies));
+    }
+}
+
+test "a relaunch reopens the new-chat composer only when it was open" {
+    for ([_]bool{ false, true }) |open| {
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        const effects = try step(&state, .{ .relaunched = .{ .composer_open = open } });
+        try expectEffects(if (open) &.{.{ .compose = null }} else &.{}, effects);
     }
 }

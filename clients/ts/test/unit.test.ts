@@ -110,6 +110,26 @@ test("schema-derived codecs cover every secret and OS-byte leaf", () => {
 	}
 });
 
+test("connection entries are typed by the Host's schema and pass to the Host as written", () => {
+	const gateway: import("../src/wire.ts").components["schemas"]["Connection"] = {
+		name: "gateway",
+		label: "Gateway",
+		base_url: "https://gateway.example/v1",
+		credential: { kind: "key", source: { kind: "env", name: "GATEWAY_KEY" }, placement: "bearer" },
+		headers: [{ name: "x-team", from: { kind: "literal", value: "t" } }],
+		refusals: [],
+		formats: [{ family: "responses", dialect: "open-responses/1", web_search: false }],
+		assign: [],
+		models: { list: "catalog" },
+	};
+	const settings = { connections: [gateway] } satisfies HostSettings;
+	assert.deepEqual(pipeSettings(settings), { connections: [gateway] });
+	// @ts-expect-error a dialect the Host does not know
+	({ connections: [{ ...gateway, formats: [{ family: "responses", dialect: "chat-completions/1", web_search: false }] }] }) satisfies HostSettings;
+	// @ts-expect-error a header's literal value is an object, not a pipe-secret string
+	({ connections: [{ ...gateway, headers: [{ name: "x-team", from: "t" }] }] }) satisfies HostSettings;
+});
+
 test("named secret codecs do not confuse map names with Object prototype properties", () => {
 	for (const name of ["constructor", "toString", "__proto__"]) {
 		const mcp = Object.fromEntries([[name, { bearerToken: "secret", url: "http://127.0.0.1:1" }]]);

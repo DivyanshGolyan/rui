@@ -676,11 +676,11 @@ test "footer focus domain routes opening escape text and drawn click identity" {
                 .{ .input = .escape, .want = .{ .focus = .input, .forward = focus == .input } },
                 .{ .input = .text, .want = .{ .focus = .input, .forward = true } },
                 .{ .input = .other, .want = .{ .focus = focus, .forward = true } },
-                .{ .input = .enter, .want = .{ .focus = .input, .open_choice = switch (focus) {
-                    .input => null,
+                .{ .input = .enter, .want = .{ .focus = if (focus == .feed) .feed else .input, .open_choice = switch (focus) {
+                    .feed, .input => null,
                     .model => .model,
                     .effort => if (effort) .effort else null,
-                }, .forward = focus == .input } },
+                }, .forward = focus == .input or focus == .feed } },
                 .{ .input = .{ .click = .model }, .want = .{ .focus = .input, .open_choice = .model } },
                 .{ .input = .{ .click = .effort }, .want = .{ .focus = .input, .open_choice = .effort } },
                 .{ .input = .{ .click = null }, .want = .{ .focus = .input, .forward = true } },

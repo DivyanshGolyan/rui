@@ -980,66 +980,83 @@ pub const CurrentReply = union(enum) {
     }
 };
 
+const ReportId = ReportNumber(false);
+const ReportCount = ReportNumber(true);
+/// Content a report row names, or unavailable once a database team deleted it (#2371).
+const ReportReference = JsonAvailableContent;
+/// Writes `value`'s fields as one JSON object, leaving out omitted ones.
+fn writeReportObject(value: anytype, jw: anytype) !void {
+    try jw.beginObject();
+    inline for (comptime std.meta.fieldNames(@TypeOf(value))) |name| {
+        const item = @field(value, name);
+        const present = if (comptime std.meta.hasFn(@TypeOf(item), "isPresent")) item.isPresent() else true;
+        if (present) {
+            try jw.objectField(name);
+            try jw.write(item);
+        }
+    }
+    try jw.endObject();
+}
+
 pub const Current = struct {
-    pub const Id = ReportNumber(false);
-    pub const Count = ReportNumber(true);
-    /// Content a report row names, or unavailable once a database team deleted it (#2371).
-    pub const Reference = JsonAvailableContent;
+    pub const Id = ReportId;
+    pub const Count = ReportCount;
+    pub const Reference = ReportReference;
     pub const Settings = struct {
         reference: JsonString(protocol.max_session_bytes),
         parent: ?JsonString(protocol.session_id_bytes),
         workspace: JsonString(protocol.max_workspace_bytes),
         connection: JsonString(connection.max_name_bytes),
         model: JsonString(protocol.max_model_bytes),
-        revision: Id,
+        revision: ReportId,
         tools: ReportTools,
         loaded_tools: ReportTools,
         app_tools: ReportTools,
         permission_mode: JsonEnum(enum { ask, bypass }),
         instructions: JsonAvailableContent,
         output_schema: ?JsonAvailableContent,
-        compaction_trigger: ?Id,
-        context_estimate: OmittableJson(?Count) = .{},
-        output_reservation: Count,
-        compaction_trigger_override: ?Id,
-        output_reservation_override: ?Count,
+        compaction_trigger: ?ReportId,
+        context_estimate: OmittableJson(?ReportCount) = .{},
+        output_reservation: ReportCount,
+        compaction_trigger_override: ?ReportId,
+        output_reservation_override: ?ReportCount,
         reasoning_effort: ?JsonEnum(protocol.ReasoningEffort),
         reasoning_effort_override: ?JsonEnum(protocol.ReasoningEffort),
         label: ?JsonString(protocol.max_label_bytes),
         compaction_instructions: ?JsonAvailableContent = null,
         metadata: ?JsonAvailableContent = null,
-        created_at: Id,
+        created_at: ReportId,
 
         pub fn jsonStringify(self: Settings, jw: anytype) !void {
-            try writeObject(self, jw);
+            try writeReportObject(self, jw);
         }
     };
     pub const Work = struct {
         state: JsonWorkState,
-        turn: ?Id,
-        operation: ?Id,
-        first_action: ?Id,
+        turn: ?ReportId,
+        operation: ?ReportId,
+        first_action: ?ReportId,
         actions: JsonWorkActions,
         latest_outcome: ?struct { code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent },
 
         pub fn jsonStringify(self: Work, jw: anytype) !void {
-            try writeObject(self, jw);
+            try writeReportObject(self, jw);
         }
     };
     pub const Peers = struct {
-        from_person_at: ?Id,
+        from_person_at: ?ReportId,
 
         pub fn jsonStringify(self: Peers, jw: anytype) !void {
-            try writeObject(self, jw);
+            try writeReportObject(self, jw);
         }
     };
-    pub const Recent = struct { turn: Id, message: JsonString(protocol.max_key_bytes), outcome: JsonString(protocol.max_code_bytes) };
+    pub const Recent = struct { turn: ReportId, message: JsonString(protocol.max_key_bytes), outcome: JsonString(protocol.max_code_bytes) };
     pub const Execution = struct {
         status: JsonEnum(enum { partial, unavailable }),
         reason: OmittableJson(JsonEnum(enum { session_not_found })) = .{},
         dispatch_fenced: OmittableJson(bool) = .{},
-        custody_occupied: OmittableJson(Count) = .{},
-        scratch_used_bytes: OmittableJson(Count) = .{},
+        custody_occupied: OmittableJson(ReportCount) = .{},
+        scratch_used_bytes: OmittableJson(ReportCount) = .{},
         unavailable: OmittableJson(struct {
             pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
                 if (try source.next() != .array_begin) return error.InvalidObservation;
@@ -1054,59 +1071,59 @@ pub const Current = struct {
         }) = .{},
 
         pub fn jsonStringify(self: Execution, jw: anytype) !void {
-            try writeObject(self, jw);
+            try writeReportObject(self, jw);
         }
     };
     pub const Attention = union(enum) {
         unresolved: struct {
             presentation: JsonToolPresentation,
-            action: Id,
-            parent_operation: Id,
-            call_ordinal: Count,
+            action: ReportId,
+            parent_operation: ReportId,
+            call_ordinal: ReportCount,
             tool: JsonReportedTool,
             server: OmittableJson(JsonString(64)) = .{},
-            permission_revision: Id,
+            permission_revision: ReportId,
             authorization: JsonEnum(enum { pending, bypass, allow_once, core }),
-            call_id: Reference,
-            arguments: Reference,
+            call_id: ReportReference,
+            arguments: ReportReference,
 
             pub fn jsonStringify(self: @This(), jw: anytype) !void {
-                try Current.writeObject(self, jw);
+                try writeReportObject(self, jw);
             }
         },
         resolved: struct {
             presentation: JsonToolPresentation,
-            action: Id,
-            parent_operation: Id,
-            call_ordinal: Count,
+            action: ReportId,
+            parent_operation: ReportId,
+            call_ordinal: ReportCount,
             code: JsonString(32),
-            acceptance_position: Id,
-            result: Reference,
+            acceptance_position: ReportId,
+            result: ReportReference,
         },
         rejected: struct {
             presentation: JsonToolPresentation,
-            parent_operation: Id,
-            call_ordinal: Count,
+            parent_operation: ReportId,
+            call_ordinal: ReportCount,
             code: JsonString(32),
-            acceptance_position: Id,
-            result: Reference,
-            name: Reference,
-            call_id: Reference,
-            arguments: Reference,
+            acceptance_position: ReportId,
+            result: ReportReference,
+            name: ReportReference,
+            call_id: ReportReference,
+            arguments: ReportReference,
         },
-        actionable: struct { action: Id, permission_revision: Id },
+        actionable: struct { action: ReportId, permission_revision: ReportId },
         background: struct {
             presentation: JsonToolPresentation,
-            action: Id,
+            action: ReportId,
             tool: JsonReportedTool,
             server: OmittableJson(JsonString(64)) = .{},
-            attempted_at: ?Id,
-            background_at: Id,
-            values: Count,
-            latest_value: ?struct { ordinal: Id, published_at: Id, text: Reference, line: JsonString(first_line.max_line_bytes) },
+            attempted_at: ?ReportId,
+            background_at: ReportId,
+            values: ReportCount,
+            latest_value: ?struct { ordinal: ReportId, published_at: ReportId, text: ReportReference, line: JsonString(first_line.max_line_bytes) },
 
             pub fn jsonStringify(self: @This(), jw: anytype) !void {
-                try Current.writeObject(self, jw);
+                try writeReportObject(self, jw);
             }
         },
     };
@@ -1130,19 +1147,6 @@ pub const Current = struct {
     first_indeterminate: ?u64,
     execution: Execution,
     bytes: u64,
-
-    fn writeObject(value: anytype, jw: anytype) !void {
-        try jw.beginObject();
-        inline for (comptime std.meta.fieldNames(@TypeOf(value))) |name| {
-            const item = @field(value, name);
-            const present = if (comptime std.meta.hasFn(@TypeOf(item), "isPresent")) item.isPresent() else true;
-            if (present) {
-                try jw.objectField(name);
-                try jw.write(item);
-            }
-        }
-        try jw.endObject();
-    }
 
     pub fn traverse(self: *const Current, io: std.Io, file: std.Io.File, sink: anytype) !void {
         const Sink = @TypeOf(sink);
@@ -1210,45 +1214,45 @@ pub const Current = struct {
         try writer.writeAll("]");
     }
 
-    noinline fn read(io: std.Io, file: std.Io.File, bytes: u64, session: []const u8, visitor: ?CurrentSource(Attention).Visitor) !CurrentReply {
-        const RecentRows = struct {
-            rows: [10]Recent = undefined,
-            count: usize = 0,
-            pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-                if (try source.next() != .array_begin) return error.InvalidObservation;
-                var result: @This() = .{};
-                while (try source.peekNextTokenType() != .array_end) {
-                    if (result.count == result.rows.len) return error.InvalidObservation;
-                    const row = try std.json.innerParse(Recent, allocator, source, options);
-                    if (row.outcome.slice().len == 0) return error.InvalidObservation;
-                    for (result.rows[0..result.count]) |prior| if (prior.message.eql(row.message.slice())) return error.InvalidObservation;
-                    result.rows[result.count] = row;
-                    result.count += 1;
-                }
-                _ = try source.next();
-                return result;
+    const RecentRows = struct {
+        rows: [10]Recent = undefined,
+        count: usize = 0,
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+            if (try source.next() != .array_begin) return error.InvalidObservation;
+            var result: @This() = .{};
+            while (try source.peekNextTokenType() != .array_end) {
+                if (result.count == result.rows.len) return error.InvalidObservation;
+                const row = try std.json.innerParse(Recent, allocator, source, options);
+                if (row.outcome.slice().len == 0) return error.InvalidObservation;
+                for (result.rows[0..result.count]) |prior| if (prior.message.eql(row.message.slice())) return error.InvalidObservation;
+                result.rows[result.count] = row;
+                result.count += 1;
             }
-        };
-        const Wire = struct {
-            version: JsonString(8),
-            type: JsonEnum(enum { session_report }),
-            profile: JsonEnum(enum { current }),
-            delta: JsonEnum(enum { full }),
-            since: ?JsonString(SessionToken.max_bytes),
-            session: ?Settings,
-            archive_state: OmittableJson(JsonEnum(protocol.SessionArchiveState)) = .{},
-            pending_messages: Count,
-            work: OmittableJson(Work) = .{},
-            peers: OmittableJson(Peers) = .{},
-            first_message: OmittableJson(?JsonFirstMessage) = .{},
-            selected_message: OmittableJson(?JsonString(protocol.max_key_bytes)) = .{},
-            recent_messages: OmittableJson(RecentRows) = .{},
-            actions: OmittableJson(struct { count: Count, unresolved: AttentionRows(Attention, Reference, .unresolved), resolved: AttentionRows(Attention, Reference, .resolved) }) = .{},
-            rejected_calls: OmittableJson(struct { count: Count, items: AttentionRows(Attention, Reference, .rejected) }) = .{},
-            actionable_permissions: OmittableJson(AttentionRows(Attention, Reference, .actionable)) = .{},
-            background_actions: OmittableJson(AttentionRows(Attention, Reference, .background)) = .{},
-            execution: Execution,
-        };
+            _ = try source.next();
+            return result;
+        }
+    };
+    const Wire = struct {
+        version: JsonString(8),
+        type: JsonEnum(enum { session_report }),
+        profile: JsonEnum(enum { current }),
+        delta: JsonEnum(enum { full }),
+        since: ?JsonString(SessionToken.max_bytes),
+        session: ?Settings,
+        archive_state: OmittableJson(JsonEnum(protocol.SessionArchiveState)) = .{},
+        pending_messages: ReportCount,
+        work: OmittableJson(Work) = .{},
+        peers: OmittableJson(Peers) = .{},
+        first_message: OmittableJson(?JsonFirstMessage) = .{},
+        selected_message: OmittableJson(?JsonString(protocol.max_key_bytes)) = .{},
+        recent_messages: OmittableJson(RecentRows) = .{},
+        actions: OmittableJson(struct { count: ReportCount, unresolved: AttentionRows(Attention, ReportReference, .unresolved), resolved: AttentionRows(Attention, ReportReference, .resolved) }) = .{},
+        rejected_calls: OmittableJson(struct { count: ReportCount, items: AttentionRows(Attention, ReportReference, .rejected) }) = .{},
+        actionable_permissions: OmittableJson(AttentionRows(Attention, ReportReference, .actionable)) = .{},
+        background_actions: OmittableJson(AttentionRows(Attention, ReportReference, .background)) = .{},
+        execution: Execution,
+    };
+    noinline fn read(io: std.Io, file: std.Io.File, bytes: u64, session: []const u8, visitor: ?CurrentSource(Attention).Visitor) !CurrentReply {
         if (bytes == 0) return error.InvalidObservation;
         var input: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
@@ -1261,7 +1265,12 @@ pub const Current = struct {
         defer reader.deinit();
         var source: CurrentSource(Attention) = .{ .reader = &reader, .visitor = visitor };
         const wire = try std.json.parseFromTokenSourceLeaky(Wire, token_allocator.allocator(), &source, .{ .ignore_unknown_fields = false });
-        if (body.remaining != .nothing or !wire.version.eql(protocol.wire_version) or wire.since != null) return error.InvalidObservation;
+        if (body.remaining != .nothing) return error.InvalidObservation;
+        return judge(wire, bytes, session);
+    }
+    /// The report the Host wrote for `session`, or InvalidObservation when its parts disagree.
+    fn judge(wire: Wire, bytes: u64, session: []const u8) error{InvalidObservation}!CurrentReply {
+        if (!wire.version.eql(protocol.wire_version) or wire.since != null) return error.InvalidObservation;
         const execution = wire.execution;
         const settings = wire.session orelse {
             if (wire.pending_messages.value != 0 or execution.status.value != .unavailable or execution.reason.value == null or
@@ -1498,7 +1507,7 @@ pub const SessionListPage = struct {
         value: Row,
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !JsonRow {
-            const Wire = struct {
+            const RowWire = struct {
                 read_version: JsonString(protocol.SinceToken.max_bytes),
                 archive_state: JsonEnum(protocol.SessionArchiveState),
                 pin_order: ?JsonString(20),
@@ -1523,7 +1532,7 @@ pub const SessionListPage = struct {
                 work: struct { state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions },
                 peers: struct { from_person_at: ?JsonString(20) },
             };
-            const wire = try std.json.innerParse(Wire, allocator, source, options);
+            const wire = try std.json.innerParse(RowWire, allocator, source, options);
             return .{ .value = decode(wire) catch return error.InvalidCharacter };
         }
 
@@ -1581,23 +1590,23 @@ pub const SessionListPage = struct {
     since: protocol.SinceToken = .{ .instance = @splat(0), .generation = 0 },
     next: ?SessionListCursor = null,
 
+    const Rows = JsonArray(JsonRow, protocol.session_list_page_size);
+    const Wire = struct {
+        version: JsonString(8),
+        type: JsonString(32),
+        sessions: Rows,
+        delta: JsonEnum(protocol.ListDelta),
+        since: JsonString(protocol.SinceToken.max_bytes),
+        next: ?struct {
+            after: ?JsonString(20) = null,
+            ceiling: ?JsonString(20) = null,
+            through: ?JsonString(20) = null,
+            after_reference: ?JsonString(protocol.max_session_bytes) = null,
+        },
+    };
     pub fn read(io: std.Io, file: std.Io.File, bytes: u64, workspace: ?[]const u8, cursor: SessionListCursor) !SessionListPage {
         if (bytes == 0 or bytes > protocol.session_list_reply.max_bytes) return error.InvalidSessionPage;
         cursor.validate() catch return error.InvalidSessionPage;
-        const Rows = JsonArray(JsonRow, protocol.session_list_page_size);
-        const Wire = struct {
-            version: JsonString(8),
-            type: JsonString(32),
-            sessions: Rows,
-            delta: JsonEnum(protocol.ListDelta),
-            since: JsonString(protocol.SinceToken.max_bytes),
-            next: ?struct {
-                after: ?JsonString(20) = null,
-                ceiling: ?JsonString(20) = null,
-                through: ?JsonString(20) = null,
-                after_reference: ?JsonString(protocol.max_session_bytes) = null,
-            },
-        };
         var input_buffer: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
         var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
@@ -1607,6 +1616,10 @@ pub const SessionListPage = struct {
         defer reader.deinit();
         const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &reader, .{ .ignore_unknown_fields = true }) catch return error.InvalidSessionPage;
         if (body.remaining != .nothing) return error.InvalidSessionPage;
+        return judge(wire, workspace, cursor);
+    }
+    /// The page the Host answered for `cursor`, or InvalidSessionPage when it breaks the list's paging rules.
+    fn judge(wire: Wire, workspace: ?[]const u8, cursor: SessionListCursor) error{InvalidSessionPage}!SessionListPage {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_list")) return error.InvalidSessionPage;
         var result: SessionListPage = .{
             .count = wire.sessions.count,
@@ -1691,21 +1704,21 @@ pub const ArchivedWindowPage = struct {
     more_above: bool = false,
     more_below: bool = false,
 
+    const Wire = struct {
+        version: JsonString(8),
+        type: JsonString(32),
+        sessions: Rows,
+        delta: JsonEnum(protocol.ListDelta),
+        since: JsonString(protocol.SinceToken.max_bytes),
+        next: ?struct {
+            first: ?JsonString(20) = null,
+            last: ?JsonString(20) = null,
+            more_above: bool,
+            more_below: bool,
+        },
+    };
     pub fn read(io: std.Io, file: std.Io.File, bytes: u64, window: session_list.ArchivedWindow) !ArchivedWindowPage {
         if (bytes == 0 or bytes > protocol.session_list_reply.max_bytes) return error.InvalidSessionPage;
-        const Wire = struct {
-            version: JsonString(8),
-            type: JsonString(32),
-            sessions: Rows,
-            delta: JsonEnum(protocol.ListDelta),
-            since: JsonString(protocol.SinceToken.max_bytes),
-            next: ?struct {
-                first: ?JsonString(20) = null,
-                last: ?JsonString(20) = null,
-                more_above: bool,
-                more_below: bool,
-            },
-        };
         var input_buffer: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
         var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
@@ -1715,6 +1728,10 @@ pub const ArchivedWindowPage = struct {
         defer reader.deinit();
         const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &reader, .{ .ignore_unknown_fields = true }) catch return error.InvalidSessionPage;
         if (body.remaining != .nothing) return error.InvalidSessionPage;
+        return judge(wire, window);
+    }
+    /// The archived rows the Host answered for `window`, or InvalidSessionPage when they leave its order or bounds.
+    fn judge(wire: Wire, window: session_list.ArchivedWindow) !ArchivedWindowPage {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_list")) return error.InvalidSessionPage;
         if (wire.delta.value != .window) return error.InvalidSessionPage;
         const next = wire.next orelse return error.InvalidSessionPage;
@@ -5633,18 +5650,18 @@ pub const SessionSearchReply = union(enum) {
     page: @import("session_search.zig").Page,
     failure: ReadFailure,
 
+    const search = @import("session_search.zig");
+    const Highlight = struct { offset: JsonString(20), length: JsonString(20) };
+    const Witness = struct { field: JsonEnum(search.Field), part: ?JsonString(20), byte_offset: JsonString(20), snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1) };
+    const Hit = struct { session: JsonString(protocol.session_id_bytes), position: JsonString(20), ordinal: JsonString(20), kind: JsonEnum(search.Kind), session_label: ?JsonString(protocol.max_label_bytes), archived: bool, snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1), witnesses: JsonArray(Witness, search.max_terms) };
+    const Wire = struct { version: JsonString(8), type: JsonString(32), status: JsonEnum(@FieldType(search.Page, "status")), hits: JsonArray(Hit, search.max_hits), next: ?JsonString(search.max_cursor_bytes), catching_up: bool };
     pub fn decode(io: std.Io, file: std.Io.File, reply: ReportReply) !SessionSearchReply {
-        const search = @import("session_search.zig");
         const wire_reply = @import("session_search_reply.zig");
         const bytes = switch (reply) {
             .command => |command| return .{ .failure = try decodeReadFailure(command, false) },
             .report => |report| report.bytes,
         };
         if (bytes == 0 or bytes > wire_reply.max_bytes) return error.InvalidSessionSearch;
-        const Highlight = struct { offset: JsonString(20), length: JsonString(20) };
-        const Witness = struct { field: JsonEnum(search.Field), part: ?JsonString(20), byte_offset: JsonString(20), snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1) };
-        const Hit = struct { session: JsonString(protocol.session_id_bytes), position: JsonString(20), ordinal: JsonString(20), kind: JsonEnum(search.Kind), session_label: ?JsonString(protocol.max_label_bytes), archived: bool, snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1), witnesses: JsonArray(Witness, search.max_terms) };
-        const Wire = struct { version: JsonString(8), type: JsonString(32), status: JsonEnum(@FieldType(search.Page, "status")), hits: JsonArray(Hit, search.max_hits), next: ?JsonString(search.max_cursor_bytes), catching_up: bool };
         var input_buffer: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
         var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
@@ -5653,7 +5670,12 @@ pub const SessionSearchReply = union(enum) {
         var reader = std.json.Reader.init(fixed.allocator(), &body.interface);
         defer reader.deinit();
         const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &reader, .{}) catch return error.InvalidSessionSearch;
-        if (body.remaining != .nothing or !wire.version.eql(protocol.wire_version) or !wire.type.eql("session_search")) return error.InvalidSessionSearch;
+        if (body.remaining != .nothing) return error.InvalidSessionSearch;
+        return .{ .page = try judge(wire) };
+    }
+    /// The hits the Host answered, or InvalidSessionSearch when a highlight or witness does not fit its snippet.
+    fn judge(wire: Wire) !search.Page {
+        if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_search")) return error.InvalidSessionSearch;
         var page: search.Page = undefined;
         page.reset(wire.status.value);
         page.catching_up = wire.catching_up;
@@ -5685,7 +5707,7 @@ pub const SessionSearchReply = union(enum) {
             if (!hit.snippet.eql(first.snippet.slice()) or try decimalId(hit.highlights.values[0].offset, true) != first.highlights[0].offset or try decimalId(hit.highlights.values[0].length, false) != first.highlights[0].length) return error.InvalidSessionSearch;
         }
         page.count = @intCast(wire.hits.count);
-        return .{ .page = page };
+        return page;
     }
 };
 

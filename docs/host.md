@@ -250,6 +250,8 @@ A `base_url` is an absolute `https://` URL with no query, user name or fragment.
 }]}
 ```
 
+`openapi.json` describes this entry as the `Connection` schema, including every `dialect` this Rui version knows, so the TypeScript client's `HostSettings` type checks a program's connections as it is written. The Host still checks what a schema cannot, such as URLs, a dialect's family and an audience matching `base_url`.
+
 A document with no `connections` list adds no connection: OpenAI is served, or not, by the `providers` selection above.
 
 `rui auth login openai` saves its key as the connection named `openai` in the document's `connections` list, with the key in a private file beside the document. It leaves the other connections as they are. A connection named `openai` takes the place of the built-in `openai` provider, with its own endpoint, format and tools.
