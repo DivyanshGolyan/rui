@@ -998,16 +998,20 @@ const Walk = struct {
     /// The last walk failed or was refused after the Host stopped being trusted, so what the rows show may be out of date.
     stale: bool = false,
     token: ?Token = null,
-    /// Rows of the walk under way, staged until its answer commits them; at most `max_rows` active ones.
+    /// Rows of the walk under way, staged until its answer commits them: at most `max_rows`
+    /// active ones, and of the rest only those the overview holds.
     pending: Vec(Row) = .{},
     /// Active chats the walk passed over or let go past the cap, by the side they left from.
     seen_above: u32 = 0,
     seen_below: u32 = 0,
+    /// Archive keys of chats the walk saw archived that the overview does not hold.
+    archived: ArchivedKeys = .{},
 
     fn clear(self: *Walk) void {
         self.pending.items.len = 0;
         self.seen_above = 0;
         self.seen_below = 0;
+        self.archived = .{};
     }
 
     /// Stages a listed row, keeping the walk within `max_rows` active chats of the band: on a full
@@ -2034,10 +2038,11 @@ pub const State = struct {
             const later = status == entry.status and if (entry.listed) |was| now.after(was) else false;
             self.want(entry, status, later);
             entry.listed = now;
+            entry.listed_ms = self.now_ms;
             return;
         }
         const now: attention.Reading = .of(work, null);
-        try self.arrivals.append(self.gpa, .{ .key = referenceKey(ref), .listed = now, .status = attention.Status.next(null, null, now, opening) });
+        try self.arrivals.append(self.gpa, .{ .key = referenceKey(ref), .listed_ms = self.now_ms, .listed = now, .status = attention.Status.next(null, null, now, opening) });
     }
 
     fn settleArrivals(self: *State) error{OutOfMemory}!void {
@@ -2049,6 +2054,7 @@ pub const State = struct {
                 return a.key < b.key;
             }
         }.less);
+        self.forgetSeen(arrivals.len);
         const old = self.seen.items.len;
         try self.seen.ensure(self.gpa, old + arrivals.len);
         for (arrivals) |arrival| self.unsettled += @intFromBool(!arrival.settled());
@@ -2073,10 +2079,52 @@ pub const State = struct {
     fn record(self: *State, ref: Reference) error{OutOfMemory}!*Seen {
         if (self.entryOf(ref)) |entry| return entry;
         const key = referenceKey(ref);
+        self.forgetSeen(1);
         const at = self.seenAt(key);
         try self.seen.ensure(self.gpa, self.seen.items.len + 1);
         self.seen.insertAssumeCapacity(at, .{ .key = key });
         return &self.seen.items[at];
+    }
+
+    /// Makes room for `room` more chats within `max_seen` by forgetting chats the overview no
+    /// longer holds, the longest unlisted first; a forgotten chat comes back as a new one. A chat
+    /// whose status the terminal has not yet cleared stays until it has, so the list can stay
+    /// over by those for a while.
+    fn forgetSeen(self: *State, room: usize) void {
+        const over = (self.seen.items.len + room) -| max_seen;
+        if (over == 0) return;
+        // The latest listing time that still forgets no more than `over`: everything listed before
+        // it leaves, and those listed at it leave in key order until `over` have.
+        var low: u64 = 0;
+        var high: u64 = std.math.maxInt(u64);
+        while (low < high) {
+            const middle = low + (high - low) / 2 + 1;
+            if (self.forgettable(middle) <= over) low = middle else high = middle - 1;
+        }
+        var at_cutoff = over - self.forgettable(low);
+        var kept: usize = 0;
+        for (self.seen.items) |entry| {
+            const leaves = self.canForget(&entry) and (entry.listed_ms < low or (entry.listed_ms == low and at_cutoff != 0));
+            if (leaves) {
+                if (entry.listed_ms == low) at_cutoff -= 1;
+                continue;
+            }
+            self.seen.items[kept] = entry;
+            kept += 1;
+        }
+        self.seen.items.len = kept;
+    }
+
+    /// How many entries the overview could forget that were last listed before `before`.
+    fn forgettable(self: *const State, before: u64) usize {
+        var count: usize = 0;
+        for (self.seen.items) |*entry| count += @intFromBool(entry.listed_ms < before and self.canForget(entry));
+        return count;
+    }
+
+    /// Nothing of the chat is on the terminal and the overview no longer holds it.
+    fn canForget(self: *const State, entry: *const Seen) bool {
+        return entry.status == null and entry.delivered == .none and lookupKey(self.by_reference.items, entry.key) == null;
     }
 
     fn entryOf(self: *State, ref: Reference) ?*Seen {
@@ -2191,6 +2239,8 @@ const Keyed = struct { key: u64, index: u32 };
 
 const Seen = struct {
     key: u64,
+    /// When a listing last named the chat, so the longest unlisted is forgotten first.
+    listed_ms: u64 = 0,
     acknowledged: ?attention.Attention = null,
     listed: ?attention.Reading = null,
     status: ?attention.Status = null,
@@ -2284,7 +2334,10 @@ fn referenceKey(ref: Reference) u64 {
 }
 
 fn lookup(keyed: []const Keyed, ref: Reference) ?u32 {
-    const key = referenceKey(ref);
+    return lookupKey(keyed, referenceKey(ref));
+}
+
+fn lookupKey(keyed: []const Keyed, key: u64) ?u32 {
     var low: usize = 0;
     var high = keyed.len;
     while (low < high) {
@@ -2804,7 +2857,14 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
             rejectPage(state, page, effects);
             return;
         }
-        state.walk.stage(try pendingRow(state, listed), windowOf(state));
+        const row = try pendingRow(state, listed);
+        // A chat no longer in the active list matters only if the overview holds it; an archived
+        // one it does not hold may still move the archived window.
+        if (!row.active() and state.find(row.reference) == null) {
+            if (row.hasMembership()) if (row.archive_seq) |key| state.walk.archived.add(key);
+            continue;
+        }
+        state.walk.stage(row, windowOf(state));
     }
     const answer = page.answer orelse return;
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
@@ -2869,6 +2929,7 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
         if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
     };
+    if (answer.delta != .not_modified) refreshArchived(state, state.walk.archived);
     if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership()) {
             if (lookup(state.by_reference.items, incoming.reference)) |at| {
@@ -2953,12 +3014,35 @@ fn archivedBounds(state: *const State) struct { first: ?u64, last: ?u64 } {
     return .{ .first = first, .last = last };
 }
 
-fn coversArchived(state: *const State, key: u64) bool {
+/// The archive keys the held archived window answers for: those between its ends, those above
+/// it when it reaches the head, and those below it when nothing more is below.
+fn archivedCover(state: *const State) ?[2]u64 {
     const bounds = archivedBounds(state);
-    const first = bounds.first orelse return state.archived.at_head;
-    if (key > first) return state.archived.at_head;
-    if (key < bounds.last.?) return !state.archived.more_below;
-    return true;
+    const first = bounds.first orelse return if (state.archived.at_head) .{ 0, std.math.maxInt(u64) } else null;
+    return .{ if (state.archived.more_below) bounds.last.? else 0, if (state.archived.at_head) std.math.maxInt(u64) else first };
+}
+
+/// A summary of archive keys: how many, and the highest and lowest.
+const ArchivedKeys = struct {
+    count: u32 = 0,
+    high: u64 = 0,
+    low: u64 = std.math.maxInt(u64),
+
+    fn add(self: *ArchivedKeys, key: u64) void {
+        self.count +|= 1;
+        self.high = @max(self.high, key);
+        self.low = @min(self.low, key);
+    }
+};
+
+/// Asks the archived window again when chats the overview does not hold were archived where it
+/// answers for: from the one key when only one was, else from the head, which may read once more
+/// than needed but never misses one.
+fn refreshArchived(state: *State, keys: ArchivedKeys) void {
+    if (keys.count == 0) return;
+    const cover = archivedCover(state) orelse return;
+    if (keys.high < cover[0] or keys.low > cover[1]) return;
+    scheduleRefresh(state, keys);
 }
 
 fn selectedAt(state: *const State) usize {
@@ -2983,12 +3067,14 @@ fn applyArchived(state: *State, row: *Row, incoming: *const Row) error{OutOfMemo
 fn routeArchived(state: *State, incoming: *const Row) error{OutOfMemory}!void {
     if (lookup(state.by_reference.items, incoming.reference)) |index| state.rows.items[index].listed = false;
     const key = incoming.archive_seq orelse return;
-    if (coversArchived(state, key)) scheduleRefresh(state, key);
+    var keys: ArchivedKeys = .{};
+    keys.add(key);
+    refreshArchived(state, keys);
 }
 
-fn scheduleRefresh(state: *State, key: u64) void {
+fn scheduleRefresh(state: *State, keys: ArchivedKeys) void {
     const bounds = archivedBounds(state);
-    const from: session_list.ArchivedCursor = if (state.archived.refresh != null or bounds.first == null or key > bounds.first.?) .head else .{ .below = key +| 1 };
+    const from: session_list.ArchivedCursor = if (state.archived.refresh != null or keys.count > 1 or bounds.first == null or keys.high > bounds.first.?) .head else .{ .below = keys.high +| 1 };
     state.archived.refresh = from;
 }
 
@@ -3192,6 +3278,9 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
 
 /// The overview holds at most this many active chats; the Host keeps the rest (#2442).
 pub const max_rows = 1024;
+/// How many chats the overview remembers what it showed of (their status, what the person saw),
+/// held or not.
+const max_seen = 4 * max_rows;
 
 /// The order `arrange` gives top-level chats, as data: a greater rank shows earlier. Pins first,
 /// then the latest change in the chat's tree, then the reference (arrange's tie-break). A child
@@ -3718,8 +3807,22 @@ fn foldSelected(state: *State, folded: bool) error{OutOfMemory}!void {
         return;
     }
     if (!folded) return;
+    if (state.folded.items.len == max_rows and !forgetFold(state)) return;
     try state.folded.append(state.gpa, reference);
     try arrange(state);
+}
+
+/// Makes room for one more fold by forgetting the oldest fold of a chat the overview no longer
+/// holds. Returns false when every fold is of a chat it holds: a fold the person can see is
+/// never dropped, so the new fold is refused instead.
+fn forgetFold(state: *State) bool {
+    const folds = state.folded.items;
+    for (folds, 0..) |reference, at| if (lookup(state.by_reference.items, reference) == null) {
+        std.mem.copyForwards(Reference, folds[at .. folds.len - 1], folds[at + 1 ..]);
+        state.folded.items.len -= 1;
+        return true;
+    };
+    return false;
 }
 
 fn counts(state: *const State) Counts {
@@ -5603,6 +5706,34 @@ test "SUI-101 creator tree folding and expansion" {
     try creatorFoldCase();
     try creatorClickCase();
     try creatorHiddenOpenCase();
+}
+
+test "the person folds at most as many chats as the overview holds, forgetting the oldest fold of a chat it no longer holds" {
+    const root = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Root", .subtree_state_change_at = test_now_s - 1, .descendant_count = 1 });
+    const leaf = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = "a1b2c3".* });
+    var state = try opened(&.{ root, leaf });
+    defer state.deinit();
+    try state.folded.append(state.gpa, leaf.reference);
+    var gone: Reference = undefined;
+    for (1..max_rows) |i| {
+        _ = std.fmt.bufPrint(&gone, "g{d:0>5}", .{i}) catch unreachable;
+        try state.folded.append(state.gpa, gone);
+    }
+    state.cursor.selected = .{ .session = root.reference };
+    try foldSelected(&state, true);
+    try std.testing.expectEqual(@as(usize, max_rows), state.folded.items.len);
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[0], &leaf.reference));
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[1], "g00002"));
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[max_rows - 1], &root.reference));
+
+    // Every fold now of a held chat: a new fold is refused, none is dropped.
+    var held = try opened(&.{ root, leaf });
+    defer held.deinit();
+    for (0..max_rows) |_| try held.folded.append(held.gpa, leaf.reference);
+    held.cursor.selected = .{ .session = root.reference };
+    try foldSelected(&held, true);
+    try std.testing.expectEqual(@as(usize, max_rows), held.folded.items.len);
+    for (held.folded.items) |reference| try std.testing.expect(std.mem.eql(u8, &reference, &leaf.reference));
 }
 
 test "SUI-102 creator tree order hold and release" {
@@ -8802,6 +8933,39 @@ test "an archived delta refreshes the window from the Host and is never synthesi
     try serveWindow(&state, &newer, walked);
     try std.testing.expect(state.find(archived.reference) != null);
     try expectWindowMatchesHost(&state, &newer);
+}
+
+test "a walk stages no archived chat the overview does not hold, and several archived refresh the window from the head" {
+    var host: [4]Listed = undefined;
+    var refs: [4][6]u8 = undefined;
+    for (&refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "e{d:0>5}", .{at}) catch unreachable;
+    for (0..host.len) |index| {
+        const key: u64 = 40 - 10 * index;
+        host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
+    }
+    var state = try opened(&.{});
+    defer state.deinit();
+    state.size = .{ .width = 80, .height = 2 };
+    var effects: Effects = .{};
+    try changeArchiveView(&state, .archived, &effects);
+    try serveWindow(&state, &host, effects);
+
+    const outside = session("yyyyyy", .{ .stopped = .{ .since = test_now_s - 5, .cause = .stop } }, .{ .label = "below the window", .archive_state = .archived, .archive_seq = 5 });
+    const inside = session("zzzzzz", .{ .stopped = .{ .since = test_now_s - 25, .cause = .stop } }, .{ .label = "inside the window", .archive_state = .archived, .archive_seq = 25 });
+    _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{ outside, inside }, .answer = null } } });
+    try std.testing.expectEqual(@as(usize, 0), state.walk.pending.items.len);
+    const walked = try respond(&state, .changed, testToken(2), &.{});
+    try std.testing.expect(state.find(outside.reference) == null and state.find(inside.reference) == null);
+    var reads: usize = 0;
+    for (walked.slice()) |effect| switch (effect) {
+        .read_archived => |read| {
+            reads += 1;
+            try std.testing.expect(read.from == .head);
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), reads);
 }
 
 fn activeRosterFullFallback() !void {
@@ -12757,6 +12921,59 @@ test "the overview holds the newest 1,024 chats and never drops one that needs t
 
     _ = try refresh(&state, .full, testToken(3), rows[0..3]);
     try std.testing.expect(!state.older);
+}
+
+test "the overview remembers at most 4,096 chats it no longer holds, forgetting the longest unlisted first" {
+    const batch = max_rows;
+    const batches = max_seen / batch + 2;
+    const rows = try std.testing.allocator.alloc(Listed, batch);
+    defer std.testing.allocator.free(rows);
+    var refs: [batches][batch][6]u8 = undefined;
+    for (&refs, 0..) |*set, b| for (set, 0..) |*ref, i| {
+        _ = std.fmt.bufPrint(ref, "{c}{d:0>5}", .{ @as(u8, 'm') + @as(u8, @intCast(b)), i }) catch unreachable;
+    };
+    var state = try opened(&.{});
+    defer state.deinit();
+    for (0..batches) |b| {
+        for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .idle = ago(10 + i) }, .{});
+        state.now_ms += 1000;
+        _ = try refresh(&state, .full, testToken(@intCast(2 + b)), rows);
+        try std.testing.expect(state.seen.items.len <= max_seen);
+    }
+    try std.testing.expectEqual(@as(usize, max_seen), state.seen.items.len);
+    // The chats held now and the batches listed most recently are remembered; the first are not.
+    try std.testing.expect(state.entryOf(refs[batches - 1][0]) != null);
+    try std.testing.expect(state.entryOf(refs[2][batch - 1]) != null);
+    try std.testing.expect(state.entryOf(refs[0][0]) == null and state.entryOf(refs[1][batch - 1]) == null);
+}
+
+test "a chat whose status is still on the terminal is remembered until the terminal clears it" {
+    const batch = max_rows;
+    const batches = max_seen / batch + 2;
+    const rows = try std.testing.allocator.alloc(Listed, batch);
+    defer std.testing.allocator.free(rows);
+    var refs: [batches][batch][6]u8 = undefined;
+    for (&refs, 0..) |*set, b| for (set, 0..) |*ref, i| {
+        _ = std.fmt.bufPrint(ref, "{c}{d:0>5}", .{ @as(u8, 'm') + @as(u8, @intCast(b)), i }) catch unreachable;
+    };
+    var state = try opened(&.{});
+    defer state.deinit();
+    // The terminal shows each status but never takes a clear.
+    for (0..batches) |b| {
+        for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .finished = ago(10 + i) }, .{});
+        state.now_ms += 1000;
+        _ = try refresh(&state, .full, testToken(@intCast(2 + b)), rows);
+        var owed = state.unsettledStatuses();
+        while (owed.next()) |record| if (record.status != null) state.statusTaken(record.taken());
+    }
+    // Chats whose statuses are still shown stay, so the list is over until the terminal clears them.
+    const shown = state.entryOf(refs[1][0]).?;
+    try std.testing.expect(shown.status == null and shown.delivered != .none);
+    try std.testing.expect(state.seen.items.len > max_seen);
+    var owed = state.unsettledStatuses();
+    while (owed.next()) |record| state.statusTaken(record.taken());
+    state.forgetSeen(0);
+    try std.testing.expectEqual(@as(usize, max_seen), state.seen.items.len);
 }
 
 test "past the cap even chats at work leave, oldest first, but never the open one" {
