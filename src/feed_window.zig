@@ -2811,7 +2811,7 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     const Spot = Window.Spot;
     const SpotStep = struct { from: ?Spot, step: Window.ItemStep, to: ?Spot };
     const both = [_]MessageTarget{ .{ .offset = input_at, .target = part(.input) }, .{ .offset = output_at, .target = part(.output) } };
-    _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, &both);
+    _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, &both, 1);
     for ([_]SpotStep{
         .{ .from = null, .step = .newest, .to = .{ .key = at(50) } },
         .{ .from = .{ .key = at(40) }, .step = .next, .to = .{ .key = at(50) } },
@@ -2824,7 +2824,7 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
     try testing.expectEqual(window.entries[window.indexOf(at(50)).?].offset + output_at, window.partLine(at(50), .output).?.offset);
     // Only the output is long: the keys skip the input, and come back up from the next item onto the output.
-    _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, both[1..]);
+    _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, both[1..], 1);
     try window.append(&.{.{ .key = at(60), .text = .{ .bytes = "after\n" }, .at = 190 }});
     for ([_]SpotStep{
         .{ .from = .{ .key = at(50) }, .step = .next, .to = .{ .key = at(50), .part = .output } },
