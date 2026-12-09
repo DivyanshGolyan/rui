@@ -127,8 +127,34 @@ test "try, unreachable and passing an error on decide nothing; a switch counts o
         // The same nine ifs, then two handled failures: past the limit.
         "pub fn handles(io: std.Io, n: u8) !u8 {\n" ++ ten["    if (n == 1) return 1;\n".len..] ++
         "\n    const a = (try get(io)) orelse 0;\n" ++
-        "    const b = get(io) catch null;\n" ++
+        "    const b = get(io) catch |err| if (err == error.Overflow) 1 else 2;\n" ++
         "    _ = .{ a, b };\n    return 0;\n}\n");
+}
+
+test "a catch that only names the failure as a fact decides nothing; one that does more still counts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectKeys(arena.allocator(), &.{ "shell.calls", "shell.captures" }, "const std = @import(\"std\");\n" ++
+        "pub fn go() void {}\n" ++
+        "const Read = enum { ok, unreadable };\n" ++
+        "fn get(io: std.Io) !u8 {\n    _ = io;\n    return 1;\n}\n" ++
+        "fn fallback() u8 {\n    return 0;\n}\n" ++
+        // Ten ifs, then failures named as facts by literals: stays at the limit.
+        "pub fn names(io: std.Io, n: u8) !u8 {\n" ++ ten ++
+        "\n    const a: ?u8 = get(io) catch null;\n" ++
+        "    const b = get(io) catch 0;\n" ++
+        "    const c = get(io) catch 'x';\n" ++
+        "    const d = get(io) catch false;\n" ++
+        "    const e: Read = get(io) catch .unreadable;\n" ++
+        "    const f = get(io) catch \"none\";\n" ++
+        "    _ = .{ a, b, c, d, e, f };\n    return 0;\n}\n" ++
+        // A handler that calls or uses the error decides: past the limit.
+        "pub fn calls(io: std.Io, n: u8) !u8 {\n" ++ ten ++
+        "\n    const a = get(io) catch fallback();\n" ++
+        "    _ = a;\n    return 0;\n}\n" ++
+        "pub fn captures(io: std.Io, n: u8) !u8 {\n" ++ ten ++
+        "\n    const a = get(io) catch |err| @intFromError(err);\n" ++
+        "    _ = a;\n    return 0;\n}\n");
 }
 
 test "a function only test code runs is not flagged" {

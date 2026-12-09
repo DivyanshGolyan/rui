@@ -7,7 +7,10 @@
 //! function, or when it calls or names a first-party function that does. Its decisions are its `if`s,
 //! `while`s, `switch`es, `orelse`s, `catch`es, `and`s and `or`s. A `switch` counts once, since it
 //! carries out a decision its operand already holds. `try`, `catch unreachable`, `orelse
-//! unreachable` and a `catch |e| return e` that passes the error on unchanged decide nothing.
+//! unreachable` and a `catch |e| return e` that passes the error on unchanged decide nothing. Nor
+//! does a `catch` whose handler is only a literal, such as `read() catch .unreadable`: it names the
+//! failure as a fact for a core to judge, which is the shell's job, since an error cannot reach a
+//! core as a value any other way.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -257,7 +260,7 @@ pub fn decisions(ast: *const Ast, nodes: []const Ast.Node.Index) usize {
         count += switch (ast.nodeTag(node)) {
             .if_simple, .@"if", .while_simple, .while_cont, .@"while", .@"switch", .switch_comma, .bool_and, .bool_or => 1,
             .@"orelse" => @intFromBool(!isUnreachable(ast, ast.nodeData(node).node_and_node[1])),
-            .@"catch" => @intFromBool(!passesOn(ast, node)),
+            .@"catch" => @intFromBool(!passesOn(ast, node) and !namesFact(ast, ast.nodeData(node).node_and_node[1])),
             else => 0,
         };
     }
@@ -266,6 +269,17 @@ pub fn decisions(ast: *const Ast, nodes: []const Ast.Node.Index) usize {
 
 fn isUnreachable(ast: *const Ast, node: Ast.Node.Index) bool {
     return ast.nodeTag(node) == .unreachable_literal;
+}
+
+/// A literal handler, such as `catch .unreadable` or `catch null`: the failure becomes a fact.
+fn namesFact(ast: *const Ast, handler: Ast.Node.Index) bool {
+    return switch (ast.nodeTag(handler)) {
+        .enum_literal, .number_literal, .string_literal, .char_literal => true,
+        .identifier => for ([_][]const u8{ "null", "true", "false" }) |name| {
+            if (std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(handler)), name)) break true;
+        } else false,
+        else => false,
+    };
 }
 
 /// `catch unreachable`, or `catch |e| return e`: the error is not handled here.
