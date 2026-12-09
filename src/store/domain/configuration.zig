@@ -576,8 +576,8 @@ const creation_facts = rsql.Read(.{
 
 const insert_session = rsql.Write(.{
     .sql = "INSERT INTO session(session_ref,workspace,model,instructions_content_id,tool_set_id,permission_mode,output_schema_content_id,revision,next_position," ++
-        "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_at,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,1,?8,?9,?10,?11,?12,?13,@now,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20)",
+        "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20)",
     .Args = struct {
         session: rsql.SessionHead,
         workspace: []const u8,

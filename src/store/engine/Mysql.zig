@@ -800,17 +800,17 @@ pub fn openSink(self: *Mysql, id: u64, length: u64, host: content.Host) Failure!
     return content.openSink(&self.state.sink, id, length, host);
 }
 
-pub fn chunkFits(self: *Mysql, id: u64, index: u64, n: usize) bool {
+pub fn chunkFits(self: *Mysql, id: u64, index: u64, n: usize, now: i64) bool {
     const controls = 384;
     if (self.state.long_query) return false;
-    return content.chunkStatementBytes(id, index, n) + controls <= self.state.connection.batchRoom();
+    return content.chunkStatementBytes(id, index, n, now) + controls <= self.state.connection.batchRoom();
 }
 
-pub fn beginChunk(self: *Mysql, id: u64, index: u64) Failure!*std.Io.Writer {
+pub fn beginChunk(self: *Mysql, id: u64, index: u64, now: i64) Failure!*std.Io.Writer {
     try self.check();
     try self.appendControls();
     const w = self.state.connection.batch();
-    w.print(content.insert_prefix, .{ id, index }) catch return error.BindFailed;
+    w.print(content.insert_prefix, .{ id, index, now, now }) catch return error.BindFailed;
     return w;
 }
 
