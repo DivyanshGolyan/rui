@@ -117,10 +117,17 @@ class NewLintTest(unittest.TestCase):
 
 
 class RewrittenRuleTest(unittest.TestCase):
-    def test_reported_reads_the_lints_a_source_file_reports(self):
-        source = 'return .{ .lint = .@"shell-decision", .key = k };\nconst d = .{ .lint = .tangle };\n'
-        self.assertEqual(allowance.reported(source), {"shell-decision", "tangle"})
-        self.assertEqual(allowance.reported("const x = 1;\n"), set())
+    def test_every_lint_has_one_rule_file_that_exists(self):
+        owners = [lint for owned in allowance.RULE_FILES.values() for lint in owned]
+        self.assertEqual(sorted(owners), sorted(set(owners)))
+        lints = allowance.lint_names((allowance.ROOT / allowance.DIAGNOSTIC).read_text())
+        self.assertEqual(set(owners), lints)
+        for name in allowance.RULE_FILES:
+            self.assertTrue((allowance.ROOT / allowance.RULES / name).is_file(), name)
+
+    def test_code_ignores_comment_lines_and_spacing(self):
+        self.assertEqual(allowance.code("// a\nconst x =  1;\n\n"), allowance.code("const x = 1;\n// b\n"))
+        self.assertNotEqual(allowance.code("const x = 1;\n"), allowance.code("const x = 2;\n"))
 
     def test_a_lint_whose_rule_changed_may_grow_and_others_may_not(self):
         known = allowance.lint_names(DIAGNOSTIC)
@@ -177,18 +184,21 @@ class CheckTest(unittest.TestCase):
     def test_check_lets_a_change_to_a_lint_rule_grow_that_lint_only(self):
         rules = self.root / allowance.RULES
         rules.mkdir(parents=True, exist_ok=True)
-        (rules / "FieldLeak.zig").write_text('const d = .{ .lint = .@"field-leak" };\n')
-        (rules / "FieldLeakTest.zig").write_text('const d = .{ .lint = .tangle };\n')
+        (rules / "FieldLeak.zig").write_text("const rule = 1;\n")
+        (rules / "Allow.zig").write_text('const d = .{ .lint = .tangle };\n')
         run_git(self.root, "add", "-A")
         self.commit("field-leak T.x\ntangle a,b\n")
         self.base()
-        (rules / "FieldLeakTest.zig").write_text('const d = .{ .lint = .tangle };\n// more\n')
+        grown = "field-leak T.x\nfield-leak T.y\ntangle a,b\n"
+        # Plumbing that names a lint, and a comment in the rule file, rewrite no rule.
+        (rules / "Allow.zig").write_text('const d = .{ .lint = .tangle };\nconst e = 2;\n')
+        (rules / "FieldLeak.zig").write_text("// stricter now\nconst rule = 1;\n")
         run_git(self.root, "add", "-A")
-        self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b\n")
+        self.commit(grown)
         self.assertEqual(len(allowance.check(self.root)[2]), 1)
-        (rules / "FieldLeak.zig").write_text('const d = .{ .lint = .@"field-leak" };\n// stricter\n')
+        (rules / "FieldLeak.zig").write_text("const rule = 2;\n")
         run_git(self.root, "add", "-A")
-        self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b\n")
+        self.commit(grown)
         self.assertEqual(allowance.check(self.root)[2], [])
         self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b,c\n")
         self.assertEqual(len(allowance.check(self.root)[2]), 1)

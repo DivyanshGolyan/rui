@@ -10,6 +10,16 @@ ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = "tests/ci/deep_modules.allow"
 DIAGNOSTIC = "tests/ci/deep_modules/Diagnostic.zig"
 RULES = "tests/ci/deep_modules"
+# The file that holds each lint's rule. A file holding two rules rewrites both when it changes.
+RULE_FILES = {
+    "ModuleCycle.zig": ("module-cycle",),
+    "Tangle.zig": ("tangle",),
+    "FieldLeak.zig": ("field-leak",),
+    "Setters.zig": ("hand-set-flag", "scattered-transition"),
+    "Shallow.zig": ("shallow-module",),
+    "Shell.zig": ("shell-state", "core-read"),
+    "ShellDecision.zig": ("shell-decision",),
+}
 CIRCLES = ("tangle", "module-cycle")
 
 
@@ -42,11 +52,6 @@ def lint_names(source):
     if match is None:
         return None
     return {quoted or bare for quoted, bare in re.findall(r'^\s*(?:@"([^"]+)"|([A-Za-z_]\w*)),\s*$', match.group(1), re.M)}
-
-
-def reported(source):
-    """The lints a deep-modules source file reports, read from its `.lint = .name` lines."""
-    return {quoted or bare for quoted, bare in re.findall(r'\.lint = \.(?:@"([^"]+)"|([A-Za-z_]\w*))', source)}
 
 
 def growth(trusted, current, known=None, rewritten=frozenset()):
@@ -86,15 +91,20 @@ def known_lints(root, base):
     return lint_names(git(root, "show", f"{base}:{DIAGNOSTIC}"))
 
 
+def code(source):
+    """A Zig source without its comment lines and spacing: what a rule does, not how it is described."""
+    return [" ".join(line.split()) for line in source.splitlines() if line.strip() and not line.strip().startswith("//")]
+
+
 def rewritten_rules(root, base):
-    """The lints whose rule this change rewrites: those that a deep-modules source file changed since the
-    merge base reports. Test files rewrite no rule."""
+    """The lints whose rule this change rewrites: those whose rule file's code changed since the merge base."""
     lints = set()
-    for name in git(root, "diff", "--name-only", base, "--", RULES).splitlines():
-        path = root / name
-        if path.suffix != ".zig" or path.stem.endswith("Test") or not path.is_file():
-            continue
-        lints |= reported(path.read_text())
+    for name, owned in RULE_FILES.items():
+        path = f"{RULES}/{name}"
+        before = git(root, "show", f"{base}:{path}") if git(root, "ls-tree", "--name-only", base, "--", path) else ""
+        after = (root / path).read_text() if (root / path).is_file() else ""
+        if code(before) != code(after):
+            lints |= set(owned)
     return lints
 
 

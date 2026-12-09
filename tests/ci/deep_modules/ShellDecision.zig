@@ -64,7 +64,7 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
 }
 
 /// Each I/O function's single-use I/O helpers: a function that does I/O and that exactly one other
-/// production function in its own file calls, which also does I/O, is part of that caller. Splitting a shell into
+/// production function in its own file calls (and so does I/O too) is part of that caller. Splitting a shell into
 /// helpers only it calls moves no decision out of the shell, so the helpers' decisions count as the
 /// caller's, and a helper is not reported on its own.
 const Helpers = struct {
@@ -81,9 +81,10 @@ fn foldedHelpers(arena: Allocator, sources: *const Sources, items: *const Items.
     for (refs) |reference| {
         const holder = @backingInt(reference.holder);
         const callee = @backingInt(reference.item);
-        if (holder == callee or items.get(reference.holder).kind != .function or test_functions[holder]) continue;
-        if (!calls(sources, reference)) continue;
-        if (dispatches(sources, reference)) {
+        if (holder == callee or test_functions[holder]) continue;
+        // A function named as a value (a handler table, a callback) or handed a case by a dispatch is an
+        // operation of its own, whoever else calls it.
+        if (items.get(reference.holder).kind != .function or !calls(sources, reference) or dispatches(sources, reference)) {
             callers[callee] = .many;
             continue;
         }
@@ -102,16 +103,37 @@ fn foldedHelpers(arena: Allocator, sources: *const Sources, items: *const Items.
             .one => |holder| holder,
             .none, .many => continue,
         };
-        if (reasons[@backingInt(only)] == null) continue;
         if (items.get(only).file != items.list[index].file) continue;
         helpers.into[index] = only;
-        try helpers.of[@backingInt(only)].append(arena, @fromBackingInt(@intCast(index)));
+    }
+    breakCycles(helpers.into);
+    for (helpers.into, 0..) |into, index| {
+        const caller = into orelse continue;
+        try helpers.of[@backingInt(caller)].append(arena, @fromBackingInt(@intCast(index)));
     }
     return helpers;
 }
 
+/// Helpers that only call each other, with no caller outside the circle, would all fold away and none
+/// be reported: the circle's lowest function stands on its own and the others fold into it.
+fn breakCycles(into: []?ItemId) void {
+    for (into, 0..) |_, start| {
+        var at: usize = start;
+        var steps: usize = 0;
+        var lowest: usize = start;
+        while (into[at]) |next| : (steps += 1) {
+            if (steps > into.len) break;
+            at = @backingInt(next);
+            lowest = @min(lowest, at);
+            if (at == start) {
+                into[lowest] = null;
+                break;
+            }
+        }
+    }
+}
+
 /// A function's decisions with those of every helper folded into it, listing the helpers in `folded`.
-/// A cycle of single-use helpers counts each member once.
 fn total(arena: Allocator, helpers: *const Helpers, own: []const usize, function: ItemId, folded: *std.ArrayList(ItemId)) Allocator.Error!usize {
     var count = own[@backingInt(function)];
     for (helpers.of[@backingInt(function)].items) |helper| {

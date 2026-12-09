@@ -195,3 +195,30 @@ test "a finding with folded helpers names them" {
     try testing.expectEqualStrings("`split` does I/O and makes 12 decisions; a function that does I/O, with the I/O helpers only it calls, makes at most 10", got[0].message);
     try testing.expectEqualStrings("its count includes the I/O helpers only it calls: `part`", got[0].notes[1]);
 }
+
+test "folding over the rest of the call shapes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "pub fn go() void {}\nconst std = @import(\"std\");\n";
+    // Helpers that only call each other: the first stands and carries both.
+    try expectKeys(arena.allocator(), &.{"shell.ping"}, head ++
+        "fn ping(io: std.Io, n: u8) u8 {\n    _ = pong(io, n);\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "fn pong(io: std.Io, n: u8) u8 {\n    _ = ping(io, n);\n" ++ six ++ "\n    return 0;\n}\n");
+    // A function that calls itself is its own count.
+    try expectKeys(arena.allocator(), &.{"shell.again"}, head ++
+        "pub fn again(io: std.Io, n: u8) u8 {\n    _ = again(io, n);\n" ++ eleven ++ "\n    return 0;\n}\n");
+    // A method's helper method folds into it, through `self.`.
+    try expectKeys(arena.allocator(), &.{"shell.Job.run"}, head ++
+        "pub const Job = struct {\n    io: std.Io,\n" ++
+        "    fn part(self: *Job, n: u8) u8 {\n        _ = self.io;\n" ++ six ++ "\n        return 0;\n    }\n" ++
+        "    pub fn run(self: *Job, n: u8) u8 {\n        _ = self.part(n);\n" ++ six ++ "\n        return 0;\n    }\n};\n");
+    // A function also named as a value stands alone.
+    try expectKeys(arena.allocator(), &.{}, head ++
+        "fn handler(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n" ++
+        "pub const table = [_]*const fn (std.Io, u8) u8{handler};\n" ++
+        "pub fn caller(io: std.Io, n: u8) u8 {\n    _ = handler(io, n);\n" ++ six ++ "\n    return 0;\n}\n");
+    // A prong that does more than hand the case on is no dispatch: its callee folds into the switch.
+    try expectKeys(arena.allocator(), &.{"shell.block"}, head ++
+        "fn step(io: std.Io, n: u8) !void {\n    _ = io;\n" ++ six ++ "\n}\n" ++
+        "pub fn block(io: std.Io, n: u8) !void {\n" ++ six ++ "\n    switch (n) {\n        0 => {\n            try step(io, n);\n        },\n        else => {},\n    }\n}\n");
+}
