@@ -545,6 +545,14 @@ RULES += ((("src/InputCapture.zig", "src/client.zig", "src/mutation_answer.zig",
 LIVE_MYSQL_DIALECT_TARGETS = frozenset({"test", "test-store", "check", "check-full"})
 LIVE_POSTGRES_TARGETS = frozenset({"test-pg", "check", "check-full"})
 
+# The Store's own sources: the statements MySQL plans, the schema it plans them against and the session settings it
+# plans them under. Only a live MySQL run observes what MySQL does with them, so these paths own both the dialect
+# check below and the PR's live MySQL Store leg (`store_live_mysql` in select, which reads them without TEST_CODE
+# and only for a Zig code change, since a comment or a SQLite-only test moves no plan).
+STORE_LIVE_MYSQL_PATHS = ("src/store.zig", "src/store/*", "!src/store/wire/pg*.zig", "!src/store/wire/scram.zig",
+                          "!src/store/wire/tls.zig", "tests/integration/mysql_server.py",
+                          "tests/integration/live_engines.py", "tests/ci/live_engine_step.py")
+
 LIVE_RULES = (
     (("src/host_settings.zig", "src/host_start.zig", "src/server_mcp_settings.zig", "src/mysql_url.zig", "tests/integration/settings*", "tests/integration/mysql_launch_admin.zig", "tests/integration/attached_creation_cases.py"),
      ("test", "settings-integration"), ("settings-integration",),
@@ -559,9 +567,7 @@ LIVE_RULES = (
      ("test-logic", "mysql-wire-integration"), ("test-logic",),
      "MySQL wire client: replayed exchanges and a real MySQL 8.4 server (Docker, Linux only)",
      frozenset({"mysql-wire-integration"})),
-    (("src/store.zig", "src/store/*", "!src/store/wire/pg*.zig", "!src/store/wire/scram.zig",
-      "!src/store/wire/tls.zig", "tests/integration/mysql_server.py",
-      "tests/integration/live_engines.py", "tests/ci/live_engine_step.py"),
+    (STORE_LIVE_MYSQL_PATHS,
      ("test-store",), (),
      "The Store's live MySQL dialect check drives MySQL 8.4 through the wire client; macOS skips it",
      LIVE_MYSQL_DIALECT_TARGETS),
@@ -1086,10 +1092,18 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
                              shared_helper_importers(paths, graph), [need for need in needs if need], reach)
     targets |= set(fast_targets) & set().union(*needs)
     mysql_legs = mysql_leg_tests(changed, contents)
-    mysql_migration = touches_mysql_migration(changed, contents) or bool(mysql_legs)
+    migration_inputs = touches_mysql_migration(changed, contents)
+    store_live_mysql = [path for path in changed
+                        if matches(path, STORE_LIVE_MYSQL_PATHS) and not matches(path, TEST_CODE)
+                        and (path not in contents or code_changed(*contents[path]))]
+    mysql_migration = migration_inputs or bool(mysql_legs) or bool(store_live_mysql)
     if mysql_migration:
         fast_targets = sorted(set(fast_targets) | {"test-store"})
+    if migration_inputs:
         reasons.add("Store migration step or migration input: the PR runs test-store against a live MySQL 8.4 migration check")
+    if store_live_mysql:
+        reasons.add("Store source: the PR runs the Store's live MySQL leg, so the plan tests read what MySQL 8.4 does "
+                    "with the changed statements, schema and session settings")
     if mysql_legs:
         reasons.add("Test code with a MySQL leg (" + ", ".join(mysql_legs) + "): the PR runs it against live MySQL 8.4")
     mysql_tests = mysql_test_modules(changed) if mysql_migration else []
@@ -1147,7 +1161,9 @@ def revision_text(commit, path):
 MYSQL_LEG = re.compile(r"\bforEachEngine(?:With)?\(|@import\(\"(?:[./]*store/)?mysql_testing\.zig\"\)")
 
 
-MYSQL_ALWAYS = ("store.mysql_dialect_check.", "store.tests.session.")
+# store.archive_tests. holds the Store's MySQL plan tests, which read the access path MySQL chooses for every page
+# read. No src/store/tests/ module imports them, so without this they ran on MySQL only when their own file changed.
+MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.session.")
 STORE_TESTS = "src/store/tests/"
 
 

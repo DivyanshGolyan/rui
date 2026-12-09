@@ -66,7 +66,7 @@ fn deliverEndings(storage: *Store) !void {
 }
 
 fn unplacedForwardsFrom(storage: *Store, child: []const u8) !u64 {
-    return store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_forward WHERE child_ref=?1 AND position IS NULL", .{child});
+    return store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_link WHERE child_ref=?1 AND position IS NULL", .{child});
 }
 
 test "a forward with a gone endpoint is never picked or delivered and later forwards run" {
@@ -152,7 +152,7 @@ test "an owed stop whose cause is gone still stops the child" {
     var child_stop = try completeSessionStop(owed.key.slice(), owed.session.slice());
     const reply = storage.stopOwedSession(&child_stop, .{});
     try std.testing.expectEqualStrings("accepted", @tagName(reply));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT settled FROM session_stop_owed WHERE child_ref=?1", .{child.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT settled FROM session_link WHERE child_ref=?1", .{child.slice()}));
     try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expectEqual(false, storage.isFenced());
 }
@@ -170,7 +170,7 @@ test "a Turn ending under a gone parent queues no forward" {
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try deleteSessionRow(&storage, parent.slice());
     try settleItemsForTesting(&storage, &tmp, model, &.{answer_item}, "preserved answer");
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_forward", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_link", .{}));
     try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expectEqual(false, storage.isFenced());
 }

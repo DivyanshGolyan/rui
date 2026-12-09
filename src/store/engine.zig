@@ -237,17 +237,17 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn chunkFits(e: *Engine, id: u64, index: u64, n: usize) bool {
+    pub inline fn chunkFits(e: *Engine, id: u64, index: u64, n: usize, now: i64) bool {
         return switch (e.*) {
             .sqlite => unreachable,
-            .mysql => |*s| s.chunkFits(id, index, n),
+            .mysql => |*s| s.chunkFits(id, index, n, now),
         };
     }
 
-    pub inline fn beginChunk(e: *Engine, id: u64, index: u64) Failure!*std.Io.Writer {
+    pub inline fn beginChunk(e: *Engine, id: u64, index: u64, now: i64) Failure!*std.Io.Writer {
         return switch (e.*) {
             .sqlite => unreachable,
-            .mysql => |*s| s.beginChunk(id, index),
+            .mysql => |*s| s.beginChunk(id, index, now),
         };
     }
 

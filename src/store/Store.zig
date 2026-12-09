@@ -1913,12 +1913,12 @@ pub const Store = struct {
         return transition.apply(self, command_domain.DeliverChildEnding, .{ .turn_id = turn_id, .captured = captured, .ending = &ending }, faults);
     }
 
-    pub fn deliverSessionForward(self: *Store, forward_id: u64, faults: Faults) !bool {
-        return self.queue().write(deliverSessionForwardHeld, .{ self, forward_id, faults });
+    pub fn deliverSessionForward(self: *Store, link_id: u64, faults: Faults) !bool {
+        return self.queue().write(deliverSessionForwardHeld, .{ self, link_id, faults });
     }
 
-    fn deliverSessionForwardHeld(self: *Store, forward_id: u64, faults: Faults) !bool {
-        return transition.apply(self, forward_domain.Deliver, .{ .forward_id = forward_id }, faults);
+    fn deliverSessionForwardHeld(self: *Store, link_id: u64, faults: Faults) !bool {
+        return transition.apply(self, forward_domain.Deliver, .{ .link_id = link_id }, faults);
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
@@ -3085,7 +3085,7 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
     return page;
 }
 
-pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, forward_id };
+pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, link_id };
 comptime {
     const values = std.enums.values(Identity);
     if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");

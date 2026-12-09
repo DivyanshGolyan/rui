@@ -16,11 +16,12 @@ pub const Observer = struct {
     }
 };
 
-pub const insert_prefix = "INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES({d},{d},X'";
+/// The one content_chunk insert rsql does not render, so it writes the stamp columns rsql writes for every other row.
+pub const insert_prefix = "INSERT INTO content_chunk(content_id,chunk_index,created_at,updated_at,bytes) VALUES({d},{d},{d},{d},X'";
 pub const insert_suffix = "');";
 
-pub fn chunkStatementBytes(id: u64, index: u64, n: usize) usize {
-    return std.fmt.count(insert_prefix, .{ id, index }) + 2 * n + insert_suffix.len;
+pub fn chunkStatementBytes(id: u64, index: u64, n: usize, now: i64) usize {
+    return std.fmt.count(insert_prefix, .{ id, index, now, now }) + 2 * n + insert_suffix.len;
 }
 
 fn serverFailure(code: u16) Failure {
@@ -203,7 +204,7 @@ const TestHost = struct {
         const self: *TestHost = @ptrCast(@alignCast(context));
         if (self.chunks == 0) self.writer = .fixed(&self.buffer);
         self.chunks += 1;
-        self.writer.print(insert_prefix, .{ id, index }) catch unreachable;
+        self.writer.print(insert_prefix, .{ id, index, 9, 9 }) catch unreachable;
         std.debug.assert(n <= self.writer.buffer.len);
         return &self.writer;
     }
@@ -242,6 +243,6 @@ test "a closed sink pads its unfinished chunk into whole text" {
     const sink = openSink(&state, 7, 3, test_host.host());
     try sink.write("a", 0);
     sink.close();
-    try std.testing.expectEqualStrings("INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(7,0,X'610000');", test_host.writer.buffered());
-    try std.testing.expectEqual(chunkStatementBytes(7, 0, 3), test_host.writer.buffered().len);
+    try std.testing.expectEqualStrings("INSERT INTO content_chunk(content_id,chunk_index,created_at,updated_at,bytes) VALUES(7,0,9,9,X'610000');", test_host.writer.buffered());
+    try std.testing.expectEqual(chunkStatementBytes(7, 0, 3, 9), test_host.writer.buffered().len);
 }
