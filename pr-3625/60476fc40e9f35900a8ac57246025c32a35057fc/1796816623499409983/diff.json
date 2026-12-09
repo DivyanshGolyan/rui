@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "60476fc40e9f35900a8ac57246025c32a35057fc",
+        "note": "10a-tool-open: the group header is clicked open, then Ctrl-O selects the lowest tool; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "997a90605b099cde5d2dc675e7d2015ac9707c3d48af6961109c8c7f0965a2b8"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "60476fc40e9f35900a8ac57246025c32a35057fc",
+        "note": "10a-tool-open: the group header is clicked open, then Ctrl-O selects the lowest tool; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "d6ff4d67b78bfc0bb7440ce9fb8cdb8b455d2fc9ffa6d1ac0e85f32a8ae29d73"
+      }
+    },
+    {
+      "name": "tool-open-two",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open-two",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open-two@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "60476fc40e9f35900a8ac57246025c32a35057fc",
+        "note": "10b-tool-open-two: click the group header open, open the literal excerpt, scroll back up and click List, then show both quiet stored results before and after the sidebar appears",
+        "cells_sha256": "56c8ca4bed28f55007d0f68138aa54653cde7e980b684f0d9297c208d0d87050"
+      }
+    },
+    {
+      "name": "tool-open-two",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open-two",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open-two@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "60476fc40e9f35900a8ac57246025c32a35057fc",
+        "note": "10b-tool-open-two: click the group header open, open the literal excerpt, scroll back up and click List, then show both quiet stored results before and after the sidebar appears",
+        "cells_sha256": "47596549816d047d0db1495974fc5c36d36307f69cf322d5da58b1ddb4feda47"
+      }
+    },
+    {
+      "name": "tool-open-nocolor",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open-nocolor",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open-nocolor@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "60476fc40e9f35900a8ac57246025c32a35057fc",
+        "note": "10d-tool-open-nocolor: after the header click, the same open tool is indented without selection or output backgrounds; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "41eb957b72b835aeb0fd2665358eaf4c7d8d3f8bcc9d27a22eedb41918b6bf0d"
+      }
+    },
+    {
+      "name": "tool-open-nocolor",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open-nocolor",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open-nocolor@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "60476fc40e9f35900a8ac57246025c32a35057fc",
+        "note": "10d-tool-open-nocolor: after the header click, the same open tool is indented without selection or output backgrounds; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "d8a5fedcc04ae26cf880d1f1410e6b24897fd60c79de7897897ef1ac55d91a4a"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
