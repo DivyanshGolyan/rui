@@ -43,6 +43,19 @@ pub const hostField = host_headers.hostField;
 
 const content_type: http.Field = .{ .name = host_headers.content_type, .value = "application/json", .borrowed = true };
 
+/// The headers every model request carries, in order: the content type, the codec's own, then `extra`
+/// (the credential's and the connection's). A Turn and a connection check's test request both send these.
+/// The fields borrow `headers`' and `extra`'s bytes.
+pub fn requestFields(codec: protocol.Codec, headers: *const codec_abi.Headers, extra: []const http.Field, out: *[http.max_fields]http.Field) error{TooManyProviderHeaders}![]http.Field {
+    const count = 1 + @as(usize, headers.count) + extra.len;
+    if (count > out.len) return error.TooManyProviderHeaders;
+    out[0] = content_type;
+    for (out[1..][0..headers.count], 0..) |*field, index|
+        field.* = .{ .name = codecs.headerName(codec, headers.name(index)), .value = headers.value(index) };
+    @memcpy(out[1 + headers.count ..][0..extra.len], extra);
+    return out[0..count];
+}
+
 test "the host-owned header list agrees with its owners" {
     for (http.owned_fields) |owned| try std.testing.expect(host_headers.hostField(owned));
     for (std.enums.values(protocol.Codec)) |codec| {
@@ -395,15 +408,25 @@ pub const Reactor = struct {
     }
 
     pub fn startListing(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, fields: []const http.Field, response: []u8) !void {
+        return self.startFetch(kind, fetch, .get, fields, "", response);
+    }
+
+    /// Posts `body` through a listing slot: a connection check's one test request, outside any Turn.
+    /// `body` must outlive the fetch.
+    pub fn startProbe(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, fields: []const http.Field, body: []const u8, response: []u8) !void {
+        return self.startFetch(kind, fetch, .post, fields, body, response);
+    }
+
+    fn startFetch(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, method: http.Method, fields: []const http.Field, body: []const u8, response: []u8) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.unlockWaking();
         std.debug.assert(self.listings.get(kind) == null);
         fetch.* = .{ .stream = .idle, .finished = false };
         try self.client.prepare(&fetch.stream, .{
             .endpoint = self.listing_endpoints.get(kind).?,
-            .method = .get,
+            .method = method,
             .fields = fields,
-            .body = .{ .bytes = "" },
+            .body = .{ .bytes = body },
             .sink = .{ .buffer = response },
         });
         self.listings.set(kind, fetch);
@@ -417,6 +440,15 @@ pub const Reactor = struct {
 
     /// Drive a listing in an isolated Reactor that has no background driver or model work.
     pub fn waitForListing(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !*const ListingFetch {
+        return self.waitForFetch(kind, deadline, cancel, false);
+    }
+
+    /// Like `waitForListing`, but a final 2xx head is answer enough: a probe's accepted stream is not read to its end.
+    pub fn waitForProbe(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !*const ListingFetch {
+        return self.waitForFetch(kind, deadline, cancel, true);
+    }
+
+    fn waitForFetch(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), accepted_at_head: bool) !*const ListingFetch {
         while (true) {
             if (cancel.load(.acquire)) return error.Cancelled;
             const remaining = deadline.durationFromNow(self.io).raw.toMilliseconds();
@@ -425,6 +457,7 @@ pub const Reactor = struct {
             const completion = try self.nextCompletion(false);
             std.debug.assert(completion == null);
             if (self.finishedListing(kind)) |fetch| return fetch;
+            if (accepted_at_head) if (self.listings.get(kind)) |fetch| if (fetch.stream.status()) |status| if (status / 100 == 2) return fetch;
             self.client.wait(@intCast(@min(remaining, 100))) catch return error.ListingTransportFailed;
         }
     }
@@ -836,13 +869,9 @@ pub const Transfer = struct {
         retained_response: *?named_scratch.Owner,
     ) !void {
         errdefer if (options.credential) |shared| reactor.credentials.release(shared);
-        var count = 1 + request.headers.count + options.fields.len;
-        if (count + @intFromBool(options.routing != null) > http.max_fields) return error.TooManyProviderHeaders;
         var fields: [http.max_fields]http.Field = undefined;
-        fields[0] = content_type;
-        for (fields[1..][0..request.headers.count], 0..) |*field, index|
-            field.* = .{ .name = codecs.headerName(request.codec, request.headers.name(index)), .value = request.headers.value(index) };
-        @memcpy(fields[1 + request.headers.count ..][0..options.fields.len], options.fields);
+        var count = (try requestFields(request.codec, &request.headers, options.fields, &fields)).len;
+        if (count + @intFromBool(options.routing != null) > http.max_fields) return error.TooManyProviderHeaders;
         const response = ResponseCapture.init(
             reactor.io,
             reactor.scratch_path,

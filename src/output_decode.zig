@@ -65,6 +65,13 @@ pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, bod
     return if (failure.refusal) |refusal| .{ .refusal = refusal } else .ordinary;
 }
 
+/// The provider's own code and message from an error body, read as a Turn's failure reads them.
+pub fn errorReport(codec: protocol.Codec, scratch: *codecs.ClassifyScratch, bytes: []const u8, report: *failure_report.Report) void {
+    var found: codec_abi.ErrorBody = undefined;
+    codecs.classify(codec, scratch, bytes, &found);
+    readReport(report, bytes, found.report);
+}
+
 fn readReport(report: *failure_report.Report, bytes: []const u8, ranges: anytype) void {
     for ([_]*failure_report.Part{ &report.code, &report.message }, [_]?codec_abi.ReportRange{ ranges.code, ranges.message }) |part, range| {
         part.clear();
