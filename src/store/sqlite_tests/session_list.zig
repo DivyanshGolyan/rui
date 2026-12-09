@@ -349,7 +349,6 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         const second = try configureTestSession(&storage, "render-order-second");
         try submitTestMessage(&storage, &tmp, "render-order-input", "render-order-message", second.slice(), "q");
         _ = (try storage.admitNextModelAttempt(.{})).?;
-        // A deleted first Message reads as unavailable (#2371); private content stays a corrupt row.
         try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{second.slice()});
         var used = std.atomic.Value(u64).init(0);
         if (!armed) {

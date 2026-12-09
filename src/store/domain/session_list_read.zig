@@ -204,7 +204,6 @@ const ListPage = struct {
     more: bool = false,
     failure: ?error{CorruptStore} = null,
 
-    // A candidate that finds the page full means another page follows.
     fn nextSlot(page: *ListPage) ?*change_ring.Id {
         if (page.count < page.refs.len) return &page.refs[page.count];
         page.more = true;
@@ -261,7 +260,6 @@ pub const RetryCrossings = struct {
         return !self.touched.everything;
     }
 
-    /// The Sessions whose retry deadline crossed, as the commit that publishes them; null when none did.
     pub fn touchedSessions(self: *const RetryCrossings) ?change_ring.Touched {
         if (self.touched.count == 0 and !self.touched.everything) return null;
         return self.touched;

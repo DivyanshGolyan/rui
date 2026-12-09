@@ -1,6 +1,3 @@
-//! Opens a Store. Store.zig opens the engine and loads identities; this file runs the
-//! open-time domain transitions after the engine is ready: the queue opens, then the
-//! caller's host tool set is saved (or the built-in set is adopted).
 const std = @import("std");
 const store_core = @import("Store.zig");
 const tool_record = @import("../tool_record.zig");
@@ -11,13 +8,10 @@ const Store = store_core.Store;
 const Target = store_core.Target;
 const OpenOptions = store_core.OpenOptions;
 
-/// Opens the SQLite store at `database_path` with default options.
 pub fn open(self: *Store, io: std.Io, database_path: []const u8, selector: []const u8) !void {
     return openTarget(self, io, .{ .sqlite = database_path }, selector, .{});
 }
 
-/// Opens `self` on `target`, then installs the offered host tool set or the built-in one.
-/// A failure after the engine opens closes the Store again, as an open that fails holds nothing.
 pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8, options: OpenOptions) !void {
     try self.openEngine(io, target, selector, options);
     errdefer self.close() catch {};
@@ -27,10 +21,8 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     }
 }
 
-/// Saves `offered` as the store's host tool set, in batches, and adopts the saved set id.
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
     if (!offered.valid()) return error.InvalidHostToolSet;
-    // Imported records belong to imported Operations' sets alone, so no set mixes them with others.
     for (offered.records) |*record| if (record.owner == .imported) return error.InvalidHostToolSet;
     const built_ins = tool_record.built_in_tool_set;
     for (built_ins.records, built_ins.digests) |record, *digest| {
@@ -40,7 +32,6 @@ pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !v
     _ = try saveToolSet(self, offered, saveHostToolSetHeld);
 }
 
-/// Saves `offered`, a set of imported tool records, without making it the Host's set; answers its id.
 pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
     if (!offered.valid()) return error.InvalidHostToolSet;
     for (offered.records) |*record| if (record.owner != .imported) return error.InvalidHostToolSet;
@@ -51,8 +42,6 @@ fn saveImportedToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet
     return transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
 }
 
-/// Saves `offered` through `held`, which applies `tool_set_domain.SaveHostToolSet` at one start:
-/// a lookup by digest first, then its records a transaction's worth at a time, then the set. Answers the set id.
 fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
     if (try self.queue().write(held, .{ self, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
@@ -80,7 +69,6 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             try testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
 
-            // Persist the record an older Host advertised before Rui added the name to its catalog.
             const external: tool_record.Record = .{ .name = @tagName(builtin), .owner = .mcp, .server = "notes", .description = "Read a note.", .input_schema = "{\"type\":\"object\"}" };
             const historical: tool_record.HostToolSet = .{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} };
             const digest = tool_set_domain.toolSetDigest(&historical);
