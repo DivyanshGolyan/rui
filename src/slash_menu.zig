@@ -18,6 +18,13 @@ pub const How = union(enum) { enter, pick: Pick };
 
 pub const Accepted = struct { pick: Pick };
 
+/// The row Enter or Tab takes from what the menu accepts: none while the draft holds a rejected edit, so the key keeps the
+/// editor's refusal.
+pub fn rowTaken(offered: ?Accepted, rejected: bool) ?Accepted {
+    if (rejected) return null;
+    return offered;
+}
+
 pub const Waiting = struct { revision: u64, rows: u16 };
 pub const Frame = union(enum) { ranked: *commands.Shown, waiting: Waiting };
 
@@ -760,4 +767,16 @@ test "slash_menu runtime baseline sequences preserve exact first rows and drawn 
             }
         }
     }
+}
+
+test "a rejected draft takes no drawn row with Enter or a pick, and an accepted one takes what the menu accepts" {
+    var held: MenuTest = undefined;
+    held.init(.drawn);
+    const drawn = held.menu.drawnPick().?;
+    for ([_]How{ .enter, .{ .pick = drawn } }) |how| for ([_]bool{ false, true }) |rejected| {
+        errdefer std.debug.print("how={s} rejected={}\n", .{ @tagName(how), rejected });
+        const want = if (rejected) null else held.menu.accepting(held.source, how);
+        try std.testing.expect(rejected or want != null);
+        try std.testing.expectEqual(want, rowTaken(held.menu.accepting(held.source, how), rejected));
+    };
 }

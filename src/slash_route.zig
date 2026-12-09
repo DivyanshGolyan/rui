@@ -93,6 +93,37 @@ pub fn route(text: []const u8, facts: Facts) Do {
     };
 }
 
+/// What recovering does, from what the chat holds when Ctrl-R, /recover or a retry link asks.
+pub const Recovery = enum { nothing, needs_decision, recover, refresh, retry };
+
+pub const RecoveryFacts = struct {
+    host_held: bool = false,
+    /// A permission card waits for its decision, so recovering would act behind it.
+    card_waits: bool = false,
+    /// A send is held unconfirmed or refused, or /recover named a key.
+    held_send: bool = false,
+    /// A message went in and only the chat's read of it is behind.
+    settled: bool = false,
+    /// The feed draws a retry offer.
+    retry_offered: bool = false,
+};
+
+/// A held Host recovers nothing; a waiting card keeps the key for its decision; then the held send, a settled message's
+/// read and a drawn retry offer, in that order.
+pub fn recovery(facts: RecoveryFacts) Recovery {
+    if (facts.host_held) return .nothing;
+    if (facts.card_waits) return .needs_decision;
+    if (facts.held_send) return .recover;
+    if (facts.settled) return .refresh;
+    if (facts.retry_offered) return .retry;
+    return .nothing;
+}
+
+/// Whether the requests list leads with a row that recovers the unconfirmed send: never while a card waits.
+pub fn recoverOffered(card_waits: bool, unconfirmed: bool) bool {
+    return !card_waits and unconfirmed;
+}
+
 fn archiveRefusal(state: ?ArchiveState, archiving: bool) Say {
     const known = state orelse return .quiet("Archive actions are available once the chat opens.");
     if (known == .archiving) return .quiet("This chat is still archiving.");
@@ -190,4 +221,31 @@ test "every listed chat command dispatches to its existing owner" {
         .{ "/unpin", Command{ .pin = false } },                         .{ "/configurex", Command.unknown },
     };
     inline for (cases) |case| try std.testing.expectEqualDeep(case[1], parse(case[0]));
+}
+
+test "recovering acts on the held send, a settled message or a drawn retry, and waits behind a card or a held Host" {
+    for (0..32) |bits| {
+        const facts: RecoveryFacts = .{
+            .host_held = bits & 1 != 0,
+            .card_waits = bits & 2 != 0,
+            .held_send = bits & 4 != 0,
+            .settled = bits & 8 != 0,
+            .retry_offered = bits & 16 != 0,
+        };
+        errdefer std.debug.print("facts={any}\n", .{facts});
+        const want: Recovery = if (facts.host_held)
+            .nothing
+        else if (facts.card_waits)
+            .needs_decision
+        else if (facts.held_send)
+            .recover
+        else if (facts.settled)
+            .refresh
+        else if (facts.retry_offered)
+            .retry
+        else
+            .nothing;
+        try std.testing.expectEqual(want, recovery(facts));
+        try std.testing.expectEqual(!facts.card_waits and facts.held_send, recoverOffered(facts.card_waits, facts.held_send));
+    }
 }
