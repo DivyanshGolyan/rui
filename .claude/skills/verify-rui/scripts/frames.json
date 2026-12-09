@@ -133,7 +133,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "mouse": {"at": "Print thirty-two lines", "do": "click"}
+          "mouse": {"at": "✓ Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "content unavailable"
@@ -173,7 +173,7 @@
       ],
       "steps": [
         {"wait": "2 steps"},
-        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
         {"wait": "Run local fixture"}
       ],
       "expect": ["▾ 2 steps", "✓ Open example.com/fixture", "› ✓ Run local fixture"],
@@ -200,7 +200,7 @@
       ],
       "steps": [
         {"wait": "2 steps"},
-        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
         {"wait": "Messaged Fixture sender"}
       ],
       "expect": ["▾ 2 steps", "← Received message from Fixture sender", "› → Messaged Fixture sender"],
@@ -3628,7 +3628,7 @@
         },
         {
           "mouse": {
-            "at": "3 steps",
+            "at": "✓ 3 steps",
             "do": "click"
           }
         },
@@ -3666,6 +3666,51 @@
       ]
     },
     {
+      "name": "click-selects-tool",
+      "note": "A click on a step's name selects it (time and copy mark show, the keys move to the feed) and leaves it closed; only its caret opens it.",
+      "open": "Fix retry deadline",
+      "needs": [
+        "start"
+      ],
+      "steps": [
+        {
+          "wait": "The project has a README"
+        },
+        {
+          "mouse": {
+            "at": "✓ 3 steps",
+            "do": "click"
+          }
+        },
+        {
+          "wait": "\u2713 List project files"
+        },
+        {
+          "mouse": {
+            "at": "Fail with an excerpt",
+            "do": "click"
+          }
+        },
+        {
+          "sleep": 1.0
+        }
+      ],
+      "expect": [
+        "\u25be 3 steps",
+        "\u00d7 Fail with an excerpt"
+      ],
+      "absent": [
+        "usage: example",
+        "Opening tool output"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "tool-open",
       "open": "Fix retry deadline",
       "needs": ["start"],
@@ -3675,7 +3720,7 @@
         },
         {
           "mouse": {
-            "at": "3 steps",
+            "at": "✓ 3 steps",
             "do": "click"
           }
         },
@@ -3683,7 +3728,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "mouse": {"at": "Fail with an excerpt", "do": "click"}
+          "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"
@@ -3740,7 +3785,7 @@
         },
         {
           "mouse": {
-            "at": "3 steps",
+            "at": "✓ 3 steps",
             "do": "click"
           }
         },
@@ -3748,7 +3793,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "mouse": {"at": "Fail with an excerpt", "do": "click"}
+          "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"
@@ -3782,7 +3827,7 @@
         },
         {
           "mouse": {
-            "at": "List project files",
+            "at": "› ✓ List project files",
             "do": "click"
           }
         },
@@ -4139,7 +4184,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "mouse": {"at": "Print thirty-two lines", "do": "click"}
+          "mouse": {"at": "✓ Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "more lines"
@@ -4181,7 +4226,7 @@
           "wait": "Printed thirty-two numbered lines."
         },
         {
-          "mouse": {"at": "Print thirty-two lines", "do": "click"}
+          "mouse": {"at": "✓ Print thirty-two lines", "do": "click"}
         },
         {
           "wait": "more lines"
@@ -4233,7 +4278,7 @@
           "wait": "Printed three thousand numbered lines."
         },
         {
-          "mouse": {"at": "Print three thousand lines", "do": "click"}
+          "mouse": {"at": "✓ Print three thousand lines", "do": "click"}
         },
         {
           "wait": "output line 0002"
@@ -4299,7 +4344,7 @@
         },
         {
           "mouse": {
-            "at": "3 steps",
+            "at": "✓ 3 steps",
             "do": "click"
           }
         },
@@ -4307,7 +4352,7 @@
           "wait": "\u2713 List project files"
         },
         {
-          "mouse": {"at": "Fail with an excerpt", "do": "click"}
+          "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
           "wait": "  usage: example"
@@ -4591,7 +4636,7 @@
       ],
       "steps": [
         {"wait": "Read an image"},
-        {"mouse": {"at": "Read an image", "do": "click"}},
+        {"mouse": {"at": "✓ Read an image", "do": "click"}},
         {"sleep": 1.5},
         {"gone": "Opening tool output"},
         {"sleep": 2}

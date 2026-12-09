@@ -416,7 +416,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_select = appSelect, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -1047,6 +1047,16 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
         self.dropOpenRequest();
         if (tool) |key| self.toggleTool(key) else self.openCollapsed(message.?);
     }
+    ctx.redraw = true;
+    try self.afterInput(ctx);
+}
+
+fn appSelect(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.presence != .here or self.pagePlace() == .elsewhere) return;
+    if (self.screen.feed.indexOf(at.key) == null) return;
+    self.app_content.select(.{ .key = at.key.item() });
+    _ = @import("app_input.zig").step(self.app_hooks.root.input(), .{}, .focus_feed);
     ctx.redraw = true;
     try self.afterInput(ctx);
 }
@@ -10348,6 +10358,23 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
     try Domain.click(held, 3, 0, Domain.target(3, 0));
     try Domain.click(held, 3, 15, Domain.target(3, 15));
     try std.testing.expect(held.screen.anchor.following());
+}
+
+test "a click off a row's caret selects the row and puts the keys on the feed; Enter then opens it" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    try fixture.page(.opening, &.{
+        .{ .key = 10, .text = tool_fold.heading_marker ++ "✓ List files\n" },
+        .{ .key = 50, .text = "plain answer\n" },
+    }, true, true);
+    var ctx = held.context();
+    try appSelect(&held.self, &ctx, .{ .key = .{ .position = 10 }, .offset = 4 });
+    try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = 10 } }, held.self.app_content.selectedSpot().?);
+    try std.testing.expectEqual(@import("app_input.zig").Field.feed, held.self.app_hooks.root.input().field);
+    try std.testing.expect(held.self.asks.queued == .none);
+    try held.keys("\r");
+    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 10 }, .open = true } }, held.self.asks.queued.ready.target);
 }
 
 test "chat info captures keys before a waiting permission card without deciding it" {
