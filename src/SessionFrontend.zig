@@ -2195,8 +2195,7 @@ pub fn stop(self: *Self) void {
 
 fn settle(self: *Self, restored: anyerror!void) Settled {
     var skills_error = self.dropSkills();
-    const reader = self.joinReader();
-    self.answering_read = null;
+    const reader = self.joinReader().end;
     if (self.panel.saveEffect() == .configure) {
         if (reader != .absent and self.job.request.phase == .inspection and self.configureJob()) {
             self.settleConfigure() catch |err| {
@@ -3830,15 +3829,15 @@ fn heldFailure(self: *const Self) ?@TypeOf(self.failures).Kept {
     return self.failures.current(held.key, held.state);
 }
 
-fn answerChatRead(self: *Self, end: ReadEnd) !void {
-    const ticket = self.answering_read orelse return;
-    self.answering_read = null;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
+fn answerChatRead(self: *Self, joined: Joined) !void {
+    const ticket = joined.answers orelse return;
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = joined.end == .complete } });
 }
 
 fn settleReader(self: *Self) !void {
-    const end = self.joinReader();
-    try self.answerChatRead(end);
+    const joined = self.joinReader();
+    try self.answerChatRead(joined);
+    const end = joined.end;
     const request = &self.job.request;
     const phase = request.phase;
     const fenced = self.reading.diagnostic.fenced();
@@ -4295,8 +4294,12 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
     screen.feed.settle(.backward, true, .{ .complete = true, .low = screen.feed.low orelse key, .high = key, .at_start = true, .at_end = true });
 }
 
-fn joinReader(self: *Self) ReadEnd {
-    if (self.reader.thread == null) return .absent;
+const Joined = struct { end: ReadEnd, answers: ?host_link.Ticket = null };
+
+fn joinReader(self: *Self) Joined {
+    const answers = self.answering_read;
+    self.answering_read = null;
+    if (self.reader.thread == null) return .{ .end = .absent };
     const joined = self.reader.joinRead();
     const progress: ReadEnd.Progress = .{ .phase = self.job.request.phase, .rendering = self.job.result.rendering };
     const end: ReadEnd = if (joined.outcome) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
@@ -4308,7 +4311,7 @@ fn joinReader(self: *Self) ReadEnd {
             .recoverable = end.preparationFailure(),
         } });
     }
-    return end;
+    return .{ .end = end, .answers = answers };
 }
 
 fn presentReadDiagnostic(self: *Self) !void {
