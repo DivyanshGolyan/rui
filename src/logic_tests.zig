@@ -154,6 +154,7 @@ const cores = .{
     .{ "connection.zig", @import("connection.zig") },
     .{ "connection_form.zig", @import("connection_form.zig") },
     .{ "connection_limits.zig", @import("connection_limits.zig") },
+    .{ "connection_name.zig", @import("connection_name.zig") },
     .{ "connection_names.zig", @import("connection_names.zig") },
     .{ "connection_order.zig", @import("connection_order.zig") },
     .{ "connection_pause.zig", @import("connection_pause.zig") },
@@ -446,27 +447,15 @@ test "positional I/O errors retain provenance across the whole domain" {
     }
 }
 
-/// Client cores still holding an allocator in a public type: each one's shell should lend it memory
-/// instead. Shrink-only; the test below fails on an entry that no longer holds one.
-const allocating_client_cores = [_][]const u8{ "connection.zig", "host_settings.zig" };
-
 // A client core is any core a shell imports. None of their public types holds an allocator, so a
 // client on any host embeds them with memory it chose (the overview's storage, say).
 test "client cores hold no allocator" {
     inline for (cores) |core| {
-        const client = importedByShell(core[0]);
-        const allowed = comptime for (allocating_client_cores) |name| {
-            if (std.mem.eql(u8, name, core[0])) break true;
-        } else false;
         const held = comptime publicAllocator(core[1]);
-        if (client and !allowed) if (held) |path| {
+        if (importedByShell(core[0])) if (held) |path| {
             std.debug.print("{s}: {s} holds an allocator; the shell lends the core its memory instead\n", .{ core[0], path[1..] });
             return error.CoreHoldsAllocator;
         };
-        if (allowed and (!client or held == null)) {
-            std.debug.print("{s} no longer holds an allocator for a shell; remove it from allocating_client_cores\n", .{core[0]});
-            return error.StaleAllowance;
-        }
     }
 }
 
