@@ -2038,10 +2038,11 @@ pub const State = struct {
             const later = status == entry.status and if (entry.listed) |was| now.after(was) else false;
             self.want(entry, status, later);
             entry.listed = now;
+            entry.listed_ms = self.now_ms;
             return;
         }
         const now: attention.Reading = .of(work, null);
-        try self.arrivals.append(self.gpa, .{ .key = referenceKey(ref), .listed = now, .status = attention.Status.next(null, null, now, opening) });
+        try self.arrivals.append(self.gpa, .{ .key = referenceKey(ref), .listed_ms = self.now_ms, .listed = now, .status = attention.Status.next(null, null, now, opening) });
     }
 
     fn settleArrivals(self: *State) error{OutOfMemory}!void {
@@ -2053,6 +2054,7 @@ pub const State = struct {
                 return a.key < b.key;
             }
         }.less);
+        self.forgetSeen(arrivals.len);
         const old = self.seen.items.len;
         try self.seen.ensure(self.gpa, old + arrivals.len);
         for (arrivals) |arrival| self.unsettled += @intFromBool(!arrival.settled());
@@ -2077,10 +2079,52 @@ pub const State = struct {
     fn record(self: *State, ref: Reference) error{OutOfMemory}!*Seen {
         if (self.entryOf(ref)) |entry| return entry;
         const key = referenceKey(ref);
+        self.forgetSeen(1);
         const at = self.seenAt(key);
         try self.seen.ensure(self.gpa, self.seen.items.len + 1);
         self.seen.insertAssumeCapacity(at, .{ .key = key });
         return &self.seen.items[at];
+    }
+
+    /// Makes room for `room` more chats within `max_seen` by forgetting chats the overview no
+    /// longer holds, the longest unlisted first; a forgotten chat comes back as a new one. A chat
+    /// whose status the terminal has not yet cleared stays until it has, so the list can stay
+    /// over by those for a while.
+    fn forgetSeen(self: *State, room: usize) void {
+        const over = (self.seen.items.len + room) -| max_seen;
+        if (over == 0) return;
+        // The latest listing time that still forgets no more than `over`: everything listed before
+        // it leaves, and those listed at it leave in key order until `over` have.
+        var low: u64 = 0;
+        var high: u64 = std.math.maxInt(u64);
+        while (low < high) {
+            const middle = low + (high - low) / 2 + 1;
+            if (self.forgettable(middle) <= over) low = middle else high = middle - 1;
+        }
+        var at_cutoff = over - self.forgettable(low);
+        var kept: usize = 0;
+        for (self.seen.items) |entry| {
+            const leaves = self.canForget(&entry) and (entry.listed_ms < low or (entry.listed_ms == low and at_cutoff != 0));
+            if (leaves) {
+                if (entry.listed_ms == low) at_cutoff -= 1;
+                continue;
+            }
+            self.seen.items[kept] = entry;
+            kept += 1;
+        }
+        self.seen.items.len = kept;
+    }
+
+    /// How many entries the overview could forget that were last listed before `before`.
+    fn forgettable(self: *const State, before: u64) usize {
+        var count: usize = 0;
+        for (self.seen.items) |*entry| count += @intFromBool(entry.listed_ms < before and self.canForget(entry));
+        return count;
+    }
+
+    /// Nothing of the chat is on the terminal and the overview no longer holds it.
+    fn canForget(self: *const State, entry: *const Seen) bool {
+        return entry.status == null and entry.delivered == .none and lookupKey(self.by_reference.items, entry.key) == null;
     }
 
     fn entryOf(self: *State, ref: Reference) ?*Seen {
@@ -2195,6 +2239,8 @@ const Keyed = struct { key: u64, index: u32 };
 
 const Seen = struct {
     key: u64,
+    /// When a listing last named the chat, so the longest unlisted is forgotten first.
+    listed_ms: u64 = 0,
     acknowledged: ?attention.Attention = null,
     listed: ?attention.Reading = null,
     status: ?attention.Status = null,
@@ -2288,7 +2334,10 @@ fn referenceKey(ref: Reference) u64 {
 }
 
 fn lookup(keyed: []const Keyed, ref: Reference) ?u32 {
-    const key = referenceKey(ref);
+    return lookupKey(keyed, referenceKey(ref));
+}
+
+fn lookupKey(keyed: []const Keyed, key: u64) ?u32 {
     var low: usize = 0;
     var high = keyed.len;
     while (low < high) {
@@ -3229,6 +3278,9 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
 
 /// The overview holds at most this many active chats; the Host keeps the rest (#2442).
 pub const max_rows = 1024;
+/// How many chats the overview remembers what it showed of (their status, what the person saw),
+/// held or not.
+const max_seen = 4 * max_rows;
 
 /// The order `arrange` gives top-level chats, as data: a greater rank shows earlier. Pins first,
 /// then the latest change in the chat's tree, then the reference (arrange's tie-break). A child
@@ -12827,6 +12879,59 @@ test "the overview holds the newest 1,024 chats and never drops one that needs t
 
     _ = try refresh(&state, .full, testToken(3), rows[0..3]);
     try std.testing.expect(!state.older);
+}
+
+test "the overview remembers at most 4,096 chats it no longer holds, forgetting the longest unlisted first" {
+    const batch = max_rows;
+    const batches = max_seen / batch + 2;
+    const rows = try std.testing.allocator.alloc(Listed, batch);
+    defer std.testing.allocator.free(rows);
+    var refs: [batches][batch][6]u8 = undefined;
+    for (&refs, 0..) |*set, b| for (set, 0..) |*ref, i| {
+        _ = std.fmt.bufPrint(ref, "{c}{d:0>5}", .{ @as(u8, 'm') + @as(u8, @intCast(b)), i }) catch unreachable;
+    };
+    var state = try opened(&.{});
+    defer state.deinit();
+    for (0..batches) |b| {
+        for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .idle = ago(10 + i) }, .{});
+        state.now_ms += 1000;
+        _ = try refresh(&state, .full, testToken(@intCast(2 + b)), rows);
+        try std.testing.expect(state.seen.items.len <= max_seen);
+    }
+    try std.testing.expectEqual(@as(usize, max_seen), state.seen.items.len);
+    // The chats held now and the batches listed most recently are remembered; the first are not.
+    try std.testing.expect(state.entryOf(refs[batches - 1][0]) != null);
+    try std.testing.expect(state.entryOf(refs[2][batch - 1]) != null);
+    try std.testing.expect(state.entryOf(refs[0][0]) == null and state.entryOf(refs[1][batch - 1]) == null);
+}
+
+test "a chat whose status is still on the terminal is remembered until the terminal clears it" {
+    const batch = max_rows;
+    const batches = max_seen / batch + 2;
+    const rows = try std.testing.allocator.alloc(Listed, batch);
+    defer std.testing.allocator.free(rows);
+    var refs: [batches][batch][6]u8 = undefined;
+    for (&refs, 0..) |*set, b| for (set, 0..) |*ref, i| {
+        _ = std.fmt.bufPrint(ref, "{c}{d:0>5}", .{ @as(u8, 'm') + @as(u8, @intCast(b)), i }) catch unreachable;
+    };
+    var state = try opened(&.{});
+    defer state.deinit();
+    // The terminal shows each status but never takes a clear.
+    for (0..batches) |b| {
+        for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .finished = ago(10 + i) }, .{});
+        state.now_ms += 1000;
+        _ = try refresh(&state, .full, testToken(@intCast(2 + b)), rows);
+        var owed = state.unsettledStatuses();
+        while (owed.next()) |record| if (record.status != null) state.statusTaken(record.taken());
+    }
+    // Chats whose statuses are still shown stay, so the list is over until the terminal clears them.
+    const shown = state.entryOf(refs[1][0]).?;
+    try std.testing.expect(shown.status == null and shown.delivered != .none);
+    try std.testing.expect(state.seen.items.len > max_seen);
+    var owed = state.unsettledStatuses();
+    while (owed.next()) |record| state.statusTaken(record.taken());
+    state.forgetSeen(0);
+    try std.testing.expectEqual(@as(usize, max_seen), state.seen.items.len);
 }
 
 test "past the cap even chats at work leave, oldest first, but never the open one" {
