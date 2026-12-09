@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "feed-keys-part",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "feed-keys-part",
+        "size": "140x40",
+        "files": {
+          "png": "feed-keys-part@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "120c7a9dc850b0d3b79df1e194a8e9c35139a7d5",
+        "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose \u2504 line is lit; Enter opens the output in place.",
+        "cells_sha256": "76372faad682d251021043389b7366a21ae8991236d1784e875852f1e4c5d61d"
+      }
+    },
+    {
+      "name": "feed-keys-part",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "feed-keys-part",
+        "size": "46x30",
+        "files": {
+          "png": "feed-keys-part@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "120c7a9dc850b0d3b79df1e194a8e9c35139a7d5",
+        "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose \u2504 line is lit; Enter opens the output in place.",
+        "cells_sha256": "cb2156d93b2d83d2c89628433f9d8b5312e68270be911afef614a4718084ed2d"
+      }
+    },
+    {
+      "name": "tool-open-long",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open-long",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open-long@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "120c7a9dc850b0d3b79df1e194a8e9c35139a7d5",
+        "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+        "cells_sha256": "f1d16a2d247dc0c1bec1efa32fb01457ccadf11298f3aaf9782706db1a7ef715"
+      }
+    },
+    {
+      "name": "tool-open-long",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open-long",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open-long@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "120c7a9dc850b0d3b79df1e194a8e9c35139a7d5",
+        "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+        "cells_sha256": "5de93836db8c1af7f8ef30dba56604b7d0b1ae9bc627b18f7b64ff585e2b5484"
+      }
+    },
+    {
+      "name": "tool-output-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-output-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-output-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "120c7a9dc850b0d3b79df1e194a8e9c35139a7d5",
+        "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+        "cells_sha256": "75d36d2e81a14332d8a685d6c3a2f64070e1c091c1d580ca6149e0f118a8321a"
+      }
+    },
+    {
+      "name": "tool-output-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-output-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-output-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "120c7a9dc850b0d3b79df1e194a8e9c35139a7d5",
+        "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+        "cells_sha256": "0f30845a5e221048be69da47d06b7f48e7435428d3b5d5512976e671c0c3fdec"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
