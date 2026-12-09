@@ -89,13 +89,12 @@ shell-decision HostLifecycle.observe 17
 shell-decision InputCapture.Cursor.next 20
 shell-decision InputCapture.finishPart 14
 shell-decision Installation.inspectBuild 12
-shell-decision Installation.prepareWithReporter 27
-shell-decision Installation.publishWithReporter 21
+shell-decision Installation.prepareWithReporter 16
+shell-decision Installation.publishWithReporter 13
 shell-decision ModelLists.publishGeneration 12
 shell-root Overview.appEvent 77 the app tick; a fixed script of pumps, each feeding one core event
 shell-decision Overview.appNext 18
 shell-decision Overview.deliver 34
-shell-decision Overview.drawPart 20
 shell-decision Overview.printFailure 11
 shell-decision Overview.restoreRelaunch 11
 shell-root Overview.run 73 terminal app startup and teardown; owns the screen, scratch and app lifetimes
@@ -110,7 +109,7 @@ shell-decision SessionFrontend.updateReaderPresentation 42
 shell-decision SessionFrontend.writeDeparture 16
 shell-decision SignIn.activateDrawn 27
 shell-decision SignIn.event 16
-shell-decision SignIn.settle 22
+shell-decision SignIn.settle 13
 shell-decision SignIn.work 17
 shell-decision TestObservation.init 13
 shell-decision bash.Execution.serviceWithTime 70
@@ -119,7 +118,7 @@ shell-decision chatgpt_plan_login.login 23
 shell-decision cli.LaunchFixture.observe 17
 shell-decision cli.LaunchFixture.read 30
 shell-decision cli.configure 19
-shell-decision cli.configureCaptured 29
+shell-decision cli.configureCaptured 18
 shell-decision cli.host 19
 shell-decision cli.hostSettings 18
 shell-decision cli.inspect 14
@@ -128,14 +127,14 @@ shell-root cli.main 72 process entry; runs `cli_invocation.next` and maps the fi
 shell-decision cli.message 16
 shell-decision cli.openExistingOverview 12
 shell-decision cli.prepareOverviewUsing 19
-shell-decision cli.runUpgrade 24
+shell-decision cli.runUpgrade 14
 shell-decision cli.saveApiKey 15
 shell-decision cli.searchSessions 16
-shell-decision cli.selectedStore 16
+shell-decision cli.selectedStore 13
 shell-decision cli.sessionCommandWithOutcome 32
 shell-decision cli.sessionRequests 20
 shell-decision cli.sessions 16
-shell-decision cli.setup 25
+shell-decision cli.setup 22
 shell-decision client.Capture.writeConfiguration 12
 shell-decision client.Capture.writeInputFile 24
 shell-decision client.connectRequest 19
@@ -163,10 +162,10 @@ shell-decision host_start.ConnectionTransaction.apply 21
 shell-decision host_start.ConnectionTransaction.guidedKey 15
 shell-decision host_start.evaluateDraftConnection 15
 shell-decision host_start.prepareDraftConnection 13
-shell-decision host_start.publishConnectionChange 22
+shell-decision host_start.publishConnectionChange 12
 shell-decision host_start.resolveConnection 14
 shell-decision host_start.resolveProviders 11
-shell-decision host_start.savedEditExpecting 18
+shell-decision host_start.savedEditExpecting 11
 shell-decision host_start.spawn 40
 shell-decision http/Engine.drive 22
 shell-decision http/Engine.streamsDeliver 12
@@ -204,7 +203,6 @@ shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 27
 shell-decision server.Intake.serviceWorkers 20
 shell-root server.serve 78 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
-shell-decision server_execution.NativeTurn.admitModel 16
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
 shell-decision server_execution.NativeTurn.reconcileControls 21
@@ -217,10 +215,10 @@ shell-decision server_execution.runMessageAgent 11
 shell-decision server_execution.runStartAgent 15
 shell-decision server_execution.serviceOneCompletion 22
 shell-decision server_execution.startListings 15
-shell-decision server_github_pr_watch.Worker.run 28
+shell-decision server_github_pr_watch.Worker.run 23
 shell-decision server_host.Probes.renderSqliteDiagnosticTrace 33
 shell-decision server_import.Importer.landAssistant 16
-shell-decision server_mcp.Calls.admit 20
+shell-decision server_mcp.Calls.admit 19
 shell-decision server_mcp.Calls.service 14
 shell-decision server_mcp_relist.Relist.service 19
 shell-decision server_mcp_relist.Relist.startup 14

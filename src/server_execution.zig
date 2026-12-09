@@ -39,6 +39,7 @@ const wire_request = @import("wire_request.zig");
 const retry_policy = @import("retry_policy.zig");
 const transport_policy = @import("transport_policy.zig");
 const store_module = @import("store.zig");
+const admission_rule = @import("admission_rule.zig");
 const stderr = @import("stderr.zig");
 const server_host = @import("server_host.zig");
 const ModelLists = @import("ModelLists.zig");
@@ -810,8 +811,6 @@ fn checkSharedPreparation(
     }
 }
 
-const AdmissionProgress = enum { no_work, retry_later, progress, admitted };
-
 const LifecycleMeasurement = struct {
     last_service_at: ?std.Io.Clock.Timestamp = null,
     next_trace_at: ?std.Io.Clock.Timestamp = null,
@@ -1449,12 +1448,7 @@ const NativeTurn = struct {
     }
 
     pub noinline fn admitBash(self: *NativeTurn) execution_turn.Admission {
-        return switch (admitBashAttempt(self.run, self.dispatchCapacity(), self.attempts, self.workspace)) {
-            .admitted => .admitted,
-            .no_work => .no_work,
-            .retry_later => .retry_later,
-            .progress => .progress,
-        };
+        return admitBashAttempt(self.run, self.dispatchCapacity(), self.attempts, self.workspace);
     }
 
     pub noinline fn admitRetry(self: *NativeTurn) execution_turn.Admission {
@@ -1476,12 +1470,7 @@ const NativeTurn = struct {
             &due_ms,
         );
         if (scanned) self.scheduled_retry = if (due_ms) |ms| .{ .at_unix_ms = ms } else .none;
-        return switch (progress) {
-            .admitted => .admitted,
-            .no_work => .no_work,
-            .retry_later => .retry_later,
-            .progress => .progress,
-        };
+        return progress;
     }
 
     pub noinline fn scanWork(self: *NativeTurn, paused: bool, capacity: DispatchCapacity) error{Fence}!execution_turn.Work {
@@ -1564,9 +1553,7 @@ const NativeTurn = struct {
     pub noinline fn advanceModelAdmission(self: *NativeTurn) bool {
         const preparation = &self.workspace.model_admission;
         if (!preparation.pending()) return false;
-        if (!self.run.shared.lifecycle.launchAllowed() or
-            (preparation.kind == .message and self.turnsPaused()))
-        {
+        if (!self.run.shared.lifecycle.launchAllowed() or admission_rule.heldByPause(preparation.kind, self.turnsPaused())) {
             preparation.deinit();
             return true;
         }
@@ -1591,26 +1578,17 @@ const NativeTurn = struct {
 
     noinline fn admitModel(self: *NativeTurn, requested: store_module.ModelAdmissionKind) execution_turn.Admission {
         const pending = &self.workspace.model_admission;
-        if (self.pendingModelAdmission()) |kind| {
-            const requested_kind: execution_turn.PendingModelAdmission = if (requested == .tool_continuation) .tool_continuation else .message;
-            if (kind != requested_kind) return .no_work;
-            if (pending.kind == .message and self.turnsPaused()) {
+        const preparation: admission_rule.Preparation = .{ .kind = pending.kind, .pending = pending.pending(), .ready = pending.pendingReady() };
+        const kind = switch (admission_rule.gate(requested, preparation, self.turnsPaused())) {
+            .yield => return .no_work,
+            .drop => {
                 pending.deinit();
                 return .progress;
-            }
-            if (!pending.pendingReady()) return .progress;
-        }
-        return switch (admitNewAttempt(
-            self.run,
-            pending.kind orelse requested,
-            &self.workspace.model_preparation,
-            pending,
-        )) {
-            .admitted => .admitted,
-            .no_work => .no_work,
-            .retry_later => .retry_later,
-            .progress => .progress,
+            },
+            .wait => return .progress,
+            .admit => |admitted| admitted,
         };
+        return admitNewAttempt(self.run, kind, &self.workspace.model_preparation, pending);
     }
 
     pub fn driveTransport(self: *NativeTurn) error{Fence}!void {
@@ -2585,7 +2563,7 @@ fn admitBashAttempt(
     capacity: DispatchCapacity,
     parts: action_attempt.Parts,
     workspace: *Workspace,
-) AdmissionProgress {
+) execution_turn.Admission {
     if (!coverNextCall(run)) return .retry_later;
     const selected = (run.shared.store.nextAction(.bash, capacity) catch |err| {
         run.shared.lifecycle.fenceDispatch("Bash Action selection", err);
@@ -2593,9 +2571,7 @@ fn admitBashAttempt(
     }) orelse return .no_work;
     const attempt = switch (action_attempt.admit(parts, selected, run.settings.bash_timeout_ms, bash_labels)) {
         .attempt => |attempt| attempt,
-        .busy, .none => return .no_work,
-        .refused => return .retry_later,
-        .unattached => return .admitted,
+        .declined => |declined| return declined.answer(.bash),
     };
     const slot = run.slots.at(attempt.token.index);
     std.debug.assert(slot.* == .free);
@@ -2977,7 +2953,7 @@ fn admitNewAttempt(
     kind: store_module.ModelAdmissionKind,
     preparation: *model_adapter.Preparation,
     pending: *store_module.ModelAdmissionPreparation,
-) AdmissionProgress {
+) execution_turn.Admission {
     if (!run.shared.lifecycle.launchAllowed()) {
         pending.deinit();
         return .no_work;
@@ -3014,7 +2990,7 @@ fn admitRetryAttempt(
     preparation: *model_adapter.Preparation,
     scanned: *bool,
     due_ms: *?u64,
-) AdmissionProgress {
+) execution_turn.Admission {
     if (!coverNextCall(run)) return .retry_later;
     const token = run.custody.reserve() orelse return .no_work;
     var admission = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
@@ -3035,7 +3011,7 @@ fn beginAdmittedAttempt(
     permit: *store_module.DispatchPermit,
     preparation: *model_adapter.Preparation,
     started: bool,
-) AdmissionProgress {
+) execution_turn.Admission {
     const slot = run.slots.at(token.index);
     const binding = attachSlot(run, slot, token, permit) catch |err| {
         if (started) preparation.page.close();
@@ -5443,7 +5419,7 @@ test "no-work admission restores only its temporary custody reservation" {
                 .message => admitNewAttempt(&run, .message, &model_preparation, &admission_preparation),
                 .tool_continuation => admitNewAttempt(&run, .tool_continuation, &model_preparation, &admission_preparation),
             };
-            try std.testing.expectEqual(AdmissionProgress.no_work, progress);
+            try std.testing.expectEqual(execution_turn.Admission.no_work, progress);
             try std.testing.expectEqual(baseline, run.slots.occupied);
             try std.testing.expect(host.lifecycle.launchAllowed());
             try std.testing.expectEqual(baseline, execution_state.custody.occupied());
@@ -5564,7 +5540,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
                 .message => admitNewAttempt(&run, .message, &model_preparation, &admission_preparation),
                 .tool_continuation => admitNewAttempt(&run, .tool_continuation, &model_preparation, &admission_preparation),
             };
-            try std.testing.expectEqual(AdmissionProgress.retry_later, progress);
+            try std.testing.expectEqual(execution_turn.Admission.retry_later, progress);
             try std.testing.expect(storage.isFenced());
             try std.testing.expect(!host.lifecycle.launchAllowed());
             try std.testing.expectEqual(baseline, run.slots.occupied);

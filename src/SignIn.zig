@@ -335,24 +335,23 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
             };
             const default_error: ?anyerror = if (published.defaults) |_| null else |err| err;
             if (default_error) |err| try writer.print("Default not saved ({s}).\n", .{@errorName(err)});
-            const activation = published.activation catch |err| {
-                try writer.print("Host activation failed ({s}).\n", .{@errorName(err)});
-                try writer.print("{s}\n", .{@as(core.Failure, if (default_error != null) .defaults_and_host else .host).words()});
-                return @as(?anyerror, default_error orelse err);
-            };
-            if (activation.launch) |*launch| {
-                try host_launch.writeDiagnostics(launch, writer, 0);
-                if (launch.outcome == .failed) {
-                    try writer.print("{s}\n", .{@as(core.Failure, if (default_error != null) .defaults_and_host else .host).words()});
-                    return @as(?anyerror, default_error orelse launch.outcome.failed.cause.err);
-                }
+            if (published.activation) |*activation| {
+                if (activation.launch) |*launch| try host_launch.writeDiagnostics(launch, writer, 0);
+            } else |err| try writer.print("Host activation failed ({s}).\n", .{@errorName(err)});
+            switch (published.host()) {
+                .failed => |cause| {
+                    try writer.print("{s}\n", .{core.Failure.hostDown(default_error != null).words()});
+                    return @as(?anyerror, default_error orelse cause);
+                },
+                .pending => {
+                    try writer.writeAll("Connection saved, not active in the serving Host. Reopen Sign-in for pause/start instructions.\n");
+                    return @as(?anyerror, default_error orelse error.ConnectionNotActive);
+                },
+                .active => {
+                    if (default_error != null) try writer.print("{s}\n", .{core.Failure.defaults.words()});
+                    return default_error;
+                },
             }
-            if (activation.pending) {
-                try writer.writeAll("Connection saved, not active in the serving Host. Reopen Sign-in for pause/start instructions.\n");
-                return @as(?anyerror, default_error orelse error.ConnectionNotActive);
-            }
-            if (default_error != null) try writer.print("{s}\n", .{core.Failure.defaults.words()});
-            return default_error;
         },
     }
 }
@@ -381,40 +380,11 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
             _ = self.state.step(.{ .failed = self.failedKind(failure) });
         },
         .published => |published| {
-            if (published.connection) |connection| switch (connection) {
-                .saved => self.run.saved = connection,
-                .uncertain => {
-                    self.run.saved = connection;
-                    self.issue = "Settings publication unconfirmed. Recheck before using this connection.";
-                    _ = self.state.step(.pending);
-                    ctx.redraw = true;
-                    return;
-                },
-                .failed => |failure| {
-                    self.issue = if (failure.cleanup != null) "Connection not saved. Private key cleanup unconfirmed; exiting Rui prints its path." else "Connection not saved. Edit the fields and retry.";
-                    _ = self.state.step(.{ .failed = .settings });
-                    ctx.redraw = true;
-                    return;
-                },
-            };
-            const default_error: ?anyerror = if (published.defaults) |_| null else |err| err;
-            var activation = published.activation catch {
-                _ = self.state.step(if (self.run.saved != null) .pending else .{ .failed = if (default_error != null) .defaults_and_host else .host });
-                ctx.redraw = true;
-                return;
-            };
-            if (activation.launch) |launch| if (launch.outcome == .failed) {
-                _ = self.state.step(if (self.run.saved != null) .pending else .{ .failed = if (default_error != null) .defaults_and_host else .host });
-                ctx.redraw = true;
-                return;
-            };
-            if (activation.pending) {
-                _ = self.state.step(.pending);
-            } else {
-                activation.default_failed = default_error != null;
-                _ = self.state.step(.connected);
-                if (self.on_done) |done| try done(self.userdata.?, ctx, activation);
-            }
+            const settled = published.settled(self.run.saved != null);
+            if (settled.landing.keep_connection) self.run.saved = published.connection;
+            if (settled.landing.issue) |words| self.issue = words;
+            _ = self.state.step(settled.landing.input);
+            if (settled.connected) |activation| if (self.on_done) |done| try done(self.userdata.?, ctx, activation);
         },
     }
     ctx.redraw = true;

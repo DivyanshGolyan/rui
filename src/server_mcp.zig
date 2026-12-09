@@ -14,6 +14,7 @@ const server_mcp_result = @import("server_mcp_result.zig");
 const complete = server_mcp_result.complete;
 const renderResult = server_mcp_result.renderResult;
 const result_fault = @import("result_fault.zig");
+const NotRun = result_text.NotRun;
 
 const server_settings = @import("server_mcp_settings.zig");
 const nowMs = server_settings.nowMs;
@@ -113,13 +114,9 @@ pub const Calls = struct {
         const limits = callLimits(parts, servers, call.server.slice());
         active.attempt = switch (action_attempt.admit(limits.parts, call, limits.timeout_ms, labels)) {
             .attempt => |attempt| attempt,
-            .busy, .refused => {
+            .declined => |declined| {
                 active.freeLocal(results.allocator);
-                return .retry_later;
-            },
-            .none, .unattached => {
-                active.freeLocal(results.allocator);
-                return .admitted;
+                return declined.answer(.hosted_call);
             },
         };
         prepare(results, servers, active) catch |err| {
@@ -257,11 +254,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     const input = try arena.create(store.ActionExecutionInput);
     try active.store.readActionExecutionInput(.mcp, active.attempt.binding, input);
     active.profile = @import("tool_record.zig").Runner.mcp.resultProfile(input.runner.mcp.bash_offered);
-    const config = servers.find(input.runner.mcp.server.slice()) orelse {
-        const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{input.runner.mcp.server.slice()});
-        settle(active, .spawn_failed, text);
-        return;
-    };
+    const config = servers.find(input.runner.mcp.server.slice()) orelse return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, input.runner.mcp.server.slice()));
     const arguments = try readContent(active.store, arena, input.arguments);
     var turn: std.Io.Writer.Allocating = .init(arena);
     try protocol.writeShape(&turn.writer, .{protocol.Hole.decimal}, .{active.attempt.binding.turn_id});
@@ -283,28 +276,11 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
                 active.sign_in_generation = ready.generation;
                 break :target .{ .http = ready.server };
             },
-            .hold => {
-                const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is renewing its sign-in; try again shortly (mcp_sign_in_renewing).", .{config.name()});
-                settle(active, .spawn_failed, text);
-                return;
-            },
-            .sign_in => |reason| {
-                const why = switch (reason) {
-                    .none, .refused => "it refused the saved sign-in",
-                    .expired => "the saved sign-in expired",
-                    .more_scope => "it needs more access than the saved sign-in grants",
-                };
-                const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} needs a new sign-in: {s}. The person signs in again with rui mcp sign-in {s} (mcp_sign_in_required).", .{ config.name(), why, config.name() });
-                settle(active, .spawn_failed, text);
-                return;
-            },
+            .hold => return settle(active, .spawn_failed, try NotRun.text(.renewing, arena, config.name())),
+            .sign_in => |reason| return settle(active, .spawn_failed, try NotRun.text(.{ .sign_in = reason }, arena, config.name())),
         },
         .connected => |connection| .{ .stdio = connection },
-        .probing, .unavailable => {
-            const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{config.name()});
-            settle(active, .spawn_failed, text);
-            return;
-        },
+        .probing, .unavailable => return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, config.name())),
     };
     const now = std.Io.Clock.Timestamp.now(results.io, .awake);
     const launch_result = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
