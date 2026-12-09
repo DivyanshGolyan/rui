@@ -319,11 +319,17 @@ pub const Shared = struct {
     open_lines: ?*const @import("line_intake.zig").OpenLines = null,
 };
 
+pub const CatalogUrl = union(enum) {
+    default,
+    off,
+    url: []const u8,
+};
+
 pub const Settings = struct {
     bash_path: []const u8 = server_host.default_bash_path,
     bash_timeout_ms: u64 = server_host.default_bash_timeout_ms,
     background_after_ms: u64 = @import("host_settings.zig").default_background_after_ms,
-    catalog_url: ?[]const u8 = null,
+    catalog_url: CatalogUrl = .default,
     failed_response_store: ?std.Io.Dir = null,
     limits: Limits = .{},
     providers: *const providers.Providers = &providers.none,
@@ -963,8 +969,11 @@ fn withCallRegions(run: *Run, workspace: *Workspace) void {
         if (kind != .catalog) if (url) |owned| run.shared.allocator.free(owned);
     };
     resolveListingUrls(run, &listing_urls);
-    const catalog_url = run.settings.catalog_url orelse "https://models.dev/api.json";
-    listing_urls.set(.catalog, catalog_url);
+    listing_urls.set(.catalog, switch (run.settings.catalog_url) {
+        .default => "https://models.dev/api.json",
+        .off => null,
+        .url => |url| url,
+    });
     for (listing_urls.values, &workspace.listings.values) |url, *work| work.url = url;
     withReactor(run, workspace, budget, listing_urls);
 }
