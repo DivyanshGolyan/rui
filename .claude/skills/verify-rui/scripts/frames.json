@@ -6154,6 +6154,75 @@
       "absent": ["What shall we work on?", "No matching sessions"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "search-lands-tool",
+      "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+      "open": "overview",
+      "needs": [
+        "start"
+      ],
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "wait": "Schema migration"
+        },
+        {
+          "mouse": {
+            "at": "⌕",
+            "do": "click"
+          }
+        },
+        {
+          "text": "excerpt"
+        },
+        {
+          "sleep": 1.5
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Fail with an excerpt"
+        },
+        {
+          "wait": "Bash failed. Exit code: 1."
+        },
+        {
+          "gone": "Opening tool output…"
+        }
+      ],
+      "expect": [
+        "Fail with an excerpt",
+        "unknown option --help"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "overview-printable-ignored",
       "note": "The list ignores printable input and has no command path",
       "open": "overview",
