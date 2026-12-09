@@ -1153,6 +1153,22 @@ test "word movement skips separators and stops at word edges" {
     try std.testing.expectEqualStrings("/三", editor.text()[editor.cursor()..]);
 }
 
+test "every Option-arrow encoding moves the caret by a word" {
+    for ([_][2][]const u8{ .{ "\x1b[1;3D", "\x1b[1;3C" }, .{ "\x1b[1;3:1D", "\x1b[1;3:1C" }, .{ "\x1bb", "\x1bf" } }) |keys| {
+        var storage: [80]u8 = undefined;
+        var editor: Editor = .init(&storage);
+        var stream: Typing = .{};
+        _ = stream.send(&editor, "first draft");
+        _ = stream.send(&editor, keys[0]);
+        _ = stream.send(&editor, "_");
+        try std.testing.expectEqualStrings("first _draft", editor.text());
+        try std.testing.expectEqual(@as(usize, 7), editor.cursor());
+        _ = stream.send(&editor, keys[1]);
+        _ = stream.send(&editor, "!");
+        try std.testing.expectEqualStrings("first _draft!", editor.text());
+    }
+}
+
 test "Shift-Enter sent as ESC CR adds a line at the caret, as every Alt-Enter does" {
     var storage: [64]u8 = undefined;
     for ([_][]const u8{ "\x1b\r", "\x1b[13;3u", "\x1b[13;3;13u", "\x1b[27;3;13~" }) |alt_enter| {

@@ -160,12 +160,27 @@ test "Keys panel aligns strong keys and plain meanings over every width through 
     };
 }
 
+/// Test support: keeps each pick, as the settings core does, for the test to pass back down.
+const Picks = struct {
+    selected: usize = 0,
+
+    fn back(raw: *anyopaque, entry: usize) void {
+        const picks: *Picks = @ptrCast(@alignCast(raw));
+        picks.selected = entry;
+    }
+
+    fn of(picks: *Picks) Panel.KeyList.Picked {
+        return .{ .selected = picks.selected, .on_pick = .{ .userdata = picks, .picked = back } };
+    }
+};
+
 test "SUI-206 the keys panel takes the dialog palette at every colour depth, and a highlight keeps the ground's reverse and underline" {
     var blocks = [_]Panel.Block{ .{ .first = 0, .end = 1 }, .{ .first = 1, .end = 3 } };
     for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ true, false }) |unicode| {
         const caps: Caps = .{ .depth = depth, .unicode = unicode };
         const look: Dialog.Look = .of(caps);
         var list = panel(caps);
+        var picks: Picks = .{};
         try std.testing.expect(std.meta.eql(look.ground, list.style.ground));
         try std.testing.expect(std.meta.eql(look.quiet, list.style.quiet));
         try std.testing.expect(std.meta.eql(look.selection, list.style.selection));
@@ -174,6 +189,7 @@ test "SUI-206 the keys panel takes the dialog palette at every colour depth, and
         try std.testing.expect(std.meta.eql(look.title, list.strong));
 
         list.blocks = &blocks;
+        list.present(list, picks.of());
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -181,8 +197,9 @@ test "SUI-206 the keys panel takes the dialog palette at every colour depth, and
         _ = try list.widget().draw(context);
         try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
         try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .none, .type = .motion, .mods = .{}, .row = 0, .col = 5 } });
+        list.present(list, picks.of());
         const surface = try list.widget().draw(context);
-        try std.testing.expectEqual(@as(usize, 1), list.at.selected);
+        try std.testing.expectEqual(@as(usize, 1), picks.selected);
 
         const selected = surface.readCell(0, 1).style;
         try std.testing.expect(std.meta.eql(look.selection.bg, selected.bg));
@@ -207,12 +224,12 @@ test "Keys page headings and spacers are the only rows that are not selectable, 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var list = panel(.{});
-        list.at.selected = start;
+        var picks: Picks = .{ .selected = start };
+        list.present(list, picks.of());
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         const context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 20 }, .cell_size = .{} };
         _ = try list.widget().draw(context);
         try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = codepoint } });
-        _ = try list.widget().draw(context);
-        try std.testing.expect(fields[list.at.selected].selectable);
+        try std.testing.expect(fields[picks.selected].selectable);
     };
 }
