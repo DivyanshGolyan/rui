@@ -1,6 +1,7 @@
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const tool_fold = @import("tool_fold.zig");
+const tool_input = @import("tool_input.zig");
 const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const protocol = @import("protocol.zig");
@@ -1695,7 +1696,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
         .failure => |failure| return reads.failRead(failure),
     };
     var text: PartText = .{};
-    try text.read(reads, &display);
+    try text.read(reads, &display, side);
     const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .row = false, .part = side };
     try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);
@@ -1722,14 +1723,18 @@ fn partLabel(sink: anytype, side: tool_fold.Side, mark: ?struct { target: Collap
     try sink.feed(Mark.reset ++ "\n");
 }
 
-/// A part's text: its length, and a short part's bytes, read once to learn whether it shows whole.
+/// A part's text: its length, and a short part's bytes, read once to learn whether it shows whole. A call's arguments
+/// read as `key: value` lines when they are a JSON object, else as sent.
 const PartText = struct {
     length: usize = 0,
+    flat: bool = false,
     small: SmallPart = .{},
 
-    fn read(self: *PartText, reads: client.SessionReads, display: *const value_reads.Display) !void {
-        self.length = display.length;
-        if (self.length <= collapse_bytes) try stream(reads, display, &self.small);
+    fn read(self: *PartText, reads: client.SessionReads, display: *const value_reads.Display, side: tool_fold.Side) !void {
+        const flat = if (side == .input) try flatLength(reads, display) else null;
+        self.flat = flat != null;
+        self.length = flat orelse display.length;
+        if (self.length <= collapse_bytes) try self.pass(reads, display, &self.small);
     }
 
     fn long(self: *const PartText) bool {
@@ -1739,9 +1744,38 @@ const PartText = struct {
     /// The whole text into `target`: from the bytes held when short, else read again.
     fn feedTo(self: *const PartText, reads: client.SessionReads, display: *const value_reads.Display, target: anytype) !void {
         if (self.length <= collapse_bytes) return target.feed(self.small.bytes[0..self.small.length]);
-        try stream(reads, display, target);
+        try self.pass(reads, display, target);
+    }
+
+    /// Streams the text into `target`, as `key: value` lines when flat.
+    fn pass(self: *const PartText, reads: client.SessionReads, display: *const value_reads.Display, target: anytype) !void {
+        if (!self.flat) return stream(reads, display, target);
+        var lines: tool_input.Lines(@TypeOf(target)) = .{ .sink = target };
+        try stream(reads, display, &lines);
+        try lines.finish();
     }
 };
+
+/// How long a tool input is once shown as `key: value` lines, or null when it is not a JSON object and shows as sent.
+fn flatLength(reads: client.SessionReads, display: *const value_reads.Display) !?usize {
+    const Probe = struct {
+        lines: tool_input.Lines(*tool_input.Count),
+        refused: bool = false,
+
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            if (self.refused) return;
+            self.lines.feed(bytes) catch {
+                self.refused = true;
+            };
+        }
+    };
+    var count: tool_input.Count = .{};
+    var probe: Probe = .{ .lines = .{ .sink = &count } };
+    try stream(reads, display, &probe);
+    if (probe.refused) return null;
+    probe.lines.finish() catch return null;
+    return count.bytes;
+}
 
 /// A short part's bytes.
 const SmallPart = struct {

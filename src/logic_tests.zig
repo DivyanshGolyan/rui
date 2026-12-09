@@ -374,6 +374,7 @@ const cores = .{
     .{ "timer_interval.zig", @import("timer_interval.zig") },
     .{ "tool_digests_generated.zig", @import("tool_digests_generated.zig") },
     .{ "tool_fold.zig", @import("tool_fold.zig") },
+    .{ "tool_input.zig", @import("tool_input.zig") },
     .{ "tool_line.zig", @import("tool_line.zig") },
     .{ "tool_name.zig", @import("tool_name.zig") },
     .{ "tool_presentation.zig", @import("tool_presentation.zig") },
