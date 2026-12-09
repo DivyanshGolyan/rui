@@ -713,7 +713,7 @@ class CandidatePlanTest(unittest.TestCase):
             'host-launch-integration', 'host-process-test', 'host-stop-integration', 'read-image-integration',
             'request-wait-integration'}),
         'shared helper imported through a helper': (['tests/integration/tool_profile_fixture.py'], {'human-cli-integration'}),
-        'shared helper of a live-MySQL fixture': (['tests/integration/mysql_server.py'], {'settings-integration', 'test-logic'}),
+        'shared helper of a live-MySQL fixture': (['tests/integration/mysql_server.py'], {'settings-integration', 'test-logic', 'test-store'}),
         'shared helper no fixture imports': (['tests/integration/proc_sample.py'], set()),
         'broad helper runs its own contract, not its importers': (['tests/integration/host_process.py'], {'host-process-test', 'ts-client'}),
         'fixture script that other fixtures import': (['tests/integration/settings_fixture.py'], {

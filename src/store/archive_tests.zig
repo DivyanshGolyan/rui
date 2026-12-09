@@ -1412,6 +1412,7 @@ test "MySQL plans a page's work rows through the Session key and keyed probes" {
             try std.testing.expect(std.mem.indexOf(u8, plan, "turn_session_latest") != null);
             try expectKeyedOn(plan, "admission", "session_ref=");
             try std.testing.expect(std.mem.indexOf(u8, plan, "command_stop_exclusion") != null);
+            try expectKeyedOn(plan, "direct_command", "action_id=");
         }
     }.run);
 }
