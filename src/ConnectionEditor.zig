@@ -348,9 +348,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const active = self.activeEditor();
     for (std.enums.values(Field), &self.fields) |field, *row| {
         if (self.form.submitted) row.selectable = false;
-        // A typed field keeps the whole value width from the first frame, so typing never widens the dialog.
-        if (field != .authentication) row.reserve = width;
         if (self.editor(field)) |input| {
+            // A field that can be typed into keeps the whole value width from the first frame, so typing never widens the dialog.
+            row.reserve = width;
             const shown = try view(ctx, input, field == .source and self.form.authentication.masked(), active == field, width);
             if (field != .label or !self.label_kept_outside_editor or input.text().len != 0) row.value = shown.text;
             if (active == field and width > 0) caret = .{ .field = @backingInt(field), .col = Panel.value_column + shown.caret };

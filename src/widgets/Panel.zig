@@ -1777,3 +1777,42 @@ test "a naturally sized panel is as wide as its widest row and as tall as its ro
         try std.testing.expectEqual(surface.size.height - 1, tight.size.height);
     };
 }
+
+test "Panel idle actions keep their columns, take quiet ink, and never take the cursor, a click or a hover" {
+    const actions: []const []const u8 = &.{ "Add", "Edit", "Remove" };
+    const size: vxfw.DrawContext = .{ .arena = undefined, .cell_arena = undefined, .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
+    for ([_]bool{ false, true }) |stacked| for ([_]u8{ 0b000, 0b001, 0b010, 0b100, 0b110, 0b111 }) |mask| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var draw_ctx = size;
+        draw_ctx.arena = arena.allocator();
+        draw_ctx.cell_arena = arena.allocator();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var fixture: Fixture = .{};
+        var plain: Self = .{ .props = .{ .title = "Title", .fields = &.{.{ .label = "One", .value = "1" }}, .actions = actions, .stacked_actions = stacked } };
+        var panel: Self = .{ .props = .{ .title = "Title", .fields = &.{.{ .label = "One", .value = "1" }}, .actions = actions, .stacked_actions = stacked, .idle_actions = mask, .userdata = &fixture, .on_activate = Fixture.activateRow } };
+        const before = try plain.widget().draw(draw_ctx);
+        const drawn = try panel.widget().draw(draw_ctx);
+        // Every action keeps the column (and row) it has with nothing idle.
+        for (before.buffer, drawn.buffer) |want, got| try std.testing.expectEqualStrings(want.char.grapheme, got.char.grapheme);
+        for (actions, 0..) |label, at| {
+            const idle = mask & (@as(u8, 1) << @intCast(at)) != 0;
+            const where: struct { col: u16, row: u16 } = found: for (0..drawn.size.height) |row| {
+                for (0..drawn.size.width) |col| if (std.mem.eql(u8, drawn.readCell(@intCast(col), @intCast(row)).char.grapheme, label[0..1]) and
+                    std.mem.eql(u8, drawn.readCell(@intCast(col + 1), @intCast(row)).char.grapheme, label[1..2]))
+                    break :found .{ .col = @intCast(col), .row = @intCast(row) };
+            } else return error.TestUnexpectedResult;
+            if (idle) try std.testing.expectEqual(quietOn(panel.style().quiet, panel.style().ground), drawn.readCell(where.col, where.row).style);
+            fixture.activated = null;
+            try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .none, .type = .motion, .mods = .{}, .row = @intCast(where.row), .col = @intCast(where.col) } });
+            try std.testing.expect(panel.hover.pointing != idle);
+            try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(where.row), .col = @intCast(where.col) } });
+            try std.testing.expectEqual(@as(?usize, if (idle) null else 1 + at), fixture.activated);
+        }
+        // Up and Down from either end visit every live row and no idle one.
+        for ([_]u21{ vaxis.Key.down, vaxis.Key.up }) |key| for (0..6) |_| {
+            try pressKey(&panel, &ctx, key);
+            try std.testing.expect(panel.selectable(panel.cursor.selected));
+        };
+    };
+}

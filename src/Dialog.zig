@@ -217,7 +217,6 @@ test "a held dialog box only grows while its page stays open, keeps its top edge
     const blank: vxfw.Text = .{ .text = "" };
     const look: Look = .of(.{ .unicode = true });
     const ctx: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 100, .height = 40 }, .cell_size = .{} };
-    const screen: vxfw.Size = .{ .width = 100, .height = 40 };
     var hold: Hold = .{};
     const Step = struct { content: vxfw.Size, page: u32 = 1, screen: vxfw.Size = .{ .width = 100, .height = 40 }, box: vxfw.Size, top: u16 };
     for ([_]Step{
@@ -246,5 +245,4 @@ test "a held dialog box only grows while its page stays open, keeps its top edge
         try std.testing.expect(held.origin.row >= inset.height and held.origin.row + step.box.height + inset.height <= step.screen.height);
         if (!std.meta.eql(content.size, step.box)) try std.testing.expectEqual(content.size, held.surface.children[0].surface.size);
     }
-    _ = screen;
 }
