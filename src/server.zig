@@ -199,6 +199,20 @@ const Intake = struct {
             self.state = intake_transitions.Exchange.next(self.state, event) orelse unreachable;
         }
 
+        /// Hands the exchange's next step to a worker: a complete body to receive, or a reply to fill.
+        fn handOver(self: *Exchange, job: enum { receive, fill }) void {
+            switch (job) {
+                .receive => {
+                    self.job = .receive;
+                    self.apply(.body_complete);
+                },
+                .fill => {
+                    self.job = .fill;
+                    self.apply(.fill_requested);
+                },
+            }
+        }
+
         owner: *Intake,
         fd: std.posix.fd_t,
         accepted_at_ns: u64,
@@ -370,94 +384,94 @@ const Intake = struct {
             if (result == 0) return error.UnexpectedEndOfBody;
             const bytes = buffer[0..@intCast(result)];
             var consumed: usize = 0;
-            if (self.state == .header) {
-                for (bytes) |byte| {
-                    if (self.header_bytes.items.len == protocol.max_header_bytes) return error.HeaderTooLarge;
-                    try self.header_bytes.append(self.owner.facts.allocator, byte);
-                    consumed += 1;
-                    const header = self.header_bytes.items;
-                    if (self.route == null and std.mem.endsWith(u8, header, "\r\n")) {
-                        self.route = try HeaderReader.parseRoute(header[0 .. header.len - 2]);
-                        if (self.owner.facts.intake_capacity < product_defaults.intake_capacity) {
-                            var ordinary: usize = 0;
-                            var control: usize = 0;
-                            var discovery: usize = 0;
-                            for (self.owner.exchanges.items) |peer| {
-                                if (peer.route) |route| {
-                                    if (peer.state == .closed or
-                                        (peer.state == .retired and peer.canCleanupOnIntake())) continue;
-                                    if (route.isControl()) {
-                                        control += 1;
-                                    } else if (route == .host_info) {
-                                        discovery += 1;
-                                    } else if (route != .line) ordinary += 1;
-                                }
-                            }
-                            if (self.route == .line) {} else if (self.route.?.isControl()) {
-                                if (control > 2) return error.ControlCapacity;
-                            } else if (self.route == .host_info) {
-                                if (discovery > 1) return error.DiscoveryCapacity;
-                            } else if (ordinary > self.owner.facts.intake_capacity) return error.ClientCapacity;
-                        }
-                        if (!self.route.?.isControl() and self.route != .host_info)
-                            self.owner.probes.traceSubject("ordinary_classification_released", "route", @tagName(self.route.?));
-                    }
-                    if (!std.mem.endsWith(u8, header, "\r\n\r\n")) continue;
-                    self.header = try HeaderReader.parseFields(header, self.route.?);
-                    if (self.route == .unsupported_control) return error.UnsupportedControl;
-                    if (self.route == .line) return self.owner.upgradeLine(self, bytes[consumed..]);
-                    self.number = try nextRequestNumber(&self.owner.requests);
-                    switch (self.route.?) {
-                        inline else => |route| self.owner.probes.traceRequest("connection_request_" ++ @tagName(route), self.number.?, null),
-                    }
-                    const limit: u64 = switch (self.route.?) {
-                        .host_info => protocol.max_host_info_request_bytes,
-                        .host_stop => protocol.max_host_stop_request_bytes,
-                        .host_pause => protocol.max_host_pause_request_bytes,
-                        .tools_reload => protocol.max_tools_reload_request_bytes,
-                        .session_search => protocol.max_session_search_request_bytes,
-                        .action_publish => protocol.shapeBytes(protocol.action_publish_request),
-                        .app_call_claim => protocol.app_call_claim_request_bytes,
-                        .app_call_result => protocol.shapeBytes(protocol.app_call_result_request),
-                        .history_import_begin => protocol.shapeBytes(protocol.history_import_begin_request),
-                        .history_import_item => protocol.shapeBytes(protocol.history_import_item_request),
-                        .history_import_seal => protocol.shapeBytes(protocol.history_import_seal_request),
-                        inline else => |route| if (comptime route.commandKind()) |kind|
-                            if (command_spec.spec(kind).is_control) command_spec.spec(kind).Request.maxBytes(protocol).? else std.math.maxInt(u64)
-                        else
-                            std.math.maxInt(u64),
-                    };
-                    if (self.header.content_length > limit) return error.RequestTooLarge;
-                    const request_length = try self.reserveEnvironment();
-                    const ingress = try createUnfilled(self.owner.facts.allocator, wire_request.Ingress);
-                    ingress.init(self.owner.facts.allocator, .{
-                        .io = self.owner.facts.io,
-                        .content_length = request_length,
-                        .scratch_path = self.owner.facts.lease.paths.scratch.slice(),
-                        .request_number = self.number.?,
-                        .content_faults = self.owner.probes.contentFaults(),
-                        .retained_scratch = &self.retained_scratch,
-                        .scratch_budget = self.owner.facts.retention.sharedBudget(),
-                        .expected_kind = self.route.?.kind(),
-                    });
-                    self.ingress = ingress;
-                    self.apply(.header_parsed);
-                    self.header_bytes.deinit(self.owner.facts.allocator);
-                    self.header_bytes = .empty;
-                    break;
-                }
+            if (self.state == .header) consumed = try self.readHeader(bytes) orelse return;
+            if (self.state == .body) try self.readBody(bytes[consumed..]);
+        }
+
+        /// Takes header bytes until the header ends, then starts the body. Returns how many bytes the header
+        /// took, or null when the exchange became a line, which takes the rest itself.
+        fn readHeader(self: *Exchange, bytes: []const u8) !?usize {
+            var consumed: usize = 0;
+            for (bytes) |byte| {
+                if (self.header_bytes.items.len == protocol.max_header_bytes) return error.HeaderTooLarge;
+                try self.header_bytes.append(self.owner.facts.allocator, byte);
+                consumed += 1;
+                const header = self.header_bytes.items;
+                if (self.route == null and std.mem.endsWith(u8, header, "\r\n")) try self.classify(header[0 .. header.len - 2]);
+                if (!std.mem.endsWith(u8, header, "\r\n\r\n")) continue;
+                if (!try self.headerComplete(bytes[consumed..])) return null;
+                break;
             }
-            if (self.state != .body) return;
+            return consumed;
+        }
+
+        /// The request line names the route; intake refuses it when its class is full.
+        fn classify(self: *Exchange, request_line: []const u8) !void {
+            self.route = try HeaderReader.parseRoute(request_line);
+            if (self.owner.facts.intake_capacity < product_defaults.intake_capacity) try self.admit();
+            if (!self.route.?.isControl() and self.route != .host_info)
+                self.owner.probes.traceSubject("ordinary_classification_released", "route", @tagName(self.route.?));
+        }
+
+        /// Counts the open exchanges by class (this one included) and asks intake_transitions.Admission whether this route fits.
+        fn admit(self: *Exchange) !void {
+            var load: intake_transitions.Admission = .{};
+            for (self.owner.exchanges.items) |peer| {
+                const route = peer.route orelse continue;
+                if (peer.state == .closed or (peer.state == .retired and peer.canCleanupOnIntake())) continue;
+                load.count(route.admission());
+            }
+            const refusal = load.refusal(self.route.?.admission(), self.owner.facts.intake_capacity) orelse return;
+            return switch (refusal) {
+                .control => error.ControlCapacity,
+                .discovery => error.DiscoveryCapacity,
+                .client => error.ClientCapacity,
+            };
+        }
+
+        /// The header is whole: parse it and open the body. Returns false when the exchange became a line instead.
+        fn headerComplete(self: *Exchange, rest: []const u8) !bool {
+            self.header = try HeaderReader.parseFields(self.header_bytes.items, self.route.?);
+            if (self.route == .unsupported_control) return error.UnsupportedControl;
+            if (self.route == .line) {
+                try self.owner.upgradeLine(self, rest);
+                return false;
+            }
+            self.number = try nextRequestNumber(&self.owner.requests);
+            switch (self.route.?) {
+                inline else => |route| self.owner.probes.traceRequest("connection_request_" ++ @tagName(route), self.number.?, null),
+            }
+            if (self.header.content_length > requestLimit(self.route.?)) return error.RequestTooLarge;
+            const request_length = try self.reserveEnvironment();
+            const ingress = try createUnfilled(self.owner.facts.allocator, wire_request.Ingress);
+            ingress.init(self.owner.facts.allocator, .{
+                .io = self.owner.facts.io,
+                .content_length = request_length,
+                .scratch_path = self.owner.facts.lease.paths.scratch.slice(),
+                .request_number = self.number.?,
+                .content_faults = self.owner.probes.contentFaults(),
+                .retained_scratch = &self.retained_scratch,
+                .scratch_budget = self.owner.facts.retention.sharedBudget(),
+                .expected_kind = self.route.?.kind(),
+            });
+            self.ingress = ingress;
+            self.apply(.header_parsed);
+            self.header_bytes.deinit(self.owner.facts.allocator);
+            self.header_bytes = .empty;
+            return true;
+        }
+
+        fn readBody(self: *Exchange, bytes: []const u8) !void {
             if (self.route != .host_info)
                 self.deadline = @as(i128, nowNs(self.owner.facts.io)) + 60 * std.time.ns_per_s;
+            var consumed: usize = 0;
             if (self.route == .message) {
-                consumed += try self.receiveEnvironment(bytes[consumed..]);
+                consumed = try self.receiveEnvironment(bytes);
                 if (consumed == bytes.len) return;
             }
             if (self.route == .configure or self.route == .message) {
                 try self.input.appendSlice(self.owner.facts.allocator, bytes[consumed..]);
-                self.job = .receive;
-                self.apply(.body_complete);
+                self.handOver(.receive);
             } else self.apply(try self.receive(bytes[consumed..]));
         }
 
@@ -686,141 +700,177 @@ const Intake = struct {
         while (true) {
             self.serveLineWake();
             applyStop(self.lifecycle);
-            if (self.lifecycle.stopping()) {
-                if (self.lifetime) |lifetime| lifetime.armShutdownDeadline();
-                for (self.exchanges.items) |exchange| exchange.retireUnhanded();
-            }
-            self.serviceWorkers();
-            if (self.lifecycle.stopping() and listener_open.*) {
-                listener.deinit(self.facts.io);
-                listener_open.* = false;
-                unbind(endpoint);
-            }
+            self.honorStop(listener, listener_open, endpoint);
             const now: i128 = nowNs(self.facts.io);
-            self.polls.clearRetainingCapacity();
-            try self.polls.append(self.facts.allocator, .{ .fd = if (listener_open.* and now >= accept_retry_at) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
-            try self.polls.append(self.facts.allocator, .{ .fd = self.wake[0], .events = std.posix.POLL.IN, .revents = 0 });
-            var wake_at: i128 = now + std.time.ns_per_s;
-            if (listener_open.* and now < accept_retry_at) wake_at = @min(wake_at, accept_retry_at);
-            for (self.exchanges.items) |exchange| {
-                var fd: std.posix.fd_t = -1;
-                var events: i16 = std.posix.POLL.IN;
-                switch (exchange.state) {
-                    .header, .body => {
-                        if (now >= exchange.deadline) {
-                            exchange.fail(error.TransferInactive);
-                            wake_at = now;
-                        } else {
-                            fd = exchange.fd;
-                            wake_at = @min(wake_at, exchange.deadline);
-                        }
-                    },
-                    .ready => if (exchange.route.?.atomicOnly()) {
-                        exchange.apply(.prepare);
-                        exchange.prepare() catch |err| exchange.fail(err);
-                        wake_at = now;
-                    },
-                    .reply => {
-                        if (exchange.reply) |reply| {
-                            switch (reply.next(now)) {
-                                .retire => {
-                                    exchange.apply(.reply_done);
-                                    wake_at = now;
-                                },
-                                .fill => {
-                                    exchange.job = .fill;
-                                    exchange.apply(.fill_requested);
-                                },
-                                .write => |deadline| {
-                                    fd = exchange.fd;
-                                    events = std.posix.POLL.OUT;
-                                    wake_at = @min(wake_at, deadline);
-                                },
-                                .wait => |until| wake_at = @min(wake_at, until),
-                            }
-                        } else {
-                            exchange.apply(.reply_done);
-                            wake_at = now;
-                        }
-                    },
-                    .working, .retired, .closed => {},
-                }
-                try self.polls.append(self.facts.allocator, .{ .fd = fd, .events = events, .revents = 0 });
-            }
-            const lines_base = self.polls.items.len;
-            try self.lines.appendPolls(self.facts.allocator, &self.polls, nowNs(self.facts.io) / std.time.ns_per_ms);
-            const lines_end = self.polls.items.len;
-            self.serviceWorkers();
-            for (self.exchanges.items) |exchange| {
-                if (exchange.state == .working) continue;
-                if (exchange.cleanup_retry_at > now) {
-                    wake_at = @min(wake_at, exchange.cleanup_retry_at);
-                } else if (exchange.state == .closed) wake_at = now;
-            }
-            if (self.lines.deadline()) |at| wake_at = @min(wake_at, @as(i128, @intCast(at)) * std.time.ns_per_ms);
-            const wait_ms: c_int = @intCast(@divFloor(@max(wake_at - now, 0) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+            const plan = try self.fillPolls(listener, listener_open.*, accept_retry_at, now);
+            const wait_ms: c_int = @intCast(@divFloor(@max(plan.wake_at - now, 0) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
             const count = std.c.poll(self.polls.items.ptr, @intCast(self.polls.items.len), wait_ms);
             if (count < 0 and std.posix.errno(count) != .INTR) return error.IntakePollFailed;
-            self.lines.service(self.polls.items[lines_base..lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
-            for (self.exchanges.items, self.polls.items[2..][0..self.exchanges.items.len]) |exchange, poll| {
-                if (poll.revents == 0) continue;
-                switch (exchange.state) {
-                    .header, .body => exchange.read() catch |err| exchange.fail(err),
-                    .reply => {
-                        const reply = exchange.reply.?;
-                        const complete = reply.advance(exchange.fd) catch |err| {
-                            if (self.store.isFenced()) self.lifecycle.fenceDispatch("reply content", err);
-                            exchange.apply(.reply_done);
-                            continue;
-                        };
-                        if (complete) exchange.apply(.reply_done);
-                    },
-                    else => {},
-                }
-            }
+            self.lines.service(self.polls.items[plan.lines_base..plan.lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
+            self.serviceReady();
             self.retireExchanges();
             self.lines.reap(nowNs(self.facts.io) / std.time.ns_per_ms);
             if (self.lines.takeCloses()) self.lifecycle.wakeDispatch();
             if (!listener_open.* and self.exchanges.items.len == 0 and self.lines.count == 0) return failure orelse error.EffectAwareShutdown;
             if (!listener_open.* or self.polls.items[0].revents == 0) continue;
-            for (0..16) |_| {
-                if (self.facts.intake_capacity < product_defaults.intake_capacity and
-                    self.exchanges.items.len >= self.facts.intake_capacity + 3)
-                {
-                    for (self.exchanges.items, 0..) |peer, peer_index| {
-                        if (peer.state == .header and peer.route == null) {
-                            const destroyed = peer.destroy();
-                            std.debug.assert(destroyed);
-                            _ = self.exchanges.orderedRemove(peer_index);
-                            break;
-                        }
+            try self.acceptBurst(listener, &accept_retry_at, &failure);
+        }
+    }
+
+    /// Once the Host is stopping: arm the shutdown deadline, retire unhanded exchanges, and close the listener.
+    fn honorStop(self: *Intake, listener: *std.Io.net.Server, listener_open: *bool, endpoint: *host_endpoint.Endpoint) void {
+        if (self.lifecycle.stopping()) {
+            if (self.lifetime) |lifetime| lifetime.armShutdownDeadline();
+            for (self.exchanges.items) |exchange| exchange.retireUnhanded();
+        }
+        self.serviceWorkers();
+        if (self.lifecycle.stopping() and listener_open.*) {
+            listener.deinit(self.facts.io);
+            listener_open.* = false;
+            unbind(endpoint);
+        }
+    }
+
+    const PollPlan = struct { wake_at: i128, lines_base: usize, lines_end: usize };
+
+    /// Fills `polls` (listener, wake pipe, one per exchange, then lines) and says when the poll must wake.
+    fn fillPolls(self: *Intake, listener: *std.Io.net.Server, listener_open: bool, accept_retry_at: i128, now: i128) !PollPlan {
+        self.polls.clearRetainingCapacity();
+        try self.polls.append(self.facts.allocator, .{ .fd = if (listener_open and now >= accept_retry_at) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
+        try self.polls.append(self.facts.allocator, .{ .fd = self.wake[0], .events = std.posix.POLL.IN, .revents = 0 });
+        var wake_at: i128 = now + std.time.ns_per_s;
+        if (listener_open and now < accept_retry_at) wake_at = @min(wake_at, accept_retry_at);
+        for (self.exchanges.items) |exchange| try self.polls.append(self.facts.allocator, pollFor(exchange, now, &wake_at));
+        const lines_base = self.polls.items.len;
+        try self.lines.appendPolls(self.facts.allocator, &self.polls, nowNs(self.facts.io) / std.time.ns_per_ms);
+        const lines_end = self.polls.items.len;
+        self.serviceWorkers();
+        self.cleanupWake(now, &wake_at);
+        return .{ .wake_at = wake_at, .lines_base = lines_base, .lines_end = lines_end };
+    }
+
+    /// What an exchange waits on this pass, advancing the steps that need no wait.
+    fn pollFor(exchange: *Exchange, now: i128, wake_at: *i128) std.posix.pollfd {
+        var fd: std.posix.fd_t = -1;
+        var events: i16 = std.posix.POLL.IN;
+        switch (exchange.state) {
+            .header, .body => {
+                if (now >= exchange.deadline) {
+                    exchange.fail(error.TransferInactive);
+                    wake_at.* = now;
+                } else {
+                    fd = exchange.fd;
+                    wake_at.* = @min(wake_at.*, exchange.deadline);
+                }
+            },
+            .ready => if (exchange.route.?.atomicOnly()) {
+                exchange.apply(.prepare);
+                exchange.prepare() catch |err| exchange.fail(err);
+                wake_at.* = now;
+            },
+            .reply => {
+                if (exchange.reply) |reply| {
+                    switch (reply.next(now)) {
+                        .retire => {
+                            exchange.apply(.reply_done);
+                            wake_at.* = now;
+                        },
+                        .fill => exchange.handOver(.fill),
+                        .write => |deadline| {
+                            fd = exchange.fd;
+                            events = std.posix.POLL.OUT;
+                            wake_at.* = @min(wake_at.*, deadline);
+                        },
+                        .wait => |until| wake_at.* = @min(wake_at.*, until),
                     }
-                    accept_retry_at = @as(i128, nowNs(self.facts.io)) + 100 * std.time.ns_per_ms;
-                    break;
+                } else {
+                    exchange.apply(.reply_done);
+                    wake_at.* = now;
                 }
-                const fd = self.acceptSocket(listener.socket.handle) catch |err| switch (err) {
-                    error.NoClient => break,
-                    error.AcceptCapacity => {
-                        accept_retry_at = @as(i128, nowNs(self.facts.io)) + 100 * std.time.ns_per_ms;
-                        break;
-                    },
-                    error.SocketFlagsFailed => {
-                        stderr.print("rui: intake unavailable: SocketFlagsFailed; recover original request\n", .{});
+            },
+            .working, .retired, .closed => {},
+        }
+        return .{ .fd = fd, .events = events, .revents = 0 };
+    }
+
+    /// Brings the wake forward for exchange cleanup retries, closed exchanges and line deadlines.
+    fn cleanupWake(self: *Intake, now: i128, wake_at: *i128) void {
+        for (self.exchanges.items) |exchange| {
+            if (exchange.state == .working) continue;
+            if (exchange.cleanup_retry_at > now) {
+                wake_at.* = @min(wake_at.*, exchange.cleanup_retry_at);
+            } else if (exchange.state == .closed) wake_at.* = now;
+        }
+        if (self.lines.deadline()) |at| wake_at.* = @min(wake_at.*, @as(i128, @intCast(at)) * std.time.ns_per_ms);
+    }
+
+    /// Reads or writes each exchange its poll found ready.
+    fn serviceReady(self: *Intake) void {
+        for (self.exchanges.items, self.polls.items[2..][0..self.exchanges.items.len]) |exchange, poll| {
+            if (poll.revents == 0) continue;
+            switch (exchange.state) {
+                .header, .body => exchange.read() catch |err| exchange.fail(err),
+                .reply => {
+                    const reply = exchange.reply.?;
+                    const complete = reply.advance(exchange.fd) catch |err| {
+                        if (self.store.isFenced()) self.lifecycle.fenceDispatch("reply content", err);
+                        exchange.apply(.reply_done);
                         continue;
-                    },
-                    else => return err,
-                };
-                self.accept(fd) catch |err| {
-                    _ = std.c.close(fd);
-                    stderr.print("rui: intake unavailable: {s}; recover original request\n", .{@errorName(err)});
-                };
-                if (self.probes.fails(.shutdown_after_accept)) {
-                    failure = error.InjectedListenerFailure;
-                    _ = self.lifecycle.advance(.stopping);
+                    };
+                    if (complete) exchange.apply(.reply_done);
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Accepts up to 16 waiting clients, stopping early at capacity or once the listener has none.
+    fn acceptBurst(self: *Intake, listener: *std.Io.net.Server, accept_retry_at: *i128, failure: *?anyerror) !void {
+        for (0..16) |_| {
+            if (self.overCapacity()) {
+                self.shedUnroutedPeer();
+                accept_retry_at.* = @as(i128, nowNs(self.facts.io)) + 100 * std.time.ns_per_ms;
+                break;
+            }
+            const fd = self.acceptSocket(listener.socket.handle) catch |err| switch (err) {
+                error.NoClient => break,
+                error.AcceptCapacity => {
+                    accept_retry_at.* = @as(i128, nowNs(self.facts.io)) + 100 * std.time.ns_per_ms;
                     break;
-                }
-                if (self.facts.intake_capacity < product_defaults.intake_capacity and
-                    self.exchanges.items.len >= self.facts.intake_capacity + 3) break;
+                },
+                error.SocketFlagsFailed => {
+                    stderr.print("rui: intake unavailable: SocketFlagsFailed; recover original request\n", .{});
+                    continue;
+                },
+                else => return err,
+            };
+            self.accept(fd) catch |err| {
+                _ = std.c.close(fd);
+                stderr.print("rui: intake unavailable: {s}; recover original request\n", .{@errorName(err)});
+            };
+            if (self.probes.fails(.shutdown_after_accept)) {
+                failure.* = error.InjectedListenerFailure;
+                _ = self.lifecycle.advance(.stopping);
+                break;
+            }
+            if (self.overCapacity()) break;
+        }
+    }
+
+    /// A reduced intake capacity leaves three exchanges of headroom before new clients wait.
+    fn overCapacity(self: *const Intake) bool {
+        return self.facts.intake_capacity < product_defaults.intake_capacity and
+            self.exchanges.items.len >= self.facts.intake_capacity + 3;
+    }
+
+    /// Drops the oldest exchange still reading its header with no route, to make room.
+    fn shedUnroutedPeer(self: *Intake) void {
+        for (self.exchanges.items, 0..) |peer, peer_index| {
+            if (peer.state == .header and peer.route == null) {
+                const destroyed = peer.destroy();
+                std.debug.assert(destroyed);
+                _ = self.exchanges.orderedRemove(peer_index);
+                return;
             }
         }
     }
@@ -1563,6 +1613,13 @@ const Route = enum {
         };
     }
 
+    /// Which share of intake capacity a request on this route takes.
+    fn admission(self: Route) intake_transitions.Admission.Class {
+        if (self == .line) return .line;
+        if (self.isControl()) return .control;
+        return if (self == .host_info) .discovery else .ordinary;
+    }
+
     fn atomicOnly(self: Route) bool {
         return self == .host_info or self == .host_stop or self == .host_pause or self == .tools_reload;
     }
@@ -1576,6 +1633,27 @@ const Route = enum {
         };
     }
 };
+/// The largest request body a route accepts.
+fn requestLimit(target: Route) u64 {
+    return switch (target) {
+        .host_info => protocol.max_host_info_request_bytes,
+        .host_stop => protocol.max_host_stop_request_bytes,
+        .host_pause => protocol.max_host_pause_request_bytes,
+        .tools_reload => protocol.max_tools_reload_request_bytes,
+        .session_search => protocol.max_session_search_request_bytes,
+        .action_publish => protocol.shapeBytes(protocol.action_publish_request),
+        .app_call_claim => protocol.app_call_claim_request_bytes,
+        .app_call_result => protocol.shapeBytes(protocol.app_call_result_request),
+        .history_import_begin => protocol.shapeBytes(protocol.history_import_begin_request),
+        .history_import_item => protocol.shapeBytes(protocol.history_import_item_request),
+        .history_import_seal => protocol.shapeBytes(protocol.history_import_seal_request),
+        inline else => |route| if (comptime route.commandKind()) |kind|
+            if (command_spec.spec(kind).is_control) command_spec.spec(kind).Request.maxBytes(protocol).? else std.math.maxInt(u64)
+        else
+            std.math.maxInt(u64),
+    };
+}
+
 test "command route projection preserves control classification" {
     inline for (comptime std.enums.values(Route)) |route| {
         const expected: ?protocol.CommandKind = switch (route) {

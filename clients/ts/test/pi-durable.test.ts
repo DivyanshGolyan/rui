@@ -3,7 +3,7 @@ import test from "node:test";
 
 import type { TranscriptItem } from "../src/history-import.ts";
 import { main, parseArguments, report } from "../src/pi-durable/cli.ts";
-import { landable, listConversations, piDurableVersion, readConversation, sessionKeyOf, type PiImportAll, type PiImportOptions } from "../src/pi-durable/import.ts";
+import { listConversations, piDurableVersion, readConversation, sessionKeyOf, type PiImportAll, type PiImportOptions } from "../src/pi-durable/import.ts";
 import { PI_DURABLE_TARGET, PI_ENTRY, type PiEntryRecord } from "../src/pi-durable/storage.ts";
 import { noneSkipped, translate, type PiSkipped } from "../src/pi-durable/transcript.ts";
 import { assistantEntry, fired, FakePiStorage, RESPONSES_SIGNATURE, resultEntry, systemEntry, userEntry } from "./pi-durable-fake.ts";
@@ -231,30 +231,6 @@ for (const { name, entries, items, skipped } of KINDS) {
 	});
 }
 
-test("PID-2 an item the Host has a door for goes whole, images included, and a head is left out and counted", () => {
-	const skipped = noneSkipped();
-	const kept = [
-		{ kind: "instructions", text: "be brief" },
-		{ kind: "head", first_kept: 0, summary: "earlier" },
-		{ kind: "user", parts: [{ kind: "text", text: "see this" }, { kind: "image", media_type: "image/png", data: "AA==" }] },
-		{ kind: "user", parts: [{ kind: "image", media_type: "image/png", data: "AA==" }] },
-		{
-			kind: "assistant", dialect: "openai_responses", model: "gpt-6-sol",
-			replies: [{ kind: "call", call_id: "c1", name: "read_file", arguments: "{}", result: { outcome: "succeeded", parts: [{ kind: "image", media_type: "image/jpeg", data: "BB==" }, { kind: "text", text: "a page" }] } }],
-		},
-	] satisfies TranscriptItem[];
-	const landed = kept.map((item) => landable(item, skipped));
-
-	assert.deepEqual(landed, [
-		// A system prompt has a door of its own, so it goes as it stands.
-		{ kind: "instructions", text: "be brief" },
-		undefined,
-		// Images land in a user Message and in a call's result alike, so those items go whole.
-		...kept.slice(2),
-	]);
-	assert.deepEqual(fired(skipped), { head: 1 });
-});
-
 const OPTIONS: PiImportOptions = {
 	namespace: "maps", context: "the caller's context", pageSize: 2,
 	session: { workspace: "/w", connection: "openai", model: "gpt-6-sol", effort: null, compactAt: 1000, tools: [], permissionMode: "bypass" },
@@ -324,19 +300,19 @@ test("PID-8 --help prints the usage and runs nothing", async () => {
 test("PID-9 the run's report names each conversation, each failure and every reason", () => {
 	const run: PiImportAll = {
 		conversations: [
-			{ conversationId: 1, namespace: "maps", session: "s1", importId: "7", sealed: true, sent: 3, landed: 3, droppedReasoning: 1, skipped: { ...noneSkipped(), head: 1, customKind: 2 } },
+			{ conversationId: 1, namespace: "maps", session: "s1", importId: "7", sealed: true, sent: 3, landed: 3, droppedReasoning: 1, skipped: { ...noneSkipped(), reasoning: 1, customKind: 2 } },
 			{ conversationId: 2, namespace: "maps", session: "s2", importId: "8", sealed: true, sent: 0, landed: 2, droppedReasoning: 0, skipped: noneSkipped() },
 			{ conversationId: 3, namespace: "maps", session: "s3", importId: "9", sealed: false, sent: 1, landed: 1, droppedReasoning: 0, skipped: noneSkipped() },
 		],
 		failed: [{ conversationId: 4, error: new Error("the storage stopped") }],
-		skipped: { ...noneSkipped(), head: 1, customKind: 2 },
+		skipped: { ...noneSkipped(), reasoning: 1, customKind: 2 },
 	};
 
 	assert.deepEqual(report(run), [
-		"conversation 1 -> session s1: imported 3 items, skipped customKind=2 head=1",
+		"conversation 1 -> session s1: imported 3 items, skipped customKind=2 reasoning=1",
 		"conversation 2 -> session s2: already imported",
 		"conversation 3 -> session s3: open at 1 items",
 		"conversation 4: not imported: the storage stopped",
-		"2 sealed, 1 still open, 1 failed, skipped customKind=2 head=1",
+		"2 sealed, 1 still open, 1 failed, skipped customKind=2 reasoning=1",
 	]);
 });
