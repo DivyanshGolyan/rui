@@ -112,7 +112,6 @@ shell-decision SignIn.event
 shell-decision SignIn.settle
 shell-decision SignIn.work
 shell-decision TestObservation.init
-shell-decision UpgradeJob.writeReport
 shell-decision bash.Execution.serviceWithTime
 shell-decision chatgpt_plan_login.FakeCaller.display
 shell-decision chatgpt_plan_login.login
