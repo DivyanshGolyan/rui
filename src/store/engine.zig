@@ -154,6 +154,13 @@ pub const Engine = union(Kind) {
         };
     }
 
+    pub inline fn markTail(e: *Engine) void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| s.markTail(),
+        }
+    }
+
     pub inline fn dropTail(e: *Engine) void {
         switch (e.*) {
             .sqlite => unreachable,
