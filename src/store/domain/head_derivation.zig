@@ -1,10 +1,13 @@
 const rsql = @import("../rsql.zig");
 const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
-const session_facts = @import("session_facts.zig");
+const std = @import("std");
+const change_ring = @import("../../change_ring.zig");
+
+const per_access = change_ring.Touched.max;
 
 const underived = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s WHERE s.head IS NULL ORDER BY s.session_ref LIMIT 8",
+    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s WHERE s.head IS NULL ORDER BY s.session_ref LIMIT " ++ std.fmt.comptimePrint("{d}", .{per_access}),
     .Args = struct {},
     .Row = struct { session: rsql.SessionHead },
     .cardinality = .each,
@@ -22,12 +25,12 @@ pub const DeriveHeads = struct {
     pub const Declined = error{};
 
     input: Input,
-    sessions: [session_facts.batch]rsql.SessionHead = undefined,
+    sessions: [per_access]rsql.SessionHead = undefined,
     count: usize = 0,
 
     pub fn step(t: *DeriveHeads, r: *transition.Round(DeriveHeads), ran: ?rounds.At) !transition.Next(DeriveHeads) {
         if (ran == null) {
-            r.readEach(underived, .{}, session_facts.batch, t);
+            r.readEach(underived, .{}, per_access, t);
             return .{ .round = .underived };
         }
         if (t.count == 0) return .{ .done = false };
@@ -42,6 +45,6 @@ pub const DeriveHeads = struct {
     }
 
     pub fn committed(t: *const DeriveHeads) Result {
-        return t.count == session_facts.batch;
+        return t.count == per_access;
     }
 };
