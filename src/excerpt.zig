@@ -149,17 +149,16 @@ pub const Retained = struct { label: []const u8, path: ?[]const u8 };
 
 pub fn footer(truncated: []const Retained, retain: bool, out: []u8) error{ TooManyRetained, InvalidRetainedLabel, RetainedPathTooLong, FooterBufferTooSmall }![]const u8 {
     if (truncated.len > max_retained) return error.TooManyRetained;
-    var missing = false;
     var required: usize = 1;
     for (truncated) |item| {
         if (item.label.len > max_label_bytes) return error.InvalidRetainedLabel;
         if (item.path) |path| {
             if (path.len > max_path_bytes) return error.RetainedPathTooLong;
             required += "Full ".len + item.label.len + ": ".len + path.len + 1;
-        } else missing = true;
+        }
     }
     if (!retain or truncated.len == 0) return out[0..0];
-    if (missing) {
+    if (!advertises(truncated)) {
         if (out.len < not_retained.len) return error.FooterBufferTooSmall;
         @memcpy(out[0..not_retained.len], not_retained);
         return out[0..not_retained.len];
@@ -169,6 +168,24 @@ pub fn footer(truncated: []const Retained, retain: bool, out: []u8) error{ TooMa
     writer.writeByte('\n') catch return error.FooterBufferTooSmall;
     for (truncated) |item| writer.print("Full {s}: {s}\n", .{ item.label, item.path.? }) catch return error.FooterBufferTooSmall;
     return writer.buffered();
+}
+
+pub fn advertises(truncated: []const Retained) bool {
+    for (truncated) |item| if (item.path == null) return false;
+    return true;
+}
+
+test "a retained file is advertised only when every cut stream has a path" {
+    const Row = struct { items: []const Retained, want: bool };
+    const rows = [_]Row{
+        .{ .items = &.{}, .want = true },
+        .{ .items = &.{.{ .label = "stdout", .path = "/s/a" }}, .want = true },
+        .{ .items = &.{.{ .label = "stdout", .path = null }}, .want = false },
+        .{ .items = &.{ .{ .label = "stdout", .path = "/s/a" }, .{ .label = "stderr", .path = "/s/b" } }, .want = true },
+        .{ .items = &.{ .{ .label = "stdout", .path = "/s/a" }, .{ .label = "stderr", .path = null } }, .want = false },
+        .{ .items = &.{ .{ .label = "stdout", .path = null }, .{ .label = "stderr", .path = "/s/b" } }, .want = false },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.want, advertises(row.items));
 }
 
 fn compareOracle(ended: @import("mcp/result_text_legacy_test.zig").Ended, chunk_size: usize) !void {

@@ -101,7 +101,7 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_COLUMN, column_limit);
     // Since 3.54, SQLite also counts a statement's cursors against this limit; the Store's widest statement opens about 140.
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_EXPR_DEPTH, 256);
-    try sqlite.setLimit(database.?, c.SQLITE_LIMIT_COMPOUND_SELECT, 4);
+    try sqlite.setLimit(database.?, c.SQLITE_LIMIT_COMPOUND_SELECT, rsql.max_compound_terms);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_FUNCTION_ARG, 16);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_VARIABLE_NUMBER, rsql.max_parameters);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_TRIGGER_DEPTH, 0);

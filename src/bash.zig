@@ -90,28 +90,6 @@ extern fn rui_bash_groups_alone(pgids: [*]const c_int, leaders: [*]const c_int, 
 
 pub const group_check_batch = 64;
 
-pub const GroupCheckState = enum {
-    none,
-    owed,
-    asked,
-
-    pub const Event = enum { leader_exited, asked, answered };
-
-    pub fn apply(self: *GroupCheckState, event: Event) void {
-        self.* = switch (event) {
-            .leader_exited => .owed,
-            .asked => asked: {
-                std.debug.assert(self.* == .owed);
-                break :asked .asked;
-            },
-            .answered => answered: {
-                std.debug.assert(self.* != .none);
-                break :answered .none;
-            },
-        };
-    }
-};
-
 pub const GroupCheck = struct {
     pgid: std.process.Child.Id,
     leader: std.process.Child.Id,
@@ -504,7 +482,6 @@ pub const Execution = struct {
     read_fault_used: bool = false,
     service_fault_used: bool = false,
     reported_cutoff: bool = false,
-    group_check: GroupCheckState = .none,
     stdin_capture: ?OwnedFile = null,
     session: protocol.Bounded(protocol.max_session_bytes) = .{},
 
@@ -821,34 +798,32 @@ pub const Execution = struct {
                 break :live decodeObservation(observation);
             },
         };
-        self.sendSignal(self.lifecycle.apply(.{ .leader = .{ .term = term, .at = now } }).signal);
-        if (source == .live and self.lifecycle.view().awaits_group) self.group_check.apply(.leader_exited);
+        self.sendSignal(self.lifecycle.apply(.{ .leader = .{ .term = term, .at = now, .check_group = source == .live } }).signal);
         return true;
     }
 
     pub fn owedGroupCheck(self: *const Execution) ?GroupCheck {
-        if (self.group_check != .owed) return null;
+        if (self.lifecycle.view().group_check != .owed) return null;
         return .{ .pgid = self.pgid, .leader = self.leader.? };
     }
 
     pub fn askedGroupCheck(self: *Execution) void {
-        self.group_check.apply(.asked);
+        _ = self.lifecycle.apply(.group_check_asked);
     }
 
     pub fn awaitedGroupCheck(self: *const Execution) ?GroupCheck {
-        if (self.group_check != .asked) return null;
+        if (self.lifecycle.view().group_check != .asked) return null;
         return .{ .pgid = self.pgid, .leader = self.leader.? };
     }
 
     pub fn answerGroupCheck(self: *Execution, alone: bool) bool {
-        self.group_check.apply(.answered);
-        if (!alone or !self.lifecycle.view().awaits_group) return false;
-        self.sendSignal(self.lifecycle.apply(.group_only_leader).signal);
-        return true;
+        const signal = self.lifecycle.apply(.{ .group_checked = .{ .alone = alone } }).signal;
+        self.sendSignal(signal);
+        return signal != null;
     }
 
     fn reapLeader(self: *Execution, scratch: Scratch, now: std.Io.Clock.Timestamp) !bool {
-        if (self.lifecycle.view().phase != .reaping or self.group_check != .none) return false;
+        if (!self.lifecycle.view().reapable) return false;
         if (self.lifecycleFaultActive(scratch, .reap)) return error.InjectedBashReapFailure;
         var observation: BashObservation = undefined;
         const result = if (self.lifecycleFaultActive(scratch, .reap_watchdog))
@@ -879,7 +854,7 @@ pub const Execution = struct {
     fn cutCapture(self: *Execution, io: std.Io, now: std.Io.Clock.Timestamp, fault: *?anyerror, cleanup: *?CleanupObservation) bool {
         const cutoff = self.lifecycle.cutoff(now) orelse return false;
         const seen = self.lifecycle.view();
-        if (cutoff.unconfirmed and !self.reported_cutoff and (seen.stop_reason == .timed_out or seen.stop_reason == .stopped)) {
+        if (cutoff.reports_cleanup and !self.reported_cutoff) {
             cleanup.* = .{ .spawn_pgid = self.pgid, .reason = seen.stop_reason, .phase = seen.phase, .signal_failed = seen.signal_failed };
             self.reported_cutoff = true;
         }
@@ -1142,8 +1117,8 @@ fn closePipes(lifecycle: *BashLifecycle, now: std.Io.Clock.Timestamp) void {
 
 fn checkingGroupLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
     var lifecycle: BashLifecycle = .start(started, 100);
-    _ = lifecycle.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = started } });
-    _ = lifecycle.apply(.group_only_leader);
+    _ = lifecycle.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = started, .check_group = true } });
+    _ = lifecycle.apply(.{ .group_checked = .{ .alone = true } });
     _ = lifecycle.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = started } });
     return lifecycle;
 }
