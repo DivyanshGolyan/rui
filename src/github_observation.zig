@@ -648,3 +648,111 @@ test "PRW-206 GraphQL queue membership requires a matching complete observation"
         try std.testing.expectError(error.InvalidResponse, mergeQueue(doc.value, @splat(0xaa), retarget));
     }
 }
+
+pub fn reflects(secret: []const u8, fields: []const ?[]const u8) bool {
+    if (secret.len == 0) return false;
+    for (fields) |candidate| if (candidate) |text| if (std.mem.indexOf(u8, text, secret) != null) return true;
+    return false;
+}
+
+test "a reply reflects the token when any kept field holds it, and an empty token never" {
+    const Row = struct { secret: []const u8, fields: []const ?[]const u8, want: bool };
+    for ([_]Row{
+        .{ .secret = "tok", .fields = &.{}, .want = false },
+        .{ .secret = "tok", .fields = &.{ "body", null, null }, .want = false },
+        .{ .secret = "tok", .fields = &.{ "a tok b", null, null }, .want = true },
+        .{ .secret = "tok", .fields = &.{ "body", "W/\"tok\"", null }, .want = true },
+        .{ .secret = "tok", .fields = &.{ "body", null, "<https://x/?t=tok>" }, .want = true },
+        .{ .secret = "tok", .fields = &.{ "body", "etag", "link" }, .want = false },
+        .{ .secret = "tok", .fields = &.{"to"}, .want = false },
+        .{ .secret = "", .fields = &.{ "anything", "etag", "link" }, .want = false },
+    }) |row| try std.testing.expectEqual(row.want, reflects(row.secret, row.fields));
+}
+
+const terminal_discussion_ms = 1300;
+
+pub fn sameLogin(reply: std.json.Value, login: []const u8) bool {
+    if (reply != .object) return false;
+    const actual = reply.object.get("login") orelse return false;
+    return actual == .string and std.ascii.eqlIgnoreCase(actual.string, login);
+}
+
+test "the identity reply must name the signed-in login, ignoring case" {
+    const Row = struct { body: []const u8, want: bool };
+    for ([_]Row{
+        .{ .body = "{\"login\":\"Octo\"}", .want = true },
+        .{ .body = "{\"login\":\"octo\"}", .want = true },
+        .{ .body = "{\"login\":\"OCTO\",\"id\":1}", .want = true },
+        .{ .body = "{\"login\":\"octopus\"}", .want = false },
+        .{ .body = "{\"login\":\"\"}", .want = false },
+        .{ .body = "{\"login\":1}", .want = false },
+        .{ .body = "{\"login\":null}", .want = false },
+        .{ .body = "{\"name\":\"octo\"}", .want = false },
+        .{ .body = "[\"octo\"]", .want = false },
+        .{ .body = "\"octo\"", .want = false },
+    }) |row| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, row.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(row.want, sameLogin(parsed.value, "octo"));
+    }
+}
+
+pub const OptionalPlan = struct {
+    pub const Read = union(enum) { queue: i64, discussion: i64, attempts };
+    pub const Facts = struct { open: bool, rest_exhausted: bool, first: u8, has_base: bool, terminal_discussion: bool };
+
+    reads: [3]Read = undefined,
+    len: usize = 0,
+    next_first: u8,
+
+    pub fn of(facts: Facts) OptionalPlan {
+        var plan: OptionalPlan = .{ .next_first = facts.first };
+        if (facts.rest_exhausted) return plan;
+        if (!facts.open) {
+            if (facts.terminal_discussion) plan.add(.{ .discussion = terminal_discussion_ms });
+            plan.add(.attempts);
+            return plan;
+        }
+        plan.next_first = (facts.first + 1) % 3;
+        for (0..3) |index| switch ((facts.first + index) % 3) {
+            0 => if (facts.has_base) plan.add(.{ .queue = 1300 }),
+            1 => plan.add(.{ .discussion = 2500 }),
+            2 => plan.add(.attempts),
+            else => unreachable,
+        };
+        return plan;
+    }
+
+    fn add(plan: *OptionalPlan, read: Read) void {
+        plan.reads[plan.len] = read;
+        plan.len += 1;
+    }
+
+    pub fn slice(plan: *const OptionalPlan) []const Read {
+        return plan.reads[0..plan.len];
+    }
+};
+
+test "an open PR rotates its optional sources, a closed one reads discussion then attempts, and an exhausted budget reads none" {
+    const Read = OptionalPlan.Read;
+    const q: Read = .{ .queue = 1300 };
+    const d: Read = .{ .discussion = 2500 };
+    const t: Read = .{ .discussion = terminal_discussion_ms };
+    const a: Read = .attempts;
+    const Row = struct { facts: OptionalPlan.Facts, reads: []const Read, next: u8 };
+    for ([_]Row{
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 0, .has_base = true, .terminal_discussion = false }, .reads = &.{ q, d, a }, .next = 1 },
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 1, .has_base = true, .terminal_discussion = false }, .reads = &.{ d, a, q }, .next = 2 },
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 2, .has_base = true, .terminal_discussion = true }, .reads = &.{ a, q, d }, .next = 0 },
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 0, .has_base = false, .terminal_discussion = false }, .reads = &.{ d, a }, .next = 1 },
+        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 2, .has_base = false, .terminal_discussion = false }, .reads = &.{ a, d }, .next = 0 },
+        .{ .facts = .{ .open = true, .rest_exhausted = true, .first = 1, .has_base = true, .terminal_discussion = true }, .reads = &.{}, .next = 1 },
+        .{ .facts = .{ .open = false, .rest_exhausted = false, .first = 2, .has_base = true, .terminal_discussion = true }, .reads = &.{ t, a }, .next = 2 },
+        .{ .facts = .{ .open = false, .rest_exhausted = false, .first = 0, .has_base = true, .terminal_discussion = false }, .reads = &.{a}, .next = 0 },
+        .{ .facts = .{ .open = false, .rest_exhausted = true, .first = 0, .has_base = false, .terminal_discussion = true }, .reads = &.{}, .next = 0 },
+    }) |row| {
+        const plan: OptionalPlan = .of(row.facts);
+        try std.testing.expectEqualDeep(row.reads, plan.slice());
+        try std.testing.expectEqual(row.next, plan.next_first);
+    }
+}

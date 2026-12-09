@@ -1084,7 +1084,8 @@ pub fn observeHostForUpgradeAtSocket(allocator: std.mem.Allocator, io: std.Io, s
         if (err == error.HostPeerNotServing) return error.HostPeerNotServing;
         return error.HostServeArgumentsUnreadable;
     };
-    const paths = try resolveClientPaths(io, try upgrade_discovery.serveStore(sources.dir));
+    const supplied = try sources.store();
+    const paths = try resolveClientPaths(io, supplied);
     if (!std.mem.eql(u8, paths.socket.slice(), socket_path)) return error.HostSocketStoreMismatch;
     const observed = try observeHostForUpgradeAt(allocator, io, &paths, until, .{});
     try (upgrade_discovery.Process{ .pid = pid, .started = snapshot.started }).confirm(observed.pid, identity.generation(pid) catch null);
@@ -1149,6 +1150,28 @@ fn knownUpgradeSocket(candidates: []const UpgradeCandidate, socket: []const u8) 
         if (std.mem.eql(u8, path, socket) and candidate.result == .observed) return true;
     };
     return false;
+}
+
+fn knownUpgradeProcess(candidates: []const UpgradeCandidate, pid: c_int, started: u64) bool {
+    for (candidates) |candidate| if (candidate.result == .observed and candidate.result.observed.pid == pid and candidate.generation == started) return true;
+    return false;
+}
+
+test "a Host process is known only when an observed candidate has its pid and generation" {
+    const observed: HostControlObservation = .{ .foreign = false, .pid = 7, .facts = .{ .instance = undefined } };
+    const Row = struct { candidates: []const UpgradeCandidate, want: bool };
+    for ([_]Row{
+        .{ .candidates = &.{}, .want = false },
+        .{ .candidates = &.{.{ .generation = 3, .result = .{ .observed = observed } }}, .want = true },
+        .{ .candidates = &.{.{ .generation = 4, .result = .{ .observed = observed } }}, .want = false },
+        .{ .candidates = &.{.{ .generation = null, .result = .{ .observed = observed } }}, .want = false },
+        .{ .candidates = &.{.{ .pid = 7, .generation = 3, .result = .{ .failed = error.HostPeerPidMismatch } }}, .want = false },
+        .{ .candidates = &.{.{ .pid = 7, .generation = 3, .result = .{ .unanswered = error.ConnectionRefused } }}, .want = false },
+        .{ .candidates = &.{ .{ .generation = 3, .result = .{ .failed = error.HostPeerPidMismatch } }, .{ .generation = 3, .result = .{ .observed = observed } } }, .want = true },
+    }) |row| try std.testing.expectEqual(row.want, knownUpgradeProcess(row.candidates, 7, 3));
+    var other = observed;
+    other.pid = 8;
+    try std.testing.expect(!knownUpgradeProcess(&.{.{ .generation = 3, .result = .{ .observed = other } }}, 7, 3));
 }
 
 fn appendUpgradeCandidate(allocator: std.mem.Allocator, candidates: *std.ArrayList(UpgradeCandidate), candidate: UpgradeCandidate) !void {
@@ -1219,14 +1242,8 @@ pub fn discoverUpgradeHosts(allocator: std.mem.Allocator, io: std.Io, cancellati
         const pid = std.fmt.parseInt(c_int, text, 10) catch continue;
         var snapshot = identity.snapshot(allocator, pid) catch continue;
         defer snapshot.deinit(allocator);
-        if (!upgrade_discovery.servesHost(snapshot.argv)) continue;
+        if (!@import("serve_grammar.zig").serving(snapshot.argv) or knownUpgradeProcess(candidates.items, pid, snapshot.started)) continue;
         const process: upgrade_discovery.Process = .{ .pid = pid, .started = snapshot.started };
-        var known = false;
-        for (candidates.items) |candidate| if (candidate.result == .observed and candidate.result.observed.pid == pid and candidate.generation == snapshot.started) {
-            known = true;
-            break;
-        };
-        if (known) continue;
         var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = allocator };
         var arena = std.heap.ArenaAllocator.init(wiping.allocator());
         defer arena.deinit();
@@ -1235,7 +1252,7 @@ pub fn discoverUpgradeHosts(allocator: std.mem.Allocator, io: std.Io, cancellati
         candidate.result = result: {
             const sources = @import("serve_grammar.zig").runningSources(arena.allocator(), snapshot.argv) catch |err| break :result .{ .failed = err };
             if (sources.dir) |named| candidate.directory = try allocator.dupe(u8, named);
-            const directory = upgrade_discovery.serveStore(sources.dir) catch |err| break :result .{ .failed = err };
+            const directory = sources.store() catch |err| break :result .{ .failed = err };
             const paths = platform.resolveClientPaths(io, directory) catch |err| break :result .{ .failed = err };
             const canonical_directory = try allocator.dupe(u8, paths.selector());
             allocator.free(candidate.directory.?);
@@ -2755,9 +2772,10 @@ fn writeMessageRequest(capture: *Capture, store: []const u8, key: []const u8, in
         try capture.writeMessageOperands(input.operands, input.operand_stdin);
     } else {
         try capture.writeRequest(protocol.message_request.text, .{});
-        switch (try message_operands.Text.of(input.text, input.text_path)) {
-            .given => |value| try capture.writeJsonString(value),
-            .file => |file| try capture.writeJsonFileBounded(file.path, protocol.max_sqlite_content_bytes, file.require_text),
+        switch (try message_operands.TextSource.of(input.text, input.text_path)) {
+            .inline_text => |value| try capture.writeJsonString(value),
+            .stdin => try capture.writeJsonFileBounded(input.text_path, protocol.max_sqlite_content_bytes, true),
+            .file => |path| try capture.writeJsonFile(path),
         }
         try capture.writeRequest(protocol.message_request.text_tail, .{});
     }
@@ -3189,7 +3207,7 @@ const Capture = struct {
                 try snapshot.end();
             },
             .text_file => |path| {
-                const standard = std.mem.eql(u8, path, "-");
+                const standard = message_operands.namesStdin(path);
                 const file = if (standard) stdin orelse return error.UnselectedStdin else try std.Io.Dir.cwd().openFile(self.io, path, .{});
                 defer if (!standard) file.close(self.io);
                 try self.appendTextStream(&snapshot, file, "", false);

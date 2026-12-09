@@ -9,6 +9,25 @@ pub const Operand = union(enum) {
     image_bytes: []const u8,
 };
 
+pub fn namesStdin(path: []const u8) bool {
+    return std.mem.eql(u8, path, "-");
+}
+
+pub const TextSource = union(enum) {
+    inline_text: []const u8,
+    stdin,
+    file: []const u8,
+
+    pub fn of(text: ?[]const u8, path: []const u8) error{ContentTooLarge}!TextSource {
+        if (text) |value| {
+            if (value.len > protocol.max_sqlite_content_bytes) return error.ContentTooLarge;
+            return .{ .inline_text = value };
+        }
+        if (namesStdin(path)) return .stdin;
+        return .{ .file = path };
+    }
+};
+
 pub const Survey = struct {
     explicit_text: bool = false,
     selected_stdin: bool = false,
@@ -21,7 +40,7 @@ pub const Survey = struct {
             .text => survey.explicit_text = true,
             .text_file => |path| {
                 survey.explicit_text = true;
-                if (!std.mem.eql(u8, path, "-")) continue;
+                if (!namesStdin(path)) continue;
                 if (survey.selected_stdin) return error.DuplicateStdin;
                 survey.selected_stdin = true;
             },
@@ -40,19 +59,6 @@ pub const Survey = struct {
         if (self.has_image) return;
         if (length == 0) return error.EmptyMessageInput;
         if (length > protocol.max_sqlite_content_bytes) return error.ContentTooLarge;
-    }
-};
-
-pub const Text = union(enum) {
-    given: []const u8,
-    file: struct { path: []const u8, require_text: bool },
-
-    pub fn of(given: ?[]const u8, path: []const u8) error{ContentTooLarge}!Text {
-        if (given) |value| {
-            if (value.len > protocol.max_sqlite_content_bytes) return error.ContentTooLarge;
-            return .{ .given = value };
-        }
-        return .{ .file = .{ .path = path, .require_text = std.mem.eql(u8, path, "-") } };
     }
 };
 
@@ -106,36 +112,26 @@ test "a text-only message must hold text that fits; one with an image may be any
     try image.check(protocol.max_sqlite_content_bytes + 1);
 }
 
-test "given message text must fit; text read from standard input must not be empty, and a named file may be" {
+test "a message without operands takes inline text that fits, else standard input for -, else the named file" {
+    const Want = error{ContentTooLarge}!TextSource;
+    const Row = struct { text: ?[]const u8, path: []const u8, want: Want };
     const byte: u8 = 'x';
-    const unread: [*]const u8 = @ptrCast(&byte);
-    const at_most = unread[0..protocol.max_sqlite_content_bytes];
-    const too_long = unread[0 .. protocol.max_sqlite_content_bytes + 1];
-    const Case = struct { given: ?[]const u8, path: []const u8, want: error{ContentTooLarge}!Text };
-    const cases = [_]Case{
-        .{ .given = "", .path = "", .want = .{ .given = "" } },
-        .{ .given = "hi", .path = "-", .want = .{ .given = "hi" } },
-        .{ .given = at_most, .path = "notes.md", .want = .{ .given = at_most } },
-        .{ .given = too_long, .path = "", .want = error.ContentTooLarge },
-        .{ .given = null, .path = "-", .want = .{ .file = .{ .path = "-", .require_text = true } } },
-        .{ .given = null, .path = "notes.md", .want = .{ .file = .{ .path = "notes.md", .require_text = false } } },
-        .{ .given = null, .path = "./-", .want = .{ .file = .{ .path = "./-", .require_text = false } } },
-        .{ .given = null, .path = "", .want = .{ .file = .{ .path = "", .require_text = false } } },
-    };
-    for (cases) |case| {
-        if (case.want) |want| {
-            const got = try Text.of(case.given, case.path);
-            try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
-            switch (want) {
-                .given => |text| {
-                    try std.testing.expectEqual(text.ptr, got.given.ptr);
-                    try std.testing.expectEqual(text.len, got.given.len);
-                },
-                .file => |file| {
-                    try std.testing.expectEqualStrings(file.path, got.file.path);
-                    try std.testing.expectEqual(file.require_text, got.file.require_text);
-                },
-            }
-        } else |err| try std.testing.expectError(err, Text.of(case.given, case.path));
+    const largest = @as([*]const u8, @ptrCast(&byte))[0..protocol.max_sqlite_content_bytes];
+    const too_large = @as([*]const u8, @ptrCast(&byte))[0 .. protocol.max_sqlite_content_bytes + 1];
+    const hi: []const u8 = "hi";
+    const empty: []const u8 = "";
+    const notes: []const u8 = "notes.md";
+    const dotted: []const u8 = "./-";
+    for ([_]Row{
+        .{ .text = hi, .path = "-", .want = .{ .inline_text = hi } },
+        .{ .text = empty, .path = notes, .want = .{ .inline_text = empty } },
+        .{ .text = largest, .path = "", .want = .{ .inline_text = largest } },
+        .{ .text = too_large, .path = "-", .want = error.ContentTooLarge },
+        .{ .text = null, .path = "-", .want = .stdin },
+        .{ .text = null, .path = notes, .want = .{ .file = notes } },
+        .{ .text = null, .path = dotted, .want = .{ .file = dotted } },
+    }) |row| {
+        const got = TextSource.of(row.text, row.path);
+        if (row.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
     }
 }

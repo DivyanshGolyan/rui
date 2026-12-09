@@ -2,6 +2,7 @@ const std = @import("std");
 const reading = @import("session_reading.zig");
 const activity = @import("activity_read.zig");
 const feed = @import("widgets/Feed.zig");
+const ReadPhase = @import("session_departure.zig").ReadPhase;
 
 pub const scanDue = reading.scanDue;
 pub const scan_interval_ns = reading.scan_interval_ns;
@@ -39,7 +40,30 @@ pub const Read = enum {
     fill_below,
     permission,
     hint,
+
+    pub fn phase(self: Read) ReadPhase {
+        return switch (self) {
+            .opening, .scan => .activity,
+            .fill_above, .fill_below => .fill,
+            .permission => .permission,
+            .hint => .hint,
+        };
+    }
 };
+
+test "a feed read runs as a fill only when it fills an edge, and as its own phase for permission and hint" {
+    const Case = struct { read: Read, phase: ReadPhase };
+    const cases = [_]Case{
+        .{ .read = .opening, .phase = .activity },
+        .{ .read = .scan, .phase = .activity },
+        .{ .read = .fill_above, .phase = .fill },
+        .{ .read = .fill_below, .phase = .fill },
+        .{ .read = .permission, .phase = .permission },
+        .{ .read = .hint, .phase = .hint },
+    };
+    try std.testing.expectEqual(std.enums.values(Read).len, cases.len);
+    for (cases) |case| try std.testing.expectEqual(case.phase, case.read.phase());
+}
 
 pub fn Policy(comptime Cursor: type) type {
     return struct {
@@ -336,6 +360,40 @@ pub const Opening = struct {
         return if (self.owed and activity_page) .opening else .scan;
     }
 };
+
+pub const CurrentTake = struct {
+    line: bool,
+    tools: bool,
+    status: Status,
+
+    pub const Status = enum { take, open, watch };
+    pub const Asked = struct { line_stale: bool, open_status: bool, watch_status: bool, read_tools: bool };
+
+    pub fn of(asked: Asked) ?CurrentTake {
+        if (!(asked.line_stale or asked.open_status or asked.watch_status or asked.read_tools)) return null;
+        return .{
+            .line = asked.line_stale or asked.open_status,
+            .tools = asked.line_stale or asked.read_tools,
+            .status = if (asked.open_status) .open else if (asked.watch_status) .watch else .take,
+        };
+    }
+};
+
+test "a whole-chat page reads Current for a stale line, the status page or the tool list, and takes only what each needs" {
+    const Case = struct { asked: CurrentTake.Asked, take: ?CurrentTake };
+    const cases = [_]Case{
+        .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = false, .read_tools = false }, .take = null },
+        .{ .asked = .{ .line_stale = true, .open_status = false, .watch_status = false, .read_tools = false }, .take = .{ .line = true, .tools = true, .status = .take } },
+        .{ .asked = .{ .line_stale = false, .open_status = true, .watch_status = false, .read_tools = false }, .take = .{ .line = true, .tools = false, .status = .open } },
+        .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = true, .read_tools = false }, .take = .{ .line = false, .tools = false, .status = .watch } },
+        .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = false, .read_tools = true }, .take = .{ .line = false, .tools = true, .status = .take } },
+        .{ .asked = .{ .line_stale = false, .open_status = true, .watch_status = true, .read_tools = false }, .take = .{ .line = true, .tools = false, .status = .open } },
+        .{ .asked = .{ .line_stale = false, .open_status = false, .watch_status = true, .read_tools = true }, .take = .{ .line = false, .tools = true, .status = .watch } },
+        .{ .asked = .{ .line_stale = true, .open_status = false, .watch_status = true, .read_tools = true }, .take = .{ .line = true, .tools = true, .status = .watch } },
+        .{ .asked = .{ .line_stale = true, .open_status = true, .watch_status = true, .read_tools = true }, .take = .{ .line = true, .tools = true, .status = .open } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.take, CurrentTake.of(case.asked));
+}
 
 test "feed_reads owes an opening read from acceptance, creation and a jump away from the end until one lands" {
     for ([_]bool{ false, true }) |owed| {

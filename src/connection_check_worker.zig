@@ -128,6 +128,12 @@ fn decodeReply(bytes: []const u8) error{InvalidConnectionCheckReply}!Outcome {
     return listing.outcome(request);
 }
 
+fn keepOpen(writer: std.posix.fd_t) !std.posix.fd_t {
+    const fd = std.c.fcntl(writer, std.posix.F.DUPFD_CLOEXEC, @as(c_int, 3));
+    if (fd < 0) return error.SystemResources;
+    return fd;
+}
+
 pub fn launch(init: std.process.Init, candidate: Candidate, cancel: capture.Cancel) !Outcome {
     const io = init.io;
     const gpa = init.gpa;
@@ -154,13 +160,12 @@ pub fn launch(init: std.process.Init, candidate: Candidate, cancel: capture.Canc
     const writer = child.stdin.?.handle;
     try transfer.nonblocking(reader);
     try transfer.nonblocking(writer);
-    const control = std.c.fcntl(writer, std.posix.F.DUPFD_CLOEXEC, @as(c_int, 3));
-    if (control < 0) return error.SystemResources;
+    const cancel_line = try keepOpen(writer);
     var delivery: transfer.Transfer = .{ .input = writer, .bytes = input };
     child.stdin = null;
     defer {
         delivery.deinit();
-        _ = std.c.close(control);
+        _ = std.c.close(cancel_line);
         if (child.id != null) awaitExit(&child, io, until(io, .fromMilliseconds(500))) catch {};
     }
 
