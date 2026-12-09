@@ -395,15 +395,25 @@ pub const Reactor = struct {
     }
 
     pub fn startListing(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, fields: []const http.Field, response: []u8) !void {
+        return self.startFetch(kind, fetch, .get, fields, "", response);
+    }
+
+    /// Posts `body` through a listing slot: a connection check's one test request, outside any Turn.
+    /// `body` must outlive the fetch.
+    pub fn startProbe(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, fields: []const http.Field, body: []const u8, response: []u8) !void {
+        return self.startFetch(kind, fetch, .post, fields, body, response);
+    }
+
+    fn startFetch(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, method: http.Method, fields: []const http.Field, body: []const u8, response: []u8) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.unlockWaking();
         std.debug.assert(self.listings.get(kind) == null);
         fetch.* = .{ .stream = .idle, .finished = false };
         try self.client.prepare(&fetch.stream, .{
             .endpoint = self.listing_endpoints.get(kind).?,
-            .method = .get,
+            .method = method,
             .fields = fields,
-            .body = .{ .bytes = "" },
+            .body = .{ .bytes = body },
             .sink = .{ .buffer = response },
         });
         self.listings.set(kind, fetch);
@@ -417,6 +427,15 @@ pub const Reactor = struct {
 
     /// Drive a listing in an isolated Reactor that has no background driver or model work.
     pub fn waitForListing(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !*const ListingFetch {
+        return self.waitForFetch(kind, deadline, cancel, false);
+    }
+
+    /// Like `waitForListing`, but a final 2xx head is answer enough: a probe's accepted stream is not read to its end.
+    pub fn waitForProbe(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !*const ListingFetch {
+        return self.waitForFetch(kind, deadline, cancel, true);
+    }
+
+    fn waitForFetch(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), accepted_at_head: bool) !*const ListingFetch {
         while (true) {
             if (cancel.load(.acquire)) return error.Cancelled;
             const remaining = deadline.durationFromNow(self.io).raw.toMilliseconds();
@@ -425,6 +444,7 @@ pub const Reactor = struct {
             const completion = try self.nextCompletion(false);
             std.debug.assert(completion == null);
             if (self.finishedListing(kind)) |fetch| return fetch;
+            if (accepted_at_head) if (self.listings.get(kind)) |fetch| if (fetch.stream.status()) |status| if (status / 100 == 2) return fetch;
             self.client.wait(@intCast(@min(remaining, 100))) catch return error.ListingTransportFailed;
         }
     }
