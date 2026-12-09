@@ -3624,7 +3624,8 @@ fn expand(self: *Self) !?[session_id.bytes]u8 {
 }
 
 /// A revealed row is the feed's selected item, opened in place when it opens there: a tool row or a long sent message.
-fn landOn(self: *Self, key: feed_window.Key) void {
+fn landOn(self: *Self, landed: ?feed_window.Key) void {
+    const key = landed orelse return;
     self.app_content.select(.{ .key = key });
     const item = self.screen.feed.itemAct(key) orelse return;
     if (item.open) return;
@@ -3990,7 +3991,7 @@ fn settleReader(self: *Self) !void {
             if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
                 if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else {
                     _ = try self.showStaged();
-                    if (self.job.result.landed) |key| self.landOn(key);
+                    self.landOn(self.job.result.landed);
                 }
             }
             if (reveal.unavailable) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
@@ -4043,7 +4044,7 @@ fn showStaged(self: *Self) !?Attached {
     const window = &self.screen.feed;
     const result = &self.job.result;
     const rows = result.shownRows();
-    const landing = try FeedPolicy.land(read, page, self.job.result.landed orelse self.job.request.reveal, .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional(), .high_continues = window.highContinues() }, rows);
+    const landing = try FeedPolicy.land(read, page, self.job.revealed(), .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional(), .high_continues = window.highContinues() }, rows);
     if (landing == .stale) return null;
     if (read == .scan) self.unseen.update(.{ .scanned = .{ .rows = result.new_rows, .following = self.screen.anchor.following() } });
     const stage = switch (landing) {

@@ -170,6 +170,11 @@ pub const Job = struct {
         }
     };
 
+    /// The row a reveal shows: the one it landed on, else the one asked for.
+    pub fn revealed(self: *const Job) ?Key {
+        return self.result.landed orelse self.request.reveal;
+    }
+
     pub fn sessionProvider(self: *const Job) ?@import("connection.zig").Name {
         return if (self.result.line) |line| line.provider else self.request.provider;
     }

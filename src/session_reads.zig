@@ -336,12 +336,8 @@ pub fn reveal(raw: *anyopaque, task: *Task) !void {
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
     const landing = try landAt(job, task, reads, key);
-    const row = switch (landing) {
-        .landed => return,
-        .call => try resultOf(reads, key),
-        .page => null,
-    };
-    if (row) |result| if (try landAt(job, task, reads, result) == .landed) return;
+    if (landing == .landed) return;
+    if (landing == .call) if (try resultOf(reads, key)) |result| if (try landAt(job, task, reads, result) == .landed) return;
     // Calls, queued admissions and non-rendered rows have their own exact public content.
     try job.env.files.scratch.setLength(task.io, 0);
     var staging: ContentStaging = .{ .io = task.io, .file = job.env.files.scratch };
@@ -352,26 +348,42 @@ pub fn reveal(raw: *anyopaque, task: *Task) !void {
 
 const Landing = enum { landed, call, page };
 
+/// The one-item page that holds the Activity right after `previous`, the page read back from it.
+fn exactCursor(previous: *const protocol.ActivityFacts) protocol_reply.ActivityCursor {
+    if (previous.count == 0) return .{ .position = 0, .limit = 1 };
+    return .{ .position = previous.items[0].position, .ordinal = previous.items[0].ordinal, .limit = 1 };
+}
+
+/// Where a feed page that shows the revealed row starts: the earliest row of `previous`, or the Session's start.
+fn pageStart(previous: *const protocol.ActivityFacts) ?Key {
+    if (!previous.more) return null;
+    const first = previous.items[previous.count - 1];
+    return .{ .position = first.position, .ordinal = first.ordinal };
+}
+
+/// Where the revealed Activity `key`, the one item of `exact`, lands: a conversational row in the feed (`landed`,
+/// once read), a call on its result's row, anything else (a queued admission included) on its own page.
+fn landingOf(exact: *const protocol.ActivityFacts, key: Key) error{ActivityTargetMissing}!Landing {
+    if (exact.count != 1 or exact.items[0].position != key.position or exact.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
+    const value = exact.items[0].value;
+    if (value == .call) return .call;
+    if (value == .admission and value.admission.state == .queued) return .page;
+    return if (activity_read.roleOf(std.meta.activeTag(value)) == .conversation) .landed else .page;
+}
+
 /// Reads the feed page that holds `key` when the feed shows it as a row.
 fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !Landing {
     const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    const predecessor: ?Key = if (previous.facts.count == 0) null else .{ .position = previous.facts.items[0].position, .ordinal = previous.facts.items[0].ordinal };
-    const exact = switch (try reads.activityPage(.{ .position = if (predecessor) |p| p.position else 0, .ordinal = if (predecessor) |p| p.ordinal else null, .limit = 1 })) {
+    const exact = switch (try reads.activityPage(exactCursor(&previous.facts))) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    if (exact.facts.count != 1 or exact.facts.items[0].position != key.position or exact.facts.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
-    const item = exact.facts.items[0];
-    if (item.value == .call) return .call;
-    const conversational = activity_read.roleOf(std.meta.activeTag(item.value)) == .conversation and !(item.value == .admission and item.value.admission.state == .queued);
-    if (!conversational) return .page;
-    const start: ?Key = if (!previous.facts.more) null else blk: {
-        const first = previous.facts.items[previous.facts.count - 1];
-        break :blk .{ .position = first.position, .ordinal = first.ordinal };
-    };
+    const landing = try landingOf(&exact.facts, key);
+    if (landing != .landed) return landing;
+    const start = pageStart(&previous.facts);
     const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
     job.request.feed_page = plan;
     try scanAt(job, task, reads, plan);
