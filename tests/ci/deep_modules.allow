@@ -80,8 +80,6 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
-shell-decision HostDiagnostics.open
-shell-decision HostDiagnostics.recordAs
 shell-decision HostLifecycle.activate
 shell-decision HostLifecycle.checkDraftConnection
 shell-decision HostLifecycle.observe
