@@ -1,5 +1,6 @@
 const std = @import("std");
 const Bounded = @import("../bounded.zig").Bounded;
+const isBounded = @import("../bounded.zig").isBounded;
 const grant = @import("../oauth/grant.zig");
 
 pub const version = 1;
@@ -179,36 +180,30 @@ fn take(record: *Record, tokens: grant.Tokens, now_seconds: i64) void {
 
 const Field = enum { generation, state, resource, issuer, client_id, client_secret, auth_method, token_endpoint, revocation_endpoint, scope, access_token, refresh_token, expires_at, refreshed };
 
-const Value = union(enum) {
-    generation: *u64,
-    expires_at: *i64,
-    refreshed: *bool,
-    state: *State,
-    auth_method: *grant.AuthMethod,
-    text: struct { bytes: []u8, len: *usize },
-};
-
-fn fieldOf(record: *Record, field: Field) Value {
-    return switch (field) {
-        .generation => .{ .generation = &record.generation },
-        .expires_at => .{ .expires_at = &record.expires_at },
-        .refreshed => .{ .refreshed = &record.refreshed },
-        .state => .{ .state = &record.state },
-        .auth_method => .{ .auth_method = &record.auth_method },
-        .resource => text(&record.resource),
-        .issuer => text(&record.issuer),
-        .client_id => text(&record.client_id),
-        .client_secret => text(&record.client_secret),
-        .token_endpoint => text(&record.token_endpoint),
-        .revocation_endpoint => text(&record.revocation_endpoint),
-        .scope => text(&record.scope),
-        .access_token => text(&record.access_token),
-        .refresh_token => text(&record.refresh_token),
-    };
+comptime {
+    if (@typeInfo(Record).@"struct".field_names.len != std.enums.values(Field).len) @compileError("every Record field has a line");
 }
 
-fn text(bounded: anytype) Value {
-    return .{ .text = .{ .bytes = &bounded.bytes, .len = &bounded.len } };
+fn writeValue(writer: *std.Io.Writer, value: anytype) std.Io.Writer.Error!void {
+    const T = @TypeOf(value.*);
+    if (comptime isBounded(T)) return writer.writeAll(value.slice());
+    switch (@typeInfo(T)) {
+        .int => try writer.print("{d}", .{value.*}),
+        .bool => try writer.writeAll(if (value.*) "yes" else "no"),
+        .@"enum" => try writer.print("{t}", .{value.*}),
+        else => @compileError("no line form for " ++ @typeName(T)),
+    }
+}
+
+fn readValue(content: []const u8, value: anytype) Error!void {
+    const T = @TypeOf(value.*);
+    if (comptime isBounded(T)) return value.set(content) catch error.InvalidRecord;
+    value.* = switch (@typeInfo(T)) {
+        .int => std.fmt.parseInt(T, content, 10) catch return error.InvalidRecord,
+        .bool => if (std.mem.eql(u8, content, "yes")) true else if (std.mem.eql(u8, content, "no")) false else return error.InvalidRecord,
+        .@"enum" => std.meta.stringToEnum(T, content) orelse return error.InvalidRecord,
+        else => @compileError("no line form for " ++ @typeName(T)),
+    };
 }
 
 pub fn encode(record: *const Record, destination: []u8) Error![]const u8 {
@@ -220,16 +215,10 @@ pub fn encode(record: *const Record, destination: []u8) Error![]const u8 {
 
 fn writeFields(writer: *std.Io.Writer, record: *const Record) std.Io.Writer.Error!void {
     try writer.print("version={d}\n", .{version});
-    for (std.enums.values(Field)) |field| {
-        try writer.print("{t}=", .{field});
-        switch (fieldOf(@constCast(record), field)) {
-            .generation => |number| try writer.print("{d}", .{number.*}),
-            .expires_at => |number| try writer.print("{d}", .{number.*}),
-            .refreshed => |flag| try writer.writeAll(if (flag.*) "yes" else "no"),
-            .state => |state| try writer.print("{t}", .{state.*}),
-            .auth_method => |method| try writer.print("{t}", .{method.*}),
-            .text => |bounded| try writer.writeAll(bounded.bytes[0..bounded.len.*]),
-        }
+    inline for (comptime std.enums.values(Field)) |field| {
+        const name = @tagName(field);
+        try writer.writeAll(name ++ "=");
+        try writeValue(writer, &@field(record, name));
         try writer.writeByte('\n');
     }
 }
@@ -240,22 +229,12 @@ pub fn parse(bytes: []const u8, record: *Record) Error!void {
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     const head = lines.next() orelse return error.InvalidRecord;
     if (!std.mem.eql(u8, head, std.fmt.comptimePrint("version={d}", .{version}))) return error.UnsupportedVersion;
-    for (std.enums.values(Field)) |field| {
+    inline for (comptime std.enums.values(Field)) |field| {
         const line = lines.next() orelse return error.InvalidRecord;
-        const name, const content = splitLine(line) orelse return error.InvalidRecord;
-        if (std.meta.stringToEnum(Field, name) != field) return error.InvalidRecord;
-        switch (fieldOf(record, field)) {
-            .generation => |number| number.* = std.fmt.parseInt(u64, content, 10) catch return error.InvalidRecord,
-            .expires_at => |number| number.* = std.fmt.parseInt(i64, content, 10) catch return error.InvalidRecord,
-            .refreshed => |flag| flag.* = if (std.mem.eql(u8, content, "yes")) true else if (std.mem.eql(u8, content, "no")) false else return error.InvalidRecord,
-            .state => |state| state.* = std.meta.stringToEnum(State, content) orelse return error.InvalidRecord,
-            .auth_method => |method| method.* = std.meta.stringToEnum(grant.AuthMethod, content) orelse return error.InvalidRecord,
-            .text => |bounded| {
-                if (content.len > bounded.bytes.len) return error.InvalidRecord;
-                @memcpy(bounded.bytes[0..content.len], content);
-                bounded.len.* = content.len;
-            },
-        }
+        const name = @tagName(field);
+        const read, const content = splitLine(line) orelse return error.InvalidRecord;
+        if (!std.mem.eql(u8, read, name)) return error.InvalidRecord;
+        try readValue(content, &@field(record, name));
     }
     if (!std.mem.eql(u8, lines.next() orelse return error.InvalidRecord, "") or lines.next() != null) return error.InvalidRecord;
     try validate(record);
