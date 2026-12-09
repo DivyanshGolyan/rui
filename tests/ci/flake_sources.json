@@ -310,9 +310,6 @@
   "tests/integration/os_semantics.py": {
     "test_double": 1
   },
-  "tests/integration/overview_fixture.py": {
-    "unfenced_keys": 1
-  },
   "tests/integration/preferences_bridge_cases.py": {
     "screen_wait": 1,
     "unfenced_keys": 1
