@@ -210,7 +210,7 @@ test "a read freezes its viewport width method for live and historical answers" 
     }
 }
 
-test "an opened chat of any tool profile in ask mode starts no Configure while its settings land and frames tick" {
+test "an opened chat of any tool profile, active or archived, in ask mode starts no Configure and sends no Message while its settings land and frames tick" {
     const Configure = struct {
         var calls: usize = 0;
         fn run(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, _: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
@@ -224,7 +224,7 @@ test "an opened chat of any tool profile in ask mode starts no Configure while i
         .{ .allowed = &.{ "bash", "web_search" }, .loaded = &.{ "bash", "web_search" } },
         .{ .allowed = &.{ "bash", "find_tools" }, .loaded = &.{"find_tools"} },
     };
-    for (profiles) |profile| {
+    for (profiles) |profile| for ([_]@import("session_archive.zig").State{ .active, .archived }) |archive_state| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
@@ -233,6 +233,7 @@ test "an opened chat of any tool profile in ask mode starts no Configure while i
         const session = self.panel.status.taking().page;
         status_page.sample(session);
         session.permission = .ask;
+        session.archive_state = archive_state;
         session.tools = try @import("command_input.zig").ToolsField.of(profile.allowed);
         session.loaded_tools = try @import("command_input.zig").ToolsField.of(profile.loaded);
         self.job.env.status_taken = session;
@@ -243,7 +244,9 @@ test "an opened chat of any tool profile in ask mode starts no Configure while i
         try std.testing.expectEqual(.idle, self.panel.saveEffect());
         try std.testing.expect(self.pending.edit() == null);
         try std.testing.expect(!self.inspection.running());
-    }
+        try std.testing.expectEqual(@as(u64, 0), self.asks.sent);
+        try std.testing.expect(self.submission.facts().view == null);
+    };
 }
 
 fn freeze(self: *Self, phase: ReadPhase) *Job {
@@ -279,6 +282,20 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
+}
+
+test "Ctrl-O on a Session link in view follows it on the next tick, as a click does" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.self.app_hooks.on_open = HeldFrontend.recordPeerOpen;
+    try seedFeed(held.screen, "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\n");
+    _ = try held.draw();
+    try held.keys("\x0f");
+    try std.testing.expectEqual(@as(usize, 0), held.peer_opened);
+    try held.settle();
+    try std.testing.expectEqual(@as(usize, 1), held.peer_opened);
+    try std.testing.expectEqualStrings("m3n4p5", &held.peer_id);
+    try std.testing.expectEqual(Outcome.returned, held.left.?);
 }
 
 test "reader freezes borrowed HOME independently of process initialization" {
