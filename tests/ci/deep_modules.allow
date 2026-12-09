@@ -1,6 +1,7 @@
 # Existing deep-modules diagnostics this tree allows. Regenerate with:
 #   zig build deep-modules -- --update-allow tests/ci/deep_modules.allow
 # An entry whose diagnostic is gone is stale and fails; a diagnostic not listed here fails.
+# A shell-decision entry ends with the decisions it allows: more fails, and fewer must be written down.
 # The policy ratchet tests/ci/deep_modules_allowance.py fails any growth past trusted main.
 module-cycle store/Store,store/access,store/domain,store/engine,store/transition,store/write_batch
 module-cycle store/domain/action,store/domain/action_control,store/domain/action_stop,store/domain/archive_membership,store/domain/command,store/domain/configuration,store/domain/historical,store/domain/model_admission,store/domain/model_settlement,store/domain/reads,store/domain/report,store/domain/skills,store/domain/sourced_input,store/domain/turn
@@ -80,227 +81,227 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
-shell-decision HostLifecycle.activate
-shell-decision HostLifecycle.checkDraftConnection
-shell-decision HostLifecycle.observe
-shell-decision InputCapture.Cursor.next
-shell-decision InputCapture.finishPart
-shell-decision Installation.inspectBuild
-shell-decision Installation.prepareWithReporter
-shell-decision Installation.publishWithReporter
-shell-decision ModelLists.publishGeneration
-shell-decision Overview.appEvent
-shell-decision Overview.appNext
-shell-decision Overview.deliver
-shell-decision Overview.drawPart
-shell-decision Overview.printFailure
-shell-decision Overview.restoreRelaunch
-shell-decision Overview.run
-shell-decision Overview.sweepImages
-shell-decision SessionFrontend.afterInput
-shell-decision SessionFrontend.appKey
-shell-decision SessionFrontend.freeze
-shell-decision SessionFrontend.runLine
-shell-decision SessionFrontend.settle
-shell-decision SessionFrontend.settleReader
-shell-decision SessionFrontend.updateReaderPresentation
-shell-decision SessionFrontend.writeDeparture
-shell-decision SignIn.activateDrawn
-shell-decision SignIn.event
-shell-decision SignIn.settle
-shell-decision SignIn.work
-shell-decision TestObservation.init
-shell-decision bash.Execution.serviceWithTime
-shell-decision chatgpt_plan_login.FakeCaller.display
-shell-decision chatgpt_plan_login.login
-shell-decision cli.LaunchFixture.observe
-shell-decision cli.LaunchFixture.read
-shell-decision cli.configure
-shell-decision cli.configureCaptured
-shell-decision cli.host
-shell-decision cli.hostSettings
-shell-decision cli.inspect
-shell-decision cli.login
-shell-decision cli.main
-shell-decision cli.message
-shell-decision cli.openExistingOverview
-shell-decision cli.prepareOverviewUsing
-shell-decision cli.runUpgrade
-shell-decision cli.saveApiKey
-shell-decision cli.searchSessions
-shell-decision cli.selectedStore
-shell-decision cli.sessionCommandWithOutcome
-shell-decision cli.sessionRequests
-shell-decision cli.sessions
-shell-decision cli.setup
-shell-decision client.Capture.writeConfiguration
-shell-decision client.Capture.writeInputFile
-shell-decision client.connectRequest
-shell-decision client.discoverUpgradeHosts
-shell-decision client.runCapture
-shell-decision client.writeMessageRequest
-shell-decision codex_credentials.Owner.publishBytesObserved
-shell-decision command_wait.Waiter.observe
-shell-decision command_wait.Waiter.step
-shell-decision command_wait.wait
-shell-decision connection_check.probe
-shell-decision connection_check_worker.launch
-shell-decision draft_image_store.Store.open
-shell-decision failed_responses.exportRecord
-shell-decision failed_responses.retain
-shell-decision github_observation_fetch.Fixture.get
-shell-decision github_observation_fetch.fetchInternal
-shell-decision github_transport.send
-shell-decision history_memo.Table.begin
-shell-decision host_coordinator.restart
-shell-decision host_endpoint.Held.dissolve
-shell-decision host_endpoint.censusIn
-shell-decision host_launch_transfer.Transfer.step
-shell-decision host_restart_all.restart
-shell-decision host_start.ConnectionTransaction.apply
-shell-decision host_start.ConnectionTransaction.guidedKey
-shell-decision host_start.evaluateDraftConnection
-shell-decision host_start.prepareDraftConnection
-shell-decision host_start.publishConnectionChange
-shell-decision host_start.resolveConnection
-shell-decision host_start.resolveProviders
-shell-decision host_start.savedEditExpecting
-shell-decision host_start.spawn
-shell-decision http/Engine.drive
-shell-decision http/Engine.streamsDeliver
-shell-decision http/H1Session.send
-shell-decision http/H2Session.onFrameRecv
-shell-decision http/H2Session.start
-shell-decision http/testing/Peer.pump
-shell-decision image_intake.Intake.step
-shell-decision installation_path.inspect
-shell-decision line_intake.Pool.service
-shell-decision mcp/Connection.step
-shell-decision mcp/Listing.advance
-shell-decision mcp/Running.start
-shell-decision mcp/Subscription.advance
-shell-decision mcp/auth_refresh.refresh
-shell-decision mcp/sign_in_flow.run
-shell-decision mcp/stdio_process.Child.read
-shell-decision mcp/test_server.serveAll
-shell-decision model_adapter.Preparation.steps
-shell-decision oauth/loopback.wait
-shell-decision os/clipboard_image.readLinuxSources
-shell-decision os/system_path.read
-shell-decision output_decode.Grammar.closeItem
-shell-decision output_decode.Grammar.complete
-shell-decision output_decode.SseEvents.end
-shell-decision output_decode.classify
-shell-decision output_decode.interpret
-shell-decision output_format.OutputMetadataWriter.append
-shell-decision platform.StoreLease.observe
-shell-decision platform.missingStoreDestination
-shell-decision preferences.saveWithSync
-shell-decision process_capture.helperWithClock
-shell-decision provider.Reactor.initWithProxy
-shell-decision provider.Reactor.nextCompletion
-shell-decision provider.Reactor.observe
-shell-decision provider.Transfer.start
-shell-decision providers.Headers.initDevice
-shell-decision read_transcript.outline
-shell-decision read_transcript.run
-shell-decision server.Intake.Exchange.read
-shell-decision server.Intake.serviceWorkers
-shell-decision server.serve
-shell-decision server_execution.NativeTurn.admitModel
-shell-decision server_execution.NativeTurn.advanceLiveBash
-shell-decision server_execution.NativeTurn.noteLifecycleOpportunity
-shell-decision server_execution.NativeTurn.reconcileControls
-shell-decision server_execution.advanceBash
-shell-decision server_execution.advanceModelPreparation
-shell-decision server_execution.executionMain
-shell-decision server_execution.interpretTransfer
-shell-decision server_execution.launchPreparedRequest
-shell-decision server_execution.runMessageAgent
-shell-decision server_execution.runStartAgent
-shell-decision server_execution.serviceOneCompletion
-shell-decision server_execution.startListings
-shell-decision server_github_pr_watch.Worker.run
-shell-decision server_host.Probes.renderSqliteDiagnosticTrace
-shell-decision server_import.Importer.landAssistant
-shell-decision server_mcp.Calls.admit
-shell-decision server_mcp.Calls.service
-shell-decision server_mcp_relist.Relist.service
-shell-decision server_mcp_relist.Relist.startup
-shell-decision server_mcp_tasks.Tasks.service
-shell-decision server_read_image.Calls.admit
-shell-decision server_replies.Replies.prepare
-shell-decision server_replies.Replies.prepareConfigure
-shell-decision server_replies.Replies.submitMessageInput
-shell-decision server_replies.renderModelRefresh
-shell-decision server_reply.Reply.advance
-shell-decision server_timer.Calls.admit
-shell-decision session_reads.RowCapture.write
-shell-decision session_reads.collectImages
-shell-decision session_reads.copyAnswer
-shell-decision session_reads.inspectPage
-shell-decision session_reads.recall
-shell-decision session_reads.reveal
-shell-decision session_reads.scanAt
-shell-decision session_reads.scanWorker
-shell-decision session_reads.writeMessagePage
-shell-decision session_skills.eachReference
-shell-decision session_view.renderWith
-shell-decision skills.discoverWithScratch
-shell-decision store/Store.Entry.release
-shell-decision store/Store.Store.admitModelAttemptHeld
-shell-decision store/Store.Store.dispatchWorkHeld
-shell-decision store/Store.commitWithSurvey
-shell-decision store/access.Access.commit
-shell-decision store/access.Access.passWith
-shell-decision store/access.Access.queueStatement
-shell-decision store/domain/action.SettleAttempt.step
-shell-decision store/domain/command.Configure.decide
-shell-decision store/domain/command.SubmitMessage.decide
-shell-decision store/domain/command.SubmitMessage.step
-shell-decision store/domain/command.observeCommand
-shell-decision store/domain/configuration.applyContent
-shell-decision store/domain/configuration.applyStep
-shell-decision store/domain/configuration.validateLane
-shell-decision store/domain/configuration.validateModel
-shell-decision store/domain/configuration.validateStep
-shell-decision store/domain/content.importRangeSlot
-shell-decision store/domain/history_floor.Preparation.step
-shell-decision store/domain/model_admission.AdmitModel.step
-shell-decision store/domain/model_admission.AdmitRetry.step
-shell-decision store/domain/model_admission.PartsPressure.Read.step
-shell-decision store/domain/model_settlement.Batch.queueReads
-shell-decision store/domain/model_settlement.SettleFailure.settle
-shell-decision store/domain/model_settlement.SettleFailure.step
-shell-decision store/domain/model_settlement.SettleSuccess.settleFacts
-shell-decision store/domain/model_settlement.SettleSuccess.step
-shell-decision store/domain/model_settlement.Settlement.importBag
-shell-decision store/domain/model_settlement.Settlement.recordItem
-shell-decision store/domain/model_settlement.collectItems
-shell-decision store/domain/reads.activityPage
-shell-decision store/domain/session_list_read.readSessionList
-shell-decision store/domain/skills.read
-shell-decision store/engine/Mysql.bind
-shell-decision store/engine/Mysql.control
-shell-decision store/engine/Mysql.startPass
-shell-decision store/engine/Sqlite.Corpus.Indexer.content
-shell-decision store/engine/Sqlite.Corpus.checkpoint
-shell-decision store/engine/Sqlite.open
-shell-decision store/engine/Sqlite.searchCorpus
-shell-decision store/engine/mysql_open.open
-shell-decision store/mysql_testing.acquireDatabase
-shell-decision store/queue.Queue.drain
-shell-decision store/schema.openExisting
-shell-decision store/schema.validateCurrent
-shell-decision store/sqlite.bindArgs
-shell-decision store/sqlite.decodeRow
-shell-decision store/testing.ReplyDigest.finish
-shell-decision store/tests.renderTestingRequest
-shell-decision store/wire/mysql_connection.Connection.next
-shell-decision testing/pause_socket.Adapter.run
-shell-decision tls_client.loadTrust
-shell-decision tool_result.Result.files
-shell-decision tool_result.Result.finish
-shell-decision upgrade.install
-shell-decision upgrade_process.capture
-shell-decision wire_request.Ingress.feed
+shell-decision HostLifecycle.activate 59
+shell-decision HostLifecycle.checkDraftConnection 32
+shell-decision HostLifecycle.observe 18
+shell-decision InputCapture.Cursor.next 20
+shell-decision InputCapture.finishPart 14
+shell-decision Installation.inspectBuild 12
+shell-decision Installation.prepareWithReporter 29
+shell-decision Installation.publishWithReporter 22
+shell-decision ModelLists.publishGeneration 12
+shell-decision Overview.appEvent 92
+shell-decision Overview.appNext 18
+shell-decision Overview.deliver 39
+shell-decision Overview.drawPart 20
+shell-decision Overview.printFailure 11
+shell-decision Overview.restoreRelaunch 11
+shell-decision Overview.run 73
+shell-decision Overview.sweepImages 11
+shell-decision SessionFrontend.afterInput 14
+shell-decision SessionFrontend.appKey 19
+shell-decision SessionFrontend.freeze 15
+shell-decision SessionFrontend.runLine 12
+shell-decision SessionFrontend.settle 13
+shell-decision SessionFrontend.settleReader 90
+shell-decision SessionFrontend.updateReaderPresentation 62
+shell-decision SessionFrontend.writeDeparture 16
+shell-decision SignIn.activateDrawn 33
+shell-decision SignIn.event 16
+shell-decision SignIn.settle 22
+shell-decision SignIn.work 17
+shell-decision TestObservation.init 13
+shell-decision bash.Execution.serviceWithTime 81
+shell-decision chatgpt_plan_login.FakeCaller.display 12
+shell-decision chatgpt_plan_login.login 23
+shell-decision cli.LaunchFixture.observe 17
+shell-decision cli.LaunchFixture.read 30
+shell-decision cli.configure 35
+shell-decision cli.configureCaptured 29
+shell-decision cli.host 19
+shell-decision cli.hostSettings 18
+shell-decision cli.inspect 14
+shell-decision cli.login 12
+shell-decision cli.main 73
+shell-decision cli.message 16
+shell-decision cli.openExistingOverview 12
+shell-decision cli.prepareOverviewUsing 19
+shell-decision cli.runUpgrade 24
+shell-decision cli.saveApiKey 15
+shell-decision cli.searchSessions 16
+shell-decision cli.selectedStore 17
+shell-decision cli.sessionCommandWithOutcome 32
+shell-decision cli.sessionRequests 20
+shell-decision cli.sessions 16
+shell-decision cli.setup 43
+shell-decision client.Capture.writeConfiguration 15
+shell-decision client.Capture.writeInputFile 29
+shell-decision client.connectRequest 20
+shell-decision client.discoverUpgradeHosts 53
+shell-decision client.runCapture 26
+shell-decision client.writeMessageRequest 51
+shell-decision codex_credentials.Owner.publishBytesObserved 13
+shell-decision command_wait.Waiter.observe 13
+shell-decision command_wait.Waiter.step 16
+shell-decision command_wait.wait 29
+shell-decision connection_check.probe 16
+shell-decision connection_check_worker.launch 23
+shell-decision draft_image_store.Store.open 11
+shell-decision failed_responses.exportRecord 38
+shell-decision failed_responses.retain 35
+shell-decision github_observation_fetch.Fixture.get 13
+shell-decision github_observation_fetch.fetchInternal 82
+shell-decision github_transport.send 13
+shell-decision history_memo.Table.begin 15
+shell-decision host_coordinator.restart 12
+shell-decision host_endpoint.Held.dissolve 13
+shell-decision host_endpoint.censusIn 13
+shell-decision host_launch_transfer.Transfer.step 15
+shell-decision host_restart_all.restart 14
+shell-decision host_start.ConnectionTransaction.apply 21
+shell-decision host_start.ConnectionTransaction.guidedKey 15
+shell-decision host_start.evaluateDraftConnection 15
+shell-decision host_start.prepareDraftConnection 13
+shell-decision host_start.publishConnectionChange 22
+shell-decision host_start.resolveConnection 14
+shell-decision host_start.resolveProviders 11
+shell-decision host_start.savedEditExpecting 18
+shell-decision host_start.spawn 53
+shell-decision http/Engine.drive 28
+shell-decision http/Engine.streamsDeliver 12
+shell-decision http/H1Session.send 14
+shell-decision http/H2Session.onFrameRecv 12
+shell-decision http/H2Session.start 11
+shell-decision http/testing/Peer.pump 37
+shell-decision image_intake.Intake.step 15
+shell-decision installation_path.inspect 13
+shell-decision line_intake.Pool.service 16
+shell-decision mcp/Connection.step 31
+shell-decision mcp/Listing.advance 17
+shell-decision mcp/Running.start 11
+shell-decision mcp/Subscription.advance 11
+shell-decision mcp/auth_refresh.refresh 17
+shell-decision mcp/sign_in_flow.run 32
+shell-decision mcp/stdio_process.Child.read 12
+shell-decision mcp/test_server.serveAll 20
+shell-decision model_adapter.Preparation.steps 77
+shell-decision oauth/loopback.wait 24
+shell-decision os/clipboard_image.readLinuxSources 11
+shell-decision os/system_path.read 18
+shell-decision output_decode.Grammar.closeItem 20
+shell-decision output_decode.Grammar.complete 16
+shell-decision output_decode.SseEvents.end 22
+shell-decision output_decode.classify 12
+shell-decision output_decode.interpret 14
+shell-decision output_format.OutputMetadataWriter.append 25
+shell-decision platform.StoreLease.observe 12
+shell-decision platform.missingStoreDestination 25
+shell-decision preferences.saveWithSync 32
+shell-decision process_capture.helperWithClock 35
+shell-decision provider.Reactor.initWithProxy 11
+shell-decision provider.Reactor.nextCompletion 11
+shell-decision provider.Reactor.observe 20
+shell-decision provider.Transfer.start 16
+shell-decision providers.Headers.initDevice 13
+shell-decision read_transcript.outline 17
+shell-decision read_transcript.run 42
+shell-decision server.Intake.Exchange.read 37
+shell-decision server.Intake.serviceWorkers 21
+shell-decision server.serve 109
+shell-decision server_execution.NativeTurn.admitModel 16
+shell-decision server_execution.NativeTurn.advanceLiveBash 26
+shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
+shell-decision server_execution.NativeTurn.reconcileControls 21
+shell-decision server_execution.advanceBash 55
+shell-decision server_execution.advanceModelPreparation 33
+shell-decision server_execution.executionMain 70
+shell-decision server_execution.interpretTransfer 13
+shell-decision server_execution.launchPreparedRequest 15
+shell-decision server_execution.runMessageAgent 11
+shell-decision server_execution.runStartAgent 15
+shell-decision server_execution.serviceOneCompletion 22
+shell-decision server_execution.startListings 15
+shell-decision server_github_pr_watch.Worker.run 30
+shell-decision server_host.Probes.renderSqliteDiagnosticTrace 33
+shell-decision server_import.Importer.landAssistant 16
+shell-decision server_mcp.Calls.admit 20
+shell-decision server_mcp.Calls.service 14
+shell-decision server_mcp_relist.Relist.service 19
+shell-decision server_mcp_relist.Relist.startup 15
+shell-decision server_mcp_tasks.Tasks.service 31
+shell-decision server_read_image.Calls.admit 18
+shell-decision server_replies.Replies.prepare 13
+shell-decision server_replies.Replies.prepareConfigure 17
+shell-decision server_replies.Replies.submitMessageInput 15
+shell-decision server_replies.renderModelRefresh 12
+shell-decision server_reply.Reply.advance 22
+shell-decision server_timer.Calls.admit 13
+shell-decision session_reads.RowCapture.write 16
+shell-decision session_reads.collectImages 11
+shell-decision session_reads.copyAnswer 17
+shell-decision session_reads.inspectPage 12
+shell-decision session_reads.recall 16
+shell-decision session_reads.reveal 14
+shell-decision session_reads.scanAt 43
+shell-decision session_reads.scanWorker 20
+shell-decision session_reads.writeMessagePage 11
+shell-decision session_skills.eachReference 25
+shell-decision session_view.renderWith 49
+shell-decision skills.discoverWithScratch 18
+shell-decision store/Store.Entry.release 12
+shell-decision store/Store.Store.admitModelAttemptHeld 19
+shell-decision store/Store.Store.dispatchWorkHeld 12
+shell-decision store/Store.commitWithSurvey 29
+shell-decision store/access.Access.commit 27
+shell-decision store/access.Access.passWith 19
+shell-decision store/access.Access.queueStatement 15
+shell-decision store/domain/action.SettleAttempt.step 21
+shell-decision store/domain/command.Configure.decide 17
+shell-decision store/domain/command.SubmitMessage.decide 28
+shell-decision store/domain/command.SubmitMessage.step 18
+shell-decision store/domain/command.observeCommand 27
+shell-decision store/domain/configuration.applyContent 24
+shell-decision store/domain/configuration.applyStep 15
+shell-decision store/domain/configuration.validateLane 24
+shell-decision store/domain/configuration.validateModel 25
+shell-decision store/domain/configuration.validateStep 26
+shell-decision store/domain/content.importRangeSlot 12
+shell-decision store/domain/history_floor.Preparation.step 15
+shell-decision store/domain/model_admission.AdmitModel.step 43
+shell-decision store/domain/model_admission.AdmitRetry.step 12
+shell-decision store/domain/model_admission.PartsPressure.Read.step 13
+shell-decision store/domain/model_settlement.Batch.queueReads 12
+shell-decision store/domain/model_settlement.SettleFailure.settle 18
+shell-decision store/domain/model_settlement.SettleFailure.step 14
+shell-decision store/domain/model_settlement.SettleSuccess.settleFacts 16
+shell-decision store/domain/model_settlement.SettleSuccess.step 82
+shell-decision store/domain/model_settlement.Settlement.importBag 12
+shell-decision store/domain/model_settlement.Settlement.recordItem 14
+shell-decision store/domain/model_settlement.collectItems 26
+shell-decision store/domain/reads.activityPage 31
+shell-decision store/domain/session_list_read.readSessionList 24
+shell-decision store/domain/skills.read 14
+shell-decision store/engine/Mysql.bind 11
+shell-decision store/engine/Mysql.control 21
+shell-decision store/engine/Mysql.startPass 29
+shell-decision store/engine/Sqlite.Corpus.Indexer.content 12
+shell-decision store/engine/Sqlite.Corpus.checkpoint 11
+shell-decision store/engine/Sqlite.open 18
+shell-decision store/engine/Sqlite.searchCorpus 49
+shell-decision store/engine/mysql_open.open 35
+shell-decision store/mysql_testing.acquireDatabase 12
+shell-decision store/queue.Queue.drain 18
+shell-decision store/schema.openExisting 32
+shell-decision store/schema.validateCurrent 27
+shell-decision store/sqlite.bindArgs 18
+shell-decision store/sqlite.decodeRow 28
+shell-decision store/testing.ReplyDigest.finish 20
+shell-decision store/tests.renderTestingRequest 18
+shell-decision store/wire/mysql_connection.Connection.next 12
+shell-decision testing/pause_socket.Adapter.run 15
+shell-decision tls_client.loadTrust 25
+shell-decision tool_result.Result.files 30
+shell-decision tool_result.Result.finish 23
+shell-decision upgrade.install 12
+shell-decision upgrade_process.capture 18
+shell-decision wire_request.Ingress.feed 25

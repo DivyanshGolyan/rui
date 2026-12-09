@@ -21,20 +21,38 @@ RULE_FILES = {
     "ShellDecision.zig": ("shell-decision",),
 }
 CIRCLES = ("tangle", "module-cycle")
+# Lints whose entries end with the finding's size; an allowed size may shrink but never grow.
+MEASURED = ("shell-decision",)
 
 
-def entries(text):
-    found = set()
+def measured(text):
+    """Each measured entry's allowed size, by (lint, key). A file written before sizes were recorded has none; once
+    any measured entry carries one, every measured entry must (the same `[0-9]+` grammar the lint reads)."""
+    found = {}
+    unsized = []
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        lint, _, key = line.partition(" ")
-        key = key.strip()
-        if not lint or not key:
+        lint, _, rest = line.partition(" ")
+        rest = rest.strip()
+        if not lint or not rest:
             raise ValueError(f"{ALLOWANCE}:{number}: expected `<lint> <key>`")
-        found.add((lint, key))
+        size = None
+        if lint in MEASURED:
+            key, _, last = rest.rpartition(" ")
+            if key.strip() and re.fullmatch(r"[0-9]+", last):
+                rest, size = key.strip(), int(last)
+            else:
+                unsized.append(number)
+        found[(lint, rest)] = size
+    if unsized and any(size is not None for size in found.values()):
+        raise ValueError(f"{ALLOWANCE}:{unsized[0]}: expected `<lint> <key> <count>` with a decimal count")
     return found
+
+
+def entries(text):
+    return set(measured(text))
 
 
 def sizes(text):
@@ -60,7 +78,7 @@ def growth(trusted, current, known=None, rewritten=frozenset()):
     if trusted is None:
         return []
     before, after = sizes(trusted), sizes(current)
-    failures = []
+    failures = measure_growth(measured(trusted), measured(current), known, rewritten)
     for lint, (count, members) in sorted(after.items()):
         if known is not None and lint not in known:
             continue
@@ -76,6 +94,26 @@ def growth(trusted, current, known=None, rewritten=frozenset()):
             failures.append(
                 f"{lint}: the allowance grew past trusted main ({', '.join(grew)}); "
                 "fix the finding instead of allowing it (AGENTS.md, Deep modules)")
+    return failures
+
+
+def measure_growth(before, after, known=None, rewritten=frozenset()):
+    """A measured entry whose size grew past trusted main, and a measured lint whose total size grew.
+    A lint trusted main recorded without sizes compares by entry count alone."""
+    failures = []
+    for lint in MEASURED:
+        if (known is not None and lint not in known) or lint in rewritten:
+            continue
+        old = {key: size for (other, key), size in before.items() if other == lint and size is not None}
+        new = {key: size for (other, key), size in after.items() if other == lint and size is not None}
+        if not old:
+            continue
+        for key, size in sorted(new.items()):
+            if key in old and size > old[key]:
+                failures.append(f"{lint} {key}: grew past trusted main ({old[key]} -> {size}); "
+                                "move its new decisions into a core instead")
+        if sum(new.values()) > sum(old.values()):
+            failures.append(f"{lint}: allowed size grew past trusted main ({sum(old.values())} -> {sum(new.values())})")
     return failures
 
 
