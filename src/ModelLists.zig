@@ -24,7 +24,6 @@ pub const Refresh = struct {
     cause: protocol.ModelRefreshCause = .none,
 };
 
-/// Coalesce requests while a connection's discovery is queued or running.
 pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
     const name = selected orelse {
         self.mutex.lockUncancelable(self.io);
@@ -135,7 +134,6 @@ fn matches(self: *Self, name: connection.Name, generation: ?u64) bool {
 
 pub const Observation = union(enum) { pending, succeeded, unlisted, failed: protocol.ModelRefreshCause, superseded, unknown };
 
-/// The status and menu are rendered under one lock so the list belongs to the observed generation.
 pub const Selector = struct { name: connection.Name, generation: u64 };
 pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, selector: ?Selector) !Observation {
     self.mutex.lockUncancelable(self.io);

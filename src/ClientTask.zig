@@ -5,13 +5,11 @@ const signal_stack = @import("signal_stack.zig");
 const Self = @This();
 
 pub const Run = *const fn (*anyopaque, *Self) anyerror!void;
-/// Tasks started and not yet joined, across the process: a test run's TUI is settled only at zero.
 pub var running: std.atomic.Value(u32) = .init(0);
 io: std.Io = undefined,
 context: *anyopaque = undefined,
 run: Run = undefined,
 thread: ?std.Thread = null,
-/// Set before starting the task. The callback context must outlive the worker join.
 on_complete: ?struct {
     context: *anyopaque,
     notify: *const fn (*anyopaque, std.Io) void,
@@ -72,7 +70,6 @@ pub fn join(self: *Self) !void {
 
 pub const Joined = struct { outcome: anyerror!void, read_failure: ?protocol_reply.ReadFailure };
 
-/// Joins a started worker and takes its read diagnostic, so the next launch starts clean.
 pub fn joinRead(self: *Self) Joined {
     std.debug.assert(self.thread != null);
     self.thread.?.join();

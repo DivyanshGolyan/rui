@@ -25,14 +25,12 @@ on_select: ?*const fn (*anyopaque, *vxfw.EventContext, commands.Shown.Pick) anye
 hover: Hover = .{},
 first: usize = 0,
 
-/// What a frame presents: the caps it draws with, the most rows it may take, and the shown menu it lists.
 pub const Presentation = struct {
     caps: Caps,
     max_height: u16 = std.math.maxInt(u16),
     frame: slash_menu.Frame,
 };
 
-/// Takes this frame's presentation; the palette's styles derive from its caps.
 pub fn present(self: *Self, frame: Presentation) void {
     const caps = frame.caps;
     self.caps = caps;
@@ -74,7 +72,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
 }
 
-/// The ink a row paints with: its style and the style of the characters a filter matched.
 const Ink = struct { style: vaxis.Style, matched: vaxis.Style };
 
 const Layout = struct {
@@ -95,7 +92,6 @@ const Layout = struct {
     }
 };
 
-/// The ink for a row's look (lit.row): the selection pair under the cursor, the hover tint when pointed, else the ground.
 fn rowInk(self: *const Self, look: lit.Look, selected: Ink) Ink {
     return switch (look) {
         .cursor => selected,
@@ -143,7 +139,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const selected_matched = widget_style.of(self.caps, .{ .bold = true, .background = .selection });
     for (list.shown()[first..][0..count], first..) |entry, index| {
         const rect = placed.row(index - first);
-        // The highlight is the row Enter acts on; the composer keeps the keyboard, so it is never a kept cursor.
         const look = lit.row(.{ .live = .{ .cursor = if (index == shown.highlight) .enter else .none, .hovered = self.on_select != null and self.hover.contains(rect) } });
         const ink = self.rowInk(look, .{ .style = selected_style, .matched = selected_matched });
         const start = @as(usize, @intCast(rect.row)) * width + @as(usize, @intCast(rect.col));
@@ -326,7 +321,6 @@ test "SUI-246 the command list lights rows by lit.row" {
     var palette: Self = .{ .menu = &menu, .frame = .{ .ranked = shown }, .on_select = Select.select, .style = .{ .fg = .{ .index = 3 } } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    // Four rows show three commands and the "more" line, so rows 0 to 2 are the live rows at every highlight below.
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 4 }, .cell_size = .{} };
     const selection = widget_style.of(palette.caps, .{ .background = .selection });
     const tinted = Hover.look(palette.style, palette.hover_style);

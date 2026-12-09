@@ -63,7 +63,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const max = ctx.max.size();
     const size: vxfw.Size = .{ .width = @min(self.width(), max.width), .height = @min(1, max.height) };
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
-    // A chip is a control: its keyboard focus is an underline, never reverse video (lit.control SUI-247).
     const control = lit.control(.{ .cursor = self.focused, .hovered = self.hovered });
     var style = if (control.tint == .hover) self.hover else self.style;
     if (control.underline) style.ul_style = .single;
