@@ -30,6 +30,10 @@ pub const RenderedRow = struct {
     at: u64 = 0,
     joins_group: bool = false,
     images: RowImages = .{},
+    /// How many pieces the item's text was cut into; the row holds piece `key.piece`.
+    pieces: u32 = 1,
+    /// Lines at the end of a later piece's text that carry the item's lines for its pin.
+    head_lines: u2 = 0,
 };
 
 pub const max_row_images = feed_window.max_row_images;
@@ -78,7 +82,16 @@ pub const Status = *const fn (std.Io, *const protocol_reply.Current, std.Io.File
 
 pub const Copied = union(enum) { no_answer, no_code, too_large, clipboard: AnswerRenderer.LastCode.Range, saved };
 
-pub const Files = struct { scratch: std.Io.File, action: std.Io.File, inspection: std.Io.File, details: std.Io.File, actions: [2]std.Io.File, parts: std.Io.File };
+pub const Files = struct {
+    scratch: std.Io.File,
+    action: std.Io.File,
+    inspection: std.Io.File,
+    details: std.Io.File,
+    actions: [2]std.Io.File,
+    parts: std.Io.File,
+    /// Where a long row is rendered whole and cut into pieces; without it a long row is cut with a notice.
+    pieces: ?std.Io.File = null,
+};
 
 pub const Target = union(enum) {
     message: View.Collapsed,

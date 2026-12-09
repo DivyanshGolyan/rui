@@ -61,6 +61,10 @@ pub fn Policy(comptime Cursor: type) type {
             scan: Cycle = .{},
             window_provisional: ?Cursor = null,
             window_continuing: bool = false,
+            /// The window's last row holds a piece of a long item with more pieces after it.
+            high_continues: bool = false,
+            /// The window's first row holds a later piece of a long item.
+            low_continued: bool = false,
             selection_held: bool = false,
             action_named: bool = false,
             choice_open: bool = false,
@@ -138,6 +142,8 @@ pub fn Policy(comptime Cursor: type) type {
             novelty_after: ?Cursor = null,
             replace_from: ?Cursor = null,
             continuing: bool = false,
+            /// Reads the next piece of the long item at `from` from the reader's pieces, not a Host page.
+            piece: bool = false,
         };
 
         pub const Cycle = struct {
@@ -223,9 +229,12 @@ pub fn Policy(comptime Cursor: type) type {
         pub fn request(read: Read, state: State) ?Page {
             return switch (read) {
                 .opening => .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null },
-                .fill_above => .{ .direction = .backward, .kinds = .visible, .started_from = state.low, .from = state.low },
+                .fill_above => .{ .direction = .backward, .kinds = .visible, .started_from = state.low, .from = state.low, .piece = state.low_continued },
                 .scan => state.scan.page(state.window_provisional),
-                .fill_below => forward(state.high, state.window_provisional, .visible, state.window_continuing),
+                .fill_below => if (state.high_continues)
+                    .{ .direction = .forward, .kinds = .visible, .started_from = state.high, .from = state.high, .novelty_after = state.high, .piece = true }
+                else
+                    forward(state.high, state.window_provisional, .visible, state.window_continuing),
                 .permission, .hint => null,
             };
         }
@@ -263,7 +272,7 @@ pub fn Policy(comptime Cursor: type) type {
         }
 
         /// The window a landed page meets: its edges and first provisional row when the page lands.
-        pub const Window = struct { low: ?Cursor, high: ?Cursor, provisional: ?Cursor };
+        pub const Window = struct { low: ?Cursor, high: ?Cursor, provisional: ?Cursor, high_continues: bool = false };
 
         /// How a landed page goes into the window, decided before any row is inserted.
         pub const Stage = struct {
@@ -307,7 +316,8 @@ pub fn Policy(comptime Cursor: type) type {
         pub fn land(read: Read, page: Page, reveal: ?Cursor, window: Window, rows: anytype) error{ActivityTargetMissing}!Landing {
             const edge = if (read == .fill_above) window.low else window.high;
             if (reveal == null and !applies(read, page.started_from, page.replace_from, edge, window.provisional)) return .stale;
-            if (read == .scan and applyScan(window.high, page.started_from, page.replace_from, window.provisional, 0).rows == .count_only) return .count_only;
+            // New rows never attach below a long item whose later pieces are still to load.
+            if (read == .scan and (window.high_continues or applyScan(window.high, page.started_from, page.replace_from, window.provisional, 0).rows == .count_only)) return .count_only;
             const backward = page.direction == .backward;
             if (reveal) |key| {
                 for (rows, 0..) |each, index| if (each.key.order(key) == .eq)

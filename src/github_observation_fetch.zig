@@ -549,8 +549,7 @@ const Kind = enum { runs, statuses, reviews };
 fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, repository_id: ?u64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64, kind: Kind, checks: *parse.Checks, reviews: *parse.Reviews) !bool {
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
     var page: u8 = 1;
-    var count: usize = 0;
-    var expected: ?u64 = null;
+    var paging: parse.Paging = .{ .ends_at_total = kind == .runs };
     while (page <= watch.observation_page_limit) : (page += 1) {
         const endpoint: transport.Endpoint = switch (kind) {
             .runs => .{ .check_runs = .{ .pr = pr, .head = head, .page = page } },
@@ -583,27 +582,11 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             .statuses => parse.statuses(parsed.value, head, checks),
             .reviews => parse.reviews(parsed.value, head, reviews),
         } catch return false;
-        switch (kind) {
-            .runs, .statuses => for (checks.items[checks_before..checks.len], checks_before..) |item, i| {
-                for (checks.items[0..i]) |previous| {
-                    if (std.meta.activeTag(item.data) == std.meta.activeTag(previous.data) and item.id == previous.id) return false;
-                }
-            },
-            .reviews => for (reviews.items[reviews_before..reviews.len], reviews_before..) |item, i| {
-                for (reviews.items[0..i]) |previous| if (item.id == previous.id) {
-                    return false;
-                };
-            },
-        }
-        count += result.count;
-        if (result.total) |total| {
-            if (expected) |previous| if (previous != total) return false;
-            expected = total;
-            if (count > total) return false;
-            if (kind == .runs and count == total) return !has_next;
-        }
-        if (result.count < watch.observation_page_size) {
-            return !has_next and (if (expected) |total| count == total else true);
+        if (checks.repeatsFrom(checks_before) or reviews.repeatsFrom(reviews_before)) return false;
+        switch (paging.take(result, has_next)) {
+            .more => {},
+            .whole => return true,
+            .broken => return false,
         }
     }
     return false;

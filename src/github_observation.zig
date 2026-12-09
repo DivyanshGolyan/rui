@@ -182,6 +182,15 @@ fn testMetadata(sets: *watch.MetadataSets, json: []const u8) !Metadata {
 pub const Checks = struct {
     items: []watch.ObservedCheck,
     len: usize = 0,
+
+    /// Whether a check from `start` on names a check of the same kind already listed.
+    pub fn repeatsFrom(self: *const Checks, start: usize) bool {
+        for (self.items[start..self.len], start..) |item, at| for (self.items[0..at]) |previous| {
+            if (std.meta.activeTag(item.data) == std.meta.activeTag(previous.data) and item.id == previous.id) return true;
+        };
+        return false;
+    }
+
     fn append(self: *Checks, item: watch.ObservedCheck) !void {
         if (self.len == self.items.len) return error.BufferFull;
         self.items[self.len] = item;
@@ -191,6 +200,15 @@ pub const Checks = struct {
 pub const Reviews = struct {
     items: []watch.Review,
     len: usize = 0,
+
+    /// Whether a review from `start` on names a review already listed.
+    pub fn repeatsFrom(self: *const Reviews, start: usize) bool {
+        for (self.items[start..self.len], start..) |item, at| for (self.items[0..at]) |previous| {
+            if (item.id == previous.id) return true;
+        };
+        return false;
+    }
+
     fn append(self: *Reviews, item: watch.Review) !void {
         if (self.len == self.items.len) return error.BufferFull;
         self.items[self.len] = item;
@@ -198,6 +216,32 @@ pub const Reviews = struct {
     }
 };
 pub const Page = struct { count: usize, total: ?u64 = null };
+
+/// Whether a paged REST listing read whole, page by page: every page states the same total, the rows
+/// never pass it, and the listing ends on a short page, or, for a listing whose pages follow one
+/// another, on its total, with no next page linked.
+pub const Paging = struct {
+    /// A listing whose pages follow one another ends once its rows reach the total.
+    ends_at_total: bool,
+    count: usize = 0,
+    total: ?u64 = null,
+
+    pub const Verdict = enum { more, whole, broken };
+
+    pub fn take(self: *Paging, page: Page, has_next: bool) Verdict {
+        self.count += page.count;
+        if (page.total) |total| {
+            if (self.total) |stated| if (stated != total) return .broken;
+            self.total = total;
+            if (self.count > total) return .broken;
+            if (self.ends_at_total and self.count == total) return if (has_next) .broken else .whole;
+        }
+        if (page.count == watch.observation_page_size) return .more;
+        if (has_next) return .broken;
+        if (self.total) |total| if (total != self.count) return .broken;
+        return .whole;
+    }
+};
 pub fn checks(root: Value, head: watch.Digest, out: *Checks) !Page {
     const total_value = try field(root, "total_count");
     if (total_value != .integer or total_value.integer < 0) return error.InvalidResponse;
@@ -252,6 +296,80 @@ pub fn reviews(root: Value, head: watch.Digest, out: *Reviews) !Page {
         try out.append(.{ .reviewer = identity("reviewer", user), .submitted_at = try timestamp(try field(item, "submitted_at")), .id = try number(try field(item, "id")), .decision = decision, .applicable = std.mem.eql(u8, &commit, &head) });
     }
     return .{ .count = items.len };
+}
+
+test "a paged listing is whole only when it ends where its pages and stated total say" {
+    const full = watch.observation_page_size;
+    const Step = struct { page: Page, has_next: bool = false, verdict: Paging.Verdict };
+    const Case = struct { ends_at_total: bool, steps: []const Step };
+    const cases = [_]Case{
+        // A short page with no next link ends a listing that states no total.
+        .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3 }, .verdict = .whole }} },
+        .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 0 }, .verdict = .whole }} },
+        .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full }, .has_next = true, .verdict = .more }, .{ .page = .{ .count = 1 }, .verdict = .whole } } },
+        // A full page asks for the next, even with no link; a short page with a link is broken.
+        .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full }, .verdict = .more }, .{ .page = .{ .count = 0 }, .verdict = .whole } } },
+        .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3 }, .has_next = true, .verdict = .broken }} },
+        // A stated total must hold on every page and match the rows at the end.
+        .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3, .total = 3 }, .verdict = .whole }} },
+        .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3, .total = 4 }, .verdict = .broken }} },
+        .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3, .total = 2 }, .verdict = .broken }} },
+        .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full, .total = full + 1 }, .has_next = true, .verdict = .more }, .{ .page = .{ .count = 1, .total = full + 1 }, .verdict = .whole } } },
+        .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full, .total = full + 1 }, .has_next = true, .verdict = .more }, .{ .page = .{ .count = 1, .total = full + 2 }, .verdict = .broken } } },
+        .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full, .total = full + 1 }, .verdict = .more }, .{ .page = .{ .count = 1 }, .verdict = .whole } } },
+        // A listing that probes past its total ends only on a short page.
+        .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full, .total = full }, .verdict = .more }, .{ .page = .{ .count = 0, .total = full }, .verdict = .whole } } },
+        // Pages that follow one another end once their rows reach the total, with no next page.
+        .{ .ends_at_total = true, .steps = &.{.{ .page = .{ .count = full, .total = full }, .verdict = .whole }} },
+        .{ .ends_at_total = true, .steps = &.{.{ .page = .{ .count = full, .total = full }, .has_next = true, .verdict = .broken }} },
+        .{ .ends_at_total = true, .steps = &.{ .{ .page = .{ .count = full, .total = full + 1 }, .has_next = true, .verdict = .more }, .{ .page = .{ .count = 1, .total = full + 1 }, .verdict = .whole } } },
+        .{ .ends_at_total = true, .steps = &.{.{ .page = .{ .count = 2, .total = 3 }, .verdict = .broken }} },
+        .{ .ends_at_total = true, .steps = &.{.{ .page = .{ .count = 2 }, .verdict = .whole }} },
+    };
+    for (cases, 0..) |case, at| {
+        errdefer std.debug.print("case {d}\n", .{at});
+        var paging: Paging = .{ .ends_at_total = case.ends_at_total };
+        for (case.steps) |step| try std.testing.expectEqual(step.verdict, paging.take(step.page, step.has_next));
+    }
+}
+
+test "a page that names a check or review already listed repeats it" {
+    const check = struct {
+        fn run(id: u64) watch.ObservedCheck {
+            return .{ .id = id, .data = .{ .check_run = .queued } };
+        }
+        fn status(id: u64) watch.ObservedCheck {
+            return .{ .id = id, .data = .{ .commit_status = .{ .context = @splat(0), .created_at = 0, .state = .pending } } };
+        }
+    };
+    const Case = struct { items: []const watch.ObservedCheck, start: usize, repeats: bool };
+    const cases = [_]Case{
+        .{ .items = &.{}, .start = 0, .repeats = false },
+        .{ .items = &.{ check.run(1), check.run(2) }, .start = 0, .repeats = false },
+        .{ .items = &.{ check.run(1), check.run(1) }, .start = 0, .repeats = true },
+        .{ .items = &.{ check.run(1), check.run(2), check.run(1) }, .start = 2, .repeats = true },
+        // A check run and a commit status may share an id.
+        .{ .items = &.{ check.run(1), check.status(1) }, .start = 1, .repeats = false },
+        .{ .items = &.{ check.status(1), check.status(1) }, .start = 1, .repeats = true },
+        // Rows before `start` were judged on their own page.
+        .{ .items = &.{ check.run(1), check.run(1), check.run(2) }, .start = 2, .repeats = false },
+    };
+    for (cases) |case| {
+        var items: [3]watch.ObservedCheck = undefined;
+        @memcpy(items[0..case.items.len], case.items);
+        const listed: Checks = .{ .items = &items, .len = case.items.len };
+        try std.testing.expectEqual(case.repeats, listed.repeatsFrom(case.start));
+    }
+    const review = struct {
+        fn of(id: u64) watch.Review {
+            return .{ .reviewer = @splat(0), .submitted_at = 0, .id = id, .decision = .comment, .applicable = true };
+        }
+    };
+    var items = [_]watch.Review{ review.of(1), review.of(2), review.of(1) };
+    try std.testing.expect(!(Reviews{ .items = &items, .len = 2 }).repeatsFrom(0));
+    try std.testing.expect((Reviews{ .items = &items, .len = 3 }).repeatsFrom(2));
+    try std.testing.expect((Reviews{ .items = &items, .len = 3 }).repeatsFrom(0));
+    try std.testing.expect(!(Reviews{ .items = &items, .len = 3 }).repeatsFrom(3));
 }
 
 test "PRW-5 remote responses normalize to typed checks and reviews" {
