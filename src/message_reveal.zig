@@ -1,4 +1,5 @@
-//! Which message in a chat feed shows its time and copy mark, and when a copy's confirmation ends.
+//! Which message in a chat feed shows its time and copy mark, which part of it the keys are on, and when a copy's
+//! confirmation ends.
 //! A pure machine: the feed decodes clicks into events, runs the copy effect and draws the state.
 const std = @import("std");
 
@@ -6,8 +7,8 @@ const std = @import("std");
 pub const copied_ms: u64 = 1500;
 const double_click_ms: u64 = 300;
 
-/// The reveal machine over one feed's message keys.
-pub fn Reveal(comptime Key: type) type {
+/// The reveal machine over one feed's message keys, and the parts within an item the keys can stand on.
+pub fn Reveal(comptime Key: type, comptime Part: type) type {
     return struct {
         const Mark = union(enum) {
             hidden,
@@ -25,12 +26,22 @@ pub fn Reveal(comptime Key: type) type {
             }
         };
 
+        /// Where the feed's keys stand: an item, or one part of it.
+        pub const Spot = struct { key: Key, part: ?Part = null };
+
         pub const State = struct {
             mark: Mark = .hidden,
+            /// The part of the revealed item the keys are on; null means the item itself.
+            part: ?Part = null,
             previous: ?struct { key: Key, at_ms: u64 } = null,
 
             pub fn revealed(state: State) ?Key {
                 return state.mark.revealed();
+            }
+
+            /// Where the keys stand, if on an item.
+            pub fn spot(state: State) ?Spot {
+                return .{ .key = state.revealed() orelse return null, .part = state.part };
             }
 
             pub fn done(state: State) bool {
@@ -47,8 +58,8 @@ pub fn Reveal(comptime Key: type) type {
             message: struct { key: Key, copyable: bool },
             /// A click on the copy mark drawn for this message.
             copy: Key,
-            /// The keys moved onto this item: it shows its time and copy mark, whatever showed before.
-            select: Key,
+            /// The keys moved onto this item or one of its parts: it shows its time and copy mark, whatever showed before.
+            select: Spot,
             /// A plain click anywhere else in the feed.
             elsewhere,
             tick,
@@ -74,8 +85,8 @@ pub fn Reveal(comptime Key: type) type {
                         .previous = if (click.copyable) .{ .key = click.key, .at_ms = now_ms } else null,
                     } };
                 },
-                .copy => |key| return if (same(state.revealed(), key)) copyStep(key, now_ms) else .{ .state = .{ .mark = state.mark } },
-                .select => |key| return .{ .state = .{ .mark = if (state.mark == .copied and same(state.revealed(), key)) state.mark else .{ .shown = key } } },
+                .copy => |key| return if (same(state.revealed(), key)) copyStep(key, now_ms) else .{ .state = .{ .mark = state.mark, .part = state.part } },
+                .select => |at| return .{ .state = .{ .mark = if (state.mark == .copied and same(state.revealed(), at.key)) state.mark else .{ .shown = at.key }, .part = at.part } },
                 .elsewhere => return .{ .state = .{} },
                 .tick => {
                     var next = state;
@@ -104,7 +115,7 @@ pub fn Reveal(comptime Key: type) type {
     };
 }
 
-const Test = Reveal(u64);
+const Test = Reveal(u64, u8);
 
 fn message(key: u64, copyable: bool) Test.Event {
     return .{ .message = .{ .key = key, .copyable = copyable } };
@@ -194,18 +205,23 @@ test "message reveal confirmation ends exactly at its deadline and untimed state
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), Test.deadline(end));
 }
 
-test "the keys moving onto an item show its time and copy mark, and keep a copy's confirmation on the same item" {
-    const R = Reveal(u32);
-    const Case = struct { before: R.State, key: u32, after: ?u32, done: bool };
+test "the keys moving onto an item or its part show its time and copy mark, and keep a copy's confirmation on the same item" {
+    const R = Reveal(u32, u8);
+    const Case = struct { before: R.State, key: u32, part: ?u8 = null, after: ?u32, done: bool };
     for ([_]Case{
         .{ .before = .{}, .key = 7, .after = 7, .done = false },
         .{ .before = .{ .mark = .{ .shown = 3 } }, .key = 7, .after = 7, .done = false },
         .{ .before = .{ .mark = .{ .shown = 7 } }, .key = 7, .after = 7, .done = false },
         .{ .before = .{ .mark = .{ .copied = .{ .key = 7, .until_ms = 900 } } }, .key = 7, .after = 7, .done = true },
         .{ .before = .{ .mark = .{ .copied = .{ .key = 3, .until_ms = 900 } } }, .key = 7, .after = 7, .done = false },
+        // The keys step onto a part of the item, and back onto the item itself.
+        .{ .before = .{ .mark = .{ .shown = 7 } }, .key = 7, .part = 1, .after = 7, .done = false },
+        .{ .before = .{ .mark = .{ .shown = 7 }, .part = 1 }, .key = 7, .after = 7, .done = false },
+        .{ .before = .{ .mark = .{ .copied = .{ .key = 7, .until_ms = 900 } } }, .key = 7, .part = 2, .after = 7, .done = true },
     }) |case| {
-        const step = R.update(case.before, .{ .select = case.key }, 100);
+        const step = R.update(case.before, .{ .select = .{ .key = case.key, .part = case.part } }, 100);
         try std.testing.expectEqual(case.after, step.state.revealed());
+        try std.testing.expectEqual(case.part, step.state.part);
         try std.testing.expectEqual(case.done, step.state.done());
         try std.testing.expectEqual(R.Effect.none, step.effect);
     }

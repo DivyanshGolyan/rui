@@ -945,6 +945,50 @@ pub const Window = struct {
         return null;
     }
 
+    /// Where the feed's keys stand: an item, or one long part of an open tool row.
+    pub const Spot = struct { key: Key, part: ?tool_fold.Side = null };
+
+    /// The spot the keys move to from `from`: item to item, stepping through an open tool row's long parts (the ones
+    /// a mark opens) between its heading and the next item. A part no longer drawn counts as its item.
+    pub fn spot(self: *const Window, from: ?Spot, step: ItemStep) ?Spot {
+        const here = if (step == .newest) null else from;
+        const at = here orelse return .{ .key = self.item(null, step) orelse return null };
+        if (self.indexOf(at.key) == null) return .{ .key = self.item(null, .newest) orelse return null };
+        const part = if (at.part) |side| if (self.partLine(at.key, side) != null) side else null else null;
+        switch (step) {
+            .newest => unreachable,
+            .next => {
+                for (std.enums.values(tool_fold.Side)) |side| {
+                    if (part != null and @backingInt(side) <= @backingInt(part.?)) continue;
+                    if (self.partLine(at.key, side) != null) return .{ .key = at.key, .part = side };
+                }
+                return .{ .key = self.item(at.key, .next) orelse return null };
+            },
+            .previous => {
+                if (part) |current| {
+                    if (current == .output and self.partLine(at.key, .input) != null) return .{ .key = at.key, .part = .input };
+                    return .{ .key = at.key };
+                }
+                const before = self.item(at.key, .previous) orelse return null;
+                for ([_]tool_fold.Side{ .output, .input }) |side| if (self.partLine(before, side) != null) return .{ .key = before, .part = side };
+                return .{ .key = before };
+            },
+        }
+    }
+
+    /// Where the line that heads part `side` of row `key` starts in the document, if that part is long enough to open.
+    pub fn partLine(self: *const Window, key: Key, side: tool_fold.Side) ?usize {
+        const entry = self.entries[self.indexOf(key) orelse return null];
+        var first: ?usize = null;
+        for (self.targets[0..self.target_count]) |target| {
+            if (target.point.key.order(key) != .eq or target.target.part != side) continue;
+            first = @min(first orelse target.point.offset, target.point.offset);
+        }
+        var line = entry.offset + (first orelse return null);
+        while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
+        return line;
+    }
+
     fn isItem(self: *const Window, index: usize) bool {
         return self.entries[index].length != 0 and self.roleOf(index) != .hidden;
     }
@@ -2479,4 +2523,43 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     try testing.expectEqualDeep(Window.Act{ .tool = at(30) }, window.itemAct(at(30)).?.act);
     _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&lone), .{}, &.{});
     try testing.expect(window.itemAct(at(50)).?.open);
+    // An open tool row's long parts are spots between its heading and the next item; a short part is not.
+    var parted: viewport.Sized(256, true) = .{};
+    try parted.append(fold.heading_marker ++ "Edit b.zig\n");
+    const input_at = parted.bytes.len;
+    try parted.append("▸ Input\n");
+    const output_at = parted.bytes.len;
+    try parted.append("▸ Output\n");
+    try parted.prepare();
+    const part = struct {
+        fn of(side: tool_fold.Side) View.Collapsed {
+            return .{ .position = 50, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = side };
+        }
+    }.of;
+    const Spot = Window.Spot;
+    const SpotStep = struct { from: ?Spot, step: Window.ItemStep, to: ?Spot };
+    const both = [_]MessageTarget{ .{ .offset = input_at, .target = part(.input) }, .{ .offset = output_at, .target = part(.output) } };
+    _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, &both);
+    for ([_]SpotStep{
+        .{ .from = null, .step = .newest, .to = .{ .key = at(50) } },
+        .{ .from = .{ .key = at(40) }, .step = .next, .to = .{ .key = at(50) } },
+        .{ .from = .{ .key = at(50) }, .step = .next, .to = .{ .key = at(50), .part = .input } },
+        .{ .from = .{ .key = at(50), .part = .input }, .step = .next, .to = .{ .key = at(50), .part = .output } },
+        .{ .from = .{ .key = at(50), .part = .output }, .step = .next, .to = null },
+        .{ .from = .{ .key = at(50), .part = .output }, .step = .previous, .to = .{ .key = at(50), .part = .input } },
+        .{ .from = .{ .key = at(50), .part = .input }, .step = .previous, .to = .{ .key = at(50) } },
+        .{ .from = .{ .key = at(50) }, .step = .previous, .to = .{ .key = at(40) } },
+    }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
+    try testing.expectEqual(@as(?usize, window.entries[window.indexOf(at(50)).?].offset + output_at), window.partLine(at(50), .output));
+    // Only the output is long: the keys skip the input, and come back up from the next item onto the output.
+    _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, both[1..]);
+    try window.append(&.{.{ .key = at(60), .text = .{ .bytes = "after\n" }, .at = 190 }});
+    for ([_]SpotStep{
+        .{ .from = .{ .key = at(50) }, .step = .next, .to = .{ .key = at(50), .part = .output } },
+        .{ .from = .{ .key = at(50), .part = .output }, .step = .previous, .to = .{ .key = at(50) } },
+        .{ .from = .{ .key = at(50), .part = .output }, .step = .next, .to = .{ .key = at(60) } },
+        .{ .from = .{ .key = at(60) }, .step = .previous, .to = .{ .key = at(50), .part = .output } },
+        // A part no longer drawn counts as its item.
+        .{ .from = .{ .key = at(50), .part = .input }, .step = .next, .to = .{ .key = at(50), .part = .output } },
+    }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
 }
