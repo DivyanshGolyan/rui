@@ -5529,6 +5529,7 @@
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
+        {"sleep": 0.3},
         {"wait": "Move down"},
         {"mouse": {"at": "Edit", "do": "click"}},
         {"wait": "Edit connection"}
@@ -5548,6 +5549,7 @@
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
+        {"sleep": 0.3},
         {"wait": "Move down"},
         {"mouse": {"at": "Edit", "do": "click"}},
         {"wait": "Edit connection"},
@@ -5573,6 +5575,7 @@
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
+        {"sleep": 0.3},
         {"wait": "Move down"},
         {"wait": "PTY Gateway Revised"},
         {"mouse": {"at": "Remove", "do": "click"}},
