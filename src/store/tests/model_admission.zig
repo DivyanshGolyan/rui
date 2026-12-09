@@ -313,6 +313,10 @@ test "production turn preserves skipped continuation preference through actual S
                     return true;
                 }
 
+                pub fn executionEnding(_: *@This()) bool {
+                    return false;
+                }
+
                 pub fn closePass(_: *@This()) bool {
                     return true;
                 }

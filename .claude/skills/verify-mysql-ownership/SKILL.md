@@ -5,7 +5,7 @@ description: Model-check who may write a MySQL Store and what a Host concludes a
 
 # Verify MySQL Store ownership
 
-A TLA+ model in `tests/formal/mysql_ownership/` checks every interleaving, within small bounds, of two Hosts opening one MySQL database, a transaction's messages running on the server after its client lost the connection, the server ending sessions, and the Host's reconnect deciding whether the transaction landed. One transaction covers one Access or a group of them across a loop pass. Tests cannot reach these orders; the model can.
+A TLA+ model in `tests/formal/mysql_ownership/` checks every interleaving, within small bounds, of two Hosts opening one MySQL database, a transaction's messages running on the server after its client lost the connection, the server ending sessions, and the Host's reconnect deciding whether the transaction landed. One transaction covers one Access or a group of them across up to `max_group_passes` loop passes. Tests cannot reach these orders; the model can.
 
 ## The rules
 
@@ -42,7 +42,7 @@ The model describes these, at the sync commit below:
 | `HostSendsBatch`, `ServerRuns` | `src/store/engine/Mysql.zig` `appendControls` (fence `UPDATE ... WHERE epoch=? AND commit_seq=?` plus guard) and `appendCommit`; whether an Access rides its own COMMIT is `write_batch.commitsWithWrites` |
 | `HostWritesAccess`, `HostWrote`, `HostWriteFenced` | An Access whose COMMIT does not ride its writes: `access.zig` `finishWrites` sending the pass, under `SAVEPOINT rui_write` from the second Access on (`write_batch.beginDecision`) |
 | `HostHolds` | `write_batch.holds` with `Store.groupFacts`, and `Store.finishBatch` setting `group_outlived` |
-| `HostCommitsGroup` | `Store.closeGroup`, reached from `requestDurable` (an outside thread's settle, or a handoff without a ticket), `Store.close`, and the pass boundary (`closePass` in `src/server_execution.zig`); a loop durability ticket waits for it (`durableTicketHeld`, `Syncer.askUncommitted`/`landAsked`) |
+| `HostCommitsGroup` | `Store.closeGroup`, reached from `requestDurable` (an outside thread's settle, or a handoff without a ticket), `Store.close`, and the loop's pass end (`closePass`) once `groupEnd` in `src/execution_turn.zig` closes (a pass that made no progress, an ending Host, a redo, or `max_group_passes` passes; until then the group spans passes); a loop durability ticket waits for it (`durableTicketHeld`, `Syncer.askUncommitted`/`landAsked`) |
 | `HostResends` | `Store.recoverRerun` and the replay in `queue.zig` `drain`, whose second `finish` is never offered the hold |
 | `HostCommitted`, `HostFenceFailed` | `Mysql.zig` `committed`, the `fence and changed != 1` check in `sendPass` |
 | `HostLosesConnection` | `Mysql.zig` `lost`, which takes its failure and rerunnable from `mysql_commit.lost` (`committing` picks CommitOutcomeUnknown, `armed` picks rerunnable); `Mysql.zig` `defersFence` (`mysql_commit.defers`) and `rewinds` (`mysql_commit.rewinds`); `Store.zig` `armRerun`, `recoverRerun`, `fence` (mode "recover" when armed, "rewind" otherwise) |

@@ -666,9 +666,9 @@ pub const Store = struct {
     }
 
     /// Commits a group that outlived its drain, so every Access it holds becomes durable. The
-    /// execution loop calls this at each pass boundary, and close calls it last; a durability
-    /// ticket and an outside thread's settle close the group first on their own. Nothing to do
-    /// when no group is open, which is always so on an engine that does not batch.
+    /// execution loop calls this at a pass end that closes its group, and close calls it last; a
+    /// durability ticket and an outside thread's settle close the group first on their own.
+    /// Nothing to do when no group is open, which is always so on an engine that does not batch.
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
         return self.queue().run(closeGroupHeld, .{self});
     }
