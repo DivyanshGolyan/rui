@@ -42,6 +42,15 @@ pub const Page = union(enum) {
 };
 pub const Code = @import("bounded.zig").Bounded(64);
 pub const Link = []const u8;
+/// What a sign-in screen draws from: the worker's reported code and browser link, and saved-login readiness.
+pub const Seen = struct {
+    code: Code = .{},
+    browser_link: Link = "",
+    browser_typed: usize = 0,
+    browser_checking: bool = false,
+    browser_stray: bool = false,
+    readiness: Readinesses = Readinesses.initFill(.missing),
+};
 pub const Action = union(enum) {
     choose: Account,
     method: Method,
