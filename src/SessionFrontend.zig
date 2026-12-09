@@ -915,8 +915,12 @@ fn bodyVisible(self: *const Self) bool {
 
 /// The surface whose pointer selection lives; screen_view decides it from what the chat shows.
 fn liveSurface(self: *const Self) screen_view.Surface {
+    return screen_view.surface(self.surfaceFacts());
+}
+
+fn surfaceFacts(self: *const Self) screen_view.Facts {
     const input = self.app_hooks.root.input();
-    return screen_view.surface(.{ .shown = self.bodyVisible(), .view = self.screen.view, .asking = self.app_consent.asking(), .preview = self.app_input.permission != null, .focused = input.mainFocused(), .pasting = input.inPaste() });
+    return .{ .shown = self.bodyVisible(), .view = self.screen.view, .asking = self.app_consent.asking(), .preview = self.app_input.permission != null, .focused = input.mainFocused(), .pasting = input.inPaste() };
 }
 
 fn selectionContextActive(self: *const Self) bool {
@@ -963,8 +967,9 @@ fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
     ctx.redraw = true;
 }
 
+/// A quote lands in the draft as screen_view's `quotes` says, from the facts the live surface reads.
 fn quoteReady(self: *const Self) bool {
-    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and !self.app_consent.asking() and !self.app_hooks.root.input().inPaste();
+    return screen_view.quotes(self.surfaceFacts());
 }
 
 fn appQuoteBegin(raw: *anyopaque) ?Input.Insertion {
