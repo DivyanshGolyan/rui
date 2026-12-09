@@ -513,11 +513,17 @@ test "a summary request asks for the summary after the history and forbids calls
             .anthropic_messages => "\"done\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
         };
         try std.testing.expect(std.mem.indexOf(u8, bytes, summary) != null);
-        try std.testing.expectStringEndsWith(bytes, switch (codecs.dialect(codec)) {
-            .openai_responses => ",\"tool_choice\":\"none\"}",
-            .anthropic_messages => ",\"tool_choice\":{\"type\":\"none\"}}",
-        });
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "tool_choice"));
+        if (codec == .@"open-responses/1") {
+            // Its servers may accept only tool_choice "auto", so it forbids calls by listing no tools.
+            try std.testing.expectStringEndsWith(bytes, "],\"tools\":[],\"text\":{\"verbosity\":\"low\"}}");
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "tool_choice"));
+        } else {
+            try std.testing.expectStringEndsWith(bytes, switch (codecs.dialect(codec)) {
+                .openai_responses => ",\"tool_choice\":\"none\"}",
+                .anthropic_messages => ",\"tool_choice\":{\"type\":\"none\"}}",
+            });
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "tool_choice"));
+        }
         try std.testing.expect(std.mem.indexOf(u8, bytes, "context_management") == null);
         try std.testing.expect(std.mem.indexOf(u8, bytes, "compaction") == null);
     }

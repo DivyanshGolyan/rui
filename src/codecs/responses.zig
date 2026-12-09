@@ -47,6 +47,12 @@ pub const Version = enum {
     pub fn compacts(self: Version) bool {
         return self != .open;
     }
+
+    /// A request that must not call tools says `tool_choice: "none"`. Open Responses servers may accept only
+    /// `"auto"` (Meta's does), so `.open` forbids calls by sending no tools instead.
+    pub fn forbidsCallsByChoice(self: Version) bool {
+        return self != .open;
+    }
 };
 
 const no_calls = ",\"tool_choice\":\"none\"";
@@ -306,9 +312,11 @@ pub const Encoder = struct {
             },
             .tool => {
                 if (self.carry.version.declaresTools()) return error.Declined;
+                if (self.callsOmitted()) return;
                 self.functionTool(out);
             },
             .web_search => {
+                if (self.callsOmitted()) return;
                 self.moveTools(out, .tool);
                 out.literal("{\"type\":\"web_search\",\"external_web_access\":true}");
             },
@@ -317,8 +325,13 @@ pub const Encoder = struct {
                 out.content(0, .verbatim);
                 out.literal("}}");
             } else out.literal("],\"text\":{\"verbosity\":\"low\"}"),
-            .request_end => out.literal(if (self.compact) compaction_request ++ "}" else if (self.summarize) no_calls ++ "}" else "}"),
+            .request_end => out.literal(if (self.compact) compaction_request ++ "}" else if (self.summarize and self.carry.version.forbidsCallsByChoice()) no_calls ++ "}" else "}"),
         }
+    }
+
+    /// A summary request on a version that cannot say `tool_choice: "none"` lists no tools.
+    fn callsOmitted(self: *const Encoder) bool {
+        return self.summarize and !self.carry.version.forbidsCallsByChoice();
     }
 
     fn functionTool(self: *Encoder, out: *Pieces) void {
@@ -2421,6 +2434,21 @@ test "a web search call reads as its action, its targets, its pattern and its ou
         try std.testing.expectEqual(case.targets.len, count);
         try std.testing.expect(nextHostedTarget(case.item, &call, &cursor) == null);
         if (case.pattern) |text| try std.testing.expectEqualStrings(text, slice(case.item, call.pattern.?)) else try std.testing.expect(call.pattern == null);
+    }
+}
+
+test "a summary request forbids calls by tool_choice, or on the open version by listing no tools" {
+    for (std.enums.values(Version)) |version| {
+        if (version.declaresTools()) continue;
+        var encoder: Encoder = .{ .carry = .{ .version = version, .input = .comma }, .summarize = true };
+        var pieces: Pieces = .{ .len = 0 };
+        try encoder.encodeItem(&.{ .item = .tools_start, .handles = 0 }, &pieces);
+        try encoder.encodeItem(&.{ .item = .tool, .handles = 0b111 }, &pieces);
+        try std.testing.expectEqual(version.forbidsCallsByChoice(), pieces.len != 0);
+        try encoder.encodeItem(&.{ .item = .web_search, .handles = 0 }, &pieces);
+        try std.testing.expectEqual(version.forbidsCallsByChoice(), pieces.len != 0);
+        try encoder.encodeItem(&.{ .item = .request_end, .handles = 0 }, &pieces);
+        try std.testing.expectEqualStrings(if (version.forbidsCallsByChoice()) no_calls ++ "}" else "}", pieces.items[0].literal);
     }
 }
 
