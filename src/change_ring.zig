@@ -300,6 +300,8 @@ test "a touched Session's open Actions are known only once a head states them, a
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
     touched.know(&first, true);
     try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
+    touched.know(&first, null);
+    try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
     touched.know(&first, false);
     try std.testing.expectEqual(Actions.none, touched.actionsOf(&first));
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000002".*));
