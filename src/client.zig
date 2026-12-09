@@ -3539,6 +3539,8 @@ test "a whole-content head is a refusal, the whole content at its bound length, 
     unsized.total = null;
     var wrong_kind = whole;
     wrong_kind.kind = .result_text;
+    var unnumbered = whole;
+    unnumbered.next = null;
     var empty = whole;
     empty.content_length = 0;
     empty.total = 0;
@@ -3551,6 +3553,10 @@ test "a whole-content head is a refusal, the whole content at its bound length, 
         .{ .head = wrong_kind, .expected = null, .want = error.InvalidResponse },
         .{ .head = partial, .expected = null, .want = error.InvalidResponse },
         .{ .head = unsized, .expected = null, .want = error.InvalidResponse },
+        .{ .head = unnumbered, .expected = null, .want = error.InvalidResponse },
+        // An invalid head is invalid before its length is compared.
+        .{ .head = partial, .expected = 6, .want = error.InvalidResponse },
+        .{ .head = wrong_kind, .expected = 6, .want = error.InvalidResponse },
         .{ .head = whole, .expected = null, .want = .content },
         .{ .head = whole, .expected = 5, .want = .content },
         .{ .head = whole, .expected = 6, .want = error.ContentBindingMismatch },
