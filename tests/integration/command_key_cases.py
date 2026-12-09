@@ -126,16 +126,17 @@ def command_key_cases(rui):
                                      lambda: forced_crash_cleanup(store) if saved_marker.exists() else None)
         check_store(store)
 
-        for case, command, expected in (
-            ("failure", f'cat {shlex.quote(str(source))}; cat {shlex.quote(str(source))} >&2; exit 2', b"CommandKeyFailed"),
-            ("oversize", f'cat {shlex.quote(str(source))}; head -c 3000 /dev/zero | tr "\\0" x', b"InvalidApiKey"),
-            ("timeout", f'cat {shlex.quote(str(source))} >&2; exec sleep 30', b"CommandKeyTimeout"),
+        # Which failure maps to which error is host_start.zig's command_key tests; each failure and
+        # each door (serve, start) runs once here.
+        for case, mode, command, expected in (
+            ("failure", "serve", f'cat {shlex.quote(str(source))}; cat {shlex.quote(str(source))} >&2; exit 2', b"CommandKeyFailed"),
+            ("oversize", "serve", f'cat {shlex.quote(str(source))}; head -c 3000 /dev/zero | tr "\\0" x', b"InvalidApiKey"),
+            ("timeout", "start", f'cat {shlex.quote(str(source))} >&2; exec sleep 30', b"CommandKeyTimeout"),
         ):
-            for mode in ("serve", "start"):
-                store = root / (case + "-" + mode)
-                result = run(["host", mode, *flags(command, store)])
-                assert result.returncode != 0 and expected in result.stdout + result.stderr, (case, mode, result)
-                check_store(store)
+            store = root / (case + "-" + mode)
+            result = run(["host", mode, *flags(command, store)])
+            assert result.returncode != 0 and expected in result.stdout + result.stderr, (case, mode, result)
+            check_store(store)
         marker = root / "capture-started"
         pidfile = root / "command-pid"
         command = (f'printf "%s" "$$" > {shlex.quote(str(pidfile))}; '
