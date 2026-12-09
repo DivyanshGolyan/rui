@@ -141,10 +141,25 @@ pub const Caps = struct {
 
     pub const Depth = enum { none, indexed, direct };
 
-    /// Takes what the terminal answered: the width method it measures graphemes with, and whether it places images.
-    pub fn answered(self: *Caps, width: gwidth.Method, images: bool) void {
+    /// What the terminal answered about images: whether it speaks kitty graphics, and its size in cells and pixels.
+    pub const Graphics = struct {
+        kitty: bool = false,
+        columns: u16 = 0,
+        rows: u16 = 0,
+        width_pix: u16 = 0,
+        height_pix: u16 = 0,
+
+        /// Images are placed only with kitty graphics and a known cell size: a nonzero cell in pixels both ways.
+        fn placesImages(self: Graphics) bool {
+            if (!self.kitty or self.columns == 0 or self.rows == 0) return false;
+            return self.width_pix / self.columns != 0 and self.height_pix / self.rows != 0;
+        }
+    };
+
+    /// Takes what the terminal answered: the width method it measures graphemes with, and what it said about images.
+    pub fn answered(self: *Caps, width: gwidth.Method, graphics: Graphics) void {
         self.width = width;
-        self.images = images;
+        self.images = graphics.placesImages();
     }
 
     /// Takes the width method the screen measured at startup, before the terminal answers.
@@ -277,4 +292,24 @@ test "the skin follows the terminal's background, night when it gave none" {
     try std.testing.expectEqual(Skin.night, (Caps{ .background = .{ 127, 127, 127 } }).skin());
     try std.testing.expectEqual(Skin.day, (Caps{ .background = .{ 0, 200, 0 } }).skin());
     try std.testing.expectEqual(Skin.night, (Caps{ .background = .{ 0, 0, 255 } }).skin());
+}
+
+test "a terminal places images only with kitty graphics and a known cell size" {
+    const sized: Caps.Graphics = .{ .kitty = true, .columns = 80, .rows = 24, .width_pix = 800, .height_pix = 480 };
+    for ([_]struct { Caps.Graphics, bool }{
+        .{ sized, true },
+        .{ .{ .columns = 80, .rows = 24, .width_pix = 800, .height_pix = 480 }, false },
+        .{ .{ .kitty = true }, false },
+        .{ .{ .kitty = true, .columns = 80, .rows = 24, .width_pix = 79, .height_pix = 480 }, false },
+        .{ .{ .kitty = true, .columns = 80, .rows = 24, .width_pix = 800, .height_pix = 23 }, false },
+        .{ .{ .kitty = true, .columns = 80, .rows = 24, .width_pix = 80, .height_pix = 24 }, true },
+        .{ .{ .kitty = true, .columns = 0, .rows = 24, .width_pix = 800, .height_pix = 480 }, false },
+        .{ .{ .kitty = true, .columns = 80, .rows = 0, .width_pix = 800, .height_pix = 480 }, false },
+    }) |case| {
+        errdefer std.debug.print("graphics={any}\n", .{case[0]});
+        var caps: Caps = .{};
+        caps.answered(.unicode, case[0]);
+        try std.testing.expectEqual(case[1], caps.placesImages());
+        try std.testing.expectEqual(gwidth.Method.unicode, caps.measure());
+    }
 }

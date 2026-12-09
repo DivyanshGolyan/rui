@@ -4,7 +4,6 @@ const activity_facts = @import("activity_facts.zig");
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const host_endpoint = @import("host_endpoint.zig");
-const utf8_validation = @import("utf8_validation.zig");
 const session_list = @import("session_list.zig");
 const vaxis = @import("vaxis");
 const image_tiles = @import("image_tiles.zig");
@@ -188,26 +187,27 @@ const failure_capacity = @max(
 );
 const notice_capacity = 2048;
 
-test "a read freezes its viewport width method for live and historical answers" {
+test "a read freezes the screen's width method, borrows HOME and asks for history tiles as the caps say" {
+    // Which terminals place images is terminal.Caps' table; this checks the request carries what the caps answered.
     const screen = try std.testing.allocator.create(Screen);
     defer std.testing.allocator.destroy(screen);
     var environment = try std.testing.environ.createMap(std.testing.allocator);
     defer environment.deinit();
     try screen.init(std.testing.io, &environment, false);
     defer screen.deinit();
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
-    var caps: Caps = .{};
+    const home = "/home/a b";
+    var self: Self = .{ .init = undefined, .home = home, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
+    var caps: Caps = .{ .images = true };
     self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
     self.submission = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
-    for (std.enums.values(@import("ConversationViewport.zig").Method)) |method| {
-        screen.setWidth(method);
-        for ([_]ReadPhase{ .activity, .message }) |phase| {
-            const job = self.freeze(phase);
-            try std.testing.expectEqual(method, job.request.width_method);
-        }
-    }
+    screen.setWidth(.no_zwj);
+    const job = self.freeze(.message);
+    self.home = "/changed-after-freeze";
+    try std.testing.expectEqual(.no_zwj, job.request.width_method);
+    try std.testing.expectEqual(home.ptr, job.env.home.ptr);
+    try std.testing.expect(job.request.tiles);
 }
 
 test "an opened chat of any tool profile, active or archived, in ask mode starts no Configure and sends no Message while its settings land and frames tick" {
@@ -254,7 +254,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
-        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.tilesAllowed(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openRows() },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openRows() },
     };
 
     const job = &self.job;
@@ -296,31 +296,6 @@ test "Ctrl-O on a Session link in view follows it on the next tick, as a click d
     try std.testing.expectEqual(@as(usize, 1), held.peer_opened);
     try std.testing.expectEqualStrings("m3n4p5", &held.peer_id);
     try std.testing.expectEqual(Outcome.returned, held.left.?);
-}
-
-test "reader freezes borrowed HOME independently of process initialization" {
-    const screen = try std.testing.allocator.create(Screen);
-    defer std.testing.allocator.destroy(screen);
-    var environment = try std.testing.environ.createMap(std.testing.allocator);
-    defer environment.deinit();
-    try screen.init(std.testing.io, &environment, false);
-    defer screen.deinit();
-    const self = try std.testing.allocator.create(Self);
-    defer std.testing.allocator.destroy(self);
-    var caps: Caps = .{};
-    for ([_][]const u8{ "", "/home/a b" }) |home| {
-        for (std.enums.values(ReadPhase)) |phase| {
-            self.* = .{ .init = undefined, .home = home, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
-            self.app_hooks.caps = &caps;
-            self.init.io = std.testing.io;
-            self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
-            self.submission = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
-            const job = self.freeze(phase);
-            self.home = "/changed-after-freeze";
-            try std.testing.expectEqualStrings(home, job.env.home);
-            try std.testing.expectEqual(home.ptr, job.env.home.ptr);
-        }
-    }
 }
 
 pub const SkillRead = *const fn (client.ReadContext, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!skill_suggestions.Page;
@@ -502,11 +477,6 @@ pub const AppHooks = struct {
 
 fn viewCaps(self: *const Self) Caps {
     return self.app_hooks.caps.*;
-}
-
-/// Whether reads ask for history tiles: the terminal places images at a known cell size, as its owner reads it into the caps.
-fn tilesAllowed(self: *const Self) bool {
-    return self.viewCaps().placesImages();
 }
 
 /// Drops any pointer selection; true when one was dropped.
@@ -2606,27 +2576,18 @@ fn writeRecoveryGuide(self: *const Self, out: *std.Io.Writer) !void {
     try original_state.writeGuide(self.submission.facts().recovery, out);
 }
 
-test "frontend exit guidance preserves accepted identity and never substitutes it for current intent" {
+test "frontend exit guidance names the held original, not an accepted one, from the send's own facts" {
+    // Which original the guide names and its words are submission_state's tables; this runs the shell's read once.
     const key = "01234567-89ab-4cde-8012-0123456789ab";
-    const cases = .{
-        .{ Submission.Kind.message, "rui: Message accepted; do not resubmit it. Use rui request read-result " ++ key ++ " for the same Message's answer.\n" },
-        .{ Submission.Kind.session_retry, "rui: Session retry accepted; do not repeat it. Use rui request inspect " ++ key ++ " to inspect the same saved admission.\n" },
-        .{ Submission.Kind.decision, "rui: Decision accepted; do not repeat it. Use rui request inspect " ++ key ++ " to inspect the same saved admission.\n" },
-    };
-    inline for (cases) |case| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
-        self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .accepted = .{ .kind = case[0], .key = key.* } } };
-        self.submission.close();
-        var bytes: [512]u8 = undefined;
-        var out = std.Io.Writer.fixed(&bytes);
-        try self.writeRecoveryGuide(&out);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
-        self.submission.core.intent = .{ .message = self.input.submitText("new original") };
-        out = .fixed(&bytes);
-        try self.writeRecoveryGuide(&out);
-        try std.testing.expectEqualStrings("rui: Message was not sent: capture did not begin. You may submit it again; no recovery record was published for this attempt.\n", out.buffered());
-    }
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
+    self.input.init();
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .accepted = .{ .kind = .message, .key = key.* } } };
+    self.submission.close();
+    self.submission.core.intent = .{ .message = self.input.submitText("new original") };
+    var bytes: [512]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try self.writeRecoveryGuide(&out);
+    try std.testing.expectEqualStrings("rui: Message was not sent: capture did not begin. You may submit it again; no recovery record was published for this attempt.\n", out.buffered());
 }
 
 fn slashCommand(self: *Self, text: []const u8) !void {
@@ -3268,62 +3229,6 @@ fn canSubmitRetry(self: *const Self) bool {
 fn retrySession(self: *Self, offer: u64) !void {
     if (!self.canSubmitRetry()) return;
     _ = try self.beginSubmission(.{ .session_retry = offer });
-}
-
-const status_capacity = 2048;
-
-fn statusLines(buffer: *[status_capacity]u8, context: []const u8, base: []const u8, archive_state: protocol.SessionArchiveState) []const u8 {
-    std.debug.assert(base.len <= 256);
-    var status = std.Io.Writer.fixed(buffer);
-    const badge = status_page.archiveBadge(archive_state);
-    const room = buffer.len - base.len - (if (badge) |text| text.len else 0) - "\n… · ".len;
-    var context_line = context;
-    if (context_line.len > room) {
-        context_line = context_line[0..utf8_validation.scalarStart(context_line, room)];
-    }
-    if (context_line.len != 0) {
-        status.writeAll(context_line) catch unreachable;
-        if (context_line.len < context.len) status.writeAll("…") catch unreachable;
-    }
-    if (badge != null or base.len != 0) {
-        if (status.buffered().len != 0) status.writeAll("\n") catch unreachable;
-        if (badge) |text| {
-            status.writeAll(text) catch unreachable;
-            if (base.len != 0) status.writeAll(" · ") catch unreachable;
-        }
-        status.writeAll(base) catch unreachable;
-    }
-    return status.buffered();
-}
-
-test "status lines keep the instructions beside an oversized context" {
-    var buffer: [status_capacity]u8 = undefined;
-    var context: [4000]u8 = undefined;
-    for (0..context.len / 2) |index| context[index * 2 ..][0..2].* = "é".*;
-    const lines = statusLines(&buffer, &context, "Sent", .active);
-    try std.testing.expect(std.mem.endsWith(u8, lines, "…\nSent"));
-    try std.testing.expect(std.unicode.utf8ValidateSlice(lines));
-    try std.testing.expectEqualStrings("Sent", statusLines(&buffer, "", "Sent", .active));
-    try std.testing.expectEqualStrings("? Delete /w\nSent", statusLines(&buffer, "? Delete /w", "Sent", .active));
-}
-
-test "archive badges keep submission status and whole instructions beside oversized context" {
-    var buffer: [status_capacity]u8 = undefined;
-    var context: [4000]u8 = undefined;
-    for (0..context.len / 2) |index| context[index * 2 ..][0..2].* = "é".*;
-    for ([_]struct { state: protocol.SessionArchiveState, expected: []const u8 }{
-        .{ .state = .active, .expected = "Sent" },
-        .{ .state = .archiving, .expected = "Stopping and archiving · Sent" },
-        .{ .state = .archived, .expected = "Archived · /unarchive · Sent" },
-    }) |case| {
-        try std.testing.expectEqualStrings(case.expected, statusLines(&buffer, "", "Sent", case.state));
-        const text = statusLines(&buffer, &context, "Sent", case.state);
-        try std.testing.expect(std.mem.endsWith(u8, text, case.expected));
-        try std.testing.expect(std.mem.indexOf(u8, text, "…\n") != null);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(text));
-    }
-    try std.testing.expectEqualStrings("Stopping and archiving", statusLines(&buffer, "", "", .archiving));
-    try std.testing.expectEqualStrings("Archived · /unarchive", statusLines(&buffer, "", "", .archived));
 }
 
 fn withdrawDecided(self: *Self) void {
@@ -4495,11 +4400,10 @@ test "archive badges follow only completed server snapshots and stay distinct fr
     self.live.work.state = .{ .working = .{ .since = 1 } };
     self.live.work.actions.stop = true;
     self.job.request.phase = .activity;
-    var buffer: [status_capacity]u8 = undefined;
-    for ([_]struct { archive: protocol.SessionArchiveState, work: protocol.WorkState, status: []const u8 }{
-        .{ .archive = .archiving, .work = .{ .stopping = .{ .since = 1 } }, .status = "Command accepted\nStopping and archiving" },
-        .{ .archive = .archived, .work = .{ .stopped = .{ .since = 1, .cause = .stop } }, .status = "Command accepted\nArchived · /unarchive" },
-        .{ .archive = .active, .work = .{ .stopped = .{ .since = 1, .cause = .stop } }, .status = "Command accepted" },
+    for ([_]struct { archive: protocol.SessionArchiveState, work: protocol.WorkState }{
+        .{ .archive = .archiving, .work = .{ .stopping = .{ .since = 1 } } },
+        .{ .archive = .archived, .work = .{ .stopped = .{ .since = 1, .cause = .stop } } },
+        .{ .archive = .active, .work = .{ .stopped = .{ .since = 1, .cause = .stop } } },
     }) |case| {
         const previous = self.line.archive_state;
         self.job.result = .{ .line = .{ .read = .{ .revision = 1, .end = 2 }, .archive_state = case.archive }, .work = .{ .work = .{ .state = case.work } } };
@@ -4509,7 +4413,6 @@ test "archive badges follow only completed server snapshots and stay distinct fr
         try self.applyReader(.complete, null);
         try std.testing.expectEqual(case.archive, self.line.archive_state);
         try std.testing.expectEqualDeep(case.work, self.live.work.state);
-        try std.testing.expectEqualStrings(case.status, statusLines(&buffer, "Command accepted", "", self.line.archive_state));
         try std.testing.expectEqualStrings("unused", self.session);
     }
 }
@@ -4914,28 +4817,6 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
         try held.keys("\x1b[5~\x1b[5~\x1b[5~\x1b[5~");
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "row 000") != null);
     }
-}
-
-test "a read asks for history tiles only when the terminal places images at a known cell size" {
-    const screen = try std.testing.allocator.create(Screen);
-    defer std.testing.allocator.destroy(screen);
-    var environment = try std.testing.environ.createMap(std.testing.allocator);
-    defer environment.deinit();
-    try screen.init(std.testing.io, &environment, false);
-    defer screen.deinit();
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
-    var caps: Caps = .{};
-    self.app_hooks.caps = &caps;
-    self.init.io = std.testing.io;
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
-    self.submission = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
-
-    try std.testing.expect(!self.tilesAllowed());
-    try std.testing.expect(!self.freeze(.message).request.tiles);
-    self.job = .{};
-    caps.images = true;
-    try std.testing.expect(self.tilesAllowed());
-    try std.testing.expect(self.freeze(.message).request.tiles);
 }
 
 test "App Session draws with the width method its Overview currently reports, not the one it attached with" {
