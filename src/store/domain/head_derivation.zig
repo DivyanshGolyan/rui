@@ -7,7 +7,7 @@ const change_ring = @import("../../change_ring.zig");
 const per_access = change_ring.Touched.max;
 
 const unchecked = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s WHERE s.session_ref>?1 AND (s.head IS NULL OR length(s.head)>2 OR " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s WHERE s.session_ref>?1 AND (s.head IS NULL OR @octets(s.head)>2 OR " ++
         "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_code IS NULL)) ORDER BY s.session_ref LIMIT " ++
         std.fmt.comptimePrint("{d}", .{per_access}),
     .Args = struct { after: []const u8 },
