@@ -330,8 +330,6 @@ search_worker: ?SearchWorker = null,
 /// How the last finished Host restart went; a queued or running one shows as running instead.
 restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
-/// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
-/// What the last finished reorder came to; a queued or running one shows as moving instead.
 caps: Caps,
 attention: *TerminalApp.Attention = undefined,
 /// The open chat draft's image thumbnails in the terminal; none while no chat is open.
