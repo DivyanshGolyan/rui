@@ -237,7 +237,6 @@ shell-decision session_reads.copyAnswer
 shell-decision session_reads.inspectPage
 shell-decision session_reads.recall
 shell-decision session_reads.reveal
-shell-decision session_reads.scanAt
 shell-decision session_reads.scanWorker
 shell-decision session_reads.writeMessagePage
 shell-decision session_skills.eachReference
