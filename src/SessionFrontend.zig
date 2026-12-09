@@ -3855,9 +3855,10 @@ fn settleReader(self: *Self) !void {
             else => .other,
         },
         .copied = self.job.result.copied == .clipboard,
-        .status_read = request.opening or request.open_status or request.watch_status,
+        .status_read = request.readsStatus(),
         .reveal = request.reveal != null,
         .inspection = inspection,
+        .reloads_skills = request.reloadsSkills(),
     });
     if (plan.lose_host) _ = self.hostFailure();
     if (plan.abandon_recall) self.input.abandonStep();
@@ -3898,10 +3899,7 @@ fn settleReader(self: *Self) !void {
                 .page => try self.showInspection(),
             }
             if (show.command_settled) self.inspection.update(.ended);
-            if (show.command_shown and request.info == null) switch (slash_commands.parse(request.command_text[0..request.command_text_length])) {
-                .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
-                else => {},
-            };
+            if (show.reload_skills) if (self.dropSkills()) |err| return err;
             try self.applyReader(end, attached);
         },
     }
