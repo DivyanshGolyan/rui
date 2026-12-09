@@ -789,6 +789,31 @@ test "every Option-arrow encoding folds and expands the list's tree, and neither
     }
 }
 
+test "a click where a chat's row was opens nothing while Settings or its Keys panel covers the screen" {
+    for ([_]u16{ 46, 99, 140 }) |width| for ([_]bool{ false, true }) |keys_panel| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        var listed = try rig.shown(width, 30);
+        defer listed.deinit();
+        const row: u16 = for (0..30) |at| {
+            if (std.mem.indexOf(u8, try listed.line(@intCast(at)), "Fix the flaky test") != null) break @intCast(at);
+        } else return error.TestExpectedRow;
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.root.openSettings(&ctx);
+        if (keys_panel) {
+            overview.root.settings_page.select(.keys);
+            try overview.root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        }
+        for ([_]u16{ 0, 4, width / 2, width - 1 }) |column| try std.testing.expect(try rig.click(column, row, width, 30) == null);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
+        try std.testing.expect(overview.root.session == null);
+        try std.testing.expect(overview.root.input.layer.settingsOpen());
+        try std.testing.expectEqual(keys_panel, overview.root.settings_page.shown.referenceOpen());
+    };
+}
+
 fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (!over) self.app_sessions.forgetPosition();

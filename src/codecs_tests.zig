@@ -56,7 +56,7 @@ const responses_initial = codecs.initialCarry(.@"openai-responses/1", null);
 test "every openai-responses version writes one dialect, and Messages writes its own" {
     for (std.enums.values(Codec)) |codec| {
         const expected: codec_abi.Dialect = switch (codec) {
-            .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => .openai_responses,
+            .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" => .openai_responses,
             .@"anthropic-messages/1" => .anthropic_messages,
         };
         try std.testing.expectEqual(expected, codecs.dialect(codec));
@@ -267,8 +267,9 @@ fn legacyImageDomain(codec: Codec, compact: bool, out: *std.Io.Writer) !void {
 }
 
 test "CM-44 complete request encoding preserves pinned wire bytes" {
-    for ([_]Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" }) |codec| {
+    for ([_]Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" }) |codec| {
         for ([_]bool{ false, true }) |compact| {
+            if (compact and !codecs.compacts(codec)) continue;
             var buffer: [8192]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buffer);
             try legacyImageDomain(codec, compact, &out);
@@ -293,6 +294,8 @@ fn expectLegacyImageGolden(codec: Codec, compact: bool, actual: []const u8) !voi
         .@"openai-responses/1" => if (compact) @embedFile("codecs/fixtures/image-input/1-compaction.json") else @embedFile("codecs/fixtures/image-input/1-regular.json"),
         .@"openai-responses/2" => if (compact) @embedFile("codecs/fixtures/image-input/2-compaction.json") else @embedFile("codecs/fixtures/image-input/2-regular.json"),
         .@"openai-responses/3" => if (compact) @embedFile("codecs/fixtures/image-input/3-compaction.json") else @embedFile("codecs/fixtures/image-input/3-regular.json"),
+        // Without OpenAI's compaction item, the Open Responses request is /1's, byte for byte.
+        .@"open-responses/1" => if (compact) unreachable else @embedFile("codecs/fixtures/image-input/1-regular.json"),
         .@"anthropic-messages/1" => unreachable,
     };
     try std.testing.expectEqualStrings(expected, actual);
@@ -345,7 +348,7 @@ test "additive image inputs use typed parts and preserve whole-element carry" {
         try std.testing.expect(!kind.resumes());
         try std.testing.expect(!kind.endsElement());
     }
-    for ([_]Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" }) |codec| {
+    for ([_]Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" }) |codec| {
         var buffer: [8192]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
         var carry = codecs.initialCarry(codec, .low);
@@ -357,13 +360,15 @@ test "additive image inputs use typed parts and preserve whole-element carry" {
             .@"openai-responses/1" => @embedFile("codecs/fixtures/image-input/1-image.json"),
             .@"openai-responses/2" => @embedFile("codecs/fixtures/image-input/2-image.json"),
             .@"openai-responses/3" => @embedFile("codecs/fixtures/image-input/3-image.json"),
+            .@"open-responses/1" => @embedFile("codecs/fixtures/image-input/1-image.json"),
             .@"anthropic-messages/1" => unreachable,
         };
         try std.testing.expectEqualStrings(expected, out.buffered());
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.buffered(), .{});
         defer parsed.deinit();
         const all_input = parsed.value.object.get("input").?.array.items;
-        const history = if (codec == .@"openai-responses/1") all_input else all_input[1..];
+        const instructions_at_top = codec == .@"openai-responses/1" or codec == .@"open-responses/1";
+        const history = if (instructions_at_top) all_input else all_input[1..];
         const user = history[1].object;
         try std.testing.expectEqualStrings("user", user.get("role").?.string);
         const parts = user.get("content").?.array.items;
@@ -508,11 +513,17 @@ test "a summary request asks for the summary after the history and forbids calls
             .anthropic_messages => "\"done\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
         };
         try std.testing.expect(std.mem.indexOf(u8, bytes, summary) != null);
-        try std.testing.expectStringEndsWith(bytes, switch (codecs.dialect(codec)) {
-            .openai_responses => ",\"tool_choice\":\"none\"}",
-            .anthropic_messages => ",\"tool_choice\":{\"type\":\"none\"}}",
-        });
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "tool_choice"));
+        if (codec == .@"open-responses/1") {
+            // Its servers may accept only tool_choice "auto", so it forbids calls by listing no tools.
+            try std.testing.expectStringEndsWith(bytes, "],\"tools\":[],\"text\":{\"verbosity\":\"low\"}}");
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "tool_choice"));
+        } else {
+            try std.testing.expectStringEndsWith(bytes, switch (codecs.dialect(codec)) {
+                .openai_responses => ",\"tool_choice\":\"none\"}",
+                .anthropic_messages => ",\"tool_choice\":{\"type\":\"none\"}}",
+            });
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "tool_choice"));
+        }
         try std.testing.expect(std.mem.indexOf(u8, bytes, "context_management") == null);
         try std.testing.expect(std.mem.indexOf(u8, bytes, "compaction") == null);
     }
