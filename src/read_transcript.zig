@@ -8,8 +8,11 @@ const outcome_code = @import("outcome_code.zig");
 const content_value = @import("content_value.zig");
 const part_text = @import("part_text.zig");
 const entry_text = @import("entry_text.zig");
+const transcript_read = @import("transcript_read.zig");
 
 const window_bytes = 16 * 1024;
+const HostedReference = content_value.Reference;
+const max_hosted_texts = @typeInfo(@FieldType(protocol.ActivityItem.HostedBody, "list")).array.len;
 
 pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
     const arguments = try arena.create(core.ReadTranscript);
@@ -23,16 +26,8 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
     };
     if (check == .rejected) return fail(store, arena, input, check.rejected, faults);
     const session = if (arguments.id) |id| id.slice() else input.session.slice();
-    const result = render(store, arena, session, arguments) catch |err| switch (err) {
-        error.SessionNotFound => return fail(store, arena, input, "id names an unknown Session", faults),
-        error.EntryNotFound, error.ContentNotFound => return fail(store, arena, input, "full names no public entry", faults),
-        error.InvalidCursor => return fail(store, arena, input, if (arguments.full != null) "full names no public entry" else "before must name a public entry or position in this Session", faults),
-        error.InvalidEntryText => return fail(store, arena, input, "full entry is not valid UTF-8 text", faults),
-        error.InvalidOffset => return fail(store, arena, input, "offset must be within the entry and on a UTF-8 character boundary", faults),
-        // Another Session's damaged rows fail this call only, never the caller's Host (#3221).
-        error.SessionDamaged => return fail(store, arena, input, "the Session's saved rows are damaged", faults),
-        else => return err,
-    };
+    const result = render(store, arena, session, arguments) catch |err|
+        return fail(store, arena, input, transcript_read.failure(err, arguments.full != null) orelse return err, faults);
     _ = try tool_delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = result }, faults);
 }
 
@@ -105,10 +100,11 @@ fn findEntry(store: *storage.Store, page: *protocol.ActivityFacts, request: *pro
     while (true) {
         try store.activityPage(request, page);
         request.end = page.end;
-        for (page.items[0..page.count]) |*item| {
-            if (item.position > address.position or (item.position == address.position and item.ordinal > address.ordinal.?)) return error.EntryNotFound;
-            if (item.position == address.position and item.ordinal == address.ordinal.?) return item;
-        }
+        for (page.items[0..page.count]) |*item| switch (transcript_read.entryOrder(item.position, item.ordinal, address.position, address.ordinal.?)) {
+            .lt => {},
+            .eq => return item,
+            .gt => return error.EntryNotFound,
+        };
         if (!page.more) return error.EntryNotFound;
         const last = &page.items[page.count - 1];
         request.position = last.position;
@@ -320,34 +316,52 @@ noinline fn outlineHeader(store: *storage.Store, arena: std.mem.Allocator, sessi
     return note;
 }
 
+/// Reads a window's pieces into one text, a newline between each two.
+fn joinedText(arena: std.mem.Allocator, window: *transcript_read.Window, pieces: anytype) ![]const u8 {
+    const bytes = try arena.alloc(u8, window.bytes);
+    var filled: usize = 0;
+    while (window.next()) |segment| {
+        const piece = switch (segment) {
+            .piece => |at| try pieces.read(at.index, at.start, at.length),
+            .separator => "\n",
+        };
+        @memcpy(bytes[filled..][0..piece.len], piece);
+        filled += piece.len;
+    }
+    return bytes;
+}
+
+const CallPieces = struct {
+    store: *storage.Store,
+    arena: std.mem.Allocator,
+    fields: []const CallField,
+
+    fn read(self: CallPieces, index: usize, start: u64, length: usize) ![]const u8 {
+        return self.fields[index].read(self.store, self.arena, start, length);
+    }
+};
+
+const HostedPieces = struct {
+    store: *storage.Store,
+    arena: std.mem.Allocator,
+    refs: []const HostedReference,
+
+    fn read(self: HostedPieces, index: usize, start: u64, length: usize) ![]const u8 {
+        const reference = self.refs[index];
+        return readLocation(self.arena, try self.store.openContent(.{ .length = reference.length, .digest = reference.digest }), start, length);
+    }
+};
+
 fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, item: *const protocol.ActivityItem, offset: u64, out: *std.Io.Writer) !void {
     var text: []const u8 = undefined;
     var total: u64 = undefined;
     switch (item.body()) {
         .call => |call| {
-            const name: CallField = .of(call.name, unavailable_name);
-            const arguments: CallField = .of(call.arguments, unavailable_arguments);
-            total = name.length() + 1 + arguments.length();
-            if (offset > total) return error.InvalidOffset;
-            const bytes = try arena.alloc(u8, @intCast(@min(window_bytes, total - offset)));
-            var written: usize = 0;
-            var start = offset;
-            if (start < name.length()) {
-                const piece = try name.read(store, arena, start, bytes.len);
-                @memcpy(bytes[0..piece.len], piece);
-                written += piece.len;
-                start += piece.len;
-            }
-            if (start == name.length() and written < bytes.len) {
-                bytes[written] = '\n';
-                written += 1;
-                start += 1;
-            }
-            if (written < bytes.len) {
-                const piece = try arguments.read(store, arena, start - name.length() - 1, bytes.len - written);
-                @memcpy(bytes[written..][0..piece.len], piece);
-            }
-            text = bytes;
+            const fields = [_]CallField{ .of(call.name, unavailable_name), .of(call.arguments, unavailable_arguments) };
+            const joined: transcript_read.Joined = .{ .lengths = &.{ fields[0].length(), fields[1].length() } };
+            total = joined.total();
+            var window = try joined.window(offset, window_bytes);
+            text = try joinedText(arena, &window, CallPieces{ .store = store, .arena = arena, .fields = &fields });
         },
         .value => |value| {
             var shown = try Shown.open(store, arena, session, item, value);
@@ -356,57 +370,31 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
         },
         .hosted => |hosted| {
             const refs = hosted.refs();
-            total = 0;
-            for (refs, 0..) |reference, index| total += reference.length + @intFromBool(index != 0);
-            if (offset > total) return error.InvalidOffset;
-            const bytes = try arena.alloc(u8, @intCast(@min(window_bytes, total - offset)));
-            var filled: usize = 0;
-            var cursor = offset;
-            var origin: u64 = 0;
-            for (refs, 0..) |reference, index| {
-                const end = origin + reference.length;
-                if (cursor < end and filled < bytes.len) {
-                    const piece = try readLocation(arena, try store.openContent(.{ .length = reference.length, .digest = reference.digest }), cursor - origin, bytes.len - filled);
-                    @memcpy(bytes[filled..][0..piece.len], piece);
-                    filled += piece.len;
-                    cursor += piece.len;
-                }
-                if (index + 1 < refs.len and cursor == end and filled < bytes.len) {
-                    bytes[filled] = '\n';
-                    filled += 1;
-                    cursor += 1;
-                }
-                origin = end + 1;
-            }
-            text = bytes;
+            var lengths: [max_hosted_texts]u64 = undefined;
+            for (refs, lengths[0..refs.len]) |reference, *length| length.* = reference.length;
+            const joined: transcript_read.Joined = .{ .lengths = lengths[0..refs.len] };
+            total = joined.total();
+            var window = try joined.window(offset, window_bytes);
+            text = try joinedText(arena, &window, HostedPieces{ .store = store, .arena = arena, .refs = refs });
         },
         .report => |report| {
             // The provider's words as one line, the same text a search of the row matched.
             var line: [outcome_code.max_report_bytes]u8 = undefined;
             const joined = report.joined(&line);
             total = joined.len;
-            if (offset > total) return error.InvalidOffset;
-            text = try arena.dupe(u8, joined[@intCast(offset)..][0..@min(window_bytes, joined.len - @as(usize, @intCast(offset)))]);
+            const window = try transcript_read.Joined.window(.{ .lengths = &.{total} }, offset, window_bytes);
+            text = try arena.dupe(u8, joined[@intCast(offset)..][0..window.bytes]);
         },
         .none, .unavailable => {
             if (offset != 0) return error.InvalidOffset;
             return outline(store, arena, session, item, out);
         },
     }
-    if (text.len > 0 and text[0] & 0xc0 == 0x80) return error.InvalidOffset;
-    const prefix = utf8_validation.wholePrefix(text) orelse "";
-    if (text.len != 0 and prefix.len == 0) return error.InvalidEntryText;
-    text = prefix;
+    text = try transcript_read.wholeText(text);
     const end = offset + text.len;
     try out.print("Entry {d}.{d} {s}, bytes {d} to {d} of {d}:\n", .{ item.position, item.ordinal, @tagName(item.value), offset, end, total });
     try out.writeAll(text);
     if (end < total) try out.print("\nMore: call read_transcript with {{\"id\":\"{s}\",\"full\":\"{d}.{d}\",\"offset\":{d}}}.\n", .{ session, item.position, item.ordinal, end });
-}
-
-test "read_transcript previews and windows cut only at whole UTF-8 characters" {
-    try std.testing.expectEqualStrings("abc", utf8_validation.wholePrefix("abc\xc3").?);
-    try std.testing.expectEqualStrings("aé", utf8_validation.wholePrefix("aé\xf0\x9f\x98").?);
-    try std.testing.expectEqualStrings("aé😀", utf8_validation.wholePrefix("aé😀").?);
 }
 
 test "read_transcript core runner reads other Session outlines before full windows unknown id and self" {
