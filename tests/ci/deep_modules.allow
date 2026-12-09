@@ -113,7 +113,6 @@ shell-decision SessionFrontend.showStaged
 shell-decision SessionFrontend.update
 shell-decision SignIn.activateDrawnWithFault
 shell-decision SignIn.event
-shell-decision SignIn.freeze
 shell-decision SignIn.settle
 shell-decision TestObservation.init
 shell-decision UpgradeJob.writeReport
