@@ -270,7 +270,6 @@ pub const Positive = enum(u64) {
 
 pub const session_head_columns = "s.session_ref,s.workspace_key,s.next_position,s.head";
 
-/// The columns a Row's SessionHead field reads, in order.
 pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "head" };
 
 pub const SessionHead = struct {
@@ -279,14 +278,10 @@ pub const SessionHead = struct {
     next_position: Positive,
 };
 
-/// The heads a write Access's reads found, by Session. A SessionHead names its Session's row; the head stored on that
-/// row lands here as the row is decoded, and `Access.positions` takes the head it folds from here. Holds the first
-/// `capacity` Sessions an Access reads.
 pub const HeadsRead = struct {
     pub const capacity = 16;
 
     refs: [capacity]change_ring.Id = undefined,
-    /// Null for a row the Store has not derived a head for.
     states: [capacity]?session_head.Head = undefined,
     count: u8 = 0,
 
@@ -301,7 +296,6 @@ pub const HeadsRead = struct {
         heads.count += 1;
     }
 
-    /// The head read for `ref`: null when no read of this Access found the Session's row.
     pub fn find(heads: *const HeadsRead, ref: *const change_ring.Id) ?Found {
         for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, state| if (std.mem.eql(u8, kept, ref)) return .{ .state = state };
         return null;

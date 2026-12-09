@@ -2169,8 +2169,6 @@ pub const steps = [_]Step{
         },
     },
     .{
-        // Each Session's head (session_head.zig): nullable with no CHECK, no key and no foreign key, so MySQL adds it
-        // in place (Store rule 4). Every head starts NULL, and the Store derives it at the next open.
         .sqlite = &.{
             "ALTER TABLE session ADD COLUMN head BLOB CHECK(head IS NULL OR length(head) BETWEEN 2 AND 83)",
         },

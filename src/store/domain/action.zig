@@ -784,7 +784,6 @@ pub const ShownOutcome = struct {
     }
 };
 
-/// `background` says the Action's result was already published by moving it to the background.
 pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, code: ActionResolutionCode, content_id: u64, shown: Shown, background: bool) !void {
     const outcome: ?ShownOutcome = switch (shown) {
         .call_line => null,

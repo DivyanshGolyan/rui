@@ -16,8 +16,6 @@ const End = enum {
     }
 };
 
-/// What the write does to its Session's head: resolves the Operation with the code its `resolution` argument names
-/// or with a fixed code, or schedules its retry at its `due_at_ms` argument.
 const Effect = union(enum) {
     resolves_as_argument,
     resolves: ?turn_policy.Resolution,

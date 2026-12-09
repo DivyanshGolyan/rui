@@ -1,7 +1,3 @@
-//! A Session's head: the facts the loop rules read about its open Turn, stored on the Session's own row and
-//! changed only by `transition` as each write states what it did. store/access.zig folds a write's events into the
-//! head it read with the Session and writes the result with the Access; session_facts.zig's derive SQL is the
-//! test oracle that every stored head must equal.
 const std = @import("std");
 const readiness_rule = @import("readiness_rule.zig");
 const turn_policy = @import("turn_policy.zig");
@@ -12,7 +8,6 @@ pub const Head = struct {
     pub const idle: Head = .{};
 };
 
-/// The Session's open Turn: its key and input range, and the facts readiness_rule reads.
 pub const Turn = struct {
     id: u64,
     first_admission: u64,
@@ -20,31 +15,19 @@ pub const Turn = struct {
     facts: readiness_rule.Turn,
 };
 
-/// What one write did to a Session's open Turn.
 pub const Event = union(enum) {
-    /// A Turn opened, naming `operation` as its current Operation before the Operation's row is written.
     turn_opened: struct { turn: u64, first_admission: u64, input_cutoff: u64, operation: u64, retry_start: bool },
-    /// The open Turn moved on to `operation`, taking input through `input_cutoff`.
     turn_continued: struct { input_cutoff: u64, operation: u64 },
     turn_closed,
-    /// An Operation's row was written in Turn `turn`, at its first attempt.
     operation_opened: struct { turn: u64, operation: u64, response: bool },
-    /// An Operation's next attempt started.
     attempt_started: struct { operation: u64, attempt_ordinal: u64 },
     retry_scheduled: struct { operation: u64, due_at_ms: u64 },
-    /// An Operation was resolved with `code`; null when turn_policy names no such code.
     resolved: struct { operation: u64, code: ?turn_policy.Resolution },
-    /// An Operation's output proposed a tool call.
     call_proposed: struct { operation: u64 },
-    /// A proposed call was recorded, rejected or to be bound to an Action.
     call_recorded: struct { operation: u64, rejected: bool },
-    /// A recorded call was bound to its Action.
     call_bound: struct { operation: u64 },
-    /// `count` bound calls' Actions were answered: accepted or moved to the background, for the first time.
     call_answered: struct { operation: u64, count: u64 = 1 },
-    /// The open Turn `turn` recorded that it continues without input, when its current Operation does.
     continuation_recorded: struct { turn: u64 },
-    /// A stop selected Turn `turn`.
     turn_selected: struct { turn: u64 },
 };
 
@@ -118,18 +101,15 @@ pub fn transition(head: Head, event: Event) Head {
     return next;
 }
 
-/// The open Turn's current Operation's facts, when `operation` is that Operation.
 fn currentOf(head: *Head, operation: u64) ?*readiness_rule.Current {
     const turn = if (head.turn) |*turn| turn else return null;
     if (turn.facts.operation != operation) return null;
     return if (turn.facts.current) |*current| current else null;
 }
 
-/// How a head is stored: a version byte, a flag byte, the resolution, then the open Turn's numbers.
 pub const encoding = struct {
     pub const version: u8 = 1;
     pub const max_bytes = 3 + 10 * 8;
-    /// The stored head of a Session with no open Turn.
     pub const idle_bytes = [2]u8{ version, 0 };
 
     const Flag = enum(u3) { open, continues, selected, retry_start, responded, current, retry_due };
@@ -168,7 +148,6 @@ pub const encoding = struct {
         return out;
     }
 
-    /// The head `bytes` store; null when they are not a head of this version, which the Store derives again.
     pub fn decode(bytes: []const u8) ?Head {
         if (bytes.len < 2 or bytes[0] != version) return null;
         const flags = bytes[1];
@@ -207,13 +186,13 @@ pub const encoding = struct {
     }
 
     fn bit(comptime flag: Flag) u8 {
-        return @as(u8, 1) << @intFromEnum(flag);
+        return @as(u8, 1) << @backingInt(flag);
     }
 
     fn resolutionByte(resolution: readiness_rule.Resolution) u8 {
         return switch (resolution) {
             .unresolved => 0,
-            .resolved => |code| if (code) |known| 2 + @as(u8, @intFromEnum(known)) else 1,
+            .resolved => |code| if (code) |known| 2 + @as(u8, @backingInt(known)) else 1,
         };
     }
 
@@ -221,7 +200,7 @@ pub const encoding = struct {
         return switch (byte) {
             0 => .unresolved,
             1 => .{ .resolved = null },
-            else => if (byte - 2 < std.enums.values(turn_policy.Resolution).len) .{ .resolved = @enumFromInt(byte - 2) } else null,
+            else => if (byte - 2 < std.enums.values(turn_policy.Resolution).len) .{ .resolved = @fromBackingInt(@intCast(byte - 2)) } else null,
         };
     }
 };

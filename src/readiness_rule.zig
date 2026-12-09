@@ -142,7 +142,6 @@ fn takesInput(turn: Turn) bool {
     return current.own and takesLaterInput(turn) and continuesWithInput(current);
 }
 
-/// Whether the Operation lets its open Turn continue on its own, with no new input.
 pub fn continuesWithoutInput(current: Current) bool {
     return continuesIn(current, &turn_policy.continues_without_input);
 }

@@ -1617,8 +1617,6 @@ const CancelChunk = struct {
     len: usize = 0,
     next: u64 = 0,
 
-    /// The chunk's calls whose results were not yet published in the background, which cancelling answers: how
-    /// many, when all came from one Operation, else `mixed`.
     const Answered = struct {
         operation: u64 = 0,
         count: u8 = 0,

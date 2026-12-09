@@ -51,7 +51,6 @@ pub fn decodeRow(comptime Row: type, columns: *const Columns(Row), source: anyty
     return decodeRowSeeing(Row, columns, source, row, null);
 }
 
-/// Decodes a row, recording into `heads` the head stored with each Session it names.
 pub fn decodeRowSeeing(comptime Row: type, columns: *const Columns(Row), source: anytype, row: *Row, heads: ?*rsql.HeadsRead) !void {
     comptime var column: usize = 0;
     const info = @typeInfo(Row).@"struct";
@@ -135,7 +134,6 @@ fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, 
     return readState(kinds[3], try nextValue(source), source);
 }
 
-/// A stored head; null when the column is NULL or holds no head of this version.
 fn readState(kind: Kind, len: ?u32, source: anytype) !?session_head.Head {
     const n = len orelse return null;
     var bytes: [session_head.encoding.max_bytes]u8 = undefined;
@@ -276,8 +274,8 @@ test "a row decodes each field type, its values streamed in pieces" {
         into: *Bounded(16),
     };
     const events = [_]mysql.Event{
-        integer_column, integer_column, integer_column, text_column, bytes_column, text_column, integer_column, integer_column,
-        bytes_column,   text_column,    bytes_column,   integer_column, text_column, text_column,  text_column,
+        integer_column, integer_column, integer_column, text_column,    bytes_column, text_column, integer_column, integer_column,
+        bytes_column,   text_column,    bytes_column,   integer_column, text_column,  text_column, text_column,
     } ++ testValue("9223372036854775807") ++ testValue("0") ++ testValue("1") ++ testValue("closed_for_good") ++ testValue("\x00\xff\x10") ++
         testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue("\x01\x00") ++ testValue("é!") ++ testValue("") ++
         [_]mysql.Event{ .{ .value = null }, .{ .value = null } } ++ testValue("ok") ++ testValue("in place");

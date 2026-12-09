@@ -1193,7 +1193,6 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
 pub const Opening = struct {
     session: rsql.SessionHead,
     turn: ?u64,
-    /// A new Turn's first admission is a retry admission.
     retry_start: bool = false,
     first_admission: u64,
     cutoff: u64,
@@ -1578,7 +1577,6 @@ pub const AdmitModel = struct {
         const opened = try queueOpen(r, &.{
             .session = admitting.session,
             .turn = if (selection.turn_id) |existing| existing.get() else null,
-            // A retry admission is taken alone when it is the oldest, and joins the inputs before it otherwise.
             .retry_start = selection.session_retry and first_admission == selection.cutoff.get(),
             .first_admission = first_admission,
             .cutoff = selection.cutoff.get(),

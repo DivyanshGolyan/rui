@@ -21,14 +21,11 @@ pub const Failure = engine.Failure;
 pub const Positions = struct {
     head: rsql.SessionHead,
     taken: u64 = 0,
-    /// The Session's head as this Access read it: null when no read found it or the Store has not derived it.
     stored: ?session_head.Head = null,
-    /// `stored` with the events this Access's writes stated folded in.
     state: ?session_head.Head = null,
     read: bool = false,
     moved: bool = false,
     forgotten: bool = false,
-    /// The head's bytes, which the queued write reads in place until the Access ends.
     encoded: ?session_head.encoding.Bytes = null,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
@@ -36,13 +33,11 @@ pub const Positions = struct {
         return .{ .head = head, .stored = stored, .state = stored, .read = found != null };
     }
 
-    /// Folds what a queued write did to the Session into the head the Access writes for it.
     pub fn event(self: *Positions, change: session_head.Event) void {
         self.moved = true;
         if (self.state) |state| self.state = session_head.transition(state, change);
     }
 
-    /// Drops the head: a write whose effect on it the Access cannot state. The Store derives it again.
     pub fn forget(self: *Positions) void {
         self.moved = true;
         self.forgotten = true;
@@ -50,8 +45,6 @@ pub const Positions = struct {
 
     pub const Write = enum { none, positions, head, forget_head };
 
-    /// What the claim writes to its Session's row. A head no read of this Access found cannot be folded, so a write
-    /// that moved it forgets it, for the Store to derive again.
     fn writes(self: *const Positions) Write {
         const head: Write = if (self.forgotten or !self.read) (if (self.moved) .forget_head else .none) else if (self.state) |state|
             (if (std.meta.eql(state, self.stored.?)) .none else .head)
@@ -250,7 +243,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.* = .{ .store = entry.store, .heads_read = headsOf(entry.store) };
         }
 
-        /// A write Access starts the Store's table of heads read afresh; a read Access records into none.
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
             if (comptime reads_only or mode == .single) return null;
             const heads = store.headsRead();
@@ -258,8 +250,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             return heads;
         }
 
-        /// Records the heads this read Access finds where `writer` finds its own, for a write that reads outside
-        /// its transaction.
         pub fn readHeadsFor(a: *Self, writer: anytype) void {
             a.heads_read = writer.heads_read;
         }

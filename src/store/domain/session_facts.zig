@@ -144,7 +144,6 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
     };
 }
 
-/// The head `transition` must have folded for a Session, as its `session_facts` row derives it.
 pub fn headOf(row: *const SessionRow) session_head.Head {
     const turn = sessionOf(row).turn orelse return .idle;
     return .{ .turn = .{
@@ -162,8 +161,6 @@ const stored_heads = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// Test builds: up to a batch of Sessions' stored heads beside the heads their `session_facts` rows derive. A write
-/// Access checks every Session it touched before it commits, so every Store test holds the fold to the derive SQL.
 pub const HeadOracle = if (@import("builtin").is_test) struct {
     ids: []const change_ring.Id = &.{},
     derived: [batch]?session_head.Head = @splat(null),
@@ -191,8 +188,6 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         return true;
     }
 
-    /// Panics, naming both heads, when a Session's stored head differs from the one its rows derive. A Session the
-    /// Store has not derived a head for (a row a test wrote by hand) is skipped.
     pub fn check(oracle: *const HeadOracle) void {
         for (oracle.ids, 0..) |*id, at| {
             if (!oracle.encoded[at]) continue;

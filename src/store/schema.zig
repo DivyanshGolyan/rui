@@ -2393,7 +2393,7 @@ test "schema 80 creator migration retains all prior session facts and backfills 
             if (!std.mem.eql(u8, table.name, "session")) continue;
             for (table.columns) |column| {
                 // creator_ref (80), archive_seq (85), app_tool_set_id and app_lane (94), the pin, compaction choice and
-                // history import columns (120), updated_at (the stamp step) and head are added after format 79.
+                // history import columns (120) and updated_at (the stamp step) are added after format 79.
                 if (std.mem.eql(u8, column.name, "updated_at") or std.mem.eql(u8, column.name, "head") or std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
                     std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane") or
                     std.mem.eql(u8, column.name, "pin_command_key") or std.mem.eql(u8, column.name, "compaction_default_derived") or
