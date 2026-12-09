@@ -27,7 +27,7 @@ pub const Codec = provider_name.Codec;
 
 pub fn codecFamily(codec: Codec) Family {
     return switch (codec) {
-        .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => .responses,
+        .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" => .responses,
         .@"anthropic-messages/1" => .messages,
     };
 }

@@ -3,16 +3,7 @@ import sys
 
 import host_process
 
-GROUPS = ("smoke", "groups", "counts", "clicks", "tree_counts")
-
-
-def smoke():
-    from overview_fixture import world
-    with world("smoke") as w, w.overview() as screen:
-        shown = screen.contains("Chats  Archived")
-        assert "Settings" in shown and "What shall we work on?" not in shown, shown
-        assert "enter open" not in shown and "New chat" not in shown, shown
-    print("overview smoke: an empty Store's overview opens on a PTY", flush=True)
+GROUPS = ("inspect", "tree_counts")
 
 
 def main():
@@ -21,10 +12,7 @@ def main():
     for group in GROUPS:
         if selected not in (None, group):
             continue
-        if group == "smoke":
-            smoke()
-        else:
-            __import__(f"overview_{group}_cases").cases()
+        __import__(f"overview_{group}_cases").cases()
         print(f"overview integration: {group} passed", flush=True)
 
 

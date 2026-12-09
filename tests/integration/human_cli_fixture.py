@@ -11,7 +11,6 @@ import struct
 import subprocess
 import sys
 import termios
-import threading
 import time
 
 import os_semantics
@@ -414,44 +413,6 @@ def assert_model_choice(screen, *, query=None, more=None):
 def model_choice_frame(master, keys=b"", *, query=None, more=None):
     shown = panel_frame(master, lambda screen: model_choice_shown(screen, query), keys)
     assert_model_choice(shown, query=query, more=more)
-    return shown
-
-
-class AppModelCatalog:
-
-    def __init__(self, host):
-        from canonical_fixture import ReplyProxy
-        self.entered = threading.Event()
-        self.release = threading.Event()
-        self.proxy = ReplyProxy(host, "/v1/model-list", lambda response: response,
-                                before_forward=self.hold)
-
-    def hold(self, _):
-        self.entered.set()
-        _fixture().wait_for(self.release.is_set, "initial Model catalog release", timeout=20)
-        return True
-
-    def close(self):
-        self.release.set()
-        if self.proxy is not None:
-            proxy, self.proxy = self.proxy, None
-            proxy.close()
-
-
-def app_model_open(master, query=b"", *, catalog=None):
-    app_settings_open(master)
-    shown = model_choice_frame(master, b"\r", query="")
-    if catalog is not None:
-        _fixture().wait_for(catalog.entered.is_set, "initial Model catalog requested")
-        catalog.release.set()
-        _fixture().wait_for(lambda: bool(catalog.proxy.exchanges), "initial Model catalog reply")
-        # The reply replaces the menu under the open picker, maybe with the same rows: once the TUI has settled, the
-        # picker must still be open on the replacement with no reopen Enter.
-        shown = settled_frame(master)
-        assert_model_choice(shown, query="")
-        catalog.close()
-    if query:
-        shown = model_choice_frame(master, query, query=query.decode())
     return shown
 
 

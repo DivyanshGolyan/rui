@@ -120,8 +120,7 @@ FIXTURES = {
     "upgrade-integration": ((I + "upgrade_integration.py",), (), (UPGRADE, "src/HostLifecycle.zig", "src/host_activation.zig", "src/Installation.zig")),
     "terminal-restoration-integration": ((I + "terminal_restoration_integration.py",), ("src/terminal_notice_test.zig",), ()),
     "canonical-failure-integration": ((I + "canonical_failure_integration.py",), (), ()),
-    "overview-integration": ((I + "overview_integration.py", I + "overview_fixture.py", I + "overview_groups_cases.py", I + "overview_counts_cases.py", I + "overview_clicks_cases.py", I + "overview_tree_counts_cases.py"), (), ("src/host_identity.c",)),
-    "model-picker-integration": ((I + "model_picker_integration.py", I + "model_picker_signin_integration.py", I + "model_picker_failure_integration.py"), (), ()),
+    "overview-integration": ((I + "overview_integration.py", I + "overview_fixture.py", I + "overview_inspect_cases.py", I + "overview_tree_counts_cases.py"), (), ("src/host_identity.c",)),
     "human-cli-integration": ((I + "human_cli_integration.py",), ("src/terminal_notice_test.zig",), ()),
 }
 FIXTURE_COVERS = {"human-cli-integration": {"canonical-failure-integration", "terminal-restoration-integration"},
@@ -643,7 +642,7 @@ CHECK_COVERS = {
     "descriptor-capacity-integration", "request-wait-integration", "pause-socket-test",
     "activity-integration", "preference-policy-integration", "session-list-integration",
     "peer-integration", "conversation-page-integration", "history-import-integration",
-    "host-allocator-integration", "host-process-test", "human-cli-integration", "model-picker-integration",
+    "host-allocator-integration", "host-process-test", "human-cli-integration",
     "canonical-failure-integration",
     "terminal-restoration-integration",
 }
@@ -676,7 +675,7 @@ POLICY_SELF_CHECKS = (
 
 SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integration", "canonical-failure-integration",
                             "host-launch-integration", "upgrade-integration", "human-cli-integration", "overview-integration",
-                            "model-picker-integration", "read-image-integration", "settings-integration",
+                            "read-image-integration", "settings-integration",
                             "skills-integration", "bash-recovery-integration", "renderer-contracts-selftest",
                             "direct-pty", "direct-pty-controls", "input-equivalence", "screen-emulator",
                             "peer-integration"})

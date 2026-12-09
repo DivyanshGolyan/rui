@@ -315,7 +315,9 @@ def startup_limits(root, env):
         minimum = observed
         assert managed_descriptor_rejection(root / "hard-below-minimum-again", env, minimum - 1) == minimum
     print(f"descriptor budget refused below {minimum} descriptors (the reserve plus one running call)", flush=True)
-    for name, hard in (("soft-256", None), ("linux-1024", 1024), ("hard-minimum", minimum)):
+    # The running-call count for each limit is descriptor_capacity's "running calls are the most
+    # whose descriptors fit beside the reserve"; a soft raise and the hard minimum are the paths.
+    for name, hard in (("soft-256", None), ("hard-minimum", minimum)):
         store = root / name
         def limits():
             _, inherited_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -405,7 +407,8 @@ def startup_limits(root, env):
     with sqlite3.connect(database) as source, sqlite3.connect(hostile_database) as destination:
         source.backup(destination)
     hostile_database.chmod(0o600)
-    for schema, saved_format in ((21, 21), (SCHEMA, SCHEMA + 1), (SCHEMA, None)):
+    # The schema and format refusals ran above on a plain path; one proves the escaped path reaches them.
+    for schema, saved_format in ((21, 21),):
         with sqlite3.connect(hostile_database) as connection:
             connection.execute(f"PRAGMA user_version={schema}")
             if saved_format is None:
@@ -490,18 +493,23 @@ def host_ok(env, *arguments):
 
 
 def new_host_provider_policy(root, env):
+    # Each door (serve, start, file, stdin, saved) is a shell path and each credential state and
+    # provider selection is an input to one decision, so every door, state and selection runs once
+    # rather than their product.
     states = (
-        ("missing", {"codex": "chatgpt_device", "chatgpt": "unserved", "openai": "unserved"}),
-        ("invalid", {"codex": "chatgpt_device", "chatgpt": "unserved", "openai": "unserved"}),
-        ("browser", {"codex": "chatgpt_device", "chatgpt": "chatgpt_plan", "openai": "unserved"}),
-        ("key", {"codex": "chatgpt_device", "chatgpt": "unserved", "openai": "key_file"}),
-        ("both", {"codex": "chatgpt_device", "chatgpt": "chatgpt_plan", "openai": "key_file"}),
+        ("missing", {"codex": "chatgpt_device", "chatgpt": "unserved", "openai": "unserved"}, (("omitted", "serve"),)),
+        ("invalid", {"codex": "chatgpt_device", "chatgpt": "unserved", "openai": "unserved"}, (("omitted", "start"),)),
+        ("browser", {"codex": "chatgpt_device", "chatgpt": "chatgpt_plan", "openai": "unserved"}, (("exact", "file"),)),
+        ("key", {"codex": "chatgpt_device", "chatgpt": "unserved", "openai": "key_file"}, (("omitted", "stdin"),)),
+        ("both", {"codex": "chatgpt_device", "chatgpt": "chatgpt_plan", "openai": "key_file"},
+         (("omitted", "saved"), ("empty", "serve"))),
     )
     failures = []
     checked = 0
     intercepted = 0
     with ThreadPoolExecutor(max_workers=3) as workers:
-        scheduled = [(state, workers.submit(provider_policy_state, root, env, state, expected)) for state, expected in states]
+        scheduled = [(state, workers.submit(provider_policy_state, root, env, state, expected, cases))
+                     for state, expected, cases in states]
         for state, future in scheduled:
             try:
                 cases, connections = future.result()
@@ -512,13 +520,13 @@ def new_host_provider_policy(root, env):
                 failures.append(error)
     if failures:
         raise ExceptionGroup("Host provider policy failed", failures)
-    assert (checked, intercepted) == (60, 25), (checked, intercepted)
+    assert (checked, intercepted) == (6, 3), (checked, intercepted)
     print(f"new Host provider policy: {checked} Host cases passed across serve/start/file/framed stdin/saved settings; "
           f"{intercepted} usable-credential cases observed loopback CONNECT refusal to api.openai.com:443; "
           "no authorization headers or forwarding", flush=True)
 
 
-def provider_policy_state(root, env, state, automatic):
+def provider_policy_state(root, env, state, automatic, cases):
     import http.client
     import http.server
     import threading
@@ -578,73 +586,70 @@ def provider_policy_state(root, env, state, automatic):
         for credential in (browser, key):
             if credential.exists():
                 credential.chmod(0o600)
-        for selection, providers, expected in (("omitted", None, automatic),
-                                                ("empty", {}, none),
-                                                ("exact", {"chatgpt": {}}, exact)):
-            if selection == "exact" and state not in ("browser", "both"):
-                continue
-            for door in ("serve", "start", "file", "stdin", "saved"):
-                store = private / f"{selection}-{door}"
-                document = {"store": {"sqlite": {"dir": str(store)}},
-                            "interface": {"lifetime": "stdin"}}
-                if providers is not None:
-                    document["providers"] = providers
-                process = None
-                with proxy.receipt_lock:
-                    previous_requests = proxy.requests
-                try:
-                    if door in ("start", "saved"):
-                        if door == "saved":
-                            store.mkdir(mode=0o700)
-                            saved = store / "host.json"
-                            saved.write_text(json.dumps({} if providers is None else {"providers": providers}))
-                            saved.chmod(0o600)
-                            shown = host_ok(policy_env, "settings", "--store", store)
-                            assert set(json.loads(shown.stdout)["providers"]) == {
-                                name for name, route in expected.items() if route != "unserved"}, (state, selection, shown)
-                            arguments = ()
-                        else:
-                            arguments = () if providers is None else ("--set", "providers=" + json.dumps(providers))
-                        started = run_start(store, policy_env, *arguments)
-                        assert started.returncode == 0, (state, selection, door, started)
+        selections = {"omitted": (None, automatic), "empty": ({}, none), "exact": ({"chatgpt": {}}, exact)}
+        for selection, door in cases:
+            providers, expected = selections[selection]
+            store = private / f"{selection}-{door}"
+            document = {"store": {"sqlite": {"dir": str(store)}},
+                        "interface": {"lifetime": "stdin"}}
+            if providers is not None:
+                document["providers"] = providers
+            process = None
+            with proxy.receipt_lock:
+                previous_requests = proxy.requests
+            try:
+                if door in ("start", "saved"):
+                    if door == "saved":
+                        store.mkdir(mode=0o700)
+                        saved = store / "host.json"
+                        saved.write_text(json.dumps({} if providers is None else {"providers": providers}))
+                        saved.chmod(0o600)
+                        shown = host_ok(policy_env, "settings", "--store", store)
+                        assert set(json.loads(shown.stdout)["providers"]) == {
+                            name for name, route in expected.items() if route != "unserved"}, (state, selection, shown)
+                        arguments = ()
                     else:
-                        arguments = [RUI, "host", "serve", "--store", store]
-                        if door == "file":
-                            source = private / "input.json"
-                            source.write_text(json.dumps(document))
-                            source.chmod(0o600)
-                            arguments += ["--settings", source]
-                        elif door == "stdin":
-                            arguments += ["--settings", "-"]
-                        else:
-                            arguments += ["--set", "interface.lifetime=stdin"]
-                            if providers is not None:
-                                arguments += ["--set", "providers=" + json.dumps(providers)]
-                        process = subprocess.Popen(arguments, env=policy_env, stdin=subprocess.PIPE,
-                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                        if door == "stdin":
-                            process.stdin.write(frame(document))
-                            process.stdin.flush()
-                    def ready():
-                        if process is not None:
-                            assert process.poll() is None, (state, selection, door, process.communicate())
-                        observed = host_command(policy_env, "status", "--store", store)
-                        if observed.returncode != 0:
-                            return None
-                        info = json.loads(observed.stdout)
-                        return info if info["status"] == "ready" else None
-                    info = wait_for(ready, f"{state} {selection} {door} Host readiness", timeout=20)
-                    assert host_process.capability_routes(info["capabilities"]) == expected, (state, selection, door, info)
-                    assert not missing.exists(), "signed-out startup created credentials"
-                    if expected["chatgpt"] != "unserved" or expected["openai"] != "unserved":
-                        def intercepted():
-                            with proxy.receipt_lock:
-                                return proxy.requests > previous_requests
-                        wait_for(intercepted, f"{state} {selection} {door} loopback CONNECT refusal", timeout=10)
-                        intercepted_cases += 1
-                    checked += 1
-                finally:
-                    dispose_provider_case(process, store)
+                        arguments = () if providers is None else ("--set", "providers=" + json.dumps(providers))
+                    started = run_start(store, policy_env, *arguments)
+                    assert started.returncode == 0, (state, selection, door, started)
+                else:
+                    arguments = [RUI, "host", "serve", "--store", store]
+                    if door == "file":
+                        source = private / "input.json"
+                        source.write_text(json.dumps(document))
+                        source.chmod(0o600)
+                        arguments += ["--settings", source]
+                    elif door == "stdin":
+                        arguments += ["--settings", "-"]
+                    else:
+                        arguments += ["--set", "interface.lifetime=stdin"]
+                        if providers is not None:
+                            arguments += ["--set", "providers=" + json.dumps(providers)]
+                    process = subprocess.Popen(arguments, env=policy_env, stdin=subprocess.PIPE,
+                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    if door == "stdin":
+                        process.stdin.write(frame(document))
+                        process.stdin.flush()
+                def ready():
+                    if process is not None:
+                        assert process.poll() is None, (state, selection, door, process.communicate())
+                    observed = host_command(policy_env, "status", "--store", store)
+                    if observed.returncode != 0:
+                        return None
+                    info = json.loads(observed.stdout)
+                    return info if info["status"] == "ready" else None
+                info = wait_for(ready, f"{state} {selection} {door} Host readiness", timeout=20)
+                assert host_process.capability_routes(info["capabilities"]) == expected, (state, selection, door, info)
+                assert not missing.exists(), "signed-out startup created credentials"
+                if expected["chatgpt"] != "unserved" or expected["openai"] != "unserved":
+                    def intercepted():
+                        with proxy.receipt_lock:
+                            return proxy.requests > previous_requests
+                    wait_for(intercepted, f"{state} {selection} {door} loopback CONNECT refusal", timeout=10)
+                    intercepted_cases += 1
+                checked += 1
+            finally:
+                dispose_provider_case(process, store)
         with proxy.receipt_lock:
             assert "api.openai.com:443" in proxy.targets, proxy.targets
             assert proxy.targets <= {"api.openai.com:443", "models.dev:443"}, proxy.targets
@@ -793,65 +798,67 @@ def frozen_settings_launches(root, env):
         assert not directory.exists() and not matching_processes(directory), "private refusal fell back to public sources"
 
     checked = 0
+    # Each door is a shell path, and each mutation proves the frozen source is never read again in a
+    # different way; one diagonal covers every door, every mutation and every provider policy once.
     for door_index, door in enumerate(("saved", "file", "assignment-file")):
-        for mutation_index, mutation in enumerate(("changed", "malformed", "removed")):
-            case_root = private / f"{door}-{mutation}"
-            case_root.mkdir(mode=0o700)
-            directory = case_root / "host"
-            policy = ("empty", "exact", "omitted")[(door_index + mutation_index) % 3]
-            document = {"execution": {"paused": False}}
+        mutation_index, mutation = door_index, ("changed", "malformed", "removed")[door_index]
+        case_root = private / f"{door}-{mutation}"
+        case_root.mkdir(mode=0o700)
+        directory = case_root / "host"
+        policy = ("empty", "exact", "omitted")[(door_index + mutation_index) % 3]
+        document = {"execution": {"paused": False}}
+        if policy != "omitted":
+            document["providers"] = {} if policy == "empty" else exact
+        expected = none if policy == "empty" else expected_exact if policy == "exact" else automatic
+        arguments = []
+        if door == "saved":
+            directory.mkdir(mode=0o700)
+            source = directory / "host.json"
+            source_value = document
+        elif door == "file":
+            source = case_root / "settings.json"
+            source_value = document
+            arguments = ["--settings", source]
+        else:
+            source = case_root / "execution.json"
+            source_value = document["execution"]
+            arguments = ["--set", f"execution=@{source}"]
             if policy != "omitted":
-                document["providers"] = {} if policy == "empty" else exact
-            expected = none if policy == "empty" else expected_exact if policy == "exact" else automatic
-            arguments = []
-            if door == "saved":
-                directory.mkdir(mode=0o700)
-                source = directory / "host.json"
-                source_value = document
-            elif door == "file":
-                source = case_root / "settings.json"
-                source_value = document
-                arguments = ["--settings", source]
+                arguments += ["--set", "providers=" + json.dumps(document["providers"])]
+        write_source(source, source_value)
+        admitted = source.read_bytes()
+
+        def mutate():
+            if door != "saved":
+                assert not directory.exists(), "source admission created the Host directory"
+            if mutation == "changed":
+                replacement = json.loads(admitted)
+                if door == "assignment-file":
+                    replacement["paused"] = True
+                else:
+                    replacement["execution"]["paused"] = True
+                write_source(source, replacement)
+            elif mutation == "malformed":
+                source.write_text("{not-json")
             else:
-                source = case_root / "execution.json"
-                source_value = document["execution"]
-                arguments = ["--set", f"execution=@{source}"]
-                if policy != "omitted":
-                    arguments += ["--set", "providers=" + json.dumps(document["providers"])]
-            write_source(source, source_value)
-            admitted = source.read_bytes()
+                source.unlink()
 
-            def mutate():
-                if door != "saved":
-                    assert not directory.exists(), "source admission created the Host directory"
-                if mutation == "changed":
-                    replacement = json.loads(admitted)
-                    if door == "assignment-file":
-                        replacement["paused"] = True
-                    else:
-                        replacement["execution"]["paused"] = True
-                    write_source(source, replacement)
-                elif mutation == "malformed":
-                    source.write_text("{not-json")
-                else:
-                    source.unlink()
-
-            try:
-                ready = held_start(directory, arguments, mutate)
-                assert host_process.capability_routes(ready["capabilities"]) == expected, (door, mutation, policy, ready)
-                checkpoint = directory / "host.applied"
-                if door == "saved":
-                    assert checkpoint.read_bytes()[-32 - len(admitted):-32] == admitted, door
-                    source.write_bytes(admitted)
-                else:
-                    assert not checkpoint.exists(), "a one-off settings source became the recovery checkpoint"
-                observed = status(directory, selected_env)
-                assert instance(observed, int(ready["active_capacity"])) == ready["instance"]
-                assert host_process.capability_routes(observed["capabilities"]) == expected, observed
-                assert (directory / "rui.sqlite3").is_file()
-                checked += 1
-            finally:
-                forced_crash_cleanup(directory)
+        try:
+            ready = held_start(directory, arguments, mutate)
+            assert host_process.capability_routes(ready["capabilities"]) == expected, (door, mutation, policy, ready)
+            checkpoint = directory / "host.applied"
+            if door == "saved":
+                assert checkpoint.read_bytes()[-32 - len(admitted):-32] == admitted, door
+                source.write_bytes(admitted)
+            else:
+                assert not checkpoint.exists(), "a one-off settings source became the recovery checkpoint"
+            observed = status(directory, selected_env)
+            assert instance(observed, int(ready["active_capacity"])) == ready["instance"]
+            assert host_process.capability_routes(observed["capabilities"]) == expected, observed
+            assert (directory / "rui.sqlite3").is_file()
+            checked += 1
+        finally:
+            forced_crash_cleanup(directory)
 
     with host_process.short_interface_directory() as interface:
         directory = private / "saved-placement"

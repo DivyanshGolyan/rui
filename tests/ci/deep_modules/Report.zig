@@ -114,6 +114,7 @@ fn drawSpread(writer: *Writer, owner: []const u8, field: []const u8, modules: []
 }
 
 fn drawLists(writer: *Writer, shown: usize, hidden: usize, lists: []const Tally) Writer.Error!void {
+    if (shown == 0 and hidden == 0 and lists.len == 0) return;
     var width: usize = @max("shows".len, "hides".len);
     for (lists) |list| width = @max(width, list.name.len);
     try writer.writeAll("    ");

@@ -18,7 +18,7 @@ Frame states: `wide-launch`, `narrow-launch`, `quiet-person`, `quiet-overview`, 
 
 Compare 140×40 with 46×30. Check pinned actions at the middle and end of a long list. Compare the caret and selected row before Left and after Enter; the open chat's messages must stay in place. Hover must leave the selected row unchanged.
 
-Run the ordered browsing fixture with `$V frames FULLSHA --only focus-seed-earlier,focus-browse-wide,focus-browse-narrow`. The seed finishes the alternate chat earlier so newest-first ordering is deterministic. Wide Down settles on the alternate chat's feed; narrow Down shows its selected list row, with neither chat's feed nor an **enter open** hint visible.
+Run the ordered browsing fixture with `$V frames FULLSHA --only focus-seed-earlier,focus-browse-wide,focus-browse-narrow`. The seed finishes the alternate chat earlier so newest-first ordering is deterministic. Down only moves the highlight at both widths: wide keeps the open chat's feed beside the highlighted alternate row, and narrow shows the selected list row with neither chat's feed nor an **enter open** hint visible.
 
 Frame states: `focus-seed-earlier`, `focus-browse-wide`, `focus-browse-narrow`
 

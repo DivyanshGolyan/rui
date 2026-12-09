@@ -875,3 +875,43 @@ test "the draft's image tiles take keys only on the plain draft and the permissi
         try std.testing.expectEqualDeep(want, with_tiles);
     };
 }
+
+test "a held Host starts on its key only from an empty draft, and a typed draft takes the key as text" {
+    for ([_]bool{ true, false }) |draft_empty| {
+        var focus: @import("app_input.zig").State = .{ .field = .input };
+        var footer_state: session_chrome.Footer = .{};
+        const facts: Facts = .{ .draft_empty = draft_empty, .caret_at_start = draft_empty, .host_startable = true, .send = .{ .host_held = true } };
+        const take = step(.{ .footer = &footer_state, .focus = &focus }, facts, .{ .key = .host_start });
+        try std.testing.expectEqual(if (draft_empty) Take.start_host else Take{ .edit = .{ .send = false } }, take);
+    }
+}
+
+test "a footer choice waiting to open is dropped by the next key, Escape doing nothing more, and a click opens one only when nothing covers the chat and no save runs" {
+    const Case = struct { input: Input, take: Take, focus: session_chrome.FooterFocus = .input };
+    const send: Take = .{ .edit = .{ .send = true } };
+    const cases = [_]Case{
+        .{ .input = .{ .key = .text }, .take = send },
+        .{ .input = .{ .key = .paste_start, .pasted = true }, .take = send },
+        .{ .input = .{ .key = .text, .pasted = true }, .take = send },
+        .{ .input = .{ .key = .enter }, .take = send },
+        .{ .input = namedKey(.escape, .close), .take = .taken },
+        .{ .input = namedKey(.right, null), .take = send },
+        .{ .input = namedKey(.next, null), .take = .taken, .focus = .model },
+        .{ .input = namedKey(.previous, null), .take = .taken, .focus = .effort },
+    };
+    for (cases) |case| {
+        var focus: @import("app_input.zig").State = .{ .field = .input };
+        var footer_state: session_chrome.Footer = .{ .pending = .model };
+        const take = step(.{ .footer = &footer_state, .focus = &focus }, .{ .has_effort = true }, case.input);
+        try std.testing.expectEqual(case.take, take);
+        try std.testing.expectEqual(case.focus, focus.field);
+        try std.testing.expectEqual(@as(?session_chrome.FooterField, null), footer_state.pending);
+    }
+    for ([_]bool{ true, false }) |opens| {
+        var focus: @import("app_input.zig").State = .{ .field = .input };
+        var footer_state: session_chrome.Footer = .{};
+        const take = footer(&footer_state, &focus, .{ .has_effort = true, .opens = opens }, .{ .click = .effort });
+        try std.testing.expectEqual(if (opens) FooterTake.open_choice else .taken, take);
+        try std.testing.expectEqual(if (opens) @as(?session_chrome.FooterField, .effort) else null, footer_state.pending);
+    }
+}

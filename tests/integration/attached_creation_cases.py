@@ -141,42 +141,44 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         saved_parent = configuration(parent)
         assert saved_parent["tools"] == ["bash", "find_tools"], saved_parent
         assert saved_parent["loaded_tools"] == ["find_tools"], saved_parent
-        for saved_provider in ("openai", "codex"):
+        # Omitted compaction across saved provider bindings is store/tests/configuration.zig "parent
+        # creation uses inherited provider for omitted compaction ..."; every pair of saved provider,
+        # door and explicit trigger runs once here.
+        for saved_provider, door, explicit in (("openai", "configure", False), ("openai", "start", True),
+                                               ("codex", "configure", True), ("codex", "start", False)):
             invoke("defaults", "configure", "--connection", saved_provider, "--model", "gpt-6.1-sol")
-            for door in ("configure", "start"):
-                for explicit in (False, True):
-                    key = f"parent-compaction-{saved_provider}-{door}-{explicit}"
-                    record = root / (key + ".json")
-                    options = ["--compaction-trigger", "2000"] if explicit else []
-                    created = value("session", door, "--store", directory, "--parent", parent,
-                                    "--model", "gpt-6.1-sol", "--tools", "bash", "--loaded-tools", "bash",
-                                    "--permission-mode", "bypass", "--record", record, "--key", key, *options,
-                                    input="attached compaction evidence" if door == "start" else None)
-                    captured = json.loads(record.read_bytes())["configuration"]
-                    assert "connection" not in captured and "workspace" not in captured, captured
-                    if explicit:
-                        assert captured["compactAt"] == 2000, captured
-                    else:
-                        assert "compactAt" not in captured, captured
-                    child = created["context"]["session"]
-                    saved = inspect(child)["session"]
-                    assert saved["parent"] == parent and saved["connection"] == "codex", saved
-                    assert saved["workspace"] == str(workspace) and saved["model"] == "gpt-6.1-sol", saved
-                    expected = "2000" if explicit else str(compaction_trigger("codex", "gpt-6.1-sol"))
-                    assert saved["compaction_trigger"] == expected, saved
-                    assert saved["compaction_trigger_override"] == expected, saved
-                    if door == "start":
-                        ended = value("request", "wait", "--store", directory, "--key", created["context"]["key"],
-                                      "--timeout-seconds", "25")
-                        assert ended["observation"]["state"] == "completed", ended
-                    replay = value("request", "recover", "--store", directory, "--record", record,
-                                   "--kind", "message" if door == "start" else "configure")
-                    assert replay["answer"]["replayed"] is True and replay["context"]["session"] == child, replay
-                    switched = value("session", "configure", "--store", directory, "--session", child,
-                                     "--connection", "openai", "--model", "gpt-6.2-astra")
-                    assert switched["answer"]["status"] == "accepted", switched
-                    expected_switch = "2000" if explicit else str(compaction_trigger("openai", "gpt-6.2-astra"))
-                    assert inspect(child)["session"]["compaction_trigger"] == expected_switch
+            key = f"parent-compaction-{saved_provider}-{door}-{explicit}"
+            record = root / (key + ".json")
+            options = ["--compaction-trigger", "2000"] if explicit else []
+            created = value("session", door, "--store", directory, "--parent", parent,
+                            "--model", "gpt-6.1-sol", "--tools", "bash", "--loaded-tools", "bash",
+                            "--permission-mode", "bypass", "--record", record, "--key", key, *options,
+                            input="attached compaction evidence" if door == "start" else None)
+            captured = json.loads(record.read_bytes())["configuration"]
+            assert "connection" not in captured and "workspace" not in captured, captured
+            if explicit:
+                assert captured["compactAt"] == 2000, captured
+            else:
+                assert "compactAt" not in captured, captured
+            child = created["context"]["session"]
+            saved = inspect(child)["session"]
+            assert saved["parent"] == parent and saved["connection"] == "codex", saved
+            assert saved["workspace"] == str(workspace) and saved["model"] == "gpt-6.1-sol", saved
+            expected = "2000" if explicit else str(compaction_trigger("codex", "gpt-6.1-sol"))
+            assert saved["compaction_trigger"] == expected, saved
+            assert saved["compaction_trigger_override"] == expected, saved
+            if door == "start":
+                ended = value("request", "wait", "--store", directory, "--key", created["context"]["key"],
+                              "--timeout-seconds", "25")
+                assert ended["observation"]["state"] == "completed", ended
+            replay = value("request", "recover", "--store", directory, "--record", record,
+                           "--kind", "message" if door == "start" else "configure")
+            assert replay["answer"]["replayed"] is True and replay["context"]["session"] == child, replay
+            switched = value("session", "configure", "--store", directory, "--session", child,
+                             "--connection", "openai", "--model", "gpt-6.2-astra")
+            assert switched["answer"]["status"] == "accepted", switched
+            expected_switch = "2000" if explicit else str(compaction_trigger("openai", "gpt-6.2-astra"))
+            assert inspect(child)["session"]["compaction_trigger"] == expected_switch
         invoke("defaults", "configure", "--connection", "openai", "--model", "gpt-6.1-sol")
         assert configuration(parent) == saved_parent
         print("attached CLI: OpenAI/Codex saved bindings preserve inherited compaction and explicit overrides", flush=True)
@@ -273,26 +275,29 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             ("unknown", unknown, [], "unknown_session"),
             ("archived", archived, [], "unknown_session"),
         ]
-        for door in ("configure", "start"):
-            for name, selected, extra, code in cases:
-                options = list(asking_spec)
-                for index in range(0, len(extra), 2):
-                    flag, argument = extra[index:index + 2]
-                    if flag in options:
-                        options[options.index(flag) + 1] = argument
-                    else:
-                        options.extend((flag, argument))
-                before = session_refs()
-                rejected = invoke("session", door, "--store", directory, "--parent", selected, *options,
-                                  input=TASK if door == "start" else None, expect=3)
-                handle = announced(rejected)
-                answer = json.loads(rejected.stdout)["answer"]
-                assert answer["status"] == "rejected" and answer["code"] == code and not answer["replayed"], (name, rejected)
-                replay = value("request", "recover", handle, expect=3)["answer"]
-                assert replay["status"] == "rejected" and replay["code"] == code and replay["replayed"], replay
-                assert session_refs() == before
-                expect_count(f"SELECT count(*) FROM admission WHERE command_key='{handle}'", 0)
-                rejected_records.append((handle, code))
+        # Which parent widenings refuse with which code is store/tests/agent.zig "configure parent
+        # refuses every widening field ..." and "parent authority refuses omitted defaults ..."; each
+        # refusal runs once here, alternating the two doors, to prove the answer and its replay.
+        for ordinal, (name, selected, extra, code) in enumerate(cases):
+            door = ("configure", "start")[ordinal % 2]
+            options = list(asking_spec)
+            for index in range(0, len(extra), 2):
+                flag, argument = extra[index:index + 2]
+                if flag in options:
+                    options[options.index(flag) + 1] = argument
+                else:
+                    options.extend((flag, argument))
+            before = session_refs()
+            rejected = invoke("session", door, "--store", directory, "--parent", selected, *options,
+                              input=TASK if door == "start" else None, expect=3)
+            handle = announced(rejected)
+            answer = json.loads(rejected.stdout)["answer"]
+            assert answer["status"] == "rejected" and answer["code"] == code and not answer["replayed"], (name, rejected)
+            replay = value("request", "recover", handle, expect=3)["answer"]
+            assert replay["status"] == "rejected" and replay["code"] == code and replay["replayed"], replay
+            assert session_refs() == before
+            expect_count(f"SELECT count(*) FROM admission WHERE command_key='{handle}'", 0)
+            rejected_records.append((handle, code))
         refused_update = invoke("session", "configure", "--store", directory, "--session", parent,
                                 "--parent", parent, "--permission-mode", "ask", expect=3)
         update_handle = announced(refused_update)
@@ -306,29 +311,28 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         saved_preferences = preferences.read_bytes()
         assert b"connection=openai\n" in saved_preferences, saved_preferences
         try:
-            for mode in ("no-home", "stale-provider"):
+            for mode, door in (("no-home", "configure"), ("stale-provider", "start")):
                 if mode == "stale-provider":
                     preferences.write_bytes(saved_preferences.replace(b"connection=openai\n", b"connection=retired-provider\n"))
-                for door in ("configure", "start"):
-                    for name, selected, extra, code in (cases[0], cases[1], cases[4], cases[5]):
-                        key = f"attached-{mode}-{door}-{name}"
-                        record = home / (key + ".json")
-                        before = session_refs()
-                        rejected = value("session", door, "--store", directory, "--parent", selected,
-                                         *asking_spec, *extra, "--record", record, "--key", key,
-                                         input=TASK if door == "start" else None,
-                                         without_home=mode == "no-home", expect=3)
-                        assert rejected["answer"]["code"] == code, rejected
-                        captured = json.loads(record.read_bytes())
-                        assert captured["configuration"]["parent"] == selected, captured
-                        if name in ("connection", "workspace"):
-                            assert captured["configuration"][name] == str(extra[1]), captured
-                        replay = value("request", "recover", "--store", directory, "--record", record,
-                                       "--kind", "message" if door == "start" else "configure",
-                                       without_home=mode == "no-home", expect=3)["answer"]
-                        assert replay["code"] == code and replay["replayed"], replay
-                        assert session_refs() == before
-                        expect_count(f"SELECT count(*) FROM admission WHERE command_key='{key}'", 0)
+                for name, selected, extra, code in (cases[0], cases[1], cases[4], cases[5]):
+                    key = f"attached-{mode}-{door}-{name}"
+                    record = home / (key + ".json")
+                    before = session_refs()
+                    rejected = value("session", door, "--store", directory, "--parent", selected,
+                                     *asking_spec, *extra, "--record", record, "--key", key,
+                                     input=TASK if door == "start" else None,
+                                     without_home=mode == "no-home", expect=3)
+                    assert rejected["answer"]["code"] == code, rejected
+                    captured = json.loads(record.read_bytes())
+                    assert captured["configuration"]["parent"] == selected, captured
+                    if name in ("connection", "workspace"):
+                        assert captured["configuration"][name] == str(extra[1]), captured
+                    replay = value("request", "recover", "--store", directory, "--record", record,
+                                   "--kind", "message" if door == "start" else "configure",
+                                   without_home=mode == "no-home", expect=3)["answer"]
+                    assert replay["code"] == code and replay["replayed"], replay
+                    assert session_refs() == before
+                    expect_count(f"SELECT count(*) FROM admission WHERE command_key='{key}'", 0)
         finally:
             preferences.write_bytes(saved_preferences)
 

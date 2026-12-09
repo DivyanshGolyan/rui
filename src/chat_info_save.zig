@@ -111,3 +111,13 @@ test "chat info save admission covers all holds" {
         if (bits == 0) try maySave(hold) else try std.testing.expectError(error.Busy, maySave(hold));
     }
 }
+
+test "a save is under way from its start until Current confirms it, and not once it has settled" {
+    for (std.enums.values(Effect)) |effect| {
+        const expected = switch (effect) {
+            .configure, .refreshing, .refreshing_unconfirmed, .copy, .archive => true,
+            .idle, .saved, .failed, .unconfirmed => false,
+        };
+        try std.testing.expectEqual(expected, saving(effect));
+    }
+}

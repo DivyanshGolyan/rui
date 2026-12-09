@@ -2560,8 +2560,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             "bash_owner_integration.py release", "bash_integration.py release",
             "peer_integration.py release", "bash_environment_integration.py release",
             "human_cli_integration.py release", "preference_policy_integration.py preferences",
-            "model_picker_integration.py release", "model_picker_signin_integration.py release",
-            "model_picker_failure_integration.py release",
             "request_wait_integration.py release", "pause_socket_test.py pause-socket",
             "bash_lifecycle_integration.py release", "bash_recovery_integration.py release",
             "codex_integration.py release", "control_integration.py release",

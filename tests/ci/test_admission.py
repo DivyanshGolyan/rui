@@ -717,7 +717,7 @@ class CandidatePlanTest(unittest.TestCase):
         'shared helper no fixture imports': (['tests/integration/proc_sample.py'], set()),
         'broad helper runs its own contract, not its importers': (['tests/integration/host_process.py'], {'host-process-test', 'ts-client'}),
         'fixture script that other fixtures import': (['tests/integration/settings_fixture.py'], {
-            'host-launch-integration', 'host-status-integration', 'human-cli-integration', 'settings-integration',
+            'host-launch-integration', 'host-status-integration', 'settings-integration',
             'upgrade-integration', 'test-logic', 'test-native'}),
         'slow fixture owner': (['src/Upgrade.zig'], {'deep-modules', 'upgrade-integration'}),
         'core owning no fixture': (['src/request_encoding.zig'], {'deep-modules', 'test-logic', 'test-native'}),
