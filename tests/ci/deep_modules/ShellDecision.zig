@@ -44,17 +44,82 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     const bodies = try Bodies.collect(arena, sources, items);
     const reasons = try doesIo(arena, sources, items, refs);
     const test_functions = try TestCode.functions(arena, sources, items);
+    const helpers = try foldedHelpers(arena, sources, items, refs, reasons, test_functions);
+    const own = try arena.alloc(usize, items.list.len);
+    for (items.list, own, 0..) |item, *slot, index| {
+        slot.* = if (reasons[index] == null) 0 else decisions(&sources.files[@backingInt(item.file)].ast, bodies.nodes[index]);
+    }
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
     for (items.list, reasons, 0..) |item, reason, index| {
         const why = reason orelse continue;
         if (test_functions[index]) continue;
+        if (helpers.into[index] != null) continue;
         if (scope) |within| if (!sources.isWithin(item.home, within)) continue;
-        const ast = &sources.files[@backingInt(item.file)].ast;
-        const count = decisions(ast, bodies.nodes[index]);
+        var folded: std.ArrayList(ItemId) = .empty;
+        const count = try total(arena, &helpers, own, @fromBackingInt(@intCast(index)), &folded);
         if (count <= most_decisions) continue;
-        try found.append(arena, try diagnostic(arena, sources, items, @fromBackingInt(@intCast(index)), count, why));
+        try found.append(arena, try diagnostic(arena, sources, items, @fromBackingInt(@intCast(index)), count, why, folded.items));
     }
     return found.items;
+}
+
+/// Each I/O function's single-use I/O helpers: a function that does I/O and that exactly one other
+/// production function in its own file calls, which also does I/O, is part of that caller. Splitting a shell into
+/// helpers only it calls moves no decision out of the shell, so the helpers' decisions count as the
+/// caller's, and a helper is not reported on its own.
+const Helpers = struct {
+    /// The caller a function folds into, or null when it stands on its own.
+    into: []?ItemId,
+    /// The helpers that fold into each function.
+    of: []std.ArrayList(ItemId),
+};
+
+fn foldedHelpers(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, reasons: []const ?Reason, test_functions: []const bool) Allocator.Error!Helpers {
+    const Caller = union(enum) { none, one: ItemId, many };
+    const callers = try arena.alloc(Caller, items.list.len);
+    @memset(callers, .none);
+    for (refs) |reference| {
+        const holder = @backingInt(reference.holder);
+        const callee = @backingInt(reference.item);
+        if (holder == callee or items.get(reference.holder).kind != .function or test_functions[holder]) continue;
+        if (!calls(sources, reference)) continue;
+        if (dispatches(sources, reference)) {
+            callers[callee] = .many;
+            continue;
+        }
+        callers[callee] = switch (callers[callee]) {
+            .none => .{ .one = reference.holder },
+            .one => |first| if (first == reference.holder) .{ .one = first } else .many,
+            .many => .many,
+        };
+    }
+    const helpers: Helpers = .{ .into = try arena.alloc(?ItemId, items.list.len), .of = try arena.alloc(std.ArrayList(ItemId), items.list.len) };
+    @memset(helpers.of, .empty);
+    for (callers, reasons, 0..) |caller, reason, index| {
+        helpers.into[index] = null;
+        if (reason == null or test_functions[index]) continue;
+        const only = switch (caller) {
+            .one => |holder| holder,
+            .none, .many => continue,
+        };
+        if (reasons[@backingInt(only)] == null) continue;
+        if (items.get(only).file != items.list[index].file) continue;
+        helpers.into[index] = only;
+        try helpers.of[@backingInt(only)].append(arena, @fromBackingInt(@intCast(index)));
+    }
+    return helpers;
+}
+
+/// A function's decisions with those of every helper folded into it, listing the helpers in `folded`.
+/// A cycle of single-use helpers counts each member once.
+fn total(arena: Allocator, helpers: *const Helpers, own: []const usize, function: ItemId, folded: *std.ArrayList(ItemId)) Allocator.Error!usize {
+    var count = own[@backingInt(function)];
+    for (helpers.of[@backingInt(function)].items) |helper| {
+        if (std.mem.indexOfScalar(ItemId, folded.items, helper) != null) continue;
+        try folded.append(arena, helper);
+        count += try total(arena, helpers, own, helper, folded);
+    }
+    return count;
 }
 
 /// Each function's reason for doing I/O, or null when it does none that this tool can see.
@@ -90,6 +155,22 @@ fn calls(sources: *const Sources, reference: References.Reference) bool {
     // `@call(.modifier, f, args)` calls `f` too.
     return at >= 5 and ast.tokenTag(at - 1) == .comma and ast.tokenTag(at - 3) == .period and
         ast.tokenTag(at - 4) == .l_paren and ast.tokenTag(at - 5) == .builtin and std.mem.eql(u8, ast.tokenSlice(at - 5), "@call");
+}
+
+/// Whether `reference` is the whole of a switch prong (`.tag => |x| try handler(...)`): a dispatch hands
+/// each case to its own handler, which stands on its own rather than folding into the dispatcher.
+fn dispatches(sources: *const Sources, reference: References.Reference) bool {
+    const ast = &sources.files[@backingInt(reference.file)].ast;
+    var at = reference.token;
+    while (at > 0) {
+        at -= 1;
+        switch (ast.tokenTag(at)) {
+            .identifier, .period, .keyword_try, .keyword_return, .pipe, .asterisk => {},
+            .equal_angle_bracket_right => return true,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// Whether the file declares `c` as something other than a Zig file: a translated C module.
@@ -177,7 +258,7 @@ fn passesOn(ast: *const Ast, node: Ast.Node.Index) bool {
     return std.mem.eql(u8, ast.tokenSlice(pipe + 1), ast.tokenSlice(ast.nodeMainToken(operand)));
 }
 
-fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Items, function: ItemId, count: usize, why: Reason) Allocator.Error!Diagnostic.Diagnostic {
+fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Items, function: ItemId, count: usize, why: Reason, folded: []const ItemId) Allocator.Error!Diagnostic.Diagnostic {
     const item = items.get(function);
     const file = &sources.files[@backingInt(item.file)];
     const name = try Circle.itemName(arena, items, function);
@@ -186,12 +267,18 @@ fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Ite
         .names => |what| try std.fmt.allocPrint(arena, "it does I/O through `{s}`", .{what}),
         .calls => |callee| try std.fmt.allocPrint(arena, "it reaches I/O through `{s}.{s}`", .{ Circle.moduleLabel(sources, items.get(callee).home), try Circle.itemName(arena, items, callee) }),
     };
-    const notes = try arena.alloc([]const u8, 1);
+    const notes = try arena.alloc([]const u8, @as(usize, 1) + @intFromBool(folded.len != 0));
     notes[0] = reason;
+    if (folded.len != 0) {
+        var names: std.Io.Writer.Allocating = .init(arena);
+        names.writer.writeAll("its count includes the I/O helpers only it calls:") catch return error.OutOfMemory;
+        for (folded) |helper| names.writer.print(" `{s}`", .{try Circle.itemName(arena, items, helper)}) catch return error.OutOfMemory;
+        notes[1] = names.written();
+    }
     return .{
         .lint = .@"shell-decision",
         .key = try std.fmt.allocPrint(arena, "{s}.{s}", .{ Circle.moduleLabel(sources, item.home), name }),
-        .message = try std.fmt.allocPrint(arena, "`{s}` does I/O and makes {d} decisions; a function that does I/O makes at most {d}", .{ name, count, most_decisions }),
+        .message = try std.fmt.allocPrint(arena, "`{s}` does I/O and makes {d} decisions; a function that does I/O, with the I/O helpers only it calls, makes at most {d}", .{ name, count, most_decisions }),
         .location = .{ .file = file.path, .line = at.line, .column = at.column },
         .notes = notes,
         .picture = .{ .lists = .{ .shown = 0, .hidden = 0, .lists = &.{} } },
