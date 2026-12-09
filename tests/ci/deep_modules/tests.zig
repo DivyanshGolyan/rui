@@ -25,6 +25,8 @@ test {
     _ = @import("Shallow.zig");
     _ = @import("Shell.zig");
     _ = @import("ShellTest.zig");
+    _ = @import("ShellDecision.zig");
+    _ = @import("ShellDecisionTest.zig");
     _ = @import("Roles.zig");
     _ = @import("Sources.zig");
     _ = @import("Tangle.zig");
