@@ -210,6 +210,42 @@ test "a read freezes its viewport width method for live and historical answers" 
     }
 }
 
+test "an opened chat of any tool profile in ask mode starts no Configure while its settings land and frames tick" {
+    const Configure = struct {
+        var calls: usize = 0;
+        fn run(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, _: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
+            calls += 1;
+            return .{ .outcome = .rejected };
+        }
+    };
+    const profiles = [_]struct { allowed: []const []const u8, loaded: []const []const u8 }{
+        .{ .allowed = &.{}, .loaded = &.{} },
+        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"} },
+        .{ .allowed = &.{ "bash", "web_search" }, .loaded = &.{ "bash", "web_search" } },
+        .{ .allowed = &.{ "bash", "find_tools" }, .loaded = &.{"find_tools"} },
+    };
+    for (profiles) |profile| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        Configure.calls = 0;
+        self.app_hooks.configure = Configure.run;
+        const session = self.panel.status.taking().page;
+        status_page.sample(session);
+        session.permission = .ask;
+        session.tools = try @import("command_input.zig").ToolsField.of(profile.allowed);
+        session.loaded_tools = try @import("command_input.zig").ToolsField.of(profile.loaded);
+        self.job.env.status_taken = session;
+        self.job.result.status = true;
+        try self.applyStatus();
+        for (0..3) |_| try held.settle();
+        try std.testing.expectEqual(@as(usize, 0), Configure.calls);
+        try std.testing.expectEqual(.idle, self.panel.saveEffect());
+        try std.testing.expect(self.pending.edit() == null);
+        try std.testing.expect(!self.inspection.running());
+    }
+}
+
 fn freeze(self: *Self, phase: ReadPhase) *Job {
     std.debug.assert(self.reader.thread == null);
 
