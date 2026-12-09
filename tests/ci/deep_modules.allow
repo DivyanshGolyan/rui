@@ -140,7 +140,6 @@ shell-decision client.Capture.writeConfiguration
 shell-decision client.Capture.writeInputFile
 shell-decision client.connectRequest
 shell-decision client.discoverUpgradeHosts
-shell-decision client.hostStatusAt
 shell-decision client.runCapture
 shell-decision client.stopHost
 shell-decision client.writeMessageRequest
