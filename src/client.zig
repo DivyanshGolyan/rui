@@ -4115,6 +4115,12 @@ test "upgrade Host observation headers preserve strict framing and the current w
         .{ .from = "Content-Type: application/json", .to = "Content-Type: application/json\r\nBad Name: x" },
         .{ .from = "Content-Type: application/json", .to = "Content-Type: application/json\r\nX-Extension: \x01" },
         .{ .from = "X-Rui-Wire-Version:", .to = released_field ++ "\r\nX-Rui-Wire-Version:" },
+        .{ .from = wire_field, .to = wire_field ++ "\r\n" ++ wire_field },
+        .{ .from = "X-Rui-Wire-Version:", .to = "X-Rui-Wire-Version :" },
+        .{ .from = "Content-Type: application/json", .to = "Content-Type: text/html" },
+        .{ .from = "HTTP/1.1 200 OK", .to = "HTTP/1.1 bogus OK" },
+        .{ .from = "HTTP/1.1 200 OK", .to = "HTTP/1.1 0200 OK" },
+        .{ .from = "HTTP/1.1 200 OK", .to = "HTTP/1.1 200" },
     }) |case| {
         const bad = try std.mem.replaceOwned(u8, std.testing.allocator, good, case.from, case.to);
         defer std.testing.allocator.free(bad);

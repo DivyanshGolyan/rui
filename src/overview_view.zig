@@ -1329,6 +1329,30 @@ pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool
 
 pub const IntentAdmission = enum { admitted, refused };
 
+/// What holds the chat's intents back from the lender.
+pub const IntentHolds = struct {
+    /// The chat has no Session yet.
+    prospective: bool = false,
+    host_held: bool = false,
+    upgrade: session_upgrade.Phase = .active,
+};
+
+/// Whether an intent reaches the lender: `refused` says nothing, `said` names the Upgrade that holds it.
+pub const HeldAdmission = union(enum) { forward, refused, said: state_marks.Say };
+
+/// Intents that reach the Host wait while the chat has no Session, the Host is held or an Upgrade holds; the chat's own
+/// intents (configuring, its reads, cancelling an Upgrade) always go through.
+pub fn admitIntent(intent: std.meta.Tag(ConversationInput), holds: IntentHolds) HeldAdmission {
+    const host_intent = switch (intent) {
+        .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
+        .stop, .stop_action, .archive, .unarchive, .pin => true,
+    };
+    if (!host_intent) return .forward;
+    if (holds.prospective or holds.host_held) return .refused;
+    if (holds.upgrade != .active) return .{ .said = session_upgrade.refusal(holds.upgrade) };
+    return .forward;
+}
+
 pub const Effects = struct {
     intent_admission: IntentAdmission = .refused,
     remember_chat: ?configure_outcome.Confirmed = null,
@@ -13262,6 +13286,27 @@ test "SUI-138 Archived membership follows whichever Host read is newer, the wind
         try std.testing.expectEqual(@as(?u64, 41), state.find(other).?.archive_seq);
         try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
     }
+}
+
+test "holds refuse every intent that reaches the Host, an Upgrade saying why, and let the chat's own intents through" {
+    const Tag = std.meta.Tag(ConversationInput);
+    for (std.enums.values(Tag)) |intent| for (std.enums.values(session_upgrade.Phase)) |upgrade| for (0..4) |bits| {
+        const holds: IntentHolds = .{ .prospective = bits & 1 != 0, .host_held = bits & 2 != 0, .upgrade = upgrade };
+        errdefer std.debug.print("intent={s} holds={any}\n", .{ @tagName(intent), holds });
+        const host_intent = switch (intent) {
+            .stop, .stop_action, .archive, .unarchive, .pin => true,
+            else => false,
+        };
+        const want: HeldAdmission = if (!host_intent)
+            .forward
+        else if (bits != 0)
+            .refused
+        else if (upgrade != .active)
+            .{ .said = session_upgrade.refusal(upgrade) }
+        else
+            .forward;
+        try std.testing.expectEqualDeep(want, admitIntent(intent, holds));
+    };
 }
 
 test "a chat change whose Host call ends with no answer reads as refused with its own code" {

@@ -47,6 +47,8 @@ pub fn Reveal(comptime Key: type) type {
             message: struct { key: Key, copyable: bool },
             /// A click on the copy mark drawn for this message.
             copy: Key,
+            /// The keys moved onto this item: it shows its time and copy mark, whatever showed before.
+            select: Key,
             /// A plain click anywhere else in the feed.
             elsewhere,
             tick,
@@ -73,6 +75,7 @@ pub fn Reveal(comptime Key: type) type {
                     } };
                 },
                 .copy => |key| return if (same(state.revealed(), key)) copyStep(key, now_ms) else .{ .state = .{ .mark = state.mark } },
+                .select => |key| return .{ .state = .{ .mark = if (state.mark == .copied and same(state.revealed(), key)) state.mark else .{ .shown = key } } },
                 .elsewhere => return .{ .state = .{} },
                 .tick => {
                     var next = state;
@@ -189,4 +192,21 @@ test "message reveal confirmation ends exactly at its deadline and untimed state
     }
     const end = Test.update(shown, .{ .copy = 1 }, std.math.maxInt(u64) - 1).state;
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), Test.deadline(end));
+}
+
+test "the keys moving onto an item show its time and copy mark, and keep a copy's confirmation on the same item" {
+    const R = Reveal(u32);
+    const Case = struct { before: R.State, key: u32, after: ?u32, done: bool };
+    for ([_]Case{
+        .{ .before = .{}, .key = 7, .after = 7, .done = false },
+        .{ .before = .{ .mark = .{ .shown = 3 } }, .key = 7, .after = 7, .done = false },
+        .{ .before = .{ .mark = .{ .shown = 7 } }, .key = 7, .after = 7, .done = false },
+        .{ .before = .{ .mark = .{ .copied = .{ .key = 7, .until_ms = 900 } } }, .key = 7, .after = 7, .done = true },
+        .{ .before = .{ .mark = .{ .copied = .{ .key = 3, .until_ms = 900 } } }, .key = 7, .after = 7, .done = false },
+    }) |case| {
+        const step = R.update(case.before, .{ .select = case.key }, 100);
+        try std.testing.expectEqual(case.after, step.state.revealed());
+        try std.testing.expectEqual(case.done, step.state.done());
+        try std.testing.expectEqual(R.Effect.none, step.effect);
+    }
 }
