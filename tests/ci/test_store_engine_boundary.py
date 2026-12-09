@@ -64,7 +64,7 @@ FORMAT_WRITERS = {
     ("src/store/sqlite_tests/migration.zig", "format insert"): 13,
     ("src/store/sqlite_tests/migration.zig", "format update"): 2,
     ("src/store/sqlite_tests/migration.zig", "user_version"): 14,
-    ("src/store/sqlite_tests/schema.zig", "format update"): 2,
+    ("src/store/sqlite_tests/schema.zig", "format update"): 1,
     ("src/store/sqlite_tests/schema.zig", "user_version"): 2,
     ("src/store/sqlite_tests/skills_migration.zig", "format insert"): 2,
     ("src/store/sqlite_tests/skills_migration.zig", "user_version"): 2,

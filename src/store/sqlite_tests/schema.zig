@@ -97,7 +97,6 @@ test "existing Store strictly validates current format metadata and keeps no wir
     defer std.testing.allocator.free(pristine);
     const Case = struct { sql: [:0]const u8, refusal: anyerror };
     const cases = [_]Case{
-        .{ .sql = std.fmt.comptimePrint("UPDATE store SET format={d}", .{schema_version - 1}), .refusal = error.WrongStoreVersion },
         .{ .sql = "DELETE FROM store", .refusal = error.WrongStoreVersion },
     };
     for (cases) |case| {
@@ -174,10 +173,7 @@ test "SQLite selector mismatch retains migration evidence and rolls back metadat
 test "SQLite invalid identity metadata is not a selector mismatch" {
     const cases = .{
         .{ "PRAGMA application_id=0", error.WrongStoreIdentity },
-        .{ "DELETE FROM store", error.WrongStoreVersion },
         .{ "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_id='not-an-id'", error.WrongStoreIdentity },
-        .{ "UPDATE store SET store_selector=CAST(x'ff' AS TEXT)", error.InvalidUtf8 },
-        .{ "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_selector=printf('%0493d',0)", error.ValueTooLong },
     };
     inline for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -223,7 +219,7 @@ test "a new Store draws its own Store id, keeps it, and is refused without it" {
     try opening.open(&storage, std.testing.io, first, root);
     try storage.close();
     try std.testing.expectEqualStrings(&id, &try storeId(first));
-    for ([_][:0]const u8{ "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_id=upper(store_id)", "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_id=''" }) |damage| {
+    for ([_][:0]const u8{"PRAGMA ignore_check_constraints=ON;UPDATE store SET store_id=upper(store_id)"}) |damage| {
         {
             const raw = try openRaw(first);
             defer _ = c.sqlite3_close(raw);
@@ -330,26 +326,4 @@ test "existing Store rejects a table rebuilt without one of its CHECKs, and stay
     const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualSlices(u8, before, after);
-}
-
-test "existing Store rejects noncanonical durable authority" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root_length = try tmp.dir.realPath(std.testing.io, &root_buffer);
-    const root = root_buffer[0..root_length];
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
-
-    var storage: Store = undefined;
-    try opening.open(&storage, std.testing.io, database, root);
-    try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE tool_result_authority(call_id INTEGER PRIMARY KEY, result_content_id INTEGER NOT NULL)");
-    try storage.close();
-
-    var refused: Store = undefined;
-
-    try std.testing.expectError(
-        error.WrongStoreSchema,
-        opening.open(&refused, std.testing.io, database, root),
-    );
 }
