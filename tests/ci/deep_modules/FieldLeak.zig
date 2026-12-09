@@ -47,8 +47,6 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
         const thing: ThingId = @fromBackingInt(@intCast(thing_index));
         const home = graph.things[thing_index].home;
         for (list) |field| {
-            // A field inside a field's own struct type is reached through that outer field,
-            // which carries the finding, so the inner field is not reported a second time.
             if (inner(items, field)) continue;
             const uses = try leaking(arena, graph, outside.get(field) orelse continue);
             if (uses.len == 0) continue;

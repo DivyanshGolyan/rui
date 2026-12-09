@@ -45,8 +45,6 @@ def fetch(run_id, repository, target, version, sha, destination, sleep=time.slee
     destination.mkdir(parents=True, exist_ok=True)
     download(run_id, repository, f"rui-{target}", destination, sleep, opportunistic=opportunistic)
     if version is None:
-        # Selected can compile its other actors beside Release build without
-        # waiting for the version output. The executable must still report HEAD.
         versions = [match[1] for path in destination.iterdir()
                     if (match := re.fullmatch(r"rui-(0\.\d+\.\d+)-" + re.escape(target) + r"\.tar\.gz", path.name))]
         if len(versions) != 1:
@@ -70,7 +68,6 @@ def extract(target, version, sha, destination):
 
 
 def linux_debug_file(executable):
-    """Extract the exact GNU debuglink companion and check its embedded CRC."""
     name = executable.parent.parent.name
     directory = executable.parent.parent.parent
     debug = executable.with_name(LINUX_DEBUG_FILE)
@@ -112,7 +109,6 @@ def wait_for_linux_actor(run_id, repository, sha, destination, sleep=time.sleep)
             executable = fetch(run_id, repository, target, None, sha, destination, opportunistic=True)
             linux_debug_file(executable)
             return executable
-        # GitHub's artifact endpoint exposes readiness by polling.
         sleep(min(8, max(0, deadline - time.monotonic())))
     raise SystemExit("the same-run Linux release archive did not arrive before the reuse deadline")
 

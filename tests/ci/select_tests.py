@@ -52,7 +52,6 @@ MODULES = {
     "openapi.json": "openapi.json", "rejections.ts": "clients/ts/src/rejections.ts",
     "host-environment.ts": "clients/ts/src/host-environment.ts", "turn-endings.ts": "clients/ts/src/turn-endings.ts",
     "transport_environment": "src/tls_client/environment.zig",
-    # The wire identity is the hash of openapi.json (build/product.zig addWireIdentity).
     "wire_identity": "openapi.json",
 }
 PACKAGES = {"std", "builtin", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
@@ -72,9 +71,6 @@ I = "tests/integration/"
 DISPATCH_RETENTION_INPUTS = ("src/retry_policy.zig", "src/failed_responses.zig", I + "model_fixture.py", I + "dispatch_integration.py")
 UPGRADE = "src/[Uu]pgrade*.zig"
 FIXTURES = {
-    # (scripts, executables, owners). What a fixture covers in src/*.zig comes from the reach map main records
-    # daily (tests/ci/fixture_reach.py); owners list only what that map cannot see: files that aren't Zig, and
-    # the fixtures whose binaries the reach build does not record.
     "admission-integration": ((I + "admission_integration.sh",), (), ()),
     "admission-debug-integration": ((I + "admission_integration.sh",), (), ()),
     "dispatch-integration": ((I + "dispatch_integration.py",), (), ()),
@@ -544,10 +540,6 @@ RULES += ((("src/InputCapture.zig", "src/client.zig", "src/mutation_answer.zig",
 LIVE_MYSQL_DIALECT_TARGETS = frozenset({"test", "test-store", "check", "check-full"})
 LIVE_POSTGRES_TARGETS = frozenset({"test-pg", "check", "check-full"})
 
-# The Store's own sources: the statements MySQL plans, the schema it plans them against and the session settings it
-# plans them under. Only a live MySQL run observes what MySQL does with them, so these paths own both the dialect
-# check below and the PR's live MySQL Store leg (`store_live_mysql` in select, which reads them without TEST_CODE
-# and only for a Zig code change, since a comment or a SQLite-only test moves no plan).
 STORE_LIVE_MYSQL_PATHS = ("src/store.zig", "src/store/*", "!src/store/wire/pg*.zig", "!src/store/wire/scram.zig",
                           "!src/store/wire/tls.zig", "tests/integration/mysql_server.py",
                           "tests/integration/live_engines.py", "tests/ci/live_engine_step.py")
@@ -705,8 +697,6 @@ def execution_groups(batches, *, overlap_darwin_execution=False):
     if not overlap_darwin_execution or len(batches) < 2 or batches[1][0] in ISOLATED_EXECUTION_TARGETS:
         return [(ExecutionBatch(batch),) for batch in batches]
     processes, shared, *remaining = batches
-    # Keep the exclusive process fixtures in the same acceptance group so they
-    # still run and diagnose failures when an overlapping peer fails.
     initial = (ExecutionBatch([processes[0], *shared, *processes[1:]], "batch"),
                ExecutionBatch(processes, "exclusive"))
     return [initial, *((ExecutionBatch(batch),) for batch in remaining)]
@@ -1083,7 +1073,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
     if reach is None:
         needs = []
     elif reach["fixtures"] is None:
-        # CI could not fetch main's map, so no fixture is known to run an edited function: every fixture runs.
         needs = [frozenset({fixture}) for fixture in runnable] if any(
             path.startswith("src/") and path.endswith(".zig") for path in paths) else []
     else:
@@ -1163,8 +1152,6 @@ def revision_text(commit, path):
 MYSQL_LEG = re.compile(r"\bforEachEngine(?:With)?\(|@import\(\"(?:[./]*store/)?mysql_testing\.zig\"\)")
 
 
-# store.archive_tests. holds the Store's MySQL plan tests, which read the access path MySQL chooses for every page
-# read. No src/store/tests/ module imports them, so without this they ran on MySQL only when their own file changed.
 MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.session.")
 STORE_TESTS = "src/store/tests/"
 
@@ -1199,7 +1186,6 @@ EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    "deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "host-memory": ("tests/ci/host_memory.py",),
-                   # host_process.py is imported by too many fixtures to select them; its own contract runs here.
                    "host-process-test": (I + "host_process.py",),
                    "measurement-check": tuple(f"{QUALIFICATION_ROOT}*{suffix}" for suffix in QUALIFICATION_GO)}
 # session-list-integration is left out: its collect build of rui-pr-check crashes the 0.17.1 compiler (SEGV,

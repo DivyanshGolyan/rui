@@ -2896,6 +2896,11 @@ fn walkSoon(overview: *Self) !void {
     _ = try overview.runEffects(effects);
 }
 
+fn numberedScratch(dir: std.Io.Dir, io: std.Io, number: u8) !std.Io.File {
+    var name: [3]u8 = undefined;
+    return dir.createFile(io, try std.fmt.bufPrint(&name, "{d}", .{number}), .{ .read = true });
+}
+
 const Rig = struct {
     environ: std.process.Environ.Map,
     init: std.process.Init = undefined,
@@ -3322,7 +3327,7 @@ test "returning from a Session refreshes saved effort in facts and app settings"
         var count: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             count += 1;
-            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+            return numberedScratch(dir, init.io, count);
         }
     };
     Scratch.dir = tmp.dir;
@@ -3827,7 +3832,7 @@ const HostRecovery = struct {
     }
     fn scratch(init: std.process.Init) !std.Io.File {
         files += 1;
-        return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+        return numberedScratch(dir, init.io, files);
     }
 };
 
@@ -4497,7 +4502,7 @@ test "a listing failure under a conversation ends the overview once the terminal
         var count: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             count += 1;
-            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+            return numberedScratch(dir, init.io, count);
         }
     };
     Scratch.dir = tmp.dir;
@@ -5070,7 +5075,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
         var count: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             count += 1;
-            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+            return numberedScratch(dir, init.io, count);
         }
     };
     Scratch.dir = tmp.dir;
@@ -5437,7 +5442,7 @@ test "a Session link that no longer opens returns to the Session it left with a 
         var count: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             count += 1;
-            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+            return numberedScratch(dir, init.io, count);
         }
     };
     Scratch.dir = tmp.dir;
@@ -5687,7 +5692,7 @@ test "App overview list press follows only after the open child settles and open
         var count: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             count += 1;
-            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+            return numberedScratch(dir, init.io, count);
         }
     };
     const Find = struct {
@@ -5916,7 +5921,7 @@ test "App list click opens its chat and retires the open one" {
         var files: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
         fn origin(surface: vxfw.Surface, target: vxfw.Widget, at: vxfw.RelativePoint) ?vxfw.RelativePoint {
             if (surface.widget.eql(target)) return at;
@@ -5995,7 +6000,7 @@ test "App root navigation shows and focuses the main pane before every Session s
         var inits: usize = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
         fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
             try std.testing.expect(overview.root.session == null);
@@ -6158,7 +6163,7 @@ fn sui4SettingsEntry() !void {
         var files: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
         fn origin(surface: vxfw.Surface, target: vxfw.Widget, at: vxfw.RelativePoint) ?vxfw.RelativePoint {
             if (surface.widget.eql(target)) return at;
@@ -6662,7 +6667,7 @@ fn sidebarLateListing() !void {
         var files: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -7186,7 +7191,7 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         var files: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
         fn archive(_: *Self, _: client.Requests, _: client.SessionArchiveInput, reply: *Reply) !void {
             reply.* = switch (outcome) {
@@ -7240,7 +7245,7 @@ test "chat info Archive runs the archive through the real Overview lender and re
         var count: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             count += 1;
-            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+            return numberedScratch(dir, init.io, count);
         }
     };
     {
@@ -7588,7 +7593,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
         var files: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
         fn focus(ctx: *vxfw.EventContext) ?vxfw.Widget {
             var i = ctx.cmds.items.len;
@@ -7707,7 +7712,7 @@ fn checkAcceptedEmptyCreation() !void {
         var files: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
     };
     for ([_]u16{ 46, 140 }) |width| {
@@ -7824,7 +7829,7 @@ test "new and clear retire the old chat through the lender and open a prospectiv
         var count: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             count += 1;
-            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+            return numberedScratch(dir, init.io, count);
         }
     };
     for ([_][]const u8{ "/new\r", "/clear\r" }) |keys| {
@@ -8779,7 +8784,7 @@ test "Option session navigation switches immediately and restores each sessions 
         var count: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             count += 1;
-            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+            return numberedScratch(dir, init.io, count);
         }
     };
     for ([_]u16{ 46, 140 }) |width| {
@@ -9020,7 +9025,7 @@ test "wide launch opens a focused prospective composer and Escape returns to ove
         var files: u8 = 0;
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -9098,7 +9103,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
         const labels = [_][]const u8{ "Working row", "Finished row", "Waiting on you row", "Failed row" };
         fn scratch(init: std.process.Init) !std.Io.File {
             files += 1;
-            return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
+            return numberedScratch(dir, init.io, files);
         }
         fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
             const failure = try fake_operations.list(self, requests, cursor, archive, page);

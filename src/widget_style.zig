@@ -13,7 +13,6 @@ pub fn line(caps: Caps, which: Line) vaxis.Cell {
     return rule.cell(caps.unicode, which, of(caps, .{ .colour = .rule }));
 }
 
-/// A line of the composer's box: the thread colour, or indigo while `lit` (the keyboard is here).
 pub fn frame(caps: Caps, which: rule.Line, lit: bool) vaxis.Cell {
     return rule.cell(caps.unicode, which, of(caps, .{ .colour = if (lit) .ink else .rule }));
 }

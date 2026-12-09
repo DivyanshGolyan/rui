@@ -106,11 +106,9 @@ fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !voi
     try std.testing.expect(refused == .rejected);
     try std.testing.expectEqual(protocol.MessageRejection.session_importing, refused.rejected.code);
 
-    // No agent starts under it, since its ending would be input.
     var early_child = try childCommand("import-busy-child", session.slice());
     try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configure(&early_child, .{})).rejected.code);
 
-    // Another Session's agent cannot message it either.
     var workspace: [protocol.max_workspace_bytes]u8 = undefined;
     var sender_config = try store_testing.completeConfiguration("import-busy-sender", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
     sender_config.configuration.tools = try .of(&.{"message_agent"});
@@ -150,8 +148,6 @@ test "a Session refuses Messages while its import runs and takes them once it is
     try store_testing.forEachEngine(sessionTakesMessagesOnlyOnceItsImportIsSealed);
 }
 
-/// Marks `session` as importing the way an unfinished Append leaves it: Begin refuses a
-/// Session that already holds input, so the test writes the record itself.
 fn markImporting(storage: *Store, import_id: u64, session: []const u8) !void {
     try store_testing.exec(storage, "UPDATE session SET import_id=?1,import_source_system='pi-durable',import_source_version='1.6.0',import_source_id=?2,import_transcript_version=1,import_next_ordinal=0,import_lost_calls=0,import_dropped_reasoning=0,import_begun_at=1 WHERE session_ref=?2", .{ import_id, session });
 }
@@ -163,7 +159,6 @@ fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
-    // Queued input waits.
     const queued = try configure(&storage, "import-queued");
     try store_testing.submitTestMessage(&storage, &tmp, "import-queued-input", "import-queued-input", queued.slice(), "start");
     try markImporting(&storage, 1, queued.slice());
@@ -171,7 +166,6 @@ fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
     const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
 
-    // A Turn whose calls all ended waits too, though it would otherwise continue.
     const calls = [_]fixtures.TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
     try fixtures.settleCallsForTesting(&storage, &tmp, first, "import-continuation-output", &calls);
     try store_testing.exec(&storage, "UPDATE session SET import_sealed_at=NULL WHERE import_id=1", .{});
@@ -179,7 +173,6 @@ fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
     try std.testing.expectEqual(first.turn_id, (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding.turn_id);
 
-    // Input waiting for an open Turn waits.
     const open = try configure(&storage, "import-open");
     try store_testing.submitTestMessage(&storage, &tmp, "import-open-first", "import-open-first", open.slice(), "first");
     const opened = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
@@ -225,7 +218,6 @@ fn importedMessage(tmp: *std.testing.TmpDir, name: []const u8, key: []const u8, 
     return store_testing.completeMessage(key, session, file, text);
 }
 
-/// One item of import `import_id`, by the ordinal that names its step.
 fn stepAt(import_id: u64, ordinal: u64) history_import.Step {
     return .{ .import_id = import_id, .ordinal = ordinal };
 }
@@ -250,11 +242,9 @@ fn userItemsLandInOrderOnce(case: *store_testing.Case) !void {
     try std.testing.expect((try storage.appendImportedMessage(&item, null, first, .{})) == .accepted);
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
 
-    // The same item again replays: nothing lands twice.
     try std.testing.expect((try storage.appendImportedMessage(&item, null, first, .{})) == .accepted);
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
 
-    // An item out of order, or keyed as something else, is refused.
     const third: history_import.Step = .{ .import_id = import.import_id, .ordinal = 2 };
     var gap = try importedMessage(&tmp, "import-user-2", third.key(&key), session.slice(), "later");
     defer gap.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -265,14 +255,12 @@ fn userItemsLandInOrderOnce(case: *store_testing.Case) !void {
     try std.testing.expectEqual(protocol.MessageRejection.session_importing, (try storage.appendImportedMessage(&miskeyed, null, second, .{})).rejected.code);
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
 
-    // A refused item lands once it is next: its refusal was not saved under its key.
     var next = try importedMessage(&tmp, "import-user-1", second.key(&key), session.slice(), "next");
     defer next.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&next, null, second, .{})) == .accepted);
     try std.testing.expect((try storage.appendImportedMessage(&gap, null, third, .{})) == .accepted);
     try std.testing.expectEqual(@as(u64, 3), try landedCount(&storage, session.slice()));
 
-    // Once sealed, the import takes no more items.
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(import.import_id, 3, .{}));
     const fourth: history_import.Step = .{ .import_id = import.import_id, .ordinal = 3 };
     var late = try importedMessage(&tmp, "import-user-3", fourth.key(&key), session.slice(), "late");
@@ -293,7 +281,6 @@ fn importedInstructions(key: []const u8, session: []const u8, text: []const u8) 
     return command;
 }
 
-/// Whether `text` is the system prompt the Session holds, by the content its head revision names.
 fn holdsInstructions(storage: *Store, session: []const u8, text: []const u8) !bool {
     return 1 == try store_testing.queryU64(
         storage,
@@ -302,7 +289,6 @@ fn holdsInstructions(storage: *Store, session: []const u8, text: []const u8) !bo
     );
 }
 
-/// How many entries of the Turn `turn` opened give the model `text` as its instructions.
 fn projectedInstructions(storage: *Store, session: []const u8, turn: u64, text: []const u8) !u64 {
     return store_testing.queryU64(
         storage,
@@ -327,50 +313,40 @@ fn instructionItemsLandAsRevisions(case: *store_testing.Case) !void {
     const import = try begun(try storage.beginHistoryImport(s, source, 1, .{}));
     const id = import.import_id;
     var key: [history_import.Step.max_key_bytes]u8 = undefined;
-    // An instructions item is the Session's next instructions revision, and counts one item.
     var first = try importedInstructions(stepAt(id, 0).key(&key), s, "be brief");
     try std.testing.expect(try storage.configureImported(&first, stepAt(id, 0), .{}) == .accepted);
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
     try std.testing.expect(try holdsInstructions(&storage, s, "be brief"));
     const revisions = try revisionCount(&storage, s);
 
-    // The same item again replays: no second revision, and the count stays where it is.
     try std.testing.expect(try storage.configureImported(&first, stepAt(id, 0), .{}) == .accepted);
     try std.testing.expectEqual(revisions, try revisionCount(&storage, s));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
 
-    // An item out of order, or keyed as something else, is refused; its refusal saves nothing.
     var second = try importedInstructions(stepAt(id, 2).key(&key), s, "be bold");
     try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configureImported(&second, stepAt(id, 2), .{})).rejected.code);
     var miskeyed = try importedInstructions("import-instructions-x", s, "be bold");
     try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configureImported(&miskeyed, stepAt(id, 1), .{})).rejected.code);
 
-    // An ordinary configure waits for the seal: only the import's own next item configures it.
     var live = try importedInstructions("import-instructions-live", s, "mine");
     try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configure(&live, .{})).rejected.code);
     try std.testing.expectEqual(revisions, try revisionCount(&storage, s));
     try std.testing.expect(try holdsInstructions(&storage, s, "be brief"));
 
-    // A question, then a second instructions item: the last one landed is what the Session holds.
     var question = try importedMessage(&tmp, "import-instructions-1", stepAt(id, 1).key(&key), s, "and now?");
     defer question.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&question, null, stepAt(id, 1), .{})) == .accepted);
     try std.testing.expect(try storage.configureImported(&second, stepAt(id, 2), .{}) == .accepted);
     try std.testing.expect(try holdsInstructions(&storage, s, "be bold"));
     try std.testing.expectEqual(@as(u64, 3), try landedCount(&storage, s));
-    // Each item is an ordinary instructions change, so the chat says where the prompt changed.
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='instructions'", .{s}));
 
-    // The next assistant item opens over both revisions, so the model reads each of them where
-    // the source's model read it.
     const opened = (try storage.openImportedOperation(s, stepAt(id, 3), tools, .{})).opened;
     try std.testing.expectEqual(@as(u64, 1), try projectedInstructions(&storage, s, opened.turn_id, "be brief"));
     try std.testing.expectEqual(@as(u64, 1), try projectedInstructions(&storage, s, opened.turn_id, "be bold"));
     try store_testing.settleImportedAnswerForTesting(&storage, &tmp, opened, "import-instructions-answer", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(s, id, 3, 0));
     try std.testing.expectEqual(@as(u64, 4), try landedCount(&storage, s));
 
-    // Once sealed, the Session takes an ordinary configure again. The refused one keeps its
-    // answer, as every refused command key does, so a caller sends a new one.
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(id, 4, .{}));
     const replayed = try storage.configure(&live, .{});
     try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, replayed.rejected.code);
@@ -401,7 +377,6 @@ fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
     defer storage.close() catch unreachable;
     const tools = try importedSet(&storage);
 
-    // An assistant item with nothing before it has nothing to answer.
     const empty = try configure(&storage, "import-open-empty");
     const bare = try begun(try storage.beginHistoryImport(empty.slice(), .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/empty" }, 1, .{}));
     try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(empty.slice(), .{ .import_id = bare.import_id, .ordinal = 0 }, tools, .{}));
@@ -414,14 +389,12 @@ fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
     defer item.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&item, null, question, .{})) == .accepted);
 
-    // Only the next item opens, once: the same item again finds the Operation a crash would leave.
     const answer: history_import.Step = .{ .import_id = import.import_id, .ordinal = 1 };
     try std.testing.expectEqual(import_open.Answer{ .refused = .not_next }, try storage.openImportedOperation(session.slice(), .{ .import_id = import.import_id, .ordinal = 2 }, tools, .{}));
     const opened = (try storage.openImportedOperation(session.slice(), answer, tools, .{})).opened;
     try std.testing.expectEqual(@as(u64, 1), opened.attempt_ordinal);
     try std.testing.expectEqual(import_open.Answer{ .opened = opened }, try storage.openImportedOperation(session.slice(), answer, tools, .{}));
 
-    // The Operation took the queued Message and offers the imported records; the scheduler leaves it alone.
     try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
     try std.testing.expect((try fixtures.admitRetryForTesting(&storage)) == null);
     try std.testing.expectEqual(tools, try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{opened.operation_id}));
@@ -433,8 +406,6 @@ test "an imported assistant item opens one Operation over the queued input, only
     try store_testing.forEachEngine(assistantItemsOpenOneOperation);
 }
 
-/// Stands in for an imported item's settlement: resolves the Operation as `resolution`, marks the
-/// Turn a tool continuation when `continues`, and counts the item.
 fn settleImportedForTesting(storage: *Store, opened: store_core.AttemptBinding, resolution: []const u8, continues: bool, import_id: u64, landed: u64) !void {
     try store_testing.exec(storage, "UPDATE model_call SET resolution_code=?2,retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1 WHERE operation_id=?1", .{ opened.operation_id, resolution });
     try store_testing.exec(storage, "UPDATE turn SET continuation_operation_id=CASE WHEN ?2=1 THEN operation_id ELSE NULL END WHERE turn_id=?1", .{ opened.turn_id, @as(u64, @intFromBool(continues)) });
@@ -459,7 +430,6 @@ fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
     defer question.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&question, null, stepAt(import.import_id, 0), .{})) == .accepted);
 
-    // Only a set of imported records offers an imported Operation's tools.
     const live_tools = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{session.slice()});
     try std.testing.expectEqual(import_open.Answer{ .refused = .tools_not_imported }, try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 1), live_tools, .{}));
     try std.testing.expectEqual(import_open.Answer{ .refused = .tools_not_imported }, try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 1), tools + 1000, .{}));
@@ -467,7 +437,6 @@ fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
     const first = (try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 1), tools, .{})).opened;
     try settleImportedForTesting(&storage, first, "tool_proposals", false, import.import_id, 2);
 
-    // Calls without results keep the Turn from another Operation, with or without queued input.
     try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 2), tools, .{}));
     var follow_up = try importedMessage(&tmp, "import-turn-2", stepAt(import.import_id, 2).key(&key), session.slice(), "and then?");
     defer follow_up.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -475,17 +444,14 @@ fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
     const queued = try latestAdmission(&storage, session.slice());
     try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 3), tools, .{}));
 
-    // Once the Turn may continue, queued input joins it: the Operation binds exactly that input.
     try settleImportedForTesting(&storage, first, "answer", true, import.import_id, 3);
     const second = (try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 3), tools, .{})).opened;
     try std.testing.expectEqual(first.turn_id, second.turn_id);
     try std.testing.expect(second.operation_id != first.operation_id);
     try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE admission_id=?1", .{queued}));
     try std.testing.expectEqual(queued, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM turn WHERE turn_id=?1", .{first.turn_id}));
-    // A crash before its settlement finds the same Operation again.
     try std.testing.expectEqual(import_open.Answer{ .opened = second }, try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 3), tools, .{}));
 
-    // With nothing queued, a tool continuation takes the next Operation and binds no input.
     try settleImportedForTesting(&storage, second, "answer", true, import.import_id, 4);
     const third = (try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 4), tools, .{})).opened;
     try std.testing.expectEqual(first.turn_id, third.turn_id);
@@ -512,7 +478,6 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     const tools = try importedSet(&storage);
     var key: [history_import.Step.max_key_bytes]u8 = undefined;
 
-    // An answer completes its Turn, marked imported, and counts the item.
     const answered = try configure(&storage, "import-settle-answer");
     const quiet = try begun(try storage.beginHistoryImport(answered.slice(), .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/answer" }, 1, .{}));
     const asked: history_import.Step = .{ .import_id = quiet.import_id, .ordinal = 0 };
@@ -525,11 +490,9 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{quiet.import_id}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_dropped_reasoning FROM session WHERE import_id=?1", .{quiet.import_id}));
     try std.testing.expectEqual(quiet.import_id, try store_testing.queryU64(&storage, "SELECT s.import_id FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.turn_id=?1 AND t.imported=1", .{answer.turn_id}));
-    // Settled once: the same item again finds no Operation in flight.
     try std.testing.expectError(error.StaleAttemptBinding, store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-again", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1, 0)));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{quiet.import_id}));
 
-    // Calls to imported tools are recorded as authorized Actions that nothing runs or asks about.
     const session = try configure(&storage, "import-settle-calls");
     const import = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
     const first: history_import.Step = .{ .import_id = import.import_id, .ordinal = 0 };
@@ -537,7 +500,6 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     defer request.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&request, null, first, .{})) == .accepted);
     const opened = (try storage.openImportedOperation(session.slice(), .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{})).opened;
-    // Even where the Session asks before every call.
     try store_testing.exec(&storage, "UPDATE session SET permission_mode=0 WHERE session_ref=?1", .{session.slice()});
     const calls = [_]fixtures.TestingCall{.{
         .item_id = "item-1",
@@ -547,12 +509,10 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
         .encoded_arguments = "{\\\"path\\\":\\\"notes.md\\\"}",
         .decoded_arguments = "{\"path\":\"notes.md\"}",
     }};
-    // Only as the import's next item, in its own Session, and never as a live Operation.
     try std.testing.expectError(error.StaleAttemptBinding, fixtures.settleCallsForTesting(&storage, &tmp, opened, "import-calls-live", &calls));
     try std.testing.expectError(error.StaleAttemptBinding, fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls-late", &calls, importedItem(session.slice(), import.import_id, 2, 0)));
     try std.testing.expectError(error.StaleAttemptBinding, fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls-elsewhere", &calls, importedItem(answered.slice(), import.import_id, 1, 0)));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
-    // Its call waits for its result, so the item is not counted yet; what the Host dropped from it is.
     try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls", &calls, importedItem(session.slice(), import.import_id, 1, 3));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
     try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT import_dropped_reasoning FROM session WHERE import_id=?1", .{import.import_id}));
@@ -562,12 +522,10 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE app_wait_ms IS NOT NULL", .{}));
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
     try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
-    // Its call reads back with a line: the tool's name.
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session });
     const lines = page.aggregates.?.call_activity;
     try std.testing.expectEqual(@as(usize, 1), lines.count);
     try std.testing.expectEqualStrings("read_file", lines.entries[0].presentation.line.?.words.slice());
-    // Its calls have no results yet, so the item re-sent after a crash opens no second Operation.
     try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(session.slice(), .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{}));
     try std.testing.expect(!storage.isFenced());
 }
@@ -602,23 +560,19 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
         .{ .item_id = "item-3", .name = "read_file", .encoded_call_id = "call-3", .decoded_call_id = "call-3", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     const s = session.slice();
-    // The item's opening, settlement and results all land at its step, which stays next until its last result.
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
     try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-result-calls", &calls, importedItem(s, id, 1, 0));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
 
-    // A result lands only at its item's step, on an unresolved imported call of its Session; a refusal saves nothing.
     try std.testing.expectEqual(import_result.Answer{ .refused = .not_next }, try resolve(&storage, s, id, 2, "call-2", .{ .failed = .{ .text = "no such file" } }));
     try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, id, 1, "call-9", .{ .succeeded = .{ .text = "notes" } }));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
 
     try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .text = "notes" } }));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
-    // The item re-sent after a crash: its opening finds the Turn waiting on calls, and a result that landed finds its call resolved.
     try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(s, .{ .import_id = id, .ordinal = 1 }, tools, .{}));
     try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .text = "notes" } }));
 
-    // A lost result counts a lost call though the item goes on; the last call's result counts the item.
     try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 1, "call-3", .lost));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_lost_calls FROM session WHERE import_id=?1", .{id}));
@@ -627,7 +581,6 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_lost_calls FROM session WHERE import_id=?1", .{id}));
     try std.testing.expectEqual(import_result.Answer{ .refused = .not_next }, try resolve(&storage, s, id, 1, "call-2", .{ .failed = .{ .text = "no such file" } }));
 
-    // Each call reads back with its outcome and the text its result recorded: a lost call's is the imported runner's.
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.tool_result) });
     const expected = [_]struct { code: tool_presentation.ToolPresentation.Code, text: []const u8 }{
         .{ .code = .succeeded, .text = "notes" },
@@ -643,7 +596,6 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
         try std.testing.expectEqualSlices(u8, &content_string.digest(want.text), &content.digest);
     }
 
-    // Every call has its result, so the Turn continues: the next assistant item opens in it. Nothing ran any call.
     const next = (try storage.openImportedOperation(s, .{ .import_id = id, .ordinal = 2 }, tools, .{})).opened;
     try std.testing.expectEqual(opened.turn_id, next.turn_id);
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
@@ -654,11 +606,8 @@ test "an imported tool result resolves its call once at its item step, and the l
     try store_testing.forEachEngine(toolResultsResolveImportedCalls);
 }
 
-/// What an imported input's parts read back as, so the assertions name the parts and not the rows.
 const ExpectedPart = struct { bytes: []const u8, image: ?input_media.Metadata = null };
 
-/// The parts `owner` holds, read through the door every reader of a part list uses, so an imported
-/// Message and an imported result are checked the same way.
 fn expectParts(storage: *Store, session: []const u8, owner: content_value.Owner, expected: []const ExpectedPart) !void {
     var owner_session: protocol.Bounded(protocol.max_session_bytes) = .{};
     try owner_session.set(session);
@@ -711,7 +660,6 @@ fn importedResultsHoldTheirImages(case: *store_testing.Case) !void {
     };
     try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-image-calls", &calls, importedItem(s, id, 1, 0));
 
-    // The result the source recorded is one text part and one image, as a live result's parts are.
     var used: std.atomic.Value(u64) = .init(0);
     var capture: InputCapture = undefined;
     const recorded = [_]store_testing.MessagePart{
@@ -721,16 +669,13 @@ fn importedResultsHoldTheirImages(case: *store_testing.Case) !void {
     const loan = try store_testing.captureTestParts(&tmp, &capture, &used, &recorded);
     defer capture.close();
     try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .parts = loan } }));
-    // Its result was the item's last, so the item is counted and the Turn may continue.
     try std.testing.expectEqual(@as(u64, 2), try landedCount(&storage, s));
 
     const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{opened.operation_id});
     const content_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{action_id});
-    // One part-list content row, one content_part row per part: the rows a native result writes.
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT form FROM content WHERE content_id=?1", .{content_id}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part WHERE content_id=?1", .{content_id}));
 
-    // The feed reads it back as a part list its own Action owns, and the parts keep their identities.
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.tool_result) });
     try std.testing.expectEqual(@as(usize, 1), page.count);
     const value = page.items[0].value.tool_result.content.value;
@@ -762,7 +707,6 @@ fn importedMessagesHoldTheirImages(case: *store_testing.Case) !void {
     try command.key.set(first.key(&key));
     try command.session.set(s);
 
-    // The item the source recorded was only an image, so the Message carries no text value at all.
     var used: std.atomic.Value(u64) = .init(0);
     var capture: InputCapture = undefined;
     const pictured = [_]store_testing.MessagePart{.{ .bytes = png, .kind = .{ .image = .{ .assertion = .png } } }};
@@ -771,18 +715,14 @@ fn importedMessagesHoldTheirImages(case: *store_testing.Case) !void {
     try std.testing.expect((try storage.appendImportedMessage(&command, loan, first, .{})) == .accepted);
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
 
-    // The same item again replays the Message its step already keyed: nothing lands twice.
     try std.testing.expect((try storage.appendImportedMessage(&command, loan, first, .{})).accepted.replayed);
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
 
-    // One part-list content row, one content_part row per part: the rows a native Message writes.
     const admission_id = try latestAdmission(&storage, s);
     const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM admission WHERE admission_id=?1", .{admission_id});
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT form FROM content WHERE content_id=?1", .{content_id}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part WHERE content_id=?1", .{content_id}));
 
-    // Another part list under the same step is other input under a key that landed: a conflict,
-    // as another text under a landed step is, and the Message it already holds stands.
     var other_capture: InputCapture = undefined;
     const other = [_]store_testing.MessagePart{ .{ .bytes = "look" }, .{ .bytes = png, .kind = .{ .image = .{ .assertion = .png } } } };
     const other_loan = try store_testing.captureTestParts(&tmp, &other_capture, &used, &other);
@@ -791,9 +731,6 @@ fn importedMessagesHoldTheirImages(case: *store_testing.Case) !void {
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part WHERE content_id=?1", .{content_id}));
 
-    // The next item's Operation projects the Message into the history, where the feed reads it
-    // back as a part list its own Message owns, and the image keeps the identity it was captured
-    // with.
     _ = (try storage.openImportedOperation(s, .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{})).opened;
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.user) });
     try std.testing.expectEqual(@as(usize, 1), page.count);
@@ -819,7 +756,6 @@ fn rejectedCallsLeaveNothingToWaitOn(case: *store_testing.Case) !void {
     const rejected: fixtures.TestingCall = .{ .item_id = "item-r", .name = "write_file", .encoded_call_id = "call-r", .decoded_call_id = "call-r", .encoded_arguments = "{}", .decoded_arguments = "{}" };
     const also_rejected: fixtures.TestingCall = .{ .item_id = "item-q", .name = "write_file", .encoded_call_id = "call-q", .decoded_call_id = "call-q", .encoded_arguments = "{}", .decoded_arguments = "{}" };
     const kept: fixtures.TestingCall = .{ .item_id = "item-k", .name = "read_file", .encoded_call_id = "call-k", .decoded_call_id = "call-k", .encoded_arguments = "{}", .decoded_arguments = "{}" };
-    // Each case: the item's calls, and whether its settlement already counts it.
     const cases = [_]struct { name: []const u8, message: []const u8, calls: []const fixtures.TestingCall, counted: bool }{
         .{ .name = "import-all-rejected", .message = "import-all-rejected-0", .calls = &.{ rejected, also_rejected }, .counted = true },
         .{ .name = "import-some-rejected", .message = "import-some-rejected-0", .calls = &.{ rejected, kept }, .counted = false },
@@ -834,7 +770,6 @@ fn rejectedCallsLeaveNothingToWaitOn(case: *store_testing.Case) !void {
         try std.testing.expect((try storage.appendImportedMessage(&request, null, first, .{})) == .accepted);
         const opened = (try storage.openImportedOperation(s, .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{})).opened;
         try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, item.name, item.calls, importedItem(s, import.import_id, 1, 0));
-        // A call the import's tools do not name is rejected at settlement, so nothing waits on its result.
         try std.testing.expectEqual(@as(u64, if (item.counted) 2 else 1), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{import.import_id}));
         if (item.counted) continue;
         try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, import.import_id, 1, "call-r", .{ .succeeded = .{ .text = "done" } }));
@@ -851,7 +786,6 @@ test "an imported item counts once none of its calls waits on a result, rejected
 
 const host_wrote_sql = std.fmt.comptimePrint("SELECT {s} FROM model_call o WHERE o.operation_id=?1", .{compaction_writer.hostWroteSql("o")});
 
-/// Whether the compaction writer rule reads the Host as the writer of `operation`'s compaction.
 fn hostWrote(storage: *Store, operation: u64) !bool {
     return 0 != try store_testing.queryU64(storage, host_wrote_sql, .{operation});
 }
@@ -872,12 +806,9 @@ fn importedOperationsNameTheItemThatWroteThem(case: *store_testing.Case) !void {
     try std.testing.expect((try storage.appendImportedMessage(&question, null, stepAt(import.import_id, 0), .{})) == .accepted);
     const imported = (try storage.openImportedOperation(s, stepAt(import.import_id, 1), tools, .{})).opened;
 
-    // The Operation carries its own item's ordinal, not the one of the item it answers, and the writer rule reads
-    // the Host out of it.
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_ordinal FROM model_call WHERE operation_id=?1", .{imported.operation_id}));
     try std.testing.expect(try hostWrote(&storage, imported.operation_id));
 
-    // A live Operation carries no ordinal, and its Session's instructions alone say who writes its compaction.
     const plain = try configure(&storage, "live-ordinal");
     try store_testing.submitTestMessage(&storage, &tmp, "live-ordinal", "live-ordinal-message", plain.slice(), "hello");
     const live = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -902,13 +833,11 @@ test "an imported Operation names the item that wrote it, a live one names none,
     try store_testing.forEachEngine(importedOperationsNameTheItemThatWroteThem);
 }
 
-/// The set a head offers: imported and empty, since a head names no call.
 fn emptyImportedSet(storage: *Store) !u64 {
     const set: tool_record.HostToolSet = .{ .records = &.{}, .digests = &.{} };
     return opening.saveImportedToolSet(storage, &set);
 }
 
-/// Settles the summary of the head `opened` as its Host summary, which resolves it `compacted`.
 fn settleSummary(storage: *Store, tmp: *std.testing.TmpDir, opened: store_core.AttemptBinding, comptime name: []const u8, text: []const u8, item: model_settlement.ImportedItem) !void {
     try store_testing.settleImportedAnswerForTesting(storage, tmp, opened, name, &.{.{ .encoded = text, .decoded = text }}, item);
 }
@@ -923,8 +852,6 @@ fn headItemsOpenOneFlooredCompaction(case: *store_testing.Case) !void {
     const empty = try emptyImportedSet(&storage);
     var key: [history_import.Step.max_key_bytes]u8 = undefined;
 
-    // A head is a Turn's compaction, and a Turn names an admission: before the Session has one,
-    // nothing can pin the head's Turn.
     const bare = try configure(&storage, "import-head-bare");
     const unfed = try begun(try storage.beginHistoryImport(bare.slice(), .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/bare" }, 1, .{}));
     try std.testing.expectEqual(import_open.Answer{ .refused = .head_before_input }, try storage.openImportedHead(bare.slice(), stepAt(unfed.import_id, 0), empty, 0, .{}));
@@ -940,21 +867,16 @@ fn headItemsOpenOneFlooredCompaction(case: *store_testing.Case) !void {
     try settleSummary(&storage, &tmp, answer, "import-head-answer", "hi", importedItem(s, id, 1, 0));
     const asked = try latestAdmission(&storage, s);
 
-    // The same rules the assistant door holds: only the next item, and only an imported set.
     try std.testing.expectEqual(import_open.Answer{ .refused = .not_next }, try storage.openImportedHead(s, stepAt(id, 3), empty, 0, .{}));
     const live_tools = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{s});
     try std.testing.expectEqual(import_open.Answer{ .refused = .tools_not_imported }, try storage.openImportedHead(s, stepAt(id, 2), live_tools, 0, .{}));
 
-    // The answer completed its Turn, so this head opens one of its own, pinned to the admission
-    // that Turn already took, binding and projecting nothing.
     const head = (try storage.openImportedHead(s, stepAt(id, 2), empty, 2, .{})).opened;
     try std.testing.expect(head.turn_id != answer.turn_id);
     try std.testing.expectEqual(asked, try store_testing.queryU64(&storage, "SELECT first_admission_id FROM turn WHERE turn_id=?1 AND input_cutoff=first_admission_id AND imported=1", .{head.turn_id}));
     try std.testing.expectEqual(answer.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE admission_id=?1", .{asked}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND turn_id=?2", .{ s, head.turn_id }));
 
-    // It is a compaction the Host wrote, floored below its own position, since it keeps nothing
-    // before itself; a crash before its settlement finds the same Operation again.
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT purpose FROM model_call WHERE operation_id=?1 AND history_level IS NULL AND history_dropped IS NULL", .{head.operation_id}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_ordinal FROM model_call WHERE operation_id=?1 AND tool_set_id=?2", .{ head.operation_id, empty }));
     try std.testing.expect(try hostWrote(&storage, head.operation_id));
@@ -962,15 +884,12 @@ fn headItemsOpenOneFlooredCompaction(case: *store_testing.Case) !void {
     try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT admission_position-1 FROM model_call WHERE operation_id=?1", .{head.operation_id}), floor);
     try std.testing.expectEqual(import_open.Answer{ .opened = head }, try storage.openImportedHead(s, stepAt(id, 2), empty, 2, .{}));
 
-    // Its summary settles as the Host's plain message, which leaves the Turn open and counts the item.
     try settleSummary(&storage, &tmp, head, "import-head-summary", "earlier: we said hello", importedItem(s, id, 2, 0));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='compacted'", .{head.operation_id}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND item_kind=2", .{head.operation_id}));
     try std.testing.expect(!try store_testing.turnEndedForTesting(&storage, head.turn_id, "completed"));
     try std.testing.expectEqual(@as(u64, 3), try landedCount(&storage, s));
 
-    // A head after it joins that open Turn instead of opening a second one, and floors the history
-    // at the item it keeps from: the Message of item 0, which the answer projected.
     const joined = (try storage.openImportedHead(s, stepAt(id, 3), empty, 0, .{})).opened;
     try std.testing.expectEqual(head.turn_id, joined.turn_id);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(
@@ -999,8 +918,6 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
     const id = import.import_id;
     var key: [history_import.Step.max_key_bytes]u8 = undefined;
 
-    // Two turns the source recorded, then an instructions item, then a head that keeps the second
-    // turn: what the source's model saw last is that summary and that turn.
     const turns = [_]struct { ask: []const u8, said: []const u8, file: []const u8, settlement: []const u8 }{
         .{ .ask = "the first question", .said = "the first answer", .file = "import-request-0", .settlement = "import-request-answer-0" },
         .{ .ask = "the second question", .said = "the second answer", .file = "import-request-2", .settlement = "import-request-answer-1" },
@@ -1020,12 +937,6 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
     try settleSummary(&storage, &tmp, head, "import-request-summary", "earlier: the first turn", importedItem(s, id, 5, 0));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(id, 6, .{}));
 
-    // The page the Session's own next request reads holds the history that head left: the first
-    // Message, which a floor never drops, the Message and the answer the head kept, its summary
-    // where the head itself sits, and the new Message. The first turn's answer is below the floor,
-    // so no reader of this page sees it again. What the model is sent is a narrower view of this
-    // page: the Host leaves out every output item before the base's own summary, which is what the
-    // summary stands in place of (`src/model_adapter.zig`, and CFM-7 in the conformance suite).
     try store_testing.submitTestMessage(&storage, &tmp, "import-request-live", "import-request-live", s, "and now?");
     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     var rendered: [8192]u8 = undefined;
@@ -1035,8 +946,6 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
         try fixtures.renderTestingRequest(&storage, next, &rendered),
     );
 
-    // An imported base costs the Session neither the instructions revision the head left pending
-    // nor the tool declaration the request replays: the head's own set is empty, this one is not.
     try std.testing.expectEqual(@as(u64, 1), try projectedInstructions(&storage, s, next.turn_id, "be brief"));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT member_count FROM tool_set WHERE tool_set_id=?1", .{empty}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(
@@ -1051,10 +960,6 @@ test "the request after an imported head reads the history that head left, with 
     try store_testing.forEachEngine(theRequestAfterAnImportedHeadStartsAtItsSummary);
 }
 
-/// One case of what an imported head covers: the Messages the source left unanswered between its
-/// one answered turn and its head, the head's own `first_kept`, and the page the Session's next
-/// request reads once the import is sealed. Item 0 is the answered Message and item 1 its answer,
-/// so `queued` starts at item 2 and the head's own ordinal is `2 + queued.len`.
 const HeadCase = struct {
     name: []const u8,
     queued: []const []const u8,
@@ -1062,12 +967,10 @@ const HeadCase = struct {
     page: []const u8,
 };
 
-/// How much of `session`'s input still waits for a Turn.
 fn queuedInput(storage: *Store, session: []const u8) !u64 {
     return store_testing.queryU64(storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{session});
 }
 
-/// How many of `case.queued` the head's summary replaced: the ones that landed before `first_kept`.
 fn coveredBy(case: HeadCase) u64 {
     if (case.first_kept < 2) return 0;
     return @min(case.first_kept - 2, case.queued.len);
@@ -1085,8 +988,6 @@ fn headsCoverTheMessagesTheirSummaryReplaced(case: *store_testing.Case) !void {
     const summary = ";message{\"id\":\"m\"}|content.output_text=earlier: we got going";
     const kept_page = ";first" ++ summary ++ ";kept;and now?";
 
-    // The head's whole domain: the item it keeps from is placed already or still queued, with
-    // none, one or several queued Messages before it, and a source's reset heads the head itself.
     const cases = [_]HeadCase{
         .{ .name = "placed", .queued = &.{}, .first_kept = 0, .page = ";first" ++ answer ++ summary ++ ";and now?" },
         .{ .name = "nothing", .queued = &.{}, .first_kept = 2, .page = ";first" ++ summary ++ ";and now?" },
@@ -1104,14 +1005,12 @@ fn headsCoverTheMessagesTheirSummaryReplaced(case: *store_testing.Case) !void {
         const id = import.import_id;
         var key: [history_import.Step.max_key_bytes]u8 = undefined;
 
-        // One answered turn, so the Session holds a Message a floor never drops and an answer one does.
         var first = try importedMessage(&tmp, "import-cover-" ++ item.name ++ "-0", stepAt(id, 0).key(&key), s, "first");
         defer first.removeTemporaryContent(std.testing.io) catch unreachable;
         try std.testing.expect((try storage.appendImportedMessage(&first, null, stepAt(id, 0), .{})) == .accepted);
         const answered = (try storage.openImportedOperation(s, stepAt(id, 1), tools, .{})).opened;
         try settleSummary(&storage, &tmp, answered, "import-cover-" ++ item.name ++ "-answer", "we got going", importedItem(s, id, 1, 0));
 
-        // Then the Messages the source never answered, which stay queued until an item takes them.
         inline for (item.queued, 0..) |text, index| {
             var unanswered = try importedMessage(&tmp, "import-cover-" ++ item.name ++ "-q" ++ std.fmt.comptimePrint("{d}", .{index}), stepAt(id, 2 + index).key(&key), s, text);
             defer unanswered.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -1122,8 +1021,6 @@ fn headsCoverTheMessagesTheirSummaryReplaced(case: *store_testing.Case) !void {
         const head = (try storage.openImportedHead(s, stepAt(id, head_ordinal), empty, item.first_kept, .{})).opened;
         try settleSummary(&storage, &tmp, head, "import-cover-" ++ item.name ++ "-summary", "earlier: we got going", importedItem(s, id, head_ordinal, 0));
 
-        // Every Message the summary replaced is in the chat, in the head's own Turn and at or
-        // below its floor; every Message the head keeps is still queued for the item after it.
         const floor = try store_testing.queryU64(&storage, "SELECT coalesce(history_floor,0) FROM model_call WHERE operation_id=?1", .{head.operation_id});
         if (item.first_kept != 0) try std.testing.expectEqual(floor, try store_testing.queryU64(
             &storage,
@@ -1137,8 +1034,6 @@ fn headsCoverTheMessagesTheirSummaryReplaced(case: *store_testing.Case) !void {
         ));
         try std.testing.expectEqual(@as(u64, item.queued.len) - covered, try queuedInput(&storage, s));
 
-        // So the request after the import reads the summary, the Messages above the floor and the
-        // first Message a floor never drops, and never a Message the source summarised away.
         try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(id, head_ordinal + 1, .{}));
         try store_testing.submitTestMessage(&storage, &tmp, "import-cover-" ++ item.name ++ "-live", "import-cover-" ++ item.name ++ "-live", s, "and now?");
         const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

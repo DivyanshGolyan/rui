@@ -189,7 +189,6 @@ class ClosingReferenceTest(unittest.TestCase):
                 self.assertIsNone(refusal(["docs/guide.md"], line + "\n"))
 
     def test_closing_words_in_fences_and_comments_follow_visible_lines(self):
-        # GitHub's own handling of hidden text may differ; visible_lines decides what this check sees.
         hidden = (
             "```text\nFailure before the fix: #2723's linux job\n```\n",
             "<!-- Closes #5 -->\n",
@@ -368,7 +367,6 @@ class PrShapeMainTest(unittest.TestCase):
         cases = (
             ("github-actions[bot]", f"{marker(1, head)}\n{image}", 0),
             ("github-actions[bot]", f"{marker(1, 'b' * 40)}\n{image}", 1),
-            # An earlier head stands when the PR head only adds commits that touch no UI path.
             ("github-actions[bot]", f"{marker(1, 'c' * 40)}\n{image}", 0),
             ("other-user", f"{marker(1, head)}\n{image}", 1),
             ("github-actions[bot]", f"{marker(1, head)}\nNo images", 1),
@@ -396,7 +394,6 @@ class PrShapeMainTest(unittest.TestCase):
         cases = (
             ("ahead", tests_only, True),
             ("ahead", [*tests_only, {"filename": "src/Overview.zig"}], False),
-            # Any source file needs a new capture, UI or not: admission's sparse checkout cannot tell them apart.
             ("ahead", [{"filename": "src/cli.zig"}], False),
             ("ahead", [{"filename": "tests/ci/moved.py", "previous_filename": "src/Overview.zig"}], False),
             ("ahead", [{"filename": ".claude/skills/verify-rui/scripts/frames.json"}], False),

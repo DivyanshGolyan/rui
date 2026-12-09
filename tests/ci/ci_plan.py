@@ -9,7 +9,6 @@ from qualification import pack_promotion_callers, pair_promotion_clients, pair_p
 _UNSET = object()
 from select_tests import ISOLATED_EXECUTION_TARGETS, PROMOTION_CORE_TARGETS, PROMOTION_EXTRA_TARGETS, live_mysql_suites, normalize
 
-# The unit producer installs only the native and Store partitions.
 MAIN_UNIT_CACHE_TARGETS = frozenset({"test", "test-native", "test-store"})
 
 

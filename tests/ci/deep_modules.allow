@@ -142,7 +142,6 @@ shell-decision client.writeMessageRequest 40
 shell-decision codex_credentials.Owner.publishBytesObserved 13
 shell-decision command_wait.Waiter.observe 13
 shell-decision command_wait.Waiter.step 16
-shell-decision command_wait.wait 27
 shell-decision connection_check.probe 16
 shell-decision connection_check_worker.launch 21
 shell-decision draft_image_store.Store.open 11
@@ -200,8 +199,8 @@ shell-decision providers.Headers.initDevice 13
 shell-decision read_transcript.outline 17
 shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 27
-shell-decision server.Intake.serviceWorkers 21
-shell-decision server.serve 99
+shell-decision server.Intake.serviceWorkers 20
+shell-decision server.serve 78
 shell-decision server_execution.NativeTurn.admitModel 16
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
@@ -244,12 +243,12 @@ shell-decision store/Store.Entry.release 12
 shell-decision store/Store.Store.admitModelAttemptHeld 18
 shell-decision store/Store.Store.dispatchWorkHeld 12
 shell-decision store/Store.commitWithSurvey 29
-shell-decision store/access.Access.commit 27
+shell-decision store/access.Access.commit 24
 shell-decision store/access.Access.passWith 19
 shell-decision store/access.Access.queueStatement 12
 shell-decision store/domain/action.SettleAttempt.step 21
 shell-decision store/domain/command.Configure.decide 17
-shell-decision store/domain/command.SubmitMessage.decide 28
+shell-decision store/domain/command.SubmitMessage.decide 20
 shell-decision store/domain/command.SubmitMessage.step 18
 shell-decision store/domain/command.observeCommand 27
 shell-decision store/domain/configuration.applyContent 24
@@ -259,13 +258,13 @@ shell-decision store/domain/configuration.validateModel 25
 shell-decision store/domain/configuration.validateStep 26
 shell-decision store/domain/content.importRangeSlot 12
 shell-decision store/domain/history_floor.Preparation.step 15
-shell-decision store/domain/model_admission.AdmitModel.step 37
+shell-decision store/domain/model_admission.AdmitModel.step 33
 shell-decision store/domain/model_admission.AdmitRetry.step 12
 shell-decision store/domain/model_admission.PartsPressure.Read.step 13
 shell-decision store/domain/model_settlement.Batch.queueReads 12
 shell-decision store/domain/model_settlement.SettleFailure.settle 18
 shell-decision store/domain/model_settlement.SettleFailure.step 14
-shell-decision store/domain/model_settlement.SettleSuccess.step 67
+shell-decision store/domain/model_settlement.SettleSuccess.step 58
 shell-decision store/domain/model_settlement.Settlement.importBag 12
 shell-decision store/domain/model_settlement.Settlement.recordItem 14
 shell-decision store/domain/reads.activityPage 14
@@ -292,4 +291,4 @@ shell-decision tool_result.Result.files 16
 shell-decision tool_result.Result.finish 21
 shell-decision upgrade.install 11
 shell-decision upgrade_process.capture 18
-shell-decision wire_request.Ingress.feed 25
+shell-decision wire_request.Ingress.feed 13
