@@ -274,8 +274,8 @@
     "unfenced_keys": 5
   },
   "tests/integration/human_cli_integration.py": {
-    "screen_wait": 86,
-    "unfenced_keys": 47
+    "screen_wait": 84,
+    "unfenced_keys": 44
   },
   "tests/integration/login_signal_integration.py": {
     "unfenced_keys": 1
@@ -309,9 +309,6 @@
   },
   "tests/integration/os_semantics.py": {
     "test_double": 1
-  },
-  "tests/integration/peer_integration.py": {
-    "screen_wait": 22
   },
   "tests/integration/preferences_bridge_cases.py": {
     "screen_wait": 1,

@@ -875,3 +875,13 @@ test "the draft's image tiles take keys only on the plain draft and the permissi
         try std.testing.expectEqualDeep(want, with_tiles);
     };
 }
+
+test "a held Host starts on its key only from an empty draft, and a typed draft takes the key as text" {
+    for ([_]bool{ true, false }) |draft_empty| {
+        var focus: @import("app_input.zig").State = .{ .field = .input };
+        var footer_state: session_chrome.Footer = .{};
+        const facts: Facts = .{ .draft_empty = draft_empty, .caret_at_start = draft_empty, .host_startable = true, .send = .{ .host_held = true } };
+        const take = step(.{ .footer = &footer_state, .focus = &focus }, facts, .{ .key = .host_start });
+        try std.testing.expectEqual(if (draft_empty) Take.start_host else Take{ .edit = .{ .send = false } }, take);
+    }
+}
