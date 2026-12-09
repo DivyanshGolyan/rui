@@ -14,6 +14,7 @@ pub const State = enum { ready, refresh_pending, signed_out };
 pub const Record = struct {
     generation: u64,
     state: State = .ready,
+    /// The resource the tokens are for (RFC 8707), as its metadata named it.
     resource: Bounded(max_url_bytes) = .{},
     issuer: Bounded(max_url_bytes) = .{},
     client_id: Bounded(max_client_bytes) = .{},
@@ -35,6 +36,8 @@ pub const Record = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
     }
 
+    /// How to revoke this sign-in's token (RFC 7009), or null when it holds none
+    /// or its server offers no revocation.
     pub fn revocation(self: *const Record) ?Revocation {
         if (self.state == .signed_out or self.revocation_endpoint.len == 0) return null;
         const token = if (self.refresh_token.len != 0) self.refresh_token.slice() else self.access_token.slice();
@@ -164,6 +167,9 @@ fn fits(tokens: grant.Tokens) Error!void {
     }
 }
 
+/// Puts tokens `fits` accepted into `record`. A refresh that returns no refresh
+/// token keeps the old one (RFC 6749 §6); one that returns no scope keeps the
+/// scope asked for.
 fn take(record: *Record, tokens: grant.Tokens, now_seconds: i64) void {
     record.access_token.set(tokens.access_token) catch unreachable;
     if (tokens.refresh_token) |token| record.refresh_token.set(token) catch unreachable;

@@ -1,3 +1,7 @@
+//! Finds where to sign in to an OAuth-protected resource: its Protected Resource
+//! Metadata (RFC 9728), then its authorization server's metadata (RFC 8414 or
+//! OpenID Connect Discovery), in the order the MCP 2026-07-28 authorization spec sets.
+//! Pure: callers fetch each address in turn and hand the bodies back.
 const std = @import("std");
 const url_value = @import("url");
 
@@ -53,6 +57,7 @@ fn parse(text: []const u8) error{InvalidUrl}!url_value.Url {
 }
 
 pub const Resource = struct {
+    /// The resource identifier to send as `resource` (RFC 8707).
     resource: []const u8,
     issuer: []const u8,
     scopes_supported: ?[]const []const u8,
@@ -60,6 +65,10 @@ pub const Resource = struct {
 
 pub const MetadataError = error{ InvalidMetadata, ResourceMismatch, Unreachable, OutOfMemory };
 
+/// Reads Protected Resource Metadata for `configured`, the server URL in settings.
+/// Its `resource` must name that server (RFC 9728 §3.3); scheme and host case
+/// and a trailing slash are not differences. Every address in it must be one
+/// Rui may fetch from that server (see `reachable`). Values borrow `arena`.
 pub fn readResource(arena: std.mem.Allocator, configured: []const u8, json: []const u8) MetadataError!Resource {
     const Wire = struct {
         resource: []const u8,
@@ -101,11 +110,16 @@ pub const Server = struct {
     registration_endpoint: ?[]const u8,
     revocation_endpoint: ?[]const u8,
     client_id_metadata: bool,
+    /// Promises `iss` on every authorization response (RFC 9207 §2.3).
     iss_in_response: bool,
+    /// How a client with a secret authenticates; absent means `client_secret_basic` (RFC 8414 §2).
     auth_methods: []const []const u8,
     offline_access: bool,
 };
 
+/// Reads authorization server metadata fetched for `issuer`. Its `issuer` must be
+/// identical (RFC 8414 §3.3), it must offer S256 PKCE (MCP refuses a server
+/// that lists none), and its endpoints must be reachable from `configured`.
 pub fn readServer(arena: std.mem.Allocator, configured: []const u8, issuer: []const u8, json: []const u8) MetadataError!Server {
     const Wire = struct {
         issuer: []const u8,
@@ -186,6 +200,8 @@ fn privateLiteral(host: []const u8) bool {
     return false;
 }
 
+/// The scope to ask for at first sign-in: the challenge's, else every scope the
+/// resource lists, else none (MCP Scope Selection Strategy). Written into `writer`.
 pub fn firstScope(writer: *std.Io.Writer, challenged: ?[]const u8, supported: ?[]const []const u8) std.Io.Writer.Error!void {
     if (challenged) |scope| return writer.writeAll(scope);
     for (supported orelse return, 0..) |scope, index| {

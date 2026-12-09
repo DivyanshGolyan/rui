@@ -1,3 +1,15 @@
+//! Sole owner of a Host's endpoint: the interface directory D and the
+//! `rui.sock` inside it. A Host serves from `D/rui.sock` while it holds an
+//! exclusive flock on D itself, as the inode D's path names, from before it
+//! touches the socket until after it unlinks it. D is the lock, so an endpoint
+//! holds no regular file for an OS temp cleaner to age (#2128): macOS
+//! clean-tmps and tmp_cleaner delete only regular files and empty old
+//! directories, and systemd-tmpfiles spares live sockets and, from v242,
+//! locked directories. A Host of the previous release still locks
+//! `D/rui.lock`; the one-release check in `lockVerified` keeps its socket
+//! safe, and `legacy_lock_name` goes with that check.
+//! So only the holder of D's lock unlinks a Host socket, and whoever can hold
+//! it (a starting Host, the upgrade census) may remove a dead endpoint.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("posix");
