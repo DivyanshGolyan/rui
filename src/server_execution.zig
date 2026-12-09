@@ -943,6 +943,11 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     const workspace = mapped_workspace.value;
     workspace.model_admission.init();
     defer workspace.model_admission.deinit();
+    withAuthWorkers(&run, workspace);
+}
+
+/// The sign-in worker, when a provider or MCP server signs in, lives as long as the execution loop.
+fn withAuthWorkers(run: *Run, workspace: *Workspace) void {
     const mcp_sign_ins = run.settings.mcp_servers.scratch != null;
     const provider_sign_ins = run.settings.providers.anySignIn();
     const auth_worker: ?*AuthWorker = if (provider_sign_ins or mcp_sign_ins) worker: {
@@ -963,6 +968,11 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.sign_in_worker = null;
         auth_worker.?.stop(thread);
     };
+    withCallRegions(run, workspace);
+}
+
+/// Call regions, turn tables, history memos and listing URLs, set before the transport starts.
+fn withCallRegions(run: *Run, workspace: *Workspace) void {
     const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
     run.calls = CallRegions.reserve(run.custody.records.len, served_names.len) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
@@ -975,7 +985,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.bash_places = &.{};
         run.calls.release();
     }
-    const call_capacity = run.calls.slots.items.len;
     run.bash_ready = bash.ReadySet.open() catch null;
     defer if (run.bash_ready) |set| {
         set.close();
@@ -996,17 +1005,26 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer for (listing_urls.values, listing_slot.ListingSlot.all) |url, kind| {
         if (kind != .catalog) if (url) |owned| run.shared.allocator.free(owned);
     };
+    resolveListingUrls(run, &listing_urls);
+    const catalog_url = run.settings.catalog_url orelse "https://models.dev/api.json";
+    listing_urls.set(.catalog, catalog_url);
+    for (listing_urls.values, &workspace.listings.values) |url, *work| work.url = url;
+    withReactor(run, workspace, budget, listing_urls);
+}
+
+/// The URL each listing reads, or none when its provider has no discovery or usage endpoint.
+fn resolveListingUrls(run: *Run, urls: *listing_slot.ListingArray(?[]const u8)) void {
     for (listing_slot.ListingSlot.all) |kind| {
         if (usageRead(run.settings.providers, kind)) |found| {
             var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
             const url = usage_fetch.url(&url_buffer, found.served.endpoint).?;
-            listing_urls.set(kind, run.shared.allocator.dupe(u8, url) catch continue);
+            urls.set(kind, run.shared.allocator.dupe(u8, url) catch continue);
             continue;
         }
         const found = run.settings.providers.listed(kind) orelse continue;
         const served = found.served;
         const name = found.name;
-        listing_urls.set(kind, served.modelDiscovery().?.url(run.shared.allocator) catch |err| {
+        urls.set(kind, served.modelDiscovery().?.url(run.shared.allocator) catch |err| {
             if (run.shared.model_lists.request(name)) |_| {
                 if (run.shared.model_lists.startRefresh(name)) |generation|
                     run.shared.model_lists.publishGeneration(name, generation, err);
@@ -1014,9 +1032,9 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
             continue;
         });
     }
-    const catalog_url = run.settings.catalog_url orelse "https://models.dev/api.json";
-    listing_urls.set(.catalog, catalog_url);
-    for (listing_urls.values, &workspace.listings.values) |url, *work| work.url = url;
+}
+
+fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_urls: listing_slot.ListingArray(?[]const u8)) void {
     const reactor_mapping = pages.Mapped(provider.Reactor).map() catch |err| {
         run.shared.lifecycle.fenceDispatch("transport reactor allocation", err);
         return;
@@ -1025,7 +1043,33 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     const reactor_storage = reactor_mapping.value;
     run.credentials = .{ .allocator = run.shared.allocator, .io = run.shared.io };
     defer run.credentials.deinit();
-    const reactor: ?*provider.Reactor = reactor: {
+    const reactor = initReactor(run, reactor_storage, budget, listing_urls) catch return;
+    defer if (reactor) |active| active.deinit();
+    _ = run.shared.model_lists.request(null);
+    const initial_catalog = run.shared.model_lists.takeWork() orelse false;
+    startListings(run, reactor, &workspace.listings, initial_catalog);
+    defer if (reactor) |active| {
+        for (listing_slot.ListingSlot.all) |kind| {
+            const work = workspace.listings.getPtr(kind);
+            if (work.generation != null) listingFailed(run, kind, work.generation, error.ListingCancelled);
+            endListing(run, active, kind, work);
+        }
+    };
+    run.shared.lifecycle.connectDispatchWake(run.shared.store);
+    defer run.shared.store.commitWake().store(null, .release);
+    const deferral = run.shared.store.queue().deferOnThisThread();
+    defer deferral.end();
+    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.childExitWake();
+    child_exit_wake.attach(&child_wake);
+    defer child_exit_wake.detach(&child_wake);
+    withTransport(run, workspace, reactor, budget, &child_wake);
+}
+
+/// The transport reactor, or null when there is nothing to call or list; error.Fenced after fencing dispatch.
+fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBudget, listing_urls: listing_slot.ListingArray(?[]const u8)) error{Fenced}!?*provider.Reactor {
+    const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
+    const call_capacity = run.calls.slots.items.len;
+    return reactor: {
         const any_listing = for (listing_urls.values) |url| {
             if (url != null) break true;
         } else false;
@@ -1042,38 +1086,23 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
             .observation = .{ .turn_state = run.turn_states.sink() },
             .scratch_path = run.shared.lease.paths.scratch.slice(),
             .budget = budget,
-            .credentials = &run.credentials,
+            .credentials = run.credentials,
             .listing_urls = listing_urls,
             .wake = run.shared.lifecycle.childExitWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
-                listingFailed(&run, .catalog, null, err);
+                listingFailed(run, .catalog, null, err);
                 break :reactor null;
             }
             run.shared.lifecycle.fenceDispatch("transport reactor initialization", err);
-            return;
+            return error.Fenced;
         };
-        if (reactor_storage.catalog_endpoint_error) |err| listingFailed(&run, .catalog, null, err);
+        if (reactor_storage.catalog_endpoint_error) |err| listingFailed(run, .catalog, null, err);
         break :reactor reactor_storage;
     };
-    defer if (reactor) |active| active.deinit();
-    _ = run.shared.model_lists.request(null);
-    const initial_catalog = run.shared.model_lists.takeWork() orelse false;
-    startListings(&run, reactor, &workspace.listings, initial_catalog);
-    defer if (reactor) |active| {
-        for (listing_slot.ListingSlot.all) |kind| {
-            const work = workspace.listings.getPtr(kind);
-            if (work.generation != null) listingFailed(&run, kind, work.generation, error.ListingCancelled);
-            endListing(&run, active, kind, work);
-        }
-    };
-    run.shared.lifecycle.connectDispatchWake(run.shared.store);
-    defer run.shared.store.commitWake().store(null, .release);
-    const deferral = run.shared.store.queue().deferOnThisThread();
-    defer deferral.end();
-    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.childExitWake();
-    child_exit_wake.attach(&child_wake);
-    defer child_exit_wake.detach(&child_wake);
+}
+
+fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, budget: ScratchBudget, child_wake: *const child_exit_wake.Wake) void {
     const transport: ?std.Thread = if (reactor) |active|
         signal_stack.spawn(.{}, provider.Reactor.serve, .{active}) catch |err| {
             run.shared.lifecycle.fenceDispatch("transport thread start", err);
@@ -1087,7 +1116,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     };
     if (reactor != null) run.scratch_budget = budget;
     defer run.scratch_budget = null;
-    const group_scan = startBashGroupScan(&run, child_wake.event);
+    const group_scan = startBashGroupScan(run, child_wake.event);
     defer if (group_scan) |thread| {
         run.bash_groups.?.stop(thread);
         run.shared.allocator.destroy(run.bash_groups.?);
@@ -1098,14 +1127,19 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     github_pr_watches.useFixtureOrigin(run.shared.probes.githubFixtureOrigin());
     const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
     workspace.image_calls = .{};
-    defer workspace.image_calls.shutdown(toolResults(&run));
-    defer shutdownExecution(&run, workspace);
-    defer mcp_calls.shutdown(toolResults(&run));
-    defer github_pr_watches.shutdown(toolResults(&run));
+    defer workspace.image_calls.shutdown(toolResults(run));
+    defer shutdownExecution(run, workspace);
+    defer mcp_calls.shutdown(toolResults(run));
+    defer github_pr_watches.shutdown(toolResults(run));
     var timers: server_timer.Calls = .{};
     defer timers.shutdown(run.shared.allocator);
 
-    workspace.turn_state = .{ .capacity_was_full = call_capacity == 0 };
+    serveTurns(run, workspace, reactor, &mcp_calls, &github_pr_watches, &timers, attempts);
+}
+
+/// Runs execution turns until the Host ends execution, dispatch fences, or a turn terminates.
+fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, github_pr_watches: *server_github_pr_watch.Calls, timers: *server_timer.Calls, attempts: action_attempt.Parts) void {
+    workspace.turn_state = .{ .capacity_was_full = run.calls.slots.items.len == 0 };
     var measurement: LifecycleMeasurement = .{};
     var heap_release: HeapRelease = .{};
     var drain: host_drain.Watch = .{};
@@ -1113,48 +1147,40 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     var corpus_through: ?u64 = null;
     while (!run.shared.lifecycle.executionEnding()) {
         var native = NativeTurn{
-            .run = &run,
+            .run = run,
             .reactor = reactor,
             .workspace = workspace,
             .measurement = &measurement,
-            .mcp = &mcp_calls,
-            .watches = &github_pr_watches,
-            .timers = &timers,
+            .mcp = mcp_calls,
+            .watches = github_pr_watches,
+            .timers = timers,
             .images = &workspace.image_calls,
             .attempts = attempts,
             .fenced = false,
         };
         run.shared.lifecycle.resetDispatchWake();
         const outcome = execution_turn.run(&workspace.turn_state, &native);
-        const drain_wait_ms = if (watchDrain(&run, &drain, workspace, &native, outcome)) |wait| wait else break;
+        const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
             catchUpCorpus(run.shared.store, &corpus_through);
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
-            .wait => |kind| {
-                run.shared.store.requestSyncForLines() catch |err| {
-                    run.shared.lifecycle.fenceDispatch("live line settlement", err);
-                    break;
-                };
-                if (corpus_pending) {
+            .wait => |kind| switch (waitForWork(run, reactor, mcp_calls, kind, drain_wait_ms, corpus_pending, &heap_release, &measurement)) {
+                .stop => break,
+                .again => {
                     heap_release.worked = true;
                     continue;
-                }
-                if (heap_release.due(&run.slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
-                const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
-                const kind_ms: u32 = switch (kind) {
-                    .transport => if (mcp_calls.any()) 25 else transportWaitMs(&run.slots),
-                    .bash => 25,
-                    .idle => 100,
-                };
-                awaitDispatchWake(&run, @intCast(@min(drain_wait_ms, kind_ms, relistWaitMs(&run))));
-                const wait_finished = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
-                measurement.wait_since_service_ns += @intCast(wait_started.durationTo(wait_finished).raw.nanoseconds);
+                },
+                .waited => {},
             },
             .terminate => break,
         }
         if (native.fenced) break;
     }
+    traceStop(run, &measurement);
+}
+
+fn traceStop(run: *Run, measurement: *LifecycleMeasurement) void {
     const stopped_at = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     if (measurement.last_service_at) |last| {
         run.shared.probes.traceServiceBoundary(
@@ -1168,6 +1194,28 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         );
     }
     run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
+}
+
+const WaitEnd = enum { waited, again, stop };
+
+/// Waits for the next dispatch wake after a turn that asked to wait; `again`, without waiting, when the search corpus owes another pass.
+fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus_pending: bool, heap_release: *HeapRelease, measurement: *LifecycleMeasurement) WaitEnd {
+    run.shared.store.requestSyncForLines() catch |err| {
+        run.shared.lifecycle.fenceDispatch("live line settlement", err);
+        return .stop;
+    };
+    if (corpus_pending) return .again;
+    if (heap_release.due(&run.slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
+    const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
+    const kind_ms: u32 = switch (kind) {
+        .transport => if (mcp_calls.any()) 25 else transportWaitMs(&run.slots),
+        .bash => 25,
+        .idle => 100,
+    };
+    awaitDispatchWake(run, @intCast(@min(drain_wait_ms, kind_ms, relistWaitMs(run))));
+    const wait_finished = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
+    measurement.wait_since_service_ns += @intCast(wait_started.durationTo(wait_finished).raw.nanoseconds);
+    return .waited;
 }
 
 fn catchUpCorpus(store: *store_module.Store, through: *?u64) bool {
