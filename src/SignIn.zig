@@ -778,6 +778,9 @@ fn pasteStatus(self: *const Self, a: std.mem.Allocator) std.mem.Allocator.Error!
 const Seen = core.Seen;
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const size = ctx.max.size();
+    self.layout.drawn = .{ .attempt = self.state.attemptNumber(), .page = std.meta.activeTag(self.state.current()) };
+    if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
     var seen: Seen = .{};
     {
         const locked = self.task.thread != null;
@@ -798,8 +801,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 /// Lays out the page from `seen`; `owner` is this screen's widget, passed in so layout names no handler.
 fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
-    self.layout.drawn = .{ .attempt = self.state.attemptNumber(), .page = std.meta.activeTag(self.state.current()) };
-    if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = owner, .buffer = &.{}, .children = &.{} };
     const look = self.palette();
     const fit = Dialog.bound(size);
     const room = fit.width;
