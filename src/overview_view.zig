@@ -384,6 +384,40 @@ pub const DefaultsWrite = struct {
     }
 };
 
+pub const Scene = struct {
+    ground: bool,
+    chat_in_front: bool,
+    keys_here: bool,
+    settings_selected: bool,
+    search_lit: bool,
+
+    pub const Facts = struct {
+        whole: bool,
+        first_run_sign_in: bool,
+        hides_overview: bool,
+        chat_open: bool,
+        list_focused: bool,
+        on_settings_row: bool,
+        settings_chosen: bool,
+        search_shown: bool,
+    };
+
+    pub fn of(facts: Facts) Scene {
+        const chat_in_front = chatInFront(facts.chat_open, facts.list_focused);
+        return .{
+            .ground = facts.first_run_sign_in or (facts.whole and facts.hides_overview),
+            .chat_in_front = chat_in_front,
+            .keys_here = !chat_in_front or facts.on_settings_row,
+            .settings_selected = facts.on_settings_row or (facts.list_focused and facts.settings_chosen),
+            .search_lit = facts.search_shown and !chat_in_front,
+        };
+    }
+
+    pub fn chatInFront(chat_open: bool, list_focused: bool) bool {
+        return chat_open and !list_focused;
+    }
+};
+
 pub const Event = union(enum) {
     input: InputDelivery,
     list_settled: struct { focused: bool, on_main: bool = true, searching: bool = false, pasting: bool = false, click_clock_ms: ?u64 = null },
@@ -5574,6 +5608,25 @@ test "a defaults save moves the start once its file is saved, reports writing on
         .{ .outcome = error.UnsupportedPreferenceProvider, .left = true, .want = .{ .saved = false, .written = false, .departure = error.UnsupportedPreferenceProvider } },
     };
     for (cases) |case| try std.testing.expectEqual(case.want, DefaultsWrite.of(case.outcome, case.left));
+}
+
+test "an overview scene draws bare ground for a first-run sign-in or a hidden whole overview, and lights the list, settings row and search only when no chat covers them" {
+    const list: Scene.Facts = .{ .whole = true, .first_run_sign_in = false, .hides_overview = false, .chat_open = false, .list_focused = false, .on_settings_row = false, .settings_chosen = false, .search_shown = false };
+    const Case = struct { facts: Scene.Facts, want: Scene };
+    const cases = [_]Case{
+        .{ .facts = list, .want = .{ .ground = false, .chat_in_front = false, .keys_here = true, .settings_selected = false, .search_lit = false } },
+        .{ .facts = .{ .whole = true, .first_run_sign_in = true, .hides_overview = false, .chat_open = false, .list_focused = false, .on_settings_row = false, .settings_chosen = false, .search_shown = false }, .want = .{ .ground = true, .chat_in_front = false, .keys_here = true, .settings_selected = false, .search_lit = false } },
+        .{ .facts = .{ .whole = false, .first_run_sign_in = true, .hides_overview = false, .chat_open = true, .list_focused = false, .on_settings_row = false, .settings_chosen = false, .search_shown = false }, .want = .{ .ground = true, .chat_in_front = true, .keys_here = false, .settings_selected = false, .search_lit = false } },
+        .{ .facts = .{ .whole = true, .first_run_sign_in = false, .hides_overview = true, .chat_open = false, .list_focused = false, .on_settings_row = false, .settings_chosen = false, .search_shown = false }, .want = .{ .ground = true, .chat_in_front = false, .keys_here = true, .settings_selected = false, .search_lit = false } },
+        .{ .facts = .{ .whole = false, .first_run_sign_in = false, .hides_overview = true, .chat_open = false, .list_focused = false, .on_settings_row = false, .settings_chosen = false, .search_shown = false }, .want = .{ .ground = false, .chat_in_front = false, .keys_here = true, .settings_selected = false, .search_lit = false } },
+        .{ .facts = .{ .whole = true, .first_run_sign_in = false, .hides_overview = false, .chat_open = true, .list_focused = false, .on_settings_row = false, .settings_chosen = true, .search_shown = true }, .want = .{ .ground = false, .chat_in_front = true, .keys_here = false, .settings_selected = false, .search_lit = false } },
+        .{ .facts = .{ .whole = true, .first_run_sign_in = false, .hides_overview = false, .chat_open = true, .list_focused = true, .on_settings_row = false, .settings_chosen = false, .search_shown = true }, .want = .{ .ground = false, .chat_in_front = false, .keys_here = true, .settings_selected = false, .search_lit = true } },
+        .{ .facts = .{ .whole = true, .first_run_sign_in = false, .hides_overview = false, .chat_open = true, .list_focused = true, .on_settings_row = false, .settings_chosen = true, .search_shown = false }, .want = .{ .ground = false, .chat_in_front = false, .keys_here = true, .settings_selected = true, .search_lit = false } },
+        .{ .facts = .{ .whole = true, .first_run_sign_in = false, .hides_overview = false, .chat_open = true, .list_focused = false, .on_settings_row = true, .settings_chosen = false, .search_shown = true }, .want = .{ .ground = false, .chat_in_front = true, .keys_here = true, .settings_selected = true, .search_lit = false } },
+        .{ .facts = .{ .whole = false, .first_run_sign_in = false, .hides_overview = false, .chat_open = false, .list_focused = false, .on_settings_row = false, .settings_chosen = true, .search_shown = true }, .want = .{ .ground = false, .chat_in_front = false, .keys_here = true, .settings_selected = false, .search_lit = true } },
+        .{ .facts = .{ .whole = false, .first_run_sign_in = false, .hides_overview = false, .chat_open = false, .list_focused = true, .on_settings_row = false, .settings_chosen = true, .search_shown = false }, .want = .{ .ground = false, .chat_in_front = false, .keys_here = true, .settings_selected = true, .search_lit = false } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.want, Scene.of(case.facts));
 }
 
 test "the pointer leaves the list once the list is hidden or the main view is covered" {

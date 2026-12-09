@@ -93,7 +93,6 @@ shell-decision ModelLists.publishGeneration 12
 shell-decision Overview.appEvent 77
 shell-decision Overview.appNext 18
 shell-decision Overview.deliver 34
-shell-decision Overview.drawPart 20
 shell-decision Overview.printFailure 11
 shell-decision Overview.restoreRelaunch 11
 shell-decision Overview.run 73
@@ -108,7 +107,7 @@ shell-decision SessionFrontend.updateReaderPresentation 42
 shell-decision SessionFrontend.writeDeparture 16
 shell-decision SignIn.activateDrawn 27
 shell-decision SignIn.event 16
-shell-decision SignIn.settle 22
+shell-decision SignIn.settle 13
 shell-decision SignIn.work 17
 shell-decision TestObservation.init 13
 shell-decision bash.Execution.serviceWithTime 70
@@ -161,10 +160,10 @@ shell-decision host_start.ConnectionTransaction.apply 21
 shell-decision host_start.ConnectionTransaction.guidedKey 15
 shell-decision host_start.evaluateDraftConnection 15
 shell-decision host_start.prepareDraftConnection 13
-shell-decision host_start.publishConnectionChange 22
+shell-decision host_start.publishConnectionChange 12
 shell-decision host_start.resolveConnection 14
 shell-decision host_start.resolveProviders 11
-shell-decision host_start.savedEditExpecting 18
+shell-decision host_start.savedEditExpecting 11
 shell-decision host_start.spawn 40
 shell-decision http/Engine.drive 22
 shell-decision http/Engine.streamsDeliver 12
