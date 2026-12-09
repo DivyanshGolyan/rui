@@ -310,9 +310,11 @@ pub const Ready = struct {
 
     fn scope(ready: *Ready, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
         const since = ready.through orelse return null;
-        if (!changes.covers(since)) return null;
+        var newer = switch (changes.walk(since)) {
+            .forgotten => return null,
+            .entries => |entries| entries,
+        };
         var sessions: Collector = .{ .room = &ready.reading.sessions };
-        var newer = changes.newer(since);
         while (newer.next()) |visit| if (!sessions.add(&visit.session)) return null;
         if (touched) |commit| {
             if (commit.everything) return null;

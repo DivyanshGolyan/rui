@@ -270,7 +270,7 @@ shell-decision store/domain/model_settlement.SettleSuccess.step 58
 shell-decision store/domain/model_settlement.Settlement.importBag 12
 shell-decision store/domain/model_settlement.Settlement.recordItem 14
 shell-decision store/domain/reads.activityPage 14
-shell-decision store/domain/session_list_read.readSessionList 24
+shell-decision store/domain/session_list_read.readSessionList 14
 shell-decision store/domain/skills.read 13
 shell-decision store/engine/Mysql.control 19
 shell-decision store/engine/Mysql.startPass 29
