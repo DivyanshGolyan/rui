@@ -1,0 +1,106 @@
+[
+  {
+    "name": "deleted-tool-result",
+    "size": "140x40",
+    "files": {
+      "png": "deleted-tool-result@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3000f613cb37c486797fb6650a589ceaf7f26e4a",
+    "note": "A tool result whose content row a database team deleted from the Store keeps its row; a click opens it to a content unavailable line where the output would be",
+    "cells_sha256": "a07a3410f6eb8e532e2242d685aa90f99ca7994ae290b6054f407a705e009c62"
+  },
+  {
+    "name": "deleted-tool-result",
+    "size": "46x30",
+    "files": {
+      "png": "deleted-tool-result@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3000f613cb37c486797fb6650a589ceaf7f26e4a",
+    "note": "A tool result whose content row a database team deleted from the Store keeps its row; a click opens it to a content unavailable line where the output would be",
+    "cells_sha256": "971edbfb5d92b7354601718c70bd61ba3ab560111c23e73cabd0e65e41505b8a"
+  },
+  {
+    "name": "tool-open",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3000f613cb37c486797fb6650a589ceaf7f26e4a",
+    "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "9b7ec2329409b666bb9f2fd54639ad32483d157f7ad4b5b7cd885d8ad54f4300"
+  },
+  {
+    "name": "tool-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3000f613cb37c486797fb6650a589ceaf7f26e4a",
+    "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "936d26c5239537d2e77fc60f00a826ca07779376d168ee8777a4947070ac91b9"
+  },
+  {
+    "name": "message-open-in-place",
+    "size": "140x40",
+    "files": {
+      "png": "message-open-in-place@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3000f613cb37c486797fb6650a589ceaf7f26e4a",
+    "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
+    "cells_sha256": "8b2c5803f747282f20ebb890fe610f53fbe0d54cad8bb130e61daa503ced2974"
+  },
+  {
+    "name": "tool-output-pieces",
+    "size": "140x40",
+    "files": {
+      "png": "tool-output-pieces@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3000f613cb37c486797fb6650a589ceaf7f26e4a",
+    "note": "A 3,000-line output opens whole and reads in pieces as you scroll; deep inside it the tool's heading and the Output label stay pinned on top",
+    "cells_sha256": "8d63509639a03103a22f7f6a33d031f27fce7c3ee07751db2170e8d27a117b44"
+  },
+  {
+    "name": "keys",
+    "size": "140x40",
+    "files": {
+      "png": "keys@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3000f613cb37c486797fb6650a589ceaf7f26e4a",
+    "note": "Shared key reference, aligned pairs at 140 and one column at 46",
+    "cells_sha256": "7b5d44fa26a6b11b0aa27286d676c5e120619ffb36be9d158a387906f7f733bf"
+  },
+  {
+    "name": "keys",
+    "size": "46x30",
+    "files": {
+      "png": "keys@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3000f613cb37c486797fb6650a589ceaf7f26e4a",
+    "note": "Shared key reference, aligned pairs at 140 and one column at 46",
+    "cells_sha256": "cf1240e947a7bff0a755ec0c89a7463bb639878e1ac1e88affa56bb40b084dc7"
+  }
+]
