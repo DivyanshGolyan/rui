@@ -1074,7 +1074,6 @@ pub const Window = struct {
         return self.groupOpen(self.entries[group.first].key);
     }
 
-    /// The head of the closed group that hides row `key`, when one does.
     pub fn closedGroupAround(self: *const Window, key: Key) ?Key {
         const index = self.indexOf(key) orelse return null;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return null;
@@ -1165,7 +1164,7 @@ pub const Window = struct {
         };
     }
 
-    pub const Act = union(enum) { group: Key, tool: Key, message: View.Collapsed };
+    pub const Act = union(enum) { group: Key, tool: Key, message: View.Collapsed, session: [6]u8 };
 
     pub fn itemAct(self: *const Window, key: Key) ?struct { act: Act, open: bool } {
         const index = self.indexOf(key) orelse return null;
@@ -1181,8 +1180,9 @@ pub const Window = struct {
         for (self.targets[0..self.target_count]) |target| {
             if (target.point.key.order(key) == .eq) found = target.target;
         }
-        const target = found orelse return null;
-        return .{ .act = .{ .message = target }, .open = target.row and self.tools.isOpen(key) };
+        if (found) |target| return .{ .act = .{ .message = target }, .open = self.tools.isOpen(key) };
+        for (entry.offset..entry.offset + entry.length) |offset| if (self.document.sessionAt(offset)) |peer| if (peer.len == 6) return .{ .act = .{ .session = peer[0..6].* }, .open = false };
+        return null;
     }
 
     pub fn indexOf(self: *const Window, key: Key) ?usize {
@@ -1427,7 +1427,7 @@ test "feed_window showing a tool row keeps the marks of its new text, which open
     try prepared.append("tool\n" ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ "\n");
     try prepared.prepare();
     const offset = "tool\n".len;
-    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = .output };
+    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
     _ = try window.showTool(.{ .position = 10 }, true, .{ .output = true }, Text.fromDocument(&prepared), .{}, &.{.{ .offset = offset, .target = part }}, 1);
     try testing.expectEqualDeep(part, window.messageAt(.{ .key = .{ .position = 10 }, .offset = offset }).?);
     try testing.expectEqual(tool_fold.Parts{ .output = true }, Tools.partsIn(window.openTools().parts, .{ .position = 10 }));
@@ -2021,7 +2021,7 @@ test "feed_window target capacity admits whole entries atomically across trim re
     window.* = .{};
     var prepared: viewport.Sized(1024, true) = .{};
     var targets: [16]MessageTarget = undefined;
-    const reference: View.Collapsed = .{ .position = 1, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false };
+    const reference: View.Collapsed = .{ .position = 1, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } } };
     for (&targets, 0..) |*target, index| {
         target.* = .{ .offset = index * "┄\n".len, .target = reference };
         try prepared.append(View.Mark.summary ++ "┄" ++ View.Mark.reset ++ "\n");
@@ -2753,7 +2753,7 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     const output_at = std.mem.indexOf(u8, Text.fromDocument(&parted).bytes, "▸ Output").?;
     const part = struct {
         fn of(side: tool_fold.Side) View.Collapsed {
-            return .{ .position = 50, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = side };
+            return .{ .position = 50, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = side };
         }
     }.of;
     const Spot = Window.Spot;
@@ -2815,7 +2815,7 @@ test "feed_window pins an open tool's heading and part label over the top rows o
     try prepared.append(fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n" ++ out ++ "  one\n" ++ out ++ "  two\n" ++ out ++ "  three\n" ++ out ++ "  four\n" ++ out ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less\n");
     try prepared.prepare();
     const mark = std.mem.indexOf(u8, prepared.text(), "┄").?;
-    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = .output };
+    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
     _ = try window.showTool(key, true, .{ .output = true }, Text.fromDocument(&prepared), .{}, &.{.{ .offset = mark, .target = part }}, 1);
     const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
     _ = window.heights(layout);
@@ -2850,7 +2850,7 @@ test "feed_window pins a sent message opened in place by its first line, marked 
     try prepared.append(TerminalText.user_message_on ++ "first\nsecond\nthird\nfourth\n" ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less" ++ TerminalText.user_message_off ++ "\n");
     try prepared.prepare();
     const mark = std.mem.indexOf(u8, prepared.text(), "┄").?;
-    const target: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = true };
+    const target: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } } };
     try window.append(&.{.{ .key = key, .text = Text.fromDocument(&prepared), .messages = &.{.{ .offset = mark, .target = target }} }});
     try window.tools.setOpen(key, true);
     const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
