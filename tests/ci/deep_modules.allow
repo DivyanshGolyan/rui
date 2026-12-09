@@ -2,8 +2,6 @@
 #   zig build deep-modules -- --update-allow tests/ci/deep_modules.allow
 # An entry whose diagnostic is gone is stale and fails; a diagnostic not listed here fails.
 # A shell-decision entry ends with the decisions it allows: more fails, and fewer must be written down.
-# A shell-root entry is a composition root accepted for good: its count works the same, then comes the reason.
-# Regenerating keeps each root's reason; only a hand edit the owner approved turns a shell-decision into a root.
 # The policy ratchet tests/ci/deep_modules_allowance.py fails any growth past trusted main.
 module-cycle store/Store,store/access,store/domain,store/engine,store/transition,store/write_batch
 module-cycle store/domain/action,store/domain/action_control,store/domain/action_stop,store/domain/archive_membership,store/domain/command,store/domain/configuration,store/domain/historical,store/domain/model_admission,store/domain/model_settlement,store/domain/reads,store/domain/report,store/domain/skills,store/domain/sourced_input,store/domain/turn
