@@ -200,6 +200,8 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
         .{ .model = efforts, .effort = null, .saved = .low, .served = codex, .pending = false, .shown = .low },
         .{ .model = efforts, .effort = null, .saved = null, .served = codex, .pending = false, .shown = null },
         .{ .model = "@cf/aisingapore/gemma-sea-lion-v4-27b-it", .effort = null, .saved = .low, .served = codex, .pending = false, .shown = null },
+        // A listed model that takes efforts but not the saved one shows none: the next start will not use it.
+        .{ .model = "gpt-5.5", .effort = null, .saved = .max, .served = codex, .pending = false, .shown = null },
         .{ .model = efforts, .effort = .high, .saved = .low, .served = claude, .pending = false, .shown = null },
     };
     for (cases, 0..) |case, row| {
@@ -248,6 +250,7 @@ test "a new chat takes the effort last used on its own route in its Store, else 
     var remembered: Values = .{ .reasoning_effort = .low, .permission_mode = .ask };
     remembered.last_chat = .{ .store = try .from("/s"), .connection = work, .model = try .from("gpt-x"), .effort = .high };
     const forgotten: Values = .{ .reasoning_effort = .low, .permission_mode = .ask };
+    const unsupported: Values = .{ .reasoning_effort = .max, .permission_mode = .ask };
     const Case = struct { saved: *const Values, connection: Connection, model: []const u8, store: ?[]const u8, effort: ?model_capability.ReasoningEffort, preferred: ?model_capability.ReasoningEffort };
     for ([_]Case{
         .{ .saved = &remembered, .connection = work, .model = "gpt-x", .store = "/s", .effort = .high, .preferred = null },
@@ -256,6 +259,8 @@ test "a new chat takes the effort last used on its own route in its Store, else 
         .{ .saved = &remembered, .connection = work, .model = "gpt-x", .store = "/elsewhere", .effort = null, .preferred = .low },
         .{ .saved = &remembered, .connection = work, .model = "gpt-x", .store = null, .effort = null, .preferred = .low },
         .{ .saved = &forgotten, .connection = work, .model = "gpt-x", .store = "/s", .effort = null, .preferred = .low },
+        // A saved effort the model does not take stays the preference; only the start leaves it out.
+        .{ .saved = &unsupported, .connection = work, .model = "gpt-5.5", .store = "/s", .effort = null, .preferred = .max },
     }) |case| {
         var model: @FieldType(Choice, "model") = .{};
         try model.set(case.model);

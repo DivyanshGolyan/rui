@@ -264,7 +264,7 @@ pub const AttemptAdmission = struct {
 };
 
 const latest_turn = rsql.Read(.{
-    .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWrittenSql("current") ++ " AS host " ++
+    .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWroteSql("current") ++ " AS host " ++
         "FROM turn latest @index(turn_session_latest) LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "WHERE latest.session_ref=?1 ORDER BY latest.turn_id DESC LIMIT 1",
@@ -490,7 +490,7 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
 }
 
 fn baseCteSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
-    return "base AS (SELECT candidate.operation_id,candidate.admission_position,candidate.history_floor,candidate.session_ref,candidate.settings_revision FROM context_session context JOIN model_call candidate ON candidate.operation_id=" ++
+    return "base AS (SELECT candidate.operation_id,candidate.admission_position,candidate.history_floor,candidate.session_ref,candidate.settings_revision,candidate.import_ordinal FROM context_session context JOIN model_call candidate ON candidate.operation_id=" ++
         historical_domain.newestBaseSql(session, boundary) ++ ")";
 }
 
@@ -505,13 +505,13 @@ fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const 
 }
 
 const base_columns_sql = "base.admission_position AS base_position," ++
-    "base.history_floor AS base_floor," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWrittenSql("base") ++ " AS base_host";
+    "base.history_floor AS base_floor," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host";
 const base_revision_join_sql = " LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
 
 pub const context_changed = rsql.Read(.{
     .sql = "WITH context_session AS (SELECT ?1 AS session_ref,?2 AS boundary)," ++ baseCteSql("context.session_ref", "context.boundary") ++ ",since AS (SELECT " ++ changedSinceBaseSql("context.session_ref", "context.boundary") ++ " AS changed FROM context_session context) SELECT since.changed," ++ base_columns_sql ++
         "," ++ replay_wire.operationBindingSql("request_revision") ++ "," ++
-        compaction_writer.hostWritesSql("request_operation.session_ref", "request_operation.settings_revision") ++ " AS host_compacts" ++
+        compaction_writer.hostCompactsSql("request_operation.session_ref", "request_operation.settings_revision") ++ " AS host_compacts" ++
         " FROM since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         " LEFT JOIN model_call request_operation ON request_operation.session_ref=?1 AND request_operation.admission_position=?2" ++
         " LEFT JOIN session_revision request_revision ON request_revision.session_ref=request_operation.session_ref AND request_revision.revision=request_operation.settings_revision",
@@ -576,11 +576,11 @@ fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []con
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
-        compaction_writer.hostWritesSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
+        compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
         "s.tool_set_id,s.loaded_tool_set_id," ++ tool_offer.laneAppSetSql("s") ++ " AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
-        compaction_writer.hostWrittenSql("current") ++ " AS latest_host," ++
+        compaction_writer.hostWroteSql("current") ++ " AS latest_host," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql(session) ++ " AS agents_md";
 }
@@ -599,7 +599,7 @@ fn contextCtesSql(comptime scope: []const u8) []const u8 {
         "measured AS (SELECT since.changed," ++ base_columns_sql ++
         ",saved.uncached,saved.cache_read,saved.cache_write,saved.output,saved.usage_position,saved.result_admission,saved.usage_floor," ++
         "usage_base.admission_position AS usage_base_position," ++
-        "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ "," ++ compaction_writer.hostWrittenSql("usage_base") ++ " AS usage_base_host " ++
+        "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ "," ++ compaction_writer.hostWroteSql("usage_base") ++ " AS usage_base_host " ++
         "FROM context_session context CROSS JOIN since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         "LEFT JOIN latest_usage saved ON 1 LEFT JOIN model_call usage_base ON usage_base.operation_id=" ++
         historical_domain.newestBaseSql(session, "saved.result_admission") ++
@@ -1082,11 +1082,11 @@ const project_instructions = rsql.Write(.{
 
 const insert_operation = rsql.Write(.{
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
-        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override) " ++
+        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal) " ++
         "SELECT ?1,?2,selected_revision.session_ref,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?17," ++
         model_facts_domain.contextWindowSql("?14", "?15", "?16") ++ "," ++ model_facts_domain.outputLimitSql("?14", "?18", "?19") ++ "," ++
         configuration_domain.effortChoiceRevisionSql("selected_revision") ++ "," ++ operation_effort.previousSql("selected_revision.session_ref", "?6", replay_wire.revisionSide("selected_revision")) ++ "," ++
-        "selected_revision.codec='openai-responses/2' AND ?10 IS NOT NULL AND NOT @same(?10," ++ historical_domain.effortBeforeSql("selected_revision.session_ref", "?6", replay_wire.revisionSide("selected_revision"), "?11", "?10") ++ ")," ++ operation_effort.previousOverrideSql("selected_revision.session_ref", "?6", replay_wire.revisionSide("selected_revision")) ++ " " ++
+        "selected_revision.codec='openai-responses/2' AND ?10 IS NOT NULL AND NOT @same(?10," ++ historical_domain.effortBeforeSql("selected_revision.session_ref", "?6", replay_wire.revisionSide("selected_revision"), "?11", "?10") ++ ")," ++ operation_effort.previousOverrideSql("selected_revision.session_ref", "?6", replay_wire.revisionSide("selected_revision")) ++ ",?20 " ++
         "FROM session_revision selected_revision JOIN session selected_session ON selected_session.session_ref=selected_revision.session_ref WHERE selected_revision.session_ref=@session(?3) AND selected_revision.revision=?4",
     .Args = struct {
         operation_id: u64,
@@ -1108,6 +1108,7 @@ const insert_operation = rsql.Write(.{
         tool_set_id: u64,
         shipped_output_limit: u32,
         unlisted_output_limit: u32,
+        import_ordinal: ?u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -1117,7 +1118,7 @@ const insert_operation = rsql.Write(.{
 pub const imported_opening = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
         "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
-        compaction_writer.hostWritesSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
+        compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
         "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
@@ -1168,7 +1169,7 @@ pub const imported_opening = rsql.Read(.{
 /// Open an imported assistant item's Operation: it takes the Session's queued input into its open
 /// Turn, or into a new one, under `tool_set_id`, the imported records named after its calls.
 /// Null when the Session has neither queued input nor an open Turn that may continue.
-pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64) !?Opened {
+pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64, import_ordinal: u64) !?Opened {
     if (facts.open_turn != null and !facts.open_continues) return null;
     const first = if (facts.open_turn != null) (facts.first_queued orelse facts.open_first.?).get() else (facts.first_queued orelse return null).get();
     const cutoff = if (facts.last_queued) |last| last.get() else (facts.open_cutoff orelse return error.CorruptStore).get();
@@ -1197,6 +1198,7 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .shipped_context_window = model_capability.contextWindow(model_catalog.shipped, model),
             .tool_set_id = tool_set_id,
             .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, model),
+            .import_ordinal = import_ordinal,
         },
     });
 }
@@ -1232,6 +1234,8 @@ pub const OperationValues = struct {
     shipped_context_window: u64,
     tool_set_id: u64,
     shipped_output_limit: u32,
+    /// The import item that opened this Operation; null for every live admission.
+    import_ordinal: ?u64,
 };
 
 pub const Opened = struct { binding: AttemptBinding, position: u64 };
@@ -1293,6 +1297,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         .tool_set_id = values.tool_set_id,
         .shipped_output_limit = values.shipped_output_limit,
         .unlisted_output_limit = @import("../../product_defaults.zig").unlisted_output_limit,
+        .import_ordinal = values.import_ordinal,
     });
     return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
@@ -1618,6 +1623,7 @@ pub const AdmitModel = struct {
                 .shipped_context_window = admitting.shipped_context_window,
                 .tool_set_id = t.offer,
                 .shipped_output_limit = admitting.shipped_output_limit,
+                .import_ordinal = null,
             },
         });
         const position = opened.position;

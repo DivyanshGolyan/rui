@@ -1878,8 +1878,8 @@ const LineDispatchWait = struct {
         }
         // The loop asked for its turn's sync without waiting; lines hear the commits once it lands or fails.
         const store = self.intake.store;
-        var waited_ms: u32 = 0;
-        while (store.settledGeneration() != store.commitGeneration() and !store.isFenced() and waited_ms < 5_000) : (waited_ms += 1) {
+        // No deadline: the Host loop waits for the sync with none, and a slow disk only delays it.
+        while (store.settledGeneration() != store.commitGeneration() and !store.isFenced()) {
             threaded.io().sleep(.fromMilliseconds(1), .awake) catch {};
         }
         // A failed sync wakes the loop, whose next turn fences dispatch.
