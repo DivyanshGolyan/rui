@@ -574,9 +574,10 @@ test "Connection editor saves the request format it shows: Open Responses for a 
         try drive.paste("Gateway");
         try drive.key(vaxis.Key.tab);
         try drive.paste("http://localhost:8700/v1");
-        try drive.row("Open Responses");
+        try std.testing.expectEqual(@as(?RequestFormat, .open_responses), drive.editor.form.format);
         if (pick_openai) {
-            try drive.key(vaxis.Key.enter);
+            // A click on the row opens the list; a click on an item picks it.
+            try drive.row("Open Responses");
             try drive.row("OpenAI Responses");
             try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.format);
         }
@@ -595,18 +596,15 @@ test "Connection editor changes a saved connection's request format only when pi
     try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.format);
     try std.testing.expectEqual(@as(?connection.Codec, null), drive.editor.form.dialectChange());
     try drive.row("OpenAI Responses");
-    try drive.key(vaxis.Key.enter);
     try drive.row("Open Responses");
     try drive.row("Test connection");
     try std.testing.expectEqual(@as(usize, 1), fixture.checks);
     try std.testing.expect(drive.editor.form.check == .pending);
     try drive.row("Open Responses");
-    try drive.key(vaxis.Key.enter);
     try drive.row("OpenAI Responses");
     try std.testing.expectEqual(@as(usize, 1), fixture.cancelled_checks);
     try std.testing.expect(drive.editor.form.check == .idle);
     try drive.row("OpenAI Responses");
-    try drive.key(vaxis.Key.enter);
     try drive.row("Open Responses");
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
