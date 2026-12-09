@@ -5441,6 +5441,447 @@
         ],
         "additionalProperties": false
       },
+      "Connection": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 16,
+            "x-maxBytes": 16
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 40,
+            "x-maxBytes": 40
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "credential": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "oauth"
+                  },
+                  "authorize_url": {
+                    "type": "string"
+                  },
+                  "token_url": {
+                    "type": "string"
+                  },
+                  "client_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "issued_at_sign_in": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "issued_at_sign_in"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "scopes": {
+                    "type": "string"
+                  },
+                  "required_scope": {
+                    "type": "string"
+                  },
+                  "audience": {
+                    "type": "string"
+                  },
+                  "link": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "x-maxBytes": 64
+                        },
+                        "from": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "const": "literal"
+                                },
+                                "value": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "value"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "const": "host_id"
+                                }
+                              },
+                              "required": [
+                                "kind"
+                              ],
+                              "additionalProperties": false
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "from"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "authorize_url",
+                  "token_url",
+                  "client_id",
+                  "scopes",
+                  "required_scope",
+                  "audience",
+                  "link"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "openai-device"
+                  },
+                  "client_id": {
+                    "type": "string"
+                  },
+                  "audience": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "client_id",
+                  "audience"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "key"
+                  },
+                  "source": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "const": "saved"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "const": "file"
+                          },
+                          "path": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "path"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "const": "env"
+                          },
+                          "name": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "name"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "const": "command"
+                          },
+                          "command": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "command"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "placement": {
+                    "type": "string",
+                    "enum": [
+                      "bearer",
+                      "x-api-key"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "source",
+                  "placement"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "none"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "x-maxBytes": 64
+                },
+                "from": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "const": "claim"
+                        },
+                        "name": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "x-maxBytes": 64
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "name"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "const": "literal"
+                        },
+                        "value": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "from"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "refusals": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "integer",
+                  "minimum": 400,
+                  "maximum": 599
+                },
+                "body_contains": {
+                  "type": "string",
+                  "maxLength": 200,
+                  "x-maxBytes": 200
+                },
+                "means": {
+                  "type": "string",
+                  "enum": [
+                    "sign_in_required",
+                    "key_rejected",
+                    "refused_for_access"
+                  ]
+                }
+              },
+              "required": [
+                "status",
+                "body_contains",
+                "means"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "family": {
+                  "type": "string",
+                  "enum": [
+                    "responses",
+                    "messages"
+                  ]
+                },
+                "dialect": {
+                  "type": "string",
+                  "enum": [
+                    "openai-responses/1",
+                    "openai-responses/2",
+                    "openai-responses/3",
+                    "anthropic-messages/1",
+                    "open-responses/1"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "web_search": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "family",
+                "dialect",
+                "web_search"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1
+          },
+          "assign": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "models": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "all",
+                        "native"
+                      ]
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "family": {
+                  "type": "string",
+                  "enum": [
+                    "responses",
+                    "messages"
+                  ]
+                }
+              },
+              "required": [
+                "models",
+                "family"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "models": {
+            "type": "object",
+            "properties": {
+              "list": {
+                "type": "string",
+                "enum": [
+                  "catalog",
+                  "openai",
+                  "chatgpt_plan",
+                  "anthropic"
+                ]
+              },
+              "allow": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "list"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "name",
+          "label",
+          "base_url",
+          "credential",
+          "headers",
+          "refusals",
+          "formats",
+          "assign",
+          "models"
+        ],
+        "additionalProperties": false
+      },
       "ConnectionEntry": {
         "type": "object",
         "properties": {
@@ -7136,7 +7577,7 @@
             "type": "array",
             "maxItems": 13,
             "items": {
-              "type": "object"
+              "$ref": "#/components/schemas/Connection"
             },
             "format": "connection-list",
             "description": "Key connections this Host serves, each by its name."
