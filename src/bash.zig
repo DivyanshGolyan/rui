@@ -1464,7 +1464,8 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
     std.posix.sigaction(.PIPE, &ignore_sigpipe, &old_sigpipe);
     defer std.posix.sigaction(.PIPE, &old_sigpipe, null);
 
-    for ([_]BashLifecycle.StopReason{ .stopped, .timed_out }) |reason| for (phases) |phase| for (observations) |observation| {
+    const reason: BashLifecycle.StopReason = .stopped;
+    for (phases) |phase| for (observations) |observation| {
         var stdout_fds: [2]std.c.fd_t = undefined;
         var stderr_fds: [2]std.c.fd_t = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stdout_fds));

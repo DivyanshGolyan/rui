@@ -9,6 +9,25 @@ pub const Operand = union(enum) {
     image_bytes: []const u8,
 };
 
+pub fn namesStdin(path: []const u8) bool {
+    return std.mem.eql(u8, path, "-");
+}
+
+pub const TextSource = union(enum) {
+    inline_text: []const u8,
+    stdin,
+    file: []const u8,
+
+    pub fn of(text: ?[]const u8, path: []const u8) error{ContentTooLarge}!TextSource {
+        if (text) |value| {
+            if (value.len > protocol.max_sqlite_content_bytes) return error.ContentTooLarge;
+            return .{ .inline_text = value };
+        }
+        if (namesStdin(path)) return .stdin;
+        return .{ .file = path };
+    }
+};
+
 pub const Survey = struct {
     explicit_text: bool = false,
     selected_stdin: bool = false,
@@ -21,7 +40,7 @@ pub const Survey = struct {
             .text => survey.explicit_text = true,
             .text_file => |path| {
                 survey.explicit_text = true;
-                if (!std.mem.eql(u8, path, "-")) continue;
+                if (!namesStdin(path)) continue;
                 if (survey.selected_stdin) return error.DuplicateStdin;
                 survey.selected_stdin = true;
             },
@@ -91,4 +110,28 @@ test "a text-only message must hold text that fits; one with an image may be any
     try std.testing.expectError(error.ContentTooLarge, text.check(protocol.max_sqlite_content_bytes + 1));
     try image.check(0);
     try image.check(protocol.max_sqlite_content_bytes + 1);
+}
+
+test "a message without operands takes inline text that fits, else standard input for -, else the named file" {
+    const Want = error{ContentTooLarge}!TextSource;
+    const Row = struct { text: ?[]const u8, path: []const u8, want: Want };
+    const byte: u8 = 'x';
+    const largest = @as([*]const u8, @ptrCast(&byte))[0..protocol.max_sqlite_content_bytes];
+    const too_large = @as([*]const u8, @ptrCast(&byte))[0 .. protocol.max_sqlite_content_bytes + 1];
+    const hi: []const u8 = "hi";
+    const empty: []const u8 = "";
+    const notes: []const u8 = "notes.md";
+    const dotted: []const u8 = "./-";
+    for ([_]Row{
+        .{ .text = hi, .path = "-", .want = .{ .inline_text = hi } },
+        .{ .text = empty, .path = notes, .want = .{ .inline_text = empty } },
+        .{ .text = largest, .path = "", .want = .{ .inline_text = largest } },
+        .{ .text = too_large, .path = "-", .want = error.ContentTooLarge },
+        .{ .text = null, .path = "-", .want = .stdin },
+        .{ .text = null, .path = notes, .want = .{ .file = notes } },
+        .{ .text = null, .path = dotted, .want = .{ .file = dotted } },
+    }) |row| {
+        const got = TextSource.of(row.text, row.path);
+        if (row.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
+    }
 }
