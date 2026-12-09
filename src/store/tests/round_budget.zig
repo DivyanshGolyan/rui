@@ -43,7 +43,7 @@ const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-const entering_fixtures = [_][]const u8{ "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting" };
+const entering_fixtures = [_][]const u8{ "deriveHeadsForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting" };
 const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessionList };
 
 test "every function that enters the Store has a round budget" {

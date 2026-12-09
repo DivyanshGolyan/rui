@@ -9,6 +9,7 @@ const Bounded = @import("../bounded.zig").Bounded;
 const session_id = @import("../session_id.zig");
 const action_domain = @import("domain/action.zig");
 const change_ring = @import("../change_ring.zig");
+const session_head = @import("../session_head.zig");
 const wire_request = @import("../wire_request.zig");
 const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
@@ -589,10 +590,26 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
 }
 
 fn rederiveHeads(storage: *Store) !void {
-    if (storage.queue().owned()) return;
-    const sql = "UPDATE session SET head=NULL WHERE head IS NOT NULL";
-    if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, .{}) else try sqliteExec(storage.sqliteDatabase(), sql, .{});
-    try @import("opening.zig").deriveHeads(storage);
+    if (storage.queue().owned() or storage.isFenced()) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const table = try tableRows(storage, arena_state.allocator(), "session");
+    const at = columnIndex(table.names, "session_ref");
+    var start: usize = 0;
+    while (start < table.rows.len) : (start += 8) {
+        const rows = table.rows[start..@min(table.rows.len, start + 8)];
+        var ids: [8]change_ring.Id = undefined;
+        for (rows, ids[0..rows.len]) |row, *id| id.* = row[at].?[0..change_ring.id_bytes].*;
+        var heads: [8]?session_head.Head = undefined;
+        try storage.deriveHeadsForTesting(ids[0..rows.len], heads[0..rows.len]);
+        for (ids[0..rows.len], heads[0..rows.len]) |*id, head| {
+            const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
+            const hex = std.fmt.bytesToHex(bytes.buffer, .lower);
+            const sql = "UPDATE session SET head=unhex(?1) WHERE session_ref=?2";
+            const args = .{ hex[0 .. 2 * bytes.len], @as([]const u8, id) };
+            if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+        }
+    }
 }
 
 pub fn setLoadedToolsForTesting(storage: *Store, session: []const u8, source: []const u8) !void {

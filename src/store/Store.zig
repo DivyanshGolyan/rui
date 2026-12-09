@@ -3165,6 +3165,17 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     return err;
 }
 
+pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, heads: []?@import("../session_head.zig").Head) !void {
+    const entry = try enter(self, .none);
+    defer entry.release();
+    var a: ReadAccess = .open(&entry);
+    defer a.deinit();
+    var derived: @import("domain/session_facts.zig").Derived = undefined;
+    derived.queue(&a, sessions);
+    try entry.finish(Ordinary.none, a.run());
+    @memcpy(heads, derived.heads[0..sessions.len]);
+}
+
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {
     const entry = try enter(self, .none);
     defer entry.release();

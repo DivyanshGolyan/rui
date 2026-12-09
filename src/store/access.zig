@@ -36,6 +36,10 @@ pub const Positions = struct {
         self.change(.forget);
     }
 
+    pub fn check(self: *Positions) void {
+        self.change(.check);
+    }
+
     fn change(self: *Positions, next: session_head.Claim.Change) void {
         self.claim = self.claim.after(next);
     }

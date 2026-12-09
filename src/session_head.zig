@@ -118,10 +118,11 @@ pub const Claim = union(enum) {
     folded: Folded,
     forgotten,
     derived: Head,
+    checking: Head,
 
     pub const Folded = struct { stored: Head, state: Head };
 
-    pub const Change = union(enum) { stated: Event, forget, derived: Head };
+    pub const Change = union(enum) { stated: Event, forget, check, derived: Head };
 
     pub const Write = union(enum) { keep, set: Head, derive };
 
@@ -133,13 +134,20 @@ pub const Claim = union(enum) {
 
     pub fn after(claim: Claim, change: Change) Claim {
         return switch (change) {
-            .derived => |head| .{ .derived = head },
+            .derived => |head| switch (claim) {
+                .checking => |stored| .{ .folded = .{ .stored = stored, .state = head } },
+                else => .{ .derived = head },
+            },
+            .check => switch (claim) {
+                .folded => |folded| .{ .checking = folded.stored },
+                else => claim,
+            },
             .forget => if (claim == .underived) .underived else .forgotten,
             .stated => |event| switch (claim) {
                 .unread => .unread_moved,
                 .folded => |folded| .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } },
                 .derived => |head| .{ .derived = transition(head, event) },
-                .unread_moved, .underived, .forgotten => claim,
+                .unread_moved, .underived, .forgotten, .checking => claim,
             },
         };
     }
@@ -147,7 +155,7 @@ pub const Claim = union(enum) {
     pub fn write(claim: Claim) Write {
         return switch (claim) {
             .unread => .keep,
-            .unread_moved, .underived, .forgotten => .derive,
+            .unread_moved, .underived, .forgotten, .checking => .derive,
             .folded => |folded| if (std.meta.eql(folded.state, folded.stored)) .keep else .{ .set = folded.state },
             .derived => |head| .{ .set = head },
         };
@@ -377,6 +385,10 @@ test "a claim folds what its writes state into the head it read, and derives a h
         .{ .claim = .of(false, null), .changes = &.{ .forget, stated }, .write = .derive },
         .{ .claim = .of(true, opened), .changes = &.{ .forget, derived }, .write = .{ .set = opened } },
         .{ .claim = .of(true, null), .changes = &.{ derived, stated }, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, opened), .changes = &.{.check}, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{ .check, stated, derived }, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{ .check, .{ .derived = .idle } }, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, null), .changes = &.{.check}, .write = .derive },
     };
     for (cases) |case| {
         var claim = case.claim;
