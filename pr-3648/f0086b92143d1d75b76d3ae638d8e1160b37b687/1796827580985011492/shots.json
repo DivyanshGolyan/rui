@@ -1,0 +1,41 @@
+[
+  {
+    "name": "message-open-in-place",
+    "size": "140x40",
+    "files": {
+      "png": "message-open-in-place@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f0086b92143d1d75b76d3ae638d8e1160b37b687",
+    "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
+    "cells_sha256": "1e6004a3d78e7dcaaecc7351b266c081ec7921513afc8db50520b52bbb7855ea"
+  },
+  {
+    "name": "tool-output-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-output-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f0086b92143d1d75b76d3ae638d8e1160b37b687",
+    "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+    "cells_sha256": "9ca87e9f17c9a26a1d3e5e50748c613220ef19b267388c736b15dcf00fb5b5fb"
+  },
+  {
+    "name": "tool-output-pieces",
+    "size": "140x40",
+    "files": {
+      "png": "tool-output-pieces@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f0086b92143d1d75b76d3ae638d8e1160b37b687",
+    "note": "A 3,000-line output opens whole and reads in pieces as you scroll; deep inside it the tool's heading and the Output label stay pinned on top",
+    "cells_sha256": "466c5227d579b38f49cd3a3af25889d5f29378de95adc45d9ac8c63669d3d323"
+  }
+]
