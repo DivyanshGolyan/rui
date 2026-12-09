@@ -27,7 +27,10 @@ def text(value):
     return html.escape(str(value), quote=True).replace('|', '&#124;').replace('\n', ' ').replace('\r', ' ')
 
 
-def image(record, repo, pr, head, gen, label):
+MEDIA = re.compile(r'https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._-]+)*')
+
+
+def image(record, repo, pr, head, gen, label, media=None):
     if not record:
         return '—'
     files = record.get('files', {})
@@ -35,7 +38,8 @@ def image(record, repo, pr, head, gen, label):
     for kind, suffix in (('png', ''), ('gif', ' recording')):
         path = files.get(kind)
         if path:
-            url = f'https://raw.githubusercontent.com/{repo}/pr-screens/pr-{pr}/{head}/{gen}/{quote(path, safe="/")}'
+            root = media or f'https://raw.githubusercontent.com/{repo}/pr-screens/pr-{pr}/{head}/{gen}'
+            url = f'{root}/{quote(path, safe="/")}'
             images.append(f'![{label}{suffix}]({url})')
     return '<br>'.join(images) if images else '—'
 
@@ -77,10 +81,10 @@ def grid(title, pairs, shots, cell):
     return lines
 
 
-def render(diff, repo, pr, head, gen, base, shots=()):
+def render(diff, repo, pr, head, gen, base, shots=(), media=None):
     """Markdown for the PR's screens comment: what changed first, unchanged screens only as a count."""
     def shown_image(record, label='After'):
-        return image(record, repo, pr, head, gen, label)
+        return image(record, repo, pr, head, gen, label, media)
     sections = []
     if diff['failed']:
         sections.append('\n### Failed\n\n')
@@ -156,6 +160,7 @@ def main():
     parser.add_argument('--base', help='base SHA the captures were compared against; empty when none')
     parser.add_argument('--gen', required=True)
     parser.add_argument('--shots', help='merged shots.json for unchanged sizes')
+    parser.add_argument('--media', help='public URL holding this generation\'s images; default: the pr-screens branch')
     args = parser.parse_args()
     with open(args.diff, encoding='utf-8') as source:
         diff = json.load(source)
@@ -164,8 +169,10 @@ def main():
             return []
         with open(path, encoding='utf-8') as source:
             return json.load(source)
+    if args.media and not MEDIA.fullmatch(args.media):
+        parser.error('--media must be a plain https URL')
     body = render(diff, args.repo, args.pr, args.head, args.gen, args.base or None,
-                  load_optional(args.shots))
+                  load_optional(args.shots), args.media or None)
     token = os.environ['GITHUB_TOKEN']
     upsert(lambda method, path, body=None: github(method, path, token, body), args.repo, args.pr, args.head, args.gen, body)
 

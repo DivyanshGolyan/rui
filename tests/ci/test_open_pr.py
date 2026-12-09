@@ -120,17 +120,14 @@ class OpenPrTest(unittest.TestCase):
                     gh.assert_not_called()
                     github.assert_not_called()
 
-    def test_a_ui_pr_opens_only_with_captured_frames_and_prints_the_publish_command(self):
+    def test_a_ui_pr_opens_only_when_its_body_names_the_screens_ci_captures(self):
         with tempfile.TemporaryDirectory() as directory:
-            body, frames = Path(directory, "body.md"), Path(directory, "frames")
-            body.write_text(GOAL + "## Summary\n```text\ninput -> owner\n```", encoding="utf-8")
-            frames.mkdir()
-            for captured in (False, True):
-                if captured:
-                    (frames / "index.html").write_text("<html></html>", encoding="utf-8")
+            body = Path(directory, "body.md")
+            for named in (False, True):
+                body.write_text(GOAL + "## Summary\n```text\ninput -> owner\n```\n" + ("Screens: overview\n" if named else ""),
+                                encoding="utf-8")
                 stdout, stderr = io.StringIO(), io.StringIO()
-                with patch("sys.argv", ["open_pr.py", "open", "--title", "Title", "--body-file", str(body),
-                                        "--frames", str(frames)]), \
+                with patch("sys.argv", ["open_pr.py", "open", "--title", "Title", "--body-file", str(body)]), \
                      patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr, "branch_changes", return_value=({"src/overview_view.zig"}, {})), \
@@ -138,13 +135,10 @@ class OpenPrTest(unittest.TestCase):
                      patch.object(open_pr, "overlaps", return_value=[]), patch.object(open_pr, "report"), \
                      patch.object(open_pr, "gh", return_value='{"number": 9, "html_url": "url"}') as gh, \
                      patch.object(open_pr, "github"), redirect_stdout(stdout), redirect_stderr(stderr):
-                    self.assertEqual(open_pr.main(), 0 if captured else 1)
-                self.assertEqual(gh.call_count, 1 if captured else 0)
-                if captured:
-                    self.assertIn(f"verify-rui publish {frames} --pr 9", stdout.getvalue())
-                    self.assertIn("subscribe_pr_activity for PR #9", stdout.getvalue())
-                else:
-                    self.assertIn("open_pr.py open --frames", stderr.getvalue())
+                    self.assertEqual(open_pr.main(), 0 if named else 1)
+                self.assertEqual(gh.call_count, 1 if named else 0)
+                if not named:
+                    self.assertIn("Screens: state-a, state-b", stderr.getvalue())
 
     def test_open_reports_unreadable_body_without_github(self):
         for error in (FileNotFoundError("missing body"), PermissionError("unreadable body"),
@@ -292,20 +286,14 @@ class OpenPrTest(unittest.TestCase):
         pr["body"] = "No issue: a docs-only change for the test"
         self.assertIsNone(open_pr.body_refusal(pr, "example/rui", changes=lambda base: (["docs/a.md"], [])))
 
-    def test_a_ui_pr_opens_or_turns_ready_only_with_its_screens_on_hand(self):
+    def test_a_ui_pr_turns_ready_only_when_it_names_its_screens(self):
         body = "No issue: fix main's red tests after the watch tool arrived\n\n## Summary\n\n```\nx\n```\n"
         ui, no_ui = (lambda paths, base=None: True), (lambda paths, base=None: False)
-        comment, no_comment = (lambda repo, number: True), (lambda repo, number: False)
-        judge = lambda **kw: pr_shape.ready_refusal(["src/chat_info.zig"], body, **kw)
-        with tempfile.TemporaryDirectory() as frames:
-            self.assertIn("open_pr.py open --frames", judge(needs=ui, sticky=no_comment))
-            self.assertIn("open_pr.py open --frames", judge(needs=ui, sticky=no_comment, frames=frames))
-            Path(frames, "index.html").write_text("<html></html>")
-            for screens in ({"frames": frames}, {"number": 9, "sticky": comment}):
-                self.assertIsNone(judge(needs=ui, **{"sticky": no_comment, **screens}))
-        self.assertIsNone(judge(needs=no_ui, sticky=no_comment))
-        self.assertIsNone(pr_shape.ready_refusal(["src/chat_info.zig"], body + "No screen change: one assertion\n",
-                                                 needs=ui, sticky=no_comment))
+        judge = lambda text, needs: pr_shape.ready_refusal(["src/chat_info.zig"], text, needs=needs)
+        self.assertIn("Screens: state-a", judge(body, ui))
+        self.assertIsNone(judge(body, no_ui))
+        for line in ("Screens: chat-info\n", "No screen change: one assertion\n"):
+            self.assertIsNone(judge(body + line, ui))
 
     def test_opens_only_a_pushed_head(self):
         self.assertIsNone(open_pr.open_refusal("a" * 40, "a" * 40))

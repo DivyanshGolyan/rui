@@ -237,7 +237,17 @@ class ScreenEvidenceTest(unittest.TestCase):
                     self.assertTrue(pr_shape.screens_required([path]))
                     reason = pr_shape.screen_refusal(evidence)
                     self.assertIsInstance(reason, str)
-                    self.assertIn("verify-rui publish", reason)
+                    self.assertIn("'Screens:' line", reason)
+
+    def test_a_ui_pr_names_the_states_ci_captures(self):
+        self.assertEqual(pr_shape.named_screens("Goal: x\nScreens: `overview`, settings-connections ,\n"),
+                         ["overview", "settings-connections"])
+        for body, named in (("Screens: overview", True), ("No screen change: docs only", True),
+                            ("![Overview](https://github.com/user-attachments/assets/1)", True),
+                            ("Screens:", False), ("<!--\nScreens: overview\n-->", False),
+                            ("```\nScreens: overview\n```", False), ("", False)):
+            with self.subTest(body=body):
+                self.assertEqual(pr_shape.naming_refusal(body) is None, named)
 
     def test_non_ui_does_not_need_media(self):
         for path in ("src/server.zig", "src/store/Store.zig", "src/cli.zig", "docs/agents/landing.md"):

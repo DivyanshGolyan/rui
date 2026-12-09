@@ -513,7 +513,7 @@ fn focusChanged(raw: *anyopaque) void {
 
 /// Keys that just reached the feed land on its newest item.
 fn feedEntered(self: *Self) void {
-    if (self.app_hooks.root.input().mainField() == .feed and self.app_content.selectedItem() == null) self.feedKey(.next);
+    if (self.app_hooks.root.input().mainField() == .feed and self.app_content.selectedSpot() == null) self.feedKey(.next);
 }
 
 fn modalFocus(raw: *anyopaque) bool {
@@ -3615,22 +3615,28 @@ fn expand(self: *Self) !?[session_id.bytes]u8 {
     return null;
 }
 
-/// A key on the feed's items: move to the item before or after the one the keys are on (the newest when none is),
-/// or open or close that item in place.
+/// A key on the feed's items: move to the item or tool part before or after the one the keys are on (the newest item
+/// when none is), or open or close that item or part in place.
 fn feedKey(self: *Self, key: session_keys.FeedKey) void {
     const window = &self.screen.feed;
-    const current = if (self.app_content.selectedItem()) |at| if (window.indexOf(at) != null) at else null else null;
+    const current = if (self.app_content.selectedSpot()) |at| if (window.indexOf(at.key) != null) at else null else null;
     switch (key) {
         .previous, .next => {
             const step: feed_window.Window.ItemStep = if (current == null) .newest else if (key == .previous) .previous else .next;
-            self.app_content.select(window.item(current, step) orelse return);
+            self.app_content.select(window.spot(current, step) orelse return);
         },
         .toggle, .open, .close => {
-            const item = window.itemAct(current orelse return) orelse return;
+            const at = current orelse return;
+            if (at.part) |side| if (window.partLine(at.key, side) != null) {
+                const open = feed_window.Tools.partsIn(window.openTools().parts, at.key).of(side);
+                if ((key == .open and open) or (key == .close and !open)) return;
+                return self.togglePart(at.key, side);
+            };
+            const item = window.itemAct(at.key) orelse return;
             if ((key == .open and item.open) or (key == .close and !item.open)) return;
             switch (item.act) {
-                .group => |at| self.toggleGroup(at),
-                .tool => |at| self.toggleTool(at),
+                .group => |group| self.toggleGroup(group),
+                .tool => |tool| self.toggleTool(tool),
                 .message => |target| self.openCollapsed(target),
             }
         },

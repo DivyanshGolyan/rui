@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const Rgb = [3]u8;
 pub const Mode = enum { light, dark };
-pub const Background = enum { ground, selvedge, user_message, selection, hover, alert };
+pub const Background = enum { ground, selvedge, user_message, selection, hover, alert, well };
 pub const Text = enum { strong, body, indigo, quiet, attention, failure, on_alert };
 pub const Depth = enum { direct, indexed };
 pub const Color = union(Depth) { direct: Rgb, indexed: u8 };
@@ -11,6 +11,8 @@ const Palette = struct {
     ground: Rgb,
     selvedge: Rgb,
     selection: Rgb,
+    /// What a tool sent back sits in a well set apart from the tool's band.
+    well: Rgb,
     strong: Rgb,
     body: Rgb,
     indigo: Rgb,
@@ -24,6 +26,7 @@ const light: Palette = .{
     .ground = .{ 0xf3, 0xee, 0xe2 },
     .selvedge = .{ 0xea, 0xe2, 0xcf },
     .selection = .{ 0xe2, 0xd7, 0xbd },
+    .well = .{ 0xfa, 0xf7, 0xf0 },
     .strong = .{ 0x1a, 0x18, 0x14 },
     .body = .{ 0x2f, 0x2b, 0x25 },
     .indigo = .{ 0x1f, 0x2d, 0x6b },
@@ -36,6 +39,7 @@ const dark: Palette = .{
     .ground = .{ 0x1b, 0x21, 0x36 },
     .selvedge = .{ 0x24, 0x2b, 0x45 },
     .selection = .{ 0x30, 0x37, 0x4f },
+    .well = .{ 0x15, 0x1a, 0x2b },
     .strong = .{ 0xf4, 0xed, 0xdc },
     .body = .{ 0xdd, 0xd5, 0xc3 },
     .indigo = .{ 0xb7, 0xc2, 0xe8 },
@@ -67,6 +71,7 @@ pub fn background(mode: Mode, depth: Depth, role: Background) Color {
         .selection => p.selection,
         .hover => midpoint(p.selvedge, p.selection),
         .alert => Rgb{ 0xe9, 0xb1, 0x30 },
+        .well => p.well,
     };
     return switch (depth) {
         .direct => .{ .direct = rgb },
@@ -145,7 +150,8 @@ const indexed = blk: {
     for (std.enums.values(Mode)) |mode| {
         const table = tables.getPtr(mode);
         for (std.enums.values(Background)) |ground| {
-            table.backgrounds.set(ground, if (mode == .dark and ground == .selection) 238 else nearestIndex(background(mode, .direct, ground).direct));
+            // The light well's nearest entry is the ground's own 255; 230 keeps it apart without the terminal's own white.
+            table.backgrounds.set(ground, if (mode == .dark and ground == .selection) 238 else if (mode == .light and ground == .well) 230 else nearestIndex(background(mode, .direct, ground).direct));
             var colours = std.enums.EnumArray(Text, u8).initUndefined();
             for (std.enums.values(Text)) |role| {
                 colours.set(role, if (mode == .light and role == .attention) 58 else if (mode == .dark and ground == .selection and role == .quiet) 249 else nearestIndex(text(mode, .direct, role, ground).direct));
@@ -187,7 +193,7 @@ test "THM-1 palette roles retain their cloth colours" {
 test "THM-2 indexed colours use nearest xterm entries with accessible distinct surfaces" {
     for (std.enums.values(Mode)) |mode| {
         for (std.enums.values(Background)) |bg| {
-            const expected: u8 = if (mode == .dark and bg == .selection) 238 else nearestIndex(background(mode, .direct, bg).direct);
+            const expected: u8 = if (mode == .dark and bg == .selection) 238 else if (mode == .light and bg == .well) 230 else nearestIndex(background(mode, .direct, bg).direct);
             try std.testing.expect(expected != 231 and expected != 16);
             try std.testing.expectEqual(expected, background(mode, .indexed, bg).indexed);
             for (std.enums.values(Text)) |fg| {
@@ -202,7 +208,7 @@ test "THM-2 indexed colours use nearest xterm entries with accessible distinct s
 
 test "THM-3 surfaces preserve action distinction and message tint" {
     for (std.enums.values(Mode)) |mode| for (std.enums.values(Depth)) |depth| {
-        const roles = [_]Background{ .ground, .selvedge, .selection, .hover };
+        const roles = [_]Background{ .ground, .selvedge, .selection, .hover, .well };
         for (roles, 0..) |role, i| for (roles[i + 1 ..]) |other| try std.testing.expect(!std.meta.eql(background(mode, depth, role), background(mode, depth, other)));
         try std.testing.expect(!std.meta.eql(background(mode, depth, .ground), background(mode, depth, .user_message)));
         const ground = background(mode, .direct, .ground).direct;
@@ -230,7 +236,7 @@ test "THM-4 readable text meets WCAG contrast on its layout backgrounds" {
         }
     };
     for (std.enums.values(Mode)) |mode| for (std.enums.values(Depth)) |depth| {
-        for ([_]Background{ .ground, .selvedge, .user_message, .selection, .hover }) |bg| {
+        for ([_]Background{ .ground, .selvedge, .user_message, .selection, .hover, .well }) |bg| {
             for ([_]Text{ .strong, .body, .indigo, .quiet, .attention, .failure }) |fg| {
                 const contrast = Check.contrast(text(mode, depth, fg, bg), background(mode, depth, bg));
                 if (contrast < 4.5) std.debug.print("{s} {s}: {s} on {s}: {d:.3}\n", .{ @tagName(mode), @tagName(depth), @tagName(fg), @tagName(bg), contrast });
