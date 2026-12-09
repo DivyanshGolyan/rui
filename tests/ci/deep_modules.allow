@@ -135,11 +135,11 @@ shell-decision cli.sessionRequests 20
 shell-decision cli.sessions 16
 shell-decision cli.setup 25
 shell-decision client.Capture.writeConfiguration 12
-shell-decision client.Capture.writeInputFile 28
+shell-decision client.Capture.writeInputFile 24
 shell-decision client.connectRequest 19
-shell-decision client.discoverUpgradeHosts 45
+shell-decision client.discoverUpgradeHosts 39
 shell-decision client.runCapture 26
-shell-decision client.writeMessageRequest 40
+shell-decision client.writeMessageRequest 39
 shell-decision codex_credentials.Owner.publishBytesObserved 13
 shell-decision command_wait.Waiter.observe 13
 shell-decision command_wait.Waiter.step 16
@@ -190,7 +190,7 @@ shell-decision output_decode.classify 12
 shell-decision output_decode.interpret 14
 shell-decision platform.StoreLease.observe 12
 shell-decision platform.missingStoreDestination 24
-shell-decision preferences.saveWithSync 31
+shell-decision preferences.saveWithSync 25
 shell-decision process_capture.helperWithClock 25
 shell-decision provider.Reactor.initWithProxy 11
 shell-decision provider.Reactor.nextCompletion 11
@@ -235,7 +235,7 @@ shell-decision session_reads.copyAnswer 17
 shell-decision session_reads.inspectPage 12
 shell-decision session_reads.recall 15
 shell-decision session_reads.reveal 11
-shell-decision session_reads.scanAt 34
+shell-decision session_reads.scanAt 30
 shell-decision session_reads.scanWorker 20
 shell-decision session_skills.eachReference 25
 shell-decision session_view.renderWith 39

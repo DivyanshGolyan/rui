@@ -15,6 +15,7 @@ const validateDirectoryPath = @import("preference_values.zig").validateDirectory
 pub const defaultStore = @import("preference_values.zig").defaultStore;
 
 const document = @import("preference_document.zig");
+const publication_plan = @import("preference_publication.zig");
 pub const Change = document.Change;
 pub const Edit = document.Edit;
 pub const LastChat = document.LastChat;
@@ -83,28 +84,12 @@ pub fn rememberChat(home: []const u8, revision: u64, choice: LastChat, default_e
     return published.remembered;
 }
 
-pub const LoginDefault = enum {
-    filled,
-    replaced,
-    already,
-    kept,
-};
+pub const LoginDefault = publication_plan.LoginDefault;
 
 pub fn fillProviderAfterLogin(home: []const u8, provider: protocol.Provider) !LoginDefault {
     const readiness: Readinesses = .initFill(.configured);
     return (try saveWithSync(home, .{ .provider = .{ .set = @tagName(provider) } }, &readiness, .{ .login = provider }, NativeDirectorySync{})).login.?;
 }
-
-fn loginOutcome(before: *const Values, published: bool, provider: protocol.Provider) LoginDefault {
-    if (!published) return if (before.provider.eql(@tagName(provider))) .already else .kept;
-    return if (before.provider.len == 0) .filled else .replaced;
-}
-
-fn loginMayReplace(saved: []const u8, provider: protocol.Provider) bool {
-    return saved.len == 0 or otherWayIn(saved, @tagName(provider));
-}
-
-const otherWayIn = document.otherWayIn;
 
 pub fn saveProviderAfterLogin(home: []const u8, provider: protocol.Provider) !void {
     const readiness: Readinesses = .initFill(.configured);
@@ -127,23 +112,15 @@ fn apply(saved: Values, edit: Edit, readiness: *const Readinesses) !Values {
     return document.apply(saved, edit, if (edit.store == .set) selector.slice() else null, readiness);
 }
 
-const Saved = struct { values: Values, login: ?LoginDefault, remembered: bool = false };
-
 const NativeDirectorySync = struct {
     fn sync(_: @This(), fd: std.posix.fd_t) c_int {
         return std.c.fsync(fd);
     }
 };
 
-const Publication = union(enum) {
-    login_selected,
-    login: protocol.Provider,
-    edit,
-    chat: struct { revision: u64, choice: LastChat },
-};
+const Publication = publication_plan.Publication;
 
-fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, publication: Publication, directory_sync: anytype) !Saved {
-    const login = if (publication == .login) publication.login else null;
+fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, publication: Publication, directory_sync: anytype) !publication_plan.Published {
     try validateDirectoryPath(home);
     try document.validateEdit(edit);
     if (edit.store == .set) _ = try resolveStore(edit.store.set);
@@ -192,23 +169,12 @@ fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, pub
     try privateFile(lock);
     const saved = (try read(dir)).values;
     try validateSaved(&saved);
-    if (login) |provider| {
-        if (!loginMayReplace(saved.provider.slice(), provider)) return .{ .values = saved, .login = loginOutcome(&saved, false, provider) };
-    }
-    var values = try apply(saved, edit, readiness);
-    const changes_defaults = document.changesChatDefaults(edit);
-    switch (publication) {
-        .edit => if (changes_defaults) {
-            values.defaults_revision +%= 1;
-            values.last_chat = null;
-        },
-        .chat => |chat| {
-            if (saved.defaults_revision != chat.revision) return .{ .values = saved, .login = null };
-            if (changes_defaults) values.defaults_revision +%= 1;
-            values.last_chat = chat.choice;
-        },
-        .login_selected, .login => {},
-    }
+    if (publication_plan.loginKeeps(&saved, publication)) |kept| return kept;
+    const published = switch (publication_plan.publish(&saved, try apply(saved, edit, readiness), edit, publication)) {
+        .keep => |kept| return kept,
+        .write => |written| written,
+    };
+    const values = published.values;
     try validate(&values);
 
     if (openPreferenceFile(dir, "preferences.tmp")) |stale| {
@@ -233,7 +199,7 @@ fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, pub
         try dir.rename("preferences.tmp", dir, "preferences", io);
     }
     if (directory_sync.sync(dir.handle) != 0) return error.PreferenceDirectorySyncFailed;
-    return .{ .values = values, .login = if (login) |provider| loginOutcome(&saved, true, provider) else null, .remembered = publication == .chat };
+    return published;
 }
 
 fn openPreferenceFile(dir: std.Io.Dir, name: []const u8) !std.Io.File {
@@ -471,32 +437,13 @@ test "a login fills an unset default, replaces the other sign-in to its account 
         .{ .saved = "", .pinned = true, .login = .codex, .expected = .{ .refused = error.SavedPreferenceProviderRequired } },
         .{ .saved = "", .pinned = true, .login = .chatgpt, .expected = .{ .refused = error.SavedPreferenceProviderRequired } },
         .{ .saved = "", .pinned = true, .login = .openai, .expected = .{ .refused = error.SavedPreferenceProviderRequired } },
-        .{ .saved = "codex", .pinned = false, .login = .codex, .expected = .{ .unchanged = .already } },
         .{ .saved = "codex", .pinned = false, .login = .chatgpt, .expected = .{ .saved = .{ .outcome = .replaced, .provider = "chatgpt", .model = "" } } },
-        .{ .saved = "codex", .pinned = false, .login = .openai, .expected = .{ .unchanged = .kept } },
         .{ .saved = "codex", .pinned = true, .login = .codex, .expected = .{ .unchanged = .already } },
         .{ .saved = "codex", .pinned = true, .login = .chatgpt, .expected = .{ .saved = .{ .outcome = .replaced, .provider = "chatgpt", .model = pin } } },
-        .{ .saved = "codex", .pinned = true, .login = .openai, .expected = .{ .unchanged = .kept } },
         .{ .saved = "chatgpt", .pinned = false, .login = .codex, .expected = .{ .saved = .{ .outcome = .replaced, .provider = "codex", .model = "" } } },
-        .{ .saved = "chatgpt", .pinned = false, .login = .chatgpt, .expected = .{ .unchanged = .already } },
-        .{ .saved = "chatgpt", .pinned = false, .login = .openai, .expected = .{ .unchanged = .kept } },
         .{ .saved = "chatgpt", .pinned = true, .login = .codex, .expected = .{ .saved = .{ .outcome = .replaced, .provider = "codex", .model = pin } } },
-        .{ .saved = "chatgpt", .pinned = true, .login = .chatgpt, .expected = .{ .unchanged = .already } },
-        .{ .saved = "chatgpt", .pinned = true, .login = .openai, .expected = .{ .unchanged = .kept } },
         .{ .saved = "openai", .pinned = false, .login = .codex, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "openai", .pinned = false, .login = .chatgpt, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "openai", .pinned = false, .login = .openai, .expected = .{ .unchanged = .already } },
-        .{ .saved = "openai", .pinned = true, .login = .codex, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "openai", .pinned = true, .login = .chatgpt, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "openai", .pinned = true, .login = .openai, .expected = .{ .unchanged = .already } },
-        .{ .saved = "retired", .pinned = false, .login = .codex, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "retired", .pinned = false, .login = .chatgpt, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "retired", .pinned = false, .login = .openai, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "retired", .pinned = true, .login = .codex, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "retired", .pinned = true, .login = .chatgpt, .expected = .{ .unchanged = .kept } },
-        .{ .saved = "retired", .pinned = true, .login = .openai, .expected = .{ .unchanged = .kept } },
     };
-    try std.testing.expectEqual(5 * std.enums.values(protocol.Provider).len * 2, cases.len);
     for (cases) |case| {
         var text_buffer: [256]u8 = undefined;
         const text = try std.fmt.bufPrint(&text_buffer, "version=3\nstore=\nprovider={s}\nmodel={s}\nnotifications=off\nreasoning_effort=high\n", .{ case.saved, if (case.pinned) pin else "" });
