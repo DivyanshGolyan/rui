@@ -5261,7 +5261,7 @@
         {"text": "a"},
         {"wait": "Add custom endpoint"}
       ],
-      "expect": ["Name", "Base URL", "No credentials", "Save connection", "Test connection"],
+      "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],
       "absent": ["Search connections", "Route ID"],
       "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
@@ -5280,7 +5280,7 @@
         {"text": "PTY Gateway"},
         {"keys": ["Tab"]},
         {"text": "http://localhost:8800/v1"},
-        {"keys": ["Tab", "Tab", "Enter"]},
+        {"keys": ["Tab", "Tab", "Tab", "Enter"]},
         {"wait": "Saved, not active"},
         {"wait": "Connection saved."}
       ],
@@ -5303,7 +5303,7 @@
         {"text": "e"},
         {"wait": "Edit connection"}
       ],
-      "expect": ["Edit connection", "PTY Gateway", "Keep current source", "Save changes"],
+      "expect": ["Edit connection", "PTY Gateway", "Keep current source", "Request format", "Save changes"],
       "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {

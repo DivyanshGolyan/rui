@@ -439,6 +439,8 @@ pub const SavedConnectionDetail = struct {
     label: []const u8,
     base_url: []const u8,
     responses_path: ?protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
+    /// The request shape of the connection's one Responses format; null when it has another shape of formats.
+    dialect: ?protocol.Codec,
     revision: SavedRevision,
     credential: SavedCredentialKind,
 
@@ -467,6 +469,7 @@ pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: ser
             .name = name,
             .label = label,
             .responses_path = if (responses) |endpoint| try .from(endpoint.requestPath()) else null,
+            .dialect = if (responses) |endpoint| endpoint.dialect else null,
             .base_url = try allocator.dupe(u8, entry.value.base_url),
             .revision = revision,
             .credential = .fromAccess(entry.value.access()),
@@ -497,10 +500,13 @@ pub const ConnectionPatch = struct {
     label: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
     credential: ?CredentialEdit = null,
+    /// The request shape of the connection's one Responses format.
+    dialect: ?protocol.Codec = null,
 };
 
 pub const ConnectionChange = union(enum) {
-    add: struct { label: []const u8, base_url: []const u8, credential: CredentialEdit },
+    /// An added endpoint may be any Responses server; only the plain shape is safe to assume.
+    add: struct { label: []const u8, base_url: []const u8, credential: CredentialEdit, dialect: protocol.Codec = .@"open-responses/1" },
     edit: struct { expected: SavedRevision, patch: ConnectionPatch },
     remove: SavedRevision,
 };
@@ -669,16 +675,19 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
             .label = change.add.label,
             .base_url = change.add.base_url,
             .credential = change.add.credential,
+            .dialect = change.add.dialect,
         };
+        if (patch.dialect) |dialect| if (served_connection.codecFamily(dialect) != .responses)
+            return invalid(failure, "formats", "the request format must be a Responses dialect");
         const entry = if (index) |i| edit: {
             const slot = &list.array.items[i];
             slot.object = try slot.object.clone(gpa);
+            if (patch.dialect) |dialect| try putDialect(gpa, slot, dialect, failure);
             break :edit slot;
         } else add: {
             try list.array.append(try jsonValue(gpa, .{
                 .name = name,
-                // An added endpoint may be any Responses server; only the plain shape is safe to assume.
-                .formats = .{.{ .family = "responses", .dialect = "open-responses/1", .web_search = false }},
+                .formats = .{.{ .family = "responses", .dialect = @tagName(patch.dialect.?), .web_search = false }},
                 .headers = &[_]std.json.Value{},
                 .refusals = &[_]std.json.Value{},
                 .assign = &[_]std.json.Value{},
@@ -698,6 +707,21 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
     }
     try replaceConnectionList(gpa, document, list);
     return .{ .write = .{ .document = document.*, .receipt = .{ .named = check }, .key = key } };
+}
+
+/// Sets the dialect of a saved entry's one Responses format, copying what it changes so the prior document stays intact.
+fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, dialect: protocol.Codec, failure: *start_report.Failure) !void {
+    const formats = entry.object.get("formats") orelse return invalid(failure, "formats", "this connection has no Responses format to change");
+    if (formats != .array or formats.array.items.len != 1 or formats.array.items[0] != .object)
+        return invalid(failure, "formats", "only a connection with one Responses format can change its request format");
+    const family = formats.array.items[0].object.get("family") orelse .null;
+    if (family != .string or !std.mem.eql(u8, family.string, "responses"))
+        return invalid(failure, "formats", "only a connection with one Responses format can change its request format");
+    var format: std.json.Value = .{ .object = try formats.array.items[0].object.clone(gpa) };
+    try put(gpa, &format, "dialect", .{ .string = @tagName(dialect) });
+    var list: std.json.Array = .init(gpa);
+    try list.append(format);
+    try put(gpa, entry, "formats", .{ .array = list });
 }
 
 const check_worker = @import("connection_check_worker.zig");
@@ -2326,6 +2350,69 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     try std.testing.expectEqual(.reserved, std.meta.activeTag(try editSavedConnection(init, dir, beta, add, &failure)));
 }
 
+test "the connection form saves the request format it shows, and changes only the dialect of a saved format" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    var failure: start_report.Failure = undefined;
+    const gateway = served_connection.Name.parse("gateway").?;
+    _ = try editSavedConnection(init, dir, gateway, .{ .add = .{
+        .label = "Gateway",
+        .base_url = "http://localhost:42069/v1",
+        .credential = .keyless,
+        .dialect = .@"openai-responses/2",
+    } }, &failure);
+    var added = (try inspectSavedConnection(init, dir, gateway, gpa, &failure)).?;
+    defer added.deinit(gpa);
+    try std.testing.expectEqual(@as(?protocol.Codec, .@"openai-responses/2"), added.dialect);
+    try std.testing.expectError(error.SettingsInvalid, editSavedConnection(init, dir, served_connection.Name.parse("messages").?, .{ .add = .{
+        .label = "Messages",
+        .base_url = "http://localhost:42069/v1",
+        .credential = .keyless,
+        .dialect = .@"anthropic-messages/1",
+    } }, &failure));
+
+    const alpha = served_connection.Name.parse("alpha").?;
+    const raw_alpha =
+        \\[{
+        \\ "name":"alpha", "label":"Alpha", "base_url":"https://example.test/v1",
+        \\ "credential":{"kind":"key","source":{"kind":"command","command":"exit 1"},"placement":"bearer"},
+        \\ "formats":[{"family":"responses","dialect":"openai-responses/3","path":"/custom","web_search":true}],
+        \\ "headers":[], "refusals":[], "assign":[], "models":{"list":"openai"}
+        \\}]
+    ;
+    try savedEdit(init, dir, "connections", raw_alpha, &failure);
+    var before = (try inspectSavedConnection(init, dir, alpha, gpa, &failure)).?;
+    defer before.deinit(gpa);
+    try std.testing.expectError(error.SettingsInvalid, editSavedConnection(init, dir, alpha, .{ .edit = .{
+        .expected = before.revision,
+        .patch = .{ .dialect = .@"anthropic-messages/1" },
+    } }, &failure));
+    const edited = try editSavedConnection(init, dir, alpha, .{ .edit = .{
+        .expected = before.revision,
+        .patch = .{ .dialect = .@"open-responses/1" },
+    } }, &failure);
+    try std.testing.expectEqual(.committed, std.meta.activeTag(edited));
+    var after = (try inspectSavedConnection(init, dir, alpha, gpa, &failure)).?;
+    defer after.deinit(gpa);
+    try std.testing.expectEqual(@as(?protocol.Codec, .@"open-responses/1"), after.dialect);
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const doc = try saved(init, arena.allocator(), dir, settings, &failure);
+    var expected = (try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
+    try put(arena.allocator(), &expected.object.getPtr("formats").?.array.items[0], "dialect", .{ .string = "open-responses/1" });
+    try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[0]);
+}
+
 test "saved connection detail is safe to read offline and carries the entry revision" {
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -2350,6 +2437,7 @@ test "saved connection detail is safe to read offline and carries the entry revi
     try std.testing.expectEqual(name, before.name);
     try std.testing.expectEqual(.key, before.credential);
     try std.testing.expectEqualStrings("/responses", before.responses_path.?.slice());
+    try std.testing.expectEqual(@as(?protocol.Codec, .@"open-responses/1"), before.dialect);
     try std.testing.expectEqual(added.committed.expected.entry, before.revision);
     {
         // An added endpoint speaks the plain Responses shape: OpenAI's own input items are refused elsewhere.

@@ -20,6 +20,8 @@ pub const Screen = union(enum) {
         base_url: Bounded(endpoint_bytes),
         responses_path: ?Bounded(endpoint_bytes) = null,
         keyless: bool = false,
+        /// The saved Responses format's dialect; null when the connection has another shape of formats.
+        dialect: ?connection.Codec = null,
     },
     remove: Target,
 
@@ -57,8 +59,30 @@ pub const Authentication = enum {
     }
 };
 
+/// Which request shape a Responses connection sends. The form offers these two; any other saved
+/// dialect (`openai-responses/1` or `/3`) reads as OpenAI and is kept unless the person picks again.
+pub const RequestFormat = enum {
+    /// Open Responses: what any Responses server accepts. New endpoints start here.
+    open_responses,
+    /// OpenAI's API, with its own input items.
+    openai_responses,
+
+    pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses" };
+
+    pub fn of(saved: connection.Codec) RequestFormat {
+        return if (saved == .@"open-responses/1") .open_responses else .openai_responses;
+    }
+
+    pub fn dialect(self: RequestFormat) connection.Codec {
+        return switch (self) {
+            .open_responses => .@"open-responses/1",
+            .openai_responses => .@"openai-responses/2",
+        };
+    }
+};
+
 /// The form's fields, top to bottom.
-pub const Field = enum { label, url, authentication, source };
+pub const Field = enum { label, url, authentication, source, format };
 
 /// Where a bracketed paste goes: nowhere yet, into the field it started in, or away because it
 /// started outside a text field or the field lost focus mid-paste.
@@ -71,13 +95,35 @@ pub const CheckEvent = union(enum) { invalidate, submitted, failed_to_submit, an
 pub const State = struct {
     screen: Screen,
     authentication: Authentication,
+    /// Null where the form offers no choice: removal, or a saved connection without one Responses format.
+    format: ?RequestFormat,
     submitted: bool = false,
     check: Check = .idle,
     paste: Paste = .idle,
 
-    /// A new form keeps an edited connection's current key source; a new connection starts keyless.
+    /// A new form keeps an edited connection's current key source and request format; a new connection
+    /// starts keyless, on Open Responses.
     pub fn opened(screen: Screen) State {
-        return .{ .screen = screen, .authentication = if (screen == .add) .keyless else .keep };
+        return .{
+            .screen = screen,
+            .authentication = if (screen == .add) .keyless else .keep,
+            .format = switch (screen) {
+                .add => .open_responses,
+                .edit => |saved| if (saved.dialect) |dialect| if (connection.codecFamily(dialect) == .responses) RequestFormat.of(dialect) else null else null,
+                .remove => null,
+            },
+        };
+    }
+
+    /// The dialect a save writes: always for a new connection, and for an edit only when the person
+    /// picked a different format, so an unchanged `/1` or `/3` stays as saved.
+    pub fn dialectChange(self: *const State) ?connection.Codec {
+        const format = self.format orelse return null;
+        return switch (self.screen) {
+            .add => format.dialect(),
+            .edit => |saved| if (RequestFormat.of(saved.dialect.?) == format) null else format.dialect(),
+            .remove => null,
+        };
     }
 
     /// Moves the connection test along; true when a test in flight must be cancelled.
@@ -100,6 +146,31 @@ test "a new connection starts keyless and an edited or removed one keeps its key
     try std.testing.expectEqual(Authentication.keep, State.opened(.{ .edit = .{ .target = target, .base_url = .{} } }).authentication);
 }
 
+test "the request format starts from the saved dialect and a save writes it only when picked anew" {
+    const target: Target = .{ .name = connection.Name.parse("work").?, .label = .{}, .revision = @splat(0) };
+    var added: State = .opened(.add);
+    try std.testing.expectEqual(@as(?RequestFormat, .open_responses), added.format);
+    try std.testing.expectEqual(@as(?connection.Codec, .@"open-responses/1"), added.dialectChange());
+    added.format = .openai_responses;
+    try std.testing.expectEqual(@as(?connection.Codec, .@"openai-responses/2"), added.dialectChange());
+    try std.testing.expectEqual(@as(?RequestFormat, null), State.opened(.{ .remove = target }).format);
+    const Case = struct { saved: ?connection.Codec, shown: ?RequestFormat, unchanged: ?connection.Codec, switched: ?connection.Codec };
+    for ([_]Case{
+        .{ .saved = null, .shown = null, .unchanged = null, .switched = null },
+        .{ .saved = .@"anthropic-messages/1", .shown = null, .unchanged = null, .switched = null },
+        .{ .saved = .@"open-responses/1", .shown = .open_responses, .unchanged = null, .switched = .@"openai-responses/2" },
+        .{ .saved = .@"openai-responses/1", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
+        .{ .saved = .@"openai-responses/2", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
+        .{ .saved = .@"openai-responses/3", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
+    }) |case| {
+        var state: State = .opened(.{ .edit = .{ .target = target, .base_url = .{}, .dialect = case.saved } });
+        try std.testing.expectEqual(case.shown, state.format);
+        try std.testing.expectEqual(case.unchanged, state.dialectChange());
+        if (state.format) |shown| state.format = if (shown == .open_responses) .openai_responses else .open_responses;
+        try std.testing.expectEqual(case.switched, state.dialectChange());
+    }
+}
+
 test "a connection test settles once, and only a pending one is cancelled" {
     const Case = struct { from: Check, event: CheckEvent, to: Check, cancel: bool };
     for ([_]Case{
@@ -112,7 +183,7 @@ test "a connection test settles once, and only a pending one is cancelled" {
         .{ .from = .{ .finished = "ok" }, .event = .invalidate, .to = .idle, .cancel = false },
         .{ .from = .idle, .event = .failed_to_submit, .to = .{ .finished = "Could not start the connection test. Try again." }, .cancel = false },
     }) |case| {
-        var state: State = .{ .screen = .add, .authentication = .keyless, .check = case.from };
+        var state: State = .{ .screen = .add, .authentication = .keyless, .format = .open_responses, .check = case.from };
         try std.testing.expectEqual(case.cancel, state.updateCheck(case.event));
         try std.testing.expectEqualDeep(case.to, state.check);
     }
