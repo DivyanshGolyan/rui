@@ -75,12 +75,13 @@ raise SystemExit(7)
 import os
 import signal
 
-def on_int(_signum, _frame):
-    print('interrupt reached gate', flush=True)
-    os.kill(1, signal.SIGTERM)
-
-signal.signal(signal.SIGINT, on_int)
+# Wait for the interrupt with it blocked: a handler plus pause() hangs when the signal lands
+# between the handler check and the pause call. SIGTERM's default action needs no handler.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
 os.kill(1, signal.SIGINT)
+signal.sigwait({signal.SIGINT})
+print('interrupt reached gate', flush=True)
+os.kill(1, signal.SIGTERM)
 while True:
     signal.pause()
 """)
