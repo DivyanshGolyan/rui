@@ -1,9 +1,11 @@
 const std = @import("std");
 const message_operands = @import("message_operands.zig");
 const utf8_validation = @import("utf8_validation.zig");
+const input_bytes = @import("input_bytes.zig");
 const socket_os = @import("os").socket;
 const platform = @import("platform.zig");
 const host_endpoint = @import("host_endpoint.zig");
+const upgrade_discovery = @import("upgrade_discovery.zig");
 const protocol = @import("protocol.zig");
 const line_wire = @import("line_wire.zig");
 const Bounded = @import("bounded.zig").Bounded;
@@ -1027,7 +1029,7 @@ fn readForeignHost(allocator: std.mem.Allocator, io: std.Io, pid: c_int, directo
     var snapshot = try identity.snapshot(wiping.allocator(), pid);
     defer snapshot.deinit(wiping.allocator());
     const facts = try reader.status(allocator, io, snapshot.executable, directory, until);
-    if ((reader.generation(pid) catch 0) != snapshot.started) return error.HostPeerPidMismatch;
+    try (upgrade_discovery.Process{ .pid = pid, .started = snapshot.started }).confirm(pid, reader.generation(pid) catch null);
     return facts;
 }
 
@@ -1056,17 +1058,16 @@ pub fn observeHostForUpgradeAtSocket(allocator: std.mem.Allocator, io: std.Io, s
     const fd = connection: {
         while (true) {
             const connected = connectRequest(.{ .io = io }, address, @min(until, refusedConnectWindow(io))) catch |err| {
-                if (err == error.ConnectionRefused) {
-                    const remaining = connect_until - std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
-                    if (remaining > 0) {
-                        try std.Io.sleep(io, .fromNanoseconds(@intCast(@min(remaining, 25 * std.time.ns_per_ms))), .awake);
+                const remaining = connect_until - std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+                switch (upgrade_discovery.connectFailure(err, remaining)) {
+                    .pause_ns => |pause| {
+                        try std.Io.sleep(io, .fromNanoseconds(pause), .awake);
                         if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds < connect_until) continue;
-                    }
+                        return .{ .unanswered = err };
+                    },
+                    .unanswered => return .{ .unanswered = err },
+                    .failed => return err,
                 }
-                return switch (err) {
-                    error.ConnectionRefused, error.FileNotFound => .{ .unanswered = err },
-                    else => err,
-                };
             };
             break :connection connected;
         }
@@ -1087,7 +1088,7 @@ pub fn observeHostForUpgradeAtSocket(allocator: std.mem.Allocator, io: std.Io, s
     const paths = try resolveClientPaths(io, supplied);
     if (!std.mem.eql(u8, paths.socket.slice(), socket_path)) return error.HostSocketStoreMismatch;
     const observed = try observeHostForUpgradeAt(allocator, io, &paths, until, .{});
-    if (observed.pid != pid or (identity.generation(pid) catch 0) != snapshot.started) return error.HostPeerPidMismatch;
+    try (upgrade_discovery.Process{ .pid = pid, .started = snapshot.started }).confirm(observed.pid, identity.generation(pid) catch null);
     return .{ .observed = observed };
 }
 
@@ -1242,6 +1243,7 @@ pub fn discoverUpgradeHosts(allocator: std.mem.Allocator, io: std.Io, cancellati
         var snapshot = identity.snapshot(allocator, pid) catch continue;
         defer snapshot.deinit(allocator);
         if (!@import("serve_grammar.zig").serving(snapshot.argv) or knownUpgradeProcess(candidates.items, pid, snapshot.started)) continue;
+        const process: upgrade_discovery.Process = .{ .pid = pid, .started = snapshot.started };
         var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = allocator };
         var arena = std.heap.ArenaAllocator.init(wiping.allocator());
         defer arena.deinit();
@@ -1262,9 +1264,9 @@ pub fn discoverUpgradeHosts(allocator: std.mem.Allocator, io: std.Io, cancellati
                 break :result if (readMovedHost(allocator, io, pid, paths.selector())) |observed| .{ .observed = observed } else |failure| .{ .failed = failure };
             };
             defer peer.deinit(allocator);
-            if (peer.pid != pid or peer.started != snapshot.started) break :result .{ .failed = error.HostPeerPidMismatch };
+            process.confirm(peer.pid, peer.started) catch |err| break :result .{ .failed = err };
             const observed = observeHostForUpgrade(allocator, io, directory, null) catch |err| break :result .{ .failed = err };
-            if (observed.pid != pid or (identity.generation(pid) catch 0) != snapshot.started) break :result .{ .failed = error.HostPeerPidMismatch };
+            process.confirm(observed.pid, identity.generation(pid) catch null) catch |err| break :result .{ .failed = err };
             break :result .{ .observed = observed };
         };
         try appendUpgradeCandidate(allocator, &candidates, candidate);
@@ -2768,18 +2770,15 @@ fn writeMessageRequest(capture: *Capture, store: []const u8, key: []const u8, in
     }
     if (input.operands.len != 0) {
         try capture.writeMessageOperands(input.operands, input.operand_stdin);
-        if (messageRequireModel(input))
-            try capture.writeRequest(protocol.message_request.require_model, .{});
-        try capture.writeRequest(protocol.message_request.tail, .{});
-        return;
+    } else {
+        try capture.writeRequest(protocol.message_request.text, .{});
+        switch (try message_operands.TextSource.of(input.text, input.text_path)) {
+            .inline_text => |value| try capture.writeJsonString(value),
+            .stdin => try capture.writeJsonFileBounded(input.text_path, protocol.max_sqlite_content_bytes, true),
+            .file => |path| try capture.writeJsonFile(path),
+        }
+        try capture.writeRequest(protocol.message_request.text_tail, .{});
     }
-    try capture.writeRequest(protocol.message_request.text, .{});
-    switch (try message_operands.TextSource.of(input.text, input.text_path)) {
-        .inline_text => |value| try capture.writeJsonString(value),
-        .stdin => try capture.writeJsonFileBounded(input.text_path, protocol.max_sqlite_content_bytes, true),
-        .file => |path| try capture.writeJsonFile(path),
-    }
-    try capture.writeRequest(protocol.message_request.text_tail, .{});
     if (messageRequireModel(input))
         try capture.writeRequest(protocol.message_request.require_model, .{});
     try capture.writeRequest(protocol.message_request.tail, .{});
@@ -3107,9 +3106,7 @@ const Capture = struct {
                 else => return self.failInput(read, err),
             };
             if (count == 0) break;
-            const next = std.math.add(u64, decoded_bytes, count) catch return self.failInput(.input_parse, error.ContentTooLarge);
-            if (next > limit) return self.failInput(.input_parse, error.ContentTooLarge);
-            decoded_bytes = next;
+            decoded_bytes = input_bytes.admit(decoded_bytes, count, limit) catch |err| return self.failInput(.input_parse, err);
             validator.feed(buffer[0..count]) catch |err| return self.failInput(.input_parse, err);
             if (schema) {
                 for (buffer[0..count]) |byte| {
@@ -3125,9 +3122,12 @@ const Capture = struct {
             } else std.json.Stringify.encodeJsonStringChars(buffer[0..count], .{}, &self.writer.interface) catch
                 return self.writer.err orelse error.WriteFailed;
         }
-        if (!validator.complete()) return self.failInput(.input_parse, error.InvalidUtf8);
-        if (schema and !encoder.done) return self.failInput(.input_parse, error.InvalidOutputSchema);
-        if (require_text and decoded_bytes == 0) return self.failInput(.input_parse, error.EmptyMessageInput);
+        input_bytes.finish(.{
+            .utf8_complete = validator.complete(),
+            .schema_done = if (schema) encoder.done else null,
+            .require_text = require_text,
+            .decoded = decoded_bytes,
+        }) catch |err| return self.failInput(.input_parse, err);
         if (!schema) try self.write("\"");
     }
 

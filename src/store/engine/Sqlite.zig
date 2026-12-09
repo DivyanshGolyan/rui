@@ -257,8 +257,8 @@ pub inline fn nextRow(statement: ?Statement) Failure!bool {
     };
 }
 
-pub inline fn decodeRow(comptime Row: type, statement: ?Statement, row: *Row) error{CorruptStore}!void {
-    return sqlite.decodeRow(Row, handleOf(statement), row);
+pub inline fn decodeRow(comptime Row: type, statement: ?Statement, row: *Row, heads: ?*rsql.HeadsRead) error{CorruptStore}!void {
+    return sqlite.decodeRow(Row, handleOf(statement), row, heads);
 }
 
 pub inline fn stepWrite(self: *const Sqlite, statement: ?Statement) Failure!u64 {

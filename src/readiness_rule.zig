@@ -142,6 +142,10 @@ fn takesInput(turn: Turn) bool {
     return current.own and takesLaterInput(turn) and continuesWithInput(current);
 }
 
+pub fn continuesWithoutInput(current: Current) bool {
+    return continuesIn(current, &turn_policy.continues_without_input);
+}
+
 fn continuesWithInput(current: Current) bool {
     return continuesIn(current, &turn_policy.continues_with_input);
 }

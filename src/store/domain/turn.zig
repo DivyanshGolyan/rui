@@ -114,7 +114,7 @@ pub const SavedReport = struct {
 };
 
 pub const stopped_turn = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position FROM turn t JOIN session s ON s.session_ref=t.session_ref " ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head FROM turn t JOIN session s ON s.session_ref=t.session_ref " ++
         "WHERE t.turn_id=?1 AND t.outcome_code IS NULL " ++
         "AND EXISTS(SELECT 1 FROM command stop WHERE stop.selected_turn_id=t.turn_id) " ++
         "AND NOT EXISTS(SELECT 1 FROM action_operation action " ++
@@ -171,6 +171,7 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
         .report_code_cut = report.code.cut,
         .report_message_cut = report.message.cut,
     });
+    positions.event(.turn_closed);
     try positions.queueEnding(a, turn_id);
 }
 
@@ -201,6 +202,7 @@ pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64)
     try queueClose(a, try a.positions(row.session), turn_id, .cancelled);
 }
 
-pub fn queueContinuation(a: anytype, turn_id: u64, session: rsql.SessionHead) void {
+pub fn queueContinuation(a: anytype, turn_id: u64, session: rsql.SessionHead) error{TooManyPositionClaims}!void {
     a.write(record_continuation, .{ .turn_id = turn_id, .session = session });
+    (try a.positions(session)).event(.{ .continuation_recorded = .{ .turn = turn_id } });
 }

@@ -13,6 +13,7 @@ const historical_domain = @import("../domain/historical.zig");
 const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const sqlite = @import("../sqlite.zig");
+const rsql = @import("../rsql.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const ContentReader = content_domain.ContentReader;
@@ -657,7 +658,7 @@ test "runnable discovery measures eligible ineligible and history populations in
             var session_ref: protocol.Bounded(protocol.max_session_bytes) = .{};
             try sqlite.readText(statement, 0, &session_ref);
             if (!session_ref.eql("000000")) return error.RunnableSelectionFailed;
-            const first_admission = c.sqlite3_column_int64(statement, 3);
+            const first_admission = c.sqlite3_column_int64(statement, rsql.session_head_names.len);
             if (c.sqlite3_step(statement) != c.SQLITE_DONE) return error.RunnableSelectionFailed;
             return .{
                 .steps = c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 0),
@@ -673,7 +674,7 @@ test "runnable discovery measures eligible ineligible and history populations in
                 const statement = try sqlite.prepare(database, runnable_selection_sql);
                 defer _ = c.sqlite3_finalize(statement);
                 if (c.sqlite3_step(statement) != c.SQLITE_ROW) return error.RunnableSelectionFailed;
-                const first_admission = c.sqlite3_column_int64(statement, 3);
+                const first_admission = c.sqlite3_column_int64(statement, rsql.session_head_names.len);
                 if (first_admission != index + 1) return error.RunnableSelectionFailed;
                 if (c.sqlite3_step(statement) != c.SQLITE_DONE) return error.RunnableSelectionFailed;
                 total_steps += c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 0);
@@ -759,6 +760,7 @@ test "model admission work excludes failed historical Operation population" {
 
             var measured: @This() = .{};
             const admitted = blk: {
+                storage.testing_head_oracle = false;
                 c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, &measured);
                 defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
                 break :blk (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -827,6 +829,7 @@ test "model admission work excludes accepted compaction base history" {
             try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "");
             var measured: @This() = .{};
             const admitted = blk: {
+                storage.testing_head_oracle = false;
                 c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, &measured);
                 defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
                 break :blk (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -923,6 +926,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
             try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "");
             var measured: @This() = .{};
             const admitted = blk: {
+                storage.testing_head_oracle = false;
                 c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, &measured);
                 defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
                 break :blk (try storage.admitNextModelAttempt(.{}) orelse return error.MissingPressureAdmission).permit.binding;

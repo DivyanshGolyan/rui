@@ -125,6 +125,7 @@ pub const Store = struct {
     group_outlived: bool = false,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
+    testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).served;
@@ -136,6 +137,10 @@ pub const Store = struct {
 
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
+    }
+
+    pub fn headsRead(self: *Store) *rsql.HeadsRead {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).heads_read;
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -2612,6 +2617,7 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
+    heads_read: rsql.HeadsRead,
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
@@ -2643,7 +2649,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 16248;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23624 or scratch_bytes != @sizeOf(command_domain.Configuring))
+    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != @sizeOf(command_domain.Configuring))
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes and the configuring scratch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -2658,6 +2664,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
+    owned.heads_read = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     owned.ring.mutex = .init;
     const ring: *change_ring.Ring = &owned.ring.under_lock;
@@ -3306,7 +3313,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         defer self.engine.endStatement(statement);
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
-        try self.engine.decodeRow(Ceiling.Row, statement, &row);
+        try self.engine.decodeRow(Ceiling.Row, statement, &row, null);
         self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling) + 1);
     };
     try self.engine.finishPass();

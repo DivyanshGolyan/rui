@@ -1363,7 +1363,7 @@ pub fn countAfterCommit(storage: *Store) !u64 {
     const mysql = &storage.engine.mysql;
     if (!try mysql.nextRow()) return error.TestUnexpectedResult;
     var row: live_count.Row = undefined;
-    try mysql.decodeRow(live_count.Row, &row);
+    try mysql.decodeRow(live_count.Row, &row, null);
     mysql.endStatement();
     try mysql.finishPass();
     return row.n;
@@ -1842,7 +1842,7 @@ fn liveReadEpoch(storage: *Store) !u64 {
     try mysql.startPass();
     try std.testing.expect(try mysql.nextRow());
     var row: live_epoch.Row = undefined;
-    try mysql.decodeRow(live_epoch.Row, &row);
+    try mysql.decodeRow(live_epoch.Row, &row, null);
     try std.testing.expect(!try mysql.nextRow());
     mysql.endStatement();
     try mysql.finishPass();

@@ -577,8 +577,14 @@ fn fixtureText(comptime text: [:0]const u8) [:0]const u8 {
 
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
-    if (storage.engine == .mysql) return mysql_testing.exec(storage, sql, args);
-    return sqliteExec(storage.sqliteDatabase(), sql, args);
+    if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try forgetHeads(storage);
+}
+
+fn forgetHeads(storage: *Store) !void {
+    const sql = "UPDATE session SET head=NULL WHERE head IS NOT NULL";
+    if (storage.engine == .mysql) return mysql_testing.exec(storage, sql, .{});
+    return sqliteExec(storage.sqliteDatabase(), sql, .{});
 }
 
 pub fn setLoadedToolsForTesting(storage: *Store, session: []const u8, source: []const u8) !void {

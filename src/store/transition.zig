@@ -284,6 +284,7 @@ pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, fau
     core.raw = null;
     if (@FieldType(State, "reader") != void) core.reader.init(entry);
     if (T.commit != .none) core.writer.init(entry);
+    if (@FieldType(State, "reader") != void and T.commit != .none) core.reader.readHeadsFor(&core.writer);
     defer if (@FieldType(State, "reader") != void) core.reader.deinit();
     defer if (T.commit != .none) core.writer.deinit();
     const result = drive(T, t, &core);

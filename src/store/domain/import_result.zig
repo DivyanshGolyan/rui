@@ -31,7 +31,7 @@ fn code(outcome: Outcome) action_domain.ActionResolutionCode {
 }
 
 const open_call = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position " ++
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,s.head,action.background_position IS NOT NULL AS background " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
@@ -40,7 +40,7 @@ const open_call = rsql.Read(.{
         "AND call_id.digest=?2 AND call_id.byte_length=?3 AND call_id.private=0 AND " ++
         action_domain.offered_name_sql ++ " AND " ++ tool_record.sql.runnerTest("tool.owner", "tool.name", .imported) ++ " ORDER BY action.action_id LIMIT 1",
     .Args = struct { session: []const u8, digest: [32]u8, length: u64 },
-    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead },
+    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool },
     .cardinality = .optional,
 });
 
@@ -84,7 +84,7 @@ pub const ResolveImported = struct {
             .saved => |saved| saved.content_id,
         };
         const binding: action_domain.ActionAttemptBinding = .{ .action_id = found.action_id.get(), .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() };
-        try action_domain.queueResolution(r, binding, found.session, code(input.outcome), content_id, .call_line);
+        try action_domain.queueResolution(r, binding, found.session, code(input.outcome), content_id, .call_line, found.background);
         input.step.queueAdvance(r, found.session, .{ .operation = binding.parent_operation_id, .lost_calls = @intFromBool(input.outcome == .lost) });
         return .commit;
     }

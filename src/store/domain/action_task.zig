@@ -24,7 +24,7 @@ pub const Handle = struct {
 const attempted_sql = std.fmt.comptimePrint("action.attempt_ordinal={d}", .{attempt.action_attempt_ordinal});
 
 const hand_facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,operation.turn_id,action.background_position IS NOT NULL AS background," ++
         rules.render(action.actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
@@ -77,7 +77,7 @@ pub const HandToServer = struct {
         if (found.stopped) return error.SupersededByControl;
         const handle = t.input.handle;
         r.write(insert, .{ .action_id = binding.action_id, .server = handle.server, .task_id = handle.task_id, .ttl_ms = handle.ttl_ms, .poll_interval_ms = handle.poll_interval_ms, .session = found.session });
-        if (!found.background) _ = try action_control.background(r, .{ .action_id = binding.action_id, .turn_id = binding.turn_id, .session = found.session }, &t.receipt, t.text);
+        if (!found.background) _ = try action_control.background(r, .{ .action_id = binding.action_id, .operation_id = binding.parent_operation_id, .turn_id = binding.turn_id, .session = found.session }, &t.receipt, t.text);
         return .commit;
     }
 

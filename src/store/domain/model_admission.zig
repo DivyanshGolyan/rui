@@ -1215,6 +1215,7 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
 pub const Opening = struct {
     session: rsql.SessionHead,
     turn: ?u64,
+    retry_start: bool = false,
     first_admission: u64,
     cutoff: u64,
     bound: u64,
@@ -1247,12 +1248,14 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     const session = opening.session;
     const turn_id = opening.turn orelse try r.identity(.turn_id);
     const operation_id = try r.identity(.operation_id);
+    const positions = try r.positions(session);
     if (opening.turn == null) {
         r.write(insert_turn, .{ .turn_id = turn_id, .session = session, .first_admission = opening.first_admission, .cutoff = opening.cutoff, .operation_id = operation_id });
+        positions.event(.{ .turn_opened = .{ .turn = turn_id, .first_admission = opening.first_admission, .input_cutoff = opening.cutoff, .operation = operation_id, .retry_start = opening.retry_start } });
     } else {
         r.write(continue_turn, .{ .turn_id = turn_id, .cutoff = opening.cutoff, .operation_id = operation_id, .session = session });
+        positions.event(.{ .turn_continued = .{ .input_cutoff = opening.cutoff, .operation = operation_id } });
     }
-    const positions = try r.positions(session);
     if (opening.agents_md != 0) r.writeCount(project_agents_md, .{
         .session = session,
         .turn_id = turn_id,
@@ -1300,6 +1303,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         .unlisted_output_limit = @import("../../product_defaults.zig").unlisted_output_limit,
         .import_ordinal = values.import_ordinal,
     });
+    positions.event(.{ .operation_opened = .{ .turn = turn_id, .operation = operation_id, .response = !values.compaction } });
     return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
 
@@ -1596,6 +1600,7 @@ pub const AdmitModel = struct {
         const opened = try queueOpen(r, &.{
             .session = admitting.session,
             .turn = if (selection.turn_id) |existing| existing.get() else null,
+            .retry_start = selection.session_retry and first_admission == selection.cutoff.get(),
             .first_admission = first_admission,
             .cutoff = selection.cutoff.get(),
             .bound = selected,
@@ -1800,6 +1805,7 @@ pub const AdmitRetry = struct {
             .now_ms = t.choice.now_ms,
             .session = chosen.session,
         });
+        (try r.positions(chosen.session)).event(.{ .attempt_started = .{ .operation = chosen.operation_id.get(), .attempt_ordinal = chosen.attempt_ordinal.get() + 1 } });
         if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
         return .commit;
     }

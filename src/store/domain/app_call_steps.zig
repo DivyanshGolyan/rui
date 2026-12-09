@@ -14,7 +14,7 @@ const rules = @import("../rules/rule.zig");
 const ActionAttemptBinding = @import("../../attempt.zig").ActionAttemptBinding;
 
 const oldest_due = rsql.Read(.{
-    .sql = "SELECT action.action_id,s.session_ref,s.workspace_key,s.next_position FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
+    .sql = "SELECT action.action_id,s.session_ref,s.workspace_key,s.next_position,s.head FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 ORDER BY action.app_wait_until,action.action_id LIMIT 1",
     .Args = struct { now_ms: u64 },
     .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead },
@@ -24,7 +24,7 @@ const oldest_due = rsql.Read(.{
 const oldest_waiting = rsql.Read(.{
     .sql = "SELECT action.action_id,action.app_wait_ms AS wait_ms,action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++
         "action.attempt_ordinal<>0 AS claimed," ++ rules.render(action.directStop("action")) ++ " AS direct_stop," ++
-        "s.session_ref,s.workspace_key,s.next_position " ++
+        "s.session_ref,s.workspace_key,s.next_position,s.head " ++
         "FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND action.resolution_code IS NULL " ++
@@ -134,7 +134,7 @@ pub const ExpireOne = struct {
             const held = &(t.held orelse return error.ActionSelectionChanged);
             try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, .indeterminate);
         } else {
-            try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get() }, waiting.session, .failed, content_id, .call_line);
+            try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get() }, waiting.session, .failed, content_id, .call_line, waiting.background);
             try t.final_input.admit(r, &waiting.session, action_id, content_id, .{ .background = waiting.background, .stopped = false });
         }
         app_call.endWait(r, action_id, waiting.session);
@@ -177,7 +177,7 @@ const offered = rsql.Read(.{
 });
 
 const claim_facts = rsql.Read(.{
-    .sql = "SELECT action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position FROM action_operation action " ++
+    .sql = "SELECT action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,s.head FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         "JOIN session s ON s.session_ref=action.session_ref WHERE action.action_id=?1 AND " ++ action.ready_sql,
     .Args = struct { action_id: u64 },
@@ -218,7 +218,7 @@ const OfferedChoice = struct {
 pub const max_served = 64;
 
 const held_by_handle = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position," ++
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,s.head," ++
         "(" ++ action.offeredCallSelectSql("action", "operation", "tool.name") ++ " LIMIT 1) AS name FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.sender_handle=?1 AND action.resolution_code IS NULL AND action.attempt_ordinal=1",
