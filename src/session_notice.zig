@@ -38,15 +38,11 @@ pub const Presentation = struct {
 const rejection_suffix = " · " ++ keyWords(.discard);
 pub const too_large: Say = .attention("Environment too large; nothing sent · " ++ keyWords(.status));
 
-/// Why the Host refused a send: the Session's provider is not served (named when the chat knows it), or the Host's code
-/// for a send of this kind.
 pub const Rejection = union(enum) {
     unserved: ?@import("connection.zig").Name,
     code: struct { kind: submission.Kind, code: []const u8 },
 };
 
-/// Writes a refused send's line for the failure bar: the provider and its fix, or what was refused by its kind and the
-/// Host's code as one safe line; then how to discard it.
 pub fn writeRejection(writer: *std.Io.Writer, why: Rejection) !void {
     switch (why) {
         .unserved => |provider| try writeUnserved(writer, provider),

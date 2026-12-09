@@ -1,8 +1,3 @@
-//! The Host's ready set: which Sessions have dispatch work, kept from the Sessions each commit touched instead of
-//! scanning every open agent. Plain reads of a batch of Sessions' own rows give the facts `readiness_rule` decides
-//! from, and the same facts tell whether each read Session's open Turn agrees with itself (`readiness_rule.consistent`);
-//! the `readiness` statement derives the same answer in SQL, rebuilds the set over every Session with open work when
-//! the touched record cannot be trusted, and is the rule's test oracle.
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
@@ -57,9 +52,6 @@ const Row = struct {
     retry_waiting: bool,
 };
 
-/// Sessions from `from` on, in Session order: every one when `every`, else those that can have dispatch work (an
-/// open Turn, a queued input or an unresolved Action). The rebuild reads every Session with work; test builds read one
-/// Session (its own ref, every, one row) to check the plain reads against it.
 const readiness = rsql.Read(.{
     .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_code IS NULL UNION " ++
@@ -71,19 +63,15 @@ const readiness = rsql.Read(.{
     .compound = true,
 });
 
-/// Queues a read of every Session with dispatch work into `visitor`.
 fn readOpen(reader: anytype, visitor: anytype) void {
     reader.readEach(readiness, .{ .from = "", .every = false, .limit = std.math.maxInt(u63) }, std.math.maxInt(u64), visitor);
 }
 
-/// How many Sessions one set of plain reads names: a commit's touched Sessions are read this many at a time.
-/// The highest action cutoff of each named Session's stops.
 const action_cutoffs_sql = "stopped AS (SELECT session_ref,max(action_cutoff) AS cutoff FROM command WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)";
 const action_stops_selected = "stopped.cutoff,selecting.command_key IS NOT NULL AS selected," ++ rules.render(action_domain.directStop("action")) ++ " AS direct";
 const action_stops_joins = "LEFT JOIN stopped ON stopped.session_ref=action.session_ref " ++
     "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
 
-/// The named Sessions' authorized calls not attempted or resolved, once per offered tool their name matches.
 const unstarted_calls = rsql.Read(.{
     .sql = "WITH " ++ action_cutoffs_sql ++ " SELECT action.session_ref,action.action_id,arguments.content_id IS NULL AS arguments_gone," ++
         tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,action.background_position IS NOT NULL AS background,active.outcome_code IS NULL AS turn_open," ++
@@ -109,7 +97,6 @@ const CallRow = struct {
     waits: bool,
 };
 
-/// The named Sessions' approvals not decided, with the position of each Session's newest person or peer Message.
 const undecided_approvals = rsql.Read(.{
     .sql = "WITH " ++ action_cutoffs_sql ++ ",said AS (SELECT m.session_ref,max(m.admission_position) AS position FROM admission m " ++
         "WHERE m.session_ref" ++ in_batch ++ " AND " ++ rules.render(sourced_input.message("m")) ++ " GROUP BY m.session_ref) " ++
@@ -136,7 +123,6 @@ const ApprovalRow = struct {
     said: ?rsql.Positive,
 };
 
-/// Queues the plain reads of one batch's Sessions into `into`.
 fn queueBatch(reader: anytype, into: *Batch) void {
     const args = named(into.sessions);
     for (into.found) |*found| found.* = .{};
@@ -145,14 +131,11 @@ fn queueBatch(reader: anytype, into: *Batch) void {
     reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into);
 }
 
-/// What one Session's plain reads found, parsed into the rule's values as each row lands: the Session's own facts,
-/// if it has a row, with its provider by name until `served` places it, and its Actions folded.
 const Found = struct {
     provider: connection.Name = undefined,
     session: ?readiness_rule.Session = null,
     work: readiness_rule.Work = .{},
 
-    /// Whether the Session's open Turn, if any, states facts that agree (`readiness_rule.consistent`).
     fn consistent(found: *const Found) bool {
         const session = found.session orelse return true;
         return readiness_rule.consistent(session.turn orelse return true);
@@ -165,7 +148,6 @@ const Found = struct {
     }
 };
 
-/// One batch's Sessions and where their rows land.
 const Batch = struct {
     sessions: []const change_ring.Id,
     found: []Found,
@@ -203,8 +185,6 @@ const Batch = struct {
     }
 };
 
-/// Whether any open Turn waits to retry its Operation, and whether one such retry is scheduled: what the survey read
-/// before the ready set answered it, kept for the test oracle.
 const retrying_attempt = rsql.Read(.{
     .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_call waiting @index(model_call_retry_due) " ++
         "JOIN turn waiting_turn ON waiting_turn.operation_id=waiting.operation_id AND waiting_turn.outcome_code IS NULL " ++
@@ -216,7 +196,6 @@ const retrying_attempt = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Sessions owed a stop by a parent and not yet stopped: their work ended in a commit that touched only the parent.
 const owed_children = rsql.Read(.{
     .sql = "SELECT child_ref FROM session_link WHERE settled=0",
     .Args = struct {},
@@ -265,14 +244,12 @@ fn readinessOf(row: *const Row, served: *const provider_route.Served) ready_set.
     return out;
 }
 
-/// The providers model admission may send to now: served, routed and not paused.
 pub fn admitted(gate: connection_pause.Gate) ready_set.Providers {
     var out: ready_set.Providers = .empty;
     for (gate.served.items(), 0..) |entry, position| if (gate.admits(entry.name.slice())) out.set(position);
     return out;
 }
 
-/// The lanes a call may start in now, from the loop's capacity.
 pub fn openLanes(capacity: action_domain.Capacity) ready_set.Lanes {
     const work = capacity.workInput();
     var out: ready_set.Lanes = .empty;
@@ -284,17 +261,14 @@ pub fn openLanes(capacity: action_domain.Capacity) ready_set.Lanes {
     return out;
 }
 
-/// The ready set and the record of which commits it has applied.
 pub const Ready = struct {
     set: ready_set.ReadySet = .empty,
-    /// The newest recorded generation whose touched Sessions the set has applied; null until a rebuild.
     through: ?u64 = null,
     reading: Reading = .{},
     rebuilds: u64 = 0,
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
-    /// Where reads queued with a survey or a commit's tail land, applied by `settle` once they ran.
     const Reading = struct {
         sessions: [scope_room]change_ring.Id = undefined,
         found: [scope_room]Found = undefined,
@@ -302,8 +276,6 @@ pub const Ready = struct {
         filling: Filling = undefined,
     };
 
-    /// What a queue call read, handed back to `settle`: the first `len` Sessions of the read room, or every Session
-    /// with open work; `through` is the newest recorded generation the reads cover.
     pub const Queued = union(enum) {
         sessions: struct { len: usize, through: u64 },
         everything: u64,
@@ -323,15 +295,10 @@ pub const Ready = struct {
         return ready.through != null;
     }
 
-    /// Forgets the set: the next survey rebuilds it from the Store.
     pub fn distrust(ready: *Ready) void {
         ready.through = null;
     }
 
-    /// Queues what brings the set up to the newest commit `changes` recorded: a read of each Session recorded since
-    /// the set last applied, and of `touched` when a commit's tail reads its own Sessions. When those cannot be told
-    /// (the set is not trusted, the ring forgot, or they overflow the read room), a survey rebuilds the set and a
-    /// commit's tail forgets it, for the next survey to rebuild.
     pub fn catchUp(ready: *Ready, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?Queued {
         if (ready.scope(changes, touched)) |sessions| return ready.queue(reader, sessions, changes.newest);
         if (touched != null) {
@@ -354,12 +321,10 @@ pub const Ready = struct {
         return sessions.room[0..sessions.len];
     }
 
-    /// Gathers distinct Sessions into room the set owns.
     const Collector = struct {
         room: []change_ring.Id,
         len: usize = 0,
 
-        /// Adds `id` unless it is already there; false when the room is full.
         fn add(self: *Collector, id: *const change_ring.Id) bool {
             for (self.room[0..self.len]) |*kept| if (std.mem.eql(u8, kept, id)) return true;
             if (self.len == self.room.len) return false;
@@ -382,16 +347,11 @@ pub const Ready = struct {
         return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
 
-    /// Queues a read of one Session the set holds stale work for, to apply without moving `through`.
     pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
         ready.reading.sessions[0] = session;
         return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?);
     }
 
-    /// The Sessions whose message (among those an open Turn takes, while `paused`) and continuation admission
-    /// should take next, by the providers `gate` admits; the oldest call in the lanes `capacity` opens (none when
-    /// null) and the oldest declined approval; and whether an open Turn waits to retry. Only meaningful while the
-    /// set is trusted.
     pub fn answers(ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
         return .{
             .call = if (capacity) |open| ready.set.pickAction(openLanes(open)) else null,
@@ -426,7 +386,6 @@ pub const Ready = struct {
         }
     };
 
-    /// Queues a read of every Session with open work into an emptied set; `through` is the newest recorded generation it covers.
     fn queueRebuild(ready: *Ready, reader: anytype, served: *const provider_route.Served, through: u64) Queued {
         ready.set.clear();
         ready.through = null;
@@ -435,9 +394,6 @@ pub const Ready = struct {
         return .{ .everything = through };
     }
 
-    /// Applies what the queued reads found, once they ran and any commit they rode with landed. A Session that has
-    /// no row any more leaves the set. A Session whose open Turn's facts disagree is damage: the set forgets itself
-    /// and the caller fences the Store.
     pub fn settle(ready: *Ready, queued: ?Queued, served: *const provider_route.Served) error{CorruptStore}!void {
         const reading = &ready.reading;
         switch (queued orelse return) {
@@ -475,8 +431,6 @@ pub const Ready = struct {
     };
 };
 
-/// Test builds: up to a batch of Sessions' readiness found two ways, by the plain reads and the rule and by the
-/// `readiness` statement, for a test to check that they agree.
 pub const Probe = if (@import("builtin").is_test) struct {
     ids: [batch]change_ring.Id = undefined,
     found: [batch]Found = undefined,
@@ -484,8 +438,6 @@ pub const Probe = if (@import("builtin").is_test) struct {
     statement: [batch]StatementRow = undefined,
     checks: [batch]model_admission.ScopedIdleCheck = undefined,
 
-    /// Each Session's answers, plain and from the statement (null when the Session has no row), and whether its open
-    /// Turn's facts agree, by the rule and by the scoped idle statements.
     pub const Answers = struct {
         plain: ?ready_set.Readiness,
         statement: ?ready_set.Readiness,
@@ -511,8 +463,6 @@ pub const Probe = if (@import("builtin").is_test) struct {
         };
     }
 
-    /// One Session's `readiness` row, if its read found the Session itself (it starts at the Session's ref, so it
-    /// may find a later one).
     const StatementRow = struct {
         session: change_ring.Id,
         row: ?Row = null,
@@ -526,25 +476,18 @@ pub const Probe = if (@import("builtin").is_test) struct {
     };
 } else struct {};
 
-/// Test builds: a test's raw SQL between entries stands for a database team's hand edit, which no commit recorded and
-/// the ready set sees only when it is next rebuilt.
 pub const HandEdits = if (@import("builtin").is_test) struct {
-    /// The engine's change count when the Store last left an entry.
     seen: i64 = 0,
 
     pub fn left(edits: *HandEdits, total: i64) void {
         edits.seen = total;
     }
 
-    /// Forgets the set when rows changed since the Store last left an entry.
     pub fn entering(edits: *const HandEdits, total: i64, ready: *Ready) void {
         if (total != edits.seen) ready.distrust();
     }
 } else struct {};
 
-/// Test oracle: a set rebuilt from the Store this round answers what the full survey statements answered, and the
-/// set kept from touched Sessions equals it, except that a Session owed a stop by its parent may keep work the
-/// parent's commit ended without touching it; admission drops that entry.
 pub const Oracle = if (@import("builtin").is_test) struct {
     fresh: ready_set.ReadySet = .empty,
     filling: Ready.Filling = undefined,
@@ -554,7 +497,6 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     paused: bool = false,
     calls: action_domain.CoreSelection = .{},
     retry: retrying_attempt.Result = null,
-    /// The scoped idle statements' verdict on each Session the set reads this round.
     checks: [Ready.scope_room]model_admission.ScopedIdleCheck = undefined,
     checked: usize = 0,
 
@@ -582,7 +524,6 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         reader.read(retrying_attempt, .{}, &oracle.retry);
     }
 
-    /// Queues the scoped idle statements for each Session `queued` reads, in the same round.
     pub fn queueChecks(oracle: *Oracle, reader: anytype, ready: *const Ready, queued: ?Ready.Queued) void {
         const read = switch (queued orelse return) {
             .sessions => |read| read,
@@ -592,7 +533,6 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         oracle.checked = read.len;
     }
 
-    /// Each Session the set read agrees by `readiness_rule.consistent` exactly when the scoped statements find it so.
     pub fn expectConsistent(oracle: *const Oracle, ready: *const Ready) !void {
         for (ready.reading.sessions[0..oracle.checked], ready.reading.found[0..oracle.checked], oracle.checks[0..oracle.checked]) |*id, *found, *check| {
             std.testing.expectEqual(check.consistent(), found.consistent()) catch |err| {
@@ -602,22 +542,18 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         }
     }
 
-    /// The survey's retry answer is what the full retry read finds.
     fn expectRetry(oracle: *const Oracle, retry: bool, retry_waiting: bool) !void {
         try std.testing.expectEqual(oracle.retry != null, retry);
         try std.testing.expectEqual(if (oracle.retry) |found| found.waiting else false, retry_waiting);
         try std.testing.expectEqual(oracle.fresh.retrying(), retry);
     }
 
-    /// The full message selection agrees with the fresh set, Session and oldest message, and the survey's answer is
-    /// the kept set's.
     fn expectMessage(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
         const kind: ready_set.ModelKind = if (oracle.paused) .open_turn_message else .message;
         try expectPick(oracle.fresh.pickModel(kind, providers), if (oracle.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
         try std.testing.expectEqual(kept.pickModel(kind, providers) != null, answered);
     }
 
-    /// The full continuation selection agrees with the fresh set, and the survey's answer is the kept set's.
     fn expectContinuation(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
         const fresh = oracle.fresh.pickModel(.continuation, providers);
         try std.testing.expectEqual(oracle.continuation != null, fresh != null);
@@ -633,7 +569,6 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         oracle.fresh.deinit(Ready.allocator);
     }
 
-    /// The full call and decline reads agree with the fresh set, and the survey's answer is the kept set's.
     fn expectCalls(oracle: *const Oracle, ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity, answered: model_admission.Kept) !void {
         const fresh = &oracle.fresh;
         const picked = fresh.pickAction(openLanes(capacity));
@@ -661,7 +596,6 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         try oracle.expectKept(&ready.set);
     }
 
-    /// The survey's answer, checked through the work it reported: the links it read itself only add core work.
     pub fn expectWork(oracle: *const Oracle, ready: *const Ready, work: model_admission.DispatchWork, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
         try std.testing.expect(!oracle.filling.failed);
         const providers = admitted(gate);
@@ -682,7 +616,6 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         try oracle.expectKept(&ready.set);
     }
 
-    /// Prints what each side read, so a disagreement names its readings instead of one mismatched number.
     pub fn report(oracle: *const Oracle, ready: *const Ready, gate: connection_pause.Gate, capacity: action_domain.Capacity) void {
         const print = std.debug.print;
         const work = capacity.workInput();

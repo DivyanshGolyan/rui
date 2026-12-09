@@ -1,16 +1,12 @@
-//! Which view the session screen shows, as one table over plain state.
 const std = @import("std");
 
 pub const Kind = enum { feed, inspection, details, action, message };
 pub const FileView = enum { inspection, details, action };
 
-/// What the view decision reads: the current view and whether an Action is held.
 pub const State = struct { view: Kind, held: bool };
 pub const Event = union(enum) { show_message, leave_message, show_file: FileView, latest, adopt_action, release_action, withdraw_action };
-/// `open` loads a file into the browsing document; `reopen_action` reloads the held Action.
 pub const Step = union(enum) { view: Kind, open: FileView, reopen_action };
 
-/// The one decision table for the screen's view; every writer of `view` goes through it.
 pub fn next(state: State, event: Event) Step {
     return switch (event) {
         .show_message => .{ .view = .message },
@@ -22,12 +18,8 @@ pub fn next(state: State, event: Event) Step {
     };
 }
 
-/// What decides which surface takes the pointer's selection and its deadlines: whether the chat's body shows (the
-/// person is here and nothing covers it), the view, whether a consent card asks and presents its preview, and whether
-/// the main input has focus outside a paste.
 pub const Facts = struct { shown: bool, view: Kind, asking: bool, preview: bool, focused: bool, pasting: bool };
 
-/// The one surface whose selection lives; every other surface drops its selection.
 pub const Surface = enum { none, feed, preview, document };
 
 pub fn surface(facts: Facts) Surface {
@@ -37,8 +29,6 @@ pub fn surface(facts: Facts) Surface {
     return if (facts.focused and !facts.pasting) .feed else .none;
 }
 
-/// A quote dragged out of the feed lands in the draft while the feed would hold the selection, whichever
-/// pane has the keys.
 pub fn quotes(facts: Facts) bool {
     var focused = facts;
     focused.focused = true;

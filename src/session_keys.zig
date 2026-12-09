@@ -51,7 +51,6 @@ pub const AtChoice = union(enum) {
     draft,
 };
 
-/// A key at a permission choice, as the shell classified it.
 pub const Selection = union(enum) { none, action: Action, left, right, enter, text, refused };
 
 pub fn atChoice(selected: Selection, command_holds: bool) AtChoice {
@@ -85,7 +84,6 @@ test "at the choice only the arrows and Enter act; typing moves to the draft unl
     }
 }
 
-/// What a named key means to the chat box. tui_keys decides which key is which intent.
 pub const Intent = enum { up, down, left, right, escape, next, previous, other };
 
 pub const Key = union(enum) {
@@ -93,9 +91,7 @@ pub const Key = union(enum) {
     enter,
     host_start,
     text,
-    /// Backspace with no modifier.
     backspace,
-    /// Delete with no modifier.
     delete,
     other,
     paste_start,
@@ -105,7 +101,6 @@ pub const Key = union(enum) {
 
 pub const Input = struct {
     key: Key,
-    /// The action the conversation binds this key to, or null when it binds none. tui_keys sets it.
     action: ?Action = null,
     pasted: bool = false,
     finishes_paste: bool = false,
@@ -125,9 +120,7 @@ pub const Input = struct {
 };
 
 pub const Facts = struct {
-    /// A quote selection was held when the key came: any key ends it, and Escape does nothing more.
     quote_held: bool = false,
-    /// The running tools' list hides the draft, so it takes every key but Tab, and a paste goes nowhere.
     tools_open: bool = false,
     info_open: bool = false,
     info_choice: bool = false,
@@ -135,40 +128,26 @@ pub const Facts = struct {
     has_effort: bool = false,
     saving: bool = false,
     draft_empty: bool = true,
-    /// The draft holds text; an image alone is not typing, so Tab beside a drawn row moves focus.
     text_typed: bool = false,
-    /// The draft shows a sent message that no edit has changed yet.
     recalled: bool = false,
-    /// The slash menu is open, so Up and Down move it.
     menu_open: bool = false,
-    /// A paste is running in the draft, so Up and Down stay with the paste.
     pasting: bool = false,
-    /// Up and Down browse sent messages: the draft shows one, or the typed draft is held while they browse.
     browsing: bool = false,
-    /// The chat is live: its feed is followed and nothing else holds the screen, so Escape may clear the draft.
     settled: bool = false,
-    /// The last key was an Escape with text in the box, and no other key came since.
     clear_armed: bool = false,
     host_startable: bool = false,
     shown_row: bool = false,
-    /// The chat's first message is still being saved, so only recover, close and leave act.
     first_pending: bool = false,
-    /// What Backspace would erase: the draft has an image, the caret is at its start, and the draft takes input.
     image_attached: bool = false,
     caret_at_start: bool = true,
     insertable: bool = false,
     send: Send = .{},
-    /// The draft's image tiles as the frame presents them; see image_tiles.zig.
     tiles: Tiles = .{},
 
     pub const Tiles = struct {
-        /// How many tiles the frame drew: none when the frame did not draw the composer.
         shown: usize = 0,
-        /// The selected tile, when it is among those shown (null: none).
         selected: ?usize = null,
-        /// The caret is on the draft's first line, where a plain ↑ selects the last tile shown; read only while tiles show.
         first_line: bool = false,
-        /// The slash menu has a pick to accept, so the menu keeps the keys the tiles would take.
         menu_pick: bool = false,
     };
 
@@ -214,11 +193,8 @@ pub const State = struct {
     consent: ?*ActionConsent = null,
 };
 
-/// What a key means while the feed's items have the keys: move between items, or open or close the one the keys are on.
 pub const FeedKey = enum { previous, next, toggle, open, close };
 
-/// The feed's items take ↑↓, Enter, → and ←. Escape hands the keys back to the chat box; typing and pastes go back
-/// with the key, so the text lands in the draft. Every other key keeps its meaning.
 fn feedRoute(focus: *@import("app_input.zig").State, input: Input) ?Take {
     if (focus.field != .feed) return null;
     if (!input.pasted) switch (input.key) {
@@ -241,18 +217,13 @@ fn feedRoute(focus: *@import("app_input.zig").State, input: Input) ?Take {
     return null;
 }
 
-/// A key that acts on the draft's image tile at `at`.
 pub const Tile = struct { at: usize, key: image_tiles.Key };
 
 pub const Take = union(enum) {
     taken,
-    /// Escape only ended the held quote.
     quote_ended,
-    /// The running tools' list takes the key.
     list: background_list.Key,
-    /// The chat is busy saving its first message: say so.
     busy,
-    /// The key does nothing: the chat is busy saving its first message, or a paste reached the tools list.
     ignored,
     close_choice,
     panel,
@@ -267,21 +238,13 @@ pub const Take = union(enum) {
     paste_image,
     take_row,
     back_to_list,
-    /// Backspace at the start of a draft with an image removes the image.
     drop_image,
-    /// A plain ↑ on the draft's first line selects the last image tile shown.
     tile_enter,
-    /// The selected image tile takes the key.
     tile: Tile,
-    /// The feed's items have the keys (Shift+Tab from the chat box).
     feed: FeedKey,
     edit: struct { send: bool },
 };
 
-/// The draft's image tiles take plain keys only while the draft itself takes them: never during a paste, a first message
-/// being saved, a slash menu pick or a row the menu takes, or when focus is off the draft. With a tile selected its keys act
-/// on it, and any other key falls through to its owner, which clears the selection. With none selected, a plain ↑ on the
-/// draft's first line selects the last tile shown.
 fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: Input) ?Take {
     const tiles = facts.tiles;
     if (input.pasted or focus.field != .input or facts.first_pending or facts.shown_row or tiles.menu_pick or tiles.shown == 0) return null;
@@ -345,8 +308,6 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         .forward => {},
     }
     if (input.key == .host_start and !input.pasted and facts.draft_empty and facts.host_startable) return .start_host;
-    // The draft's tiles come before the permission draft row's routes, which Enter and Escape would otherwise take; the
-    // selector row draws no composer, so it never has tiles.
     if (state.consent == null or state.consent.?.row == .draft) {
         if (tileRoute(state.focus, facts, input)) |take| return take;
     }
@@ -386,14 +347,9 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
     };
 }
 
-/// What an editor action from the chat box means. The chat box is the only owner of this decision:
-/// every route that reaches the editor asks here, and the shell only runs the answer.
-/// Whether the last key was an Escape that asked once to clear the chat box. Every key takes it, so any key
-/// but a second Escape disarms it.
 pub const ClearArm = struct {
     on: bool = false,
 
-    /// Whether the key before this one armed the clear; the clear stays disarmed until this key's outcome arms it.
     pub fn take(self: *ClearArm) bool {
         defer self.on = false;
         return self.on;
@@ -409,22 +365,13 @@ pub const ClearArm = struct {
 };
 
 pub const Editing = union(enum) {
-    /// Step the recall toward older messages (true) or newer ones (false).
     recall: bool,
-    /// The key keeps its own meaning: an open slash menu moves, or Escape leaves the chat.
     perform: Action,
-    /// Up or Down in a paste, or Down with nothing to browse: the key does nothing and the chat does not scroll.
     ignore,
-    /// Escape with text in a live chat box: the first one asks once before it clears the box.
     arm_clear,
-    /// Escape again in a row with text in the box: the box is cleared.
     clear,
 };
 
-/// What an editor action from the chat box means. The chat box is the only owner of this decision:
-/// every route that reaches the editor asks here, and the shell only runs the answer. Up browses
-/// older sent messages and Down newer ones while browsing, and neither scrolls the chat. An open
-/// slash menu keeps Up and Down, and Escape clears a typed draft only after a first Escape asked.
 pub fn editorAction(action: Action, facts: Facts) Editing {
     if (facts.menu_open) return .{ .perform = action };
     switch (action) {
@@ -445,9 +392,6 @@ test "Up, Down and Escape are decided once for every route: browse, keep their m
     const Armed = enum { unarmed, armed };
     const Arrow = enum { up, down, escape };
     const Result = enum { recall_older, recall_newer, ignored, blocked, arm_clear, clear, keeps_up, keeps_down, keeps_escape, unexpected };
-    // Every draft, overlay and armed-Escape combination. `stashed` is a typed draft held while a recall
-    // is pending, so Down browses; an edited recalled message is `typed`, and Down does nothing there.
-    // `not_live` is a chat that is not settled.
     const Cell = struct { draft: Draft, overlay: Overlay, armed: Armed, up: Result, down: Result, esc: Result };
     const cells = [_]Cell{
         .{ .draft = .empty, .overlay = .live, .armed = .unarmed, .up = .recall_older, .down = .ignored, .esc = .keeps_escape },
@@ -490,8 +434,6 @@ test "Up, Down and Escape are decided once for every route: browse, keep their m
             .down => cell.down,
             .escape => cell.esc,
         };
-        // A consent draft row blocks Escape before the editor sees it; a first pending message keeps
-        // Up and Down from the editor, and Escape still leaves.
         const want: Result = switch (route) {
             .edit => cell_want,
             .consent_draft => if (key == .escape) .blocked else cell_want,
@@ -579,7 +521,6 @@ fn footerKey(input: Input) session_chrome.FooterInput {
     };
 }
 
-/// A named key as tui_keys hands it over: its intent, and the action the conversation table binds it to.
 fn namedKey(intent: Intent, action: ?Action) Input {
     return .{ .key = .{ .intent = intent }, .action = action };
 }
@@ -792,7 +733,6 @@ test "a held quote takes only Escape, and the open tools list takes every key bu
             else => .{ .list = .other },
         };
         try std.testing.expectEqualDeep(want, take);
-        // Keys the quote or the list take leave the footer and focus as they were.
         if (take == .quote_ended or take == .list) {
             try std.testing.expectEqualDeep(@as(@import("app_input.zig").State, .{}), owner);
             try std.testing.expectEqualDeep(session_chrome.Footer{}, footer_state);
@@ -887,7 +827,6 @@ test "the draft's image tiles take keys only on the plain draft and the permissi
             const waits = setup == .selector_row or setup == .draft_row;
             return step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (waits) &consent else null }, facts_for, input_for);
         }
-        /// The take a selected tile gives its keys: ↑ is not one of them, so it falls through to its owner.
         fn selected(pressed: Pressed) ?Take {
             return switch (pressed) {
                 .up => null,

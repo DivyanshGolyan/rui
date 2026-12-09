@@ -55,8 +55,6 @@ pub const Refusal = enum {
     edit_rejected,
     unbound,
 
-    /// Whether the person hears about it. A key with no meaning here, such as a system shortcut with Cmd that the
-    /// terminal passes through, typed nothing and changed nothing, so it is ignored rather than reported as failed typing.
     pub fn told(self: Refusal) bool {
         return self != .unbound;
     }
@@ -152,8 +150,6 @@ pub const list = [_]Reference{
     .{ .key = "ctrl+c", .meaning = "leave", .keys = &.{.{ .key = .ctrl_c }}, .aliases = &.{.ctrl_d} },
 };
 
-/// A letter that acts on one screen only. Each row is the one owner of its letter: the screen reads the letter with
-/// `letter`, and the Keys page lists the row under the screen's title, so the page and the screen cannot disagree.
 pub const Screen = enum { sign_in, host_stopped_chat };
 
 pub const Local = enum { copy_code, start_host };
@@ -165,7 +161,6 @@ pub const screen_rows = [_]LocalRow{
     .{ .screen = .host_stopped_chat, .action = .start_host, .letter = 'r', .meaning = "start Host" },
 };
 
-/// The letter a screen reads for `action`, as a comptime-known codepoint.
 pub fn letter(comptime action: Local) u21 {
     inline for (screen_rows) |row| if (row.action == action) return row.letter;
     @compileError("no screen key for " ++ @tagName(action));

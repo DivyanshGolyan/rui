@@ -1,5 +1,3 @@
-//! One MCP POST on the Host's MCP client, read as head, body slices and end.
-//! It is sent on the first `advance`, so the caller decides when bytes may leave.
 const std = @import("std");
 const http = @import("http");
 const pages = @import("../os/pages.zig");
@@ -9,10 +7,8 @@ const challenge = @import("../oauth/challenge.zig");
 
 const Exchange = @This();
 
-/// Room for what one drive can deliver to a stream before its reader takes it.
 pub const sink_bytes = http.read_allowance_bytes + http.read_buffer_bytes;
 const max_content_type_bytes = 128;
-/// Room for a refusal's `WWW-Authenticate` lines and, beside them, its unescaped values.
 const authenticate_bytes = 4096;
 
 pub const Error = error{
@@ -30,8 +26,6 @@ pub const Error = error{
 pub const Head = struct {
     status: u16,
     content_type: ?[]const u8,
-    /// A 401 or 403's Bearer challenge, valid until `deinit`. Null when absent,
-    /// malformed or longer than kept: sign-in then finds metadata at its well-known URI.
     challenge: ?challenge.Challenge,
 };
 
@@ -59,20 +53,15 @@ const State = enum {
 
 transport: *Transport,
 stream: http.Stream,
-/// The stream's sink, then the `WWW-Authenticate` value, then its unescaped values.
 memory: []u8,
 state: State,
-/// Set when the client collected the stream; its `end()` then holds the cause.
 collected: bool,
 status: u16,
 content_type: [max_content_type_bytes]u8,
 content_type_len: ?u8,
-/// Bytes of `WWW-Authenticate` kept, its lines joined by ", "; null when too long.
 authenticate_len: ?u16,
 head_given: bool,
-/// Body bytes handed out by the last `advance`, taken from the sink on the next.
 given: usize,
-/// Whether a request byte left, kept when the stream is released.
 sent: bool,
 
 pub fn init(self: *Exchange, server: Transport.Server, request: @import("post.zig").Request) error{ OutOfMemory, InvalidRequest }!void {
@@ -110,7 +99,6 @@ pub fn deinit(self: *Exchange) void {
     self.sent = self.stream.requestSent();
     self.transport.client.cancel(&self.stream);
     self.stream.deinit();
-    // A cancelled HTTP/1.1 request's connection closes on the next drive; close it now.
     drive(self.transport);
     pages.unmapZeroed(self.memory);
     self.memory = &.{};
@@ -121,26 +109,22 @@ fn ofStream(stream: *http.Stream) *Exchange {
     return @fieldParentPtr("stream", stream);
 }
 
-/// Moves every open request on `transport` as far as its bytes allow, without blocking.
 fn drive(transport: *Transport) void {
     var routes: Routes = .{};
     transport.client.drive(&routes) catch return;
     while (transport.client.nextFinished()) |stream| ofStream(stream).collected = true;
 }
 
-/// Hands each stream's events to the exchange that owns it.
 const Routes = struct {
     pub fn observe(_: *Routes, stream: *http.Stream, event: http.Event) http.Verdict {
         return ofStream(stream).observe(event);
     }
 };
 
-/// Whether the request was handed to the client; it may send from then on.
 pub fn launched(self: *const Exchange) bool {
     return self.state != .prepared;
 }
 
-/// Whether any request byte has left, so the peer may have acted on it.
 pub fn requestSent(self: *const Exchange) bool {
     return if (self.memory.len == 0) self.sent else self.stream.requestSent();
 }

@@ -50,7 +50,6 @@ fn serialize(allocator: std.mem.Allocator, record: *const Record, origin: *const
 pub fn send(self: *H1Session, wire: *Wire) Env.Report {
     const record = self.record orelse return self.finish(.drained, null);
     while (self.request_sent < self.request.len) {
-        // Set before the first byte leaves: from then on the peer may act on the request, so it must not be replayed.
         if (self.request_sent == 0) _ = record.apply(.request_sent);
         switch (wire.writeSome(self.request[self.request_sent..])) {
             .bytes => |count| self.request_sent += count,
@@ -114,7 +113,6 @@ fn parseInbox(self: *H1Session) ?policy.Cause {
         const step = self.parser.next(self.inbox[offset..self.held]) catch |err| return responseFault(err);
         offset += step.used;
         const cause: ?policy.Cause = switch (step.event) {
-            // Framing bytes consumed without an event: the inbox may already hold the next event.
             .more => if (step.used == 0) return null else continue,
             .head => |head| self.onHead(head),
             .body => |bytes| self.onBody(bytes),
@@ -168,7 +166,6 @@ fn onBody(self: *H1Session, bytes: []const u8) ?policy.Cause {
 
 fn onEnd(self: *H1Session, trailing: bool) ?policy.Cause {
     const record = self.record orelse return .protocol_error;
-    // The whole request must be sent, and no byte of the next response may already sit behind this one.
     self.complete(record, reuseAfter(.{
         .head_reusable = self.reusable and self.env.http1_reuse,
         .request_sent = record.flags.body_done,

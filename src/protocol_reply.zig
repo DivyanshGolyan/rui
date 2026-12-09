@@ -982,9 +982,7 @@ pub const CurrentReply = union(enum) {
 
 const ReportId = ReportNumber(false);
 const ReportCount = ReportNumber(true);
-/// Content a report row names, or unavailable once a database team deleted it (#2371).
 const ReportReference = JsonAvailableContent;
-/// Writes `value`'s fields as one JSON object, leaving out omitted ones.
 fn writeReportObject(value: anytype, jw: anytype) !void {
     try jw.beginObject();
     inline for (comptime std.meta.fieldNames(@TypeOf(value))) |name| {
@@ -1140,7 +1138,6 @@ pub const Current = struct {
     action_total: u64,
     rejected_total: u64,
     actionable_count: u64,
-    /// The Session's running background Actions.
     background_count: u64,
     first_action: ?u64,
     indeterminate_count: u64,
@@ -1268,7 +1265,6 @@ pub const Current = struct {
         if (body.remaining != .nothing) return error.InvalidObservation;
         return judge(wire, bytes, session);
     }
-    /// The report the Host wrote for `session`, or InvalidObservation when its parts disagree.
     fn judge(wire: Wire, bytes: u64, session: []const u8) error{InvalidObservation}!CurrentReply {
         if (!wire.version.eql(protocol.wire_version) or wire.since != null) return error.InvalidObservation;
         const execution = wire.execution;
@@ -1424,7 +1420,6 @@ fn AttentionRows(comptime Item: type, comptime Reference: type, comptime tag: st
                     if (p.publication_position != null or p.code != (if (row.authorization.value == .pending) protocol.ToolPresentation.Code.pending_permission else .unresolved)) return error.InvalidObservation;
                 }
                 if (tag == .background) {
-                    // Ordinals run 1 to `values`; the latest value is the one with ordinal `values`, and none exists when `values` is 0.
                     const valid = if (row.latest_value) |latest| latest.ordinal.value == row.values.value and latest.text.isText() else row.values.value == 0;
                     if (!valid) return error.InvalidObservation;
                 }
@@ -1618,7 +1613,6 @@ pub const SessionListPage = struct {
         if (body.remaining != .nothing) return error.InvalidSessionPage;
         return judge(wire, workspace, cursor);
     }
-    /// The page the Host answered for `cursor`, or InvalidSessionPage when it breaks the list's paging rules.
     fn judge(wire: Wire, workspace: ?[]const u8, cursor: SessionListCursor) error{InvalidSessionPage}!SessionListPage {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_list")) return error.InvalidSessionPage;
         var result: SessionListPage = .{
@@ -1730,7 +1724,6 @@ pub const ArchivedWindowPage = struct {
         if (body.remaining != .nothing) return error.InvalidSessionPage;
         return judge(wire, window);
     }
-    /// The archived rows the Host answered for `window`, or InvalidSessionPage when they leave its order or bounds.
     fn judge(wire: Wire, window: session_list.ArchivedWindow) !ArchivedWindowPage {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_list")) return error.InvalidSessionPage;
         if (wire.delta.value != .window) return error.InvalidSessionPage;
@@ -1827,12 +1820,10 @@ pub const CommandObservation = struct {
     revision: ?u64 = null,
     created: ?bool = null,
     choice: ?@import("chat_choice.zig").Choice = null,
-    /// A Message's input; `.unavailable` when a database team deleted it (#2371).
     input: ?content_value.Available = null,
     state: ?protocol.MessageRequestState = null,
     queue: ?struct { admission: u64, admitted_at: u64 } = null,
     binding: ?struct { turn: u64, operation: u64, attempt: u64 } = null,
-    /// A completed result's `text` is `.unavailable` when a database team deleted the answer (#2371).
     result: ?struct { status: enum { completed, failed, cancelled }, code: ?protocol.Bounded(protocol.max_code_bytes), text: ?TextAnswer } = null,
     work: ?struct { state: protocol.WorkState, first_action: ?u64, actions: @import("session_work.zig").Actions } = null,
     recovery: ?Recovery = null,
@@ -2207,7 +2198,6 @@ pub const JsonContentValue = struct {
     }
 };
 
-/// A listed Action's tool name, or `{"type":"unavailable"}` once a database team deleted it (#2371).
 pub const JsonReportedTool = struct {
     value: ?JsonString(protocol.max_tool_name_bytes),
 
@@ -2228,7 +2218,6 @@ pub const JsonReportedTool = struct {
     }
 };
 
-/// Decodes `protocol.AvailableContentJson`: message content a database team may have deleted (#2371).
 pub const JsonAvailableContent = struct {
     value: content_value.Available,
 
@@ -2237,7 +2226,6 @@ pub const JsonAvailableContent = struct {
         return .{ .value = try wire.available(protocol.max_sqlite_content_bytes) };
     }
 
-    /// Text content, or content that was deleted and so has no form.
     pub fn isText(self: JsonAvailableContent) bool {
         return switch (self.value) {
             .value => |value| value == .text,
@@ -2972,7 +2960,6 @@ test "a tool result, instruction, skill, AGENTS.md, reasoning or compaction summ
         }) |value| {
             errdefer std.debug.print("{s} with {s} content\n", .{ @tagName(value), @tagName(content) });
             var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-            // A tool result is published after its call, so it has a nonzero ordinal.
             facts.items[0] = .{ .position = 1, .ordinal = if (value == .tool_result) 1 else 0, .at = 7, .value = value };
             try facts.work.workspace.set("/w");
             var buffer: [activity_reply.max_page_bytes]u8 = undefined;
@@ -4348,7 +4335,6 @@ test "Current reads deleted instructions, output schema and answer as unavailabl
     for ([_][]const u8{ "\"instructions\":" ++ unavailable, "\"output_schema\":" ++ unavailable, "\"content\":" ++ unavailable }) |written| {
         try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), written) != null);
     }
-    // These fields hold text: parts content stays refused wherever deleted content is allowed.
     const parts = "{\"type\":\"parts\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"owner\":{\"message\":\"1\"}}";
     inline for (.{ "\"instructions\":", "\"output_schema\":", "\"content\":" }) |field| {
         const changed = try std.mem.replaceOwned(u8, std.testing.allocator, report, field ++ unavailable, field ++ parts);
@@ -4572,7 +4558,6 @@ test "Current background actions decode their values and latest value and re-enc
         "{\"presentation\":" ++ background_presentation ++ ",\"action\":\"2002\",\"tool\":\"fetch_page\",\"server\":\"docs\",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}],\"execution\":";
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), expected) != null);
 
-    // A value exists exactly when `values` counts ordinals, and its ordinal is the latest one.
     const invalid = [_][]const u8{
         backgroundReport(backgroundRow("bash", "", "0", background_latest)),
         backgroundReport(backgroundRow("bash", "", "2", background_latest)),
@@ -4586,7 +4571,6 @@ test "Current background actions decode their values and latest value and re-enc
     }
 }
 
-/// Collects a Host report in memory, as the Store's capture does in a scratch file.
 const TestingReportCapture = struct {
     bytes: std.Io.Writer.Allocating,
 
@@ -4628,7 +4612,6 @@ const TestingReportCapture = struct {
     };
 };
 
-/// Fails when a field of `value` that may be null is null, so a sample shows every field the Host can write.
 fn expectEveryOptionalSet(value: anytype) !void {
     inline for (comptime std.meta.fieldNames(@TypeOf(value))) |name| {
         if (@typeInfo(@TypeOf(@field(value, name))) == .optional and @field(value, name) == null) {
@@ -4638,7 +4621,6 @@ fn expectEveryOptionalSet(value: anytype) !void {
     }
 }
 
-/// Objects compare by member, in any order; arrays and scalars compare exactly.
 fn sameJson(a: std.json.Value, b: std.json.Value) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
@@ -4753,7 +4735,6 @@ test "Current reads every field and list the Host writes and writes each back un
         return error.TestExpectedEqual;
     }
 
-    // A member the CLI does not know is refused, not dropped from what it writes back (#2683).
     const extended = try std.mem.concat(gpa, u8, &.{ host[0 .. host.len - 1], ",\"extension\":null}" });
     defer gpa.free(extended);
     try file.writePositionalAll(io, extended, 0);
@@ -5187,7 +5168,6 @@ test "activity golden model call null evidence and zero usage roundtrip" {
         try std.testing.expectEqual(@field(facts.items[0].value.model_call, field_name), @field(native.facts.items[0].value.model_call, field_name));
     }
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"input_tokens\":\"0\",\"output_tokens\":\"0\",\"cached_tokens\":\"0\"") != null);
-    // A call may offer an empty tool set.
     facts.items[0].value.model_call.tools = .{ .digest = @splat(7), .count = 0 };
     out.clearRetainingCapacity();
     try @import("host_reply.zig").renderActivityPage(.{ .writer = &out.writer }, facts);
@@ -5673,7 +5653,6 @@ pub const SessionSearchReply = union(enum) {
         if (body.remaining != .nothing) return error.InvalidSessionSearch;
         return .{ .page = try judge(wire) };
     }
-    /// The hits the Host answered, or InvalidSessionSearch when a highlight or witness does not fit its snippet.
     fn judge(wire: Wire) !search.Page {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_search")) return error.InvalidSessionSearch;
         var page: search.Page = undefined;

@@ -124,7 +124,6 @@ fn optionalRateLimit(response: anytype, now: i64, retry_at: *?i64) void {
     if (retry_at.* == null) retry_at.* = now +| optional_rate_retry_seconds;
 }
 
-/// Metadata set slices in the result borrow `metadata_sets` until the next fetch.
 pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, optional: *OptionalState, discussion_window: DiscussionWindow, tracker: *const watch.AttemptTracker, graphql_backoff: *SourceBackoff, retry_at: *?i64) !Result {
     retry_at.* = null;
     var backend: Backend = .{ .cache = cache, .budget = budget, .login = login, .optional = optional, .discussion_window = discussion_window, .tracker = tracker };
@@ -216,9 +215,6 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
 
             self.requests += 1;
 
-            // Request construction, transport and decoding can lose optional data,
-            // including on allocation failure. The finished REST observation remains
-            // valid. Null leaves the requested data unconfirmed; cancellation ends the poll.
             var response = self.backend.readGraphql(test_mode, self.allocator, self.io, self.secret, request, self.deadline, self.cancel, self.origin) catch |err| switch (err) {
                 error.Cancelled => return error.Cancelled,
                 else => return null,
@@ -370,10 +366,6 @@ test "the identity reply must name the signed-in login, ignoring case" {
     }
 }
 
-/// The optional GraphQL sources one poll reads, in order, each with its time budget, and where the next poll's
-/// rotation starts. An open PR rotates which source goes first so a tight deadline starves none of them; a closed
-/// one reads its discussion (when terminal PRs are watched) and then its attempts. Nothing optional is read once
-/// the REST budget is exhausted, and the merge queue needs a base branch.
 const OptionalPlan = struct {
     const Read = union(enum) { queue: i64, discussion: i64, attempts };
     const Facts = struct { open: bool, rest_exhausted: bool, first: u8, has_base: bool, terminal_discussion: bool };
@@ -436,9 +428,6 @@ test "an open PR rotates its optional sources, a closed one reads discussion the
 
 noinline fn collectDiscussion(graphql: anytype, pr: watch.PrKey, head: watch.Digest, login: []const u8, schedule: *DiscussionSchedule) error{Cancelled}!?discussion.Poll {
     var reader: DiscussionReader(@TypeOf(graphql)) = .{ .allocator = graphql.allocator, .graphql = graphql, .head = head };
-    // Visibility is the verified account view, not proof that GitHub deleted an omitted item.
-    // If collection fails, including while allocating the poll, omit the discussion
-    // samples so none can establish coverage. The finished REST poll is still valid.
     return discussion.collect(graphql.allocator, .{ .owner = pr.owner, .repo = pr.repo, .number = pr.number }, std.hash.Wyhash.hash(0, login), schedule, &reader) catch |err| switch (err) {
         error.Cancelled => error.Cancelled,
         else => null,
@@ -500,7 +489,6 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
             else
                 transport.readWorkflow(self.allocator, self.io, self.secret, self.pr, request.rest, limit, self.cancel)) catch |err| switch (err) {
                 error.Cancelled, error.OutOfMemory => return err,
-                // A local timeout or transport failure leaves this optional response unavailable.
                 else => return null,
             };
             defer response.deinit(self.allocator);
@@ -514,7 +502,6 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
             if (self.secret.bytes.len != 0 and std.mem.indexOf(u8, response.body, self.secret.bytes) != null) return null;
             const value = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, response.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                // Malformed Actions JSON cannot confirm an attempt or attribution.
                 else => return null,
             };
             return .{ .value = value, .link = if (response.link) |link| try self.scratch.dupe(u8, link) else null };
@@ -526,10 +513,8 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
     defer for (reader.rollups.items) |*parsed| parsed.deinit();
     const result = workflow.sample(arena.allocator(), &reader, pr, head, root, &backend.optional.workflow, backend.tracker) catch |err| switch (err) {
         error.Cancelled => return err,
-        // Scratch and transport allocation failures degrade optional coverage, not the REST observation.
         else => return .{},
     };
-    // The owned sample is all or nothing. A failed copy leaves the Watch baseline intact.
     const current = allocator.dupe(@TypeOf(result.current[0]), result.current) catch return .{};
     const exact = allocator.dupe(@TypeOf(result.exact[0]), result.exact) catch {
         allocator.free(current);
@@ -541,7 +526,6 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
 fn optionalQueue(graphql: anytype, pr: watch.PrKey, head: watch.Digest, base: watch.Base) error{Cancelled}!?watch.QueueMembership {
     var parsed = (try graphql.read(.{ .merge_queue = pr })) orelse return null;
     defer parsed.deinit();
-    // An invalid or mismatched queue response leaves membership unconfirmed.
     return parse.mergeQueue(parsed.value, head, base) catch null;
 }
 

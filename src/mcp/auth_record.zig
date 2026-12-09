@@ -1,8 +1,3 @@
-//! One MCP server's sign-in as the Host keeps it in a private file beside it:
-//! the client it signed in as, the tokens, and whether a refresh is in flight.
-//! Pure: encoding, parsing and the one table for its state. Like Codex sign-in,
-//! a refresh is claimed first (generation + 1, `refresh_pending`) so two Hosts
-//! never spend one refresh token, and a claim a crash interrupted is never retried.
 const std = @import("std");
 const Bounded = @import("../bounded.zig").Bounded;
 const grant = @import("../oauth/grant.zig");
@@ -21,22 +16,16 @@ pub const Record = struct {
     state: State = .ready,
     /// The resource the tokens are for (RFC 8707), as its metadata named it.
     resource: Bounded(max_url_bytes) = .{},
-    /// The authorization server that issued the client and tokens.
     issuer: Bounded(max_url_bytes) = .{},
     client_id: Bounded(max_client_bytes) = .{},
     client_secret: Bounded(max_client_bytes) = .{},
     auth_method: grant.AuthMethod = .none,
     token_endpoint: Bounded(max_url_bytes) = .{},
     revocation_endpoint: Bounded(max_url_bytes) = .{},
-    /// Every scope asked for, space-separated; a step-up adds to it.
     scope: Bounded(max_scope_bytes) = .{},
     access_token: Bounded(max_token_bytes) = .{},
     refresh_token: Bounded(max_token_bytes) = .{},
-    /// Unix seconds the access token stops working; 0 when the server did not say.
     expires_at: i64 = 0,
-    /// The access token came from a refresh, not a sign-in: if the server refuses
-    /// it, refreshing again would loop, so only a sign-in can help. Kept here so
-    /// every Host and a restarted one agree.
     refreshed: bool = false,
 
     pub fn client(self: *const Record) grant.Client {
@@ -63,7 +52,6 @@ pub const Record = struct {
 
 pub const Revocation = struct { endpoint: []const u8, token: []const u8, client: grant.Client };
 
-/// Where a new sign-in's client signs in, and for what, before it holds tokens.
 pub const Registration = struct {
     resource: []const u8,
     issuer: []const u8,
@@ -73,7 +61,6 @@ pub const Registration = struct {
     scope: []const u8 = "",
 };
 
-/// The record of a new sign-in: `registration`'s client holding `tokens`.
 pub fn signedIn(registration: Registration, tokens: grant.Tokens, now_seconds: i64, out: *Record) Error!void {
     out.* = .{ .generation = 0 };
     const texts = [_]struct { *Bounded(max_url_bytes), []const u8 }{
@@ -92,12 +79,8 @@ pub fn signedIn(registration: Registration, tokens: grant.Tokens, now_seconds: i
 
 pub const Error = error{ InvalidRecord, UnsupportedVersion, RecordTooLarge, GenerationExhausted, SignedOut, RefreshRequiresSignIn, Superseded };
 
-/// What happened to a record; `apply` is the one place its state and tokens change.
 pub const Event = union(enum) {
-    /// This Host is about to send the refresh token.
     refresh_claimed,
-    /// The claimed refresh is known never to have reached the server (it failed
-    /// before sending, or was cancelled first), so the refresh token is unspent.
     refresh_rolled_back,
     refreshed: grant.Tokens,
     signed_in: grant.Tokens,
@@ -108,8 +91,6 @@ fn next(state: State, event: std.meta.Tag(Event)) Error!State {
     return switch (event) {
         .refresh_claimed => switch (state) {
             .ready => .refresh_pending,
-            // A claim already made, maybe by a Host that crashed after sending it: the
-            // refresh token may be spent, so only a new sign-in may replace it.
             .refresh_pending => error.RefreshRequiresSignIn,
             .signed_out => error.SignedOut,
         },
@@ -122,10 +103,6 @@ fn next(state: State, event: std.meta.Tag(Event)) Error!State {
     };
 }
 
-/// Moves `record` on by `event` if it is still `expected_generation`, raising the
-/// generation, so a writer holding an older read is refused. All or nothing: a
-/// refused event leaves every field as it was.
-/// A signed-in record for tests elsewhere, so they name no field.
 pub fn testing(access_token: []const u8, refresh_token: []const u8, expires_at: i64, token_endpoint: []const u8) !Record {
     if (!@import("builtin").is_test) @compileError("test-only record");
     var record: Record = .{ .generation = 0, .expires_at = expires_at };
@@ -157,7 +134,6 @@ pub fn apply(record: *Record, expected_generation: u64, event: Event, now_second
             take(record, tokens, now_seconds);
             record.refreshed = false;
         },
-        // The client stays, so signing in again needs no new registration.
         .signed_out => {
             std.crypto.secureZero(u8, std.mem.asBytes(&record.access_token));
             std.crypto.secureZero(u8, std.mem.asBytes(&record.refresh_token));
@@ -170,8 +146,6 @@ pub fn apply(record: *Record, expected_generation: u64, event: Event, now_second
     }
 }
 
-/// Makes `fresh`, a whole new sign-in (perhaps with a new client), the record that
-/// replaces `current`: ready, one generation past it so an older writer is refused.
 pub fn replacing(current: ?*const Record, fresh: *Record) Error!void {
     const after = if (current) |record| record.generation else 0;
     fresh.generation = std.math.add(u64, after, 1) catch return error.GenerationExhausted;
@@ -180,7 +154,6 @@ pub fn replacing(current: ?*const Record, fresh: *Record) Error!void {
     try validate(fresh);
 }
 
-/// Whether `take` can store every token as `encode` will write it.
 fn fits(tokens: grant.Tokens) Error!void {
     if (tokens.access_token.len > max_token_bytes) return error.InvalidRecord;
     try printable(tokens.access_token, .required);
@@ -206,7 +179,6 @@ fn take(record: *Record, tokens: grant.Tokens, now_seconds: i64) void {
 
 const Field = enum { generation, state, resource, issuer, client_id, client_secret, auth_method, token_endpoint, revocation_endpoint, scope, access_token, refresh_token, expires_at, refreshed };
 
-/// One field of a record, as the file's line for it reads and writes it.
 const Value = union(enum) {
     generation: *u64,
     expires_at: *i64,
@@ -250,7 +222,6 @@ fn writeFields(writer: *std.Io.Writer, record: *const Record) std.Io.Writer.Erro
     try writer.print("version={d}\n", .{version});
     for (std.enums.values(Field)) |field| {
         try writer.print("{t}=", .{field});
-        // Read only: `fieldOf` serves parse too, which writes through it.
         switch (fieldOf(@constCast(record), field)) {
             .generation => |number| try writer.print("{d}", .{number.*}),
             .expires_at => |number| try writer.print("{d}", .{number.*}),
@@ -263,7 +234,6 @@ fn writeFields(writer: *std.Io.Writer, record: *const Record) std.Io.Writer.Erro
     }
 }
 
-/// Reads a record that `encode` wrote; anything else is refused whole.
 pub fn parse(bytes: []const u8, record: *Record) Error!void {
     record.* = .{ .generation = 0 };
     errdefer record.wipe();
@@ -288,7 +258,6 @@ pub fn parse(bytes: []const u8, record: *Record) Error!void {
         }
     }
     if (!std.mem.eql(u8, lines.next() orelse return error.InvalidRecord, "") or lines.next() != null) return error.InvalidRecord;
-    // Every text field is printable ASCII, so also valid UTF-8, as Bounded keeps it.
     try validate(record);
 }
 
@@ -316,7 +285,6 @@ fn validate(record: *const Record) Error!void {
     }
 }
 
-/// Printable ASCII with no spaces, so each value is one line and one token.
 fn printable(value: []const u8, need: enum { required, optional }) Error!void {
     if (value.len == 0 and need == .required) return error.InvalidRecord;
     for (value) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidRecord;
@@ -389,7 +357,6 @@ test "a record's state moves only by its table, every move needs the generation 
     for (std.enums.values(State)) |state| for (std.enums.values(std.meta.Tag(Event))) |tag| {
         var record = try testRecord();
         record.state = state;
-        // Starts as a refresh's tokens, so a sign-in visibly clears the mark.
         record.refreshed = state != .signed_out;
         if (state == .signed_out) {
             record.access_token.len = 0;

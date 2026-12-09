@@ -48,8 +48,6 @@ pub const Address = struct {
     }
 };
 
-/// The addresses a host connects to without a lookup: an IP literal, or `localhost` as 127.0.0.1
-/// then ::1. `len == 0` means the host needs a lookup.
 pub const Pinned = struct {
     addresses: [2]Address = undefined,
     len: u8 = 0,

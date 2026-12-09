@@ -1,8 +1,3 @@
-//! The `rui mcp` commands that read saved settings directly: `list`, and
-//! `sign-in NAME` and `sign-out NAME`, the person's own sign-in to one saved
-//! HTTP MCP server. A sign-in lives in a private file beside the Host, keyed by
-//! the server's URL, where a running Host reads it on its next request to that
-//! server.
 const std = @import("std");
 const http = @import("http");
 const os = @import("os");
@@ -38,10 +33,8 @@ pub const Command = enum {
     }
 };
 
-/// How one saved HTTP server authenticates, as `rui mcp list` shows it.
 pub const Auth = enum { none, bearer_token, signed_in, renewing, signed_out, unreadable };
 
-/// A server with a token source never signs in; otherwise its sign-in record decides.
 pub fn authOf(server: *const hs.McpServer, record: anyerror!?*const auth_record.Record) Auth {
     if (server.bearer_token.source != .default) return .bearer_token;
     const kept = (record catch return .unreadable) orelse return .none;
@@ -52,7 +45,6 @@ pub fn authOf(server: *const hs.McpServer, record: anyerror!?*const auth_record.
     };
 }
 
-/// Writes every saved MCP server of `store`, how it is reached and how it signs in, as one JSON line.
 pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, writer: *std.Io.Writer) !void {
     const settings = try readSettings(init, .list, store);
     defer init.gpa.destroy(settings);
@@ -88,7 +80,6 @@ pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, wr
     try writer.writeAll("]}\n");
 }
 
-/// Where one server's sign-in is kept, and how to reach its sign-in server.
 const Target = struct {
     url: [hs.Url.max_bytes]u8 = undefined,
     url_len: usize = 0,
@@ -101,7 +92,6 @@ const Target = struct {
     client_secret: [secret_value.max_key_bytes]u8 = undefined,
     client_secret_len: ?usize = null,
 
-    /// The client the person registered and configured, if any.
     fn client(self: *const Target) ?grant.Client {
         if (self.client_id_len == 0) return null;
         return .{ .id = self.client_id[0..self.client_id_len], .secret = if (self.client_secret_len) |len| self.client_secret[0..len] else null };
@@ -172,7 +162,6 @@ fn display(shown: flow.Shown) !void {
     }
 }
 
-/// Finds the saved HTTP server `name` and where its sign-in is kept.
 fn find(init: std.process.Init, command: Command, store: []const u8, name: []const u8, directory: []const u8, target: *Target) !void {
     const settings = try readSettings(init, command, store);
     defer init.gpa.destroy(settings);
@@ -215,7 +204,6 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
     target.path_len = (try auth_file.path(directory, url, &target.path)).len;
 }
 
-/// The saved value of a new server reached at `target`: an http(s) URL, or else a local command run with `args`.
 pub fn serverValue(writer: *std.Io.Writer, target: []const u8, args: []const []const u8) !void {
     if (std.mem.startsWith(u8, target, "https://") or std.mem.startsWith(u8, target, "http://")) {
         if (args.len != 0) return error.ArgumentsNeedCommand;
@@ -230,8 +218,6 @@ pub fn serverValue(writer: *std.Io.Writer, target: []const u8, args: []const []c
     try writer.writeAll("}}");
 }
 
-/// `rui mcp add` and `rui mcp remove`: one saved server's whole setting, refused
-/// when adding a name already saved or removing one that is not.
 pub fn edit(init: std.process.Init, command: Command, store: []const u8, name: []const u8, target: ?[]const u8, args: []const []const u8, failure: *start_report.Failure) !void {
     var path_buffer: [128]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}", .{name}) catch return refuse(command, "{s} is too long for an MCP server name. Nothing was changed.", .{name});
@@ -250,7 +236,6 @@ pub fn edit(init: std.process.Init, command: Command, store: []const u8, name: [
     };
 }
 
-/// The saved Host settings of `store`; the caller deinits, wipes and frees them.
 fn readSettings(init: std.process.Init, command: Command, store: []const u8) !*hs.Settings {
     const settings = try init.gpa.create(hs.Settings);
     errdefer init.gpa.destroy(settings);
@@ -275,7 +260,6 @@ fn failed(command: Command, message: []const u8) error{Reported} {
     return error.Reported;
 }
 
-/// What the person reads when a sign-in fails; every way it can fail has its words.
 fn failureText(buffer: []u8, name: []const u8, err: flow.RunError) []const u8 {
     const again = " Nothing was saved; run rui mcp sign-in again.";
     return switch (err) {
@@ -330,7 +314,6 @@ test "rui mcp list says how each HTTP server authenticates, from its token setti
         record.state = case[0];
         try std.testing.expectEqual(case[1], authOf(&http_server, &record));
     }
-    // A token source wins over any sign-in record kept for the same URL.
     http_server.bearer_token.source = .literal;
     try std.testing.expectEqual(Auth.bearer_token, authOf(&http_server, &record));
     try std.testing.expectEqual(Auth.bearer_token, authOf(&http_server, null));

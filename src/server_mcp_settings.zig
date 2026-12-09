@@ -22,7 +22,6 @@ pub const default_timeout_ms = hs.default_mcp_call_timeout_ms;
 pub const Server = struct {
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
     timeout_ms: u64 = default_timeout_ms,
-    /// How long a call runs before it is backgrounded; null keeps it in the foreground.
     background_after_ms: ?u64,
     transport: union(enum) {
         http: Http,
@@ -32,16 +31,12 @@ pub const Server = struct {
     const Http = struct {
         url: protocol.Bounded(hs.Url.max_bytes) = .{},
         token: secret_value.Key = .{},
-        /// Set once the Host's MCP client has this server as an endpoint.
         route: ?Route = null,
-        /// The person's sign-in, for a server configured without a token.
         sign_in: ?*SignedIn = null,
     };
 
     const Route = struct { transport: *Transport, endpoint: http.Endpoint };
 
-    /// A sign-in with what reading its record file takes: the Connections' one
-    /// scratch (the Host loop reads one file at a time) and the wall clock.
     pub const SignedIn = struct {
         state: server_mcp_auth.SignIn,
         scratch: *auth_file.Scratch,
@@ -51,19 +46,14 @@ pub const Server = struct {
             return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
         }
 
-        /// The server refused the token of `generation`.
         pub fn refused(self: *SignedIn, generation: u64, refusal: server_mcp_auth.Refusal) void {
             self.state.refused(self.scratch, generation, refusal, self.nowSeconds());
         }
     };
 
-    /// What a request to an HTTP server may do now.
     pub const HttpTarget = union(enum) {
-        /// Send; a refusal of `generation`'s token goes to `SignedIn.refused`.
         ready: struct { server: Transport.Server, generation: ?u64 = null },
-        /// A refresh of the sign-in is out or due: send nothing now.
         hold,
-        /// Only the person signing in again helps.
         sign_in: @import("mcp/auth_machine.zig").Reason,
     };
 
@@ -71,8 +61,6 @@ pub const Server = struct {
         return self.label.slice();
     }
 
-    /// Reads the server's sign-in afresh, so a sign-in, sign-out or another
-    /// Host's refresh counts, and says what a request may carry.
     pub fn httpTarget(self: *const Server) ?HttpTarget {
         const connection = switch (self.transport) {
             .http => |*value| value,
@@ -99,13 +87,11 @@ pub const Server = struct {
         };
     }
 
-    /// The server's target when a request may go now; null otherwise.
     pub fn sendable(self: *const Server) ?Transport.Server {
         const target = self.httpTarget() orelse return null;
         return if (target == .ready) target.ready.server else null;
     }
 
-    /// Makes this HTTP server an endpoint of the Host's MCP client.
     pub fn attach(self: *Server, transport: *Transport) http.EndpointError!void {
         const connection = &self.transport.http;
         connection.route = .{ .transport = transport, .endpoint = try transport.addServer(connection.url.slice()) };
@@ -166,7 +152,6 @@ const Stdio = struct {
     connection: ?*Connection = null,
     lifecycle: reconnect.Slot = .{},
 
-    /// Returns true on the first successful probe of a generation.
     fn service(self: *Stdio, gpa: std.mem.Allocator, name: []const u8, now_ms: u64) bool {
         if (self.connection) |connection| {
             connection.step(now_ms);
@@ -250,21 +235,13 @@ const StdioLaunch = struct {
 
 pub const Connections = struct {
     servers: []Server = &.{},
-    /// The Host's MCP client, present when any server is reached over HTTP.
     http_client: ?*Transport = null,
-    /// Where sign-in record files are read, shared by every sign-in; present
-    /// only when some server signs in.
     scratch: ?*auth_file.Scratch = null,
-    /// How the Host reaches servers, and so their sign-ins' token endpoints.
     trust: http.Trust = .system,
     proxy: ?http.Proxy = null,
 
-    /// A sign-in refresh for the auth worker: the record file, the generation to
-    /// refresh, and the `server` whose `refreshEnded` takes the answer.
     pub const Refresh = struct { server: usize, path: []const u8, generation: u64, trust: http.Trust, proxy: ?http.Proxy };
 
-    /// `sign_ins` is the directory of sign-in record files; null when the Host
-    /// has none, and then a server without a token is reached without one.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8) !Connections {
         const servers = try gpa.alloc(Server, settings.tools.mcp.len);
         var made: usize = 0;
@@ -302,7 +279,6 @@ pub const Connections = struct {
         return .{ .servers = servers, .http_client = http_client, .scratch = scratch, .trust = trust, .proxy = proxy };
     }
 
-    /// The next sign-in that wants a refresh, handed over once.
     pub fn nextRefresh(self: Connections) ?Refresh {
         for (self.servers, 0..) |*server, index| {
             const signed = signedIn(server) orelse continue;
@@ -312,7 +288,6 @@ pub const Connections = struct {
         return null;
     }
 
-    /// The auth worker's answer to `nextRefresh`'s hand-off for `server`.
     pub fn refreshEnded(self: Connections, server: usize, ended: @import("mcp/auth_machine.zig").Ended) void {
         const signed = signedIn(&self.servers[server]) orelse return;
         signed.state.refreshEnded(signed.scratch, ended, signed.nowSeconds());
@@ -477,12 +452,10 @@ test "a server without a token sends what its sign-in file holds, and a refused 
     defer signed.state.deinit();
     server.transport.http.sign_in = &signed;
 
-    // No sign-in yet: the request goes without a token.
     const before = server.httpTarget().?.ready;
     try std.testing.expectEqualStrings("", before.server.bearer_token);
     try std.testing.expectEqual(@as(?u64, null), before.generation);
 
-    // The person signs in: the next request reads the file and carries its token.
     var record: auth_record.Record = .{ .generation = 0 };
     try record.resource.set("https://mcp.example.test/mcp");
     try record.issuer.set("https://auth.example.test");
@@ -494,7 +467,6 @@ test "a server without a token sends what its sign-in file holds, and a refused 
     try std.testing.expectEqualStrings("access.one", after.server.bearer_token);
     try std.testing.expectEqual(@as(?u64, 1), after.generation);
 
-    // The server refuses it and no refresh can help: nothing is sent until a new sign-in.
     signed.refused(after.generation.?, .unauthorized);
     try std.testing.expectEqual(Server.HttpTarget{ .sign_in = .refused }, server.httpTarget().?);
     try std.testing.expectEqual(@as(?Transport.Server, null), server.sendable());
