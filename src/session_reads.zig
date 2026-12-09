@@ -3313,3 +3313,27 @@ test "session_reads takes the running tools' rows from the Current report, in ba
     try std.testing.expectEqualStrings("Read the docs page", shown[1].words.slice());
     try std.testing.expectEqualStrings("", shown[1].line.slice());
 }
+
+test "a repair page names the original's key, then its held failure or what its state lets the person do, then its last error" {
+    const key: [36]u8 = @splat('K');
+    const incomplete = "Publication/admission may be incomplete; Ctrl-R retries this exact original.";
+    const rejected = "Submission rejected; /discard releases only this original, retaining the next draft.";
+    const Case = struct { state: Submission.State, failure: ?[]const u8 = null, last_error: ?anyerror = null, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .state = .not_started, .expected = "Original reserved request: " ++ key ++ "\n" ++ incomplete ++ "\n" },
+        .{ .state = .unconfirmed, .expected = "Original reserved request: " ++ key ++ "\n" ++ incomplete ++ "\n" },
+        .{ .state = .rejected, .expected = "Original reserved request: " ++ key ++ "\n" ++ rejected ++ "\n" },
+        .{ .state = .rejected, .failure = "Changed refusal.", .expected = "Original reserved request: " ++ key ++ "\nChanged refusal.\n" },
+        .{ .state = .not_started, .failure = "Shorten these variables.", .last_error = error.RequestBindingMismatch, .expected = "Original reserved request: " ++ key ++ "\nShorten these variables.\nLast submission error: RequestBindingMismatch\n" },
+    };
+    for (cases) |case| {
+        var buffer: [512]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        try writeSubmission(.{ .kind = .message, .state = case.state, .key = key, .last_error = case.last_error }, case.failure, &out);
+        try std.testing.expectEqualStrings(case.expected, out.buffered());
+    }
+    var buffer: [8]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try writeSubmission(null, "ignored", &out);
+    try std.testing.expectEqualStrings("", out.buffered());
+}
