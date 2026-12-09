@@ -43,6 +43,12 @@ pub const Version = enum {
         return self == .one or self == .open;
     }
 
+    /// Open Responses servers may route prefix caching by `prompt_cache_key` (Meta's does, and misses most of its
+    /// cache without one); OpenAI's own versions route by the `session-id` header.
+    pub fn routesCacheByKey(self: Version) bool {
+        return self == .open;
+    }
+
     /// The provider compacts on request; otherwise Rui writes the summary itself.
     pub fn compacts(self: Version) bool {
         return self != .open;
@@ -143,6 +149,7 @@ pub const Encoder = struct {
                 out.literal("{\"model\":\"");
                 out.content(0, .json_string_v1);
                 out.literal(envelope);
+                if (self.carry.version.routesCacheByKey()) out.literal(cache_key);
                 const top = switch (self.carry.version) {
                     .one, .three, .open => settings.effort,
                     .two => settings.starting_effort,
@@ -620,6 +627,9 @@ pub const ClassifyScratch = struct {
 };
 
 const envelope = "\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"]";
+/// One key for every Rui request: a server pools requests with the same key, so a per-Session key would split the
+/// cache Sessions share (instructions, tools).
+const cache_key = ",\"prompt_cache_key\":\"rui\"";
 
 const Reason = codec_abi.Reason;
 const Range = codec_abi.Range;
@@ -2431,6 +2441,20 @@ test "a web search call reads as its action, its targets, its pattern and its ou
         try std.testing.expectEqual(case.targets.len, count);
         try std.testing.expect(nextHostedTarget(case.item, &call, &cursor) == null);
         if (case.pattern) |text| try std.testing.expectEqualStrings(text, slice(case.item, call.pattern.?)) else try std.testing.expect(call.pattern == null);
+    }
+}
+
+test "only the open version names a prompt cache key, the same for every Session" {
+    for (std.enums.values(Version)) |version| {
+        var encoder: Encoder = .{ .carry = .{ .version = version } };
+        var pieces: Pieces = .{ .len = 0 };
+        try encoder.encodeItem(&.{ .item = .{ .settings = .{ .effort = null, .session_affinity = @splat(7), .model_length = 1 } }, .handles = 0b1 }, &pieces);
+        var keyed = false;
+        for (pieces.items[0..pieces.len]) |piece| switch (piece) {
+            .literal => |text| keyed = keyed or std.mem.eql(u8, text, cache_key),
+            else => {},
+        };
+        try std.testing.expectEqual(version == .open, keyed);
     }
 }
 
