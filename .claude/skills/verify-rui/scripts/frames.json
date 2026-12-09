@@ -5301,7 +5301,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage seen yet"},
+        {"wait": "no usage limits to show"},
         {"wait": "a Add connection"},
         {"text": "a"},
         {"wait": "Add custom endpoint"}
@@ -5318,7 +5318,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage seen yet"},
+        {"wait": "no usage limits to show"},
         {"wait": "a Add connection"},
         {"text": "a"},
         {"wait": "Add custom endpoint"},
@@ -5340,7 +5340,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage seen yet"},
+        {"wait": "no usage limits to show"},
         {"wait": "a Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
@@ -5359,7 +5359,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage seen yet"},
+        {"wait": "no usage limits to show"},
         {"wait": "a Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
@@ -5384,7 +5384,7 @@
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "no usage seen yet"},
+        {"wait": "no usage limits to show"},
         {"wait": "a Add connection"},
         {"wait": "Saved, not active"},
         {"keys": ["Down"]},
@@ -5446,7 +5446,7 @@
           ]
         },
         {
-          "wait": "no usage seen yet"
+          "wait": "no usage limits to show"
         },
         {
           "text": "c"
@@ -5509,7 +5509,7 @@
           ]
         },
         {
-          "wait": "no usage seen yet"
+          "wait": "no usage limits to show"
         },
         {
           "text": "d"
@@ -5572,7 +5572,7 @@
           ]
         },
         {
-          "wait": "no usage seen yet"
+          "wait": "no usage limits to show"
         },
         {
           "text": "r"
