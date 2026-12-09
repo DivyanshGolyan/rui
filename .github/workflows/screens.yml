@@ -94,7 +94,8 @@ jobs:
           .claude/skills/verify-rui/scripts/verify-rui frames "$HEAD_SHA" --only "$STATES" \
             --sizes 140x40,46x30 --jobs "$(nproc)" --out "$out"
       - name: Publish the screens
-        if: ${{ always() && steps.frames.outputs.out != '' }}
+        # Only a capture where every named state passed is published, so a failed state leaves admission red.
+        if: ${{ steps.select.outputs.states != '' }}
         env:
           OUT: ${{ steps.frames.outputs.out }}
         run: |
