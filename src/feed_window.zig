@@ -1802,15 +1802,15 @@ test "feed_window reads a long item's pieces as one item: no gaps inside it, one
             return .{ .key = .{ .position = 20, .piece = index }, .text = .{ .bytes = bytes }, .pieces = 3 };
         }
     }.of;
-    try window.append(&.{ testEntry(10, "before\n"), piece(0, "one\n"), piece(1, "two\n") });
+    try window.append(&.{ testEntry(10, "b\n"), piece(0, "x\n"), piece(1, "y\n") });
     try testing.expect(window.highContinues() and !window.lowContinued());
     const entries = window.heights(test_layout);
-    try testing.expectEqual(@as(u32, 1), entries[0].lines[0] - 1);
+    try testing.expectEqual(@as(u32, 2), entries[0].lines[0]);
     try testing.expectEqual(@as(u32, 1), entries[1].lines[0]);
     try testing.expectEqual(@as(?Key, .{ .position = 20 }), window.item(.{ .position = 10 }, .next));
     try testing.expectEqual(@as(?Key, null), window.item(.{ .position = 20 }, .next));
     try testing.expectEqual(@as(?Key, .{ .position = 20 }), window.item(null, .newest));
-    try window.append(&.{ piece(2, "three\n"), testEntry(30, "after\n") });
+    try window.append(&.{ piece(2, "z\n"), testEntry(30, "a\n") });
     try testing.expect(!window.highContinues());
     try testing.expectEqual(@as(u32, 2), window.heights(test_layout)[3].lines[0]);
     window.trim(2, 0);

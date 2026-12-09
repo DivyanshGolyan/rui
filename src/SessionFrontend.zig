@@ -156,7 +156,7 @@ skill_read: SkillRead = clientSkills,
 after_upgrade: session_upgrade.Chat = .{},
 job: Job = .{},
 /// The last long item the reader rendered, cut into pieces in `files.pieces`: a runtime cache beside the feed.
-pieces: @import("feed_pieces.zig").Pieces = .{},
+pieces: reads.Env.Pieces = .{},
 pace: FeedPolicy.Pace = .{},
 /// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
 answering_read: ?host_link.Ticket = null,
@@ -4135,8 +4135,9 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
     try self.stagedRow(row, document);
     // A row that opens into pieces drops the rows below it, so a feed that follows its end stops where it stands.
     if (row.pieces > 1 and self.screen.anchor.following()) {
-        const at = self.screen.anchor.visible(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height);
-        if (at.first < window.count) self.screen.anchor.apply(.{ .pin = .{ .key = window.entries[at.first].key, .line = at.line, .row = at.row } });
+        const shown = window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation());
+        const at = self.screen.anchor.visible(shown, self.screen.height);
+        if (at.first < shown.len) self.screen.anchor.apply(.{ .pin = .{ .key = shown[at.first].key, .line = at.line, .row = at.row } });
     }
     defer if (self.screen.anchor.anchor == .at and window.indexOf(self.screen.anchor.anchor.at.key) == null) self.screen.anchor.apply(.{ .pin = .{ .key = key } });
     while (true) {

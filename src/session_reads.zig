@@ -33,7 +33,6 @@ const activity_read = @import("activity_read.zig");
 const ReadPhase = departure.ReadPhase;
 const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
-const feed_pieces = @import("feed_pieces.zig");
 const Key = feed_window.Key;
 const FeedPolicy = feed_reads.Policy(Key);
 
@@ -465,7 +464,6 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         if (row.pieces > 1) {
             if (plan.direction == .forward) {
                 // The page ends with the item's first piece: its later pieces load below it as you scroll.
-                row.ended_turn = null;
                 job.result.rows[job.result.row_count] = row;
                 job.result.row_count += 1;
                 offset += row.length;
@@ -475,10 +473,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             }
             // A page read upward starts at the item's last piece, so the rows above it wait for its earlier pieces.
             const room = job.env.pieces.?;
-            row.key.piece = row.pieces - 1;
-            takeMarks(&row, room.cache, row.key.piece);
-            row.length = try room.cache.copy(task.io, room.file, row.key.piece, job.env.files.inspection, row.offset);
-            try job.env.files.inspection.setLength(task.io, row.offset + row.length);
+            row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
             job.result.row_count = 0;
             job.result.new_rows = 0;
             job.result.low = row.key;
@@ -493,13 +488,6 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     closePage(&job.result, plan, &page, stopped);
 }
 
-/// Gives `row` the marks of piece `piece` as its collapsed targets.
-fn takeMarks(row: *RenderedRow, pieces: *const feed_pieces.Pieces, piece_index: u32) void {
-    const marks = pieces.marksIn(piece_index);
-    for (marks, 0..) |held, index| row.collapsed_targets[index] = held.target;
-    row.collapsed_count = marks.len;
-}
-
 /// Reads the next piece of a long item, above or below the piece at the feed's edge, from the pieces cache.
 /// The cache holds the item's last render; when it holds another item, the item is rendered again first.
 pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
@@ -507,32 +495,10 @@ pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     const plan = job.request.feed_page.?;
     const edge = plan.from.?;
     const room = job.env.pieces.?;
-    const item = edge.item();
-    const drawn = drawnOf(job, item, foldOf(job.request, null, item));
-    job.result.low = edge;
-    job.result.high = edge;
-    if (room.cache.of(drawn) == null) {
-        const requests = task.requests();
-        const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = item.position, .ordinal = item.ordinal, .direction = .backward, .limit = 1 });
-        try renderExact(job, task, client.SessionReads.bound(requests, &paths, job.env.session), item);
-    }
-    const count = room.cache.of(drawn) orelse 0;
-    const wanted = if (plan.direction == .forward) edge.piece + 1 else edge.piece -| 1;
-    if (wanted >= count or wanted == edge.piece) {
-        // The item no longer reads in these pieces: the rows past it come from the Host.
-        job.request.feed_page.?.piece = false;
-        job.request.feed_page.?.from = item;
-        job.result.low = null;
-        job.result.high = null;
-        return scan(raw, task);
-    }
-    var row = room.cache.row;
-    row.key.piece = wanted;
-    row.offset = 0;
-    takeMarks(&row, room.cache, wanted);
-    if (wanted + 1 != count) row.ended_turn = null;
-    try job.env.files.inspection.setLength(task.io, 0);
-    row.length = try room.cache.copy(task.io, room.file, wanted, job.env.files.inspection, 0);
+    const drawn = drawnOf(job, edge.item(), foldOf(job.request, null, edge.item()));
+    if (room.cache.of(drawn) == null) try renderExact(job, task, edge.item());
+    const wanted = room.cache.neighbour(drawn, edge.piece, plan.direction == .forward) orelse return scanPast(job, task);
+    const row = try room.cache.copy(task.io, room.file, wanted, job.env.files.inspection, 0);
     job.result.rows[0] = row;
     job.result.row_count = 1;
     job.result.low = row.key;
@@ -540,22 +506,22 @@ pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     job.result.output_length = row.length;
 }
 
-/// Renders the item at `key` again, which refills the pieces cache when its text is long.
-fn renderExact(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !void {
-    const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 })) {
-        .page => |page| page,
-        .failure => |failure| return reads.failRead(failure),
-    };
-    const before: ?Key = if (previous.facts.count == 0) null else .{ .position = previous.facts.items[0].position, .ordinal = previous.facts.items[0].ordinal };
-    const exact = switch (try reads.activityPage(.{ .position = if (before) |b| b.position else 0, .ordinal = if (before) |b| b.ordinal else null, .limit = 1 })) {
-        .page => |page| page,
-        .failure => |failure| return reads.failRead(failure),
-    };
-    if (exact.facts.count != 1 or exact.facts.items[0].position != key.position or exact.facts.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
-    try job.env.files.inspection.setLength(task.io, 0);
-    _ = try scanItem(job, task, reads, exact.facts.work.work.state.holdsQueue(), &exact.facts.items[0], 0, null);
+/// The item at the feed's edge no longer reads in these pieces: the rows past it come from the Host.
+fn scanPast(job: *Job, task: *Task) !void {
+    job.request.feed_page.?.piece = false;
+    job.request.feed_page.?.from = job.request.feed_page.?.from.?.item();
+    return scan(job, task);
 }
 
+/// Renders the item at `key` again, as a one-row page that starts just before it: a long text refills the cache.
+fn renderExact(job: *Job, task: *Task, key: Key) !void {
+    const before: Key = if (key.ordinal == 0) .{ .position = key.position - 1, .ordinal = std.math.maxInt(u64) } else .{ .position = key.position, .ordinal = key.ordinal - 1 };
+    const asked = job.request.feed_page;
+    defer job.request.feed_page = asked;
+    job.request.feed_page = .{ .direction = .forward, .kinds = .visible, .limit = 1, .started_from = before, .from = before };
+    try scan(job, task);
+    job.result = .{};
+}
 
 /// Where the scanned page leaves the feed: whether it reached either end, and where the next read starts.
 /// A page that `stopped` at a long item ends there: the item's other pieces come before the rows past it.
@@ -626,19 +592,19 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
         .row = &row,
         .watch_key = job.request.local_message_key,
         .cap_target = capTarget(item, fold),
-        .pieces = if (job.env.pieces) |room| if (pending) null else .{ .room = room, .drawn = drawnOf(job, key, fold) } else null,
+        .pieces = pieceRoom(job, key, fold, pending),
     };
     const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles);
     row.provisional = pending;
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
+    row.message_key = messageKeyOf(item);
     try capture.finish();
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
-    if (row.length != 0 or pending) row.message_key = messageKeyOf(item);
+    if (row.length == 0 and !pending) row.message_key = null;
     if (row.length == 0 and !row.provisional) return null;
     if (job.request.tiles) collectItemImages(job, task, reads, item, fold != .closed, &row);
-    if (row.pieces > 1) job.env.pieces.?.cache.row = row;
     return row;
 }
 
@@ -679,8 +645,14 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
     };
 }
 
+/// Where row `key` goes whole when it passes the row limit: a queued row never does.
+fn pieceRoom(job: *const Job, key: Key, fold: View.Fold, pending: bool) ?RowCapture.Pieced {
+    const room = job.env.pieces orelse return null;
+    return if (pending) null else .{ .room = room, .drawn = drawnOf(job, key, fold) };
+}
+
 /// How this read draws row `key`: what a cached piece must match.
-fn drawnOf(job: *const Job, key: Key, fold: View.Fold) feed_pieces.Drawn {
+fn drawnOf(job: *const Job, key: Key, fold: View.Fold) Env.Drawn {
     return .{ .key = key, .fold = fold, .colour = job.request.colour, .width_method = job.request.width_method, .tiles = job.request.tiles };
 }
 
@@ -824,7 +796,7 @@ const RowCapture = struct {
     cap_target: ?View.Collapsed = null,
     /// Where the row goes whole, cut into pieces, once it passes the row limit; null cuts it with a notice.
     pieces: ?Pieced = null,
-    writer: ?feed_pieces.Writer = null,
+    writer: ?Env.Pieces.Writer = null,
     /// Where each retained summary starts in the row, so a row cut into pieces keeps each mark's target.
     target_at: [16]u64 = undefined,
     watch_key: ?[36]u8 = null,
@@ -842,7 +814,7 @@ const RowCapture = struct {
         try self.write(raw);
     }
 
-    const Pieced = struct { room: Env.Pieced, drawn: feed_pieces.Drawn };
+    const Pieced = struct { room: Env.Pieced, drawn: Env.Drawn };
 
     fn write(self: *@This(), raw: []const u8) !void {
         try self.task.requests().check();
@@ -894,7 +866,7 @@ const RowCapture = struct {
 
     /// Goes on writing the row whole into the pieces file, starting with what the row already holds.
     fn beginPieces(self: *@This(), pieced: Pieced) !void {
-        self.writer = feed_pieces.Writer.begin(self.task.io, pieced.room.file, pieced.room.cache, pieced.drawn);
+        self.writer = Env.Pieces.Writer.begin(self.task.io, pieced.room.file, pieced.room.cache, pieced.drawn);
         var buffer: [4096]u8 = undefined;
         var copied: u64 = 0;
         while (copied < self.length) {
@@ -953,11 +925,10 @@ const RowCapture = struct {
     fn finish(self: *@This()) !void {
         try self.feed("");
         if (self.writer) |*writer| {
-            try writer.finish();
-            self.length = writer.pieces.span(0).length;
-            self.row.pieces = writer.pieces.count;
-            takeMarks(self.row, writer.pieces, 0);
-            try self.file.setLength(self.task.io, self.start + self.length);
+            try writer.finish(self.row.*);
+            self.row.* = writer.pieces.rowOf(0, self.start);
+            try self.file.setLength(self.task.io, self.start + self.row.length);
+            self.length = self.row.length;
             return;
         }
         var aggregate: [notice_capacity]u8 = undefined;
@@ -3082,7 +3053,7 @@ test "session_reads a long answer reads in pieces: the opening page ends at its 
             defer scratch.close(io);
             const pieces_file = try dir.createFile(io, "pieces", .{ .read = true });
             defer pieces_file.close(io);
-            var cache: feed_pieces.Pieces = .{};
+            var cache: Env.Pieces = .{};
             var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .init = imageInit(io), .files = .{ .scratch = scratch, .inspection = inspection, .action = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection }, .pieces = .{ .file = pieces_file, .cache = &cache } }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
             var task: Task = .{ .io = io };
             try scan(&job, &task);

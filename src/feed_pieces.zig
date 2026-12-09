@@ -14,6 +14,9 @@ pub const piece_bytes = 16 * 1024;
 const hard_bytes = feed_window.row_capacity - 1024;
 /// Most pieces an item keeps: 16 MB of text. Its last piece says the rest was left out.
 pub const max_pieces = 1024;
+/// Most marks an item keeps; marks past them are left inert.
+pub const max_marks = 16;
+pub const Mark = struct { at: u64, target: View.Collapsed };
 pub const omitted = "\n\x1b[2;8m┄ More content omitted\x1b[0m\n";
 
 /// How the item was drawn: a cached text answers only a read that draws it the same way.
@@ -26,21 +29,21 @@ pub const Drawn = struct {
 };
 
 /// One item's pieces in the pieces file. Piece `n` is the file's bytes from `starts[n]` to `starts[n + 1]`.
-pub const Pieces = struct {
+/// `Row` is the reader's row: a piece read shows the item's row facts, as its render left them, with the piece's text.
+pub fn Pieces(comptime Row: type) type {
+    return struct {
+    const Self = @This();
     drawn: ?Drawn = null,
-    /// The item's row facts as its render left them: a piece read shows them with the piece's text.
-    row: @import("session_read_values.zig").RenderedRow = undefined,
+    row: Row = undefined,
     count: u32 = 0,
     starts: [max_pieces + 1]u64 = undefined,
     /// The marks that open or close something in place, by where they start in the file.
     marks: [max_marks]Mark = undefined,
     mark_count: usize = 0,
 
-    pub const max_marks = 16;
-    pub const Mark = struct { at: u64, target: View.Collapsed };
 
     /// The marks in piece `piece`, in order: a row holds them as its collapsed targets.
-    pub fn marksIn(self: *const Pieces, piece: u32) []const Mark {
+    pub fn marksIn(self: *const Self, piece: u32) []const Mark {
         const part = self.span(piece);
         var first: usize = 0;
         while (first < self.mark_count and self.marks[first].at < part.start) first += 1;
@@ -50,18 +53,40 @@ pub const Pieces = struct {
     }
 
     /// How many pieces the cached text of `drawn` has, or null when the cache holds another text.
-    pub fn of(self: *const Pieces, drawn: Drawn) ?u32 {
+    pub fn of(self: *const Self, drawn: Drawn) ?u32 {
         const held = self.drawn orelse return null;
         return if (std.meta.eql(held, drawn)) self.count else null;
     }
 
-    pub fn span(self: *const Pieces, piece: u32) struct { start: u64, length: u64 } {
+    /// The piece next to `from` the way a read goes, when the cache holds `drawn` and that piece exists.
+    pub fn neighbour(self: *const Self, drawn: Drawn, from: u32, forward: bool) ?u32 {
+        const count = self.of(drawn) orelse return null;
+        if (forward) return if (from + 1 < count) from + 1 else null;
+        return if (from != 0 and from <= count) from - 1 else null;
+    }
+
+    /// Piece `piece` as a row: the item's facts, its marks, and where its text will stand (`length` bytes at `at`).
+    /// Only the last piece ends a turn.
+    pub fn rowOf(self: *const Self, piece: u32, at: u64) Row {
+        var row = self.row;
+        row.key.piece = piece;
+        row.pieces = self.count;
+        row.offset = at;
+        row.length = self.span(piece).length;
+        const marks = self.marksIn(piece);
+        for (marks, 0..) |held, index| row.collapsed_targets[index] = held.target;
+        row.collapsed_count = marks.len;
+        if (piece + 1 != self.count) row.ended_turn = null;
+        return row;
+    }
+
+    pub fn span(self: *const Self, piece: u32) struct { start: u64, length: u64 } {
         std.debug.assert(piece < self.count);
         return .{ .start = self.starts[piece], .length = self.starts[piece + 1] - self.starts[piece] };
     }
 
-    /// Copies piece `piece` into `to` at `at`; returns its length.
-    pub fn copy(self: *const Pieces, io: std.Io, from: std.Io.File, piece: u32, to: std.Io.File, at: u64) !u64 {
+    /// Copies piece `piece` into `to` at `at` and returns it as a row.
+    pub fn copy(self: *const Self, io: std.Io, from: std.Io.File, piece: u32, to: std.Io.File, at: u64) !Row {
         const part = self.span(piece);
         var buffer: [4096]u8 = undefined;
         var done: u64 = 0;
@@ -71,9 +96,9 @@ pub const Pieces = struct {
             try to.writePositionalAll(io, buffer[0..wanted], at + done);
             done += wanted;
         }
-        return part.length;
+        try to.setLength(io, at + part.length);
+        return self.rowOf(piece, at);
     }
-};
 
 /// Writes an item's whole rendered text into the pieces file, cutting a piece at the first line end outside a link
 /// past `piece_bytes`, or anywhere outside an escape and a character past `hard_bytes`. Each later piece opens with
@@ -81,20 +106,22 @@ pub const Pieces = struct {
 pub const Writer = struct {
     io: std.Io,
     file: std.Io.File,
-    pieces: *Pieces,
+    pieces: *Self,
     drawn: Drawn,
     length: u64 = 0,
     resume_state: viewport.Resume = .{},
     scalar_left: u3 = 0,
     full: bool = false,
 
-    pub fn begin(io: std.Io, file: std.Io.File, pieces: *Pieces, drawn: Drawn) Writer {
+    pub fn begin(io: std.Io, file: std.Io.File, pieces: *Self, drawn: Drawn) Writer {
         pieces.drawn = null;
         pieces.count = 0;
         pieces.mark_count = 0;
         pieces.starts[0] = 0;
         return .{ .io = io, .file = file, .pieces = pieces, .drawn = drawn };
     }
+
+
 
     pub fn feed(self: *Writer, bytes: []const u8) !void {
         if (self.full) return;
@@ -123,7 +150,7 @@ pub const Writer = struct {
 
     /// Records a mark at `at` in the file; marks past the most kept are left inert.
     pub fn markAt(self: *Writer, at: u64, target: View.Collapsed) void {
-        if (self.pieces.mark_count == Pieces.max_marks) return;
+        if (self.pieces.mark_count == max_marks) return;
         self.pieces.marks[self.pieces.mark_count] = .{ .at = at, .target = target };
         self.pieces.mark_count += 1;
     }
@@ -149,13 +176,26 @@ pub const Writer = struct {
         self.length += bytes.len;
     }
 
-    /// Closes the last piece; the cache then answers reads of this item.
-    pub fn finish(self: *Writer) !void {
+    /// Closes the last piece; the cache then answers reads of this item with `row`'s facts.
+    pub fn finish(self: *Writer, row: Row) !void {
         self.pieces.count += 1;
         self.pieces.starts[self.pieces.count] = self.length;
         try self.file.setLength(self.io, self.length);
         self.pieces.drawn = self.drawn;
+        self.pieces.row = row;
     }
+};
+    };
+}
+
+const TestRow = struct {
+    key: Key = .{ .position = 7 },
+    pieces: u32 = 1,
+    offset: u64 = 0,
+    length: u64 = 0,
+    collapsed_targets: [max_marks]View.Collapsed = undefined,
+    collapsed_count: usize = 0,
+    ended_turn: ?u64 = 3,
 };
 
 test "feed_pieces cuts at line ends past the piece size, resumes styles, and copies each piece back" {
@@ -166,18 +206,22 @@ test "feed_pieces cuts at line ends past the piece size, resumes styles, and cop
     defer file.close(io);
     const out = try tmp.dir.createFile(io, "out", .{ .read = true });
     defer out.close(io);
-    var pieces: Pieces = .{};
+    var pieces: Pieces(TestRow) = .{};
     const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .wcwidth, .tiles = false };
-    var writer = Writer.begin(io, file, &pieces, drawn);
+    var writer = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
     try writer.feed(@import("TerminalText.zig").body_on ++ "\x1b[1m");
     const line: [1009]u8 = (@as([1008]u8, @splat('x')) ++ "\n").*;
     for (0..40) |_| try writer.feed(&line);
-    try writer.finish();
+    try writer.finish(.{});
     try std.testing.expectEqual(3, pieces.of(drawn).?);
     try std.testing.expect(pieces.of(.{ .key = .{ .position = 8 }, .fold = .closed, .colour = true, .width_method = .wcwidth, .tiles = false }) == null);
     var bytes: [feed_window.row_capacity]u8 = undefined;
     for (0..3) |piece| {
-        const length: usize = @intCast(try pieces.copy(io, file, @intCast(piece), out, 0));
+        const row = try pieces.copy(io, file, @intCast(piece), out, 0);
+        try std.testing.expectEqual(@as(u32, @intCast(piece)), row.key.piece);
+        try std.testing.expectEqual(@as(?u64, if (piece == 2) 3 else null), row.ended_turn);
+        try std.testing.expectEqual(@as(?u32, if (piece == 2) null else @as(u32, @intCast(piece + 1))), pieces.neighbour(drawn, @intCast(piece), true));
+        const length: usize = @intCast(row.length);
         try std.testing.expect(length <= hard_bytes + viewport.Resume.escapes_capacity);
         try std.testing.expectEqual(length, try out.readPositionalAll(io, bytes[0..length], 0));
         try std.testing.expect(bytes[length - 1] == '\n');
@@ -191,12 +235,12 @@ test "feed_pieces cuts a line too long for a row between characters, and stops a
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
     defer file.close(io);
-    var pieces: Pieces = .{};
+    var pieces: Pieces(TestRow) = .{};
     const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = false, .width_method = .wcwidth, .tiles = false };
-    var writer = Writer.begin(io, file, &pieces, drawn);
+    var writer = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
     const wide: [2000]u8 = @bitCast(@as([1000][2]u8, @splat("é".*)));
     for (0..(max_pieces + 2) * hard_bytes / wide.len) |_| try writer.feed(&wide);
-    try writer.finish();
+    try writer.finish(.{});
     try std.testing.expectEqual(max_pieces, pieces.of(drawn).?);
     for (0..max_pieces - 1) |piece| {
         const part = pieces.span(@intCast(piece));

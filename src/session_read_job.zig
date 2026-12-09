@@ -53,7 +53,9 @@ pub const Env = struct {
     /// Where a row too long for the feed is rendered whole and cut into pieces; null cuts it with a notice.
     pieces: ?Pieced = null,
 
-    pub const Pieced = struct { file: std.Io.File, cache: *@import("feed_pieces.zig").Pieces };
+    pub const Pieced = struct { file: std.Io.File, cache: *Pieces };
+    pub const Pieces = @import("feed_pieces.zig").Pieces(RenderedRow);
+    pub const Drawn = @import("feed_pieces.zig").Drawn;
 };
 
 /// What a read is asked to do, as plain values frozen when it starts.
