@@ -213,7 +213,7 @@ shell-decision server_execution.interpretTransfer 12
 shell-decision server_execution.launchPreparedRequest 14
 shell-decision server_execution.runMessageAgent 11
 shell-decision server_execution.runStartAgent 15
-shell-decision server_execution.serviceOneCompletion 22
+shell-decision server_execution.serviceOneCompletion 19
 shell-decision server_execution.startListings 15
 shell-decision server_github_pr_watch.Worker.run 23
 shell-decision server_host.Probes.renderSqliteDiagnosticTrace 33
@@ -224,10 +224,7 @@ shell-decision server_mcp_relist.Relist.service 19
 shell-decision server_mcp_relist.Relist.startup 14
 shell-decision server_mcp_tasks.Tasks.service 25
 shell-decision server_read_image.Calls.admit 18
-shell-decision server_replies.Replies.prepare 13
 shell-decision server_replies.Replies.prepareConfigure 17
-shell-decision server_replies.Replies.submitMessageInput 14
-shell-decision server_replies.renderModelRefresh 12
 shell-decision server_reply.Reply.advance 22
 shell-decision server_timer.Calls.admit 13
 shell-decision session_reads.collectImages 11
