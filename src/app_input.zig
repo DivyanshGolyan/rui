@@ -211,6 +211,7 @@ pub const Input = union(enum) {
     session_closed,
     focus_chat,
     focus_input,
+    focus_feed,
     open_settings,
     show_main,
     open_sign_in,
@@ -362,10 +363,10 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             state.area = focus.area;
             return focus.effects;
         },
-        .focus_input => {
+        .focus_input, .focus_feed => {
             if (state.layer != .main) return .{};
             state.area = .main;
-            return .{ .field = .input, .focus = .main, .redraw = true };
+            return .{ .field = if (input == .focus_feed) .feed else .input, .focus = .main, .redraw = true };
         },
         .back_to_list => {
             if (!facts.wide or !facts.session_open or state.layer != .main) return .{};
@@ -746,7 +747,7 @@ test "Settings gives exit keys to the app even while a form takes input" {
 test "SUI-243 every layer, area and input moves the state as the table says" {
     const LayerCase = enum { main, settings, sign_in_over_main, sign_in_over_settings };
     const AreaCase = enum { main, list, settings_row, button };
-    const Event = enum { printable, enter, escape, tab, footer_tab, footer_text, paste_start, paste_end, click_list, list_click, chat_click, divider_press, wheel, key_release, colors, other, back_to_list, session_closed, focus_input, focus_chat, show_main, open_settings, open_sign_in, close_sign_in, signed_in };
+    const Event = enum { printable, enter, escape, tab, footer_tab, footer_text, paste_start, paste_end, click_list, list_click, chat_click, divider_press, wheel, key_release, colors, other, back_to_list, session_closed, focus_input, focus_feed, focus_chat, show_main, open_settings, open_sign_in, close_sign_in, signed_in };
     const Row = struct {
         layers: []const LayerCase = std.enums.values(LayerCase),
         areas: []const AreaCase = std.enums.values(AreaCase),
@@ -758,7 +759,7 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .events = &.{ .footer_tab, .footer_text }, .area = .main },
         .{ .layers = &.{.main}, .events = &.{ .back_to_list, .list_click, .click_list }, .area = .list },
         .{ .events = &.{.session_closed}, .area = .list },
-        .{ .layers = &.{.main}, .events = &.{ .focus_input, .chat_click, .focus_chat, .show_main }, .area = .main },
+        .{ .layers = &.{.main}, .events = &.{ .focus_input, .focus_feed, .chat_click, .focus_chat, .show_main }, .area = .main },
         .{ .layers = &.{ .main, .settings }, .events = &.{.open_settings}, .layer = .settings, .area = .main },
         .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{.open_settings}, .layer = .sign_in_over_settings, .area = .main },
         .{ .layers = &.{ .main, .sign_in_over_main }, .events = &.{.open_sign_in}, .layer = .sign_in_over_main, .area = .main },
@@ -774,7 +775,7 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .printable, .escape, .tab, .paste_start }, .area = .main },
         .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .printable, .escape, .tab, .paste_start } },
         .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .printable, .escape } },
-        .{ .layers = &.{ .settings, .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .enter, .tab, .paste_start, .paste_end, .wheel, .key_release, .back_to_list, .list_click, .click_list, .chat_click, .focus_input } },
+        .{ .layers = &.{ .settings, .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .enter, .tab, .paste_start, .paste_end, .wheel, .key_release, .back_to_list, .list_click, .click_list, .chat_click, .focus_input, .focus_feed } },
         .{ .layers = &.{.main}, .events = &.{ .enter, .paste_end, .wheel, .key_release } },
         .{ .events = &.{ .divider_press, .colors, .other } },
     };
@@ -810,6 +811,7 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
                 .back_to_list => .back_to_list,
                 .session_closed => .session_closed,
                 .focus_input => .focus_input,
+                .focus_feed => .focus_feed,
                 .focus_chat => .focus_chat,
                 .show_main => .show_main,
                 .open_settings => .open_settings,

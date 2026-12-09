@@ -612,15 +612,15 @@ pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
 }
 
 pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
-    return self.search.step(.{ .page = .{ .work = asked, .page = page } }).accepted;
+    return self.search.step(.{ .answered = .{ .work = asked, .answer = .{ .ready = page } } }).accepted;
 }
 
 pub fn retrySearch(self: *Self) void {
     _ = self.search.step(.retry);
 }
 
-pub fn failSearch(self: *Self, asked: overview_search.Work, status: overview_search.Status) bool {
-    return self.search.step(.{ .failure = .{ .work = asked, .status = status, .at_ms = self.realMs() } }).accepted;
+pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
+    return self.search.step(.{ .answered = .{ .work = asked, .answer = .failed, .at_ms = self.realMs() } }).accepted;
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -674,31 +674,10 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     const busy = if (self.search_worker) |*worker| worker.task.thread != null else false;
     const decision = self.search.step(.{ .poll = .{ .busy = busy, .upgrading = upgrading, .at_ms = self.realMs() } });
     if (decision.cancel) if (self.search_worker) |*worker| worker.cancel();
-    if (upgrading) {
-        if (self.search_worker) |*worker| if (worker.take()) |finished| {
-            _ = finished.outcome catch |err| {
-                if (err == error.CanonicalStoreFailure) return err;
-                _ = self.search.step(.interrupted);
-                return;
-            };
-            _ = self.search.step(.interrupted);
-        };
-        return;
-    }
     if (self.search_worker) |*worker| if (worker.take()) |finished| {
-        if (finished.outcome) |answer| {
-            const accepted = switch (answer) {
-                .ready => |page| self.acceptSearchPage(finished.work, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
-                .building => self.failSearch(finished.work, .building),
-                .unsupported => self.failSearch(finished.work, .unsupported),
-                .restart => self.search.step(.{ .restart = finished.work }).accepted,
-            };
-            if (accepted) ctx.redraw = true;
-        } else |err| {
-            if (err == error.CanonicalStoreFailure) return err;
-            if (self.failSearch(finished.work, .failed)) ctx.redraw = true;
-        }
+        if (self.search.step(.{ .answered = .{ .work = finished.work, .answer = try finished.answer(), .at_ms = self.realMs(), .upgrading = upgrading } }).accepted) ctx.redraw = true;
     };
+    if (upgrading) return;
     const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
         .busy = if (self.search_worker) |*worker| worker.task.thread != null else false,
         .upgrading = false,
@@ -707,14 +686,14 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     if (ready) |pending| {
         if (self.search_worker == null) {
             const file = self.hooks.scratch(self.init) catch {
-                _ = self.failSearch(pending, .failed);
+                _ = self.failSearch(pending);
                 ctx.redraw = true;
                 return;
             };
             self.search_worker = .{ .io = self.init.io, .store = self.options.store, .file = file };
         }
         self.search_worker.?.start(pending) catch {
-            _ = self.failSearch(pending, .failed);
+            _ = self.failSearch(pending);
             ctx.redraw = true;
         };
     }

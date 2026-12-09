@@ -63,16 +63,21 @@ pub fn close(self: *InputCapture) void {
     self.resources = null;
 }
 
-pub fn inputRefusal(err: anyerror) ?anyerror {
+pub const Fault = union(enum) {
+    caller: anyerror,
+    host,
+};
+
+pub fn fault(err: anyerror) Fault {
     switch (err) {
-        error.ScratchCapacityExceeded, error.ScratchCapacityExhausted => return error.ScratchCapacityExhausted,
-        error.TooManyInputParts, error.ContentTooLarge, error.InvalidUtf8 => return err,
+        error.ScratchCapacityExceeded, error.ScratchCapacityExhausted => return .{ .caller = error.ScratchCapacityExhausted },
+        error.TooManyInputParts, error.ContentTooLarge, error.InvalidUtf8 => return .{ .caller = err },
         else => {},
     }
     inline for (@typeInfo(media.Error).error_set.error_names.?) |name| {
-        if (err == @field(anyerror, name)) return err;
+        if (err == @field(anyerror, name)) return .{ .caller = err };
     }
-    return null;
+    return .host;
 }
 
 pub fn begin(self: *InputCapture, kind: Incoming, length: u64) !void {
@@ -641,23 +646,23 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
         run: *const fn (*InputCapture) anyerror!void,
         refusal: ?anyerror,
         state: State,
-        door: ?anyerror = null,
+        door: Fault = .host,
     };
     const cases = [_]Case{
         .{ .name = "known begin", .run = runBeginKnown, .refusal = null, .state = .building },
         .{ .name = "unknown text begin", .run = runBeginUnknownText, .refusal = null, .state = .building },
         .{ .name = "known empty text sealed", .run = runEndKnownEmptyText, .refusal = null, .state = .sealed },
         .{ .name = "unknown image with MIME sealed", .run = runEndImageAccepted, .refusal = null, .state = .sealed },
-        .{ .name = "oversized begin", .run = runBeginTooLarge, .refusal = error.ContentTooLarge, .state = .failed, .door = error.ContentTooLarge },
+        .{ .name = "oversized begin", .run = runBeginTooLarge, .refusal = error.ContentTooLarge, .state = .failed, .door = .{ .caller = error.ContentTooLarge } },
         .{ .name = "canceled append", .run = runAppendCanceled, .refusal = error.Canceled, .state = .failed },
-        .{ .name = "invalid UTF-8 end", .run = runEndInvalidUtf8, .refusal = error.InvalidUtf8, .state = .failed, .door = error.InvalidUtf8 },
+        .{ .name = "invalid UTF-8 end", .run = runEndInvalidUtf8, .refusal = error.InvalidUtf8, .state = .failed, .door = .{ .caller = error.InvalidUtf8 } },
         .{ .name = "unknown image without MIME", .run = runEndUnknownImageNoMime, .refusal = error.InvalidInputPart, .state = .failed },
-        .{ .name = "unknown image wrong MIME", .run = runEndImageWrongMime, .refusal = error.ImageMimeMismatch, .state = .failed, .door = error.ImageMimeMismatch },
+        .{ .name = "unknown image wrong MIME", .run = runEndImageWrongMime, .refusal = error.ImageMimeMismatch, .state = .failed, .door = .{ .caller = error.ImageMimeMismatch } },
         .{ .name = "seal empty", .run = runSealEmpty, .refusal = error.EmptyInput, .state = .failed },
         .{ .name = "seal incomplete", .run = runSealIncomplete, .refusal = error.IncompleteInput, .state = .failed },
-        .{ .name = "part count past the maximum", .run = runBeginPastPartCount, .refusal = error.TooManyInputParts, .state = .failed, .door = error.TooManyInputParts },
-        .{ .name = "image bytes past the image budget", .run = runBeginPastImageBytes, .refusal = error.ImageResourceLimit, .state = .failed, .door = error.ImageResourceLimit },
-        .{ .name = "append past the scratch budget", .run = runAppendPastScratchBudget, .refusal = error.ScratchCapacityExceeded, .state = .failed, .door = error.ScratchCapacityExhausted },
+        .{ .name = "part count past the maximum", .run = runBeginPastPartCount, .refusal = error.TooManyInputParts, .state = .failed, .door = .{ .caller = error.TooManyInputParts } },
+        .{ .name = "image bytes past the image budget", .run = runBeginPastImageBytes, .refusal = error.ImageResourceLimit, .state = .failed, .door = .{ .caller = error.ImageResourceLimit } },
+        .{ .name = "append past the scratch budget", .run = runAppendPastScratchBudget, .refusal = error.ScratchCapacityExceeded, .state = .failed, .door = .{ .caller = error.ScratchCapacityExhausted } },
     };
     for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -671,7 +676,7 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
                 std.debug.print("case {s}\n", .{case.name});
                 return err;
             };
-            std.testing.expectEqual(case.door, inputRefusal(expected)) catch |err| {
+            std.testing.expectEqual(case.door, fault(expected)) catch |err| {
                 std.debug.print("case {s}\n", .{case.name});
                 return err;
             };
@@ -685,7 +690,7 @@ test "ADM-37 capture state settles on the first refused operation or seal, which
         };
     }
     inline for (@typeInfo(media.Error).error_set.error_names.?) |name| {
-        try std.testing.expectEqual(@field(anyerror, name), inputRefusal(@field(anyerror, name)).?);
+        try std.testing.expectEqual(Fault{ .caller = @field(anyerror, name) }, fault(@field(anyerror, name)));
     }
 }
 

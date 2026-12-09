@@ -131,10 +131,11 @@ pub const Attempt = struct {
         return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
     }
 
-    pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !void {
+    pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !Closing {
         try self.parts.store.handActionToServer(self.binding, handle, self.parts.probes.storeFaults(.action_result));
         const claimed = self.parts.custody.claimTerminalDelivery(self.token);
         std.debug.assert(claimed);
+        return self.close();
     }
 
     pub fn close(self: *Attempt) Closing {
