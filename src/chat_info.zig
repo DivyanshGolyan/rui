@@ -1689,7 +1689,8 @@ test "Chat info Rename recovers refused input without reopening its field" {
         try std.testing.expectEqual(@as(u3, 0), page.rename_editor.area.partial_length);
         try std.testing.expect(!page.rename_editor.pasting());
         for ([_]u16{ 99, 46 }) |width| {
-            try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 12), "couldn't be entered") != null);
+            // A key with no meaning here types nothing and says nothing.
+            try std.testing.expectEqual(fault != .unbound, std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 12), "couldn't be entered") != null);
         }
         if (caret == 0) try press(&page, &ctx, vaxis.Key.right);
         try press(&page, &ctx, vaxis.Key.backspace);

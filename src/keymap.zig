@@ -55,6 +55,12 @@ pub const Refusal = enum {
     edit_rejected,
     unbound,
 
+    /// Whether the person hears about it. A key with no meaning here, such as a system shortcut with Cmd that the
+    /// terminal passes through, typed nothing and changed nothing, so it is ignored rather than reported as failed typing.
+    pub fn told(self: Refusal) bool {
+        return self != .unbound;
+    }
+
     pub fn endsLine(self: Refusal) bool {
         return self == .invalid or self == .overflow;
     }
