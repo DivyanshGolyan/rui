@@ -141,10 +141,10 @@ pub const Facts = struct {
     caret_at_start: bool = true,
     insertable: bool = false,
     send: Send = .{},
-    tiles: Tiles = .{},
+    tiles: ?Tiles = null,
 
     pub const Tiles = struct {
-        shown: usize = 0,
+        shown: usize,
         selected: ?usize = null,
         first_line: bool = false,
         menu_pick: bool = false,
@@ -245,8 +245,8 @@ pub const Take = union(enum) {
 };
 
 fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: Input) ?Take {
-    const tiles = facts.tiles;
-    if (input.pasted or focus.field != .input or facts.first_pending or facts.shown_row or tiles.menu_pick or tiles.shown == 0) return null;
+    const tiles = facts.tiles orelse return null;
+    if (input.pasted or focus.field != .input or facts.first_pending or facts.shown_row or tiles.menu_pick) return null;
     if (tiles.selected) |at| {
         const key: image_tiles.Key = switch (input.key) {
             .intent => |intent| switch (intent) {
@@ -809,7 +809,7 @@ test "the draft's image tiles take keys only on the plain draft and the permissi
                 .image_attached = true,
                 .caret_at_start = true,
                 .insertable = true,
-                .tiles = .{
+                .tiles = if (shown == 0) null else .{
                     .shown = shown,
                     .selected = image_tiles.shown(if (tile_selected) 1 else null, shown),
                     .first_line = setup != .caret_below_first,
@@ -841,7 +841,7 @@ test "the draft's image tiles take keys only on the plain draft and the permissi
         errdefer std.debug.print("setup={s} selected={} key={s}\n", .{ @tagName(setup), selected, @tagName(pressed) });
         const input = Case.input(pressed);
         var without_tiles = Case.facts(setup, selected);
-        without_tiles.tiles = .{};
+        without_tiles.tiles = null;
         const baseline = Case.take(setup, without_tiles, input);
         const with_tiles = Case.take(setup, Case.facts(setup, selected), input);
         const draft_takes_tiles = setup == .plain or setup == .caret_below_first or setup == .draft_row;

@@ -1751,19 +1751,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             overview.queue(.{ .connection_detail = request });
         }
-        fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
+        fn editConnection(raw: *anyopaque, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             const receipt = try overview.connection_failures.reserve(overview.init.gpa);
-            errdefer overview.connection_failures.release(receipt);
-            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
-            overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change), .receipt = receipt } });
+            overview.queue(.{ .connection_edit = .{ .request = request, .kind = std.meta.activeTag(request.change.?), .receipt = receipt } });
         }
-        fn checkDraftConnection(raw: *anyopaque, ticket: u64, name: ConnectionName, change: ConnectionChange) !void {
+        fn checkDraftConnection(raw: *anyopaque, ticket: u64, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
-            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
-            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = captured } });
+            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = request } });
         }
         fn cancelDraftConnectionCheck(raw: *anyopaque, ticket: u64) void {
             const overview = owner(raw);
@@ -5235,8 +5232,8 @@ test "Draft Test checks on the command queue cancel by ticket and free what they
         }
     };
     const base = overview.commands.queued().len;
-    try check.submit(backend.context, 1, name, .{ .remove = @splat(0) });
-    try check.submit(backend.context, 2, name, .{ .remove = @splat(0) });
+    try check.submit(backend.context, 1, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
+    try check.submit(backend.context, 2, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
     try std.testing.expectEqual(base + 2, overview.commands.queued().len);
     check.cancel(backend.context, 1);
     try std.testing.expectEqual(@as(usize, 0), Held.count(overview, 1));
@@ -6413,7 +6410,7 @@ test "Connections keeps staged key cleanup instructions after a failed save on s
         const overview = rig.overview;
         const backend = overview.settingsBackend();
         const name = ConnectionName.parse("edge").?;
-        try backend.edit_connections.?.submit(backend.context, name, .{ .remove = @splat(0) });
+        try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
         overview.job = overview.commands.next(false).?;
         if (leaving) _ = try overview.event(.leave);
         overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
@@ -6442,7 +6439,7 @@ test "Connections keeps a cleanup receipt for each of three saves that failed af
     defer rig.close();
     const overview = rig.overview;
     const backend = overview.settingsBackend();
-    for ([_][]const u8{ "edge", "core", "spare" }) |name| try backend.edit_connections.?.submit(backend.context, ConnectionName.parse(name).?, .{ .remove = @splat(0) });
+    for ([_][]const u8{ "edge", "core", "spare" }) |name| try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, ConnectionName.parse(name).?, .{ .remove = @splat(0) }));
     for ([_][]const u8{ "/store/first key", "/store/second key", "/store/third key" }) |key_file| {
         overview.job.deinit(overview.init.gpa);
         overview.job = overview.commands.next(false).?;
