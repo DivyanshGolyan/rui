@@ -147,7 +147,6 @@ test "settle syncs on the helper thread, once for every write since the last req
     try std.testing.expect(durability.thread != null);
     const requested = durability.request(&storage.engine, storage.commitGeneration()).?;
     try std.testing.expectEqual(requested, durability.request(&storage.engine, storage.commitGeneration()).?);
-    // A write that moves no commit generation is still synced.
     try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO settle_probe VALUES (1)");
     try storage.settle();
     try std.testing.expectEqual(requested + 1, durability.request(&storage.engine, storage.commitGeneration()).?);
@@ -169,7 +168,6 @@ test "a launch's ticket is durable once synced, pending until then, and lost onc
         const landed = try storage.durableTicket();
         try std.testing.expect(storage.syncerForTesting().wait(landed));
         try std.testing.expectEqual(.durable, storage.ticketState(landed));
-        // Nothing has asked for this ticket yet, so no sync covers it.
         try std.testing.expectEqual(.pending, storage.ticketState(landed + 1));
         switch (cause) {
             .sync_failed => {
@@ -177,7 +175,6 @@ test "a launch's ticket is durable once synced, pending until then, and lost onc
                 try fault.arm(&storage);
                 defer fault.disarm();
                 try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO ticket_probe VALUES (2)");
-                // Off the execution loop, taking a ticket also waits for it, so the failure shows here.
                 try std.testing.expectError(error.StoreFenced, storage.durableTicket());
             },
             .other_fence => store_core.fence(&storage, error.CanonicalStorageFull) catch {},
@@ -202,7 +199,6 @@ test "production Store applies finite durable SQLite settings" {
     const Sqlite = @import("../engine/Sqlite.zig");
     try std.testing.expectEqual(@as(u32, Sqlite.checkpoint_frames), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA wal_autocheckpoint"));
     try std.testing.expectEqual(@as(u32, Sqlite.wal_size_limit), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA journal_size_limit"));
-    // The limit holds a full checkpoint interval of frames, so a restart does not shrink the file.
     try std.testing.expect(Sqlite.wal_size_limit >= Sqlite.checkpoint_frames * (4096 + 24) + 32);
     try std.testing.expectEqualStrings("exclusive", (sqlite.diagnosticTextPragma(storage.sqliteDatabase(), "PRAGMA locking_mode") orelse return error.TestUnexpectedResult).slice());
     try std.testing.expectEqual(@as(u32, 4096), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA page_size"));
@@ -295,7 +291,6 @@ test "Store WAL lifecycle at the maximum path: sidecars, lock ownership, crash c
     try cwd.copyFile(wal, tmp.dir, "crash/rui.sqlite3-wal", io, .{});
     try cwd.copyFile(database, tmp.dir, "database-only/rui.sqlite3", io, .{});
 
-    // Write past one checkpoint interval, so a checkpoint copies the pages and the WAL restarts within its limit.
     const Sqlite = @import("../engine/Sqlite.zig");
     for (0..Sqlite.checkpoint_frames * 4096 / 6291456 + 1) |_| {
         try store_testing.sqlite_only.exec(&storage, "INSERT INTO content(digest,byte_length,private,payload) VALUES(randomblob(32),6291456,0,zeroblob(6291456))", .{});

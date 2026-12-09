@@ -44,8 +44,6 @@ else
 fi
 
 cases() {
-    # These two fixtures assert that a crashed Host's socket survives. Any
-    # other Host on the same UID can sweep that socket during startup.
     run_case execution-exclusive admission sh "$directory/admission_integration.sh" "$release_safe"
     if [ -n "$parallel_execution" ]; then
         run_case execution dispatch-independent python3 "$directory/dispatch_integration.py" "$pause_binary" independent
@@ -163,8 +161,6 @@ if [ "$part" = parallel ] || [ "$part" = callers ] || [ -n "$parallel_execution"
     phase=batch
     slots=
     if [ -n "$parallel_execution" ]; then
-        # At most one fixture per CPU. Started all at once, they starved a 3-CPU Mac until a
-        # Host missed its 10 s readiness deadline (#3191).
         mkfifo "$output/slots"
         exec 3<>"$output/slots"
         slots=$(getconf _NPROCESSORS_ONLN)

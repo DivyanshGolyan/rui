@@ -38,8 +38,6 @@ pub const Frame = struct {
     alias: []const u8,
     columns: []const []const u8,
     row: ?[]const Value,
-    /// Whether a bare column name may read this frame: the checked row, or a FROM table written without an alias (which takes no
-    /// joins). An aliased table answers only to its alias, so a bare name never picks between two joined tables.
     bare: bool = false,
 };
 
@@ -47,7 +45,6 @@ pub const Scope = struct {
     world: World = .{},
     frames: [max_frames]Frame = undefined,
     len: usize = 0,
-    /// The values of the statement's `?n` placeholders, in order; a rule that names one beyond them is an error, never NULL.
     params: []const Value = &.{},
 
     pub fn ofRow(world: World, alias: []const u8, columns: []const []const u8, row: []const Value) Scope {
@@ -65,7 +62,6 @@ pub const Scope = struct {
         return next;
     }
 
-    /// A qualified name reads its alias's frame; a bare name reads the innermost bare frame that has the column.
     fn lookup(scope: Scope, alias: []const u8, name: []const u8) Error!Value {
         var at = scope.len;
         while (at > 0) {
@@ -75,7 +71,6 @@ pub const Scope = struct {
             if (!named and alias.len != 0) continue;
             for (frame.columns, 0..) |column, index| {
                 if (!std.mem.eql(u8, column, name)) continue;
-                // SQL would bind a bare name to this nearer aliased table; refuse rather than reach past it.
                 if (!named) return error.UnknownColumn;
                 const row = frame.row orelse return .null;
                 if (row.len != frame.columns.len) return error.MismatchedRow;
@@ -225,19 +220,15 @@ fn compare(op: Expr.Op, left: Value, right: Value) Error!Value {
     });
 }
 
-/// What a query does with each row its FROM and JOINs and WHERE let through.
 const Sink = struct {
     mode: enum { exists, count, scalar },
     order: []const rule.Order = &.{},
     limit: bool = false,
-    /// The scalar's value: tied rows that give the same value leave the answer defined.
     value: ?*const Expr = null,
     count: usize = 0,
     best: ?Scope = null,
-    /// A row tied with `best` on the ORDER BY gave a different value; a better row later clears it.
     tied: bool = false,
 
-    /// Takes one matched row; true when the query needs no more rows.
     fn take(sink: *Sink, scope: Scope) Error!bool {
         sink.count += 1;
         switch (sink.mode) {
@@ -271,13 +262,11 @@ const Sink = struct {
 fn matches(query: *const Select, scope: Scope, sink: *Sink) Error!void {
     const table = try find(scope.world, query.table);
     for (table.rows) |row| {
-        // A FROM table without an alias is named by the table itself, as SQL names it.
         const base = try scope.with(.{ .alias = if (query.alias.len == 0) query.table else query.alias, .columns = table.columns, .row = row, .bare = query.alias.len == 0 });
         if (try joined(query, base, 0, sink)) return;
     }
 }
 
-/// Feeds each row that survives the remaining JOINs and the WHERE to the sink; true once the sink needs no more rows.
 fn joined(query: *const Select, scope: Scope, at: usize, sink: *Sink) Error!bool {
     if (at == query.joins.len) {
         if (!(try eval(&query.where, scope)).isTrue()) return false;
@@ -299,9 +288,6 @@ fn joined(query: *const Select, scope: Scope, at: usize, sink: *Sink) Error!bool
     return false;
 }
 
-/// Orders two matched rows by the ORDER BY terms in turn: `.lt` when `candidate` comes first. A DESC term reverses its own order.
-/// Whether two tied rows give the same value. A tie may yet lose to a better row, so a value that fails to evaluate or
-/// to compare only marks the tie; the winning row's value is evaluated again at the end.
 fn sameValue(value: *const Expr, left: Scope, right: Scope) bool {
     const a = eval(value, left) catch return false;
     const b = eval(value, right) catch return false;
@@ -597,16 +583,15 @@ test "SH-180 a scalar subquery takes its first ordered row, NULL for none, and r
 
 test "SH-180 a scalar subquery answers a losing, winning or equal-valued tie the same in every row order" {
     const cols = [_][]const u8{ "parent", "score" };
-    // The second projection gives a text for parent 1 and an integer otherwise, so a tie can mix types.
     const projections = comptime [_]rule.Expr{
         rule.of("(SELECT v.parent FROM child v WHERE v.score>=5 ORDER BY v.score DESC LIMIT 1)", .{}),
         rule.of("(SELECT CASE WHEN v.parent=1 THEN 'a' ELSE v.parent END FROM child v WHERE v.score>=5 ORDER BY v.score DESC LIMIT 1)", .{}),
     };
     const Case = struct { rows: [3][2]i64, answer: ?i64 };
     const cases = [_]Case{
-        .{ .rows = .{ .{ 1, 5 }, .{ 2, 5 }, .{ 3, 9 } }, .answer = 3 }, // a losing tie
-        .{ .rows = .{ .{ 1, 9 }, .{ 2, 9 }, .{ 3, 5 } }, .answer = null }, // a winning tie of different values
-        .{ .rows = .{ .{ 4, 9 }, .{ 4, 9 }, .{ 3, 5 } }, .answer = 4 }, // a winning tie of equal values
+        .{ .rows = .{ .{ 1, 5 }, .{ 2, 5 }, .{ 3, 9 } }, .answer = 3 },
+        .{ .rows = .{ .{ 1, 9 }, .{ 2, 9 }, .{ 3, 5 } }, .answer = null },
+        .{ .rows = .{ .{ 4, 9 }, .{ 4, 9 }, .{ 3, 5 } }, .answer = 4 },
     };
     const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
     for (projections) |best| for (cases) |case| for (orders) |order| {
@@ -634,7 +619,6 @@ test "SH-180 a FROM table without an alias is named by its table, and shadows an
     const plain = Scope.ofRow(world, "p", &.{}, &.{});
     try std.testing.expectEqual(i(7), try eval(&qualified, plain));
     try std.testing.expectEqual(i(7), try eval(&bare, plain));
-    // An outer row also named child: the inner table is the nearer name, for qualified and bare columns alike.
     const outer = Scope.ofRow(world, "child", &cols, &.{ i(2), i(3) });
     try std.testing.expectEqual(i(7), try eval(&qualified, outer));
     try std.testing.expectEqual(i(7), try eval(&bare, outer));
@@ -651,17 +635,13 @@ test "SH-180 a bare column reads only an unaliased table, so it never picks betw
     try std.testing.expectError(error.UnknownColumn, eval(&ambiguous, plain));
     const qualified = comptime rule.of("(SELECT o.score FROM child c JOIN other o ON o.id=c.id WHERE c.id=1)", .{});
     try std.testing.expectEqual(i(9), try eval(&qualified, plain));
-    // SQL binds a bare name to the nearest table that has it, so a bare name an aliased inner table
-    // also has is refused, whether or not the inner and outer values agree.
     const checked_ids = [_][]const u8{ "id", "rank" };
     for ([_]i64{ 1, 2 }) |outer_id| {
         const checked = Scope.ofRow(world, "", &checked_ids, &.{ i(outer_id), i(1) });
         const shadowed = comptime rule.of("(SELECT c.score FROM child c WHERE c.id=id)", .{});
         try std.testing.expectError(error.UnknownColumn, eval(&shadowed, checked));
-        // A column only the checked row has still reads the checked row.
         const outer_only = comptime rule.of("(SELECT c.score FROM child c WHERE c.id=rank)", .{});
         try std.testing.expectEqual(i(5), try eval(&outer_only, checked));
-        // An unaliased inner table binds the bare name itself.
         const unaliased = comptime rule.of("(SELECT score FROM child WHERE id=1)", .{});
         try std.testing.expectEqual(i(5), try eval(&unaliased, checked));
     }

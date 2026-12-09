@@ -29,7 +29,6 @@ CHOICE = "Allow once    Deny"
 ALLOW = b"\r"
 
 
-# The choice row: inside the composer's box (│  Allow once), or before the box (› Allow once) on earlier builds.
 CHOICE_ROW = re.compile(r"(?:^(?: [›>])?|[│|] ) Allow once", re.M)
 
 
@@ -108,7 +107,6 @@ def current_screen(master):
 
 
 def faded_text(capture):
-    """Rows holding the faded bubble, {row index: its text}: the faint cells on a tinted background (or reversed where no colour is set)."""
     found = {}
     for index, row in enumerate(capture.completed_cells):
         text = "".join(cell.data if cell.faint and (cell.bg or cell.reverse) else "\n" for cell in row)
@@ -170,14 +168,11 @@ def dialog_content(row):
     edges = [index for index, char in enumerate(row) if char in DIALOG_EDGES]
     if len(edges) < 2:
         return pane_content(row)
-    # The box's side (│, or the previous release's ▕▏ edge) sits in its outer ring, three cells from the content; the
-    # release before that drew a ┆ stitch one cell nearer.
     inset = 2 if row[edges[0]] == "\u2506" else 3
     return row[edges[0] + inset:edges[-1]].rstrip()
 
 
 def terminal_stall_evidence(master):
-    """Where the program in the terminal's foreground is waiting, for a frame that never came."""
     try:
         pid = os.tcgetpgrp(master)
     except OSError as error:
@@ -226,7 +221,6 @@ _fences = itertools.count(1)
 
 
 def settled_frame(master, keys=b"", timeout=15):
-    """Sends keys and a fence, and returns the frame the TUI drew once it had handled them and settled."""
     from terminal_screen import FENCES, fence_key
     assert not keys.endswith(b"\x1b"), "a bare Esc joins the fence as Alt; send terminal_screen.ESCAPE"
     capture = terminal_capture(master)
@@ -251,13 +245,11 @@ SETTINGS_BOTTOM = re.compile(r"[╰+][─-]+ esc [─-][╯+]")
 
 
 def settings_dialog_open(frame):
-    # The Settings dialog's box carries its name on the top edge and esc on the bottom edge.
     rows = [row.strip() for row in frame.split("\n")]
     return any(SETTINGS_TOP.fullmatch(row) for row in rows) and any(SETTINGS_BOTTOM.fullmatch(row) for row in rows)
 
 
 def _list_edge(row):
-    """A list row without the list card's corners, sides and edge line, so the tabs and Settings read alike either way."""
     return row.strip().strip("╭╮╰╯│|+").strip("─- ")
 
 
@@ -283,14 +275,12 @@ def panel_frame(master, accept, keys=b"", timeout=15):
 
 
 def chat_info_rows(screen):
-    """The chat info panel inside the composer box: screen rows of its Effort field, its actions and the typing row below."""
     box = composer_box(screen)
     assert box is not None, ("composer rules", screen)
     rows = list(enumerate(box.rows, box.top + 1))
     effort = next(index for index, row in rows if row.startswith("   Effort"))
     actions = [index for index, row in rows if row.strip().startswith(("Rename", "Archive", "Copy last answer"))]
     assert actions, ("chat actions inside the composer", screen)
-    # The typing row is the first drawn row below the actions; an empty draft without a placeholder is the last row.
     typing = next((index for index, row in rows if index > actions[-1] and row.strip()), box.bottom - 1)
     assert box.top < effort <= actions[-1] < typing < box.bottom, ("panel above the input", screen)
     return box, effort, actions, typing
@@ -299,7 +289,6 @@ def chat_info_rows(screen):
 def assert_chat_info_layout(screen, *, context=None):
     contents = [pane_content(row) for row in screen.split("\n")]
     box, _, actions, _ = chat_info_rows(screen)
-    # The footer row ends in esc; no other row does, inside the box (its side dropped) or outside it.
     others = [*contents[:box.top], *box.rows, *contents[box.bottom + 1:]]
     assert re.search(r"(?:^|\s)esc$", footer_text(screen)) and not any(
         re.search(r"(?:^|\s)esc$", row.rstrip()) for row in others), ("one plain panel footer after the input", screen)
@@ -307,7 +296,6 @@ def assert_chat_info_layout(screen, *, context=None):
     assert "alt+i info" not in screen, ("live chat footer must be substituted", screen)
     assert not any(any(char in row for char in ("┌┐└┘" + VERTICAL_DIVIDER)) for row in box.rows), screen
     assert not box.row(actions[0] - 1).strip(), ("blank row before chat actions", screen)
-    # Rows inside the box are read without its sides, so a field reads the same in a closed or an open box.
     assert not any(row.strip().startswith("Context") and "unknown" in row for row in others), screen
     if context is not None:
         assert any(row.strip().startswith("Context") for row in others) == context, screen
@@ -333,7 +321,6 @@ def footer_click(screen, *, column=None, marker=None):
 
 
 def info_click(screen):
-    """The click that opens chat info: the live footer's last cell, just inside its closing corner."""
     row = chat_footer_row(screen)
     return footer_click(screen, column=cell_width(screen.split("\n")[row].rstrip()) - 3)
 
@@ -354,7 +341,6 @@ def chat_info_frame(master, timeout=15):
 
 
 def chat_info_close(master, accept=lambda frame: True, timeout=15):
-    """Esc out of Chat info. Its action row reads "Copied" after a copy, so only a field row proves it closed."""
     return panel_frame(master, lambda frame: "Allowed tools" not in frame and accept(frame), b"\x1b", timeout)
 
 
@@ -365,8 +351,6 @@ def app_settings_open(master):
 
 
 def model_choice_details(screen):
-    # The chat-info panel draws inside the composer box: read its rows from the box's edge, without the side. Settings
-    # is a dialog in the same box, but its content sits at the dialog's inset, so read it as dialog content.
     box = None if settings_dialog_open(screen) else composer_box(screen)
     box = box if box is not None and box.boxed else None
     rows = [dialog_content(row) if box is None or box.row(y) is None else box.row(y)
@@ -420,7 +404,6 @@ def read_terminal(master, marker=None, timeout=15, preserve_colour=False, *, com
     del preserve_colour, redraw
     capture = terminal_capture(master)
     limit = 1024 * 1024
-    # Without a marker the wait is for the chat to take typing: the composer drawn with the cursor in it.
     assert marker is None or len(marker.encode()) < limit, "terminal marker exceeds retained output bound"
     frames = []
     state = {"marker": marker is None, "ready": False, "retained": 0}

@@ -1527,7 +1527,6 @@ fn stored(field: content_domain.Field, owner: ?content_value.Owner) error{Corrup
     };
 }
 
-/// A Turn's answer, which a database team may have deleted (#2371).
 fn outcomeContent(row: anytype) error{CorruptStore}!?content_value.Available {
     const field = try content_domain.Field.maybe(row, "outcome") orelse return null;
     return try content_parts.publicAvailable(field, null);
@@ -1606,7 +1605,6 @@ fn owner_column(comptime field: []const u8) []const u8 {
     return "min(" ++ own ++ ",coalesce(" ++ other ++ "," ++ own ++ "))";
 }
 
-/// Public text, or unavailable once deleted.
 fn availableText(field: content_domain.Field) error{CorruptStore}!session_report.AvailableText {
     return switch (try stored(field, null)) {
         .text => |text| .{ .text = text },
@@ -1615,7 +1613,6 @@ fn availableText(field: content_domain.Field) error{CorruptStore}!session_report
     };
 }
 
-/// The revision's content: inline where `here` owns it, a reference to the earlier revision that does, or unavailable once deleted.
 fn revisionContent(field: content_domain.Field, owner: ContentOwner, here: ContentOwner) error{CorruptStore}!session_report.RevisionContent {
     const text = switch (try availableText(field)) {
         .text => |text| text,
@@ -1841,7 +1838,6 @@ const full_conversation = rsql.Page(.{
         .on = .{ .primary_key = "conversation_entry" },
         .alias = "e",
         .columns = "e.session_position,e.entry_kind,e.turn_id,coalesce(e.source_admission_id,e.source_skill_admission_id) AS source_admission_id,e.source_revision," ++
-            // The snapshot an entry announced took the entry's own position, which the full report still names.
             "CASE WHEN e.catalog_content_id IS NOT NULL THEN e.session_position END AS source_catalog_position,e.source_skill_position,e.source_operation_id," ++
             content_domain.Field.columns("c", "e.content_id") ++ "," ++ reads_domain.publicEntryColumns("(e.entry_kind=2 AND (e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR " ++
             reads_domain.skill_entry_consistent ++ agents_md_domain.entry_consistent_sql),
@@ -2243,7 +2239,6 @@ const Interruptions = struct {
     }
 };
 
-/// A request id as sent, from its stored two's complement.
 fn idText(buffer: *[20]u8, saved: i64) []const u8 {
     return std.fmt.bufPrint(buffer, "{d}", .{@as(u64, @bitCast(saved))}) catch unreachable;
 }

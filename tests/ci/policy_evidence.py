@@ -1,5 +1,3 @@
-"""Verify a completed main policy job's immutable acceptance receipt."""
-
 import json
 import os
 from pathlib import Path
@@ -41,8 +39,6 @@ def producer_tree(source, paths, repository, shallow_candidate):
         return git_command.git("ls-tree", source, "--", *paths, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
     except subprocess.CalledProcessError:
         pass
-    # The PR checks out only the candidate and its parents. Look up the
-    # producer's exact tree without changing the candidate's shallow history.
     with tempfile.TemporaryDirectory(prefix="rui-policy-tree-") as directory:
         git_command.git("init", "--bare", cwd=directory)
         subprocess.run(["git", "fetch", "--depth=1", "--filter=blob:none", "--no-tags", "--no-write-fetch-head",

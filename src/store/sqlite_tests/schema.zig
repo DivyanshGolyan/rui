@@ -173,7 +173,6 @@ test "SQLite selector mismatch retains migration evidence and rolls back metadat
 test "SQLite invalid identity metadata is not a selector mismatch" {
     const cases = .{
         .{ "PRAGMA application_id=0", error.WrongStoreIdentity },
-        // Tests create strict Stores; a plain one, as production creates, takes these without the CHECKs.
         .{ "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_id='not-an-id'", error.WrongStoreIdentity },
     };
     inline for (cases) |case| {
@@ -231,7 +230,6 @@ test "a new Store draws its own Store id, keeps it, and is refused without it" {
     }
 }
 
-/// The CREATE INDEX statements a rebuilt content table needs back, since DROP TABLE drops them.
 const content_indexes = blk: {
     @setEvalBranchQuota(store_schema.objects_quota);
     var text: []const u8 = "";

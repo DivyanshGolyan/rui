@@ -99,10 +99,7 @@ test "a first Message whose content a database team deleted reads as unavailable
             const digest = std.fmt.bytesToHex(protocol.contentDigest("deleted words"), .lower);
             const reference = "{\"type\":\"text\",\"bytes\":\"13\",\"sha256\":\"" ++ digest ++ "\"";
             const unavailable = "{\"type\":\"unavailable\"}";
-            // The current report and the list name the deleted content once, as the first Message; the full
-            // report also names it as the Message's inline text and as its Conversation entry.
             for (before, after, [_]usize{ 1, 1, 3 }) |was, now, count| {
-                // The estimate counts what the model reads, which no longer holds the deleted words.
                 const estimate = "\"context_estimate\":\"";
                 const estimated = if (std.mem.indexOf(u8, was, estimate) != null) re: {
                     const old = quoted(was, estimate);
@@ -120,7 +117,6 @@ test "a first Message whose content a database team deleted reads as unavailable
             }
         }
 
-        /// `key` and the quoted value after it.
         fn quoted(json: []const u8, comptime key: []const u8) []const u8 {
             const at = std.mem.indexOf(u8, json, key).?;
             return json[at .. at + key.len + std.mem.indexOfScalar(u8, json[at + key.len ..], '"').?];
@@ -156,7 +152,6 @@ test "the full report reads Conversation entries other than Messages whose conte
             } };
             try std.testing.expect(storage.submitMessageCapturedSkills(&message, null, null, &capture, .{}) == .accepted);
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            // The first output text is its own content; the last is also the Turn's outcome, which stays.
             const items = [_][]const u8{
                 "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"the output\",\"n\":0}]}",
                 "{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"n\":0}]}",
@@ -172,7 +167,6 @@ test "the full report reads Conversation entries other than Messages whose conte
             defer std.testing.allocator.free(after);
             try std.testing.expect(!storage.isFenced());
 
-            // The estimate counts what the model reads, which no longer holds the deleted text.
             const estimate = "\"context_estimate\":\"";
             const old = quoted(before, estimate);
             const new = quoted(after, estimate);
@@ -194,7 +188,6 @@ test "the full report reads Conversation entries other than Messages whose conte
             try std.testing.expectEqualStrings(expected, after);
         }
 
-        /// `key` and the quoted value after it.
         fn quoted(json: []const u8, comptime key: []const u8) []const u8 {
             const at = std.mem.indexOf(u8, json, key).?;
             return json[at .. at + key.len + std.mem.indexOfScalar(u8, json[at + key.len ..], '"').?];
@@ -206,7 +199,6 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
     try store_testing.forEachEngine(struct {
         const agents_md = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
         const Damage = enum { deleted, private };
-        // `estimated`: deleting the row lowers the context estimate, which does not count assistant output.
         const cases = [_]struct { kind: u64, damage: Damage, bytes: []const u8 = "", estimated: bool = true }{
             .{ .kind = 1, .damage = .deleted, .bytes = "question /demo" },
             .{ .kind = 2, .damage = .deleted, .bytes = "be brief" },
@@ -234,7 +226,6 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "damaged-entry");
-            // A revision after the first carries its instructions into the Conversation as an entry.
             var workspace: [protocol.max_workspace_bytes]u8 = undefined;
             var update = try store_testing.completeConfiguration("damaged-entry-instructions", session.slice(), try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
             const instructions = "be brief";
@@ -250,7 +241,6 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
             } };
             try std.testing.expect(storage.submitMessageCapturedSkills(&message, null, null, &capture, .{}) == .accepted);
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            // The first output text is its own content; the last is also the Turn's outcome, which stays.
             const items = [_][]const u8{
                 "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"the output\",\"n\":0}]}",
                 "{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"n\":0}]}",
@@ -274,7 +264,6 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
                     defer std.testing.allocator.free(after);
                     try std.testing.expect(!storage.isFenced());
 
-                    // The estimate counts what the model reads, which no longer holds the deleted bytes.
                     const estimate = "\"context_estimate\":\"";
                     const old = quoted(before, estimate);
                     const new = quoted(after, estimate);
@@ -302,7 +291,6 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
             }
         }
 
-        /// `key` and the quoted value after it.
         fn quoted(json: []const u8, comptime key: []const u8) []const u8 {
             const at = std.mem.indexOf(u8, json, key).?;
             return json[at .. at + key.len + std.mem.indexOfScalar(u8, json[at + key.len ..], '"').?];
@@ -316,7 +304,6 @@ test "deleted Session instructions and output schema read as unavailable in ever
         const instructions = "second rules";
         const schema = "{}";
         const Damage = enum { deleted, private };
-        /// `current`: the Current profile shows this content, as the Session's own settings.
         const Target = struct { bytes: []const u8, lookup: [:0]const u8, current: bool };
         const targets = [_]Target{
             .{ .bytes = instructions, .lookup = "SELECT instructions_content_id FROM session WHERE session_ref=?1", .current = true },
@@ -375,7 +362,6 @@ test "deleted Session instructions and output schema read as unavailable in ever
                     try std.testing.expect(!storage.isFenced());
                     const digest = std.fmt.bytesToHex(protocol.contentDigest(target.bytes), .lower);
                     const reference = std.fmt.comptimePrint("{{\"type\":\"text\",\"bytes\":\"{d}\",\"sha256\":\"", .{target.bytes.len});
-                    // The full report writes a revision's own content inline with its text, and the Session's settings as a reference.
                     const with_text = try std.mem.concat(std.testing.allocator, u8, &.{ reference, &digest, "\",\"text\":\"" ++ target.bytes ++ "\"}" });
                     defer std.testing.allocator.free(with_text);
                     const stored = try std.mem.concat(std.testing.allocator, u8, &.{ reference, &digest, "\"}" });
@@ -434,8 +420,6 @@ test "a deleted Turn answer reads as unavailable in every report profile and a p
                     const after = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);
                     defer std.testing.allocator.free(after);
                     try std.testing.expect(!storage.isFenced());
-                    // The Current profile shows the latest outcome; the full report also shows each Turn's and Message's outcome and
-                    // the answer's Conversation entry, and the model operation's resolution with its text.
                     const reference = "{\"type\":\"text\",\"bytes\":\"6\",\"sha256\":\"" ++ std.fmt.bytesToHex(protocol.contentDigest("answer"), .lower) ++ "\"";
                     const stored = reference ++ "}";
                     const with_text = reference ++ ",\"text\":\"answer\"}";
@@ -1404,7 +1388,6 @@ test "Current lists each unresolved background Action with its start, value coun
                             try std.testing.expectEqual(want.values, try std.fmt.parseInt(u64, latest.object.get("ordinal").?.string, 10));
                             try std.testing.expect(try std.fmt.parseInt(u64, latest.object.get("published_at").?.string, 10) > 0);
                             try std.testing.expectEqual(text.len, try std.fmt.parseInt(u64, latest.object.get("text").?.object.get("bytes").?.string, 10));
-                            // The first line rides along, cut, so a list names the value without reading it.
                             try std.testing.expectEqualStrings(want.line, latest.object.get("line").?.string);
                         } else try std.testing.expect(latest == .null);
                     }
@@ -1431,7 +1414,6 @@ test "Current lists each unresolved background Action with its start, value coun
                 .{ .action = waiting, .attempted = false, .values = 0, .latest = null },
             });
 
-            // A first line longer than the line bound is cut on a character with an ellipsis, past the bytes the Host reads.
             const long_bytes: [2 * 700]u8 = @bitCast(@as([700][2]u8, @splat("é".*)));
             const long: []const u8 = &long_bytes;
             try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "third", long)) == .accepted);
@@ -1485,7 +1467,6 @@ test "Current lists a background Action while it awaits permission and after it 
 
 test "a call field a database team deleted reads unavailable in both reports after its Turn ended, and a private one answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
-        /// The background call still awaits permission after its Turn ended; the denied one is only in the full report.
         const Target = enum { background_name, background_call_id, background_arguments, denied_call_id, denied_arguments };
 
         fn run(case: *store_testing.Case) !void {
@@ -1528,7 +1509,6 @@ test "a call field a database team deleted reads unavailable in both reports aft
             const listed = action == background;
             if (private) {
                 try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
-                // Only the background call is listed in the current report; the full report lists every call.
                 if (listed) {
                     try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current));
                 } else {
@@ -1546,13 +1526,11 @@ test "a call field a database team deleted reads unavailable in both reports aft
             defer report.deinit();
             const unresolved = report.value.object.get("actions").?.object.get("unresolved").?.array.items;
             const running = report.value.object.get("background_actions").?.array.items;
-            // The row stays, so the list still matches its count.
             try std.testing.expectEqual(@as(usize, 1), unresolved.len);
             try std.testing.expectEqual(@as(usize, 1), running.len);
             if (listed) try std.testing.expectEqualStrings("unavailable", unresolved[0].object.get(column).?.object.get("type").?.string);
             if (target == .background_name) {
                 try std.testing.expectEqualStrings("unavailable", running[0].object.get("tool").?.object.get("type").?.string);
-                // The certified name still says the call is Bash's, which asks permission.
                 try std.testing.expectEqualStrings("pending", unresolved[0].object.get("authorization").?.string);
                 try std.testing.expect(unresolved[0].object.get("server") == null and running[0].object.get("server") == null);
             } else {

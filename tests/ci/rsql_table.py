@@ -42,7 +42,7 @@ def elf_records(data):
     sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
     found = []
     for _, kind, _, _, offset, size, link, _, _, entsize in sections:
-        if kind not in (2, 11):  # SHT_SYMTAB, SHT_DYNSYM
+        if kind not in (2, 11):
             continue
         strings = sections[link]
         for at in range(offset, offset + size, entsize):
@@ -51,7 +51,7 @@ def elf_records(data):
             if not data.startswith(PREFIX, name_start) or index == 0 or index >= len(sections):
                 continue
             _, home_kind, _, address, home_offset, _, _, _, _, _ = sections[index]
-            if home_kind == 8:  # SHT_NOBITS
+            if home_kind == 8:
                 continue
             start = home_offset + value - address
             found.append(data[start:start + length])
@@ -87,7 +87,6 @@ def bound_literal(text):
 
 
 def key_literal(key):
-    """A record's key (rsql.zig keyRecord: checker, 0x1e, then name:digest, per table) as a rsql.Key literal."""
     checker, tables = key.split(b"\x1e")
     items = []
     for item in tables.decode().split(","):
@@ -176,7 +175,6 @@ def render(records):
 
 
 def normalize_migrations(schema):
-    """Pack earlier collectors' complete suffixes into the current representation."""
     prefix = "mysql_migrations_"
     migrations = {}
     for name in list(schema):
@@ -246,8 +244,6 @@ SCHEMA_VALUES = (
 
 
 def unsound_keys(checked_in: str, rendered: str) -> list[str]:
-    """Entries and the schema block whose key is the same in both tables but whose content differs: the key
-    misses an input, so a stale entry would be served. A differing key is ordinary staleness."""
     entry = re.compile(r'^    pub const @("(?:[^"\\]|\\.)*"): rsql\.(?:TableEntry|FixtureEntry) = (.*)$', re.M)
     key = re.compile(r'\.key = (\.\{ \.checker = .*\})')
 
@@ -376,15 +372,10 @@ def formatted(zig, records):
     return subprocess.run([zig, "fmt", "--stdin"], input=text, capture_output=True, text=True, check=True).stdout, count, fixtures
 
 
-# Distinct from 1, which Python exits with on any crash, so a failed collect build is never read as stale.
 STALE = 3
 
 
 def staged(zig):
-    """Collects one target per build, so a hosted runner holds one target's compiles at a time.
-
-    A collect build serves no entry and renders every statement at comptime; one build of all
-    targets ran a 16 GB runner out of memory (12-07, run 47861635823)."""
     records = set()
     for target in STATEMENT_TABLE_TARGETS:
         records |= collect(zig, targets=target)

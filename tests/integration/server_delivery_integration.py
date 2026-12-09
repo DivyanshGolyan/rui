@@ -102,7 +102,6 @@ def checkpoint_readers(repetitions=12_000, *, chunk_sizes=None):
                 peers.started(request, time.monotonic() + 5)
                 peers.held([request])
                 sizes = [(store / "rui.sqlite3-wal").stat().st_size]
-                # Write past one checkpoint interval (64 MB of WAL) and stop once the WAL restarts.
                 for index in range(160):
                     writer_session = peers.call("configure", lambda: model.configure(state, store, f"write-{case}-{index}",
                                                 writer_session, "gpt-6-sol", instructions=f"{case}:{index}:" + "x" * (1024 * 1024)))
