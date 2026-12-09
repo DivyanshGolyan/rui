@@ -92,6 +92,8 @@ pub const Props = struct {
     /// Actions that show, dimmed, but do nothing now: one bit per action. A page shows every action it can ever offer,
     /// so its width and its actions' places never change with what is selected.
     idle_actions: u8 = 0,
+    /// The last action sits at the row's right end, apart from the others, as a destructive one does.
+    apart_last_action: bool = false,
     /// An opened value list floats over the rows below its field, in a box of its own, instead of pushing them down.
     overlay_choices: bool = false,
     /// Rows the panel keeps however few it draws, so a list that floats over them later fits without the panel growing.
@@ -427,6 +429,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         for (self.props.actions, 0..) |action, at| {
             const row = self.visible(self.rowOf(self.props.fields.len + at)) orelse continue;
             if (self.props.stacked_actions) col = @min(3, size.width);
+            if (self.props.apart_last_action and !self.props.stacked_actions and at + 1 == self.props.actions.len) {
+                const own: u16 = @intCast(@min(ctx.stringWidth(action), size.width));
+                col = @max(col, size.width -| RowInset.right -| own);
+            }
             const start = col;
             const selected = self.cursor.choice == null and self.props.custom_choice == null and self.cursor.selected == self.props.fields.len + at;
             const displayed = try displayText(ctx.arena, action, self.props.unicode);
@@ -526,7 +532,8 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     var actions: usize = 3;
     for (self.props.actions, 0..) |action, at| {
         const own = try text(ctx, action, unicode);
-        actions = if (self.props.stacked_actions) @max(actions, 3 + own) else actions + own + if (at == 0) @as(usize, 0) else 5;
+        const gap: usize = if (self.props.apart_last_action and at + 1 == self.props.actions.len) 10 else 5;
+        actions = if (self.props.stacked_actions) @max(actions, 3 + own) else actions + own + if (at == 0) @as(usize, 0) else gap;
     }
     if (self.props.actions.len > 0) widest = @max(widest, actions + RowInset.right);
     return widest;
@@ -1145,6 +1152,8 @@ pub const KeyList = struct {
         selected: usize = 0,
         /// Where a move goes back up to; without it the selection stays where the parent put it.
         on_pick: ?Pick = null,
+        /// A click on a block opens it, after selecting it.
+        on_open: ?Pick = null,
     };
 
     pub const Pick = struct {
@@ -1198,6 +1207,7 @@ pub const KeyList = struct {
                 for (self.hover.targets, 0..) |rect, at| {
                     if (!rect.contains(mouse.col, mouse.row)) continue;
                     self.apply(.{ .press = at });
+                    if (self.picked.on_open) |open| open.picked(open.userdata, at);
                     break;
                 } else return;
             },
