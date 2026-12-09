@@ -57,15 +57,11 @@ pub const Connection = struct {
     handshake: [mysql.send_buffer_min]u8,
     send_buffer: [prefix_len + batch_bytes]u8,
     writer: std.Io.Writer,
-    /// Where the COMMIT ends in the batch, recorded by `writeCommit`.
     commit_mark: usize = 0,
-    /// Where the last sent batch ended, recorded by `sendBatch` or `markSentAtCommit`.
     sent_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
-    /// The one statement every message opens with, re-sent so no message relies on the one before it.
     settings: []const u8,
-    /// Whether the sent message's settings OK is still to come.
     settings_due: bool,
     context: ?tls.Context,
     session: ?tls.Session,
@@ -188,28 +184,23 @@ pub const Connection = struct {
         return self.writer.end -| self.headLen();
     }
 
-    /// Drops the unsent batch; the next `batch()` starts again from the settings head.
     pub fn discardBatch(self: *Connection) void {
         self.writer.end = 0;
     }
 
-    /// Appends the COMMIT to the batch and records where it ends, the boundary a lost commit's later reads are recovered from.
     pub fn writeCommit(self: *Connection) std.Io.Writer.Error!void {
         try self.batch().writeAll("COMMIT;");
         self.commit_mark = self.writer.end;
     }
 
-    /// Records that the sent batch ended at the COMMIT, so nothing after it was sent.
     pub fn markSentAtCommit(self: *Connection) void {
         self.sent_mark = self.commit_mark;
     }
 
-    /// Drops the batch bytes written after the COMMIT.
     pub fn dropCommitTail(self: *Connection) void {
         self.writer.end = self.commit_mark;
     }
 
-    /// A copy of the sent bytes after the COMMIT, or null when memory is short.
     pub fn copyCommitTail(self: *const Connection, allocator: std.mem.Allocator) ?[]u8 {
         return allocator.dupe(u8, self.send_buffer[self.commit_mark..self.sent_mark]) catch null;
     }
@@ -933,7 +924,6 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
         tail: []const u8,
         loss: Loss,
         drop_tail: bool = false,
-        // The packet the peer receives, and the ok packets it answers with, when the batch is sent.
         sent: []const u8 = "",
         replies: []const u8 = "",
         copied: []const u8,
@@ -994,7 +984,6 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
             switch (case.loss) {
                 .none => {},
                 .disconnected => connection.disconnect(),
-                // The send must find the peer's socket already closed, so wait for the peer to close it.
                 .peer_closed => peer.join() catch |err| break :drive err,
             }
             if (case.loss == .none) {
@@ -1012,7 +1001,6 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
             }
             break :drive {};
         };
-        // The peer that closed early was already joined inside the drive.
         if (case.loss != .peer_closed) try peer.join();
         try driven;
     }

@@ -171,14 +171,11 @@ test "saved Turn outcomes read back as the outcome that closed the Turn" {
     try std.testing.expectEqual(@as(i64, 7), (try TurnOutcome.decode("completed", 7)).completed);
     try std.testing.expectError(error.CorruptStore, TurnOutcome.decode("completed", null));
     try std.testing.expectError(error.CorruptStore, TurnOutcome.decode("", null));
-    // Only a completed Turn saves content: a Turn that ended any other way keeps its words as a Report, so a content row on it is corrupt.
     for ([_][]const u8{ "cancelled", "retry_exhausted", "ResourceExceeded", "provider_policy" }) |code| {
         try std.testing.expectError(error.CorruptStore, TurnOutcome.decode(code, 7));
     }
 }
 
-/// Format 98 rows for the step to 99: failed Turns whose saved line the step must move into a message, cut or whole, beside a completed one and some with no report.
-/// Contents 200 to 202 are lines of 30 bytes, one that ends in a cut mark, and a bare mark.
 fn failureLines98() old_format.Start {
     return .{ .format = 98, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(200,X'0000000000000000000000000000000000000000000000000000000000000000',30,0,X'70726f76696465725f687474705f3430303a206261642072657175657374'),(201,X'0000000000000000000000000000000000000000000000000000000000000000',31,0,X'70726f76696465725f687474705f3430303a207472756e6361746564e280a6'),(202,X'0000000000000000000000000000000000000000000000000000000000000000',3,0,X'e280a6');" ++
@@ -202,7 +199,6 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
             const rows = [_]Row{
                 .{ .turn = 3, .message = "provider_http_400: bad request", .cut = 0 },
                 .{ .turn = 4, .message = "provider_http_400: truncated", .cut = 1 },
-                // A line that is only the mark has no text to cut: it stays as it was said.
                 .{ .turn = 5, .message = "…", .cut = 0 },
                 .{ .turn = 6, .message = null, .cut = 0 },
                 .{ .turn = 7, .message = null, .cut = 0 },
@@ -231,7 +227,6 @@ fn repeat(comptime unit: []const u8, comptime count: usize) *const [unit.len * c
     return &filled;
 }
 
-/// What reading a provider's code and message leaves, the way the decoder builds the parts.
 fn readReport(code: []const u8, message: []const u8) failure_report.Report {
     var report: failure_report.Report = .{};
     for ([_]*failure_report.Part{ &report.code, &report.message }, [_][]const u8{ code, message }) |part, bytes| {
@@ -249,7 +244,6 @@ test "INS-22 a Turn keeps a provider failure as its code and message with their 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            // Absent, short, exactly at the bound, over it, and cut inside a scalar (an odd count of bytes before two-byte scalars).
             const parts = [_][]const u8{ "", "c", repeat("x", 256), repeat("x", 300), "x" ++ repeat("é", 200), "a\nb\x7f" };
             var index: usize = 0;
             for (parts) |code| for (parts) |message| {

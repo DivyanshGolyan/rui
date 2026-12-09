@@ -605,7 +605,6 @@ test "child ending Message includes bounded provider report done answer and quie
                 if (ending == .done or ending == .deleted) {
                     try settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
                     if (ending == .deleted) {
-                        // A database team deleted the child's answer (#2371): the parent still hears the Turn ended.
                         const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
                         if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{answer});
                         try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{answer});

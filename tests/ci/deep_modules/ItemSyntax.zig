@@ -10,7 +10,6 @@ pub fn containerIn(ast: *const Ast, buffer: *[2]Ast.Node.Index, node: Ast.Node.I
     return .{ .members = decl.ast.members, .is_struct = ast.tokenTag(decl.ast.main_token) == .keyword_struct };
 }
 
-/// The type an optional, array, slice or pointer type holds, through every such layer.
 pub fn elementType(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
     var current = node;
     while (true) current = switch (ast.nodeTag(current)) {
@@ -21,7 +20,6 @@ pub fn elementType(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
     };
 }
 
-/// Whether a type expression declares an enum or a union in place.
 pub fn isEnumOrUnion(ast: *const Ast, node: Ast.Node.Index) bool {
     return switch (ast.nodeTag(node)) {
         .tagged_union, .tagged_union_trailing, .tagged_union_two, .tagged_union_two_trailing, .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => true,

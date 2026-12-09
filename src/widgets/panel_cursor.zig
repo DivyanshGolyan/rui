@@ -1,25 +1,15 @@
-//! Which row of a panel the person is on, and the value list they opened under a field with the
-//! row they are on inside it. The panel draws from this and finds rows under the pointer; every
-//! move, open, pick and close is decided here.
-//!
-//! `shape` arguments describe the panel's rows: `fields()` (rows that can open a list), `count()`
-//! (fields then actions) and `selectable(at)`.
-
 const std = @import("std");
 
-/// `List` is what an open value list shows, which the panel's parent passes down.
 pub fn State(comptime List: type) type {
     return struct {
         const Self = @This();
 
         pub const Open = struct { field: usize, list: List, count: usize, selected: usize };
-        /// What Enter or a click does: nothing, pick a value from the open list, or activate a row.
         pub const Activation = union(enum) { none, pick: struct { field: usize, value: usize }, activate: usize };
 
         selected: usize = 0,
         choice: ?Open = null,
 
-        /// The panel's rows changed: the cursor stays on a row, and a list under a field that went closes.
         pub fn fit(self: *Self, shape: anytype) void {
             self.selected = @min(self.selected, shape.count() -| 1);
             if (self.choice) |choice| if (choice.field >= shape.fields()) {
@@ -27,7 +17,6 @@ pub fn State(comptime List: type) type {
             };
         }
 
-        /// The panel's parent puts the cursor on `index` before its rows are known; `fit` keeps it in range.
         pub fn place(self: *Self, index: usize) void {
             self.choice = null;
             self.selected = index;
@@ -37,14 +26,11 @@ pub fn State(comptime List: type) type {
             if (shape.selectable(index)) self.selected = index;
         }
 
-        /// Opens `list` (with `count` values, the cursor on `at`) under the row the cursor is on, when
-        /// that row is a selectable field and the list has values.
         pub fn open(self: *Self, shape: anytype, list: List, count: usize, at: usize) void {
             if (self.selected >= shape.fields() or !shape.selectable(self.selected) or count == 0) return;
             self.choice = .{ .field = self.selected, .list = list, .count = count, .selected = @min(at, count - 1) };
         }
 
-        /// Puts the open list's cursor on value `index`.
         pub fn point(self: *Self, index: usize) void {
             if (self.choice) |*choice| if (index < choice.count) {
                 choice.selected = index;
@@ -55,8 +41,6 @@ pub fn State(comptime List: type) type {
             self.choice = null;
         }
 
-        /// Up or down: inside an open list, or to the next selectable row. `only` pins a panel that
-        /// stands for one field.
         pub fn move(self: *Self, shape: anytype, down: bool, only: ?usize) void {
             if (self.choice) |*choice| {
                 if (down) choice.selected = @min(choice.selected + 1, choice.count - 1) else choice.selected -|= 1;
@@ -78,7 +62,6 @@ pub fn State(comptime List: type) type {
             }
         }
 
-        /// Enter: picks the open list's value (closing it), or activates the row the cursor (or `only`) is on.
         pub fn activate(self: *Self, shape: anytype, only: ?usize) Activation {
             if (self.choice) |choice| {
                 self.choice = null;
@@ -90,7 +73,6 @@ pub fn State(comptime List: type) type {
             return .{ .activate = at };
         }
 
-        /// A press on a row (`in_list` when it is a value of the open list) moves there and activates it.
         pub fn press(self: *Self, shape: anytype, index: usize, in_list: bool, only: ?usize) Activation {
             if (in_list) {
                 if (self.choice == null) return .none;
@@ -102,12 +84,10 @@ pub fn State(comptime List: type) type {
             return self.activate(shape, only);
         }
 
-        /// The row Tab moves from: the open list's cursor, or the panel's.
         pub fn current(self: *const Self) usize {
             return if (self.choice) |choice| choice.selected else self.selected;
         }
 
-        /// Tab landed on `index`, inside the open list when there is one.
         pub fn land(self: *Self, index: usize) void {
             if (self.choice) |*choice| choice.selected = index else self.selected = index;
         }
@@ -129,7 +109,6 @@ const TestShape = struct {
     }
 };
 const Cursor = State(u8);
-/// Fields 0..3 with field 1 not selectable, then actions 4 and 5.
 const rows: TestShape = .{ .rows = &.{ true, false, true, true, true, true }, .field_count = 4 };
 
 test "panel cursor moves over selectable rows, inside an open list, and pinned to one field" {

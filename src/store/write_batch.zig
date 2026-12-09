@@ -16,9 +16,6 @@ pub fn apply(phase: *Phase, savepoint: *bool, state: State) void {
     savepoint.* = state.savepoint;
 }
 pub const StartDecision = enum { start, continue_open, assertion };
-/// What a drain's start does. A group that outlived the drain before it leaves its transaction
-/// open, so this drain writes into it; `group_outlived` is what says so, because an open phase
-/// with no group behind it is leaked state, which is what every phase but `.none` is here.
 pub fn startDecision(s: State, group_outlived: bool) StartDecision {
     if (group_outlived) return if (s.phase == .open and !s.savepoint) .continue_open else .assertion;
     return if (s.phase == .none and !s.savepoint) .start else .assertion;
@@ -172,8 +169,6 @@ pub fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRoll
 }
 pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
     host.apply(plan.before);
-    // A held group keeps its open transaction, and with it the identities it took, its transaction
-    // second and the commits it has not announced: they belong to the group, not to this drain.
     if (plan.result == .hold) return true;
     defer host.apply(finishReset(host.currentState()));
     switch (plan.result) {
@@ -197,46 +192,26 @@ pub fn closed(s: State) bool {
 pub fn admits(s: State) bool {
     return s.phase != .lost;
 }
-/// What the Store knows about the transaction an Access or a drain is ending: whether anything
-/// would have to wait for its COMMIT, and how much it already holds. A group that stays open
-/// commits later: at a durability ticket, at an outside thread's settle, at a cap, or at the end
-/// of the pass that opened it.
 pub const Group = struct {
-    /// The engine spreads one transaction over several messages, so a group can outlive a drain.
     batches: bool,
-    /// A job in this drain did not defer, so its caller is waiting to hear that its writes landed.
     observed: bool,
-    /// Another thread's write is queued, and it would wait for the group's COMMIT to be answered.
     foreign_waiting: bool,
     fenced: bool,
-    /// The statement bytes this transaction has sent so far.
     bytes: u64,
-    /// Commits this batch has not announced yet; the Store holds them for one drain at a time.
     announcements: u8,
-    /// The execution loop holds no other Session's work, so nothing later in its pass would share
-    /// the group, and holding it would only add a COMMIT message.
     alone: bool = false,
 };
-/// A group keeps MySQL's undo and row locks for everything it holds, and a lost group COMMIT
-/// discards all of it, so a group is bounded by the bytes it has sent: one wire batch's worth.
 pub const group_bytes_cap: u64 = 4 * 1024 * 1024;
-/// Whether the transaction may stay open past the writer that is ending. Both callers ask this
-/// one question at the two moments the transaction could close: an Access deciding whether its
-/// COMMIT rides its writes, and a drain deciding whether to hold.
 fn groups(g: Group) bool {
     if (!g.batches or g.fenced or g.observed or g.foreign_waiting or g.alone) return false;
     return g.announcements == 0 and g.bytes < group_bytes_cap;
 }
-/// Where alone an Access's writes can carry their own COMMIT: the batch's first write, with the
-/// drain armed to run it again. Cheap enough to ask before reading the facts `Group` needs.
 pub fn maybeCommitsWithWrites(s: State, engine_armed: bool) bool {
     return engine_armed and s.phase == .first;
 }
 pub fn commitsWithWrites(s: State, engine_armed: bool, g: Group) bool {
     return maybeCommitsWithWrites(s, engine_armed) and !g.foreign_waiting and !groups(g);
 }
-/// Whether the batch's transaction outlives the drain that is ending. Only an open batch holds:
-/// a lone write committed with its own message, and a lost one must never write again.
 pub fn holds(s: State, g: Group) bool {
     if (s.phase != .open or s.savepoint) return false;
     return groups(g);
@@ -351,7 +326,6 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         phases: u8 = 63,
         sp: ?bool = null,
         tx: ?bool = null,
-        /// Only a drain's start reads whether a group outlived the drain before it.
         held: ?bool = null,
         event: Event,
         failures: u8 = 63,
@@ -404,8 +378,6 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
     };
     const Excluded = struct { pattern: Pattern, function: []const u8 };
     const excluded = [_]Excluded{
-        // With no group behind it, every phase but `.none` at a drain's start is leaked state;
-        // with one, every phase but an open batch without a savepoint is.
         .{ .pattern = .{ .phases = 62, .held = false, .event = .start }, .function = "startBatch" },
         .{ .pattern = .{ .phases = 1, .sp = true, .held = false, .event = .start }, .function = "startBatch" },
         .{ .pattern = .{ .phases = 55, .held = true, .event = .start }, .function = "startBatch" },
@@ -461,7 +433,6 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         switch (event) {
             .start => switch (startDecision(row.state, held)) {
                 .assertion => got.outcome = .excluded,
-                // The group's transaction is open, so this drain writes into it unchanged.
                 .continue_open => {},
                 .start => executeStart(&host, row.state) catch {
                     got.outcome = .failed;
@@ -835,12 +806,9 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
             for (byte_counts) |bytes| for ([_]u8{ 0, 1, 64 }) |announcements| for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |alone| {
                 const s: State = .{ .phase = phase, .savepoint = sp };
                 const g: Group = .{ .batches = batches, .observed = observed, .foreign_waiting = foreign, .fenced = fenced, .bytes = bytes, .announcements = announcements, .alone = alone };
-                // A loop holding one Session's work alone has nothing to share a group with.
                 const wants_open = batches and !observed and !foreign and !fenced and !alone and
                     announcements == 0 and bytes < group_bytes_cap;
                 const want_hold = phase == .open and !sp and wants_open;
-                // An Access commits with its writes unless the drain can keep its transaction
-                // open for the next one, so exactly one of the two closes a first write.
                 const want_inline = armed and phase == .first and !foreign and !wants_open;
                 std.testing.expectEqual(want_hold, holds(s, g)) catch |err| {
                     std.debug.print("SH-199 hold phase={any} savepoint={} group={any}\n", .{ phase, sp, g });
@@ -853,17 +821,13 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
                 if (want_hold) held += 1;
                 if (want_inline) inline_commits += 1;
             };
-    // An engine that sends every statement in its own message never holds, and its Accesses
-    // always commit with their writes, so both answers must be seen.
     try std.testing.expect(held != 0 and inline_commits != 0);
     try std.testing.expect(!holds(.{ .phase = .open }, groupFactsForTesting(.{ .batches = false })));
     try std.testing.expect(commitsWithWrites(.{ .phase = .first }, true, groupFactsForTesting(.{ .batches = false })));
     try std.testing.expect(!commitsWithWrites(.{ .phase = .first }, true, groupFactsForTesting(.{ .batches = true })));
     try std.testing.expect(holds(.{ .phase = .open }, groupFactsForTesting(.{ .batches = true })));
-    // The byte cap closes a group at the next job boundary, never mid-Access.
     try std.testing.expect(!holds(.{ .phase = .open }, groupFactsForTesting(.{ .batches = true, .bytes = group_bytes_cap })));
     try std.testing.expect(commitsWithWrites(.{ .phase = .first }, true, groupFactsForTesting(.{ .batches = true, .bytes = group_bytes_cap })));
-    // One Session's work alone commits with its writes, as it did before groups.
     var alone = groupFactsForTesting(.{ .batches = true });
     alone.alone = true;
     try std.testing.expect(commitsWithWrites(.{ .phase = .first }, true, alone));

@@ -70,7 +70,6 @@ pub fn readRequest(fd: std.posix.fd_t, buffer: *[8192]u8) !?Request {
     const length = try std.fmt.parseInt(usize, buffer[length_at..std.mem.indexOfScalarPos(u8, buffer[0..body_start], length_at, '\r').?], 10);
     while (used < body_start + length) {
         const count = try std.posix.read(fd, buffer[used..]);
-        // A client that stops mid-request closes between its head and its body.
         if (count == 0) return null;
         used += count;
     }
