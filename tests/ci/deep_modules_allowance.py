@@ -20,17 +20,23 @@ RULE_FILES = {
     "Setters.zig": ("hand-set-flag", "scattered-transition"),
     "Shallow.zig": ("shallow-module",),
     "Shell.zig": ("shell-state", "core-read"),
-    "ShellDecision.zig": ("shell-decision",),
+    "ShellDecision.zig": ("shell-decision", "shell-root"),
 }
 CIRCLES = ("tangle", "module-cycle")
 # Lints whose entries end with the finding's size; an allowed size may shrink but never grow.
-MEASURED = ("shell-decision",)
+MEASURED = ("shell-decision", "shell-root")
+REASONED = ("shell-root",)
+
+
+def finding(lint):
+    return "shell-decision" if lint in REASONED else lint
 
 
 def measured(text):
     """Each measured entry's allowed size, by (lint, key). A file written before sizes were recorded has none; once
     any measured entry carries one, every measured entry must (the same `[0-9]+` grammar the lint reads)."""
     found = {}
+    seen = set()
     unsized = []
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -41,12 +47,20 @@ def measured(text):
         if not lint or not rest:
             raise ValueError(f"{ALLOWANCE}:{number}: expected `<lint> <key>`")
         size = None
-        if lint in MEASURED:
+        if lint in REASONED:
+            match = re.fullmatch(r"(\S+)\s+([0-9]+)\s+\S.*", rest)
+            if match is None:
+                raise ValueError(f"{ALLOWANCE}:{number}: expected `{lint} <key> <count> <reason>`")
+            rest, size = match.group(1), int(match.group(2))
+        elif lint in MEASURED:
             key, _, last = rest.rpartition(" ")
             if key.strip() and re.fullmatch(r"[0-9]+", last):
                 rest, size = key.strip(), int(last)
             else:
                 unsized.append(number)
+        if (finding(lint), rest) in seen:
+            raise ValueError(f"{ALLOWANCE}:{number}: `{finding(lint)} {rest}` is already listed; one entry per finding")
+        seen.add((finding(lint), rest))
         found[(lint, rest)] = size
     if unsized and any(size is not None for size in found.values()):
         raise ValueError(f"{ALLOWANCE}:{unsized[0]}: expected `<lint> <key> <count>` with a decimal count")

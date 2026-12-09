@@ -2,6 +2,8 @@
 #   zig build deep-modules -- --update-allow tests/ci/deep_modules.allow
 # An entry whose diagnostic is gone is stale and fails; a diagnostic not listed here fails.
 # A shell-decision entry ends with the decisions it allows: more fails, and fewer must be written down.
+# A shell-root entry is a composition root accepted for good: its count works the same, then comes the reason.
+# Regenerating keeps each root's reason; only a hand edit the owner approved turns a shell-decision into a root.
 # The policy ratchet tests/ci/deep_modules_allowance.py fails any growth past trusted main.
 module-cycle store/Store,store/access,store/domain,store/engine,store/transition,store/write_batch
 module-cycle store/domain/action,store/domain/action_control,store/domain/action_stop,store/domain/archive_membership,store/domain/command,store/domain/configuration,store/domain/historical,store/domain/model_admission,store/domain/model_settlement,store/domain/reads,store/domain/report,store/domain/skills,store/domain/sourced_input,store/domain/turn
@@ -89,12 +91,12 @@ shell-decision Installation.inspectBuild 12
 shell-decision Installation.prepareWithReporter 16
 shell-decision Installation.publishWithReporter 13
 shell-decision ModelLists.publishGeneration 12
-shell-decision Overview.appEvent 77
+shell-root Overview.appEvent 77 the app tick; a fixed script of pumps, each feeding one core event
 shell-decision Overview.appNext 18
 shell-decision Overview.deliver 34
 shell-decision Overview.printFailure 11
 shell-decision Overview.restoreRelaunch 11
-shell-decision Overview.run 73
+shell-root Overview.run 73 terminal app startup and teardown; owns the screen, scratch and app lifetimes
 shell-decision Overview.sweepImages 11
 shell-decision SessionFrontend.afterInput 14
 shell-decision SessionFrontend.appKey 19
@@ -120,7 +122,7 @@ shell-decision cli.host 19
 shell-decision cli.hostSettings 18
 shell-decision cli.inspect 14
 shell-decision cli.login 12
-shell-decision cli.main 72
+shell-root cli.main 72 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
 shell-decision cli.message 16
 shell-decision cli.openExistingOverview 12
 shell-decision cli.prepareOverviewUsing 19
@@ -179,7 +181,7 @@ shell-decision mcp/auth_refresh.refresh 16
 shell-decision mcp/sign_in_flow.run 27
 shell-decision mcp/stdio_process.Child.read 12
 shell-decision mcp/test_server.serveAll 20
-shell-decision model_adapter.Preparation.steps 65
+shell-root model_adapter.Preparation.steps 65 resumable request preparation under a byte and item budget
 shell-decision oauth/loopback.wait 23
 shell-decision os/clipboard_image.readLinuxSources 11
 shell-decision os/system_path.read 17
@@ -199,13 +201,13 @@ shell-decision read_transcript.outline 17
 shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 27
 shell-decision server.Intake.serviceWorkers 20
-shell-decision server.serve 78
+shell-root server.serve 78 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
 shell-decision server_execution.NativeTurn.reconcileControls 21
-shell-decision server_execution.advanceBash 52
+shell-root server_execution.advanceBash 52 Bash tick over slots and the ready set; lifecycle rules live in BashLifecycle
 shell-decision server_execution.advanceModelPreparation 32
-shell-decision server_execution.executionMain 70
+shell-root server_execution.executionMain 70 execution thread scope; acquires and releases workers, call regions and budgets in order
 shell-decision server_execution.interpretTransfer 12
 shell-decision server_execution.launchPreparedRequest 14
 shell-decision server_execution.runMessageAgent 11

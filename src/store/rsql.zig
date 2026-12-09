@@ -1670,6 +1670,18 @@ const Parser = struct {
             if (inIndexRefusal(index.text)) |message| return p.refuseWith(message);
             return .other;
         }
+        if (std.mem.eql(u8, marker_name, "seek")) {
+            try p.expectSymbol("(");
+            const alias = p.next();
+            try p.expectSymbol(",");
+            const index = p.next();
+            try p.expectSymbol(",");
+            _ = try p.expr();
+            try p.expectSymbol(")");
+            if (alias.kind != .word or index.kind != .word) return p.refuseWith("rsql: @seek takes an alias, an index name and a key");
+            if (seekRefusal(index.text)) |message| return p.refuseWith(message);
+            return .other;
+        }
         if (std.mem.eql(u8, marker_name, "session")) {
             try p.expectSymbol("(");
             const token = p.next();
@@ -2219,6 +2231,11 @@ fn marker(comptime name: []const u8, comptime arguments: []const []const u8, com
         const index = comptime schema.partialIndex(arguments[1]).?;
         return "(" ++ qualify(arguments[0], index.table, index.where.?) ++ ")";
     }
+    if (std.mem.eql(u8, name, "seek")) {
+        if (comptime seekRefusal(arguments[1])) |message| @compileError(message ++ ": " ++ text);
+        const index = comptime schema.partialIndex(arguments[1]).?;
+        return arguments[0] ++ "." ++ columnName(index.columns[0]) ++ "=" ++ renderSqlite(arguments[2]);
+    }
     const kind = expressionMarker(name) orelse @compileError("rsql: unknown marker @" ++ name ++ ": " ++ text);
     if (arguments.len != kind.arity) @compileError("rsql: @" ++ name ++ " takes " ++ std.fmt.comptimePrint("{d}", .{kind.arity}) ++ " arguments: " ++ text);
     var pieces: [2 * kind.sqlite.len + 1][]const u8 = undefined;
@@ -2404,6 +2421,14 @@ fn inIndexRefusal(comptime name: []const u8) ?[]const u8 {
     }
 }
 
+fn seekRefusal(comptime name: []const u8) ?[]const u8 {
+    comptime {
+        const index = schema.partialIndex(name) orelse return "rsql: @seek names no partial index " ++ name;
+        if (schema.mysqlIndexForm(index).? != .leading) return "rsql: @seek needs a partial index MySQL keeps under a _lead column, and " ++ name ++ " is unique";
+        return null;
+    }
+}
+
 fn inIndexMysql(comptime alias: []const u8, comptime index: schema.Index) []const u8 {
     comptime {
         const predicate = render(.mysql, qualify(alias, index.table, index.where.?));
@@ -2516,6 +2541,14 @@ const MysqlRenderer = struct {
             if (inIndexRefusal(index_name)) |message| return r.refuse(message);
             const index = schema.partialIndex(index_name).?;
             r.emit(comptime inIndexMysql(r.tokens[arguments[0][0]].text, index));
+            return end + 1;
+        }
+        if (std.mem.eql(u8, name, "seek")) {
+            if (arguments.len != 3 or arguments[0][1] != arguments[0][0] + 1 or arguments[1][1] != arguments[1][0] + 1) return r.refuse("rsql: @seek takes an alias, an index name and a key");
+            const index_name = r.tokens[arguments[1][0]].text;
+            if (seekRefusal(index_name)) |message| return r.refuse(message);
+            r.emit(r.tokens[arguments[0][0]].text ++ "." ++ comptime schema.leadingColumnName(schema.partialIndex(index_name).?) ++ "=");
+            try r.range(arguments[2][0], arguments[2][1]);
             return end + 1;
         }
         if (std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "session")) {
@@ -4241,6 +4274,28 @@ test "a MySQL index hint is one name, not an expression" {
     try std.testing.expectEqualStrings(
         "rsql: @index takes one index name",
         comptime mysqlRendering("SELECT revision FROM session_revision @index(session_revision_instructions + bogus)").refused,
+    );
+}
+
+test "@seek keys a partial index: its first column on SQLite, its _lead column on MySQL, which only rows it keeps hold" {
+    const text = "SELECT b.operation_id FROM model_call b WHERE b.session_ref=?1 AND @seek(b, model_call_compaction_bases, ?1) AND b.admission_position<?2";
+    try std.testing.expectEqualStrings(
+        "SELECT b.operation_id FROM model_call b WHERE b.session_ref=?1 AND b.session_ref=?1 AND b.admission_position<?2",
+        comptime render(.sqlite, text),
+    );
+    const mysql = comptime mysqlRendering(text).rendered;
+    try std.testing.expectEqualStrings(
+        "SELECT b.operation_id FROM model_call b WHERE b.session_ref=? AND b.model_call_compaction_bases_lead=? AND b.admission_position<?",
+        comptime mysql.prepared(),
+    );
+    try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 0 }, .{ .argument = 1 } }), mysql.slots);
+    try std.testing.expectEqualStrings(
+        "rsql: @seek needs a partial index MySQL keeps under a _lead column, and turn_one_active_per_session is unique",
+        comptime statementError(.read, "SELECT t.turn_id FROM turn t WHERE @seek(t, turn_one_active_per_session, ?1)", struct { session: []const u8 }, struct { turn_id: u64 }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "rsql: @seek names no partial index turn_session_latest",
+        comptime statementError(.read, "SELECT t.turn_id FROM turn t WHERE @seek(t, turn_session_latest, ?1)", struct { session: []const u8 }, struct { turn_id: u64 }).?,
     );
 }
 
