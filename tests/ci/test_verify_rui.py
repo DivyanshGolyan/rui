@@ -1618,13 +1618,14 @@ while True:
                 keys = [key for step in state["steps"] for key in step.get("keys", [])]
                 self.assertIn("C-o", keys)
                 self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
-                self.assertIn({"gone": "▸"}, state["steps"])
-                status = "    Bash succeeded. Exit code: 0." if name == "tool-open-long" else "    Bash failed. Exit code: 1."
-                label = "    stdout:" if name == "tool-open-long" else "    stderr:"
+                if name != "tool-open-long":
+                    self.assertIn({"gone": "▸"}, state["steps"])
+                status = "  Bash succeeded. Exit code: 0." if name == "tool-open-long" else "  Bash failed. Exit code: 1."
+                label = "  stdout:" if name == "tool-open-long" else "  stderr:"
                 self.assertIn(status, state["expect"])
                 self.assertIn(label, state["expect"])
                 self.assertFalse(any(step.get("gone", "").startswith(("Bash ", "stdout:", "stderr:")) for step in state["steps"]))
-                self.assertTrue(any(text.startswith("    ") for text in state["expect"]))
+                self.assertTrue(any(text.startswith("  ") for text in state["expect"]))
                 self.assertIn({"gone": "Opening tool output…"}, state["steps"])
         self.assertEqual(states["tool-open-nocolor"]["env"], {"NO_COLOR": "1"})
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
@@ -1632,8 +1633,8 @@ while True:
         keys = [key for step in states["tool-open-two"]["steps"] for key in step.get("keys", [])]
         self.assertEqual(keys.count("C-o"), 1)
         self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
-        self.assertIn("    output line 18", states["tool-open-long"]["expect"])
-        self.assertIn("    … 14 more lines", states["tool-open-long"]["expect"])
+        self.assertIn("▸ Output", states["tool-open-long"]["expect"])
+        self.assertIn("  ┄ 32 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
         self.assertIn("✓ 3 steps", states["chat"]["expect"])
@@ -1699,21 +1700,21 @@ while True:
             {"mouse": {"at": "3 steps", "do": "click"}},
             {"wait": "✓ List project files"},
             {"keys": ["C-o"]},
-            {"wait": "    stderr:"},
+            {"wait": "  stderr:"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"]},
-            {"wait": "    unknown option --help"},
+            {"wait": "  unknown option --help"},
             {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
             {"mouse": {"at": "List project files", "do": "click"}},
-            {"wait": "    Bash succeeded. Exit code: 0."},
+            {"wait": "  Bash succeeded. Exit code: 0."},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},
         ])
-        for text in ("✓ List project files", "    README.md", "    src",
+        for text in ("✓ List project files", "  README.md", "  src",
                      "× Fail with exit 127", "× Fail with an excerpt",
-                     "    Bash succeeded. Exit code: 0.", "    stdout:", "    Bash failed. Exit code: 1.", "    stderr:",
-                     "    usage: example", "    unknown option --help"):
+                     "  Bash succeeded. Exit code: 0.", "  stdout:", "  Bash failed. Exit code: 1.", "  stderr:",
+                     "  usage: example", "  unknown option --help"):
             self.assertIn(text, state["expect"])
 
     def test_status_word_frames_reject_the_old_prose(self):

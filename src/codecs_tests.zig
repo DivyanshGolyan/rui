@@ -294,8 +294,8 @@ fn expectLegacyImageGolden(codec: Codec, compact: bool, actual: []const u8) !voi
         .@"openai-responses/1" => if (compact) @embedFile("codecs/fixtures/image-input/1-compaction.json") else @embedFile("codecs/fixtures/image-input/1-regular.json"),
         .@"openai-responses/2" => if (compact) @embedFile("codecs/fixtures/image-input/2-compaction.json") else @embedFile("codecs/fixtures/image-input/2-regular.json"),
         .@"openai-responses/3" => if (compact) @embedFile("codecs/fixtures/image-input/3-compaction.json") else @embedFile("codecs/fixtures/image-input/3-regular.json"),
-        // Without OpenAI's compaction item, the Open Responses request is /1's, byte for byte.
-        .@"open-responses/1" => if (compact) unreachable else @embedFile("codecs/fixtures/image-input/1-regular.json"),
+        // /1's request without OpenAI's compaction item, plus the prompt cache key.
+        .@"open-responses/1" => if (compact) unreachable else @embedFile("codecs/fixtures/image-input/open-regular.json"),
         .@"anthropic-messages/1" => unreachable,
     };
     try std.testing.expectEqualStrings(expected, actual);
@@ -360,7 +360,7 @@ test "additive image inputs use typed parts and preserve whole-element carry" {
             .@"openai-responses/1" => @embedFile("codecs/fixtures/image-input/1-image.json"),
             .@"openai-responses/2" => @embedFile("codecs/fixtures/image-input/2-image.json"),
             .@"openai-responses/3" => @embedFile("codecs/fixtures/image-input/3-image.json"),
-            .@"open-responses/1" => @embedFile("codecs/fixtures/image-input/1-image.json"),
+            .@"open-responses/1" => @embedFile("codecs/fixtures/image-input/open-image.json"),
             .@"anthropic-messages/1" => unreachable,
         };
         try std.testing.expectEqualStrings(expected, out.buffered());
@@ -508,13 +508,15 @@ test "a summary request asks for the summary after the history and forbids calls
             .{ .item = .request_end },
         }, &out);
         const bytes = out.buffered();
-        const summary = switch (codecs.dialect(codec)) {
+        const summary = if (codec == .@"open-responses/1")
+            "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"},{\"type\":\"input_text\",\"text\":\"Write the summary as text. Do not call any tool.\"}]}]"
+        else switch (codecs.dialect(codec)) {
             .openai_responses => "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
             .anthropic_messages => "\"done\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
         };
         try std.testing.expect(std.mem.indexOf(u8, bytes, summary) != null);
         if (codec == .@"open-responses/1") {
-            // Its servers may accept only tool_choice "auto", so it forbids calls by listing no tools.
+            // Its servers may accept only tool_choice "auto", so it asks in words and keeps the tool list.
             try std.testing.expectStringEndsWith(bytes, "],\"tools\":[],\"text\":{\"verbosity\":\"low\"}}");
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "tool_choice"));
         } else {

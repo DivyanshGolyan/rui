@@ -91,7 +91,18 @@ pub const Line = union(enum) {
     /// A configuring line waits while a save awaits Current, so it never overwrites that save (SUI-136).
     busy: Say,
     /// `clears`: the draft gives the line up once it runs, except under an Upgrade hold, where the line stays to send again.
-    run: struct { configure: ?Configure, clears: bool },
+    run: Run,
+
+    pub const Run = struct {
+        configure: ?Configure,
+        clears: bool,
+
+        /// A configuring line's save ends once its command ran, or failed, with no command left
+        /// waiting; one still waiting ends the save when it completes.
+        pub fn configureEnds(run: Run, command_waits: bool) bool {
+            return run.configure != null and !command_waits;
+        }
+    };
 };
 
 pub fn lineRun(text: []const u8, saving: bool, upgrade: session_upgrade.Phase) Line {
@@ -295,4 +306,20 @@ test "a configuring line waits for a save that awaits Current, and an Upgrade ho
             try say_text.expect("! Busy; try again shortly.", ran.busy);
         } else try std.testing.expectEqual(Line{ .run = .{ .configure = case.configure, .clears = upgrade == .active } }, ran);
     };
+}
+
+test "a configuring line's save ends once its command ran or failed, unless a command still waits" {
+    const Case = struct { configure: ?Configure, waits: bool, ends: bool };
+    for ([_]Case{
+        .{ .configure = null, .waits = false, .ends = false },
+        .{ .configure = null, .waits = true, .ends = false },
+        .{ .configure = .{ .remember = true }, .waits = false, .ends = true },
+        .{ .configure = .{ .remember = true }, .waits = true, .ends = false },
+        .{ .configure = .{ .remember = false }, .waits = false, .ends = true },
+        .{ .configure = .{ .remember = false }, .waits = true, .ends = false },
+    }) |case| {
+        errdefer std.debug.print("case {any}\n", .{case});
+        const run: Line.Run = .{ .configure = case.configure, .clears = true };
+        try std.testing.expectEqual(case.ends, run.configureEnds(case.waits));
+    }
 }

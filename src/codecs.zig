@@ -35,6 +35,7 @@ const Messages = struct {
     pub const nextHostedTarget = messages.nextHostedTarget;
     pub const finish = messages.finish;
     pub const compacts = messages.compacts;
+    pub const summarizes = messages.summarizes;
     pub const initial = messages.initial;
     pub const declaresTools = messages.declaresTools;
     pub const effortChangeRefused = messages.effortChangeRefused;
@@ -62,6 +63,7 @@ fn Responses(comptime version: responses.Version) type {
         pub const finish = responses.finish;
         pub const frameImport = responses.frameImport;
         pub const compacts = version.compacts();
+        pub const summarizes = !version.compacts();
 
         pub fn initial(starting_effort: ?codec_abi.Effort) responses.Carry {
             return responses.initial(version, starting_effort);
@@ -92,6 +94,14 @@ pub fn declaresTools(codec: Codec) bool {
 pub fn compacts(codec: Codec) bool {
     return switch (codec) {
         inline else => |tag| module(tag).compacts,
+    };
+}
+
+/// Whether the Host writes this codec's compactions with its built-in summary instructions when the Session has
+/// none of its own: a Responses version without provider compaction.
+pub fn summarizes(codec: Codec) bool {
+    return switch (codec) {
+        inline else => |tag| module(tag).summarizes,
     };
 }
 

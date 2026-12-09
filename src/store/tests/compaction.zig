@@ -1009,6 +1009,33 @@ test "each compaction that succeeds is one compacted row, with the entries its f
     }.run);
 }
 
+test "an open-responses Session with no compaction instructions compacts with a Host summary" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "builtin-summary-config");
+            try store_testing.exec(&storage, "UPDATE session_revision SET codec='open-responses/1' WHERE session_ref=?1", .{session.slice()});
+            try submitTestMessage(&storage, &tmp, "builtin-summary-first", "builtin-summary-first", session.slice(), "first");
+            const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+            const host = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(host));
+            const summary = "the built-in summary";
+            try store_testing.settleItemsForTesting(&storage, &tmp, host, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.compacted) };
+            try request.session.set(session.slice());
+            const page = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 1), page.count);
+            try std.testing.expectEqual(host.operation_id, page.items[0].value.compacted.operation);
+            try std.testing.expectEqual(@as(u64, summary.len), page.items[0].value.compacted.summary.?.value.text.length);
+        }
+    }.run);
+}
+
 test "a compacted row carries a Host summary that opens, reads unavailable once deleted, and null for a provider's compaction" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1029,8 +1056,16 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
             try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
             const host = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(host));
+            // A summary that calls a tool is asked for again; one that compacts is contradictory.
+            try std.testing.expectError(error.SummaryCalledTool, settleCompactionForTesting(&storage, &tmp, host, &.{ .message, .function_call }));
+            try std.testing.expectError(error.SummaryCalledTool, settleCompactionForTesting(&storage, &tmp, host, &.{.web_search_call}));
+            try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, host, &.{ .compaction, .function_call }));
+            try storage.settleModelAttemptFailure(host, .{ .uncorrelated = "summary_called_tool" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
+            const asked_again = (try admitRetryForTesting(&storage)).?.permit.binding;
+            try std.testing.expectEqual(host.operation_id, asked_again.operation_id);
             const summary = "the ledger summary";
-            try store_testing.settleItemsForTesting(&storage, &tmp, host, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
+            try store_testing.settleItemsForTesting(&storage, &tmp, asked_again, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
             // Clearing the instructions hands the next compaction back to the provider.
             var clear: wire_request.ConfigureCommand = .{};
             try clear.key.set("summary-row-clear");

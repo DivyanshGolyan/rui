@@ -110,90 +110,130 @@ pub fn readRaw(connection: *wire.Connection, id: u64, offset: u64, dest: []u8, o
     if (dest.len == 0) return;
     if (dest.len > std.math.maxInt(u64) - offset) return error.RangeOutOfBounds;
     var size: usize = select_start.len + select_end.len;
-    var position = offset;
-    var left = dest.len;
-    while (left > 0) {
-        const n = @min(left, chunk_bytes - @as(usize, @intCast(position % chunk_bytes)));
-        if (position != offset) size += " UNION ALL ".len;
-        size += std.fmt.count(select_piece, .{ position / chunk_bytes, position % chunk_bytes + 1, n, id, position / chunk_bytes });
-        position += n;
-        left -= n;
+    var counted: Pieces = .of(offset, dest.len);
+    while (counted.next()) |piece| {
+        if (piece.position != offset) size += " UNION ALL ".len;
+        size += std.fmt.count(select_piece, .{ piece.chunk, piece.from, piece.n, id, piece.chunk });
     }
     observer.content_query(observer.context);
-    const writer = connection.beginQuery(size) catch return error.StoreConnectionLost;
-    writer.writeAll(select_start) catch return error.StoreConnectionLost;
-    position = offset;
-    left = dest.len;
-    while (left > 0) {
-        const n = @min(left, chunk_bytes - @as(usize, @intCast(position % chunk_bytes)));
-        if (position != offset) writer.writeAll(" UNION ALL ") catch return error.StoreConnectionLost;
-        writer.print(select_piece, .{ position / chunk_bytes, position % chunk_bytes + 1, n, id, position / chunk_bytes }) catch return error.StoreConnectionLost;
-        position += n;
-        left -= n;
-    }
-    writer.writeAll(select_end) catch return error.StoreConnectionLost;
-    connection.endQuery() catch return error.StoreConnectionLost;
-    var failure: ?Failure = null;
-    var gone = false;
-    var filled: usize = 0;
-    var value_left: usize = 0;
-    var rows: usize = 0;
-    var columns: usize = 0;
-    var awaiting_value = false;
+    writeRawQuery(connection, id, offset, dest.len, size) catch return error.StoreConnectionLost;
+    var reply: RawReply = .{ .dest = dest, .offset = offset };
     while (!connection.isReady()) {
         const event = connection.next() catch return error.StoreConnectionLost;
         switch (event) {
-            .columns => |n| if (n != 1) {
-                failure = error.CorruptStore;
-            },
-            .column => |column| {
-                columns += 1;
-                if (column.charset != 63) failure = error.CorruptStore;
-                switch (column.type) {
-                    .varchar, .var_string, .string, .tiny_blob, .medium_blob, .long_blob, .blob => {},
-                    else => failure = error.CorruptStore,
-                }
-            },
-            .row => {
-                if (awaiting_value or value_left != 0) failure = error.CorruptStore;
-                awaiting_value = true;
-                rows += 1;
-            },
-            .value => |maybe_n| {
-                if (!awaiting_value) failure = error.CorruptStore;
-                awaiting_value = false;
-                const at = offset + filled;
-                const expected = @min(dest.len - filled, chunk_bytes - @as(usize, @intCast(at % chunk_bytes)));
-                const n = maybe_n orelse {
-                    gone = true;
-                    filled += expected;
-                    continue;
-                };
-                if (n != expected or n == 0) failure = error.CorruptStore;
-                value_left = n;
-            },
-            .bytes => |bytes| {
-                if (bytes.len > value_left or bytes.len > dest.len - filled) {
-                    failure = error.CorruptStore;
-                } else {
-                    @memcpy(dest[filled..][0..bytes.len], bytes);
-                    filled += bytes.len;
-                    value_left -= bytes.len;
-                }
-            },
+            .columns => |n| reply.columnCount(n),
+            .column => |column| reply.column(column),
+            .row => reply.row(),
+            .value => |n| reply.value(n),
+            .bytes => |bytes| reply.bytes(bytes),
             .err => |err| {
                 observer.report(err);
-                failure = serverFailure(err.code);
+                reply.failure = serverFailure(err.code);
             },
             .rows_end, .ready => {},
-            else => failure = error.CorruptStore,
+            else => reply.failure = error.CorruptStore,
         }
     }
-    if (failure) |err| return err;
-    if (gone) return error.ContentNotFound;
-    const expected_rows = (offset % chunk_bytes + dest.len - 1) / chunk_bytes + 1;
-    if (filled != dest.len or value_left != 0 or awaiting_value or rows != expected_rows or columns != 1) return error.CorruptStore;
+    return reply.finish();
 }
+
+fn writeRawQuery(connection: *wire.Connection, id: u64, offset: u64, length: usize, size: usize) !void {
+    const writer = try connection.beginQuery(size);
+    try writer.writeAll(select_start);
+    var pieces: Pieces = .of(offset, length);
+    while (pieces.next()) |piece| {
+        if (piece.position != offset) try writer.writeAll(" UNION ALL ");
+        try writer.print(select_piece, .{ piece.chunk, piece.from, piece.n, id, piece.chunk });
+    }
+    try writer.writeAll(select_end);
+    try connection.endQuery();
+}
+
+/// The chunk pieces a raw read of `length` bytes at `offset` spans: each piece is one chunk's bytes, from
+/// 1-based `from` inside chunk `chunk`.
+const Pieces = struct {
+    position: u64,
+    left: usize,
+
+    const Piece = struct { position: u64, chunk: u64, from: u64, n: usize };
+
+    fn of(offset: u64, length: usize) Pieces {
+        return .{ .position = offset, .left = length };
+    }
+
+    fn next(self: *Pieces) ?Piece {
+        if (self.left == 0) return null;
+        const n = @min(self.left, chunk_bytes - @as(usize, @intCast(self.position % chunk_bytes)));
+        const piece: Piece = .{ .position = self.position, .chunk = self.position / chunk_bytes, .from = self.position % chunk_bytes + 1, .n = n };
+        self.position += n;
+        self.left -= n;
+        return piece;
+    }
+};
+
+/// Checks a raw read's reply against the query: one binary column, one row per piece, each value exactly its piece's
+/// length, and copies the bytes into `dest`. A null value means the content is gone. Any other shape is corrupt.
+const RawReply = struct {
+    dest: []u8,
+    offset: u64,
+    failure: ?Failure = null,
+    gone: bool = false,
+    filled: usize = 0,
+    value_left: usize = 0,
+    rows: usize = 0,
+    columns: usize = 0,
+    awaiting_value: bool = false,
+
+    fn columnCount(self: *RawReply, n: u16) void {
+        if (n != 1) self.failure = error.CorruptStore;
+    }
+
+    fn column(self: *RawReply, described: wire.mysql.Column) void {
+        self.columns += 1;
+        if (described.charset != 63) self.failure = error.CorruptStore;
+        switch (described.type) {
+            .varchar, .var_string, .string, .tiny_blob, .medium_blob, .long_blob, .blob => {},
+            else => self.failure = error.CorruptStore,
+        }
+    }
+
+    fn row(self: *RawReply) void {
+        if (self.awaiting_value or self.value_left != 0) self.failure = error.CorruptStore;
+        self.awaiting_value = true;
+        self.rows += 1;
+    }
+
+    fn value(self: *RawReply, length: ?u32) void {
+        if (!self.awaiting_value) self.failure = error.CorruptStore;
+        self.awaiting_value = false;
+        const at = self.offset + self.filled;
+        const expected = @min(self.dest.len - self.filled, chunk_bytes - @as(usize, @intCast(at % chunk_bytes)));
+        const n = length orelse {
+            self.gone = true;
+            self.filled += expected;
+            return;
+        };
+        if (n != expected or n == 0) self.failure = error.CorruptStore;
+        self.value_left = @intCast(n);
+    }
+
+    fn bytes(self: *RawReply, part: []const u8) void {
+        if (part.len > self.value_left or part.len > self.dest.len - self.filled) {
+            self.failure = error.CorruptStore;
+            return;
+        }
+        @memcpy(self.dest[self.filled..][0..part.len], part);
+        self.filled += part.len;
+        self.value_left -= part.len;
+    }
+
+    fn finish(self: RawReply) Failure!void {
+        if (self.failure) |err| return err;
+        if (self.gone) return error.ContentNotFound;
+        const expected_rows = (self.offset % chunk_bytes + self.dest.len - 1) / chunk_bytes + 1;
+        if (self.filled != self.dest.len or self.value_left != 0 or self.awaiting_value or self.rows != expected_rows or self.columns != 1) return error.CorruptStore;
+    }
+};
 
 const TestHost = struct {
     buffer: [4096]u8 = undefined,
@@ -245,4 +285,76 @@ test "a closed sink pads its unfinished chunk into whole text" {
     sink.close();
     try std.testing.expectEqualStrings("INSERT INTO content_chunk(content_id,chunk_index,created_at,updated_at,bytes) VALUES(7,0,9,9,X'610000');", test_host.writer.buffered());
     try std.testing.expectEqual(chunkStatementBytes(7, 0, 3, 9), test_host.writer.buffered().len);
+}
+
+test "a raw read spans one piece per chunk it touches" {
+    const Case = struct { offset: u64, length: usize, want: []const Pieces.Piece };
+    const c = chunk_bytes;
+    const cases = [_]Case{
+        .{ .offset = 0, .length = 1, .want = &.{.{ .position = 0, .chunk = 0, .from = 1, .n = 1 }} },
+        .{ .offset = 0, .length = c, .want = &.{.{ .position = 0, .chunk = 0, .from = 1, .n = c }} },
+        .{ .offset = c - 1, .length = 2, .want = &.{ .{ .position = c - 1, .chunk = 0, .from = c, .n = 1 }, .{ .position = c, .chunk = 1, .from = 1, .n = 1 } } },
+        .{ .offset = c + 3, .length = 2 * c, .want = &.{
+            .{ .position = c + 3, .chunk = 1, .from = 4, .n = c - 3 },
+            .{ .position = 2 * c, .chunk = 2, .from = 1, .n = c },
+            .{ .position = 3 * c, .chunk = 3, .from = 1, .n = 3 },
+        } },
+    };
+    for (cases) |case| {
+        var pieces: Pieces = .of(case.offset, case.length);
+        for (case.want) |want| try std.testing.expectEqual(want, pieces.next().?);
+        try std.testing.expect(pieces.next() == null);
+    }
+}
+
+test "a raw read's reply is one binary column and one row per piece, each value exactly its piece" {
+    const c = chunk_bytes;
+    const Event = union(enum) { columns: u16, column: u16, text_column, row, value: ?u32, bytes: usize };
+    const Case = struct { offset: u64 = 0, length: usize = 4, events: []const Event, want: Failure!void };
+    const cases = [_]Case{
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = {} },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 4 }, .{ .bytes = 2 }, .{ .bytes = 2 } }, .want = {} },
+        .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 1 }, .{ .bytes = 1 }, .row, .{ .value = 1 }, .{ .bytes = 1 } }, .want = {} },
+        // A null value: the content is gone, whatever its length.
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = null } }, .want = error.ContentNotFound },
+        // Corrupt shapes.
+        .{ .events = &.{ .{ .columns = 2 }, .{ .column = 63 }, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 33 }, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .text_column, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 3 }, .{ .bytes = 3 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 4 }, .{ .bytes = 5 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 4 }, .{ .bytes = 3 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .{ .value = 4 }, .{ .bytes = 4 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 } }, .want = error.CorruptStore },
+        .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 2 }, .{ .bytes = 2 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .bytes = 1 } }, .want = error.CorruptStore },
+        .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 0 } }, .want = error.CorruptStore },
+        .{ .events = &.{.{ .columns = 0 }}, .want = error.CorruptStore },
+        // A corrupt shape outranks a gone value; a gone piece still moves the read on to the next piece's length.
+        .{ .events = &.{ .{ .columns = 2 }, .{ .column = 63 }, .row, .{ .value = null } }, .want = error.CorruptStore },
+        .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = null }, .row, .{ .value = 1 }, .{ .bytes = 1 } }, .want = error.ContentNotFound },
+        .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = null }, .row, .{ .value = 2 }, .{ .bytes = 1 } }, .want = error.CorruptStore },
+    };
+    const source = "abcdefgh";
+    for (cases, 0..) |case, number| {
+        errdefer std.debug.print("case {d}\n", .{number});
+        var dest: [8]u8 = undefined;
+        var reply: RawReply = .{ .dest = dest[0..case.length], .offset = case.offset };
+        var sent: usize = 0;
+        for (case.events) |event| switch (event) {
+            .columns => |n| reply.columnCount(n),
+            .column => |charset| reply.column(.{ .name = "v", .type = .long_blob, .flags = @bitCast(@as(u16, 0)), .charset = charset }),
+            .text_column => reply.column(.{ .name = "v", .type = .longlong, .flags = @bitCast(@as(u16, 0)), .charset = 63 }),
+            .row => reply.row(),
+            .value => |n| reply.value(n),
+            .bytes => |n| {
+                reply.bytes(source[sent..][0..n]);
+                sent += n;
+            },
+        };
+        try std.testing.expectEqual(case.want, reply.finish());
+        if (case.want) |_| try std.testing.expectEqualStrings(source[0..case.length], dest[0..case.length]) else |_| {}
+    }
 }

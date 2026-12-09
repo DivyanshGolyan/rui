@@ -5,6 +5,8 @@ const provider_route = @import("provider_route.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const core = @import("sign_in.zig");
+const sign_in_keys = @import("sign_in_keys.zig");
+const sign_in_freeze = @import("sign_in_freeze.zig");
 const ClientTask = @import("ClientTask.zig");
 const api_key = @import("api_key.zig");
 const host_start = @import("host_start.zig");
@@ -59,6 +61,8 @@ issue: ?[]const u8 = null,
 paste: Paste = .none,
 /// What the screen last drew and where its panel is scrolled.
 layout: Layout = .{},
+/// The box the dialog keeps while one sign-in page stays open.
+hold: Dialog.Hold = .{},
 task: ClientTask = .{},
 exchange: std.Io.Mutex = .init,
 /// What the worker thread and the screen share while an attempt runs.
@@ -424,56 +428,54 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
 }
 
 fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
-    if (attempt == .recheck or (attempt == .existing and action != .reuse and self.run.savedConnection() != null)) {
-        if (self.run.frozen == null or self.run.frozen.?.provider != .openai or self.run.savedConnection() == null) return false;
-        self.run.frozen.?.key = .{ .provided = "" };
-        return true;
-    }
-    var intent = self.selectors;
-    var provider: core.Provider = switch (attempt) {
-        .browser => .chatgpt,
-        .device => .codex,
-        .key => .openai,
-        else => if (self.run.frozen) |frozen| frozen.provider else .chatgpt,
-    };
-    if (action == .reuse) provider = action.reuse;
-    if (attempt == .key) {
-        const form = try self.ensureForm();
-        if (form.refusedField()) |field| {
-            _ = self.state.step(.{ .invalid = field });
-            return false;
-        }
-        const endpoint_edit = form.endpointEdit();
-        const endpoint = switch (endpoint_edit) {
-            .unchanged => |value| value,
-            .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses", .refused) catch {
-                self.issue = "Use an HTTPS base URL without credentials, query or fragment.";
-                _ = self.state.step(.{ .invalid = .base });
-                return false;
-            },
-        };
-        defer if (endpoint_edit == .base) self.initAllocator().free(endpoint);
-        const key = form.submittedKey() orelse {
-            self.issue = "Enter one API key without spaces. Pasted keys stay masked.";
-            _ = self.state.step(.{ .invalid = .key });
-            return false;
-        };
-        const custom = !std.mem.eql(u8, endpoint, host_start.openai_endpoint);
-        const model = if (form.model.text().len != 0) form.model.text() else if (!custom) @import("product_defaults.zig").recommended_model else "";
-        if (!@import("model_capability.zig").validModelSyntax(model)) {
-            self.issue = "Enter the model ID served by this custom Responses API.";
-            _ = self.state.step(.{ .invalid = .model });
-            return false;
-        }
-        if (self.target.slice().len != 0) intent.store = self.target.slice();
-        intent.provider = "openai";
-        intent.model = model;
-        self.run.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = key, .endpoint = endpoint_edit };
-    } else {
-        intent.provider = intent.provider orelse @tagName(provider);
-        self.run.frozen = .{ .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+    const frozen: sign_in_freeze.Frozen = .{ .provider = if (self.run.frozen) |last| last.provider else null, .saved = self.run.savedConnection() != null };
+    switch (sign_in_freeze.freeze(attempt, action, frozen)) {
+        .nothing => return false,
+        .again => {
+            self.run.frozen.?.key = .{ .provided = "" };
+            return true;
+        },
+        .account => |provider| {
+            var intent = self.selectors;
+            intent.provider = intent.provider orelse @tagName(provider);
+            self.run.frozen = .{ .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+        },
+        .form => if (!try self.freezeForm()) return false,
     }
     self.issue = null;
+    return true;
+}
+
+/// Freezes the API form as the sign-in core reads it, or focuses the field it stops at.
+fn freezeForm(self: *Self) !bool {
+    const form = try self.ensureForm();
+    const endpoint_edit = form.endpointEdit();
+    const endpoint: ?[]const u8 = switch (endpoint_edit) {
+        .unchanged => |value| value,
+        .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses", .refused) catch null,
+    };
+    defer if (endpoint_edit == .base) if (endpoint) |value| self.initAllocator().free(value);
+    const key = form.submittedKey();
+    const model = switch (sign_in_freeze.formModel(.{
+        .refused = form.refusedField(),
+        .endpoint_valid = endpoint != null,
+        .custom = if (endpoint) |value| !std.mem.eql(u8, value, host_start.openai_endpoint) else false,
+        .key = key != null,
+        .model = form.model.text(),
+        .recommended = @import("product_defaults.zig").recommended_model,
+    })) {
+        .invalid => |invalid| {
+            if (invalid.issue) |words| self.issue = words;
+            _ = self.state.step(.{ .invalid = invalid.field });
+            return false;
+        },
+        .model => |model| model,
+    };
+    var intent = self.selectors;
+    if (self.target.slice().len != 0) intent.store = self.target.slice();
+    intent.provider = "openai";
+    intent.model = model;
+    self.run.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -588,76 +590,90 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (input == .tick) return self.advance(ctx);
     defer ctx.consumeEvent();
-    const focused_action = self.layout.drawn.shown().focusedAction(self.state);
-    if (input == .focus_out and self.paste != .none) {
-        if (self.paste == .field) try self.formEvent(self.paste.field, input, false);
-        self.paste = self.paste.next(.focus_out);
-        ctx.redraw = true;
-        return;
+    if (try self.pasteEvent(ctx, input)) return;
+    switch (input) {
+        .mouse => |mouse| try self.mouseEvent(ctx, mouse),
+        .key_press => |key| try self.keyEvent(ctx, input, key),
+        else => {},
     }
-    if (input == .paste_start) {
-        const target: Paste = if (self.layout.drawn.shown().activeField(self.state, self.task.thread != null)) |field| .{ .field = field } else if (focused_action != null and focused_action.? == .callback) .callback else .ignore;
-        self.paste = self.paste.next(.{ .paste_start = target });
-        if (self.paste == .field) try self.formEvent(self.paste.field, input, true);
-        return;
+}
+
+/// A bracketed paste goes to the target focused at its start until it ends; focus loss ignores its rest.
+/// Returns whether the event belonged to a paste.
+fn pasteEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !bool {
+    switch (input) {
+        .focus_out => if (self.paste == .none) return false,
+        .paste_start => {
+            self.paste = self.paste.next(.{ .paste_start = self.layout.drawn.shown().pasteTarget(self.state, self.task.thread != null) });
+            if (self.paste == .field) try self.formEvent(self.paste.field, input, true);
+            return true;
+        },
+        .paste_end => {},
+        else => {
+            if (self.paste == .none) return false;
+            try self.pastedKey(input);
+            ctx.redraw = true;
+            return true;
+        },
     }
-    if (input == .paste_end) {
-        if (self.paste == .field) try self.formEvent(self.paste.field, input, false);
-        self.paste = self.paste.next(.paste_end);
-        ctx.redraw = true;
-        return;
-    }
-    if (self.paste != .none) {
-        if (input == .key_press) switch (self.paste) {
-            .field => |field| try self.formEvent(field, input, true),
-            .callback => if (focused_action != null and focused_action.? == .callback) {
-                if (input.key_press.text) |text| self.editAddress(.{ .append = text });
-            },
-            else => {},
-        };
-        ctx.redraw = true;
-        return;
-    }
-    if (input == .mouse) {
-        const mouse = input.mouse;
-        if (mouse.type == .press and mouse.button == .left) for (self.layout.drawn.hits) |hit| {
-            if (mouse.row == hit.row and mouse.col >= hit.start and mouse.col < hit.end) return self.activateDrawn(ctx, hit.action);
-        };
-        return;
-    }
+    if (self.paste == .field) try self.formEvent(self.paste.field, input, false);
+    self.paste = self.paste.next(if (input == .focus_out) .focus_out else .paste_end);
+    ctx.redraw = true;
+    return true;
+}
+
+/// A key inside an open paste: its text goes to the paste's field, or to the callback address while it is still focused.
+fn pastedKey(self: *Self, input: vxfw.Event) !void {
     if (input != .key_press) return;
-    const key = input.key_press;
-    if (key.matchExact('c', .{ .ctrl = true })) {
-        ctx.quit = true;
-        return;
+    switch (self.paste) {
+        .field => |field| try self.formEvent(field, input, true),
+        .callback => if (self.layout.drawn.shown().onCallback(self.state)) {
+            if (input.key_press.text) |text| self.editAddress(.{ .append = text });
+        },
+        else => {},
     }
-    if (key.matchExact(vaxis.Key.escape, .{})) return self.activateDrawn(ctx, .back);
-    if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
-        _ = self.state.step(.{ .move = !key.mods.shift });
-        ctx.redraw = true;
-        return;
+}
+
+/// A left press on a drawn control activates it.
+fn mouseEvent(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
+    if (mouse.type != .press or mouse.button != .left) return;
+    for (self.layout.drawn.hits) |hit| {
+        if (mouse.row == hit.row and mouse.col >= hit.start and mouse.col < hit.end) return self.activateDrawn(ctx, hit.action);
     }
-    if (self.layout.drawn.shown().activeField(self.state, self.task.thread != null)) |field| {
-        if (key.matchExact(vaxis.Key.enter, .{})) {
+}
+
+fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.Key) !void {
+    const shown = self.layout.drawn.shown();
+    const focus: sign_in_keys.Focus = .{
+        .field = shown.activeField(self.state, self.task.thread != null),
+        .action = shown.focusedAction(self.state),
+        .copy = self.layout.drawn.copy,
+    };
+    switch (sign_in_keys.take(@import("keypress.zig").signInPress(key), focus)) {
+        .none => {},
+        .quit => ctx.quit = true,
+        .activate => |action| try self.activateDrawn(ctx, action),
+        .move => |forward| {
+            _ = self.state.step(.{ .move = forward });
+            ctx.redraw = true;
+        },
+        .field_enter => |field| {
             const editor = (try self.ensureForm()).editor(field);
             if (@import("panel_editor.zig").event(editor, input, false, &self.issue) == .submit) _ = self.state.step(.{ .move = true });
             ctx.redraw = true;
-        } else try self.formEvent(field, input, false);
-        ctx.redraw = true;
-        return;
-    }
-    if (focused_action != null and focused_action.? == .callback) {
-        if (key.matchExact(vaxis.Key.enter, .{})) self.editAddress(.confirm) else if (key.matchExact(vaxis.Key.backspace, .{})) self.editAddress(.erase) else if (key.text) |text| self.editAddress(.{ .append = text });
-        ctx.redraw = true;
-        return;
-    }
-    if (key.matchExact(vaxis.Key.up, .{}) or key.matchExact(vaxis.Key.down, .{}) or key.matchExact(vaxis.Key.left, .{}) or key.matchExact(vaxis.Key.right, .{})) {
-        _ = self.state.step(.{ .move = key.matchExact(vaxis.Key.down, .{}) or key.matchExact(vaxis.Key.right, .{}) });
-        ctx.redraw = true;
-    } else if (key.matchExact(vaxis.Key.enter, .{})) {
-        if (focused_action) |action| try self.activateDrawn(ctx, action);
-    } else if (key.matchExact(keymap.letter(.copy_code), .{}) and self.layout.drawn.copy != null) {
-        try self.activateDrawn(ctx, .{ .copy = self.layout.drawn.copy.? });
+        },
+        .field_key => |field| {
+            try self.formEvent(field, input, false);
+            ctx.redraw = true;
+        },
+        .address => |change| {
+            self.editAddress(switch (change) {
+                .append => |text| .{ .append = text },
+                .erase => .erase,
+                .confirm => .confirm,
+            });
+            ctx.redraw = true;
+        },
     }
 }
 
@@ -894,9 +910,6 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             .actions = labels,
             .action_gap = 1,
             .stacked_actions = button_width > room,
-            .natural_height = true,
-            .natural_width = true,
-            .bottom_gap = false,
             .top_rule = !Dialog.framed(size),
             .centered_heading = true,
             .style = .{
@@ -971,7 +984,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     }
     self.layout.drawn.hits = hits.items;
     if (!focused_visible) self.layout.drawn.focused = null;
-    return Dialog.lay(ctx, owner, look, child, size, .{});
+    return self.hold.lay(ctx, owner, look, child, size, .{}, @backingInt(std.meta.activeTag(self.state.current())));
 }
 
 fn palette(self: *const Self) Dialog.Look {
@@ -1850,16 +1863,48 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
         .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } }, .saved = .{ .saved = connection } },
     };
-    for ([_]core.Attempt{ .existing, .recheck }) |attempt_| {
-        try std.testing.expect(try page.freeze(attempt_, .retry));
-        try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
-        try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
-        try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
-        try std.testing.expectEqualStrings("", page.run.frozen.?.key.provided);
-        try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
-    }
+    // Which attempts run the frozen connection again is sign_in_freeze's `freeze`; this runs a retry once.
+    try std.testing.expect(try page.freeze(.existing, .retry));
+    try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
+    try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
+    try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
+    try std.testing.expectEqualStrings("", page.run.frozen.?.key.provided);
+    try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
     try std.testing.expect(try page.freeze(.existing, .{ .reuse = .codex }));
     try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.provider);
+}
+
+test "Connect on the API form stops at the field the sign-in core names, with its words" {
+    // The order and the words are sign_in_freeze's `formModel`; this feeds it each fact the form holds once.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    var page: Self = .{};
+    defer page.closeForm();
+    try testingSend(&page, &ctx, "\x1b[B\r", 90, 28);
+    const form = page.form.?.value;
+    const Step = struct { base: []const u8, key: []const u8, field: ?core.Field, words: ?[]const u8 = null };
+    for ([_]Step{
+        .{ .base = "http://plain.invalid/v1", .key = "", .field = .base, .words = "Use an HTTPS base URL without credentials, query or fragment." },
+        .{ .base = "https://custom.invalid/v1", .key = "", .field = .key, .words = "Enter one API key without spaces. Pasted keys stay masked." },
+        .{ .base = "https://custom.invalid/v1", .key = "sk-private-key", .field = .model, .words = "Enter the model ID served by this custom Responses API." },
+        .{ .base = form.initial_base.slice(), .key = "sk-private-key", .field = null },
+    }) |step| {
+        errdefer std.debug.print("step {any}\n", .{step});
+        _ = form.base.set(step.base, step.base.len);
+        _ = form.key.set(step.key, step.key.len);
+        page.issue = null;
+        const frozen = try page.freeze(.key, .connect);
+        try std.testing.expectEqual(step.field == null, frozen);
+        if (step.field) |field| {
+            try std.testing.expectEqual(@as(core.Control, switch (field) {
+                .base => .base,
+                .key => .key,
+                .model => .model,
+            }), page.state.focus);
+            try std.testing.expectEqualStrings(step.words.?, page.issue.?);
+        } else try std.testing.expectEqualStrings(@import("product_defaults.zig").recommended_model, page.run.frozen.?.model);
+    }
 }
 
 test "Sign-in paste goes to the target focused at paste start; focus loss ignores its rest; paste end closes it" {

@@ -51,6 +51,7 @@ const reader_policy = @import("session_reading.zig");
 const read_diagnostic = @import("read_diagnostic.zig");
 const chat_core = @import("chat_core.zig");
 const feed_reads = @import("feed_reads.zig");
+const tool_fold = @import("tool_fold.zig");
 const feed_window = @import("feed_window.zig");
 const draft_image_store = @import("draft_image_store.zig");
 const FeedPolicy = feed_reads.Policy(feed_window.Key);
@@ -62,6 +63,7 @@ const session_keys = @import("session_keys.zig");
 const tui_keys = @import("tui_keys.zig");
 const stderr = @import("stderr.zig");
 const TerminalText = @import("TerminalText.zig");
+const session_action = @import("session_action.zig");
 const session_upgrade = @import("session_upgrade.zig");
 const Self = @This();
 const empty_app_text: vxfw.Text = .{ .text = "" };
@@ -254,7 +256,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
-        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openRows() },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openTools().rows, .parts = self.screen.feed.openTools().parts },
     };
 
     const job = &self.job;
@@ -523,7 +525,7 @@ fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     const pick = self.menu.drawnPick() orelse return false;
     const row = self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
-    return (slash_menu.Tab{ .row = row, .typed = self.input.composition().bytes.len != 0, .asking = self.app_consent.asking() }).takes();
+    return (slash_menu.Tab{ .row = row, .typed = self.input.textTyped(), .asking = self.app_consent.asking() }).takes();
 }
 
 fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input.zig").Target).len]Root.Candidate) Root.Projection {
@@ -914,8 +916,12 @@ fn bodyVisible(self: *const Self) bool {
 
 /// The surface whose pointer selection lives; screen_view decides it from what the chat shows.
 fn liveSurface(self: *const Self) screen_view.Surface {
+    return screen_view.surface(self.surfaceFacts());
+}
+
+fn surfaceFacts(self: *const Self) screen_view.Facts {
     const input = self.app_hooks.root.input();
-    return screen_view.surface(.{ .shown = self.bodyVisible(), .view = self.screen.view, .asking = self.app_consent.asking(), .preview = self.app_input.permission != null, .focused = input.mainFocused(), .pasting = input.inPaste() });
+    return .{ .shown = self.bodyVisible(), .view = self.screen.view, .asking = self.app_consent.asking(), .preview = self.app_input.permission != null, .focused = input.mainFocused(), .pasting = input.inPaste() };
 }
 
 fn selectionContextActive(self: *const Self) bool {
@@ -962,8 +968,9 @@ fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
     ctx.redraw = true;
 }
 
+/// A quote lands in the draft as screen_view's `quotes` says, from the facts the live surface reads.
 fn quoteReady(self: *const Self) bool {
-    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and !self.app_consent.asking() and !self.app_hooks.root.input().inPaste();
+    return screen_view.quotes(self.surfaceFacts());
 }
 
 fn appQuoteBegin(raw: *anyopaque) ?Input.Insertion {
@@ -1144,51 +1151,11 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     var input = keypress.sessionInput(event, clipboard_image.command_key);
     input.pasted = delivery.pasted;
     input.finishes_paste = event == .paste_end and self.input.isPasting();
-    const tab = input.key == .intent and input.key.intent == .next;
-    const how: ?slash_menu.How = if (input.pasted)
-        null
-    else if (tab)
-        (if (self.menu.drawnPick()) |pick| .{ .pick = pick } else null)
-    else if (input.key == .enter)
-        .enter
-    else
-        null;
-    const source: slash_menu.Source = if (how != null) self.menuSource() else .none;
-    const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
+    const row = self.menuRow(input);
     const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
-    const facts: session_keys.Facts = .{
-        .quote_held = quote_held,
-        .tools_open = self.tools.shown(),
-        .info_open = self.panel.shown(),
-        .info_choice = self.app_info.hasChoice(),
-        .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
-        .has_effort = self.hasEffort(),
-        .saving = self.app_info.saving(),
-        .draft_empty = self.input.draftEmpty(),
-        .recalled = self.input.recalled(),
-        .browsing = self.input.browsing(),
-        .settled = self.settledView(),
-        .clear_armed = clear_armed,
-        .menu_open = self.menu.drawnPick() != null,
-        .pasting = self.input.isPasting(),
-        .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
-        .shown_row = accepted != null,
-        .first_pending = self.firstPending(),
-        .image_attached = self.input.images().len != 0,
-        .caret_at_start = self.input.composition().cursor == 0,
-        .insertable = self.input.insertionTarget() != null,
-        .send = self.sendFacts(),
-        .tiles = .{
-            .shown = tiles_shown,
-            .selected = self.tiles.selected(tiles_shown),
-            // Finding the caret's row lays the draft out up to the caret, so it is asked only when tiles
-            // show, the one case the step reads it; asked on every key it made typing quadratic (#3398).
-            .first_line = tiles_shown != 0 and self.input.editor().onFirstLine(),
-            .menu_pick = self.menu.drawnPick() != null,
-        },
-    };
+    const facts = self.keyFacts(quote_held, clear_armed, row.accepted != null, tiles_shown);
     const take = session_keys.step(.{ .footer = &self.footer, .focus = self.app_hooks.root.input(), .consent = consent }, facts, input);
     switch (take) {
         .tile_enter => {
@@ -1206,6 +1173,11 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             if (take != .quote_ended) self.notice.update(.dismiss);
         },
     }
+    try self.applyKey(ctx, event, delivery, take, row, facts, previous);
+}
+
+/// Carries out what the key step decided for a key the tiles did not take.
+fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery, take: session_keys.Take, row: MenuRow, facts: session_keys.Facts, previous: @import("session_consent.zig").Row) anyerror!void {
     switch (take) {
         .tile_enter, .tile => unreachable,
         .feed => |key| self.feedKey(key),
@@ -1262,7 +1234,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         },
         .take_row => {
             self.notice.update(.withdraw);
-            try self.takeRow(self.menu.accept(source, accepted.?));
+            try self.takeRow(self.menu.accept(row.source, row.accepted.?));
         },
         .drop_image => {
             self.notice.update(.withdraw);
@@ -1278,13 +1250,71 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             }
         },
     }
-    if (self.app_consent.asking() and previous != self.app_consent.focus()) {
-        try ctx.requestFocus(if (self.app_consent.focus() == .selector) self.app_card.widget() else self.app_input.composer.widget());
-    }
+    try self.followConsentFocus(ctx, previous);
     ctx.consumeEvent();
     ctx.redraw = true;
     try self.afterInput(ctx);
     try self.openFooterChoice(ctx);
+}
+
+/// Keyboard focus follows the consent card's row when a key moved it: the selector row is the card, any other the composer.
+fn followConsentFocus(self: *Self, ctx: *vxfw.EventContext, previous: @import("session_consent.zig").Row) !void {
+    if (!self.app_consent.asking() or previous == self.app_consent.focus()) return;
+    try ctx.requestFocus(if (self.app_consent.focus() == .selector) self.app_card.widget() else self.app_input.composer.widget());
+}
+
+/// The menu row a key would take, if any: Tab takes the drawn pick, Enter the row under it.
+const MenuRow = struct { source: slash_menu.Source, accepted: ?slash_menu.Accepted };
+
+fn menuRow(self: *Self, input: session_keys.Input) MenuRow {
+    const tab = input.key == .intent and input.key.intent == .next;
+    const how: ?slash_menu.How = if (input.pasted)
+        null
+    else if (tab)
+        (if (self.menu.drawnPick()) |pick| .{ .pick = pick } else null)
+    else if (input.key == .enter)
+        .enter
+    else
+        null;
+    const source: slash_menu.Source = if (how != null) self.menuSource() else .none;
+    const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
+    return .{ .source = source, .accepted = accepted };
+}
+
+/// What the key step reads of the chat screen, gathered before it decides.
+fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, tiles_shown: usize) session_keys.Facts {
+    return .{
+        .quote_held = quote_held,
+        .tools_open = self.tools.shown(),
+        .info_open = self.panel.shown(),
+        .info_choice = self.app_info.hasChoice(),
+        .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
+        .has_effort = self.hasEffort(),
+        .saving = self.app_info.saving(),
+        .draft_empty = self.input.draftEmpty(),
+        .text_typed = self.input.textTyped(),
+        .recalled = self.input.recalled(),
+        .browsing = self.input.browsing(),
+        .settled = self.settledView(),
+        .clear_armed = clear_armed,
+        .menu_open = self.menu.drawnPick() != null,
+        .pasting = self.input.isPasting(),
+        .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
+        .shown_row = shown_row,
+        .first_pending = self.firstPending(),
+        .image_attached = self.input.images().len != 0,
+        .caret_at_start = self.input.composition().cursor == 0,
+        .insertable = self.input.insertionTarget() != null,
+        .send = self.sendFacts(),
+        .tiles = .{
+            .shown = tiles_shown,
+            .selected = self.tiles.selected(tiles_shown),
+            // Finding the caret's row lays the draft out up to the caret, so it is asked only when tiles
+            // show, the one case the step reads it; asked on every key it made typing quadratic (#3398).
+            .first_line = tiles_shown != 0 and self.input.editor().onFirstLine(),
+            .menu_pick = self.menu.drawnPick() != null,
+        },
+    };
 }
 
 /// The image bytes one Message may carry, which the Host enforces; a clipboard image past it could never be sent.
@@ -3415,9 +3445,16 @@ fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts
 }
 
 fn perform(self: *Self, action: ConversationAction) !void {
-    if (self.upgradeHeld() and (action == .recover or action == .expand)) {
-        self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
-        return;
+    switch (session_action.plan(action, self.actionFacts())) {
+        .run => {},
+        .refused => |said| return self.notice.update(.{ .post = said }),
+        .cancel_upgrade => return self.converse(.cancel_upgrade),
+        .close_menu => |close| {
+            if (!self.menu.closeIfDrawn(self.menuSource())) return self.goBack(close.back);
+            if (close.clears) self.input.clear();
+            return;
+        },
+        .back => |going| return self.goBack(going),
     }
     const screen = self.screen;
     switch (action) {
@@ -3429,25 +3466,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         } else try self.scroll(action == .scroll_down, session_chrome.halfScreen(screen.height)),
         .page_up, .page_down => try self.scroll(action == .page_down, session_chrome.halfScreen(screen.height)),
         .new_chat => try self.newChat(),
-        .latest, .close => {
-            if (action == .close and self.lender.upgrade(self.lender.context).takesEscape()) {
-                try self.converse(.cancel_upgrade);
-                return;
-            }
-            if (action == .close and self.menu.closeIfDrawn(self.menuSource())) {
-                switch (slash_commands.draftOf(self.input.composition().bytes)) {
-                    .word, .command => self.input.clear(),
-                    .message => {},
-                }
-                return;
-            }
-            self.dropMessageRequest();
-            screen.moveRow(.selector);
-            if (action == .close and self.settledView()) {
-                if (try self.requestLeave(null, .close, null)) return;
-            }
-            if (action != .latest and screen.view == .message) try screen.leaveMessage() else try self.jumpToEnd();
-        },
+        .latest, .close => unreachable,
         .expand => if (screen.view == .message) try screen.leaveMessage() else {
             _ = self.asks.update(.expand_key);
         },
@@ -3457,6 +3476,26 @@ fn perform(self: *Self, action: ConversationAction) !void {
             self.notice.update(.{ .post = Say.quiet("Session is opening.") });
         } else try self.converse(.{ .stop = self.live.work.stoppable() }),
         .archive => _ = try self.archive(),
+    }
+}
+
+fn actionFacts(self: *Self) session_action.Facts {
+    return .{
+        .upgrade = self.upgradePhase(),
+        .upgrade_takes_escape = self.lender.upgrade(self.lender.context).takesEscape(),
+        .draft = slash_commands.draftOf(self.input.composition().bytes),
+        .settled = self.settledView(),
+        .message_view = self.screen.view == .message,
+    };
+}
+
+fn goBack(self: *Self, going: session_action.Back) !void {
+    self.dropMessageRequest();
+    self.screen.moveRow(.selector);
+    if (going.leave) if (try self.requestLeave(null, .close, null)) return;
+    switch (going.to) {
+        .feed => try self.screen.leaveMessage(),
+        .latest => try self.jumpToEnd(),
     }
 }
 
@@ -3613,23 +3652,33 @@ fn toggleGroup(self: *Self, key: feed_window.Key) void {
 }
 
 fn toggleTool(self: *Self, key: feed_window.Key) void {
-    self.toggleRow(key, "Opening tool output…");
+    self.toggleRow(key, null, "Opening tool output…");
 }
 
-/// Opens or closes one feed row in place: a tool's output, or a sent message's whole text.
-fn toggleRow(self: *Self, key: feed_window.Key, opening: []const u8) void {
-    const open = self.screen.feed.toolToggle(key) catch {
-        self.notice.update(.{ .post = Say.attention("64 rows are open; close one to open another.") });
+/// Opens or closes one feed row in place (a tool's detail, or a sent message's whole text), or one part of an open
+/// tool row.
+fn toggleRow(self: *Self, key: feed_window.Key, part: ?tool_fold.Side, opening: []const u8) void {
+    const shown = self.screen.feed.toggle(key, part) catch {
+        self.notice.update(.{ .post = Say.attention(if (part == null) "64 rows are open; close one to open another." else "64 parts are open; close one to open another.") });
         return;
     };
-    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
-    if (open) self.notice.update(.{ .post = Say.quiet(opening) });
+    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = shown.open, .parts = shown.parts } }, .asked = self.pageAsked() } });
+    if (if (part) |side| shown.parts.of(side) else shown.open) self.notice.update(.{ .post = Say.quiet(opening) });
 }
 
-/// A collapsed sent message opens and closes in place, the way a tool row does; an answer cut at the
+/// Opens or closes one part of an open tool row in place, the way a sent message opens.
+fn togglePart(self: *Self, key: feed_window.Key, side: tool_fold.Side) void {
+    self.toggleRow(key, side, switch (side) {
+        .input => "Opening tool input…",
+        .output => "Opening tool output…",
+    });
+}
+
+/// A collapsed sent message or tool part opens and closes in place, the way a tool row does; an answer cut at the
 /// feed's row limit still opens whole on its own page.
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
-    if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, "Opening message…");
+    if (target.part) |side| return self.togglePart(.{ .position = target.position, .ordinal = target.ordinal }, side);
+    if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, null, "Opening message…");
     _ = self.asks.update(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice.update(.{ .post = Say.quiet("Opening message…") });
 }
@@ -3720,10 +3769,10 @@ fn runLine(self: *Self) !void {
     }
     defer if (line.clears) self.input.clear();
     self.slashCommand(text) catch |err| {
-        if (line.configure != null) try self.finishConfigure(.{});
+        if (line.configureEnds(false)) try self.finishConfigure(.{});
         return err;
     };
-    if (line.configure != null and self.pending.admitsCommand()) try self.finishConfigure(.{});
+    if (line.configureEnds(!self.pending.admitsCommand())) try self.finishConfigure(.{});
 }
 
 fn takeRow(self: *Self, shown: *const slash_commands_shared.Shown) !void {
@@ -3920,7 +3969,7 @@ fn settleReader(self: *Self) !void {
             var attached: ?Attached = null;
             switch (show.shows) {
                 .none => {},
-                .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open),
+                .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open, shown.target.tool.parts),
                 .message => if (opened != null) try self.screen.showMessage(self.init.io, self.files.inspection),
                 .recalled => try self.showRecalled(),
                 .staged => attached = try self.showStaged(),
@@ -3997,15 +4046,7 @@ fn showStaged(self: *Self) !?Attached {
         const row = &rows[at_step.index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
-        var target_count: usize = 0;
-        var at: usize = 0;
-        while (at < document.length and target_count < row.collapsed_count) : (at += 1) {
-            if (document.collapsed(at, @min(at + "┄".len, document.length)).last == at) {
-                targets[target_count] = .{ .offset = at, .target = row.collapsed_targets[target_count] };
-                target_count += 1;
-            }
-        }
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident() };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident() };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
@@ -4063,14 +4104,28 @@ fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Doc
     try document.prepare();
 }
 
-fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
+/// The marks in a read row's text, in order, paired with what each opens or closes in place.
+fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < document.length and count < row.collapsed_count) : (at += 1) {
+        if (document.collapsed(at, @min(at + "┄".len, document.length)).last == at) {
+            targets[count] = .{ .offset = at, .target = row.collapsed_targets[count] };
+            count += 1;
+        }
+    }
+    return targets[0..count];
+}
+
+fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Parts) !void {
     const window = &self.screen.feed;
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
     const row = &self.job.result.shownRows()[0];
     try self.stagedRow(row, document);
     while (true) {
-        if (window.showTool(key, open, feed_window.Text.fromDocument(document), row.images.resident())) |shown| {
+        var targets: [16]feed_window.MessageTarget = undefined;
+        if (window.showTool(key, open, parts, feed_window.Text.fromDocument(document), row.images.resident(), rowTargets(row, document, &targets))) |shown| {
             const index = shown orelse return;
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
@@ -9896,10 +9951,10 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try std.testing.expect(window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     const opened = try std.testing.allocator.dupe(u8, try held.shown());
     defer std.testing.allocator.free(opened);
-    try std.testing.expect(std.mem.indexOf(u8, opened, "    Bash failed. Exit code: 7.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, opened, "    README.md") != null);
-    try std.testing.expect(std.mem.indexOf(u8, opened, "    bad \\x1b[2J") != null);
-    try std.testing.expect(std.mem.indexOf(u8, opened, "    README.md").? < std.mem.indexOf(u8, opened, answer).?);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "  Bash failed. Exit code: 7.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "  README.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "  bad \\x1b[2J") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "  README.md").? < std.mem.indexOf(u8, opened, answer).?);
     try std.testing.expect(held.screen.anchor.following());
     window.trim(window.count, 0);
     self.reading.opening.owed = true;
@@ -10779,6 +10834,39 @@ test "SUI-136 a configuring slash line never overwrites a save that awaits Curre
     try std.testing.expectEqual(info_save.Effect.refreshing, self.panel.saveEffect());
     try std.testing.expect(self.pending.command() == null);
     try say_text.expect("! Busy; try again shortly.", self.notice.pending().?);
+}
+
+test "a configuring slash line ends its save at once unless its command waits" {
+    // When the save ends is slash_route's `configureEnds`; this runs the line both ways through the shell.
+    for ([_]bool{ false, true }) |waits| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        try held.keys("/effort high");
+        // An Upgrade hold refuses the command itself, so none waits.
+        if (!waits) held.upgrade = .{ .run = .checking };
+        try self.runLine();
+        try std.testing.expectEqual(waits, self.pending.command() != null);
+        try std.testing.expectEqual(waits, self.panel.saveEffect() == .configure);
+    }
+}
+
+test "an Upgrade hold refuses expand, and close leaves an opened message for the feed" {
+    // What each action does first is session_action's `plan`; this runs the refusal and the message exit once.
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    held.upgrade = .{ .after = .blocked };
+    try self.perform(.expand);
+    try say_text.expect("! " ++ session_upgrade.recovery_words, self.notice.pending().?);
+    try std.testing.expect(self.asks.queued == .none);
+    held.upgrade = .{};
+    try held.screen.staging.append("an opened message");
+    try held.screen.staging.prepare();
+    held.screen.view = .message;
+    try self.perform(.close);
+    try std.testing.expectEqual(.feed, held.screen.view);
+    try std.testing.expectEqualStrings("", held.screen.staging.text());
 }
 
 test "chat info typed configure completion never parses a slash line and retains definite failure" {

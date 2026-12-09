@@ -90,7 +90,6 @@ shell-decision Installation.extract
 shell-decision Installation.publishWithCleanup
 shell-decision ModelLists.publishGeneration
 shell-decision Overview.appEvent
-shell-decision Overview.appSessionLeft
 shell-decision Overview.deliver
 shell-decision Overview.drawPart
 shell-decision Overview.finishApp
@@ -99,18 +98,14 @@ shell-decision Overview.makeRelaunch
 shell-decision Overview.printFailure
 shell-decision Overview.pumpSearch
 shell-decision Overview.sweepImages
-shell-decision SessionFrontend.appKey
 shell-decision SessionFrontend.applyReader
 shell-decision SessionFrontend.freeze
-shell-decision SessionFrontend.perform
 shell-decision SessionFrontend.serviceSkills
 shell-decision SessionFrontend.settle
 shell-decision SessionFrontend.settleReader
 shell-decision SessionFrontend.showStaged
 shell-decision SessionFrontend.update
 shell-decision SignIn.activateDrawnWithFault
-shell-decision SignIn.event
-shell-decision SignIn.freeze
 shell-decision SignIn.settle
 shell-decision TestObservation.init
 shell-decision UpgradeJob.writeReport
@@ -190,7 +185,6 @@ shell-decision oauth/loopback.wait
 shell-decision output_decode.Grammar.closeItem
 shell-decision output_decode.Grammar.complete
 shell-decision output_decode.classify
-shell-decision output_decode.read
 shell-decision output_format.OutputMetadataWriter.append
 shell-decision platform.StoreLease.observe
 shell-decision platform.missingStoreDestination
@@ -200,7 +194,6 @@ shell-decision provider.Reactor.initWithProxy
 shell-decision provider.Reactor.observe
 shell-decision providers.Headers.initDevice
 shell-decision read_transcript.full
-shell-decision server.Intake.Exchange.read
 shell-decision server.Intake.serviceWorkers
 shell-decision server.serve
 shell-decision server.serveOpened
@@ -252,7 +245,6 @@ shell-decision store/domain/model_admission.AdmitModel.decide
 shell-decision store/domain/model_admission.AdmitRetry.step
 shell-decision store/domain/model_admission.PartsPressure.Read.step
 shell-decision store/domain/model_settlement.SettleFailure.settle
-shell-decision store/domain/model_settlement.Settlement.importItem
 shell-decision store/domain/model_settlement.Settlement.writeCalls
 shell-decision store/domain/model_settlement.Settlement.writeItems
 shell-decision store/domain/model_settlement.collectCalls
@@ -266,7 +258,6 @@ shell-decision store/engine/Sqlite.Corpus.Indexer.content
 shell-decision store/engine/Sqlite.Corpus.checkpoint
 shell-decision store/engine/Sqlite.Corpus.search
 shell-decision store/engine/Sqlite.open
-shell-decision store/engine/mysql_content.readRaw
 shell-decision store/engine/mysql_open.open
 shell-decision store/queue.Queue.drain
 shell-decision store/schema.copyMigrationBackup

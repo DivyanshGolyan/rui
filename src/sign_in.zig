@@ -142,6 +142,18 @@ pub const Shown = struct {
         const action = self.focusedAction(state) orelse return null;
         return if (action == .field) action.field else null;
     }
+
+    /// Whether the callback address is the drawn focused control.
+    pub fn onCallback(self: Shown, state: State) bool {
+        const action = self.focusedAction(state) orelse return false;
+        return action == .callback;
+    }
+
+    /// Where a paste starting now goes: the active field, else the callback address, else nowhere.
+    pub fn pasteTarget(self: Shown, state: State, worker_running: bool) Paste {
+        if (self.activeField(state, worker_running)) |field| return .{ .field = field };
+        return if (self.onCallback(state)) .callback else .ignore;
+    }
 };
 pub const Input = union(enum) {
     activate: struct { attempt: u64, page: std.meta.Tag(Page), action: Action },
@@ -453,25 +465,26 @@ test "Tab moves to the page's next control and Shift-Tab to the one before, wrap
     }
 }
 
-test "keys act on the drawn focused control only while that draw is current, and edit a field only while no worker reads the form" {
-    const Want = struct { action: ?Action, editable: bool, field: ?Field };
+test "keys act on the drawn focused control only while that draw is current, and edit a field or take a paste only while no worker reads the form" {
+    const Want = struct { action: ?Action, editable: bool, field: ?Field, paste: Paste = .ignore };
     const Row = struct { page: Page = .api, focus: Control = .key, drawn: Shown, worker: bool = false, want: Want };
     const key_field: Action = .{ .field = .key };
     const rows = [_]Row{
-        .{ .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .key, .action = key_field } }, .want = .{ .action = key_field, .editable = true, .field = .key } },
+        .{ .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .key, .action = key_field } }, .want = .{ .action = key_field, .editable = true, .field = .key, .paste = .{ .field = .key } } },
         .{ .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .key, .action = key_field } }, .worker = true, .want = .{ .action = key_field, .editable = false, .field = null } },
         .{ .drawn = .{ .attempt = 2, .page = .api, .focused = .{ .control = .key, .action = key_field } }, .want = .{ .action = null, .editable = false, .field = null } },
         .{ .drawn = .{ .attempt = 3, .page = .account, .focused = .{ .control = .key, .action = key_field } }, .want = .{ .action = null, .editable = false, .field = null } },
         .{ .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .model, .action = .{ .field = .model } } }, .want = .{ .action = null, .editable = true, .field = null } },
         .{ .drawn = .{ .attempt = 3, .page = .api, .focused = null }, .want = .{ .action = null, .editable = true, .field = null } },
         .{ .focus = .connect, .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .connect, .action = .connect } }, .want = .{ .action = .connect, .editable = true, .field = null } },
-        .{ .page = .browser, .focus = .callback, .drawn = .{ .attempt = 3, .page = .browser, .focused = .{ .control = .callback, .action = .callback } }, .want = .{ .action = .callback, .editable = false, .field = null } },
+        .{ .page = .browser, .focus = .callback, .drawn = .{ .attempt = 3, .page = .browser, .focused = .{ .control = .callback, .action = .callback } }, .want = .{ .action = .callback, .editable = false, .field = null, .paste = .callback } },
     };
     for (rows) |row| {
         const state: State = .{ .page = row.page, .attempt = 3, .focus = row.focus };
         try std.testing.expectEqualDeep(row.want.action, row.drawn.focusedAction(state));
         try std.testing.expectEqual(row.want.editable, row.drawn.formEditable(state, row.worker));
         try std.testing.expectEqual(row.want.field, row.drawn.activeField(state, row.worker));
+        try std.testing.expectEqualDeep(row.want.paste, row.drawn.pasteTarget(state, row.worker));
     }
 }
 
