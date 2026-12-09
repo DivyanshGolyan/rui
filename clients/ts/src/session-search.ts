@@ -66,7 +66,12 @@ function body(store: string, request: SessionSearchRequest): string {
 	} satisfies Schemas["SessionSearchRequest"]);
 }
 
-const maxPageBytes = 256 * 1024;
+export const maxPageBytes = 256 * 1024;
+export const maxHitsPerPage = 16;
+export const maxWitnessesPerHit = 8;
+export const maxSnippetBytes = 160;
+export const maxSessionLabelBytes = 100;
+export const maxCursorBytes = 512;
 
 function invalid(): never {
 	throw new RuiRequestError("invocation_error", "invalid_response");
@@ -88,7 +93,7 @@ function boundedText(value: unknown, max: number): value is string {
 }
 
 function excerpt(row: Record<string, unknown>) {
-	if (!boundedText(row.snippet, 160) || !Array.isArray(row.highlights) || row.highlights.length !== 1) invalid();
+	if (!boundedText(row.snippet, maxSnippetBytes) || !Array.isArray(row.highlights) || row.highlights.length !== 1) invalid();
 	const range = record(row.highlights[0]);
 	const offset = Number(decimal(range.offset));
 	const length = Number(decimal(range.length));
@@ -109,8 +114,8 @@ function toHit(value: unknown): SessionSearchHit {
 	const hit = record(value);
 	if (typeof hit.session !== "string" || !SESSION_ID.test(hit.session) ||
 		(hit.kind !== "user" && hit.kind !== "assistant" && hit.kind !== "call" && hit.kind !== "label") ||
-		typeof hit.archived !== "boolean" || (hit.session_label !== null && !boundedText(hit.session_label, 100)) ||
-		!Array.isArray(hit.witnesses) || hit.witnesses.length < 1 || hit.witnesses.length > 8) invalid();
+		typeof hit.archived !== "boolean" || (hit.session_label !== null && !boundedText(hit.session_label, maxSessionLabelBytes)) ||
+		!Array.isArray(hit.witnesses) || hit.witnesses.length < 1 || hit.witnesses.length > maxWitnessesPerHit) invalid();
 	const position = decimal(hit.position);
 	if (position === "0") invalid();
 	const witnesses = hit.witnesses.map(toWitness);
@@ -128,8 +133,8 @@ function page(bytes: Buffer): SessionSearchPage {
 	if (!isUtf8(bytes)) invalid();
 	const reply = record(JSON.parse(bytes.toString("utf8")));
 	if (reply.version !== WIRE_VERSION || reply.type !== "session_search" || !Array.isArray(reply.hits) ||
-		reply.hits.length > 16 || typeof reply.catching_up !== "boolean" ||
-		(reply.next !== null && (!boundedText(reply.next, 512) || !reply.next.length))) invalid();
+		reply.hits.length > maxHitsPerPage || typeof reply.catching_up !== "boolean" ||
+		(reply.next !== null && (!boundedText(reply.next, maxCursorBytes) || !reply.next.length))) invalid();
 	switch (reply.status) {
 		case "ready": return { status: "ready", hits: reply.hits.map(toHit), next: reply.next, catchingUp: reply.catching_up };
 		case "building": case "restart": case "unsupported":
