@@ -793,17 +793,14 @@ pub const Execution = struct {
         const state = self.lifecycle.view().pipes.get(stream);
         const pipe = self.pipes.get(stream).?;
         const destination = self.capture(stream);
-        const wanted: usize = switch (state) {
-            .reading => window.len,
-            .tail => |owed| @intCast(@min(owed, window.len)),
-            .closed => unreachable,
-        };
+        const ask = state.ask(window.len);
+        const wanted = ask.wanted;
         var descriptor = [_]std.posix.pollfd{.{
             .fd = pipe.handle,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        if (!(state == .tail and wanted != 0) and try std.posix.poll(&descriptor, 0) == 0) return .empty;
+        if (ask.poll_first and try std.posix.poll(&descriptor, 0) == 0) return .empty;
         const reserved: usize = if (wanted == 0) 0 else @intCast(scratch.budget.allocateUpTo(wanted));
         if (reserved == 0) {
             var probe: [1]u8 = undefined;
@@ -811,9 +808,7 @@ pub const Execution = struct {
                 if (err == error.WouldBlock) return .empty;
                 return .{ .failed = .read };
             };
-            if (count == 0) return .end;
-            if (wanted != 0) return .{ .failed = .exhausted };
-            return .{ .bytes = count };
+            return .probed(count, wanted);
         }
         const count = std.posix.read(pipe.handle, window[0..reserved]) catch |err| {
             scratch.budget.release(reserved);

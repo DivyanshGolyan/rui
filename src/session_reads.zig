@@ -491,31 +491,36 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         if (job.result.low == null) job.result.low = key;
         job.result.high = key;
         var row = try scanItem(job, task, reads, holds_queue, &item, offset, toggled) orelse continue;
-        if (row.pieces > 1) {
-            if (plan.direction == .forward) {
-                // The page ends with the item's first piece: its later pieces load below it as you scroll.
-                job.result.rows[job.result.row_count] = row;
-                job.result.row_count += 1;
-                offset += row.length;
-                if (FeedPolicy.isNew(plan, key)) job.result.new_rows += 1;
-                stopped = key;
-                break;
-            }
-            // A page read upward starts at the item's last piece, so the rows above it wait for its earlier pieces.
+        if (startsAtLast(plan, row)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
-            job.result.row_count = 0;
-            job.result.new_rows = 0;
-            job.result.low = row.key;
-            stopped = key;
         }
-        job.result.rows[job.result.row_count] = row;
-        job.result.row_count += 1;
         offset = row.offset + row.length;
-        if (row.length != 0 and FeedPolicy.isNew(plan, key)) job.result.new_rows += 1;
+        if (placeRow(&job.result, plan, key, row, &stopped)) break;
     }
     job.result.output_length = offset;
     closePage(&job.result, plan, &page, stopped);
+}
+
+/// A page read upward starts a long item at its last piece, so the rows above it wait for its earlier pieces.
+fn startsAtLast(plan: FeedPolicy.Page, row: RenderedRow) bool {
+    return row.pieces > 1 and plan.direction == .backward;
+}
+
+/// Adds `row` (item `key`) to the page; true when the page ends with it. A long item stops the page at it: read down,
+/// the page ends with its first piece; read up, the rows before it drop and its last piece starts the page.
+fn placeRow(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, key: Key, row: RenderedRow, stopped: *?Key) bool {
+    const pieced = row.pieces > 1;
+    if (pieced and plan.direction == .backward) {
+        result.row_count = 0;
+        result.new_rows = 0;
+        result.low = row.key;
+    }
+    result.rows[result.row_count] = row;
+    result.row_count += 1;
+    if (row.length != 0 and FeedPolicy.isNew(plan, key)) result.new_rows += 1;
+    if (pieced) stopped.* = key;
+    return pieced and plan.direction == .forward;
 }
 
 /// Reads the next piece of a long item, above or below the piece at the feed's edge, from the pieces cache.
@@ -632,7 +637,7 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     try capture.finish();
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
-    if (row.length == 0 and !pending) row.message_key = null;
+    row.message_key = shownKey(row.message_key, row.length, pending);
     if (row.length == 0 and !row.provisional) return null;
     if (job.request.tiles) collectItemImages(job, task, reads, item, fold != .closed, &row);
     return row;
@@ -673,6 +678,11 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
             else => false,
         },
     };
+}
+
+/// A row keeps its message's key while it shows text or waits for it; an empty settled row stands for no message.
+fn shownKey(key: ?[36]u8, length: u64, pending: bool) ?[36]u8 {
+    return if (length == 0 and !pending) null else key;
 }
 
 /// Where row `key` goes whole when it passes the row limit: a queued row never does.
@@ -853,6 +863,15 @@ const RowCapture = struct {
         const bytes = raw;
         const fit = bytes[0..@intCast(@min(bytes.len, feed_window.row_capacity - notice_capacity - self.length))];
         if (fit.len != 0) try self.file.writePositionalAll(self.task.io, fit, self.start + self.length);
+        self.track(fit);
+        self.length += fit.len;
+        self.cut = fit.len != bytes.len;
+        if (self.cut) _ = try self.overflow(bytes[fit.len..]);
+    }
+
+    /// Follows the escapes and characters of `fit`, written at the row's end, so `boundary` is the last place a cut
+    /// leaves whole.
+    fn track(self: *@This(), fit: []const u8) void {
         for (fit, 0..) |byte, index| {
             const end = self.length + index + 1;
             switch (self.control) {
@@ -886,12 +905,14 @@ const RowCapture = struct {
             }
             if (self.control == .none and self.scalar_left == 0) self.boundary = end;
         }
-        self.length += fit.len;
-        self.cut = fit.len != bytes.len;
-        if (self.cut) if (self.pieces) |pieced| {
-            try self.beginPieces(pieced);
-            try self.writer.?.feed(bytes[fit.len..]);
-        };
+    }
+
+    /// The row ran out of room: it goes on whole in pieces, starting with `rest`, when it can. False when it cannot.
+    fn overflow(self: *@This(), rest: []const u8) !bool {
+        const pieced = self.pieces orelse return false;
+        try self.beginPieces(pieced);
+        try self.writer.?.feed(rest);
+        return true;
     }
 
     /// Goes on writing the row whole into the pieces file, starting with what the row already holds.
@@ -948,11 +969,10 @@ const RowCapture = struct {
         if (self.writer == null) {
             if (self.cut) return;
             if (try self.retainSummary(value, bytes, feed_window.row_capacity - notice_capacity)) return;
-            const pieced = self.pieces orelse {
+            if (!try self.overflow("")) {
                 if (self.row.collapsed_count == self.row.collapsed_targets.len) self.omitted_summaries += 1 else self.cut = true;
                 return;
-            };
-            try self.beginPieces(pieced);
+            }
         }
         self.writer.?.mark(value);
         try self.writer.?.feed(bytes);
