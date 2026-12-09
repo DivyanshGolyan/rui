@@ -730,7 +730,8 @@ pub const Window = struct {
     fn insetGround(window: vaxis.Window, top: i17, rows: u16, inset: u16) void {
         var row: i32 = @max(top, 0);
         while (row < @min(@as(i32, top) + rows, window.height)) : (row += 1) {
-            const cell = window.readCell(inset, @intCast(row)) orelse continue;
+            // The row's far edge: its first drawn cell may be the tool's spine, not the row's ground.
+            const cell = window.readCell(window.width -| 1, @intCast(row)) orelse continue;
             const ground: vaxis.Style = .{ .bg = cell.style.bg, .reverse = cell.style.reverse };
             for (0..inset) |col| window.writeCell(@intCast(col), @intCast(row), .{ .style = ground });
         }
