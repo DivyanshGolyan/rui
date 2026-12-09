@@ -41,6 +41,7 @@ fn rememberedOf(context: *anyopaque, session: []const u8) ?store.HistoricalResum
     const memo = memos.held(session) orelse return null;
     return .{
         .after_position = memo.history_position,
+        .validated = .{ .from = memo.view.frontier, .before = memo.admission_position },
         .group_cursor = memo.tool_group_cursor,
         .keys = .{ .floor = memo.view.floor, .first_message = memo.view.first_message, .base = memo.view.base, .anchor = memo.key.anchor },
         .tool_set = memo.view.tool_set,
@@ -1350,7 +1351,7 @@ pub const Preparation = struct {
             .tool_group_cursor = self.page.toolGroupCursor(),
             .view = view: {
                 const keys = self.page.resumeKeys();
-                break :view .{ .floor = keys.floor, .first_message = keys.first_message, .base = keys.base, .tool_set = self.page.currentDeclaration().tool_set_id };
+                break :view .{ .floor = keys.floor, .first_message = keys.first_message, .base = keys.base, .tool_set = self.page.currentDeclaration().tool_set_id, .frontier = (try self.page.coverage()).frontier };
             },
             .carry = self.carry,
             .length = self.writer.offset - span.start,

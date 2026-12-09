@@ -1347,6 +1347,7 @@ test "an admission's commit reads the first history round from where its caller 
                 while (try last.nextEntry(end)) |entry| end = entry.position;
                 const right: historical_domain.Resume = .{
                     .after_position = end,
+                    .validated = .{ .from = (try last.coverage()).frontier, .before = last.admissionPosition() },
                     .group_cursor = last.toolGroupCursor(),
                     .keys = last.resumeKeys(),
                     .tool_set = last.currentDeclaration().tool_set_id,
@@ -1396,6 +1397,63 @@ test "an admission's commit reads the first history round from where its caller 
                 try std.testing.expect(std.mem.indexOf(u8, read, "tool ") != null);
                 try std.testing.expectEqual(plain_view.toolGroupCursor(), view.toolGroupCursor());
             }
+        }
+    }.run);
+}
+
+test "a request validates only outputs after those an earlier request of the run validated, and a full read still checks every output" {
+    try store_testing.forEachEngine(struct {
+        const Memory = struct {
+            session: []const u8,
+            validated: historical_domain.Validated,
+
+            fn of(context: *anyopaque, session: []const u8) ?historical_domain.Resume {
+                const memory: *const Memory = @ptrCast(@alignCast(context));
+                if (!std.mem.eql(u8, memory.session, session)) return null;
+                return .{ .after_position = 0, .validated = memory.validated, .group_cursor = 0, .keys = .{}, .tool_set = 0, .tools = .none };
+            }
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "validated-config");
+            const items = [_][]const u8{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"};
+            try submitTestMessage(&storage, &tmp, "validated-0", "validated-0", session.slice(), "first");
+            const damaged = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleItemsForTesting(&storage, &tmp, damaged, &items, "answer");
+            try submitTestMessage(&storage, &tmp, "validated-1", "validated-1", session.slice(), "second");
+            const earlier = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var earlier_view: TestingPage = undefined;
+            earlier_view.open(&storage, earlier);
+            const validated: historical_domain.Validated = .{ .from = (try earlier_view.coverage()).frontier, .before = earlier_view.admissionPosition() };
+            earlier_view.close();
+            try settleItemsForTesting(&storage, &tmp, earlier, &items, "answer");
+            try submitTestMessage(&storage, &tmp, "validated-2", "validated-2", session.slice(), "third");
+            try store_testing.exec(&storage, "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=?1", .{damaged.operation_id});
+
+            var memory: Memory = .{ .session = session.slice(), .validated = validated };
+            var view: TestingPage = undefined;
+            var settings: HistoricalSettings = undefined;
+            const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{
+                .view = view.pageFor(&storage),
+                .settings = &settings,
+                .remembered = .{ .context = &memory, .of = Memory.of },
+            })).?;
+            if (!admitted.request_started) view.open(&storage, admitted.permit.binding);
+            defer view.close();
+            if (admitted.request_started) {
+                try view.settings(&settings);
+                _ = try view.coverage();
+            } else try std.testing.expectError(error.SessionDamaged, view.coverage());
+
+            var full: TestingPage = undefined;
+            full.open(&storage, admitted.permit.binding);
+            defer full.close();
+            try std.testing.expectError(error.SessionDamaged, full.coverage());
         }
     }.run);
 }
