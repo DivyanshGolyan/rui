@@ -167,6 +167,8 @@ const Fold = struct {
     gap: u1 = 0,
     prefix: ?FoldDoc = null,
     first: ?FoldLine = null,
+    /// Cells the entry's later lines start right of the window's edge: a step's open parts sit under its tool's words.
+    inset: u16 = 0,
 };
 
 pub const Window = struct {
@@ -488,7 +490,9 @@ pub const Window = struct {
             if (fold.prefix) |*prefix| rows +|= prefix.lineRows(layout, 0);
             if (fold.first) |*first| return rows +| first.doc.lineRows(layout, 0);
         }
-        const source = self.document.lineRowsWithSuffix(layout, offset, self.endingSuffix(entry, offset, presentation));
+        var inset = layout;
+        if (offset != entry.offset) inset.width -|= fold.inset;
+        const source = self.document.lineRowsWithSuffix(inset, offset, self.endingSuffix(entry, offset, presentation));
         var note: NoteLine = .{};
         return rows +| source +| if (note.init(self, entry, offset, presentation)) note.document.lineRows(layout, 0) else 0;
     }
@@ -703,7 +707,20 @@ pub const Window = struct {
             if (fold.prefix) |prefix| height += try self.printHeld(FoldDoc, prefix, null, window, top, colour, plain, colours, arena);
             if (fold.first) |first| return height +| try self.printHeld(FoldDoc, first.doc, first.copied, window, top + height, colour, plain, colours, arena);
         }
-        return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena);
+        if (offset == entry.offset or fold.inset == 0) return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena);
+        const rows = try self.printOwn(window.child(.{ .x_off = fold.inset }), entry, offset, top, colour, plain, colours, presentation, arena);
+        insetGround(window, top, rows, fold.inset);
+        return rows;
+    }
+
+    /// Carries each row's ground under the cells a line was inset by, so a band or well still spans the view.
+    fn insetGround(window: vaxis.Window, top: i17, rows: u16, inset: u16) void {
+        var row: i32 = @max(top, 0);
+        while (row < @min(@as(i32, top) + rows, window.height)) : (row += 1) {
+            const cell = window.readCell(inset, @intCast(row)) orelse continue;
+            const ground: vaxis.Style = .{ .bg = cell.style.bg, .reverse = cell.style.reverse };
+            for (0..inset) |col| window.writeCell(@intCast(col), @intCast(row), .{ .style = ground });
+        }
     }
 
     /// Prints a substitute line held in `arena` for as long as the drawn cells, then points its copied cells at the document.
@@ -791,12 +808,13 @@ pub const Window = struct {
         return switch (role) {
             .plain => .{ .shown_end = end, .gap = gap },
             .hidden => .{ .shown_end = entry.offset },
-            .member => .{ .shown_end = end, .gap = gap, .first = self.stepDoc(index, layout, presentation) },
+            .member => .{ .shown_end = end, .gap = gap, .first = self.stepDoc(index, layout, presentation), .inset = marker_cells },
             .first => |head| if (head.open) .{
                 .shown_end = end,
                 .gap = gap,
                 .prefix = self.headerDoc(layout, presentation, head.group, true),
                 .first = self.stepDoc(index, layout, presentation),
+                .inset = marker_cells,
             } else .{
                 .shown_end = @min(self.document.lineEnd(entry.offset) + 1, end),
                 .gap = gap,
@@ -2291,6 +2309,12 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
             try testing.expectEqual(colour and step_open, std.meta.eql(drawn, colours.selection));
         }
         try testing.expectEqual(step_open, plain.toolOpenAt(.{ .offset = 0 }, layout, .{}));
+        // An open step's output sits under the step's words, its ground carried to the view's edge.
+        if (step_open and width >= 20) {
+            try testing.expectEqualStrings("        edited", line.row(step + 1, &storage));
+            const ground = screen.readCell(marker_cells, step + 1).?.style.bg;
+            for (0..marker_cells) |col| try testing.expectEqual(ground, screen.readCell(@intCast(col), step + 1).?.style.bg);
+        }
     };
 }
 
