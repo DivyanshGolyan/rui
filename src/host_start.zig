@@ -505,8 +505,8 @@ pub const ConnectionPatch = struct {
 };
 
 pub const ConnectionChange = union(enum) {
-    /// An added endpoint may be any Responses server; only the plain shape is safe to assume.
-    add: struct { label: []const u8, base_url: []const u8, credential: CredentialEdit, dialect: protocol.Codec = .@"open-responses/1" },
+    /// The form chooses `dialect`; the Host refuses one that is not a Responses dialect.
+    add: struct { label: []const u8, base_url: []const u8, credential: CredentialEdit, dialect: protocol.Codec },
     edit: struct { expected: SavedRevision, patch: ConnectionPatch },
     remove: SavedRevision,
 };
@@ -2294,7 +2294,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     var failure: start_report.Failure = undefined;
     const alpha = served_connection.Name.parse("alpha").?;
     const beta = served_connection.Name.parse("beta").?;
-    const add: ConnectionChange = .{ .add = .{ .label = "Beta", .base_url = "http://localhost:42069/v1", .credential = .keyless } };
+    const add: ConnectionChange = .{ .add = .{ .label = "Beta", .base_url = "http://localhost:42069/v1", .credential = .keyless, .dialect = .@"open-responses/1" } };
     const raw_alpha =
         \\[{
         \\ "name":"alpha", "label":"Alpha", "base_url":"https://example.test/v1",
@@ -2431,6 +2431,7 @@ test "saved connection detail is safe to read offline and carries the entry revi
         .label = "Command endpoint",
         .base_url = "https://example.test/v1",
         .credential = .{ .command = "exit 1" },
+        .dialect = .@"open-responses/1",
     } }, &failure);
     var before = (try inspectSavedConnection(init, dir, name, gpa, &failure)).?;
     defer before.deinit(gpa);
@@ -2560,7 +2561,7 @@ test "named settings publication serializes simultaneous CLI and entry edits" {
     const dir = try testHostDir(&tmp, &path);
     var failure: start_report.Failure = undefined;
     const name = served_connection.Name.parse("alpha").?;
-    const add: ConnectionChange = .{ .add = .{ .label = "Alpha", .base_url = "http://localhost/v1", .credential = .keyless } };
+    const add: ConnectionChange = .{ .add = .{ .label = "Alpha", .base_url = "http://localhost/v1", .credential = .keyless, .dialect = .@"open-responses/1" } };
     const first = try editSavedConnection(init, dir, name, add, &failure);
     const revision = first.committed.expected.entry;
     var start: std.Io.Event = .unset;
@@ -2613,7 +2614,7 @@ test "named settings keeps private key generations across uncertain publication 
     var failure: start_report.Failure = undefined;
     const name = served_connection.Name.parse("private").?;
     const key = "test-pasted-key-unique";
-    const add: @FieldType(ConnectionIntent.Named, "action") = .{ .change = .{ .add = .{ .label = "Private", .base_url = "https://example.test/v1", .credential = .{ .pasted_key = key } } } };
+    const add: @FieldType(ConnectionIntent.Named, "action") = .{ .change = .{ .add = .{ .label = "Private", .base_url = "https://example.test/v1", .credential = .{ .pasted_key = key }, .dialect = .@"open-responses/1" } } };
     try std.testing.expectError(error.InjectedCredentialWriteFailure, publishNamedConnection(init, dir, name, add, &failure, .{ .document = .write }));
     const cleanup_failure = try publishNamedConnection(init, dir, name, add, &failure, .{ .document = .write, .cleanup = error.AccessDenied });
     try std.testing.expectEqual(error.InjectedCredentialWriteFailure, cleanup_failure.failed.cause);

@@ -536,7 +536,7 @@ test "Connection editor adds each Host credential mode from a visible form" {
     };
     for (cases) |case| {
         const url = if (case.credential == .keyless) "http://localhost:8700/v1" else "https://gateway.example/v1";
-        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = case.credential } } };
+        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = case.credential, .dialect = .@"open-responses/1" } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         _ = try drive.frame(46, 30);
@@ -777,7 +777,7 @@ test "Connection editor saves a new connection under a free name made from its N
         .{ .label = "OpenAI", .taken = &.{"openai"}, .want = "openai-2" },
         .{ .label = "42", .want = null },
     }) |case| {
-        var fixture: TestBackend = .{ .want_name = case.want orelse "", .taken = case.taken, .want = .{ .add = .{ .label = case.label, .base_url = "http://localhost:8700/v1", .credential = .keyless } } };
+        var fixture: TestBackend = .{ .want_name = case.want orelse "", .taken = case.taken, .want = .{ .add = .{ .label = case.label, .base_url = "http://localhost:8700/v1", .credential = .keyless, .dialect = .@"open-responses/1" } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         const first = try drive.frame(46, 30);
