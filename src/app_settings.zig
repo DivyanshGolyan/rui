@@ -100,6 +100,8 @@ fetched: connections_cache.Fetched = .{},
 drawn: connections_cache.Drawn = .{},
 connection_notice: ?[]const u8 = null,
 connection_editor: ?*ConnectionEditor = null,
+/// The connection open in its own dialog when it has no form to edit: a sign-in, or one the Host serves unsaved.
+connection_info: ?ConnectionInfo = null,
 /// The open form's last Test answer; the form shows it until its next Test starts.
 check_words: [max_check_words]u8 = undefined,
 /// What the dialog asked of the Host and has not heard back.
@@ -133,14 +135,16 @@ fn startupModelOpen(self: *const Self) bool {
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor) |editor| return .{ .title = editor.title(), .leave = "esc" };
+    if (self.connection_info) |*info| return .{ .title = info.name.slice(), .leave = "esc" };
     return if (self.shown.connectionsOpen() and self.drawn.live != 0) .{ .title = edges.title, .leave = "tab · esc" } else edges;
 }
 
 /// What the Settings dialog shows; the dialog keeps its box while this stays the same.
-pub const Page = enum { rows, choosing, keys, connections, editor };
+pub const Page = enum { rows, choosing, keys, connections, editor, connection };
 
 pub fn shownPage(self: *const Self) Page {
     if (self.connection_editor != null) return .editor;
+    if (self.connection_info != null) return .connection;
     if (self.shown.connectionsOpen()) return .connections;
     if (self.shown.referenceOpen()) return .keys;
     return if (self.hasChoice()) .choosing else .rows;
@@ -148,7 +152,7 @@ pub fn shownPage(self: *const Self) Page {
 
 /// Whether a reference shows over the rows with no connection editor over it.
 pub fn referenceShown(self: *const Self) bool {
-    return self.shown.referenceOpen() and self.connection_editor == null;
+    return self.shown.referenceOpen() and self.connection_editor == null and self.connection_info == null;
 }
 
 /// Whether the person has a connection open in the editor.
@@ -168,11 +172,12 @@ fn cancelEdit(self: *Self) void {
     self.panel.closeChoice();
     self.model_choice.cancel();
     self.closeConnectionEditor();
+    self.connection_info = null;
     self.requests.detail = null;
 }
 
 pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
-    if (self.connection_editor != null) return true;
+    if (self.connection_editor != null or self.connection_info != null) return true;
     if (@import("keypress.zig").named(key)) |name| {
         if (self.shown.referenceOpen() and (name == .page_up or name == .page_down)) return true;
         if (@import("tui_keys.zig").focus.get(name) != null) return true;
@@ -182,27 +187,19 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
 
 const Button = connections_cache.Button;
 
-/// `buttons` as the list draws them, each idle unless `live` has its bit; Remove sits apart at the row's end.
+/// `buttons` as the list draws them, each idle unless `live` has its bit.
 fn controlsOf(comptime buttons: []const Button, live: u8, out: *[buttons.len]Panel.KeyList.Control) []const Panel.KeyList.Control {
-    for (buttons, out) |button, *control| control.* = .{ .label = button.label(), .id = @backingInt(button), .idle = button.bit() & live == 0, .apart = button == .remove };
+    for (buttons, out) |button, *control| control.* = .{ .label = button.label(), .id = @backingInt(button), .idle = button.bit() & live == 0 };
     return out;
 }
 
-/// Which buttons act now, one bit per `Button`: Add and the selected connection's Edit and Remove need the settings
-/// editor and no edit in flight, Edit and Remove a saved connection that is not a sign-in, Check and the moves a
-/// connection the Host serves, and Restart a Host that is not already restarting.
-fn liveButtons(self: *const Self, list: []const connection_projection.Row, served: usize) u8 {
+/// Which buttons act now, one bit per `Button`: Add needs the settings editor and no edit in flight, Restart a Host that
+/// is not already restarting.
+fn liveButtons(self: *const Self) u8 {
     const backend = self.backend orelse return 0;
-    const at = self.shown.pickedEntry();
-    const editing = backend.edit_connections != null and self.requests.detail == null and !self.requests.connection_edit;
     var live: u8 = 0;
-    if (editing) live |= Button.add.bit();
+    if (backend.edit_connections != null and self.requests.detail == null and !self.requests.connection_edit) live |= Button.add.bit();
     if (backend.restart_host != null and self.restartView() != .running) live |= Button.restart.bit();
-    if (at >= list.len) return live;
-    if (editing) if (list[at].saved) |saved| if (saved.credential != .sign_in) {
-        live |= Button.edit.bit() | Button.remove.bit();
-    };
-    if (at < served and backend.check_connection != null) live |= Button.check.bit();
     return live;
 }
 
@@ -211,11 +208,30 @@ fn pressButton(self: *Self, button: Button) void {
     if (button.bit() & self.drawn.live == 0) return;
     switch (button) {
         .add => self.editorAction(.add),
-        .edit => self.editorAction(.edit),
-        .remove => self.editorAction(.remove),
-        .check => self.askCheck(),
         .restart => self.askRestart(),
     }
+}
+
+/// A connection the person opens shows in its own dialog: the edit form for a saved connection that is not a sign-in,
+/// otherwise what the Host knows of it, with Check.
+fn openConnection(self: *Self, entry: usize) void {
+    if (self.requests.connection_edit or self.requests.detail != null) return;
+    if (entry < self.drawn.saved.len) if (self.drawn.saved[entry]) |saved| if (saved.credential != .sign_in) {
+        if (self.backend) |backend| if (backend.edit_connections != null) return self.editorAction(.edit);
+    };
+    // The list's rows are the Host's served connections, then the ones only the saved file lists.
+    const facts = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
+    const name = if (entry < facts.len)
+        connection.Name.parse(facts[entry].name.slice()) orelse return
+    else if (entry < self.drawn.saved.len) if (self.drawn.saved[entry]) |saved| saved.name else return else return;
+    self.connection_info = .{ .name = name, .entry = entry };
+    // The kind and account rows only read; the keyboard starts on Check.
+    self.connection_info.?.panel.place(2);
+}
+
+fn openClicked(raw: *anyopaque, entry: usize) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.openConnection(entry);
 }
 
 pub fn takesPaste(self: *const Self) bool {
@@ -463,17 +479,6 @@ fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[
         note.* = .{ .check = if (name) |parsed| if (backend.check_of) |check_of| check_of(backend.context, parsed) else .idle else .idle };
     }
     return into[0..count];
-}
-
-/// The selected block is the connection `c` checks; nothing happens when the Host has not listed one.
-fn askCheck(self: *Self) void {
-    const backend = self.backend orelse return;
-    const check = backend.check_connection orelse return;
-    const snapshot = self.fetched.facts orelse return;
-    const facts = snapshot.facts.slice();
-    if (self.shown.pickedEntry() >= facts.len) return;
-    const name = connection.Name.parse(facts[self.shown.pickedEntry()].name.slice()) orelse return;
-    check(backend.context, name);
 }
 
 /// `r`, or a saved connection change, restarts the Host so it reads what was saved; the Host's line shows the outcome.
@@ -744,7 +749,7 @@ fn cancelConnection(raw: *anyopaque) void {
     self.requests.close_editor = true;
 }
 
-const EditorAction = enum { add, edit, remove };
+const EditorAction = enum { add, edit };
 
 fn editorAction(self: *Self, action: EditorAction) void {
     const backend = self.backend orelse return;
@@ -755,7 +760,6 @@ fn editorAction(self: *Self, action: EditorAction) void {
     const saved = self.drawn.saved[self.shown.pickedEntry()] orelse return;
     if (saved.credential == .sign_in) return;
     const target: @import("connection_form.zig").Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
-    if (action == .remove) return self.openConnectionEditor(.{ .remove = target });
     self.requests.detail_ticket +%= 1;
     const request: DetailRequest = .{ .ticket = self.requests.detail_ticket, .target = target };
     edit.detail(backend.context, request) catch {
@@ -764,6 +768,55 @@ fn editorAction(self: *Self, action: EditorAction) void {
     };
     self.requests.detail = request.ticket;
     self.connection_notice = null;
+}
+
+/// A connection with no form to edit, open in its own dialog: its kind and account, the last check, and Check.
+const ConnectionInfo = struct {
+    name: connection.Name,
+    entry: usize,
+    panel: Panel = .{},
+    fields: [2]Panel.Field = undefined,
+
+    const actions = [_][]const u8{ "Check", "Close" };
+};
+
+fn infoActivate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const info = &(self.connection_info orelse return);
+    switch (index -| info.fields.len) {
+        0 => if (self.backend) |backend| if (backend.check_connection) |check| check(backend.context, info.name),
+        else => self.connection_info = null,
+    }
+}
+
+fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.Allocator.Error!vxfw.Surface {
+    const caps = if (self.backend) |backend| backend.caps(backend.context) else Caps{};
+    const facts = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
+    const fact = for (facts) |*item| {
+        if (std.mem.eql(u8, item.name.slice(), info.name.slice())) break item;
+    } else null;
+    const check: ConnectionCheck = if (self.backend) |backend| if (backend.check_of) |check_of| check_of(backend.context, info.name) else .idle else .idle;
+    info.fields = .{
+        .{ .label = "Kind", .value = if (fact) |found| found.label.slice() else "Unavailable", .selectable = false },
+        .{ .label = "Account", .value = if (fact) |found| if (found.account) |*account| account.slice() else "" else "", .visible = fact != null and fact.?.account != null, .selectable = false },
+    };
+    const can_check = fact != null and self.backend != null and self.backend.?.check_connection != null and check != .checking;
+    info.panel.present(.{
+        .show_title = false,
+        .top_rule = false,
+        .action_gap = 1,
+        .status = connections_panel.checkText(check, caps.unicode) orelse "",
+        .unicode = caps.unicode,
+        .style = keys_panel.panel(caps).style,
+        .fields = &info.fields,
+        .actions = &ConnectionInfo.actions,
+        .idle_actions = if (can_check) 0 else 1,
+        .userdata = self,
+        .on_activate = infoActivate,
+    });
+    var surface = try info.panel.widget().draw(ctx);
+    surface.widget = self.widget();
+    return surface;
 }
 
 fn clickButton(raw: *anyopaque, id: usize) void {
@@ -809,6 +862,18 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         if (self.requests.close_editor) self.closeConnectionEditor();
         return;
     }
+    if (self.connection_info) |*info| {
+        if (input == .key_press) if (@import("keypress.zig").named(input.key_press)) |name| {
+            if (name == .escape) {
+                self.connection_info = null;
+                return ctx.consumeAndRedraw();
+            }
+            if (@import("tui_keys.zig").focus.get(name)) |direction| return info.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
+        };
+        try info.panel.widget().handleEvent(ctx, input);
+        if (input == .key_press) ctx.consumeEvent();
+        return;
+    }
     if (self.shown.referenceOpen()) {
         if (self.shown.connectionsOpen() and input == .key_press) {
             const key = input.key_press;
@@ -816,10 +881,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 self.shown.update(.{ .tabbed = .{ .reverse = direction == .previous, .count = std.enums.values(Button).len, .live = self.drawn.live } });
                 return ctx.consumeAndRedraw();
             };
-            if (@import("keypress.zig").isEnter(key)) if (self.shown.button) |at| {
-                self.pressButton(@fromBackingInt(@intCast(at)));
+            if (@import("keypress.zig").isEnter(key)) {
+                if (self.shown.button) |at| self.pressButton(@fromBackingInt(@intCast(at))) else self.openConnection(self.shown.pickedEntry());
                 return ctx.consumeAndRedraw();
-            };
+            }
         }
         return self.reference_list.widget().handleEvent(ctx, input);
     }
@@ -839,6 +904,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         surface.widget = self.widget();
         return surface;
     }
+    if (self.connection_info) |*info| return self.drawInfo(ctx, info);
     if (self.shown.referenceOpen()) return self.drawReference(ctx);
     self.bind();
     const size = ctx.max.size();
@@ -855,7 +921,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 
 /// The entry the settings core says the person is on; a move goes back to it.
 fn pickable(self: *Self) Panel.KeyList.Picked {
-    return .{ .selected = self.shown.pickedEntry(), .on_pick = .{ .userdata = self, .picked = picked } };
+    return .{ .selected = self.shown.pickedEntry(), .on_pick = .{ .userdata = self, .picked = picked }, .on_open = if (self.shown.connectionsOpen()) .{ .userdata = self, .picked = openClicked } else null };
 }
 
 fn picked(raw: *anyopaque, entry: usize) void {
@@ -880,11 +946,10 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     for (list, 0..) |row, index| if (row.saved) |item| {
         self.drawn.saved[index] = item.*;
     };
-    const entry = self.shown.pickedEntry();
-    const live = self.liveButtons(list, loaded.len);
+    const live = self.liveButtons();
     self.drawn.live = live;
     const fields = if (list.len != 0 or self.fetched.facts != null or self.fetched.saved != null)
-        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), if (self.fetched.facts) |snapshot| snapshot.now else self.clock(), caps.unicode, if (entry < list.len) entry else null)
+        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), if (self.fetched.facts) |snapshot| snapshot.now else self.clock(), caps.unicode)
     else
         self.connection_rows.placeholder(&unavailable_rows);
     self.drawn.restart = self.restartView();
@@ -900,24 +965,18 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         .host = self.hostLine(),
         .notice = shown_notice,
     }, caps.unicode);
-    var per_connection: [Button.per_connection.len]Panel.KeyList.Control = undefined;
     var add: [1]Panel.KeyList.Control = undefined;
     var restart: [1]Panel.KeyList.Control = undefined;
-    var rows: [3]Panel.KeyList.ButtonRow = undefined;
+    var rows: [2]Panel.KeyList.ButtonRow = undefined;
     var count: usize = 0;
-    // A connection's buttons sit one step in, under its own lines; Add starts at the names' edge, and Restart Host one
-    // step in under the Host heading.
-    if (self.connection_rows.button_row) |row| {
-        rows[count] = .{ .row = row, .col = 3, .controls = controlsOf(&Button.per_connection, live, &per_connection) };
-        count += 1;
-    }
+    // Both buttons start at the names' edge, the one edge every line of the list keeps.
     if (self.connection_rows.add_row) |row| {
         rows[count] = .{ .row = row, .col = 1, .controls = controlsOf(&.{.add}, live, &add) };
         count += 1;
     }
     if (self.connection_rows.restart_row) |row| {
         // Restart Host keeps what it reports, the Host line under it, in view with it.
-        rows[count] = .{ .row = row, .col = 3, .controls = controlsOf(&.{.restart}, live, &restart), .through = row + 1 };
+        rows[count] = .{ .row = row, .col = 1, .controls = controlsOf(&.{.restart}, live, &restart), .through = row + 1 };
         count += 1;
     }
     self.reference_list.present(.{
@@ -1887,7 +1946,32 @@ test "SUI-193 an open Connections reference asks its owner for a newer reading o
     try std.testing.expect(page.fetched.facts == null);
 }
 
-test "SUI-251 Check checks the selected connection of the open Connections reference, shows what it found under that connection alone, and acts nowhere else" {
+test "a connection only the saved file lists opens its own dialog too, with Check idle when the Host cannot check it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    for ([_]@FieldType(host_settings.SavedConnection, "credential"){ .sign_in, .keyless }) |credential| {
+        var fixture: Fixture = .{};
+        var page: Self = .{ .backend = fixture.backend() };
+        defer page.closeReference();
+        page.select(.connections);
+        try press(&page, &ctx, vaxis.Key.enter);
+        var snapshot: host_settings.SavedConnections = .{ .len = 1 };
+        snapshot.entries[0] = .{ .name = connection.Name.parse("later").?, .label = try .from("Later"), .revision = @splat(1), .credential = credential };
+        page.updateConnections(.{ .saved = snapshot });
+        _ = try pageText(&page, a, 46, 30);
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(Page.connection, page.shownPage());
+        try std.testing.expectEqualStrings("later", page.edgeLabels().title);
+        _ = try pageText(&page, a, 46, 30);
+        try std.testing.expect(page.connection_info.?.panel.props.idle_actions & 1 != 0);
+        try press(&page, &ctx, vaxis.Key.escape);
+        try std.testing.expectEqual(Page.connections, page.shownPage());
+    }
+}
+
+test "SUI-251 Enter opens the selected connection in its own dialog, whose Check checks that connection alone and shows what it found, and Esc goes back to the list" {
     const now: u64 = 1_800_000_000;
     var snapshot: ConnectionsSnapshot = .{ .facts = .{}, .now = now };
     snapshot.facts.items[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("API key").?, .route = .key_file };
@@ -1900,45 +1984,38 @@ test "SUI-251 Check checks the selected connection of the open Connections refer
     try page.refresh();
     page.bind();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    // On the Settings page itself, Tab and Enter never reach a Connections button.
-    try press(&page, &ctx, vaxis.Key.tab);
-    try std.testing.expectEqual(@as(?usize, null), page.shown.button);
-    try std.testing.expectEqual(@as(usize, 0), fixture.checked_count);
     page.select(.connections);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.shown.referenceOpen());
-    // A draw places the blocks the selection moves over and the buttons Tab walks.
-    const before = try pageText(&page, arena.allocator(), 40, 20);
-    try std.testing.expectEqualStrings("tab · esc", page.edgeLabels().leave);
-    // No letter is a Connections key any more: c types nothing here and checks nothing.
+    const list = try pageText(&page, arena.allocator(), 40, 20);
+    // The list carries no per-connection buttons and no letter keys.
+    try std.testing.expect(std.mem.indexOf(u8, list, "Check") == null);
     try std.testing.expect(!page.takesKey(.{ .codepoint = 'c' }));
-    try std.testing.expect(std.mem.indexOf(u8, before, "Check") != null);
-    // The router asks takesKey first; Tab and Enter must be the page's.
-    try std.testing.expect(page.takesKey(.{ .codepoint = vaxis.Key.tab }) and page.takesKey(.{ .codepoint = vaxis.Key.enter }));
-    try tabTo(&page, &ctx, .check);
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.connection, page.shownPage());
+    try std.testing.expectEqualStrings("work", page.edgeLabels().title);
+    const opened = try pageText(&page, arena.allocator(), 40, 20);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "API key") != null and std.mem.indexOf(u8, opened, "Check") != null);
+    // The keyboard starts on Check.
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.checked_count);
     try std.testing.expect(fixture.checked[0].?.eql(connection.Name.parse("work").?));
-    // The keyboard stays on Check while Down moves the selection, so Enter checks the next connection.
+    fixture.check_shown = .{ .done = .{ .failed = .unauthorized } };
+    try std.testing.expect(std.mem.indexOf(u8, try pageText(&page, arena.allocator(), 40, 20), "key or sign-in rejected") != null);
+    try press(&page, &ctx, vaxis.Key.escape);
+    try std.testing.expectEqual(Page.connections, page.shownPage());
     try press(&page, &ctx, vaxis.Key.down);
     _ = try pageText(&page, arena.allocator(), 40, 20);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expect(fixture.checked[1].?.eql(connection.Name.parse("home").?));
-    fixture.check_shown = .{ .done = .{ .failed = .unauthorized } };
-    try std.testing.expect(std.mem.indexOf(u8, try pageText(&page, arena.allocator(), 40, 20), "key or sign-in rejected") != null);
-    // A tick redraws when a check moves, and not when nothing did.
-    ctx.redraw = false;
-    try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(!ctx.redraw);
-    fixture.check_shown = .checking;
-    try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(ctx.redraw);
-    // Without a listed connection there is nothing to check.
-    fixture.snapshot = null;
-    try page.widget().handleEvent(&ctx, .tick);
+    try std.testing.expectEqualStrings("home", page.edgeLabels().title);
+    _ = try pageText(&page, arena.allocator(), 40, 20);
     try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(fixture.checked[1].?.eql(connection.Name.parse("home").?));
+    // Close goes back to the list too.
+    try press(&page, &ctx, vaxis.Key.tab);
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.connections, page.shownPage());
     try std.testing.expectEqual(@as(usize, 2), fixture.checked_count);
-    try std.testing.expectEqualStrings("esc", edges.leave);
 }
 
 test "SUI-255 Restart Host restarts the Host from the open Connections reference, shows the Host's line under every connection, and redraws when it changes" {
@@ -1964,8 +2041,8 @@ test "SUI-255 Restart Host restarts the Host from the open Connections reference
     const Shown = struct { view: RestartView, words: []const u8, line: []const u8 };
     const shown = [_]Shown{
         .{ .view = .running, .words = "", .line = "restarting the Host…" },
-        .{ .view = .{ .done = .restarted }, .words = "restarted", .line = "  restarted" },
-        .{ .view = .{ .done = .failed }, .words = "stop failed", .line = "  stop failed" },
+        .{ .view = .{ .done = .restarted }, .words = "restarted", .line = "\n restarted" },
+        .{ .view = .{ .done = .failed }, .words = "stop failed", .line = "\n stop failed" },
     };
     // The Host line shows whether or not the Host's facts could be read, so a restart that left no readable Host still says why.
     for ([_]bool{ true, false }) |readable| for (shown) |case| {
@@ -2007,7 +2084,7 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
         if (read != null) {
             try std.testing.expect(std.mem.indexOf(u8, text, "work") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "resets in 1 d 0 h") != null);
-            try std.testing.expect(std.mem.indexOf(u8, text, "no usage for browser sign-ins") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "no usage") == null);
         } else try std.testing.expect(std.mem.indexOf(u8, text, "the Host cannot be read") != null);
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.shown.referenceOpen());
@@ -2033,7 +2110,7 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     snapshot.entries[0] = saved;
     page.updateConnections(.{ .saved = snapshot });
     _ = try page.widget().draw(frame);
-    try tabTo(&page, &events, .edit);
+    // Enter on a saved connection opens its edit form, once the saved detail is read.
     try press(&page, &events, vaxis.Key.enter);
     const request = fixture.requested_detail.?;
     try std.testing.expectEqualDeep(saved.revision, request.target.revision);
@@ -2050,14 +2127,29 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     } } } });
     try std.testing.expectEqual(null, page.connection_editor);
 
+    // Remove sits in the edit form, apart at the end of its actions; it asks first, then removes the revision the form
+    // opened on even after the list refreshed.
     page.select(.connections);
     try press(&page, &events, vaxis.Key.enter);
     _ = try page.widget().draw(frame);
-    try tabTo(&page, &events, .remove);
     try press(&page, &events, vaxis.Key.enter);
-    try std.testing.expectEqual(null, fixture.removed);
+    const second = fixture.requested_detail.?;
+    page.updateConnections(.{ .detail = .{ .request = second, .result = .{ .found = .{
+        .name = saved.name,
+        .label = saved.label.slice(),
+        .base_url = "http://localhost:8700/v1",
+        .responses_path = try .from(connection.Family.responses.defaultPath()),
+        .dialect = .@"open-responses/1",
+        .revision = saved.revision,
+        .credential = .keyless,
+    } } } });
+    const editor = page.connection_editor.?;
     snapshot.entries[0].revision = @splat(43);
     page.updateConnections(.{ .saved = snapshot });
+    try std.testing.expect(std.mem.indexOf(u8, try pageText(&page, a, 46, 30), "Remove") != null);
+    editor.panel.place(editor.fields.len + editor.panel.props.actions.len - 1);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(null, fixture.removed);
     _ = try page.widget().draw(frame);
     try press(&page, &events, vaxis.Key.tab);
     _ = try page.widget().draw(frame);
@@ -2115,7 +2207,7 @@ test "a saved connection change restarts the Host so it is usable right away; an
     }
 }
 
-test "a click on a Connections button presses it once through the page's surfaces, and an idle or missing one never" {
+test "a click on Restart Host presses it once through the page's surfaces, and a click on a connection opens it" {
     const now: u64 = 1_800_000_000;
     var snapshot: ConnectionsSnapshot = .{ .facts = .{}, .now = now };
     snapshot.facts.items[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("API key").?, .route = .key_file };
@@ -2133,12 +2225,11 @@ test "a click on a Connections button presses it once through the page's surface
         page.bind();
         page.select(.connections);
         try press(&page, &ctx, vaxis.Key.enter);
-        const Case = struct { label: []const u8, restarts: usize = 0, checks: usize = 0 };
-        // Edit is idle: the work connection is served but not saved, and this page has no settings editor.
+        const Case = struct { label: []const u8, restarts: usize = 0, opens: bool = false };
+        // The work connection is served but not saved, so it opens in its own dialog, not the edit form.
         for ([_]Case{
             .{ .label = "Restart Host", .restarts = @intFromBool(restartable) },
-            .{ .label = "Check", .checks = 1 },
-            .{ .label = "Edit" },
+            .{ .label = "work", .opens = true },
         }) |case| {
             fixture.restarts = 0;
             fixture.checked_count = 0;
@@ -2162,7 +2253,8 @@ test "a click on a Connections button presses it once through the page's surface
                 try child.surface.widget.handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(local_row), .col = @intCast(local_col) } });
             }
             try std.testing.expectEqual(case.restarts, fixture.restarts);
-            try std.testing.expectEqual(case.checks, fixture.checked_count);
+            try std.testing.expectEqual(case.opens, page.shownPage() == .connection);
+            try std.testing.expectEqual(@as(usize, 0), fixture.checked_count);
         }
     }
 }

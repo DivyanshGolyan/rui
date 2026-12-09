@@ -21,17 +21,12 @@ pub const Fetched = struct {
     changed: bool = false,
 };
 
-/// A button on the Connections reference. The selected connection's own buttons sit on a row under it, Remove apart at
-/// the row's end; Add connection ends the list; Restart Host sits in the Host's group below. Its place in this enum is its
-/// place in Tab order, which is the order the page shows them.
+/// A button on the Connections reference: Add connection ends the list and Restart Host sits in the Host's group below.
+/// A connection's own actions are in its dialog. Its place in this enum is its place in Tab order, which is the order the
+/// page shows them.
 pub const Button = enum {
-    edit,
-    check,
-    remove,
     add,
     restart,
-
-    pub const per_connection = [_]Button{ .edit, .check, .remove };
 
     pub fn bit(self: Button) u8 {
         return @as(u8, 1) << @backingInt(self);
@@ -41,9 +36,6 @@ pub const Button = enum {
         return switch (self) {
             .add => "Add connection",
             .restart => "Restart Host",
-            .edit => "Edit",
-            .remove => "Remove",
-            .check => "Check",
         };
     }
 };
