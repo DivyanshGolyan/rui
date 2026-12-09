@@ -1276,9 +1276,6 @@ pub const app_tools = struct {
         try std.testing.expectEqual(Refusal.app_tools_too_large, parse(small.allocator(), "[" ++ ok ++ "]").refused);
     }
 
-    // An app claims calls by these digests, computed on its side from its own declaration
-    // (clients/ts/src/app-tools.ts recordDigest). The TS test pins the same two hex values, so a change
-    // to the record identity or the declaration's stored form fails on both sides.
     test "an app tool declaration's record digests are the ones an app computes" {
         var fixture_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer fixture_arena.deinit();
