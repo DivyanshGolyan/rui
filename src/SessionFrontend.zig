@@ -51,6 +51,7 @@ const reader_policy = @import("session_reading.zig");
 const read_diagnostic = @import("read_diagnostic.zig");
 const chat_core = @import("chat_core.zig");
 const feed_reads = @import("feed_reads.zig");
+const tool_fold = @import("tool_fold.zig");
 const feed_window = @import("feed_window.zig");
 const draft_image_store = @import("draft_image_store.zig");
 const FeedPolicy = feed_reads.Policy(feed_window.Key);
@@ -254,7 +255,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
-        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openRows() },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openRows(), .parts = self.screen.feed.openParts() },
     };
 
     const job = &self.job;
@@ -3618,13 +3619,27 @@ fn toggleRow(self: *Self, key: feed_window.Key, opening: []const u8) void {
         self.notice.update(.{ .post = Say.attention("64 rows are open; close one to open another.") });
         return;
     };
-    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
+    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open, .parts = self.screen.feed.partsOf(key) } }, .asked = self.pageAsked() } });
     if (open) self.notice.update(.{ .post = Say.quiet(opening) });
 }
 
-/// A collapsed sent message opens and closes in place, the way a tool row does; an answer cut at the
+/// Opens or closes one part of an open tool row in place, the way a sent message opens.
+fn togglePart(self: *Self, key: feed_window.Key, side: tool_fold.Side) void {
+    const parts = self.screen.feed.partToggle(key, side) catch {
+        self.notice.update(.{ .post = Say.attention("64 parts are open; close one to open another.") });
+        return;
+    };
+    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = true, .parts = parts } }, .asked = self.pageAsked() } });
+    if (parts.of(side)) self.notice.update(.{ .post = Say.quiet(switch (side) {
+        .input => "Opening tool input…",
+        .output => "Opening tool output…",
+    }) });
+}
+
+/// A collapsed sent message or tool part opens and closes in place, the way a tool row does; an answer cut at the
 /// feed's row limit still opens whole on its own page.
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
+    if (target.part) |side| return self.togglePart(.{ .position = target.position, .ordinal = target.ordinal }, side);
     if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, "Opening message…");
     _ = self.asks.update(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice.update(.{ .post = Say.quiet("Opening message…") });
@@ -3903,7 +3918,7 @@ fn settleReader(self: *Self) !void {
             var attached: ?Attached = null;
             switch (show.shows) {
                 .none => {},
-                .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open),
+                .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open, shown.target.tool.parts),
                 .message => if (opened != null) try self.screen.showMessage(self.init.io, self.files.inspection),
                 .recalled => try self.showRecalled(),
                 .staged => attached = try self.showStaged(),
@@ -3980,15 +3995,7 @@ fn showStaged(self: *Self) !?Attached {
         const row = &rows[at_step.index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
-        var target_count: usize = 0;
-        var at: usize = 0;
-        while (at < document.length and target_count < row.collapsed_count) : (at += 1) {
-            if (document.collapsed(at, @min(at + "┄".len, document.length)).last == at) {
-                targets[target_count] = .{ .offset = at, .target = row.collapsed_targets[target_count] };
-                target_count += 1;
-            }
-        }
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident() };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident() };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
@@ -4046,14 +4053,28 @@ fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Doc
     try document.prepare();
 }
 
-fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
+/// The marks in a read row's text, in order, paired with what each opens or closes in place.
+fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < document.length and count < row.collapsed_count) : (at += 1) {
+        if (document.collapsed(at, @min(at + "┄".len, document.length)).last == at) {
+            targets[count] = .{ .offset = at, .target = row.collapsed_targets[count] };
+            count += 1;
+        }
+    }
+    return targets[0..count];
+}
+
+fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Parts) !void {
     const window = &self.screen.feed;
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
     const row = &self.job.result.shownRows()[0];
     try self.stagedRow(row, document);
     while (true) {
-        if (window.showTool(key, open, feed_window.Text.fromDocument(document), row.images.resident())) |shown| {
+        var targets: [16]feed_window.MessageTarget = undefined;
+        if (window.showTool(key, open, parts, feed_window.Text.fromDocument(document), row.images.resident(), rowTargets(row, document, &targets))) |shown| {
             const index = shown orelse return;
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
@@ -9879,10 +9900,10 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try std.testing.expect(window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     const opened = try std.testing.allocator.dupe(u8, try held.shown());
     defer std.testing.allocator.free(opened);
-    try std.testing.expect(std.mem.indexOf(u8, opened, "    Bash failed. Exit code: 7.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, opened, "    README.md") != null);
-    try std.testing.expect(std.mem.indexOf(u8, opened, "    bad \\x1b[2J") != null);
-    try std.testing.expect(std.mem.indexOf(u8, opened, "    README.md").? < std.mem.indexOf(u8, opened, answer).?);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "  Bash failed. Exit code: 7.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "  README.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "  bad \\x1b[2J") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "  README.md").? < std.mem.indexOf(u8, opened, answer).?);
     try std.testing.expect(held.screen.anchor.following());
     window.trim(window.count, 0);
     self.reading.opening.owed = true;
