@@ -886,6 +886,98 @@ pub const Document = struct {
         });
     }
 
+    /// A closed object whose fields are all required except those named in `optional`.
+    fn record(d: *Document, fields: anytype, comptime optional: []const []const u8) !Value {
+        var properties: ObjectMap = .empty;
+        var required: std.json.Array = .init(d.arena);
+        inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |name| {
+            try properties.put(d.arena, name, @field(fields, name));
+            const listed = comptime for (optional) |field| {
+                if (std.mem.eql(u8, field, name)) break true;
+            } else false;
+            if (!listed) try required.append(.{ .string = name });
+        }
+        return d.object(.{
+            .type = Value{ .string = "object" },
+            .properties = Value{ .object = properties },
+            .required = Value{ .array = required },
+            .additionalProperties = Value{ .bool = false },
+        });
+    }
+
+    fn constant(d: *Document, text: []const u8) !Value {
+        return d.object(.{ .@"const" = Value{ .string = text } });
+    }
+
+    fn arrayOf(d: *Document, items: Value) !Value {
+        return d.object(.{ .type = Value{ .string = "array" }, .items = items });
+    }
+
+    /// One entry of the `connections` setting, as connection.zig's parser reads it. The parser stays the
+    /// authority: it also checks what a schema cannot say (URLs, a dialect's family, audiences, scopes).
+    fn connectionSchema(d: *Document) !Value {
+        const connection = @import("connection.zig");
+        const text = try d.object(.{ .type = Value{ .string = "string" } });
+        const identifier = try d.boundedString(connection.max_identifier_bytes);
+        const family = try d.enumeration(connection.Family, false);
+        const key_source = try d.object(.{ .oneOf = try d.array(&.{
+            try d.record(.{ .kind = try d.constant("saved") }, &.{}),
+            try d.record(.{ .kind = try d.constant("file"), .path = text }, &.{}),
+            try d.record(.{ .kind = try d.constant("env"), .name = text }, &.{}),
+            try d.record(.{ .kind = try d.constant("command"), .command = text }, &.{}),
+        }) });
+        const link = try d.record(.{ .name = identifier, .from = try d.object(.{ .oneOf = try d.array(&.{
+            try d.record(.{ .kind = try d.constant("literal"), .value = text }, &.{}),
+            try d.record(.{ .kind = try d.constant("host_id") }, &.{}),
+        }) }) }, &.{});
+        const credential = try d.object(.{ .oneOf = try d.array(&.{
+            try d.record(.{
+                .kind = try d.constant("oauth"),
+                .authorize_url = text,
+                .token_url = text,
+                .client_id = try d.anyOf(&.{ text, try d.record(.{ .issued_at_sign_in = text }, &.{}) }),
+                .scopes = text,
+                .required_scope = text,
+                .audience = text,
+                .link = try d.arrayOf(link),
+            }, &.{}),
+            try d.record(.{ .kind = try d.constant("openai-device"), .client_id = text, .audience = text }, &.{}),
+            try d.record(.{ .kind = try d.constant("key"), .source = key_source, .placement = try d.enumeration(connection.Key.Placement, false) }, &.{}),
+            try d.record(.{ .kind = try d.constant("none") }, &.{}),
+        }) });
+        const header = try d.record(.{ .name = identifier, .from = try d.object(.{ .oneOf = try d.array(&.{
+            try d.record(.{ .kind = try d.constant("claim"), .name = identifier }, &.{}),
+            try d.record(.{ .kind = try d.constant("literal"), .value = text }, &.{}),
+        }) }) }, &.{});
+        const refusal = try d.record(.{
+            .status = try d.object(.{ .type = Value{ .string = "integer" }, .minimum = Value{ .integer = 400 }, .maximum = Value{ .integer = 599 } }),
+            .body_contains = try d.boundedString(connection.max_refusal_body_bytes),
+            .means = try d.enumeration(connection.RefusalRule.Means, false),
+        }, &.{});
+        const format = try d.record(.{
+            .family = family,
+            .dialect = try d.enumeration(connection.Codec, false),
+            .path = text,
+            .web_search = try d.object(.{ .type = Value{ .string = "boolean" } }),
+        }, &.{"path"});
+        var formats = try d.arrayOf(format);
+        try formats.object.put(d.arena, "minItems", .{ .integer = 1 });
+        const matched = try d.object(.{ .type = Value{ .string = "string" }, .@"enum" = try d.array(&.{ .{ .string = "all" }, .{ .string = "native" } }) });
+        const assignment = try d.record(.{ .models = try d.anyOf(&.{ matched, try d.arrayOf(text) }), .family = family }, &.{});
+        const models = try d.record(.{ .list = try d.enumeration(connection.Models.List, false), .allow = try d.arrayOf(text) }, &.{"allow"});
+        return d.record(.{
+            .name = try d.boundedString(connection.max_name_bytes),
+            .label = try d.boundedString(connection.max_label_bytes),
+            .base_url = text,
+            .credential = credential,
+            .headers = try d.arrayOf(header),
+            .refusals = try d.arrayOf(refusal),
+            .formats = formats,
+            .assign = try d.arrayOf(assignment),
+            .models = models,
+        }, &.{});
+    }
+
     fn boundedString(d: *Document, maximum: usize) !Value {
         return d.object(.{
             .type = Value{ .string = "string" },
@@ -938,10 +1030,11 @@ pub const Document = struct {
         } else if (fact.format != null and std.mem.eql(u8, fact.format.?, "agent-spec")) {
             value = try d.ref("AgentSpec");
         } else if (fact.format != null and std.mem.eql(u8, fact.format.?, "connection-list")) {
+            try d.schemas.put(d.arena, "Connection", try d.connectionSchema());
             value = try d.object(.{
                 .type = Value{ .string = "array" },
                 .maxItems = try d.unsigned(fact.set_capacity.?),
-                .items = try d.object(.{ .type = Value{ .string = "object" } }),
+                .items = try d.ref("Connection"),
             });
         } else {
             value = try d.object(.{ .type = Value{ .string = @tagName(fact.type) } });
@@ -1827,6 +1920,62 @@ test "HostSettings schema preserves OS bytes and exactly one secret source" {
     }
 }
 
+test "Connection schema accepts what the connection parser accepts and refuses each shape it refuses" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var document: Document = .init(arena.allocator());
+    _ = try document.build();
+    const pattern = for (host_settings.leaves) |leaf| {
+        const format = leaf.json_schema.format orelse continue;
+        if (std.mem.eql(u8, format, "connection-list")) break leaf.pattern;
+    } else return error.MissingConnectionLeaf;
+    const base =
+        \\{"name": "gateway", "label": "Gateway", "base_url": "https://gateway.example/v1",
+        \\ "credential": {"kind": "key", "source": {"kind": "saved"}, "placement": "bearer"},
+        \\ "headers": [], "refusals": [],
+        \\ "formats": [{"family": "responses", "dialect": "openai-responses/3", "web_search": false}],
+        \\ "assign": [], "models": {"list": "openai"}}
+    ;
+    const key = "{\"kind\": \"key\", \"source\": {\"kind\": \"saved\"}, \"placement\": \"bearer\"}";
+    const cases = [_]struct { from: []const u8 = "", to: []const u8 = "", accepted: bool }{
+        .{ .accepted = true },
+        .{ .from = "{\"kind\": \"saved\"}, \"placement\": \"bearer\"", .to = "{\"kind\": \"file\", \"path\": \"/k\"}, \"placement\": \"x-api-key\"", .accepted = true },
+        .{ .from = "{\"kind\": \"saved\"}", .to = "{\"kind\": \"env\", \"name\": \"GATEWAY_KEY\"}", .accepted = true },
+        .{ .from = "{\"kind\": \"saved\"}", .to = "{\"kind\": \"command\", \"command\": \"pass gateway\"}", .accepted = true },
+        .{ .from = key, .to = "{\"kind\": \"none\"}", .accepted = true },
+        .{ .from = key ++ ",\n \"headers\": []", .to = "{\"kind\": \"openai-device\", \"client_id\": \"c\", \"audience\": \"https://gateway.example/v1\"},\n \"headers\": [{\"name\": \"x-account\", \"from\": {\"kind\": \"claim\", \"name\": \"account_id\"}}]", .accepted = true },
+        .{ .from = key, .to = "{\"kind\": \"oauth\", \"authorize_url\": \"https://auth.example/authorize\", \"token_url\": \"https://auth.example/token\", \"client_id\": {\"issued_at_sign_in\": \"https://auth.example/register\"}, \"scopes\": \"read write\", \"required_scope\": \"write\", \"audience\": \"https://gateway.example/v1\", \"link\": [{\"name\": \"team\", \"from\": {\"kind\": \"literal\", \"value\": \"t\"}}, {\"name\": \"host\", \"from\": {\"kind\": \"host_id\"}}]}", .accepted = true },
+        .{ .from = key, .to = "{\"kind\": \"oauth\", \"authorize_url\": \"https://auth.example/authorize\", \"token_url\": \"https://auth.example/token\", \"client_id\": \"c\", \"scopes\": \"write\", \"required_scope\": \"write\", \"audience\": \"https://gateway.example/v1\", \"link\": []}", .accepted = true },
+        .{ .from = "\"headers\": [], \"refusals\": []", .to = "\"headers\": [{\"name\": \"x-team\", \"from\": {\"kind\": \"literal\", \"value\": \"a\"}}], \"refusals\": [{\"status\": 403, \"body_contains\": \"x\", \"means\": \"key_rejected\"}]", .accepted = true },
+        .{ .from = "\"web_search\": false}],\n \"assign\": [], \"models\": {\"list\": \"openai\"}", .to = "\"path\": \"/responses\", \"web_search\": true}],\n \"assign\": [{\"models\": \"all\", \"family\": \"responses\"}, {\"models\": [\"gpt-*\"], \"family\": \"responses\"}], \"models\": {\"list\": \"catalog\", \"allow\": [\"gpt-*\"]}", .accepted = true },
+        .{ .from = "\"openai-responses/3\"", .to = "\"openai-responses/9\"", .accepted = false },
+        .{ .from = "\"headers\": [],", .to = "\"headers\": [], \"extra\": 1,", .accepted = false },
+        .{ .from = ", \"models\": {\"list\": \"openai\"}", .to = "", .accepted = false },
+        .{ .from = "\"kind\": \"key\"", .to = "\"kind\": \"keyless\"", .accepted = false },
+        .{ .from = "\"bearer\"", .to = "\"basic\"", .accepted = false },
+        .{ .from = "{\"kind\": \"saved\"}", .to = "{\"kind\": \"saved\", \"path\": \"/k\"}", .accepted = false },
+        .{ .from = "\"refusals\": []", .to = "\"refusals\": [{\"status\": 200, \"body_contains\": \"x\", \"means\": \"key_rejected\"}]", .accepted = false },
+        .{ .from = "\"Gateway\"", .to = "\"ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNO\"", .accepted = false },
+        .{ .from = "\"gateway\"", .to = "\"gateway-name-too-long\"", .accepted = false },
+        .{ .from = "\"headers\": []", .to = "\"headers\": [{\"name\": \"x-team\", \"from\": {\"kind\": \"env\"}}]", .accepted = false },
+        .{ .from = "\"assign\": []", .to = "\"assign\": [{\"models\": \"everything\", \"family\": \"responses\"}]", .accepted = false },
+        .{ .from = "[{\"family\": \"responses\", \"dialect\": \"openai-responses/3\", \"web_search\": false}]", .to = "[]", .accepted = false },
+        .{ .from = ", \"web_search\": false", .to = "", .accepted = false },
+    };
+    for (cases) |case| {
+        const text = if (case.from.len == 0) base else try std.mem.replaceOwned(u8, document.arena, base, case.from, case.to);
+        if (case.from.len != 0) try std.testing.expect(!std.mem.eql(u8, text, base));
+        try applySettingsSample(&document, pattern, try document.array(&.{try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})}), case.accepted);
+    }
+    // Every request format a connection can name is in the schema, under its own family.
+    inline for (comptime std.meta.tags(@import("connection.zig").Codec)) |dialect| {
+        const family = @tagName(@import("connection.zig").codecFamily(dialect));
+        const format = "{\"family\": \"" ++ family ++ "\", \"dialect\": \"" ++ @tagName(dialect) ++ "\", \"web_search\": false}";
+        const text = try std.mem.replaceOwned(u8, document.arena, base, "{\"family\": \"responses\", \"dialect\": \"openai-responses/3\", \"web_search\": false}", format);
+        try applySettingsSample(&document, pattern, try document.array(&.{try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})}), true);
+    }
+}
+
 fn report(route: *const Route, index: usize, bytes: []const u8, err: anyerror) anyerror {
     std.debug.print("{s} variant {d} refused with {s}: {s}\n", .{ route.path, index, @errorName(err), bytes });
     return err;
@@ -1882,6 +2031,7 @@ fn conformsKind(schemas: ObjectMap, rules: ObjectMap, kind: []const u8, json: Va
     if (std.mem.eql(u8, kind, "array")) {
         if (json != .array) return false;
         if (rules.get("maxItems")) |limit| if (@as(f128, @floatFromInt(json.array.items.len)) > numeric(limit)) return false;
+        if (rules.get("minItems")) |limit| if (@as(f128, @floatFromInt(json.array.items.len)) < numeric(limit)) return false;
         if (rules.get("prefixItems")) |prefix| {
             if (json.array.items.len != prefix.array.items.len) return false;
             for (prefix.array.items, json.array.items) |item_schema, item| if (!conforms(schemas, item_schema, item)) return false;
