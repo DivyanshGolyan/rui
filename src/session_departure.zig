@@ -4,13 +4,11 @@ const submission_state = @import("submission_state.zig");
 
 pub const Outcome = enum { detached, interrupted, returned, new_session };
 
-/// Whether the open Session still takes input, or is on its way out with the outcome it reports.
 pub const Presence = union(enum) {
     here,
     leaving: Outcome,
 
     pub const Ask = enum { close, follow, new_chat, detach };
-    /// What the closing guards read, as the frontend saw it on this input.
     pub const Facts = struct {
         held: ?submission_state.State,
         published: bool,
@@ -20,8 +18,6 @@ pub const Presence = union(enum) {
     };
     pub const Answer = union(enum) { ignored, stay: []const u8, leave: Outcome };
 
-    /// The one decision table for leaving: a Session asked to leave, and allowed to, is leaving from
-    /// here on and answers nothing again.
     pub fn update(presence: *Presence, ask: Ask, facts: Facts) Answer {
         const answer = presence.decide(ask, facts);
         if (answer == .leave) presence.* = .{ .leaving = answer.leave };
@@ -88,33 +84,23 @@ pub const Settled = struct {
     }
 };
 
-/// What the chat leaves behind besides its settled work.
 pub const Leaving = struct {
-    /// A sent message is still held, so its recovery guide prints before any notice.
     unresolved: bool = false,
-    /// An Action's view was open.
     action_view: bool = false,
-    /// The Session's first open Action, which an open view shows.
     first_action: ?u64 = null,
-    /// A read diagnostic is pending or a command is still running, and each prints its own guide.
     guidance: bool = false,
 
-    /// Whether leaving now would print a guide, before any failure is known.
     pub fn guides(leaving: Leaving) bool {
         return leaving.guidance or leaving.unresolved or leaving.action_view;
     }
 };
 
 pub const Exit = struct {
-    /// How the Session ends: the failure, or else the outcome it reported.
     end: anyerror!Outcome,
-    /// The Action whose view was open, which its notice names.
     action: ?u64,
     failure: ?anyerror,
     recovery_before_notice: bool,
-    /// The open Action's notice prints, which needs the terminal restored.
     failure_notice: bool,
-    /// Something on the way out tells the person what to do next.
     has_guidance: bool,
 };
 
@@ -133,17 +119,12 @@ pub fn exit(settled: Settled, ended: anyerror!Outcome, leaving: Leaving) Exit {
     };
 }
 
-/// How leaving a chat ends: the error it returns and the one notice that says how to resume. The departure guide
-/// already names the resume command, so a failure that prints it gets no second hint.
 pub const Close = struct {
     pub const Notice = enum { none, guide, hint };
 
     notice: Notice,
     err: ?anyerror = null,
 
-    /// `chat` is how the chat itself ended when no screen ran it; `overview` is the overview's own
-    /// failure, if any; `departure` is what the chat's screen reported. A failure that is the
-    /// overview's alone gets no resume hint: the chat was fine.
     pub fn of(chat: anyerror!void, overview: anyerror!void, departure: ?Exit) Close {
         const failed: Notice = if (std.meta.isError(overview) and !std.meta.isError(chat)) .none else .hint;
         const err: ?anyerror = if (overview) |_| (if (chat) |_| null else |e| e) else |e| e;

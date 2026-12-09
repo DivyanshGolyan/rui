@@ -1,17 +1,11 @@
-//! What the person opened in the chat feed: which tool rows show their detail and which finished
-//! runs of steps are unfolded, keyed by feed row. The feed window draws from it; it keeps no rows.
-
 const std = @import("std");
 const tool_fold = @import("tool_fold.zig");
 
-/// The choices for feed rows named by `Key`; the feed window gives its own row key.
 pub fn State(comptime Key: type) type {
     return struct {
         const Self = @This();
-        /// Open tool rows (one owner of the open-set type: tool_fold.Folds).
         pub const Opened = tool_fold.Folds(Key);
 
-        /// One part of one tool row, which opens on its own inside the open row.
         pub const Part = struct { key: Key, side: tool_fold.Side };
         pub const OpenParts = tool_fold.Folds(Part);
 
@@ -23,7 +17,6 @@ pub fn State(comptime Key: type) type {
             return self.opened.has(key);
         }
 
-        /// The open rows a read renders with their detail.
         pub fn openRows(self: *const Self) Opened {
             return self.opened;
         }
@@ -32,20 +25,17 @@ pub fn State(comptime Key: type) type {
             return self.opened.full();
         }
 
-        /// The open state a toggle of this tool row asks for; refuses to open a row past the open-rows cap.
-        pub fn toolToggle(self: *const Self, key: Key) error{OpenToolsFull}!bool {
+        pub fn toolToggle(self: *const Self, key: Key) error{OpenRowsFull}!bool {
             const has = self.opened.has(key);
-            if (!has and self.opened.full()) return error.OpenToolsFull;
+            if (!has and self.opened.full()) return error.OpenRowsFull;
             return !has;
         }
 
-        /// Moves the tool row's open state to `open`. toolToggle refuses an opening past capacity before any caller gets here.
-        pub fn setOpen(self: *Self, key: Key, open: bool) error{OpenToolsFull}!void {
+        pub fn setOpen(self: *Self, key: Key, open: bool) error{OpenRowsFull}!void {
             if (self.opened.has(key) == open) return;
-            self.opened = self.opened.update(.{ .toggle = key }) catch return error.OpenToolsFull;
+            self.opened = self.opened.update(.{ .toggle = key }) catch return error.OpenRowsFull;
         }
 
-        /// The parts the read draws whole, across every tool row.
         pub fn openParts(self: *const Self) OpenParts {
             return self.parts;
         }
@@ -54,25 +44,22 @@ pub fn State(comptime Key: type) type {
             return partsIn(self.parts, key);
         }
 
-        /// The parts of one row that a set of open parts holds; a read asks this of the set it was given.
         pub fn partsIn(parts: OpenParts, key: Key) tool_fold.Parts {
             return .{ .input = parts.has(.{ .key = key, .side = .input }), .output = parts.has(.{ .key = key, .side = .output }) };
         }
 
-        /// The parts a toggle of one part asks for; refuses to open a part past the open-parts cap.
-        pub fn partToggle(self: *const Self, key: Key, side: tool_fold.Side) error{OpenToolsFull}!tool_fold.Parts {
+        pub fn partToggle(self: *const Self, key: Key, side: tool_fold.Side) error{OpenPartsFull}!tool_fold.Parts {
             const parts = self.partsOf(key);
             const open = !parts.of(side);
-            if (open and self.parts.full()) return error.OpenToolsFull;
+            if (open and self.parts.full()) return error.OpenPartsFull;
             return parts.with(side, open);
         }
 
-        /// Moves the row's parts to `parts`. partToggle refuses an opening past capacity before any caller gets here.
-        pub fn setParts(self: *Self, key: Key, parts: tool_fold.Parts) error{OpenToolsFull}!void {
+        pub fn setParts(self: *Self, key: Key, parts: tool_fold.Parts) error{OpenPartsFull}!void {
             var next = self.parts;
             inline for (.{ tool_fold.Side.input, tool_fold.Side.output }) |side| {
                 const part: Part = .{ .key = key, .side = side };
-                if (next.has(part) != parts.of(side)) next = next.update(.{ .toggle = part }) catch return error.OpenToolsFull;
+                if (next.has(part) != parts.of(side)) next = next.update(.{ .toggle = part }) catch return error.OpenPartsFull;
             }
             self.parts = next;
         }
@@ -133,7 +120,7 @@ test "feed tools open and fold rows independently, and refuse either past its ca
             .opened => {
                 const asked = state.toolToggle(key);
                 if (case.answer == .refused) {
-                    try std.testing.expectError(error.OpenToolsFull, asked);
+                    try std.testing.expectError(error.OpenRowsFull, asked);
                 } else {
                     const open = try asked;
                     try std.testing.expectEqual(case.answer == .opens, open);
@@ -176,7 +163,7 @@ test "feed tools open a tool row's input and output on their own, and refuse a p
     try std.testing.expectEqual(tool_fold.Parts{}, try state.partToggle(key, .input));
     try std.testing.expectEqual(tool_fold.Parts{}, state.partsOf(.{ .position = 21 }));
     for (1..Tools.OpenParts.capacity) |i| try state.setParts(.{ .position = 100 + i }, .{ .input = true });
-    try std.testing.expectError(error.OpenToolsFull, state.partToggle(.{ .position = 99 }, .output));
+    try std.testing.expectError(error.OpenPartsFull, state.partToggle(.{ .position = 99 }, .output));
     try std.testing.expectEqual(tool_fold.Parts{}, try state.partToggle(key, .input));
 }
 
@@ -204,7 +191,7 @@ test "feed tools refuse an open committed past the cap after its toggle was allo
             .part, .both_parts => try state.setParts(a, .{ .input = true }),
         };
         var before: Tools = undefined;
-        const committed: error{OpenToolsFull}!void = switch (case.kind) {
+        const committed: error{ OpenRowsFull, OpenPartsFull }!void = switch (case.kind) {
             .row => blk: {
                 const first = try state.toolToggle(a);
                 const second = try state.toolToggle(b);
@@ -228,7 +215,7 @@ test "feed tools refuse an open committed past the cap after its toggle was allo
             try committed;
             try std.testing.expect(state.isOpen(b) or state.partsOf(b).input);
         } else {
-            try std.testing.expectError(error.OpenToolsFull, committed);
+            try std.testing.expectEqual(@as(anyerror, if (case.kind == .row) error.OpenRowsFull else error.OpenPartsFull), if (committed) |_| error.Unexpected else |err| err);
             try std.testing.expectEqual(before.opened, state.opened);
             try std.testing.expectEqual(before.parts, state.parts);
         }

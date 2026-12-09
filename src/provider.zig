@@ -43,9 +43,6 @@ pub const hostField = host_headers.hostField;
 
 const content_type: http.Field = .{ .name = host_headers.content_type, .value = "application/json", .borrowed = true };
 
-/// The headers every model request carries, in order: the content type, the codec's own, then `extra`
-/// (the credential's and the connection's). A Turn and a connection check's test request both send these.
-/// The fields borrow `headers`' and `extra`'s bytes.
 pub fn requestFields(codec: protocol.Codec, headers: *const codec_abi.Headers, extra: []const http.Field, out: *[http.max_fields]http.Field) error{TooManyProviderHeaders}![]http.Field {
     const count = 1 + @as(usize, headers.count) + extra.len;
     if (count > out.len) return error.TooManyProviderHeaders;
@@ -71,7 +68,6 @@ pub const TurnStateSink = struct {
     context: *anyopaque,
     capture: *const fn (context: *anyopaque, key: TurnStateKey, value: []const u8) void,
     replay: *const fn (context: *anyopaque, served: connection.Name, turn_id: u64, owner: RoutingOwner) Replay,
-    /// The epoch a request outside a Turn runs under, by the same owner rule as `replay`.
     bind: *const fn (context: *anyopaque, served: connection.Name, owner: RoutingOwner) u64,
 
     pub const Replay = struct { epoch: u64, value: []const u8 };
@@ -115,7 +111,6 @@ pub const AllowanceWindow = struct {
     reset_at: AllowanceField(u64) = .missing,
 };
 
-/// The signed-in account's email, held only when the wire can carry it plainly (`protocol.plainAccount`); empty otherwise.
 pub const AccountEmail = struct {
     email: protocol.AccountEmail = .{},
 
@@ -194,7 +189,6 @@ pub const Options = struct {
     wake: ?child_exit_wake.Wake = null,
 };
 
-/// The one place a failed listing's error becomes what the person is told.
 pub fn listingFailure(err: anyerror) protocol.ModelRefreshCause {
     return switch (err) {
         error.ListingTransportFailed, error.ListingUnavailable => .no_answer,
@@ -272,7 +266,6 @@ pub const Credentials = struct {
     mutex: std.Io.Mutex = .init,
     head: ?*SharedCredential = null,
 
-    /// The owner of a Credentials value calls this after every reactor that borrows it is gone.
     pub fn deinit(self: *Credentials) void {
         std.debug.assert(self.head == null);
         self.* = undefined;
@@ -346,8 +339,6 @@ pub const Reactor = struct {
     failure: ?http.DriveError = null,
     wake: ?child_exit_wake.Wake,
 
-    /// Binds a request outside a Turn (a usage read) to its owner's epoch under the lock header capture and replay hold,
-    /// so an owner change never races a response's capture. Zero without a Turn state table.
     pub fn bindOwner(self: *Reactor, served: connection.Name, owner: RoutingOwner) u64 {
         const table = self.observation.turn_state orelse return 0;
         self.mutex.lockUncancelable(self.io);
@@ -411,8 +402,6 @@ pub const Reactor = struct {
         return self.startFetch(kind, fetch, .get, fields, "", response);
     }
 
-    /// Posts `body` through a listing slot: a connection check's one test request, outside any Turn.
-    /// `body` must outlive the fetch.
     pub fn startProbe(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, fields: []const http.Field, body: []const u8, response: []u8) !void {
         return self.startFetch(kind, fetch, .post, fields, body, response);
     }
@@ -438,12 +427,10 @@ pub const Reactor = struct {
         return if (fetch.finished) fetch else null;
     }
 
-    /// Drive a listing in an isolated Reactor that has no background driver or model work.
     pub fn waitForListing(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !*const ListingFetch {
         return self.waitForFetch(kind, deadline, cancel, false);
     }
 
-    /// Like `waitForListing`, but a final 2xx head is answer enough: a probe's accepted stream is not read to its end.
     pub fn waitForProbe(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !*const ListingFetch {
         return self.waitForFetch(kind, deadline, cancel, true);
     }
@@ -855,7 +842,6 @@ pub const Transfer = struct {
         codec: protocol.Codec,
     };
 
-    /// The owner epoch this transfer's allowance is read under, or null when it observes no allowance.
     pub fn allowanceEpoch(self: *const Transfer) ?u64 {
         return if (self.allowance_source) |source| source.epoch else null;
     }
@@ -983,7 +969,6 @@ pub const Transfer = struct {
         return self.headers.observed.get(.request_id);
     }
 
-    // The connection and epoch this attempt was routed under; null when the attempt carried no routing.
     pub fn routedTurn(self: *const Transfer) ?TurnStateKey {
         return self.headers.turn_state;
     }

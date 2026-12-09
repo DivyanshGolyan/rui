@@ -17,9 +17,6 @@ const field_count = 4;
 pub const max_bytes = prefix_bytes + field_count * length_bytes +
     protocol.max_store_bytes * 2 + max_socket_bytes + hs.max_document_bytes + Checksum.digest_length;
 
-/// Captures the checkpoint revision before admitting the launch document.
-/// A crossed start on another placement can publish first, in which case the
-/// delayed candidate cannot replace its checkpoint.
 pub const Pending = struct {
     path: []u8,
     previous: ?[Checksum.digest_length]u8,
@@ -58,7 +55,6 @@ pub const Snapshot = struct {
     socket: []const u8,
     instance: protocol.InstanceId,
     applied: handoff.Digest,
-    /// Null records a launch whose selected Host directory had no settings file.
     document: ?[]const u8,
 
     fn validate(self: Snapshot) error{InvalidCheckpoint}!void {
@@ -110,8 +106,6 @@ pub fn encode(gpa: std.mem.Allocator, snapshot: Snapshot) !Owned {
     return .{ .bytes = bytes };
 }
 
-/// Views the record in its private read buffer. The caller owns that buffer and
-/// checks current settings admission and placement before it offers Restore.
 pub fn inspect(bytes: []const u8, selected: []const u8) error{InvalidCheckpoint}!Snapshot {
     if (bytes.len < prefix_bytes + field_count * length_bytes + Checksum.digest_length or
         bytes.len > max_bytes or !std.mem.startsWith(u8, bytes, magic)) return error.InvalidCheckpoint;

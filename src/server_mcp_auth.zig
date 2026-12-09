@@ -1,7 +1,3 @@
-//! The Host's sign-in for one HTTP MCP server configured without a token: the
-//! decision table's slot, the record file it reads, and the access token a
-//! request carries. Lives on the Host loop; the refresh itself runs on the auth
-//! worker (`mcp/auth_refresh.zig`), and the browser sign-in in a command.
 const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
 const auth_file = @import("mcp/auth_file.zig");
@@ -11,26 +7,20 @@ const auth_machine = @import("mcp/auth_machine.zig");
 pub const max_path_bytes = std.Io.Dir.max_path_bytes;
 
 pub const Bearer = union(enum) {
-    /// No sign-in: send without Authorization.
     none,
     token: struct { bytes: []const u8, generation: u64 },
-    /// A refresh is out or due: do not send now; the caller says "try again".
     hold,
     refused: auth_machine.Reason,
 };
 
-/// How the server answered a request that carried `generation`'s token.
 pub const Refusal = enum { unauthorized, insufficient_scope };
 
 pub const SignIn = struct {
     path: Bounded(max_path_bytes) = .{},
     slot: auth_machine.Slot = .{},
-    /// The access token of `slot.generation`, read with it.
     token: Bounded(auth_record.max_token_bytes) = .{},
-    /// The generation to refresh once the auth worker is free; null when none is due.
     refresh: ?u64 = null,
 
-    /// A sign-in for the server configured at `url`, kept in `directory`.
     pub fn init(self: *SignIn, directory: []const u8, url: []const u8) error{NoSpaceLeft}!void {
         self.* = .{};
         var buffer: [max_path_bytes]u8 = undefined;
@@ -46,12 +36,9 @@ pub const SignIn = struct {
         self.token.len = 0;
     }
 
-    /// Reads the record file again, so a sign-in, sign-out or another Host's
-    /// refresh takes effect. A file that cannot be read counts as no sign-in.
     pub fn load(self: *SignIn, scratch: *auth_file.Scratch, now_seconds: i64) void {
         const record = auth_file.read(self.path.slice(), scratch) catch null;
         defer scratch.record.wipe();
-        // A token from before a sign-out or a removed file must not stay in memory.
         self.clearToken();
         if (record) |found| {
             if (found.state != .signed_out) self.token.set(found.access_token.slice()) catch self.clearToken();
@@ -68,8 +55,6 @@ pub const SignIn = struct {
         };
     }
 
-    /// The server refused `generation`'s token. The file is read first: a newer
-    /// sign-in there makes the refusal stale.
     pub fn refused(self: *SignIn, scratch: *auth_file.Scratch, generation: u64, refusal: Refusal, now_seconds: i64) void {
         self.load(scratch, now_seconds);
         self.apply(switch (refusal) {
@@ -78,7 +63,6 @@ pub const SignIn = struct {
         }, now_seconds);
     }
 
-    /// This Host's refresh ended; the token it stored is read from the file.
     pub fn refreshEnded(self: *SignIn, scratch: *auth_file.Scratch, ended: auth_machine.Ended, now_seconds: i64) void {
         self.apply(.{ .refresh_ended = ended }, now_seconds);
         switch (ended) {
@@ -87,7 +71,6 @@ pub const SignIn = struct {
         }
     }
 
-    /// The refresh to hand the auth worker, once.
     pub fn takeRefresh(self: *SignIn) ?u64 {
         defer self.refresh = null;
         return self.refresh;
@@ -127,7 +110,6 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
     sign_in.load(scratch, 0);
     try std.testing.expectEqual(Bearer.none, sign_in.bearer(0));
 
-    // The CLI signs in; the next read sends its token.
     var fresh = try testRecord("access.one", 1_000);
     _ = try auth_file.signIn(sign_in.path.slice(), scratch, &fresh);
     sign_in.load(scratch, 0);
@@ -135,7 +117,6 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
     try std.testing.expectEqualStrings("access.one", first.bytes);
     try std.testing.expectEqual(@as(u64, 1), first.generation);
 
-    // A 401 asks for one refresh; the worker's answer brings the new token.
     sign_in.refused(scratch, first.generation, .unauthorized, 0);
     try std.testing.expectEqual(Bearer.hold, sign_in.bearer(0));
     const generation = sign_in.takeRefresh().?;
@@ -148,18 +129,15 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
     try std.testing.expectEqualStrings("access.two", second.bytes);
     try std.testing.expectEqual(@as(u64, 3), second.generation);
 
-    // Refused again after a refresh: only a sign-in helps.
     sign_in.refused(scratch, second.generation, .unauthorized, 0);
     try std.testing.expectEqual(Bearer{ .refused = .refused }, sign_in.bearer(0));
     try std.testing.expectEqual(@as(?u64, null), sign_in.takeRefresh());
 
-    // A token near expiry is refreshed at the next read.
     var again = try testRecord("access.three", 1_000);
     _ = try auth_file.signIn(sign_in.path.slice(), scratch, &again);
     sign_in.load(scratch, 950);
     try std.testing.expectEqual(@as(?u64, 4), sign_in.takeRefresh());
 
-    // Signing out sends no token.
     _ = try auth_file.change(sign_in.path.slice(), scratch, 4, .signed_out, 0);
     sign_in.refreshEnded(scratch, .unknown, 0);
     try std.testing.expectEqual(Bearer.none, sign_in.bearer(0));

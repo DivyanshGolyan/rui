@@ -28,7 +28,6 @@ pub const Execution = struct {
         self.start(.initialize(records), relist, lifecycle, scratch_used, store);
     }
 
-    /// The Host's execution: custody for up to `calls` running calls, holding memory only for the calls it has run at once.
     pub fn initGrowing(
         self: *Execution,
         calls: usize,
@@ -81,7 +80,6 @@ pub const Execution = struct {
         return count;
     }
 
-    /// `background_after_ms` is the Host's threshold, execution.backgroundAfterMs; an MCP call swaps in its server's.
     pub fn attempts(self: *Execution, store: *store_module.Store, probes: *Probes, background_after_ms: ?u64) action_attempt.Parts {
         return .{ .store = store, .lifecycle = self.lifecycle, .probes = probes, .custody = &self.custody, .background_after_ms = background_after_ms };
     }

@@ -1,12 +1,9 @@
-//! What the operands of `rui message` ask for, judged before any is read: which carry text, whether
-//! standard input is one of them, and whether the message they make can be sent.
 const std = @import("std");
 const max_parts = @import("input_parts.zig").max_parts;
 const protocol = @import("protocol.zig");
 
 pub const Operand = union(enum) {
     text: []const u8,
-    /// A file of text; `-` is standard input.
     text_file: []const u8,
     image: []const u8,
     image_bytes: []const u8,
@@ -33,15 +30,12 @@ pub const Survey = struct {
         return survey;
     }
 
-    /// Whether piped standard input that no operand names joins the message: it does when it holds
-    /// bytes and the operands give no text of their own, which would leave it unread.
     pub fn takesPiped(self: Survey, nonempty: bool) error{UnselectedStdin}!bool {
         if (self.selected_stdin or !nonempty) return false;
         if (self.explicit_text) return error.UnselectedStdin;
         return true;
     }
 
-    /// A text-only message must hold text and fit a stored content; images carry their own bounds.
     pub fn check(self: Survey, length: u64) error{ EmptyMessageInput, ContentTooLarge }!void {
         if (self.has_image) return;
         if (length == 0) return error.EmptyMessageInput;

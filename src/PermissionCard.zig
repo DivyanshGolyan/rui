@@ -21,13 +21,11 @@ choice_width: u16 = 0,
 ready_pending: bool = false,
 hover: Hover = .{},
 
-/// What the card draws with, derived from the caps it is presented.
 const Look = struct {
     caps: Caps = .{},
     style: vaxis.Style = .{},
     hover_style: vaxis.Style = .{ .ul_style = .single },
     method: vaxis.gwidth.Method = .unicode,
-    /// The keyboard is on the card, so its box line is indigo like the composer's.
     lit: bool = false,
 
     fn of(caps: Caps, lit_: bool) Look {
@@ -45,12 +43,10 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
-/// Takes this frame's caps and whether the keyboard is on the input; the card's styles, width method and box line derive from them.
 pub fn present(self: *Self, caps: Caps, keyboard: bool) void {
     self.look = .of(caps, keyboard);
 }
 
-/// Withdraws the request and forgets its readiness signal, so a withdrawn card never signals.
 pub fn withdraw(self: *Self) void {
     self.consent.apply(.withdraw);
     self.ready_pending = false;
@@ -106,8 +102,6 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
     const draft = if (composer) |widget_| try widget_.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = @min(size.height, @import("draft_layout.zig").cap(size.height) + 2) })) else null;
     const input_height: u16 = if (draft) |drawn| drawn.size.height else @min(@import("draft_layout.zig").min_rule_height, size.height);
-    // The choices close the composer's box under the same rule the composer follows, so the footer's edge matches, and
-    // the body and choices start where the composer's text does: past the side line and one cell of ground.
     const Composer = @import("Composer.zig");
     const boxed = Composer.edged(size.width, @min(@import("draft_layout.zig").min_rule_height, size.height));
     const rule: u16 = @intFromBool(draft == null and boxed);
@@ -127,7 +121,6 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
     if (draft) |drawn| {
         children[count] = .{ .origin = .{ .col = 0, .row = body_height }, .surface = drawn };
     } else {
-        // The choices sit in the composer's closed box, which spans the card's full rows below the body.
         if (rule != 0) @import("card_box.zig").box(.{
             .widget = self.widget(),
             .size = .{ .width = size.width, .height = input_height },
@@ -328,8 +321,6 @@ fn expectSui235Colour(depth: Caps.Depth, actual: vaxis.Color, night_rgb: [3]u8) 
     }
 }
 
-/// Drains the ready pipe without blocking; returns how many signals it held.
-/// The card's box: rows 2 to 4 of a 40-by-5 card, as `card_box.box` draws it.
 fn expectBox(surface: vxfw.Surface, caps: Caps, keyboard: bool) !void {
     const frame = widget_style.frame;
     try std.testing.expectEqualDeep(frame(caps, .top_left, keyboard), surface.readCell(0, 2));
@@ -381,10 +372,8 @@ test "SUI-236 a permission card draws its box with its caps' styles and signals 
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
 
-        // A shown choice draws in its caps' styles and signals readiness once, however often it ticks.
         consent.apply(.{ .adopt = 41 });
         const shown = try card.widget().draw(ctx);
-        // The choices sit in the composer's closed box: rounded corners and both sides, indigo while the keyboard is on it.
         try expectBox(shown, caps, keyboard);
         if (!keyboard) try expectSui235Colour(depth, shown.readCell(0, 2).style.fg, .{ 75, 83, 117 });
         if (depth == .none) {
@@ -399,7 +388,6 @@ test "SUI-236 a permission card draws its box with its caps' styles and signals 
         try card.widget().handleEvent(&events, .tick);
         try std.testing.expectEqual(@as(usize, 0), try readySignals(fds[0]));
 
-        // A withdrawn choice draws its row still, and never signals a readiness it had not yet delivered.
         consent.apply(.{ .adopt = 42 });
         _ = try card.widget().draw(ctx);
         card.withdraw();

@@ -10,7 +10,6 @@ import { SCRIPTED_MODEL, ScriptedProvider } from "../src/testing.ts";
 const binary = process.env.RUI_BINARY;
 const skip = binary ? false : "set RUI_BINARY to a built rui";
 
-/** A call the test answers when it says so: each run waits on its own gate, and the test sees it start. */
 function gated(name: string, replay: "safe" | "unsafe") {
 	const runs: { input: unknown; signal: AbortSignal; open: (text: string) => void }[] = [];
 	const waiters: ((index: number) => void)[] = [];
@@ -30,7 +29,6 @@ function gated(name: string, replay: "safe" | "unsafe") {
 	return {
 		tool,
 		runs,
-		/** Resolves once run number `index` (from 0) has started. */
 		started(index: number): Promise<void> {
 			if (runs.length > index) return Promise.resolve();
 			return new Promise((resolve) => waiters.push((seen) => { if (seen >= index) resolve(); }));
@@ -42,7 +40,6 @@ async function connect(provider: ScriptedProvider, root: string): Promise<Rui> {
 	return Rui.connect({ store: { sqlite: { dir: join(root, "store") } }, ...provider.settings }, { binary: binary ?? "rui" });
 }
 
-/** Creates the Session and sends its Message; the same keys replay both, so a reconnected client gets the same Session. */
 async function startSession(rui: Rui, root: string, tools: readonly AppTool[]): Promise<Session> {
 	const session = await rui.sessions.create({
 		workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, tools: [], permissionMode: "bypass", appTools: tools,
@@ -51,7 +48,6 @@ async function startSession(rui: Rui, root: string, tools: readonly AppTool[]): 
 	return session;
 }
 
-/** The tool results the Session's Turn saw, once it ends. */
 async function turnResults(session: Session, t: TestContext): Promise<string[]> {
 	const found: string[] = [];
 	for await (const entry of session.listActivity({ follow: true, signal: AbortSignal.any([t.signal, AbortSignal.timeout(30_000)]) })) {
@@ -101,7 +97,6 @@ test("APC-2 a safe call the app drops is offered again under the same call and a
 		const session = await startSession(rui, root, [fetch.tool]);
 		const first = rui.tools.serve(session.id, [fetch.tool]);
 		await fetch.started(0);
-		// The app goes away while it holds the call: its line closes, and the Host offers the call again.
 		first.close();
 		await first.done;
 		assert.ok(fetch.runs[0]!.signal.aborted);
@@ -136,7 +131,6 @@ test("APC-3 after a Host restart a held safe call is offered again, and a held u
 		const session = await startSession(rui, root, [fetch.tool, charge.tool]);
 		const first = rui.tools.serve(session.id, [fetch.tool, charge.tool]);
 		await Promise.all([fetch.started(0), charge.started(0)]);
-		// The Host stops while the app holds both calls.
 		await rui.close();
 		rui = undefined;
 		first.close();

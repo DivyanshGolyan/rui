@@ -39,7 +39,6 @@ test("a scripted tool call then a final answer, read back from the second reques
 	assert.equal(provider.requests.length, 2);
 	const [first, second] = provider.requests as [ScriptedProvider["requests"][number], ScriptedProvider["requests"][number]];
 	assert.equal(first.model, SCRIPTED_MODEL);
-	// Rui offers tools in `tools` or, for a cache-safe change, as an `additional_tools` input item.
 	assert.match(JSON.stringify([first.tools, first.input]), /"name":"bash"/);
 	const call = second.input.find((item) => (item as { type?: string }).type === "function_call") as { call_id: string; name: string } | undefined;
 	assert.deepEqual({ call_id: call?.call_id, name: call?.name }, { call_id: "call-1", name: "bash" });
@@ -99,6 +98,5 @@ test("the transcript holds readable reasoning and each call's offered tool defin
 	assert.equal(tools.length, Number(call.tools.count));
 	const bash = tools.find((tool) => tool.name === "bash");
 	assert.ok(bash !== undefined && bash.server === null && bash.description.length > 0 && typeof bash.input_schema === "object", JSON.stringify(tools));
-	// The request the provider saw offered the same tools.
 	assert.match(JSON.stringify([provider.requests[0]?.tools, provider.requests[0]?.input]), /"name":"bash"/);
 });

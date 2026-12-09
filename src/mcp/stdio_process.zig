@@ -153,7 +153,6 @@ pub const Child = struct {
 
     pub fn wakeAt(self: *const Child) ?u64 {
         return switch (self.lifecycle) {
-            // An inheriting worker can keep both output pipes quiet and open.
             .live => |observe_at| observe_at,
             .tail => |tail| if (tail.remaining == 0) 0 else tail.deadline_ms,
             .retiring => |retirement| retirement.due_ms,
@@ -162,8 +161,6 @@ pub const Child = struct {
     }
 
     fn snapshotOutput(self: *Child, now_ms: u64) Tail {
-        // The leader is waitable. Preserve the bytes already in the pipe and
-        // reach EOF even if an inheriting worker keeps adding more output.
         var queued: u64 = undefined;
         const output = self.fds[@backingInt(Stream.output)];
         const remaining = if (rui_bash_pipe_queued_bytes(output, &queued) == 0) @as(usize, @intCast(queued)) else tail_fallback_bytes;
@@ -222,7 +219,6 @@ pub const Child = struct {
         self.closeAll();
         if (self.reap(false)) return;
         self.signal(.KILL);
-        // Emergency disposal. Normal shutdown reaps without a blocking wait.
         while (true) {
             const result = c.waitpid(self.pid.?, null, 0);
             if (result >= 0 or posix.errno(result) != .INTR) break;

@@ -1,27 +1,3 @@
-//! `transcript/1`, the hub of history import: one foreign conversation as the linear items
-//! its model saw, neutral to the harness it came from. Each source harness has a reader that
-//! writes it, one per source format version; the Host's importer is its only consumer.
-//! `parseItem` is the boundary: an item it returns holds every rule below, so the importer
-//! never checks shape again.
-//!
-//! One item is one JSON line, tagged by `kind`:
-//!
-//!   {"kind":"user","parts":[Part...]}
-//!   {"kind":"instructions","text":"..."}
-//!   {"kind":"assistant","dialect":"openai_responses","model":"...","replies":[Reply...]}
-//!   {"kind":"head","first_kept":N,"summary":"..."}
-//!
-//!   Part  = {"kind":"text","text":"..."} | {"kind":"image","media_type":"image/png","data":"<base64>"}
-//!   Reply = {"kind":"text","text":"..."} | {"kind":"reasoning","bag":"..."}
-//!         | {"kind":"call","call_id":"...","name":"...","arguments":"{...}","result":Result}
-//!   Result = {"outcome":"succeeded"|"failed"|"lost","parts":[Part...]}
-//!
-//! A call carries its result, so a call without one cannot be written. A source that
-//! crashed in the middle of a call says so with outcome `lost` and no parts.
-//! A head says where the model's context starts: the model saw `summary` (if any) and then
-//! the items from ordinal `first_kept` on. A reset heads itself; a compaction heads the
-//! first item it kept. Ordinals count lines from 0, so the Host keeps no foreign id map.
-
 const std = @import("std");
 const input_media = @import("input_media.zig");
 const codec_abi = @import("codec_abi.zig");
@@ -47,16 +23,13 @@ pub const Outcome = enum { succeeded, failed, lost };
 pub const Call = struct {
     call_id: []const u8,
     name: []const u8,
-    /// JSON object text, as the model wrote it.
     arguments: []const u8,
     outcome: Outcome,
-    /// Empty when `outcome` is `lost`.
     parts: []const Part,
 };
 
 pub const Reply = union(enum) {
     text: []const u8,
-    /// Opaque to the hub; meaningful only to a codec of the assistant's dialect.
     reasoning: []const u8,
     call: Call,
 };
@@ -79,17 +52,14 @@ pub const Item = union(enum) {
     head: Head,
 };
 
-/// Why a line is not a `transcript/1` item. The importer names it with the line's ordinal.
 pub const Refusal = enum {
     too_large,
     malformed,
-    /// A member that belongs to another kind, or a member the kind requires is missing.
     wrong_members,
     empty_text,
     empty_list,
     too_long,
     unsupported_image,
-    /// The bytes are another format than `media_type` names.
     image_type_mismatch,
     invalid_image_data,
     arguments_not_object,
@@ -103,7 +73,6 @@ pub const Parsed = union(enum) {
     refused: Refusal,
 };
 
-/// Parses line `ordinal` into `arena`. Every value in the item lives in `arena` or `line`.
 pub fn parseItem(arena: std.mem.Allocator, ordinal: u64, line: []const u8) error{OutOfMemory}!Parsed {
     if (line.len > max_line_bytes) return .{ .refused = .too_large };
     const wire = std.json.parseFromSliceLeaky(Wire.WireItem, arena, line, .{ .allocate = .alloc_if_needed }) catch |err| switch (err) {
@@ -150,8 +119,6 @@ const Wire = struct {
     };
 };
 
-/// A refusal travels as the error `Refused` with its reason in `Check.refusal`, so each
-/// rule below is one line that names its reason.
 const Check = struct {
     refusal: Refusal = undefined,
 
@@ -160,7 +127,6 @@ const Check = struct {
         return error.Refused;
     }
 
-    /// The members of `wire` that are set are exactly `required` plus any of `optional`.
     fn members(self: *Check, wire: anytype, comptime required: []const []const u8, comptime optional: []const []const u8) error{Refused}!void {
         inline for (comptime std.meta.fieldNames(@TypeOf(wire))) |name| {
             if (@typeInfo(@TypeOf(@field(wire, name))) != .optional) continue;
@@ -280,7 +246,6 @@ fn lowerImage(arena: std.mem.Allocator, check: *Check, wire: Wire.WirePart) erro
     return .{ .format = format, .bytes = bytes };
 }
 
-/// The same check a Message's image gets, so an imported image is one Rui could have taken.
 fn scanImage(bytes: []const u8, format: input_media.Format) input_media.Error!void {
     var scanner: input_media.Scanner = try .init(bytes.len, format, .{});
     var allowance = bytes.len;

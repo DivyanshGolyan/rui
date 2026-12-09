@@ -602,7 +602,6 @@ export async function reloadTools(link: Link, server?: string): Promise<ToolRelo
 	if (reply.asked.length === 0) return [];
 	const deadline = Date.now() + RELOAD_WAIT_MS;
 	for (;;) {
-		// A busy Host is still listing; ask again until the deadline, as the Zig client does.
 		const status = await readToolsStatus(link);
 		const pending = status === undefined ? reply.asked : reply.asked.filter((ask) => !serverLanded(reply.instance, status, ask));
 		if (status !== undefined && pending.length === 0) {

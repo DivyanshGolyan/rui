@@ -12,8 +12,6 @@ function entry(id: number, kind: string, rest: Partial<PiEntryRecord> = {}): PiE
 	return { id, conversationId: 1, kind, ...rest };
 }
 
-/** One pi-durable entry kind, the items it becomes, and what it left behind. Every kind
- * pi-durable defines is here, plus an application's own kind, which is counted and skipped. */
 const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; skipped?: Partial<PiSkipped> }[] = [
 	{
 		name: "pi.user becomes a user item, its text parts in order",
@@ -269,7 +267,6 @@ test("PID-5 a conversation's Session key names its namespace and id, and no vers
 });
 
 test("PID-6 the source version is the pi-durable release read, or the release this spoke targets", () => {
-	// pi-durable is not installed beside this client, by design: the spoke runs none of its code.
 	assert.equal(piDurableVersion(), `pi-durable-${PI_DURABLE_TARGET}`);
 });
 

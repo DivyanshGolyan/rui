@@ -51,7 +51,6 @@ pub fn cursor(self: *const Editor) usize {
     return self.area.byteOffsetToCursor();
 }
 
-/// Whether the caret is on the draft's first drawn row, where a plain up arrow has no row above to move to.
 pub fn onFirstLine(self: *const Editor) bool {
     return self.area.onFirstRow();
 }
@@ -73,7 +72,6 @@ pub fn revert(self: *Editor, bytes: []const u8, caret: usize) void {
     if (pasting_now) _ = self.beginPaste();
 }
 
-/// Puts back a saved draft with the refusal it held; the text must fit.
 pub fn restore(self: *Editor, bytes: []const u8, caret: usize, refusal: ?keymap.Refusal) void {
     std.debug.assert(self.set(bytes, caret) == null);
     self.rejected = refusal;
@@ -83,14 +81,12 @@ pub fn pasting(self: *const Editor) bool {
     return self.area.paste_state != null;
 }
 
-/// Whether text inserted at the caret can land now: no refusal held, no paste running, no partial scalar pending.
 pub fn takesInsertion(self: *const Editor) bool {
     return self.rejected == null and !self.pasting() and self.area.partial_length == 0;
 }
 
 pub const Drawn = struct { surface: vaxis.vxfw.Surface, shown: TextArea.View };
 
-/// Draws the draft in the given look; `shown` names the visible rows and how many hide above and below.
 pub fn draw(self: *Editor, ctx: vaxis.vxfw.DrawContext, style: vaxis.Style, method: vaxis.gwidth.Method) std.mem.Allocator.Error!Drawn {
     self.area.style = style;
     self.area.show_cursor = true;
@@ -284,16 +280,12 @@ fn act(self: *Editor, action: TextArea.Action) KeyOutcome {
     return self.settle(self.area.apply(action), false);
 }
 
-/// Up and Down move by the drawn rows; null hands the key to the screen only
-/// when the TextArea has no neighbouring row to move to.
 fn vertical(self: *Editor, action: TextArea.Action) ?KeyOutcome {
     if (self.rejected == null) {
         const result = self.area.apply(action);
         if (!result.handled) return null;
         return self.settle(result, false);
     }
-    // A held refusal keeps the caret where it is, as act() does; only the
-    // screen's share of the key depends on whether a row exists to move to.
     const at = self.cursor();
     const result = self.area.apply(action);
     self.area.cursor = at;
@@ -981,7 +973,6 @@ test "Up and Down step one drawn row of a soft wrap, and the screen gets Up only
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
-    // Width 4 wraps the one line into rows "abcd", "efgh" and "ij".
     try std.testing.expectEqual(@as(usize, 3), (try editor.draw(ctx, .{}, .unicode)).shown.total);
     try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x1b[A"));
     try std.testing.expectEqual(@as(usize, 6), editor.cursor());
@@ -1005,7 +996,6 @@ test "Ctrl-A and Ctrl-E go to the start and end of the drawn row, not the line" 
     defer arena.deinit();
     const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
     _ = try editor.draw(ctx, .{}, .unicode);
-    // The middle row is "efgh"; its last character is where a caret stops, since the next byte starts the row below.
     try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x01"));
     try std.testing.expectEqual(@as(usize, 4), editor.cursor());
     try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x05"));
@@ -1282,8 +1272,6 @@ test "DraftEditor takesInsertion holds only with no refusal, no paste and no par
     _ = stream.send(&editor, "\x1b[201~");
     try std.testing.expect(editor.takesInsertion());
 
-    // A lone lead byte never reaches the editor through the event parser (it waits for the rest of
-    // the scalar), so the partial state is built the way the partial-character tests build it.
     _ = editor.settle(editor.area.apply(.{ .insert = .{ .bytes = "\xc3", .origin = .typed } }), false);
     try std.testing.expect(editor.area.partial_length != 0);
     try std.testing.expect(!editor.takesInsertion());

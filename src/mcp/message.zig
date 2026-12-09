@@ -13,13 +13,9 @@ pub const Caller = struct {
     parent_session_id: ?[]const u8,
     root_session_id: []const u8,
     turn_id: []const u8,
-    /// The Session's app metadata in force when the calling Operation was admitted (#1654): a validated flat JSON
-    /// object, written unchanged under `dev.rui/sessionMetadata`.
     metadata: ?[]const u8 = null,
 };
 
-/// The per-request capabilities Rui declares: none, or the tasks extension, which lets a
-/// server answer with a task handle (`io.modelcontextprotocol/tasks`).
 pub const Capabilities = enum {
     none,
     tasks,
@@ -116,7 +112,6 @@ pub const Call = struct {
     pub fn write(self: Call, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const caller = self.caller;
         try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{", .{self.id});
-        // Every call may become a task: an HTTP server gets no discover to learn it once.
         try writeMetaWith(writer, self.client, .tasks);
         try writer.writeAll(",\"dev.rui/sessionId\":");
         try document.writeString(writer, caller.session_id);
@@ -146,8 +141,6 @@ pub const Call = struct {
     }
 };
 
-/// `tasks/get` or `tasks/cancel` for one task. `task_id` is the escaped string contents
-/// the server sent, written back unchanged.
 pub const Task = struct {
     pub const Method = enum {
         get,

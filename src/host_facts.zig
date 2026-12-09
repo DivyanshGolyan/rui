@@ -1,7 +1,3 @@
-//! What a viewer knows about its Host: the last read, and how the last start it asked for went.
-//! One transition function (`HostFacts.apply`) takes each thing that happened, so the shell never
-//! sets either fact by hand. Pure: no allocator, no I/O.
-
 const std = @import("std");
 const host_restart = @import("host_restart.zig");
 const keymap = @import("keymap.zig");
@@ -11,7 +7,6 @@ const retry_label = start_key ++ " retry";
 const start_report = @import("start_report.zig");
 const view = @import("overview_view.zig");
 
-/// The last Host read.
 pub const Observation = union(enum) {
     unread,
     ready: struct { facts: view.Host, paused: bool = false },
@@ -35,13 +30,11 @@ pub const Observation = union(enum) {
         };
     }
 
-    /// The running Host's instance, once a read saw it ready.
     pub fn instance(self: Observation) ?[16]u8 {
         const host = self.facts() orelse return null;
         return host.instance;
     }
 
-    /// The Host cannot serve requests now.
     pub fn held(self: Observation) bool {
         return switch (self) {
             .unread, .ready => false,
@@ -50,7 +43,6 @@ pub const Observation = union(enum) {
     }
 };
 
-/// How a Host start went.
 pub const Launch = union(enum) {
     ready: void,
     failed: Failure,
@@ -69,10 +61,8 @@ pub const Launch = union(enum) {
     pub const Failure = struct {
         kind: Kind,
         err: anyerror,
-        /// The Host's own typed refusal, whose message says why it would not start.
         refusal: ?start_report.Failure = null,
         handover_words: ?[]const u8 = null,
-        /// Set when the Host's last applied settings document can be put back.
         restorable: bool = false,
 
         pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format, restore_failed };
@@ -97,14 +87,12 @@ pub const Launch = union(enum) {
             };
         }
 
-        /// Why a started Host refused its settings, in its own words; null for every other failure, a handover's included.
         pub fn reason(self: *const Failure) ?[]const u8 {
             if (self.handover_words != null) return null;
             if (self.refusal) |*refusal| if (refusal.code == .settings_invalid) return refusal.message.slice();
             return null;
         }
 
-        /// Whether Restore can put back the settings that last started the Host: only for a settings refusal with an applied document.
         pub fn restore(self: *const Failure) bool {
             return self.restorable and self.reason() != null;
         }
@@ -126,21 +114,14 @@ pub const Launch = union(enum) {
 
 pub const HostFacts = struct {
     observation: Observation = .unread,
-    /// The failed start still worth showing; null once the Host is ready or a new start is asked.
     launch: ?Launch = null,
 
     pub const Event = union(enum) {
-        /// A Host read answered.
         read: Observation,
-        /// A start finished, after its own read was applied.
         launched: Launch,
-        /// The worker could not run a start.
         worker_failed: anyerror,
-        /// A new start was asked for.
         start_asked,
-        /// The view stopped holding the Host (an upgrade released it): the Host is not known to serve.
         released,
-        /// The live line dropped: a Host that looked able to serve is not known to now.
         lost,
     };
 
@@ -163,7 +144,6 @@ pub const HostFacts = struct {
         }
     }
 
-    /// What the overview's Host line says, given whether an upgrade holds the Host and a start runs.
     pub const Shown = enum { ready, stopped, paused, incompatible, unreadable, starting };
 
     pub fn shown(self: HostFacts, upgrading: bool, starting: bool) Shown {
@@ -179,23 +159,18 @@ pub const HostFacts = struct {
         };
     }
 
-    /// The Host cannot serve requests now.
     pub fn held(self: HostFacts) bool {
         return self.observation.held();
     }
 
-    /// Whether the failed start shown changed since `before`, which the Host line draws.
     pub fn startChanged(self: HostFacts, before: HostFacts) bool {
         return !std.meta.eql(self.launch, before.launch);
     }
 
-    /// The failed start still worth showing, if any.
     pub fn failedStart(self: *const HostFacts) ?*const Launch {
         return if (self.launch) |*launch| launch else null;
     }
 
-    /// What starting the Host would be offered as now: `start` unless the last start failed, and
-    /// nothing after a failure no retry can fix.
     pub fn launchNext(self: HostFacts) ?Launch.Next {
         return if (self.launch) |launch| switch (launch) {
             .failed => |cause| cause.next(),
@@ -203,7 +178,6 @@ pub const HostFacts = struct {
         } else .start;
     }
 
-    /// The start the person may ask for: only for a stopped Host that nothing else holds or starts.
     pub fn startable(self: HostFacts, holds_host: bool, starting: bool) ?Launch.Next {
         if (holds_host or starting or self.observation != .stopped) return null;
         return self.launchNext();
@@ -285,7 +259,6 @@ test "Host facts offer Restore only for a settings refusal with an applied docum
 }
 
 test "the Host line shows paused through an upgrade, then starting, then what the last read saw" {
-    // `held`: whether the Host cannot serve requests. A Host that paused admission still serves.
     const Case = struct { observation: Observation, shown: HostFacts.Shown, held: bool };
     const cases = [_]Case{
         .{ .observation = .unread, .shown = .ready, .held = false },

@@ -9,7 +9,6 @@ const Self = @This();
 const empty: vxfw.Text = .{ .text = "" };
 const status_lines = @import("slash_commands.zig").short_result_lines;
 
-/// What the box shows besides the draft: a panel above it, a full page, or a panel `instead` of the draft, which stays as it was.
 pub const Panel = union(enum) { inline_panel: vxfw.Widget, full: vxfw.Widget, instead: vxfw.Widget };
 
 composer: Composer,
@@ -17,12 +16,8 @@ permission: ?*PermissionCard = null,
 panel: ?Panel = null,
 facts: vxfw.Widget = empty.widget(),
 status: ?vxfw.Widget = empty.widget(),
-/// The way back to the end of the feed, drawn in the middle of the box's top edge; null while the feed is at its end.
 marker: ?vxfw.Widget = null,
-/// Where a draw reports the fixed bottom rows it laid out (footer, status, the box's rule), for tests
-/// that check the layout; nothing reads it in a running app.
 bottom: ?*@import("draft_layout.zig").FixedBottom = null,
-/// The columns the box and its footer sit in; null is the whole pane. The feed sets this to its message column.
 column: ?Span = null,
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -38,8 +33,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .inline_panel => self.permission,
         .full, .instead => null,
     } else self.permission;
-    // The box sits on `column`, holding the draft or a permission card's choices; the footer sits on its bottom edge
-    // and the box keeps min_rule_height rows under any status.
     const at: Span = self.column orelse .{ .x = 0, .width = size.width };
     const edge = Composer.edged(at.width, layout.min_rule_height);
     const status_room = if (edge) size.height -| layout.min_rule_height else layout.fixedBottom(size.height, status_lines, .chat).status_rows;
@@ -69,7 +62,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     children[0] = .{ .origin = .{ .row = 0, .col = at.x }, .surface = content };
     const status_row = content.size.height + facts_rows;
     if (facts_drawn) {
-        // On the edge the footer runs over the box's bottom edge row from the cell after its ╰ to the cell before its ─╯.
         const facts_row = if (on_edge) content.size.height -| 1 else content.size.height;
         const facts_x = at.x + @intFromBool(on_edge);
         const facts_width = if (on_edge) at.width -| 3 else at.width;
@@ -81,8 +73,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return .{ .widget = self.widget(), .size = .{ .width = size.width, .height = content.size.height + footer_rows }, .buffer = &.{}, .children = children };
 }
 
-/// The footer while an image tile is selected: the keys that act on it, in place of the facts, set into the box's bottom
-/// edge when the footer runs over it, as the facts are. The text lives in the frame's arena, which outlives the surface.
 fn selectionHint(self: *Self, ctx: vxfw.DrawContext, on_edge: bool) std.mem.Allocator.Error!vxfw.Surface {
     const hint = try ctx.arena.create(vxfw.Text);
     hint.* = .{
@@ -116,7 +106,6 @@ test "InputArea seats the footer on the composer's bottom edge and lets a notice
         try std.testing.expectEqual(@as(u16, 3), box);
         try std.testing.expectEqual(box + 1, idle.size.height);
         try std.testing.expectEqual(@as(i17, box - 1), idle.children[1].origin.row);
-        // On the edge the footer starts the cell after the box's ╰, so it sits in column 1.
         try std.testing.expectEqual(@as(i17, 1), idle.children[1].origin.col);
         try std.testing.expectEqualStrings("n", idle.children[1].surface.readCell(0, 0).char.grapheme);
         try std.testing.expectEqual(@as(i17, box), idle.children[2].origin.row);
@@ -139,7 +128,6 @@ test "InputArea seats the footer on the composer's bottom edge and lets a notice
     const box = small.children[0].surface.size.height;
     try std.testing.expectEqual(@as(u16, 3), box);
     try std.testing.expectEqual(box + 1, small.size.height);
-    // "six" starts at the box's text column (2, past the side line and its ground), so its third letter is at column 4.
     try std.testing.expectEqualStrings("x", small.children[0].surface.readCell(4, 1).char.grapheme);
     try std.testing.expectEqualStrings("n", small.children[1].surface.readCell(0, 0).char.grapheme);
     try std.testing.expectEqualStrings("N", small.children[2].surface.readCell(0, 0).char.grapheme);
@@ -241,7 +229,6 @@ test "InputArea sets its box and footer on the feed column and leaves the cells 
     try std.testing.expectEqualStrings("╯", idle.children[0].surface.readCell(39, 2).char.grapheme);
     try std.testing.expectEqual(@as(i17, 11), idle.children[1].origin.col);
     try std.testing.expectEqual(@as(i17, 2), idle.children[1].origin.row);
-    // The footer is inline on the bottom rule: it starts after the "╰" and leaves two cells for the rule's "─" and the closing "╯".
     try std.testing.expectEqual(@as(u16, 37), idle.children[1].surface.size.width);
     try std.testing.expectEqualStrings("─", idle.children[0].surface.readCell(38, 2).char.grapheme);
 }
@@ -282,7 +269,6 @@ test "InputArea approval has one document title above a choice in the composer's
         try std.testing.expectEqualStrings("A", screen.readCell(3, choice).?.char.grapheme);
         try std.testing.expect(!screen.readCell(3, choice).?.style.reverse);
         try std.testing.expectEqual(vaxis.Style.Underline.single, screen.readCell(3, choice).?.style.ul_style);
-        // The top edge is whole; the bottom edge is the footer's row, so only its corners are the box's here.
         for (0..width) |col| {
             const corner: ?[]const u8 = if (col == 0) "╭" else if (col == width - 1) "╮" else null;
             try std.testing.expectEqualStrings(corner orelse "─", screen.readCell(@intCast(col), choice - 1).?.char.grapheme);
@@ -294,7 +280,6 @@ test "InputArea approval has one document title above a choice in the composer's
         try std.testing.expectEqual(null, card.choice_row);
         const composed = drafting.children[0].surface.children[1];
         try std.testing.expect(composed.surface.widget.eql(input.composer.widget()));
-        // The caret is after the four letters of "kept", which start two columns in, after the box's left "│" and padding.
         try std.testing.expectEqual(@as(u16, 6), composed.surface.cursor.?.col);
         try std.testing.expect(composed.origin.row > 0);
         try std.testing.expectEqualStrings("kept draft", editor.text());
@@ -422,7 +407,6 @@ test "InputArea seats the footer on the box's bottom edge exactly when the compo
         var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget(), .status = null };
         const drawn = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(height) }, .cell_size = .{} });
         const box = drawn.children[0].surface.size.height;
-        // The footer covers a box row only when that row is the closed box's bottom edge; otherwise it takes its own row.
         const boxed = Composer.edged(@intCast(width), box);
         if (drawn.children.len > 1) {
             const row = drawn.children[1].origin.row;
@@ -453,7 +437,6 @@ test "InputArea sets the tile keys into the box's bottom edge while a tile is se
             try std.testing.expectEqualStrings("n", foot.readCell(0, 0).char.grapheme);
             continue;
         }
-        // The cell after the box's ╰ is its line, one cell of ground parts it from the keys, and the line runs on to the ─╯.
         try std.testing.expectEqualStrings("─", foot.readCell(0, 0).char.grapheme);
         try std.testing.expectEqualStrings(" ", foot.readCell(1, 0).char.grapheme);
         try std.testing.expectEqualStrings("←", foot.readCell(2, 0).char.grapheme);

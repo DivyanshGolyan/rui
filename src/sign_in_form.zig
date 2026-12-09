@@ -1,5 +1,3 @@
-//! The API-key form: its three editors and the saved connection they start from. Mapped pages hold it so the
-//! typed key is wiped when the form closes. An editor's text and the connection it was read from, not a decision.
 const std = @import("std");
 const core = @import("sign_in.zig");
 const api_key = @import("api_key.zig");
@@ -58,8 +56,6 @@ pub const Form = struct {
         else
             .{ .base = self.base.text() };
     }
-    /// The key this form submits: the saved one when nothing was typed and the endpoint is kept, else the typed
-    /// key; null when the typed text is not one valid API key.
     pub fn submittedKey(self: *Form) ?host_start.ConnectionKey {
         if (self.key.text().len == 0 and self.endpointEdit() == .unchanged and self.original.reusable()) return .{ .existing = &self.original };
         if (!api_key.valid(self.key.text())) return null;

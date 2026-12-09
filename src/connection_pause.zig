@@ -1,11 +1,7 @@
-//! Rate-limit pauses per connection: a 429 holds a connection until its deadline, and model
-//! admission skips every Session on a held connection. Deadlines live in memory only; a restarted
-//! Host forgets them and the next 429 sets one again.
 const std = @import("std");
 const connection = @import("connection.zig");
 const provider_route = @import("provider_route.zig");
 
-/// What model admission may send to: a served connection that no pause holds.
 pub const Gate = struct {
     served: *const provider_route.Served,
     pauses: *const Pauses,
@@ -24,13 +20,10 @@ pub const none: Pauses = .{};
 pub const Pauses = struct {
     held: [connection.max_served]Held = undefined,
     len: usize = 0,
-    /// Counts every pause that starts, moves later, lifts or ends, so an idle loop knows admission's
-    /// answer may have changed with no commit.
     pacing: u64 = 0,
 
     const Held = struct { name: connection.Name, until_ms: i64 };
 
-    /// Holds `name` until `until_ms`; a later pause keeps the later deadline.
     pub fn pause(self: *Pauses, name: []const u8, until_ms: i64) void {
         if (self.find(name)) |index| {
             if (until_ms <= self.held[index].until_ms) return;
@@ -44,12 +37,10 @@ pub const Pauses = struct {
         self.pacing +%= 1;
     }
 
-    /// Ends `name`'s pause early, after the connection answers.
     pub fn lift(self: *Pauses, name: []const u8) void {
         self.remove(self.find(name) orelse return);
     }
 
-    /// Ends every pause whose deadline is at or before `now_ms`.
     pub fn release(self: *Pauses, now_ms: i64) void {
         var index: usize = 0;
         while (index < self.len) {
@@ -61,7 +52,6 @@ pub const Pauses = struct {
         return self.find(name) != null;
     }
 
-    /// The earliest deadline still held, which the loop wakes at.
     pub fn nextEnd(self: *const Pauses) ?i64 {
         var earliest: ?i64 = null;
         for (self.held[0..self.len]) |each| earliest = if (earliest) |at| @min(at, each.until_ms) else each.until_ms;

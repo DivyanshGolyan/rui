@@ -1,18 +1,13 @@
-//! The sign-in screen's reports, kept until the person leaves: each finished attempt's receipt is staged into a
-//! private scratch file, and leaving prints them all, then the current one. Runtime bookkeeping of written output
-//! and its failures, not a person's choice.
 const std = @import("std");
 const vxfw = @import("vaxis").vxfw;
 const host_launch = @import("host_launch.zig");
 
 const Self = @This();
 
-/// Where a settled attempt is shown: on the screen, into a departure writer, or straight to stderr.
 pub const Presentation = union(enum) { screen: *vxfw.EventContext, departure: *std.Io.Writer, native_departure };
 pub const max_receipt_bytes = @max(host_launch.max_report_bytes + 512, 4 * @import("host_settings.zig").max_path_bytes + 1024);
 pub const max_deferred_bytes = 16 * max_receipt_bytes;
 
-/// Why a receipt could not be kept: the scratch file was unavailable, or the report itself failed.
 pub const Failure = union(enum) {
     unavailable: anyerror,
     internal: anyerror,
@@ -23,24 +18,20 @@ pub const Failure = union(enum) {
     }
 };
 
-/// A test's cut: write only the first `after` bytes, then fail with `cause`.
 pub const Fault = struct { after: usize, cause: anyerror };
 
 const Kept = struct { file: std.Io.File, committed_end: u64 = 0, reported: u64 = 0, first_failure: ?anyerror = null };
 
 kept: ?Kept = null,
-/// Bytes of the current receipt already written on leaving.
 reported_current: usize = 0,
 retention_failure: ?Failure = null,
 reporting_failure: ?anyerror = null,
 
-/// Records why a receipt could not be kept and returns its cause.
 pub fn retain(self: *Self, failure: Failure) anyerror {
     self.retention_failure = failure;
     return failure.cause();
 }
 
-/// Appends `receipt` (which ended with `failure`) to the scratch file, making the file on first use.
 pub fn stage(self: *Self, init: ?std.process.Init, scratch: ?*const fn (std.process.Init) anyerror!std.Io.File, receipt: []const u8, failure: ?anyerror, fault: ?Fault) !void {
     const end = if (self.kept) |kept| kept.committed_end else 0;
     if (receipt.len > max_deferred_bytes - end) return self.retain(.{ .unavailable = error.SignInReceiptLimit });
@@ -61,13 +52,11 @@ pub fn stage(self: *Self, init: ?std.process.Init, scratch: ?*const fn (std.proc
     self.retention_failure = null;
 }
 
-/// Records the first failure to write a report and answers what the caller returns.
 pub fn ioFailure(self: *Self, presentation: Presentation, cause: anyerror) anyerror {
     if (self.reporting_failure == null) self.reporting_failure = cause;
     return if (presentation == .native_departure) error.SignInReportingUnavailable else cause;
 }
 
-/// Writes every staged receipt not yet reported.
 pub fn drain(self: *Self, init: ?std.process.Init, presentation: Presentation) !void {
     const kept = &(self.kept orelse return);
     drainKept(kept, init.?.io, presentation) catch |err| return self.ioFailure(presentation, err);
@@ -95,8 +84,6 @@ fn drainKept(kept: *Kept, io: std.Io, presentation: Presentation) !void {
     }
 }
 
-/// Writes the current receipt after the staged ones, closes the scratch file and forgets everything; answers the
-/// first failure any receipt reported. An error means the writing itself failed.
 pub fn finish(self: *Self, init: ?std.process.Init, presentation: Presentation, receipt: []const u8, current_failure: ?anyerror) !?anyerror {
     switch (presentation) {
         .native_departure => @import("stderr.zig").writeReceiptBytes(receipt, &self.reported_current) catch |err| return self.ioFailure(presentation, err),
@@ -118,14 +105,11 @@ pub fn finish(self: *Self, init: ?std.process.Init, presentation: Presentation, 
     return failure;
 }
 
-/// Closes the scratch file and forgets every receipt and failure.
-/// A scratch file exists only once `init` was given, so `init` is set whenever one must be closed.
 pub fn reset(self: *Self, init: ?std.process.Init) void {
     if (self.kept) |kept| kept.file.close(init.?.io);
     self.* = .{};
 }
 
-/// A process whose HOME is a fresh directory, where `scratch` makes the receipts' unlinked file.
 const TestHome = struct {
     tmp: std.testing.TmpDir,
     env: std.process.Environ.Map,

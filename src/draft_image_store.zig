@@ -1,10 +1,3 @@
-//! Private on-disk store for TUI draft images.
-//!
-//! Each TUI process owns `$HOME/.rui-drafts/<owner>/` (0700) and holds an exclusive
-//! flock on that directory for its lifetime. Files are named by content digest (hex),
-//! written atomically, and deleted only by `sweep` against the live set, so one owner
-//! derives deletion from what is held rather than counting references.
-
 const std = @import("std");
 const c = @import("posix");
 
@@ -22,8 +15,6 @@ pub const Store = struct {
     pub fn open(io: std.Io, home: []const u8) !Store {
         const parent = try openParent(io, home, true);
         errdefer parent.close(io);
-        // Another TUI's sibling sweep can lock and remove a new directory before this one locks it, so a directory
-        // counts only once it is locked and its name still names it; otherwise try a fresh name.
         for (0..3) |_| {
             var random: [owner_hex_len / 2]u8 = undefined;
             try std.Io.randomSecure(io, &random);
@@ -49,13 +40,10 @@ pub const Store = struct {
         if (c.fcntl(self.dir.handle, c.F_SETFD, @as(c_int, 0)) != 0) return error.StoreHandOverFailed;
     }
 
-    /// The locked directory's descriptor, which `handOver` keeps open across exec under the same number.
     pub fn descriptor(self: Store) std.posix.fd_t {
         return self.dir.handle;
     }
 
-    /// Takes over the store a relaunching TUI handed over: `handle` is the inherited, still locked directory, which
-    /// must still be `owner` under `home`'s store.
     pub fn inherit(io: std.Io, home: []const u8, owner: []const u8, handle: std.posix.fd_t) !Store {
         if (!validOwner(owner)) return error.InvalidStoreOwner;
         const parent = try openParent(io, home, false);
@@ -90,14 +78,12 @@ pub const Store = struct {
         return self.dir.readFileAlloc(io, &name, gpa, .unlimited);
     }
 
-    /// Whether the image with `digest` is already stored. Any stat failure reads as absent, so the caller rereads it.
     pub fn has(self: Store, io: std.Io, digest: Digest) bool {
         const name = fileName(digest);
         _ = self.dir.statFile(io, &name, .{}) catch return false;
         return true;
     }
 
-    /// Deletes every file in the owner directory that no live digest names.
     pub fn sweep(self: Store, io: std.Io, live: []const Digest) !void {
         var it = self.dir.iterate();
         while (try it.next(io)) |entry| {
@@ -106,7 +92,6 @@ pub const Store = struct {
         }
     }
 
-    /// Deletes all files and the owner directory, and closes the store.
     pub fn remove(self: Store, io: std.Io) !void {
         defer self.close(io);
         try emptyDirectory(io, self.dir);
@@ -146,7 +131,6 @@ fn tryLock(dir: std.Io.Dir) !bool {
     return @import("platform.zig").lockExclusive(dir.handle);
 }
 
-/// Removes owner directories whose lock can be taken, i.e. whose process is gone.
 fn namesDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8, dir: std.Io.Dir) bool {
     const named = parent.statFile(io, name, .{ .follow_symlinks = false }) catch return false;
     const held = dir.stat(io) catch return false;
@@ -184,7 +168,6 @@ fn validOwner(name: []const u8) bool {
     return true;
 }
 
-/// The name of the file holding the image with `digest`.
 pub fn fileName(digest: Digest) [digest_hex_len]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
@@ -274,8 +257,6 @@ test "draft store keeps live owners and handed-over stores, and removes dead sib
     defer second.close(io);
     try std.testing.expectError(error.FileNotFound, parent.statFile(io, dead_name, .{}));
 
-    // A relaunch hands the still locked directory over: a third TUI opening meanwhile keeps it, and the new process
-    // takes it over with its files.
     try first.handOver();
     const handle = first.descriptor();
     first.parent.close(io);
@@ -286,7 +267,6 @@ test "draft store keeps live owners and handed-over stores, and removes dead sib
     const kept = try inherited.read(std.testing.allocator, io, @splat(7));
     defer std.testing.allocator.free(kept);
     try std.testing.expectEqualStrings("kept", kept);
-    // The second TUI's live directory is not this owner's to take.
     try std.testing.expectError(error.StoreNotInherited, Store.inherit(io, home, &second.owner, handle));
     try std.testing.expectError(error.InvalidStoreOwner, Store.inherit(io, home, "../escape", handle));
 }

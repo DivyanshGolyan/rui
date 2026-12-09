@@ -30,7 +30,6 @@ pub const Options = struct {
     untrusted_issuer: bool = false,
     url_host: []const u8 = "127.0.0.1",
     max_concurrent_streams: u32 = 100,
-    /// Raw response bytes written after each complete HTTP/1.1 request.
     http1_reply: ?[]const u8 = null,
     ignore_ping: bool = false,
     data_chunk_bytes: usize = 0,
@@ -329,8 +328,6 @@ fn speaksHttp1(self: *const Peer) bool {
 
 const h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-/// Answers each complete request in the connection's inbox with `http1_reply`,
-/// and closes when the reply does. Without a reply, the request gets a 400.
 fn serveHttp1(self: *Peer, connection: *Connection, bytes: []const u8) void {
     const reply = self.options.http1_reply orelse {
         const answer = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
@@ -351,8 +348,6 @@ fn serveHttp1(self: *Peer, connection: *Connection, bytes: []const u8) void {
     }
 }
 
-/// The end of the request at the start of `inbox`, or null while it is incomplete.
-/// The h2 client preface is one request, so a probe is answered once, like any request line.
 fn requestEnd(inbox: []const u8) ?usize {
     if (inbox.len < h2_preface.len and std.mem.startsWith(u8, h2_preface, inbox)) return null;
     if (std.mem.startsWith(u8, inbox, h2_preface)) return h2_preface.len;
@@ -361,7 +356,6 @@ fn requestEnd(inbox: []const u8) ?usize {
     return if (inbox.len < end) null else end;
 }
 
-/// The reply asks to close, or its body runs until the connection closes.
 fn replyCloses(reply: []const u8) bool {
     const head = reply[0 .. std.mem.indexOf(u8, reply, "\r\n\r\n") orelse reply.len];
     if (headerValue(head, "connection")) |value| {
@@ -378,7 +372,6 @@ fn bodyLength(head: []const u8) usize {
     return std.fmt.parseInt(usize, value, 10) catch 0;
 }
 
-/// The value of header `name` in a head whose first line is the start line.
 fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     _ = lines.next();
@@ -390,7 +383,6 @@ fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Waits until the client's socket holds every byte this peer has sent.
 /// Darwin delivers loopback segments asynchronously, so a client read
 /// right after `pump` can find only some of them; Linux delivers them
 /// within the send, so there it returns at once.
@@ -555,7 +547,6 @@ pub fn reset(self: *Peer, stream: *Stream, code: u32) void {
     _ = c.nghttp2_submit_rst_stream(stream.connection.session, c.NGHTTP2_FLAG_NONE, stream.id, code);
 }
 
-/// A PING whose acknowledgement shows the client has read every frame sent before it.
 pub fn ping(self: *Peer, connection: *Connection) void {
     _ = self;
     _ = c.nghttp2_submit_ping(connection.session, c.NGHTTP2_FLAG_NONE, null);

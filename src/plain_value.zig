@@ -1,17 +1,9 @@
-//! Plain values: the Events and Effects a client core takes and returns, which another client, in
-//! another runtime, must be able to send and receive. A plain type is a bool, number, enum, void,
-//! fixed array, struct or tagged union of plain types, or an optional of one. It holds no pointer,
-//! slice, function, error or untagged union, so it means the same thing once copied, and it
-//! round-trips through JSON (`expectRoundTrip`). Pure: no I/O.
-
 const std = @import("std");
 
-/// Whether `T` is plain.
 pub fn isPlain(comptime T: type) bool {
     return firstNotPlain(T) == null;
 }
 
-/// A compile error naming the first part of `T` that is not plain.
 pub fn assertPlain(comptime T: type) void {
     if (comptime firstNotPlain(T)) |part| @compileError(@typeName(T) ++ " is not plain: it holds " ++ part);
 }
@@ -35,7 +27,6 @@ fn firstNotPlain(comptime T: type) ?[]const u8 {
     };
 }
 
-/// Every tag of a plain union, or one value of any other plain type, survives a JSON round trip.
 pub fn expectRoundTrip(comptime T: type) !void {
     comptime assertPlain(T);
     switch (@typeInfo(T)) {
@@ -55,8 +46,6 @@ fn expectSame(comptime T: type, value: T) !void {
     try std.testing.expectEqualStrings(text, again);
 }
 
-/// A value with every byte set: `seed` picks the union tag and enum value at the top level, and
-/// nested unions take their first tag.
 fn sample(comptime T: type, comptime seed: usize) T {
     return switch (@typeInfo(T)) {
         .bool => seed % 2 == 1,

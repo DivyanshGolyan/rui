@@ -23,7 +23,6 @@ const store = @import("store.zig");
 const stderr = @import("stderr.zig");
 const tools = @import("tools.zig");
 
-/// What a Host-written summary asks for when the Session has no compaction instructions of its own.
 const builtin_summary_instructions = "This conversation is about to be compacted: your summary will replace everything before it. " ++
     "Write the summary you would need to continue the work without the history: the user's goals and constraints, " ++
     "decisions made and why, the current state (files changed, commands run and their results), what is unfinished, " ++
@@ -731,7 +730,6 @@ pub const Preparation = struct {
         history_position: u64 = 0,
         replayed_images: u16 = 0,
         image_capability: model_catalog.ImageCapability = .unknown,
-        /// The sender or source Action text owed before a replayed media message's parts.
         input_prefix: ?Handle = null,
         input_kind: enum { message, tool_result } = .message,
         declaration: ?store.Declaration = null,
@@ -1052,14 +1050,12 @@ pub const Preparation = struct {
         return .pending;
     }
 
-    /// Opens a replayed message's media parts; `prefix` is the text part owed before them.
     fn openMedia(self: *Preparation, input: store.HistoricalInput, kind: @FieldType(State, "input_kind"), prefix: ?Handle) !void {
         try self.page.openMessage(input);
         self.state.input_kind = kind;
         self.state.input_prefix = prefix;
     }
 
-    /// A media message's sender or source Action goes first, as a text part; the source Action wins.
     fn messagePrefix(self: *Preparation, entry: *const store.HistoricalEntry) ?Handle {
         if (entry.sender) |sender| self.sender = sender;
         if (entry.source_action) |action| return self.noteSourceAction(action);
@@ -1085,7 +1081,6 @@ pub const Preparation = struct {
         return self.loadItemHeader(.{ .message = if (entry.kind == .instruction) .instruction else .user }, handles);
     }
 
-    /// Keeps a source Action's id (and ordinal, if any) for the handle this returns.
     fn noteSourceAction(self: *Preparation, action: anytype) Handle {
         const text = std.fmt.bufPrint(&self.source_action, "{d}", .{action.id}) catch unreachable;
         self.source_action_len = text.len;
@@ -1148,7 +1143,6 @@ pub const Preparation = struct {
         };
     }
 
-    /// Counts one replayed image, refusing one the model can't take or one past the request's image limit.
     fn admitImage(self: *Preparation, media: anytype) !void {
         if (self.state.image_capability == .unsupported) return error.ModelImageUnsupported;
         if (model_catalog.imageCostRule(self.settings.provider.slice(), self.settings.model.slice()) == .astra_auto and
@@ -1202,7 +1196,6 @@ pub const Preparation = struct {
         self.state.stage = .tools;
         if (self.settings.operation != .compaction) return .pending;
         if (!self.settings.hostCompacts()) return self.loadItemHeader(.compaction_trigger, 0);
-        // The Host asks the model for the summary it keeps (#1650), with the Session's instructions or its own.
         self.handles[0] = if (self.settings.compaction_instructions) |instructions| .{ .content = instructions } else .{ .text = builtin_summary_instructions };
         return self.loadItemHeader(.summary_request, 0b1);
     }
@@ -1219,7 +1212,6 @@ pub const Preparation = struct {
                     return self.loadItemHeader(.tool, 0b111);
                 },
                 .provider => return self.loadProviderTool(),
-                // The declared-tools read refuses an imported record (Owner.offered).
                 .imported => unreachable,
             }
         }
@@ -3384,7 +3376,6 @@ test "a Host summary replays after a model change in place of the outputs it cov
     revision.session = session;
     revision.configuration.model.state = .value;
     try revision.configuration.model.value.set("model-b");
-    // A trigger every request exceeds: nothing changed since the summary, so the Turn is not compacted again.
     revision.configuration.compaction_trigger.state = .value;
     try revision.configuration.compaction_trigger.value.set("1");
     try std.testing.expect(try setup.storage.configure(&revision, .{}) == .accepted);
@@ -5216,8 +5207,6 @@ test "a history memo that does not match the frozen request is rebuilt in full" 
             .anchor => memo.key.anchor = 1,
             .model => try memo.key.model.set("model-b"),
             .older_view => memo.admission_position = std.math.maxInt(u64),
-            // The index is keyed by Session, so a memo cannot be re-keyed in place;
-            // a Session with no held memo is the reachable form of this mismatch.
             .session => memos.forget(std.testing.io, memo),
         }
         try std.testing.expectEqual(@as(usize, 0), try expectMemoRebuildEqual(&setup, binding, &memos, .{}));

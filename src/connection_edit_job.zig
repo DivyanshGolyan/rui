@@ -1,4 +1,3 @@
-//! Keep one submitted Settings edit in the worker, with one locked readback for an uncertain publication.
 const std = @import("std");
 const connection = @import("connection.zig");
 const host = @import("host_start.zig");
@@ -151,7 +150,6 @@ test "Connection edit job keeps captured text and confirms uncertainty once with
         defer request.destroy(std.testing.allocator);
         @memset(&label, 0);
         @memset(&key, 0);
-        // The captured change keeps the request format the form chose.
         try std.testing.expectEqual(.@"openai-responses/2", request.change.?.add.dialect);
         var fake: Fake = .{ .behavior = behavior };
         const result = request.executeUsing(undefined, "/chosen", &fake);

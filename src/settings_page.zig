@@ -1,17 +1,12 @@
-//! Which part of the Settings dialog the person has open: its rows, or one of the references a row
-//! leads to. The dialog's widget draws whichever this names; only the person's keys and clicks move it.
 const std = @import("std");
 
 pub const Reference = enum { keys, connections };
 
-/// The dialog's rows, top to bottom.
 pub const Row = enum { model, effort, permissions, notifications, sign_in, version, memory, keys, connections };
 
 pub const State = struct {
     open: ?Reference = null,
-    /// The entry of the open reference the person is on (a key, a connection); opening one starts at the top.
     picked: usize = 0,
-    /// The button Enter presses, when Tab has moved the keyboard onto one; null while it is on the list.
     button: ?usize = null,
 
     pub fn referenceOpen(self: State) bool {
@@ -36,7 +31,6 @@ pub const State = struct {
     }
 };
 
-/// Tab moves to the next live button and, past the last, back to the list; Shift+Tab goes the other way.
 fn nextButton(from: ?usize, tab: Tab) ?usize {
     const count = @min(tab.count, 8);
     var at = from;
@@ -53,13 +47,9 @@ fn nextButton(from: ?usize, tab: Tab) ?usize {
 pub const Tab = struct { reverse: bool, count: usize, live: u8 };
 
 pub const Event = union(enum) {
-    /// The person activated the Keys or Connections row.
     opened: Reference,
-    /// The person left the reference, or the dialog closed it.
     closed,
-    /// The person moved to another entry of the open reference (keys or a click).
     picked: usize,
-    /// Tab or Shift+Tab, over the buttons the page draws now: `count` of them, bit N of `live` set when button N acts.
     tabbed: Tab,
 };
 
@@ -92,15 +82,12 @@ test "Tab walks the live buttons in order and back to the list; Shift+Tab walks 
         .{ .from = 3, .reverse = false, .to = null },
         .{ .from = null, .reverse = true, .to = 3 },
         .{ .from = 0, .reverse = true, .to = null },
-        // Idle buttons are skipped both ways.
         .{ .from = null, .reverse = false, .live = 0b1010, .to = 1 },
         .{ .from = 1, .reverse = false, .live = 0b1010, .to = 3 },
         .{ .from = 3, .reverse = true, .live = 0b1010, .to = 1 },
         .{ .from = 1, .reverse = true, .live = 0b1010, .to = null },
-        // Nothing live, or no buttons: the keyboard stays on the list.
         .{ .from = null, .reverse = false, .live = 0, .to = null },
         .{ .from = null, .reverse = true, .count = 0, .live = 0, .to = null },
-        // A focused button that went idle hands Tab on to the next live one.
         .{ .from = 1, .reverse = false, .live = 0b0001, .to = null },
         .{ .from = 2, .reverse = true, .live = 0b0001, .to = 0 },
     }) |case| {

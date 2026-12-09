@@ -33,7 +33,6 @@ const begun = (next: string, sealed = false) => JSON.stringify({ import_id: "7",
 const landed = (dropped: string) => JSON.stringify({ landed: true, dropped_reasoning: dropped } satisfies Schemas["HistoryImportItemReply"]);
 const sealedReply = (sealed: boolean, count: string) => JSON.stringify({ sealed, landed: count } satisfies Schemas["HistoryImportSealReply"]);
 
-/** A Link that answers the import doors from `replies` in order and records what it was sent. */
 function doors(replies: readonly string[]) {
 	const sent: { path: string; body: ImportRequest }[] = [];
 	let at = 0;
@@ -85,7 +84,6 @@ test("a resumed import sends only the items begin says are missing", async () =>
 	const imported = await importHistory(link, { session: "abc123", source: SOURCE, items: ITEMS });
 
 	assert.deepEqual(imported, { importId: "7", sealed: true, landed: 4, sent: 2, skipped: 2, droppedReasoning: 0 });
-	// The item at next_ordinal is sent again, so it lands whatever a crash left missing.
 	assert.deepEqual(ordinalsOf(sent), ["2", "3"]);
 	assert.deepEqual(sent[3]!.body, {
 		version: WIRE_VERSION, kind: "history_import_seal", store: STORE, import_id: "7", item_count: "4",

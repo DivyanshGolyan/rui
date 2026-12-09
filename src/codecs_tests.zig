@@ -294,7 +294,6 @@ fn expectLegacyImageGolden(codec: Codec, compact: bool, actual: []const u8) !voi
         .@"openai-responses/1" => if (compact) @embedFile("codecs/fixtures/image-input/1-compaction.json") else @embedFile("codecs/fixtures/image-input/1-regular.json"),
         .@"openai-responses/2" => if (compact) @embedFile("codecs/fixtures/image-input/2-compaction.json") else @embedFile("codecs/fixtures/image-input/2-regular.json"),
         .@"openai-responses/3" => if (compact) @embedFile("codecs/fixtures/image-input/3-compaction.json") else @embedFile("codecs/fixtures/image-input/3-regular.json"),
-        // /1's request without OpenAI's compaction item, plus the prompt cache key.
         .@"open-responses/1" => if (compact) unreachable else @embedFile("codecs/fixtures/image-input/open-regular.json"),
         .@"anthropic-messages/1" => unreachable,
     };
@@ -516,7 +515,6 @@ test "a summary request asks for the summary after the history and forbids calls
         };
         try std.testing.expect(std.mem.indexOf(u8, bytes, summary) != null);
         if (codec == .@"open-responses/1") {
-            // Its servers may accept only tool_choice "auto", so it asks in words and keeps the tool list.
             try std.testing.expectStringEndsWith(bytes, "],\"tools\":[],\"text\":{\"verbosity\":\"low\"}}");
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "tool_choice"));
         } else {
