@@ -901,6 +901,27 @@ pub const PartsPressure = struct {
     };
 };
 
+const Prepared = union(enum) {
+    compact,
+    parts: u64,
+
+    fn of(adjusted: ?u64) Prepared {
+        const limit = adjusted orelse return .compact;
+        return .{ .parts = @min(limit, std.math.maxInt(i64)) };
+    }
+};
+
+test "a ready preparation still over the band compacts, and one inside it guards parts at the adjusted limit capped to i64" {
+    const Row = struct { adjusted: ?u64, want: Prepared };
+    for ([_]Row{
+        .{ .adjusted = null, .want = .compact },
+        .{ .adjusted = 0, .want = .{ .parts = 0 } },
+        .{ .adjusted = 4096, .want = .{ .parts = 4096 } },
+        .{ .adjusted = std.math.maxInt(i64), .want = .{ .parts = std.math.maxInt(i64) } },
+        .{ .adjusted = std.math.maxInt(u64), .want = .{ .parts = std.math.maxInt(i64) } },
+    }) |row| try std.testing.expectEqual(row.want, Prepared.of(row.adjusted));
+}
+
 pub const AdmissionPreparation = struct {
     kind: ?ModelAdmissionKind = null,
     phase: enum { idle, candidate, weighing, ready } = .idle,
@@ -966,7 +987,7 @@ pub const AdmissionPreparation = struct {
     }
 };
 
-pub const Pressure = enum { weighed, over };
+pub const Pressure = turn_policy.Pressure;
 
 const within_pressure = rsql.Write(.{
     .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
@@ -1478,42 +1499,45 @@ pub const AdmitModel = struct {
         var weighed: ?PressureGuard = null;
         if (try takeContext(&compaction, facts, replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice()), session_ref)) |coverage| {
             purpose = turn_policy.nextPurpose(compaction);
-            if (purpose != .compaction) if (turn_policy.compactingBytes(compaction)) |limit| switch (t.input.pressure) {
-                .over => purpose = .compaction,
-                .weighed => {
-                    const prepared = t.input.preparation;
-                    if (prepared.matches(t.input.kind, selection, facts, coverage) and prepared.phase == .ready) {
-                        selection.cutoff = prepared.selection.cutoff;
-                        selection.selected = prepared.selection.selected;
-                        selection.skills = prepared.selection.skills;
-                        prepared.read.total.apply(&compaction, facts.provider, facts.model.slice());
-                        const adjusted_limit = turn_policy.compactingBytes(compaction);
-                        if (adjusted_limit == null) {
-                            purpose = .compaction;
-                        } else weighed = .{ .parts = .{
+            const prepared = t.input.preparation;
+            switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), t.input.pressure, .{
+                .matching = prepared.matches(t.input.kind, selection, facts, coverage),
+                .ready = prepared.phase == .ready,
+            })) {
+                .unguarded => {},
+                .compact => purpose = .compaction,
+                .prepared => {
+                    selection.cutoff = prepared.selection.cutoff;
+                    selection.selected = prepared.selection.selected;
+                    selection.skills = prepared.selection.skills;
+                    prepared.read.total.apply(&compaction, facts.provider, facts.model.slice());
+                    switch (Prepared.of(turn_policy.compactingBytes(compaction))) {
+                        .compact => purpose = .compaction,
+                        .parts => |limit| weighed = .{ .parts = .{
                             .session = facts.session,
                             .covered = coverage.covered,
                             .frontier = coverage.frontier,
                             .results = coverage.results,
-                            .limit = @min(adjusted_limit.?, std.math.maxInt(i64)),
+                            .limit = limit,
                             .manifest_bytes = prepared.read.total.manifest_bytes,
                             .text_bytes = prepared.read.total.text_bytes,
                             .cutoff = selection.cutoff.get(),
-                        } };
-                    } else {
-                        prepared.capture(t.input.kind, selection, facts, coverage);
-                        prepared.phase = .candidate;
-                        weighed = .{ .plain = .{
-                            .session = facts.session,
-                            .covered = coverage.covered,
-                            .frontier = coverage.frontier,
-                            .results = coverage.results,
-                            .limit = @min(limit, std.math.maxInt(i64)),
-                            .cutoff = selection.cutoff.get(),
-                        } };
+                        } },
                     }
                 },
-            };
+                .candidate => |limit| {
+                    prepared.capture(t.input.kind, selection, facts, coverage);
+                    prepared.phase = .candidate;
+                    weighed = .{ .plain = .{
+                        .session = facts.session,
+                        .covered = coverage.covered,
+                        .frontier = coverage.frontier,
+                        .results = coverage.results,
+                        .limit = @min(limit, std.math.maxInt(i64)),
+                        .cutoff = selection.cutoff.get(),
+                    } };
+                },
+            }
         }
         t.admitting = .{
             .session = facts.session,

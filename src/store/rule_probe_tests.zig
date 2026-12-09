@@ -1,6 +1,3 @@
-//! SH-180: one probe per node kind of the rule language. Each probe states its answer by hand, and the
-//! evaluator, SQLite and MySQL must all give that answer. A comptime check fails the build when a node kind
-//! has no probe that mentions it.
 const std = @import("std");
 const rsql = @import("rsql.zig");
 const rules = @import("rules/rule.zig");
@@ -47,9 +44,6 @@ const mysql_world = [_][]const u8{
     "INSERT INTO probe_child VALUES (10,1,5),(11,1,5),(12,2,9),(13,3,NULL),(14,3,7)",
 };
 
-/// One probe: `expr` is evaluated over the probe_parent row whose id is `row`, with `params` bound.
-/// `sqlite` and `mysql` are false only where rsql cannot render the expression for that engine (see the
-/// probe's comment).
 const Probe = struct {
     expr: Expr,
     row: i64,
@@ -62,14 +56,12 @@ const Probe = struct {
 const label_column = rules.of("p.label", .{});
 
 const probes = [_]Probe{
-    // col and the leaves: int, text, null_value
     .{ .expr = rules.of("p.score", .{}), .row = 1, .answer = .{ .int = 5 } },
     .{ .expr = rules.of("p.score", .{}), .row = 2, .answer = .null },
     .{ .expr = rules.of("7", .{}), .row = 1, .answer = .{ .int = 7 } },
     .{ .expr = rules.of("'x'", .{}), .row = 1, .answer = .{ .text = "x" } },
     .{ .expr = rules.of("NULL", .{}), .row = 1, .answer = .null },
 
-    // cmp: every operator, with `<>` and `!=` both
     .{ .expr = rules.of("p.score=5", .{}), .row = 1, .answer = .{ .int = 1 } },
     .{ .expr = rules.of("p.score<>5", .{}), .row = 3, .answer = .{ .int = 1 } },
     .{ .expr = rules.of("p.score!=5", .{}), .row = 1, .answer = .{ .int = 0 } },
@@ -78,50 +70,38 @@ const probes = [_]Probe{
     .{ .expr = rules.of("p.score>6", .{}), .row = 3, .answer = .{ .int = 1 } },
     .{ .expr = rules.of("p.score>=7", .{}), .row = 3, .answer = .{ .int = 1 } },
 
-    // is_null, is_not_null
     .{ .expr = rules.of("p.score IS NULL", .{}), .row = 2, .answer = .{ .int = 1 } },
     .{ .expr = rules.of("p.score IS NOT NULL", .{}), .row = 2, .answer = .{ .int = 0 } },
 
-    // not: NOT of an unknown stays unknown
     .{ .expr = rules.of("NOT (p.score=5)", .{}), .row = 2, .answer = .null },
 
-    // all and any: three-valued AND and OR
     .{ .expr = rules.of("p.score=5 AND p.label='b'", .{}), .row = 2, .answer = .null },
     .{ .expr = rules.of("p.score=5 OR p.label='b'", .{}), .row = 2, .answer = .{ .int = 1 } },
 
-    // one_of: built directly, because its text does not round-trip through rules.of
     .{ .expr = .{ .one_of = .{ .value = &label_column, .set = &.{ "a", "b" } } }, .row = 1, .answer = .{ .int = 1 } },
     .{ .expr = .{ .one_of = .{ .value = &label_column, .set = &.{ "a", "b" } } }, .row = 3, .answer = .null },
 
-    // coalesce
     .{ .expr = rules.of("coalesce(p.score,-1)", .{}), .row = 2, .answer = .{ .int = -1 } },
 
-    // case: an unknown WHEN falls through to ELSE
     .{ .expr = rules.of("CASE WHEN p.score=5 THEN 'x' ELSE 'y' END", .{}), .row = 2, .answer = .{ .text = "y" } },
 
-    // exists, count
     .{ .expr = rules.of("EXISTS(SELECT 1 FROM probe_child c WHERE c.parent_id=p.id)", .{}), .row = 1, .answer = .{ .int = 1 } },
     .{ .expr = rules.of("EXISTS(SELECT 1 FROM probe_child c WHERE c.parent_id=p.id)", .{}), .row = 4, .answer = .{ .int = 0 } },
     .{ .expr = rules.of("(SELECT count(*) FROM probe_child c WHERE c.parent_id=p.id)", .{}), .row = 1, .answer = .{ .int = 2 } },
 
-    // scalar: the greatest child score (ties have equal values, so no ScalarRows), then the least
     .{ .expr = rules.of("(SELECT c.score FROM probe_child c WHERE c.parent_id=p.id ORDER BY c.score DESC LIMIT 1)", .{}), .row = 1, .answer = .{ .int = 5 } },
     .{ .expr = rules.of("(SELECT c.score FROM probe_child c WHERE c.parent_id=p.id ORDER BY c.score DESC LIMIT 1)", .{}), .row = 2, .answer = .{ .int = 9 } },
     .{ .expr = rules.of("(SELECT c.score FROM probe_child c WHERE c.parent_id=p.id ORDER BY c.score DESC LIMIT 1)", .{}), .row = 3, .answer = .{ .int = 7 } },
     .{ .expr = rules.of("(SELECT c.score FROM probe_child c WHERE c.parent_id=p.id ORDER BY c.score DESC LIMIT 1)", .{}), .row = 4, .answer = .null },
     .{ .expr = rules.of("(SELECT c.score FROM probe_child c WHERE c.parent_id=p.id ORDER BY c.score LIMIT 1)", .{}), .row = 3, .answer = .null },
 
-    // between, in_list: unknown operands make the result unknown
     .{ .expr = rules.of("p.score BETWEEN 1 AND 6", .{}), .row = 1, .answer = .{ .int = 1 } },
     .{ .expr = rules.of("p.score BETWEEN 1 AND 6", .{}), .row = 2, .answer = .null },
     .{ .expr = rules.of("p.score IN (5,NULL)", .{}), .row = 1, .answer = .{ .int = 1 } },
     .{ .expr = rules.of("p.score IN (5,NULL)", .{}), .row = 4, .answer = .null },
 
-    // group: parentheses around a single expression
     .{ .expr = rules.of("(p.score=5)", .{}), .row = 1, .answer = .{ .int = 1 } },
 
-    // call: the rsql-backed calls. `length` is not rsql-renderable (it is refused on a non-bytes column, and
-    // rsql has no bytes-column list), so it is checked on the evaluator only.
     .{ .expr = rules.of("length(p.label)", .{}), .row = 1, .answer = .{ .int = 1 }, .sqlite = false, .mysql = false },
     .{ .expr = rules.of("@octets(p.label)", .{}), .row = 4, .answer = .{ .int = 0 } },
     .{ .expr = rules.of("@same(p.score,p.score)", .{}), .row = 2, .answer = .{ .int = 1 } },
@@ -130,7 +110,6 @@ const probes = [_]Probe{
     .{ .expr = rules.of("@initial(p.label,'ab')", .{}), .row = 3, .answer = .null },
     .{ .expr = rules.of("@charset(p.label,'a-z')", .{}), .row = 4, .answer = .{ .int = 1 } },
 
-    // param: rsql refuses ?N on MySQL, so MySQL is not checked; SQLite and the evaluator bind the value.
     .{ .expr = rules.of("coalesce(p.score,?1)", .{}), .row = 2, .answer = .{ .int = 42 }, .params = &.{.{ .int = 42 }}, .mysql = false },
 };
 

@@ -416,9 +416,7 @@ fn failureReportText() !void {
         .{ .query = "messageonlyword", .hits = 1 },
         .{ .query = "bothcode: bothmessage", .hits = 1 },
         .{ .query = "longstart", .hits = 1 },
-        // The cut mark is part of the rendering, so a search can find where a part was cut.
         .{ .query = "yy…", .hits = 1 },
-        // The outcome code is not the provider's words.
         .{ .query = "provider_http_400", .hits = 0 },
     };
     for (cases) |case| {
@@ -801,7 +799,6 @@ test "corpus search lists every Session whose label holds every word ahead of Ac
     try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("cleanup schema") } }, out);
     try std.testing.expect(out.status == .ready);
     try std.testing.expectEqual(@as(u8, 3), out.count);
-    // Newest Session first among names, then the Activity hit.
     const kinds = [_]api.Kind{ .label, .label, .user };
     const sessions = [_][]const u8{ archived.slice(), named.slice(), other.slice() };
     for (kinds, sessions, out.hits[0..3]) |kind, session, *hit| {
@@ -815,7 +812,6 @@ test "corpus search lists every Session whose label holds every word ahead of Ac
     try std.testing.expectEqualStrings("Schema cleanup", name.witnesses[0].snippet.slice());
     try std.testing.expectEqual(@as(u16, 7), name.witnesses[0].highlights[0].offset);
     try std.testing.expectEqual(@as(u16, 7), name.witnesses[0].highlights[0].length);
-    // A name hit opens at the Session's newest Activity.
     const activity = try arena.create(protocol.ActivityFacts);
     try storage.activityPage(&.{ .session = named, .direction = .backward, .limit = 1 }, activity);
     try std.testing.expectEqual(activity.items[0].position, name.position);
@@ -823,7 +819,6 @@ test "corpus search lists every Session whose label holds every word ahead of Ac
     try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema"), .archive = .active, .kinds = .initOne(.label) } }, out);
     try std.testing.expect(out.count == 1 and out.hits[0].session.eql(named.slice()) and out.next == null);
 
-    // Pages of one list every match exactly once: both names, then the message, then nothing more.
     for ([_]?api.Kinds{ null, .initOne(.label) }) |only| {
         const expected: []const api.Kind = if (only == null) &.{ .label, .label, .user } else &.{ .label, .label };
         var request: api.Request = .{ .start = .{ .query = try api.Query.from("schema cleanup"), .limit = 1, .kinds = only orelse .full } };

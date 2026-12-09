@@ -19,9 +19,6 @@ import tokenize
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = 'tests/ci/flake_sources.json'
 RULES = ('fixed_sleep', 'unsignaled_poll', 'flake_masking', 'test_double', 'unfenced_keys', 'screen_wait')
-# Keys reach a TUI through human_cli_fixture.settled_frame, whose write carries a fence; a raw write to a PTY master
-# can't tell when the TUI has handled it. Each of these helpers waits for text on screen instead of the TUI's settled
-# report (#3153).
 SCREEN_WAITS = frozenset(('keyed_frame', 'read_terminal', 'command_frame', 'overview_frame', 'await_screen', 'next_frame',
                           'open_new_chat', 'model_choice_frame', 'chat_info_frame', 'panel_frame'))
 
@@ -278,7 +275,6 @@ def trusted_allowance(root=ROOT):
         named = {rule for rules in data.values() for rule in rules}
         if named >= set(RULES) - {'fixed_sleep'}:
             return data
-        # A rule the base allowance never names starts from what the base already holds, and only shrinks from there.
         for path, rules in inventory_sources(trusted_sources(root, base)).items():
             for rule, count in rules.items():
                 if rule not in named and rule != 'fixed_sleep':

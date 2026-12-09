@@ -11,10 +11,7 @@ import weakref
 
 HORIZONTAL_RULE = "─"
 VERTICAL_DIVIDER = "│"
-# Rules and dividers drawn before the solid glyphs; old recipes and frames still carry them.
 LEGACY_HORIZONTAL_RULE = "┄"
-# The composer is a closed line box: its top rule starts with ╭ and ends in ╮, its bottom rule starts with ╰ and ends in ╯,
-# its rows are closed by │ on both sides with text from two cells in, and its footer sits on the bottom rule.
 BOX_TOP_LEFT = "╭"
 BOX_TOP_RIGHT = "╮"
 BOX_BOTTOM_LEFT = "╰"
@@ -27,12 +24,9 @@ DIVIDER_PATTERN = "[" + re.escape("".join(DIVIDER_GLYPHS)) + "]"
 
 PANE_COLUMN = 40
 JUNCTION_GLYPHS = ("┼", "┤", "+")
-# The sidebar is a closed card: every row starts with its left side or corner in column 0 and ends with its right side or
-# corner in the column before PANE_COLUMN, which is page ground between the card and the chat.
 LIST_TABS = "Chats  Archived"
 CARD_LEFT_GLYPHS = ("│", "╭", "╰", "|", "+")
 CARD_RIGHT_GLYPHS = ("│", "╮", "╯", "|", "+")
-# The overview tab row's New button icon on a Unicode terminal, read from its one owner so a relabel moves the tests too.
 NEW_ICON = re.search(r'^pub const new_icon = "([^"]+)";$',
                      (pathlib.Path(__file__).resolve().parents[2] / "src/overview_view.zig").read_text(encoding="utf-8"),
                      re.MULTILINE).group(1)
@@ -60,14 +54,11 @@ def split_pane_row(row, column=None):
 
 
 def _split_card_row(row):
-    """A row beside the sidebar card: (the card's row without its right edge, that edge and the ground after it, the chat
-    pane's row), or None when the row is not a card row."""
     if not row.startswith(CARD_LEFT_GLYPHS):
         return None
     offset = 0
     for index, char in enumerate(row):
         if offset == PANE_COLUMN - 1:
-            # The ground after the edge tells the card from a box that merely starts in column 0 and is 40 cells wide.
             if char in CARD_RIGHT_GLYPHS and row[index + 1:index + 2] == " ":
                 return row[:index], row[index:index + 2], row[index + 2:]
             return None
@@ -96,27 +87,19 @@ BOX_BOTTOM_CORNERS = (BOX_BOTTOM_RIGHT, "+")
 BOX_TOP_LEFT_CORNERS = (BOX_TOP_LEFT, "+")
 BOX_BOTTOM_LEFT_CORNERS = (BOX_BOTTOM_LEFT, "+")
 BOX_SIDES = (VERTICAL_DIVIDER, "|")
-# Text starts this many cells in from the box's left edge: the side line and one cell of ground.
 BOX_TEXT_INSET = 2
 LEGACY_PROMPTS = ("›", ">")
 PLACEHOLDER = "What shall we work on?"
 
 
 class ComposerBox(collections.namedtuple("ComposerBox", "top bottom column rows boxed")):
-    """The composer as drawn: `top` and `bottom` are its rule rows, `column` the screen column where typing starts (two
-    cells in from the box's left edge, after the │ and one cell of ground), and `rows` each row between the rules read
-    from that column with both sides dropped. `boxed` is False for plain rules: a permission card in the box's place,
-    or a build from before the box."""
     __slots__ = ()
 
     def row(self, y):
-        """The text on screen row `y` inside the box, or None when `y` is not between its rules."""
         return self.rows[y - self.top - 1] if self.top < y < self.bottom else None
 
 
 def box_rule(pane, corners=BOX_TOP_CORNERS + BOX_BOTTOM_CORNERS):
-    """A rule row of the composer box: it closes in ─ and a corner. A name sits inline on the top rule and the footer
-    on the bottom one, which a panel's footer may start at the box's edge."""
     body = pane.strip(" ")
     return len(body) >= 2 and body[-2] in RULE_GLYPHS and body[-1] in corners
 
@@ -127,10 +110,6 @@ def _uniform_rule(pane):
 
 
 def composer_box(screen):
-    """The composer, found by its closed line box: a top rule starting with ╭ and closing in ╮ (+ in ASCII), rows closed
-    by │ (|) on both edges, and a bottom rule starting with ╰ and closing in ╯ (+) that carries the footer. The lowest such
-    box on screen is the composer; the session list's card, whose top edge carries the tabs, is not. A box open on the left (a build before the box closed) is read from its left edge. Without the corners (a permission card, or a build before the box) the last two
-    uniform rule rows bound it."""
     lines = screen.split("\n")
     for bottom in range(len(lines) - 1, 0, -1):
         sidebar, divider, pane = split_pane_row(lines[bottom])
@@ -145,18 +124,13 @@ def composer_box(screen):
                 break
             if box_rule(text, BOX_TOP_CORNERS):
                 if LIST_TABS in text:
-                    # The session list's card is drawn with the same box and carries its tabs on the top edge.
                     break
-                # The box's left edge is the column of ╭ on the top rule and ╰ on the bottom one; every row between
-                # draws │ there too. A name or footer padded with spaces never shifts it: the leading spaces are the edge.
                 edge = len(text) - len(text.lstrip(" "))
                 corners = text[edge:edge + 1] in BOX_TOP_LEFT_CORNERS and pane[edge:edge + 1] in BOX_BOTTOM_LEFT_CORNERS
                 if corners and all(row[edge:edge + 1] in BOX_SIDES for row in rows):
                     return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge + BOX_TEXT_INSET,
                                        tuple(row[edge + BOX_TEXT_INSET:-1].rstrip() for row in reversed(rows)), True)
                 if not corners:
-                    # The open-left box (the before side of a frame comparison): text starts at the left edge, where one
-                    # of the two rules starts unless a name or footer padded with a space starts there instead.
                     edge = min(len(rule) - len(rule.lstrip(" ")) for rule in (text, pane))
                     if all(not row[:edge].strip() for row in rows):
                         return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge,
@@ -175,15 +149,11 @@ def composer_box(screen):
 
 
 def _legacy_row(pane):
-    # Builds before the open box (the before side of a frame comparison) led the draft with a › prompt (> in ASCII).
     text = pane.strip()
     return "" if text in LEGACY_PROMPTS else text.removeprefix("› ").removeprefix("> ")
 
 
 def composer_drawing(width, rows=("",), footer="", right=""):
-    """The composer box `width` cells wide as Rui draws it, with `rows` between its rules and the footer's `footer` and
-    `right` ends on the bottom rule: the frame an oracle's own test feeds it. Each row is │, one cell of ground, the text
-    from two cells in, ground, and │."""
     lead = HORIZONTAL_RULE * 1 + (f" {footer} " if footer else "")
     tail = f" {right} {HORIZONTAL_RULE}" if right else ""
     inner = width - 2 * BOX_TEXT_INSET
@@ -193,31 +163,26 @@ def composer_drawing(width, rows=("",), footer="", right=""):
 
 
 def composer_shown(screen):
-    """The open composer box is on screen: a chat, or the overview's launch chat, takes typing."""
     box = composer_box(screen)
     return box is not None and box.boxed
 
 
 def composer_bounds(screen):
-    """Rows of the composer's top and bottom rules, or None when no composer is on screen."""
     box = composer_box(screen)
     return None if box is None else (box.top, box.bottom)
 
 
 def composer_text(screen):
-    """The composer's rows between its rules as a reader sees them, or None when no composer is on screen."""
     box = composer_box(screen)
     return None if box is None else "\n".join(box.rows)
 
 
 def composer_ready(screen, x, y):
-    """The chat takes typing: the composer is drawn, not opening, and the cursor is on one of its rows."""
     box = composer_box(screen)
     return "Opening…" not in screen and box is not None and box.row(y) is not None and x >= box.column
 
 
 def composer_empty(screen, y):
-    """The composer row `y` shows no draft: blank, or the placeholder."""
     box = composer_box(screen)
     return box is not None and box.row(y) in ("", PLACEHOLDER)
 
@@ -225,16 +190,12 @@ def composer_empty(screen, y):
 def chat_footer_row(screen):
     bounds = composer_bounds(screen)
     assert bounds is not None, ("composer rules", screen)
-    # The footer sits on the box's bottom rule. Below a plain rule, or a bare box bottom (the draft inside a permission
-    # card), the footer keeps its own row.
     line = composer_line(screen, bounds[1]).strip()
     inline = line.endswith(BOX_BOTTOM_CORNERS) and line.strip("".join(RULE_GLYPHS + BOX_BOTTOM_CORNERS + BOX_BOTTOM_LEFT_CORNERS) + " ")
     return bounds[1] if inline else bounds[1] + 1
 
 
 def footer_text(screen):
-    """The composer's inline footer as a reader sees it: the lead rule, the ╰ at its left edge and the closing ─╯ dropped,
-    rule gaps as spaces. In ASCII a gap is a run of - between spaces, so a - inside a model name stays."""
     inline = composer_line(screen, chat_footer_row(screen)).rstrip()
     inline = inline[:-1] if inline.endswith(BOX_BOTTOM_CORNERS) else inline
     inline = re.sub(HORIZONTAL_RULE + "+|(?<= )-+(?= )", lambda match: " " * len(match.group()),
@@ -261,7 +222,6 @@ BACKGROUND = (0x28, 0x2c, 0x34)
 
 
 Placement = collections.namedtuple("Placement", "x y columns rows png")
-# The cell size in pixels the capture's terminal has; a pty that reports pixels to Rui must report this one.
 CELL_PIXELS = (8, 16)
 GRAPHICS_START = b"\x1b_G"
 
@@ -284,15 +244,10 @@ def names_chat(title, label):
 
 
 def chat_footer_shown(frame):
-    """A chat's composer is on screen with its footer on the bottom rule."""
     return composer_bounds(frame) is not None and footer_text(frame) != ""
 
 
 def overview_selected(capture, label):
-    """Whether the overview's selection is on `label`. A row's selection is the tint alone (never bold), so the
-    label's first cell must be painted unlike the gap after the Chats tab; a control on the tab row (a tab or the
-    `✚` New button) shows the keyboard cursor as an underline instead. A label on the tab row is read there; any
-    other label is its first drawn match."""
     for row, cells in zip(capture.completed.splitlines(), capture.completed_cells):
         start = row.find("Chats")
         if start < 0 or "Archived" not in row:
@@ -433,17 +388,10 @@ ESCAPE = b"\x1b[27u"
 
 
 def fence_key(fence):
-    """A key no terminal sends; the TUI reports it settled once it has handled every key before it."""
     return f"\x1b[{FENCE_BASE + fence}u".encode()
 
 
 class KittyGraphics:
-    """The kitty graphics a terminal holds: PNG uploads by id and the placements drawn at the cursor.
-
-    libghostty-vt answers the graphics query but exposes no images, so the capture reads the APC commands itself
-    and draws each placement over the cells. Only what Rui sends is modelled: PNG (f=100) uploads, chunked with
-    m=1, placements (a=p) with c and r, and deletes (a=d, all placements or one image with d=i/I)."""
-
     def __init__(self):
         self.images, self.placements = {}, []
         self.loading = None
@@ -490,7 +438,6 @@ class ScreenCapture:
         self.terminal, self.state = Handle(), Handle()
         self.rows_iterator, self.row_cells = Handle(), Handle()
         assert lib.ghostty_terminal_new(None, ctypes.byref(self.terminal), columns, rows) == 0
-        # The cell pixel size a resize gives, so in-band size reports carry pixels from the first frame.
         assert lib.ghostty_terminal_resize(self.terminal, columns, rows, *CELL_PIXELS) == 0
         for create, handle in ((lib.ghostty_render_state_new, self.state),
                                (lib.ghostty_render_state_row_iterator_new, self.rows_iterator),
@@ -629,7 +576,6 @@ class ScreenCapture:
                 self.reply(data)
 
     def cells(self, data):
-        """Writes data to the terminal, reading each kitty graphics command at the cursor it was sent at."""
         data, self.graphics_pending = self.graphics_pending + data, b""
         while (start := data.find(GRAPHICS_START)) >= 0:
             end = data.find(b"\x1b\\", start)
@@ -647,7 +593,6 @@ class ScreenCapture:
             self.write_cells(data[start:end + 2])
             data = data[end + 2:]
         else:
-            # Hold back a command start cut by the read, so the next read finds it whole.
             held = next((length for length in range(min(len(GRAPHICS_START) - 1, len(data)), 0, -1)
                          if data.endswith(GRAPHICS_START[:length])), 0)
             if held:
@@ -697,13 +642,11 @@ class ScreenCapture:
             pass
 
     def feed_frames(self, data):
-        """Frames in data; a settled report records the frame drawn before it and is not shown."""
         self.settle_pending += data
         while (match := SETTLED.search(self.settle_pending)) is not None:
             yield from self._feed_frames(self.settle_pending[:match.start()])
             self.settled, self.settled_frame = int(match[1]), self.completed
             self.settle_pending = self.settle_pending[match.end():]
-        # Hold back a report that has not fully arrived, or the start of one.
         pending = self.settle_pending
         cut = pending.rfind(SETTLED_PREFIX)
         if cut < 0:
@@ -826,9 +769,6 @@ class ScreenCapture:
                 and unicodedata.normalize("NFC", marker) in self.completed)
 
     def draft(self, text, caret):
-        """The composer's cursor row shows exactly `text` from the box's left edge, with the cursor `caret` cells along.
-        Empty text matches a blank row or the placeholder, drawn quieter than the row's own ink so typed text cannot
-        pass for it."""
         if self.synchronized or self.generation == 0 or "Opening…" in self.completed:
             return False
         cursor = self.screen.cursor
@@ -838,7 +778,6 @@ class ScreenCapture:
             return False
         if text or line != PLACEHOLDER:
             return line == unicodedata.normalize("NFC", text).rstrip()
-        # One cell per column; the padding after the placeholder carries the ink typed text is drawn in.
         cells = self.completed_cells[cursor.y][box.column:]
         placeholder, ink = cells[:len(PLACEHOLDER)], cells[len(PLACEHOLDER)]
         return all((cell.fg, cell.fg_rgb, cell.faint) != (ink.fg, ink.fg_rgb, ink.faint) for cell in placeholder)

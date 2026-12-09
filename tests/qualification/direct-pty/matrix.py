@@ -15,7 +15,7 @@ import threading
 import time
 import traceback
 
-import driver  # noqa: F401, puts tests/integration on sys.path
+import driver
 import host_process
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -76,8 +76,6 @@ def inventory():
             "expected": "one\ntwo"},
         {"name": "mouse-x10-split", "scenario": "editor", "chunks":
             [chunk(b"a\x1b[M"), chunk(b" isZ\r", 0.02)], "expected": "aZ"},
-        # A bare Esc with text asks to clear: the notice proves the Esc expired alone before any other key, since an
-        # Esc joined to a later key reads as Alt+that key and shows no notice. Left at the draft's start then leaves.
         {"name": "bare-esc-expiry", "scenario": "editor", "chunks":
             [chunk(b"ab\x1b"), chunk(b"", 0.15)], "esc_notice": "esc again to clear",
             "leave_chunks": [chunk(b"\x1b[D\x1b[D\x1b[D")], "reopen_draft": "ab", "reopen_caret": 0, "submit_chunks": [chunk(b"Z\r")], "expected": "Zab"},
@@ -89,7 +87,6 @@ def inventory():
         rows.append({"name": name, "scenario": "rejection", "chunks": [chunk(data)]})
     rows.append({"name": "recovery-raw", "scenario": "recovery", "chunks": [chunk(b"\x12")]})
     for name, enter in (("key-up-csi", b"\x1b[A"), ("key-up-ss3", b"\x1bOA")):
-        # Arrow Up recalls the sent message, so it does not scroll; ↓ past the newest message empties the box.
         rows.append({"name": name, "scenario": "navigation", "chunks": [chunk(enter)],
                      "return_chunks": [chunk(b"\x1b[B")], "chat_info": False, "recall": "seed history"})
     for name, enter, leave, pages, lines in (
@@ -101,7 +98,7 @@ def inventory():
         ("key-end-ss3-f", b"\x1b[5~", b"\x1bOF", 1, 0),
         ("key-end-csi-4", b"\x1b[5~", b"\x1b[4~", 1, 0),
         ("key-esc", b"\x1b[5~", b"\x1b", 1, 0),
-        ("chat-info", b"", b"\x1b", 0, 0),  # opened by a click on the footer, sent by the scenario
+        ("chat-info", b"", b"\x1b", 0, 0),
     ):
         vector = {"name": name, "scenario": "navigation", "chunks": [chunk(enter)],
                   "return_chunks": [chunk(leave)], "chat_info": name == "chat-info",

@@ -1258,7 +1258,6 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("chatgpt-plan-integration", result["native_targets"])
 
     def test_codex_credential_values_keep_portable_and_native_owner_checks(self):
-        # The Host reads MCP sign-in records through codex_credentials' private files, so the server suite owns these too.
         for path in ("src/codex_credential_policy.zig", "src/codex_token_wire.zig"):
             result = select([path], "review", AVAILABLE)
             native = ["codex-credential-integration", "test", "test-logic"]
@@ -2628,7 +2627,6 @@ case "$(basename "$1")" in control_integration.py) exit 42 ;; esac
                                    "activity", "preferences", "parallel-execution-batch", "notice", "mysql-admin"],
                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as driver:
                 try:
-                    # Release one held fixture only while two hold slots, so a third start can only be an overrun.
                     for released in range(fixtures):
                         held = lambda: sorted(root.glob("held.*"))
                         wait_for(lambda: len(held()) >= min(2, fixtures - released), "fixtures to fill the slots",
@@ -3018,8 +3016,6 @@ class MysqlTestModulesTest(unittest.TestCase):
 
 
 class StoreLiveMysqlLegTest(unittest.TestCase):
-    """A code change to a Store source runs the PR's live MySQL 8.4 Store leg, which holds the plan tests."""
-
     def selection(self, path, contents=None):
         return select([path], "review", AVAILABLE, contents=contents, reach=fixture_reach.load("none"))
 
