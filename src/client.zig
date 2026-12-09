@@ -3453,6 +3453,45 @@ fn sendSource(
     return .{ .done = reply };
 }
 
+const RequestHeadFields = struct {
+    route: []const u8,
+    length: u64,
+    environment_bytes: ?u64,
+    instance: ?*const protocol.InstanceId,
+    drop_reply: ?[]const u8,
+};
+
+/// A POST's HTTP head: the body is the environment block, when there is one, then `length` bytes.
+fn requestHead(buffer: []u8, fields: RequestHeadFields) error{NoSpaceLeft}![]const u8 {
+    var out = std.Io.Writer.fixed(buffer);
+    const environment_bytes = fields.environment_bytes orelse 0;
+    out.print("POST {s} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{ fields.route, environment_bytes + fields.length }) catch return error.NoSpaceLeft;
+    if (fields.environment_bytes) |bytes| out.print("X-Rui-Environment-Bytes: {d}\r\n", .{bytes}) catch return error.NoSpaceLeft;
+    if (fields.instance) |id| out.print("X-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)}) catch return error.NoSpaceLeft;
+    if (fields.drop_reply) |drop| out.print("X-Rui-Test-Drop-Reply: {s}\r\n", .{drop}) catch return error.NoSpaceLeft;
+    out.writeAll("\r\n") catch return error.NoSpaceLeft;
+    return out.buffered();
+}
+
+test "a request head carries the environment, Host instance and test drop headers only when given" {
+    const prefix = "POST /r HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: ";
+    const wire = "\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n";
+    const id: protocol.InstanceId = @splat(0xab);
+    const hex = "abababababababababababababababab";
+    const Row = struct { fields: RequestHeadFields, want: []const u8 };
+    var buffer: [512]u8 = undefined;
+    for ([_]Row{
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = null }, .want = prefix ++ "7" ++ wire ++ "\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = 3, .instance = null, .drop_reply = null }, .want = prefix ++ "10" ++ wire ++ "X-Rui-Environment-Bytes: 3\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 0, .environment_bytes = 0, .instance = null, .drop_reply = null }, .want = prefix ++ "0" ++ wire ++ "X-Rui-Environment-Bytes: 0\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = &id, .drop_reply = null }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Host-Instance: " ++ hex ++ "\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = "after" }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Test-Drop-Reply: after\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = 3, .instance = &id, .drop_reply = "after" }, .want = prefix ++ "10" ++ wire ++ "X-Rui-Environment-Bytes: 3\r\nX-Rui-Host-Instance: " ++ hex ++ "\r\nX-Rui-Test-Drop-Reply: after\r\n\r\n" },
+    }) |row| try std.testing.expectEqualStrings(row.want, try requestHead(&buffer, row.fields));
+    var small: [16]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, requestHead(&small, .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = null }));
+}
+
 fn uploadRequest(
     requests: Requests,
     fd: std.posix.fd_t,
@@ -3466,20 +3505,15 @@ fn uploadRequest(
     until: ?i128,
 ) !void {
     var header_buffer: [512]u8 = undefined;
-    const environment_bytes = if (environment) |value| value.bytes() else 0;
-    var used = (try std.fmt.bufPrint(&header_buffer, "POST {s} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{ route, environment_bytes + length })).len;
-    if (environment != null) {
-        used += (try std.fmt.bufPrint(header_buffer[used..], "X-Rui-Environment-Bytes: {d}\r\n", .{environment_bytes})).len;
-    }
-    if (instance) |id| {
-        used += (try std.fmt.bufPrint(header_buffer[used..], "X-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)})).len;
-    }
-    if (requests.drop_reply) |drop| {
-        std.debug.assert(std.meta.eql(timing, ResponseTiming.mutation));
-        used += (try std.fmt.bufPrint(header_buffer[used..], "X-Rui-Test-Drop-Reply: {s}\r\n", .{drop})).len;
-    }
-    used += (try std.fmt.bufPrint(header_buffer[used..], "\r\n", .{})).len;
-    try writeAllRequest(requests, fd, header_buffer[0..used], until);
+    if (requests.drop_reply != null) std.debug.assert(std.meta.eql(timing, ResponseTiming.mutation));
+    const head = try requestHead(&header_buffer, .{
+        .route = route,
+        .length = length,
+        .environment_bytes = if (environment) |value| value.bytes() else null,
+        .instance = instance,
+        .drop_reply = requests.drop_reply,
+    });
+    try writeAllRequest(requests, fd, head, until);
     var buffer: [protocol.content_window_bytes]u8 = undefined;
     if (environment) |value| try value.upload(requests, fd, &buffer, until);
     const source = file orelse return writeAllRequest(requests, fd, bytes.?, until);
