@@ -1167,6 +1167,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .has_effort = self.hasEffort(),
         .saving = self.app_info.saving(),
         .draft_empty = self.input.draftEmpty(),
+        .text_typed = self.input.composition().bytes.len != 0,
         .recalled = self.input.recalled(),
         .browsing = self.input.browsing(),
         .settled = self.settledView(),
