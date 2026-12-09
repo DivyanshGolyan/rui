@@ -6,6 +6,7 @@ const Say = @import("marks.zig").Say;
 const say_text = @import("testing/say_text.zig");
 const background_list = @import("background_list.zig");
 const image_tiles = @import("image_tiles.zig");
+const slash_menu = @import("slash_menu.zig");
 
 pub const Action = enum {
     page_up,
@@ -295,7 +296,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
     }
-    if (input.key == .intent and input.key.intent == .next and !input.pasted and facts.shown_row and !facts.draft_empty and state.focus.field == .input and state.consent == null) return .take_row;
+    if (input.key == .intent and input.key.intent == .next and !input.pasted and state.focus.field == .input and (slash_menu.Tab{ .row = facts.shown_row, .typed = !facts.draft_empty, .asking = state.consent != null }).takes()) return .take_row;
     const tab_reverse: ?bool = if (input.key == .intent) switch (input.key.intent) {
         .next => false,
         .previous => true,

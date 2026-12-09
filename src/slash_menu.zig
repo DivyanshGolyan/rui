@@ -18,6 +18,18 @@ pub const How = union(enum) { enter, pick: Pick };
 
 pub const Accepted = struct { pick: Pick };
 
+/// What Tab beside a drawn row needs to take it: the menu takes the row, the draft holds something, and no consent card
+/// asks. The chat's key step and the app's focus move both ask it, so Tab takes the row or moves focus by one rule.
+pub const Tab = struct {
+    row: bool,
+    typed: bool,
+    asking: bool,
+
+    pub fn takes(self: Tab) bool {
+        return self.row and self.typed and !self.asking;
+    }
+};
+
 pub const Waiting = struct { revision: u64, rows: u16 };
 pub const Frame = union(enum) { ranked: *commands.Shown, waiting: Waiting };
 
@@ -760,4 +772,12 @@ test "slash_menu runtime baseline sequences preserve exact first rows and drawn 
             }
         }
     }
+}
+
+test "Tab takes a drawn row only when the menu takes it, the draft holds something and no card asks" {
+    const flags = [_]bool{ false, true };
+    for (flags) |row| for (flags) |typed| for (flags) |asking| {
+        errdefer std.debug.print("row={} typed={} asking={}\n", .{ row, typed, asking });
+        try std.testing.expectEqual(row and typed and !asking, (Tab{ .row = row, .typed = typed, .asking = asking }).takes());
+    };
 }

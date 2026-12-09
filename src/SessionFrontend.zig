@@ -81,6 +81,7 @@ const composer_thumbnails = @import("composer_thumbnails.zig");
 const QueueHorizon = @import("queue_horizon.zig");
 const queue_lifecycle = @import("queue_lifecycle.zig");
 const status_page = @import("status_page.zig");
+const screen_view = @import("screen_view.zig");
 const chat_compose = @import("chat_compose.zig");
 const chat_panel = @import("chat_panel.zig");
 const ChatInfo = @import("chat_info.zig");
@@ -179,7 +180,6 @@ chrome: SessionChrome = undefined,
 line: reads.Line = .{},
 hint: session_line.Hint = .{},
 
-const rejection_suffix = session_notice.rejection_suffix;
 const too_large_advice = "\nUnset or shorten them in another shell, then run rui request recover there.";
 const failure_capacity = @max(
     session_notice.max_line_bytes,
@@ -516,7 +516,8 @@ fn modalFocus(raw: *anyopaque) bool {
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     const pick = self.menu.drawnPick() orelse return false;
-    return !self.app_consent.asking() and self.input.composition().bytes.len != 0 and self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
+    const row = self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
+    return (slash_menu.Tab{ .row = row, .typed = self.input.composition().bytes.len != 0, .asking = self.app_consent.asking() }).takes();
 }
 
 fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input.zig").Target).len]Root.Candidate) Root.Projection {
@@ -911,26 +912,28 @@ fn bodyVisible(self: *const Self) bool {
     return self.presence == .here and !self.panel.covers(self.app_info.standaloneOpen()) and self.app_hooks.root.sessionMain();
 }
 
-fn selectionContextActive(self: *const Self) bool {
+/// The surface whose pointer selection lives; screen_view decides it from what the chat shows.
+fn liveSurface(self: *const Self) screen_view.Surface {
     const input = self.app_hooks.root.input();
-    return self.bodyVisible() and self.screen.view == .feed and !self.app_consent.asking() and
-        input.mainFocused() and !input.inPaste();
+    return screen_view.surface(.{ .shown = self.bodyVisible(), .view = self.screen.view, .asking = self.app_consent.asking(), .preview = self.app_input.permission != null, .focused = input.mainFocused(), .pasting = input.inPaste() });
+}
+
+fn selectionContextActive(self: *const Self) bool {
+    return self.liveSurface() == .feed;
 }
 
 fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     if (self.presence != .here) return;
-    const visible = self.bodyVisible();
-    const preview = visible and self.app_consent.asking() and self.app_input.permission != null;
-    const document = visible and !self.app_consent.asking() and self.screen.view != .feed;
-    if (!preview and self.app_preview.cancelSelection()) ctx.redraw = true;
-    if (!document and self.app_document.cancelSelection()) ctx.redraw = true;
+    const live = self.liveSurface();
+    if (live != .preview and self.app_preview.cancelSelection()) ctx.redraw = true;
+    if (live != .document and self.app_document.cancelSelection()) ctx.redraw = true;
     try self.app_content.expireReveal(ctx, now_ms);
-    if (self.selectionContextActive()) return self.app_content.advanceDrag(ctx, now_ms);
+    if (live == .feed) return self.app_content.advanceDrag(ctx, now_ms);
     if (self.app_content.cancelSelection()) ctx.redraw = true;
-    if (preview) {
-        try self.app_preview.advance(ctx, now_ms, self.screen.frame().preview);
-    } else if (document) {
-        try self.app_document.advance(ctx, now_ms, self.screen.frame().page);
+    switch (live) {
+        .preview => try self.app_preview.advance(ctx, now_ms, self.screen.frame().preview),
+        .document => try self.app_document.advance(ctx, now_ms, self.screen.frame().page),
+        .feed, .none => {},
     }
 }
 
@@ -3816,20 +3819,10 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
         },
         .rejection => |why| {
             var writer = self.failures.compose();
-            switch (why) {
-                .unserved => try session_notice.writeUnserved(&writer, if (self.line.connectionName()) |name| name.* else null),
-                .code => {
-                    var text: TerminalText = .{ .mode = .line };
-                    try writer.writeAll(switch (end.rejected.kind) {
-                        .decision => "Decision rejected: ",
-                        .message => "Input rejected: ",
-                        .session_retry => "Retry rejected: ",
-                    });
-                    try text.feed(&writer, end.rejected.code.slice());
-                    try text.finish(&writer);
-                },
-            }
-            try writer.writeAll(rejection_suffix);
+            try session_notice.writeRejection(&writer, switch (why) {
+                .unserved => .{ .unserved = if (self.line.connectionName()) |name| name.* else null },
+                .code => .{ .code = .{ .kind = end.rejected.kind, .code = end.rejected.code.slice() } },
+            });
             self.holdFailure(.{ .refused = writer.buffered() });
         },
         .first_failure => self.sayFirstFailure(end.failed.err),
@@ -5157,8 +5150,10 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
 }
 
 test "SUI-144 SessionFrontend cancels copy selection when its feed context is covered" {
+    // Which facts leave the feed's selection live is screen_view's table; this runs each way the shell cancels it once:
+    // a release over a covered feed, a focus move and a resize.
     const Pointer = @import("testing/app_events.zig");
-    const Context = enum { consent, info, standalone, settings, message, paste, focus, resize, leaving };
+    const Context = enum { consent, focus, resize };
     const Gesture = enum { press, drag };
     const contexts = std.enums.values(Context);
     const gestures = std.enums.values(Gesture);
@@ -5181,11 +5176,6 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
                 held.self.app_consent.apply(.{ .adopt = 41 });
                 held.self.app_input.permission = &held.self.app_card;
             },
-            .info => held.self.panel.open = true,
-            .standalone => held.self.app_info.rows.standalone = .{ .row = ChatInfo.Row.effort.index() },
-            .settings => held.root.input.layer = .settings,
-            .message => held.screen.view = .message,
-            .paste => held.root.input.pasting = true,
             .focus => {
                 try std.testing.expect(try held.root.focusList(&ctx));
                 try std.testing.expect(!held.self.app_content.selectionHeld());
@@ -5194,10 +5184,9 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
                 held.size.width = (held.size.width orelse 0) + 1;
                 _ = try held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
             },
-            .leaving => held.self.presence = .{ .leaving = .returned },
         }
 
-        if ((gesture == .press and context != .focus and context != .standalone) or context == .resize) {
+        if ((gesture == .press and context != .focus) or context == .resize) {
             _ = try held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
         }
         ctx.consume_event = false;
@@ -5209,13 +5198,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
 
         held.self.app_consent.apply(.withdraw);
         held.self.app_input.permission = null;
-        held.self.panel.open = false;
-        held.self.app_info.closeStandaloneChoice();
-        held.root.input.layer = .main;
         held.root.input.area = .main;
-        held.root.input.pasting = false;
-        held.screen.view = .feed;
-        held.self.presence = .here;
         held.size = .{ .width = 46, .height = 30 };
         try held.frame();
         try std.testing.expect(!held.self.app_content.dragging());
@@ -5231,7 +5214,8 @@ test "Session deadlines advance only the live document surface and expire hidden
             self.scrolls += 1;
         }
     };
-    const Case = enum { document, preview, settings, replacement, withdrawal, departure };
+    // Which surface is live is screen_view's table; settings stands for every covered one, so a withdrawn card is not rerun.
+    const Case = enum { document, preview, settings, replacement, departure };
     for (std.enums.values(Case)) |case| {
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -5257,11 +5241,6 @@ test "Session deadlines advance only the live document surface and expire hidden
             .document, .preview => {},
             .settings => held.root.input.layer = .settings,
             .replacement => held.screen.browsing.clear(),
-            .withdrawal => {
-                self.app_consent.apply(.withdraw);
-                self.app_input.permission = null;
-                held.screen.withdrawAction();
-            },
             .departure => self.presence = .{ .leaving = .returned },
         }
         try self.advanceViews(&ctx, due - 1);
