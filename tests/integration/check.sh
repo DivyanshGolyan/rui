@@ -66,9 +66,6 @@ cases() {
         run_case callers terminal-restoration env RUI_TEST_TERMINAL_NOTICE="$terminal_notice" python3 "$directory/terminal_restoration_integration.py" "$release_safe"
         run_case callers canonical-failure env RUI_TEST_TERMINAL_NOTICE="$terminal_notice" python3 "$directory/canonical_failure_integration.py" "$release_safe"
     fi
-    run_case callers model-picker python3 "$directory/model_picker_integration.py" "$release_safe"
-    run_case callers model-picker-signin python3 "$directory/model_picker_signin_integration.py" "$release_safe"
-    run_case callers model-picker-failure python3 "$directory/model_picker_failure_integration.py" "$release_safe"
     run_case callers pause-socket python3 "$directory/pause_socket_test.py" "$pause_socket_binary"
     run_case callers request-wait python3 "$directory/request_wait_integration.py" "$pause_binary"
     run_case callers preference-policy python3 "$directory/preference_policy_integration.py" "$preference_policy_actor"

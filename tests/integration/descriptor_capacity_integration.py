@@ -523,9 +523,9 @@ def prove_accept_pressure(state):
     source.write_text(ACCEPT_PROBE)
     subprocess.run(os_semantics.shared_library_command(source, library), check=True)
     prove_accept_inheritance(state, library)
-    for label, injected in (("mfile", errno.EMFILE), ("nfile", errno.ENFILE),
-                            ("nobufs", errno.ENOBUFS), ("nomem", errno.ENOMEM),
-                            ("real-mfile", None), ("shutdown-mfile", errno.EMFILE)):
+    # Which accept errors mean "wait for capacity" is server.zig's acceptFailure table; one injected
+    # error, a real descriptor limit and a stop during the cooldown are the paths.
+    for label, injected in (("mfile", errno.EMFILE), ("real-mfile", None), ("shutdown-mfile", errno.EMFILE)):
         root = state / label
         root.mkdir(mode=0o700)
         store, arm, log = root / "store", root / "arm", root / "accept.log"

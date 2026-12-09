@@ -1,4 +1,4 @@
-//! Join the two Settings readings by the route ID. Entry revisions belong to the saved file.
+//! Join the two Settings readings by connection name. Entry revisions belong to the saved file.
 const std = @import("std");
 const connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
