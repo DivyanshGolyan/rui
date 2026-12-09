@@ -106,7 +106,6 @@ shell-decision SessionFrontend.appDraw
 shell-decision SessionFrontend.appKey
 shell-decision SessionFrontend.applyReader
 shell-decision SessionFrontend.freeze
-shell-decision SessionFrontend.perform
 shell-decision SessionFrontend.serviceSkills
 shell-decision SessionFrontend.settle
 shell-decision SessionFrontend.settleReader

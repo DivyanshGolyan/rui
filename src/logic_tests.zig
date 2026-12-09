@@ -314,6 +314,7 @@ const cores = .{
     .{ "screen_view.zig", @import("screen_view.zig") },
     .{ "secret_value.zig", @import("secret_value.zig") },
     .{ "serve_grammar.zig", @import("serve_grammar.zig") },
+    .{ "session_action.zig", @import("session_action.zig") },
     .{ "session_archive.zig", @import("session_archive.zig") },
     .{ "session_chrome.zig", @import("session_chrome.zig") },
     .{ "session_class.zig", @import("session_class.zig") },
