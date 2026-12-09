@@ -50,6 +50,10 @@ pub const Env = struct {
     status_actions: std.Io.File = undefined,
     /// Where shown images' bytes are put when `Request.tiles` is on; null leaves the bytes unread.
     images: ?draft_image_store.Store = null,
+    /// Where a row too long for the feed is rendered whole and cut into pieces; null cuts it with a notice.
+    pieces: ?Pieced = null,
+
+    pub const Pieced = struct { file: std.Io.File, cache: *@import("feed_pieces.zig").Pieces };
 };
 
 /// What a read is asked to do, as plain values frozen when it starts.
