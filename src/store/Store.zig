@@ -2753,6 +2753,13 @@ const Loss = struct {
     /// Host's Lifecycle neither launches nor fences.
     redo: std.atomic.Value(bool) = .init(false),
 
+    /// Whether `enter` refuses: a fenced Store, a batch that admits no entry, a lost connection not
+    /// yet rewound, or the loop (the deferring thread) before it dropped what it built on lost writes.
+    fn refusesEntry(loss: *const Loss, fenced: bool, admits: bool, loop_entry: bool) bool {
+        if (fenced or !admits) return true;
+        return loss.rewind_pending or (loop_entry and loss.redo.load(.acquire));
+    }
+
     /// The one place a Store fences: once nothing more is saved, no redo is pending.
     fn fence(loss: *Loss, fenced: *std.atomic.Value(bool)) void {
         loss.redo.store(false, .release);
@@ -2958,10 +2965,7 @@ pub const Entry = struct {
 };
 
 pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
-    if (self.isFenced() or !write_batch.admits(batchState(self))) return error.StoreFenced;
-    // Nothing reads or writes over a lost connection, and the loop acts on nothing more until it
-    // has dropped what it built on the lost writes.
-    if (self.loss().rewind_pending or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
+    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(batchState(self)), self.queue().defers())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
         if (off) self.queue().borrow();
