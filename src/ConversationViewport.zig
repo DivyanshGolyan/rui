@@ -508,6 +508,22 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return (self.lineMarker(offset) orelse return null).marker;
         }
 
+        /// Which part of an open tool the line at `offset` belongs to, if any.
+        pub fn partSide(self: *const Self, offset: usize) ?tool_fold.Side {
+            return switch (self.markerAt(offset) orelse return null) {
+                .input => .input,
+                .output => .output,
+                .heading, .row => null,
+            };
+        }
+
+        /// The row of the line at `offset` its text starts on: below a sent message's top cap and its image tiles.
+        pub fn textRow(self: *const Self, offset: usize) u16 {
+            const sent = styled and self.lineKind(offset, self.lineMarker(offset)) == .user_message;
+            const top: u16 = @intFromBool(sent and self.lineHas(offset, user_start_bit));
+            return top + if (styled and self.lineHas(offset, tiles_bit)) tile_layout.band_rows else 0;
+        }
+
         pub fn toolHeading(self: *const Self, offset: usize) bool {
             return self.markerAt(offset) == .heading;
         }
@@ -656,16 +672,15 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const end = self.lineEnd(offset);
             const after = end + @intFromBool(end < self.length);
             const kind = self.lineKind(offset, self.lineMarker(offset));
-            var top = false;
             var lower_cap = false;
-            var tile_rows: u16 = 0;
             if (styled and kind == .user_message) {
-                top = self.lineHas(offset, user_start_bit);
                 lower_cap = self.lineHas(offset, user_end_bit) or (after == self.length and self.style & user_message_bit != 0);
             }
-            if (styled and self.lineHas(offset, tiles_bit)) tile_rows = tile_layout.band_rows;
+            const text_row = self.textRow(offset);
+            const tile_rows: u16 = if (styled and self.lineHas(offset, tiles_bit)) tile_layout.band_rows else 0;
+            const top = text_row != tile_rows;
             const band_row = row + @as(i17, @intFromBool(top));
-            const body_row = band_row + @as(i17, tile_rows);
+            const body_row = row + @as(i17, @intCast(text_row));
             const can_colour = colour and !colours.no_depth;
             // Geometry depends on the line kind and its text cells alone, so measuring, drawing and selection agree at every colour depth.
             const geometry = self.lineBox(window.width, offset, kind);

@@ -854,7 +854,7 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Se
         if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit);
         return;
     };
-    if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, held.anchor.start);
+    if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, self.laidRows().pin.clickAt(at.row) orelse held.anchor.start);
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
