@@ -912,7 +912,7 @@ pub const Execution = struct {
     fn cutCapture(self: *Execution, io: std.Io, now: std.Io.Clock.Timestamp, fault: *?anyerror, cleanup: *?CleanupObservation) bool {
         const cutoff = self.lifecycle.cutoff(now) orelse return false;
         const seen = self.lifecycle.view();
-        if (cutoff.unconfirmed and !self.reported_cutoff and (seen.stop_reason == .timed_out or seen.stop_reason == .stopped)) {
+        if (cutoff.owes_report and !self.reported_cutoff) {
             cleanup.* = .{ .spawn_pgid = self.pgid, .reason = seen.stop_reason, .phase = seen.phase, .signal_failed = seen.signal_failed };
             self.reported_cutoff = true;
         }
@@ -1525,7 +1525,9 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
     std.posix.sigaction(.PIPE, &ignore_sigpipe, &old_sigpipe);
     defer std.posix.sigaction(.PIPE, &old_sigpipe, null);
 
-    for ([_]BashLifecycle.StopReason{ .stopped, .timed_out }) |reason| for (phases) |phase| for (observations) |observation| {
+    // Which stop reasons owe the report is BashLifecycle's cutoff table; this checks the report's effect once.
+    const reason: BashLifecycle.StopReason = .stopped;
+    for (phases) |phase| for (observations) |observation| {
         var stdout_fds: [2]std.c.fd_t = undefined;
         var stderr_fds: [2]std.c.fd_t = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stdout_fds));

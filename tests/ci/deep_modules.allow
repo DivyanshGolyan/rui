@@ -111,7 +111,7 @@ shell-decision SignIn.event 16
 shell-decision SignIn.settle 22
 shell-decision SignIn.work 17
 shell-decision TestObservation.init 13
-shell-decision bash.Execution.serviceWithTime 77
+shell-decision bash.Execution.serviceWithTime 75
 shell-decision chatgpt_plan_login.FakeCaller.display 12
 shell-decision chatgpt_plan_login.login 23
 shell-decision cli.LaunchFixture.observe 17
@@ -204,7 +204,7 @@ shell-decision provider.Transfer.start 16
 shell-decision providers.Headers.initDevice 13
 shell-decision read_transcript.outline 17
 shell-decision read_transcript.run 42
-shell-decision server.Intake.Exchange.read 37
+shell-decision server.Intake.Exchange.read 28
 shell-decision server.Intake.serviceWorkers 21
 shell-decision server.serve 104
 shell-decision server_execution.NativeTurn.admitModel 16
@@ -221,7 +221,6 @@ shell-decision server_execution.runStartAgent 15
 shell-decision server_execution.serviceOneCompletion 22
 shell-decision server_execution.startListings 15
 shell-decision server_github_pr_watch.Worker.run 30
-shell-decision server_host.Probes.renderSqliteDiagnosticTrace 33
 shell-decision server_import.Importer.landAssistant 16
 shell-decision server_mcp.Calls.admit 20
 shell-decision server_mcp.Calls.service 14

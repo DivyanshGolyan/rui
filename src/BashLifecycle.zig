@@ -112,6 +112,9 @@ pub const Expiry = struct {
 pub const Cutoff = struct {
     snapshot: std.enums.EnumSet(Stream),
     unconfirmed: bool,
+    /// An unconfirmed cutoff of a command someone stopped, by a stop request or its deadline, owes a
+    /// cleanup diagnostic naming its group; a shutdown or a capture failure is reported as that failure.
+    owes_report: bool,
 };
 
 process: Process,
@@ -203,7 +206,11 @@ pub fn cutoff(self: *const Self, now: Timestamp) ?Cutoff {
     for (std.enums.values(Stream)) |stream| {
         if (self.pipes.get(stream) == .reading) snapshot.insert(stream);
     }
-    return .{ .snapshot = snapshot, .unconfirmed = expired };
+    return .{
+        .snapshot = snapshot,
+        .unconfirmed = expired,
+        .owes_report = expired and (self.stop_reason == .timed_out or self.stop_reason == .stopped),
+    };
 }
 
 pub fn resolution(self: *const Self) Resolution {
@@ -482,6 +489,23 @@ test "capture cutoff waits for group absence or the cleanup watchdog" {
         } else {
             try std.testing.expect(result == null);
         }
+    };
+}
+
+test "an unconfirmed cutoff owes a cleanup report only for a stop request or a deadline" {
+    for (std.enums.values(StopReason)) |reason| for ([_]bool{ false, true }) |expired| {
+        var lifecycle = Self.start(at(0), 10_000);
+        if (reason == .none)
+            _ = lifecycle.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = at(0) } })
+        else
+            _ = lifecycle.apply(.{ .stop = .{ .reason = reason, .at = at(0) } });
+        if (!expired) {
+            _ = lifecycle.apply(.{ .grace = at(100) });
+            _ = lifecycle.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = at(100) } });
+            _ = lifecycle.apply(.group_absent);
+        }
+        const owed = expired and (reason == .stopped or reason == .timed_out);
+        try std.testing.expectEqual(owed, lifecycle.cutoff(at(5_000)).?.owes_report);
     };
 }
 
