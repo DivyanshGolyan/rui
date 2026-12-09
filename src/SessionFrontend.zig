@@ -1604,6 +1604,11 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    return self.drawAt(ctx, self.nowMs(), self.awakeNs());
+}
+
+/// Lays out the chat screen as of `now_ms` (wall clock) and `awake_ns`, both read once per frame.
+fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(FeedPolicy.State, "now_ns")) std.mem.Allocator.Error!vxfw.Surface {
     const caps = self.viewCaps();
     self.screen.setWidth(caps.measure());
     const screen = self.screen;
@@ -1656,7 +1661,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1), .frame = frame });
         palette = self.app_palette.widget();
     }
-    const now_ms = self.nowMs();
     self.app_info.present(self.infoProps(now_ms));
     const said = self.lender.line(self.lender.context, self.live.work.stoppable());
     const browsing = screen.view != .feed or !screen.anchor.following();
@@ -1740,7 +1744,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     if (screen.view == .feed) self.app_content.findOnScreen(surface);
     const size = if (self.app_consent.asking()) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
     screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.asking()) self.app_preview.first else self.app_document.first);
-    self.observeFeed();
+    self.observeFeedAt(awake_ns);
     surface.widget = self.widget();
     return surface;
 }
@@ -3651,9 +3655,18 @@ fn scanCursor(self: *const Self) protocol_reply.ActivityCursor {
 }
 
 fn feedState(self: *Self) FeedPolicy.State {
+    return self.feedStateAt(self.awakeNs());
+}
+
+fn awakeNs(self: *const Self) @FieldType(FeedPolicy.State, "now_ns") {
+    return std.Io.Clock.awake.now(self.init.io).nanoseconds;
+}
+
+/// The feed's reading facts as of `now_ns` on the awake clock.
+fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) FeedPolicy.State {
     const screen = self.screen;
     return .{
-        .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds,
+        .now_ns = now_ns,
         .scan_due_ns = self.pace.due(if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own),
         .opening = self.reading.opening.owing(),
         .geometry_ready = self.app_content.size.width != 0 and self.app_content.size.height != 0,
@@ -3685,7 +3698,11 @@ fn jumpToEnd(self: *Self) !void {
 }
 
 fn observeFeed(self: *Self) void {
-    self.reading.fills = self.reading.fills.observe(self.feedState());
+    self.observeFeedAt(self.awakeNs());
+}
+
+fn observeFeedAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) void {
+    self.reading.fills = self.reading.fills.observe(self.feedStateAt(now_ns));
 }
 
 fn waitingAction(self: *const Self) ?session_notice.Action {

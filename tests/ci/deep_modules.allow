@@ -80,8 +80,6 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
-shell-decision DocumentView.draw
-shell-decision FeedView.draw
 shell-decision FeedView.mouse
 shell-decision HostLifecycle.ActivationDriver.perform
 shell-decision HostLifecycle.observe
@@ -94,7 +92,6 @@ shell-decision Installation.publishWithCleanup
 shell-decision ModelLists.publishGeneration
 shell-decision Overview.appEvent
 shell-decision Overview.deliver
-shell-decision Overview.drawHostNotice
 shell-decision Overview.drawPart
 shell-decision Overview.finishApp
 shell-decision Overview.finishDeparture
@@ -102,7 +99,6 @@ shell-decision Overview.makeRelaunch
 shell-decision Overview.printFailure
 shell-decision Overview.pumpSearch
 shell-decision Overview.sweepImages
-shell-decision SessionFrontend.appDraw
 shell-decision SessionFrontend.appKey
 shell-decision SessionFrontend.applyReader
 shell-decision SessionFrontend.freeze
