@@ -1440,7 +1440,8 @@ pub const Notice = struct {
     }
 };
 
-const FirstLineRead = union(enum) { unread, requested, unavailable, read: u32 };
+/// The chat's first line as the row knows it; a read line is the row's own copy.
+const FirstLineRead = union(enum) { unread, requested, unavailable, read: Bounded(max_line_bytes) };
 
 const archived_sort_bit: u128 = 1 << 127;
 
@@ -1552,8 +1553,6 @@ pub const State = struct {
     order: Vec(u32) = .{},
 
     summary: Summary = .{},
-
-    lines: Vec(Bounded(max_line_bytes)) = .{},
 
     cursor: Cursor = .{},
 
@@ -1712,7 +1711,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         self.models.menu.deinit(self.gpa);
-        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.lines, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
+        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
     }
 
     pub fn find(self: *const State, ref: Reference) ?*const Row {
@@ -1724,8 +1723,8 @@ pub const State = struct {
         return row.work();
     }
 
-    pub fn lineOf(self: *const State, row: *const Row) ?[]const u8 {
-        return if (row.line == .read) self.lines.items[row.line.read].slice() else null;
+    pub fn lineOf(_: *const State, row: *const Row) ?[]const u8 {
+        return if (row.line == .read) row.line.read.slice() else null;
     }
 
     /// Whether any listing has been committed, so an empty roster means no Sessions rather than not yet read.
@@ -2993,12 +2992,9 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     if (stale or count != state.order.items.len or !std.meta.eql(selected, state.cursor.selected) or !std.meta.eql(summary, state.summary) or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
 }
 
-fn readableLine(state: *State, first: ?First) error{OutOfMemory}!FirstLineRead {
+fn readableLine(first: ?First) FirstLineRead {
     const message = first orelse return .unread;
-    if (message.line) |text| {
-        try state.lines.append(state.gpa, session_line.cut(max_line_bytes, session_line.firstLine(text)));
-        return .{ .read = @intCast(state.lines.items.len - 1) };
-    }
+    if (message.line) |text| return .{ .read = session_line.cut(max_line_bytes, session_line.firstLine(text)) };
     return if (message.content == null) .unavailable else .unread;
 }
 
@@ -3055,7 +3051,7 @@ fn selectedAt(state: *const State) usize {
 fn applyArchived(state: *State, row: *Row, incoming: *const Row) error{OutOfMemory}!void {
     const before = RowPresentation.of(state, row);
     const same = if (incoming.first) |first| if (row.first) |known| first.admission == known.admission else false else false;
-    const line = if (same) row.line else try readableLine(state, incoming.first);
+    const line = if (same) row.line else readableLine(incoming.first);
     row.adoptArchived(incoming);
     row.listed = true;
     row.line = line;
@@ -3113,7 +3109,7 @@ fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{Ou
         if (lookup(state.by_reference.items, listed.reference)) |index| {
             try applyArchived(state, &state.rows.items[index], &incoming);
         } else {
-            incoming.line = try readableLine(state, incoming.first);
+            incoming.line = readableLine(incoming.first);
             try state.rows.append(state.gpa, incoming);
             try reindex(state);
         }
@@ -3503,23 +3499,7 @@ fn retainRows(state: *State) error{OutOfMemory}!void {
     if (kept != state.rows.items.len) {
         state.rows.items.len = kept;
         try reindex(state);
-        try compactLines(state);
     }
-}
-
-fn compactLines(state: *State) error{OutOfMemory}!void {
-    var fresh: Vec(Bounded(max_line_bytes)) = .{};
-    errdefer fresh.deinit(state.gpa);
-    for (state.rows.items) |*row| switch (row.line) {
-        .read => |index| {
-            try fresh.ensure(state.gpa, fresh.items.len + 1);
-            fresh.appendAssumeCapacity(state.lines.items[index]);
-            row.line = .{ .read = @intCast(fresh.items.len - 1) };
-        },
-        else => {},
-    };
-    state.lines.deinit(state.gpa);
-    state.lines = fresh;
 }
 
 fn retitle(state: *State, row: *const Row, was: []const u8) void {
@@ -3897,8 +3877,7 @@ fn firstLine(state: *State, result: FirstLine) error{OutOfMemory}!void {
         return;
     };
     const before = RowPresentation.of(state, row);
-    try state.lines.append(state.gpa, session_line.cut(max_line_bytes, session_line.firstLine(bytes)));
-    row.line = .{ .read = @intCast(state.lines.items.len - 1) };
+    row.line = .{ .read = session_line.cut(max_line_bytes, session_line.firstLine(bytes)) };
     retitle(state, row, before.name.slice());
     const after = RowPresentation.of(state, row);
     if (classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
@@ -6905,7 +6884,6 @@ test "a first line arriving titles its unlabelled row" {
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "h8q2mz".*, .admission = 4, .line = "a second answer" } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "f6g7h8".*, .admission = 9, .line = "a late answer" } }));
-    try std.testing.expectEqual(@as(usize, 1), state.lines.items.len);
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
     try std.testing.expectEqual(FirstLineRead.unavailable, state.find("f6g7h8".*).?.line);
     var again: Reads = .{};
@@ -8464,9 +8442,7 @@ test "archived window reads the line of a window row that has none, once, and dr
     _ = try respond(&moved, .changed, testToken(2), &live);
     try std.testing.expectEqual(ArchiveState.active, moved.find("w00009".*).?.archive_state);
     try std.testing.expectEqual(FirstLineRead.unread, moved.find("w00009".*).?.line);
-    const lines_before = moved.lines.items.len;
     try expectEffects(&.{}, try step(&moved, .{ .first_line = .{ .reference = "w00009".*, .admission = 9, .line = "late answer" } }));
-    try std.testing.expectEqual(lines_before, moved.lines.items.len);
     try std.testing.expectEqual(FirstLineRead.unread, moved.find("w00009".*).?.line);
 }
 
