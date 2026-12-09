@@ -192,7 +192,6 @@ shell-decision mcp/Connection.route
 shell-decision mcp/sign_in_flow.begin
 shell-decision mcp/stdio_process.Child.read
 shell-decision model_adapter.Preparation.advancePrefixCheck
-shell-decision model_adapter.Preparation.nextItem
 shell-decision model_adapter.Preparation.planSpan
 shell-decision model_adapter.Preparation.steps
 shell-decision oauth/loopback.wait
