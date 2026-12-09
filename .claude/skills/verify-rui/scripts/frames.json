@@ -38,7 +38,7 @@
         "Quote the deleted words back to me."
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -72,7 +72,7 @@
         "Quote the deleted words back to me."
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -108,7 +108,7 @@
         "The deadline check now runs before the backoff sleep"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -150,7 +150,7 @@
       "expect": [
         "Show long tool output.",
         "\u2713 Print thirty-two lines",
-        "    content unavailable",
+        "  content unavailable",
         "Printed thirty-two numbered lines."
       ],
       "absent": [
@@ -158,7 +158,7 @@
         "output line 01"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -1929,7 +1929,7 @@
       ],
       "absent": [],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -3489,7 +3489,7 @@
         "The project has a README"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -3529,7 +3529,7 @@
         "\u29c9"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -3658,7 +3658,7 @@
           ]
         },
         {
-          "wait": "    stderr:"
+          "wait": "  stderr:"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3669,7 +3669,7 @@
           ]
         },
         {
-          "wait": "    unknown option --help"
+          "wait": "  unknown option --help"
         },
         {
           "gone": "\u25b8"
@@ -3681,10 +3681,10 @@
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "    Bash failed. Exit code: 1.",
-        "    stderr:",
-        "    usage: example",
-        "    unknown option --help"
+        "  Bash failed. Exit code: 1.",
+        "  stderr:",
+        "  usage: example",
+        "  unknown option --help"
       ],
       "sizes": [
         "46x30",
@@ -3725,7 +3725,7 @@
           ]
         },
         {
-          "wait": "    stderr:"
+          "wait": "  stderr:"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3736,7 +3736,7 @@
           ]
         },
         {
-          "wait": "    unknown option --help"
+          "wait": "  unknown option --help"
         },
         {
           "keys": [
@@ -3761,7 +3761,7 @@
           }
         },
         {
-          "wait": "    Bash succeeded. Exit code: 0."
+          "wait": "  Bash succeeded. Exit code: 0."
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3774,7 +3774,7 @@
           ]
         },
         {
-          "wait": "    unknown option --help"
+          "wait": "  unknown option --help"
         },
         {
           "gone": "\u25b8"
@@ -3784,16 +3784,16 @@
       "expect": [
         "\u25be 3 steps",
         "\u2713 List project files",
-        "    Bash succeeded. Exit code: 0.",
-        "    stdout:",
-        "    README.md",
-        "    src",
+        "  Bash succeeded. Exit code: 0.",
+        "  stdout:",
+        "  README.md",
+        "  src",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "    Bash failed. Exit code: 1.",
-        "    stderr:",
-        "    usage: example",
-        "    unknown option --help"
+        "  Bash failed. Exit code: 1.",
+        "  stderr:",
+        "  usage: example",
+        "  unknown option --help"
       ],
       "sizes": [
         "46x30",
@@ -3810,7 +3810,7 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_next": {
-        "    src": "\u00d7 Fail with exit 127",
+        "  src": "\u00d7 Fail with exit 127",
         "\u00d7 Fail with exit 127": "\u00d7 Fail with an excerpt"
       }
     },
@@ -3872,7 +3872,7 @@
         "140x40"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -3921,7 +3921,7 @@
         "140x40"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -3972,13 +3972,14 @@
       ],
       "expect": [
         "\u2713 Print thirty-two lines",
-        "    output line 18"
+        "  stdout:",
+        "  \u2504 32 more lines"
       ],
       "sizes": [
         "140x40"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -4023,7 +4024,7 @@
         "140x40"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -4053,27 +4054,80 @@
         },
         {
           "gone": "Opening tool output\u2026"
-        },
-        {
-          "gone": "\u25b8"
         }
       ],
       "expect": [
         "\u2713 Print thirty-two lines",
-        "    Bash succeeded. Exit code: 0.",
-        "    stdout:",
-        "    output line 18",
-        "    \u2026 14 more lines"
+        "  Bash succeeded. Exit code: 0.",
+        "  stdout:",
+        "\u25b8 Output",
+        "  \u2504 32 more lines"
       ],
       "sizes": [
         "46x30",
         "140x40"
       ],
-      "note": "10c-tool-open-long: twenty quiet stored-result rows, including status and label, then fourteen remaining lines",
+      "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
+    {
+      "name": "tool-output-open",
+      "open": "Tool output open",
+      "cast": [
+        {
+          "label": "Tool output open",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Show long tool output."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Printed thirty-two numbered lines."
+        },
+        {
+          "keys": [
+            "C-o"
+          ]
+        },
+        {
+          "wait": "more lines"
+        },
+        {
+          "gone": "Opening tool output\u2026"
+        },
+        {
+          "mouse": {
+            "at": "32 more lines",
+            "do": "click"
+          }
+        },
+        {
+          "wait": "show less"
+        },
+        {
+          "gone": "Opening tool output\u2026"
+        }
+      ],
+      "expect": [
+        "  output line 01",
+        "  output line 32",
+        "  \u2504 show less",
+        "Printed thirty-two numbered lines."
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+
     {
       "name": "tool-open-nocolor",
       "open": "Fix retry deadline",
@@ -4099,7 +4153,7 @@
           ]
         },
         {
-          "wait": "    stderr:"
+          "wait": "  stderr:"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -4110,7 +4164,7 @@
           ]
         },
         {
-          "wait": "    unknown option --help"
+          "wait": "  unknown option --help"
         },
         {
           "gone": "\u25b8"
@@ -4122,10 +4176,10 @@
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "    Bash failed. Exit code: 1.",
-        "    stderr:",
-        "    usage: example",
-        "    unknown option --help"
+        "  Bash failed. Exit code: 1.",
+        "  stderr:",
+        "  usage: example",
+        "  unknown option --help"
       ],
       "sizes": [
         "46x30",
@@ -4300,7 +4354,7 @@
         "Compare these screenshots"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -4354,7 +4408,7 @@
       ],
       "expect": ["Compare these history screenshots"],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -4381,7 +4435,7 @@
       "expect": ["Read an image"],
       "absent": ["[image 1", "[Image 1]"],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -4402,7 +4456,7 @@
       ],
       "expect": ["Compare these screenshots", "choose"],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -5091,7 +5145,7 @@
         "asks before Bash/MCP"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -5475,7 +5529,7 @@
       ],
       "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],
       "absent": ["Search connections", "Route ID"],
-      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-editor-choices",
@@ -5515,7 +5569,7 @@
         {"wait": "Connection saved."}
       ],
       "expect": ["codex", "pty-gateway", "PTY Gateway", "Saved, not active"],
-      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-edit",
@@ -5559,7 +5613,7 @@
         {"wait": "Remove connection?"}
       ],
       "expect": ["Remove connection?", "Chats stay readable.", "Cancel", "PTY Gateway Revised"],
-      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-removed",
@@ -5587,7 +5641,7 @@
       ],
       "expect": ["codex", "Removal saved."],
       "absent": ["pty-gateway"],
-      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-check",
@@ -8413,7 +8467,7 @@
         "[ Connect ]"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
