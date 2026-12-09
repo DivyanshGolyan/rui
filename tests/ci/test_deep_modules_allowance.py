@@ -16,6 +16,40 @@ def run_git(root, *args):
                           env=env).stdout.strip()
 
 
+class MeasureTest(unittest.TestCase):
+    BASE = "shell-decision a.f 20\nshell-decision b.g 15\n"
+
+    def test_sizes_that_hold_or_shrink_pass(self):
+        self.assertEqual(allowance.growth(self.BASE, self.BASE), [])
+        self.assertEqual(allowance.growth(self.BASE, "shell-decision a.f 12\nshell-decision b.g 15\n"), [])
+        self.assertEqual(allowance.growth(self.BASE, "shell-decision a.f 20\n"), [])
+
+    def test_a_grown_entry_fails_even_when_the_total_shrinks(self):
+        failures = allowance.growth(self.BASE, "shell-decision a.f 21\nshell-decision b.g 11\n")
+        self.assertEqual(len(failures), 1)
+        self.assertIn("a.f", failures[0])
+        self.assertIn("20 -> 21", failures[0])
+
+    def test_a_renamed_entry_may_not_grow_the_total(self):
+        failures = allowance.growth(self.BASE, "shell-decision a.f 20\nshell-decision c.h 16\n")
+        self.assertEqual(failures, ["shell-decision: allowed size grew past trusted main (35 -> 36)"])
+        self.assertEqual(allowance.growth(self.BASE, "shell-decision a.f 20\nshell-decision c.h 15\n"), [])
+
+    def test_a_trusted_file_without_sizes_compares_entries_only(self):
+        self.assertEqual(allowance.growth("shell-decision a.f\nshell-decision b.g\n", self.BASE), [])
+        failures = allowance.growth("shell-decision a.f\n", self.BASE)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("entries 1 -> 2", failures[0])
+
+    def test_a_rewritten_rule_may_grow_sizes(self):
+        grown = "shell-decision a.f 40\nshell-decision b.g 15\n"
+        self.assertEqual(allowance.growth(self.BASE, grown, rewritten={"shell-decision"}), [])
+
+    def test_sizes_do_not_change_the_entry_key(self):
+        self.assertEqual(allowance.entries(self.BASE), {("shell-decision", "a.f"), ("shell-decision", "b.g")})
+        self.assertEqual(allowance.entries("tangle a,b 3\n"), {("tangle", "a,b 3")})
+
+
 class GrowthTest(unittest.TestCase):
     def test_bootstrap_without_a_trusted_file_has_nothing_to_compare(self):
         self.assertEqual(allowance.growth(None, "tangle a,b,c,d,e,f\n"), [])

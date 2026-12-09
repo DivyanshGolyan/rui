@@ -8,6 +8,8 @@ const Diagnostic = dg.Diagnostic;
 pub const Entry = struct {
     lint: Lint,
     key: []const u8,
+    /// The most a measured lint's finding may measure; null for other lints.
+    measure: ?usize = null,
 };
 
 pub const AllowList = struct {
@@ -29,9 +31,16 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Parsed {
         if (line.len == 0 or line[0] == '#') continue;
         const split = std.mem.indexOfScalar(u8, line, ' ') orelse return .{ .invalid = number };
         const lint = Lint.parse(line[0..split]) orelse return .{ .invalid = number };
-        const key = std.mem.trim(u8, line[split + 1 ..], " \t");
-        if (key.len == 0) return .{ .invalid = number };
-        try list.append(a, .{ .lint = lint, .key = key });
+        const rest = std.mem.trim(u8, line[split + 1 ..], " \t");
+        if (rest.len == 0) return .{ .invalid = number };
+        if (!lint.measured()) {
+            try list.append(a, .{ .lint = lint, .key = rest });
+            continue;
+        }
+        const last = std.mem.lastIndexOfScalar(u8, rest, ' ') orelse return .{ .invalid = number };
+        const key = std.mem.trimEnd(u8, rest[0..last], " \t");
+        const measure = std.fmt.parseInt(usize, rest[last + 1 ..], 10) catch return .{ .invalid = number };
+        try list.append(a, .{ .lint = lint, .key = key, .measure = measure });
     }
     std.mem.sort(Entry, list.items, {}, lessThan);
     var kept: usize = 0;
@@ -48,34 +57,53 @@ pub fn covers(entry: Entry, d: Diagnostic) bool {
 }
 
 pub const Verdict = struct {
+    /// Findings no entry allows, including a measured finding grown past its entry.
     new: []const Diagnostic,
     stale: []const Entry,
+    /// Measured entries above what their finding now measures: the allowance must come down to it.
+    lower: []const Lowered,
 };
+
+pub const Lowered = struct { entry: Entry, now: usize };
 
 pub fn judge(a: Allocator, current: []const Diagnostic, allowed: AllowList) Allocator.Error!Verdict {
     var new: std.ArrayList(Diagnostic) = .empty;
     for (current) |d| {
-        if (!anyEntryAllows(allowed.entries, d.lint, d.key)) try new.append(a, d);
+        if (!anyEntryAllows(allowed.entries, d)) try new.append(a, d);
     }
     var stale: std.ArrayList(Entry) = .empty;
+    var lower: std.ArrayList(Lowered) = .empty;
     for (allowed.entries) |entry| {
-        if (!anyDiagnosticAllowed(entry, current)) try stale.append(a, entry);
+        if (!anyDiagnosticAllowed(entry, current)) {
+            try stale.append(a, entry);
+            continue;
+        }
+        const most = entry.measure orelse continue;
+        var now: usize = 0;
+        for (current) |d| if (covers(entry, d)) {
+            now = @max(now, d.measure orelse 0);
+        };
+        if (now < most) try lower.append(a, .{ .entry = entry, .now = now });
     }
     return .{
         .new = try new.toOwnedSlice(a),
         .stale = try stale.toOwnedSlice(a),
+        .lower = try lower.toOwnedSlice(a),
     };
 }
 
 pub fn write(a: Allocator, current: []const Diagnostic) Allocator.Error![]const u8 {
     const entries = try a.alloc(Entry, current.len);
-    for (current, entries) |d, *entry| entry.* = .{ .lint = d.lint, .key = d.key };
+    for (current, entries) |d, *entry| entry.* = .{ .lint = d.lint, .key = d.key, .measure = if (d.lint.measured()) d.measure else null };
     std.mem.sort(Entry, entries, {}, lessThan);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, header);
     for (entries, 0..) |entry, index| {
         if (index > 0 and sameEntry(entries[index - 1], entry)) continue;
-        try out.appendSlice(a, try std.fmt.allocPrint(a, "{s} {s}\n", .{ entry.lint.name(), entry.key }));
+        if (entry.measure) |measure|
+            try out.appendSlice(a, try std.fmt.allocPrint(a, "{s} {s} {d}\n", .{ entry.lint.name(), entry.key, measure }))
+        else
+            try out.appendSlice(a, try std.fmt.allocPrint(a, "{s} {s}\n", .{ entry.lint.name(), entry.key }));
     }
     return out.toOwnedSlice(a);
 }
@@ -84,6 +112,7 @@ const header =
     \\# Existing deep-modules diagnostics this tree allows. Regenerate with:
     \\#   zig build deep-modules -- --update-allow tests/ci/deep_modules.allow
     \\# An entry whose diagnostic is gone is stale and fails; a diagnostic not listed here fails.
+    \\# A shell-decision entry ends with the decisions it allows: more fails, and fewer must be written down.
     \\# The policy ratchet tests/ci/deep_modules_allowance.py fails any growth past trusted main.
     \\
 ;
@@ -107,9 +136,11 @@ fn hasMember(list: []const u8, member: []const u8) bool {
     return false;
 }
 
-fn anyEntryAllows(entries: []const Entry, lint: Lint, key: []const u8) bool {
+fn anyEntryAllows(entries: []const Entry, d: Diagnostic) bool {
     for (entries) |entry| {
-        if (allows(entry, lint, key)) return true;
+        if (!covers(entry, d)) continue;
+        const most = entry.measure orelse return true;
+        if ((d.measure orelse 0) <= most) return true;
     }
     return false;
 }
@@ -228,6 +259,35 @@ test "judge: new and stale findings; a renamed finding is new and stale, a shrun
     }
 }
 
+test "a shell-decision entry allows its finding up to its count, and asks to be lowered when the finding shrinks" {
+    const Row = struct { allowed: []const u8, measure: usize, new: usize, lower: ?usize };
+    const rows = [_]Row{
+        .{ .allowed = "shell-decision a.f 20", .measure = 20, .new = 0, .lower = null },
+        .{ .allowed = "shell-decision a.f 20", .measure = 21, .new = 1, .lower = null },
+        .{ .allowed = "shell-decision a.f 20", .measure = 12, .new = 0, .lower = 12 },
+        .{ .allowed = "shell-decision a.f  20 ", .measure = 11, .new = 0, .lower = 11 },
+        .{ .allowed = "shell-decision a.g 20", .measure = 11, .new = 1, .lower = null },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (rows) |row| {
+        var d = diag(.@"shell-decision", "a.f");
+        d.measure = row.measure;
+        const verdict = try judge(a, &.{d}, try mustParse(a, row.allowed));
+        try std.testing.expectEqual(row.new, verdict.new.len);
+        try std.testing.expectEqual(@intFromBool(row.lower != null), verdict.lower.len);
+        if (row.lower) |now| try std.testing.expectEqual(now, verdict.lower[0].now);
+        try std.testing.expectEqual(@intFromBool(std.mem.indexOf(u8, row.allowed, "a.g") != null), verdict.stale.len);
+    }
+    for ([_][]const u8{ "shell-decision a.f\n", "shell-decision a.f x\n", "shell-decision a.f -1\n", "shell-decision 20\n" }) |text| {
+        try std.testing.expectEqual(@as(usize, 1), (try parse(a, text)).invalid);
+    }
+    const parsed = try mustParse(a, "field-leak T.x 3\n");
+    try std.testing.expectEqualStrings("T.x 3", parsed.entries[0].key);
+    try std.testing.expectEqual(null, parsed.entries[0].measure);
+}
+
 test "write then parse gives the same entries back, sorted and once each" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -237,15 +297,22 @@ test "write then parse gives the same entries back, sorted and once each" {
         diag(.tangle, "b,c"),
         diag(.@"module-cycle", "x/y,a"),
         diag(.tangle, "b,c"),
+        measured: {
+            var d = diag(.@"shell-decision", "m.f");
+            d.measure = 14;
+            break :measured d;
+        },
     };
     const text = try write(a, &current);
     const want_text = header ++
         "module-cycle x/y,a\n" ++
         "tangle b,c\n" ++
-        "field-leak T.x\n";
+        "field-leak T.x\n" ++
+        "shell-decision m.f 14\n";
     try std.testing.expectEqualStrings(want_text, text);
     const list = try mustParse(a, text);
-    try std.testing.expectEqual(@as(usize, 3), list.entries.len);
+    try std.testing.expectEqual(@as(usize, 4), list.entries.len);
+    try std.testing.expectEqual(@as(?usize, 14), list.entries[3].measure);
     try std.testing.expectEqualStrings("x/y,a", list.entries[0].key);
     try std.testing.expectEqualStrings("b,c", list.entries[1].key);
     try std.testing.expectEqualStrings("T.x", list.entries[2].key);
