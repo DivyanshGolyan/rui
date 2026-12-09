@@ -605,7 +605,8 @@ pub fn requestStatus(state: *const State, kind: RequestKind, reference: Referenc
 }
 
 pub const ModelsView = struct {
-    menu: ?*const model_picker.Menu,
+    /// Whether the picker shows the shell's menu (read, or still holding entries).
+    shows_menu: bool,
     revision: u64,
     ready: bool,
     limited: connection_names.NameSet,
@@ -623,7 +624,7 @@ pub fn requestModels(state: *State) bool {
 
 pub fn models(state: *const State) ModelsView {
     return .{
-        .menu = if (state.models.read == .read or state.models.menu.entries.len > 0) &state.models.menu else null,
+        .shows_menu = state.models.read == .read or state.models.menu.entries,
         .revision = state.models.revision,
         .ready = state.models.ready(),
         .limited = if (state.host) |host| host.limited else .{},
@@ -778,9 +779,11 @@ const Cursor = struct {
     }
 };
 
-/// The shared model menu and the question of whether a read of it is under way. Every change to either goes through `apply`.
+/// What is known of the shared model menu, and whether a read of it is under way. The menu
+/// itself is the shell's: it installs an answer's menu exactly when `revision` moves.
+/// Every change goes through `apply`.
 const Models = struct {
-    menu: model_picker.Menu = .{},
+    menu: MenuFacts = .{},
     revision: u64 = 0,
     read: model_picker_view.Read = .unread,
     asking: bool = false,
@@ -798,56 +801,45 @@ const Models = struct {
     };
 
     /// Returns whether the shell must now send a model list request.
-    fn apply(self: *Models, gpa: Allocator, event: Transition) bool {
+    fn apply(self: *Models, event: Transition) bool {
+        var installs: ?MenuFacts = null;
         switch (event) {
             .ask => return self.ask(),
-            .refresh => return self.menu.loading() and self.ask(),
+            .refresh => return self.menu.loading and self.ask(),
             .answered => |answer| {
                 self.asking = false;
                 if (self.asking_at != null and !self.refresh.acceptsRead(self.asking_at.?)) {
-                    if (answer.read == .menu) {
-                        var stale = answer.read.menu;
-                        stale.deinit(gpa);
-                    }
                     self.asking_at = null;
                     return false;
                 }
                 self.asking_at = null;
                 switch (answer.read) {
-                    .menu => |menu| {
-                        var owned = menu;
-                        // A late answer must not resurrect a menu the Overview already released.
-                        if (answer.left) {
-                            owned.deinit(gpa);
-                            return false;
-                        }
-                        self.revision += 1;
-                        self.menu.deinit(gpa);
-                        self.menu = owned;
-                        self.read = .read;
+                    // A late answer must not resurrect a menu the Overview already released.
+                    .menu => |menu| if (!answer.left) {
+                        installs = menu;
                     },
                     .unanswered => self.read = .unanswered,
                     .invalid => self.read = .invalid,
                 }
             },
             .refreshed => |result| {
-                var reply = result.reply;
+                const reply = result.reply;
                 const effect = self.refresh.complete(result.work, result.at_ns, result.host, if (reply) |value| .{ .received = .{ .ticket = value.ticket, .status = value.status, .cause = value.cause } } else .failed);
-                if (reply) |*value| {
-                    if (effect == .install and !result.left) {
-                        self.revision += 1;
-                        self.menu.deinit(gpa);
-                        self.menu = value.menu;
-                        self.read = .read;
-                    } else value.menu.deinit(gpa);
-                }
+                if (reply) |value| if (effect == .install and !result.left) {
+                    installs = value.menu;
+                };
             },
             .release => {
                 self.refresh.depart();
                 self.revision += 1;
-                self.menu.deinit(gpa);
+                self.menu = .{};
                 self.read = .unread;
             },
+        }
+        if (installs) |menu| {
+            self.revision += 1;
+            self.menu = menu;
+            self.read = .read;
         }
         return false;
     }
@@ -865,7 +857,7 @@ const Models = struct {
         if (self.asking) return false;
         return switch (self.read) {
             .unread => false,
-            .read => !self.menu.loading(),
+            .read => !self.menu.loading,
             .unanswered, .invalid => true,
         };
     }
@@ -1112,11 +1104,22 @@ pub const ModelRefreshAnswer = struct {
     ticket: Refresh.Ticket,
     status: @import("protocol.zig").ModelRefreshStatus,
     cause: @import("protocol.zig").ModelRefreshCause,
-    menu: model_picker.Menu,
+    menu: MenuFacts,
+};
+
+/// What the core needs to know of a model menu the shell holds: whether a provider's list is
+/// still loading, and whether it has any entries. The menu itself stays with the shell.
+pub const MenuFacts = struct {
+    loading: bool = false,
+    entries: bool = false,
+
+    pub fn of(menu: *const model_picker.Menu) MenuFacts {
+        return .{ .loading = menu.loading(), .entries = menu.entries.len > 0 };
+    }
 };
 
 pub const ModelsRead = union(enum) {
-    menu: model_picker.Menu,
+    menu: MenuFacts,
 
     unanswered,
 
@@ -1719,7 +1722,6 @@ pub const State = struct {
     }
 
     pub fn deinit(self: *State) void {
-        self.models.menu.deinit(self.gpa);
         self.gpa.rawFree(@as([*]u8, @ptrCast(self.storage))[0..@sizeOf(Storage)], .of(Storage), @returnAddress());
     }
 
@@ -1750,7 +1752,7 @@ pub const State = struct {
 
     fn askModels(self: *State, effects: *Effects, event: Models.Transition) void {
         if (self.left or self.holdsHost()) return;
-        if (self.models.apply(self.gpa, event)) effects.add(.list_models);
+        if (self.models.apply(event)) effects.add(.list_models);
     }
 
     /// The one place the view feeds host_link and runs what it asks: a roster read starts a
@@ -2657,7 +2659,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         },
         .leave => {
             state.left = true;
-            _ = state.models.apply(state.gpa, .release);
+            _ = state.models.apply(.release);
             state.linked(.{ .interest = state.interest() }, &effects);
         },
         .layout => |frame| {
@@ -2742,11 +2744,11 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.upgrade.stand(run);
             if (run == .ended) state.listSoon(&effects);
         },
-        .models => |read| if (state.models.apply(state.gpa, .{ .answered = .{ .read = read, .left = state.left } })) {
+        .models => |read| if (state.models.apply(.{ .answered = .{ .read = read, .left = state.left } })) {
             effects.add(.list_models);
         },
         .model_refresh => |result| {
-            _ = state.models.apply(state.gpa, .{ .refreshed = .{ .work = result.work, .at_ns = result.at_ns, .reply = result.reply, .host = state.read_instance, .left = state.left } });
+            _ = state.models.apply(.{ .refreshed = .{ .work = result.work, .at_ns = result.at_ns, .reply = result.reply, .host = state.read_instance, .left = state.left } });
         },
         .startup_model_picked => |picked| {
             if (state.default) |binding| if (binding.needsModel() and binding.provider.eql(picked.provider) and !picked.needsModel()) {
@@ -9727,14 +9729,14 @@ test "shared model reads are admitted by core openings and deduplicated across f
             try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
             try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         }
-        try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .pending }}) } }));
-        try std.testing.expect(models(&state).menu != null and !models(&state).ready);
+        try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = true } } }));
+        try std.testing.expect(models(&state).shows_menu and !models(&state).ready);
         try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
-        try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .pending }}) } }));
+        try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = true } } }));
         try expectEffects(&.{ .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try tickPast(&state, testLinkDue(&state)));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
-        try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }));
+        try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = MenuFacts{ .entries = true } } }));
         try std.testing.expect(models(&state).ready);
         try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
@@ -9755,7 +9757,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
             .unread => {},
             .invalid => _ = try step(&state, .{ .models = .invalid }),
             .unanswered => _ = try step(&state, .{ .models = .unanswered }),
-            .loading, .complete => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = if (answer == .loading) .pending else .{ .live = .{ .bytes = "model-a\n" } } }}) } }),
+            .loading, .complete => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = answer == .loading, .entries = answer != .loading } } }),
         }
         if (hold != .active) {
             try expectEffects(&.{}, try step(&state, .start_upgrade));
@@ -12671,14 +12673,14 @@ test "the model query shows the menu once read, and is ready only when nothing i
             .asking => _ = try step(&state, .{ .clicked = .{ .target = .settings } }),
             .invalid => _ = try step(&state, .{ .models = .invalid }),
             .unanswered => _ = try step(&state, .{ .models = .unanswered }),
-            .loading => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .pending }}) } }),
+            .loading => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = true } } }),
             .complete, .left => {
-                _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } });
+                _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .entries = true } } });
                 if (read == .left) _ = try step(&state, .leave);
             },
         }
         const shown = models(&state);
-        try std.testing.expectEqual(read == .loading or read == .complete, shown.menu != null);
+        try std.testing.expectEqual(read == .loading or read == .complete, shown.shows_menu);
         try std.testing.expectEqual(read == .invalid or read == .unanswered or read == .complete, shown.ready);
         try std.testing.expectEqual(limited, shown.limited.contains(codex));
         try std.testing.expectEqual(@as(u64, switch (read) {
@@ -12692,7 +12694,6 @@ test "the model query shows the menu once read, and is ready only when nothing i
 test "the model menu owner asks once per unanswered need and counts a revision only for a replaced or released menu" {
     const Prior = enum { unread, asking, invalid, unanswered, loading, complete };
     const Next = enum { open, tick, loading_menu, complete_menu, invalid, unanswered, leave };
-    const codex = provider_route.nameOf(.codex);
     for (std.enums.values(Prior)) |prior| for (std.enums.values(Next)) |next| {
         var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
         defer state.deinit();
@@ -12701,8 +12702,8 @@ test "the model menu owner asks once per unanswered need and counts a revision o
             .asking => _ = try step(&state, .{ .clicked = .{ .target = .settings } }),
             .invalid => _ = try step(&state, .{ .models = .invalid }),
             .unanswered => _ = try step(&state, .{ .models = .unanswered }),
-            .loading => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .pending }}) } }),
-            .complete => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }),
+            .loading => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = true } } }),
+            .complete => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .entries = true } } }),
         }
         const revision = models(&state).revision;
         const asks = prior != .asking;
@@ -12710,7 +12711,7 @@ test "the model menu owner asks once per unanswered need and counts a revision o
         switch (next) {
             .open => try expectEffects(if (asks) &.{ .{ .open = "models".* }, .list_models } else &.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* })),
             .tick => try expectEffects(if (prior == .loading) &.{ list, .list_models } else &.{list}, try tickPast(&state, test_now_s * 1000 + list_interval_ms)),
-            .loading_menu, .complete_menu => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = if (next == .loading_menu) .pending else .{ .live = .{ .bytes = "model-a\n" } } }}) } }),
+            .loading_menu, .complete_menu => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = next == .loading_menu, .entries = next != .loading_menu } } }),
             .invalid => _ = try step(&state, .{ .models = .invalid }),
             .unanswered => _ = try step(&state, .{ .models = .unanswered }),
             .leave => _ = try step(&state, .leave),
@@ -12719,9 +12720,9 @@ test "the model menu owner asks once per unanswered need and counts a revision o
         const replaced = next == .loading_menu or next == .complete_menu or next == .leave;
         try std.testing.expectEqual(revision + @intFromBool(replaced), shown.revision);
         switch (next) {
-            .loading_menu => try std.testing.expect(shown.menu != null and !shown.ready),
+            .loading_menu => try std.testing.expect(shown.shows_menu and !shown.ready),
             .complete_menu, .invalid, .unanswered => try std.testing.expect(shown.ready),
-            .leave => try std.testing.expect(shown.menu == null and !shown.ready),
+            .leave => try std.testing.expect(!shown.shows_menu and !shown.ready),
             .open => try std.testing.expect(!shown.ready),
             .tick => try std.testing.expectEqual(prior == .invalid or prior == .unanswered or prior == .complete, shown.ready),
         }
@@ -12729,31 +12730,29 @@ test "the model menu owner asks once per unanswered need and counts a revision o
 }
 
 test "an open asks the model list again whether the menu is unread, held or loading, and a read in flight is not doubled" {
-    const codex = provider_route.nameOf(.codex);
     const Held = enum { unread, held, loading };
     for (std.enums.values(Held)) |held| {
         var shown_models: Models = .{};
-        defer shown_models.menu.deinit(std.testing.allocator);
         switch (held) {
             .unread => {},
             .held => {
-                shown_models.menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }});
+                shown_models.menu = MenuFacts{ .entries = true };
                 shown_models.read = .read;
             },
             .loading => {
-                shown_models.menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .pending }});
+                shown_models.menu = MenuFacts{ .loading = true };
                 shown_models.read = .read;
             },
         }
         const read = shown_models.read;
-        const loading = shown_models.menu.loading();
-        try std.testing.expect(shown_models.apply(std.testing.allocator, .ask));
+        const loading = shown_models.menu.loading;
+        try std.testing.expect(shown_models.apply(.ask));
         try std.testing.expect(shown_models.asking);
         try std.testing.expect(!shown_models.ready());
-        try std.testing.expect(!shown_models.apply(std.testing.allocator, .ask));
-        try std.testing.expect(!shown_models.apply(std.testing.allocator, .{ .refresh = {} }));
+        try std.testing.expect(!shown_models.apply(.ask));
+        try std.testing.expect(!shown_models.apply(.{ .refresh = {} }));
         try std.testing.expectEqual(read, shown_models.read);
-        try std.testing.expectEqual(loading, shown_models.menu.loading());
+        try std.testing.expectEqual(loading, shown_models.menu.loading);
     }
 }
 
@@ -12856,14 +12855,16 @@ test "refresh completion retains the last menu for stale host, a newer check, an
         defer state.deinit();
         state.read_instance = host;
         _ = try step(&state, .{ .open = "models".* });
-        _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
+        _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .entries = true } } });
+        const installed = state.models.revision;
         checkConnection(&state, connection.Name.parse("work").?);
         const work = state.modelRefreshOpportunity(0, false).?;
         if (scenario == .move) {
             checkConnection(&state, connection.Name.parse("other").?);
         }
-        _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } } });
-        try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);
+        _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .cause = .none, .menu = MenuFacts{ .entries = true } } } });
+        // The shell keeps its last menu: the revision it installs on did not move.
+        try std.testing.expectEqual(installed, state.models.revision);
         if (scenario == .timeout) try std.testing.expect(state.modelRefreshOpportunity(21 * 1_000_000_000, false) == null);
     }
 }
