@@ -2,6 +2,7 @@ const std = @import("std");
 const document = @import("../codecs/json_document.zig");
 const message = @import("message.zig");
 const reply = @import("reply.zig");
+const stdio_answer = @import("stdio_answer.zig");
 const process = @import("stdio_process.zig");
 const Allocator = std.mem.Allocator;
 const Connection = @This();
@@ -67,7 +68,7 @@ const io_chunk = 4096;
 const io_budget = 16;
 const probe_timeout_ms = 10_000;
 
-const Kind = enum { discover, list, subscribe_tools, call, task };
+const Kind = stdio_answer.Kind;
 const Frame = struct {
     allocation: []u8,
     len: usize,
@@ -529,24 +530,19 @@ fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
             const slot = self.slotFor(response.id) orelse return;
             const exchange = &slot.*.?;
             if (exchange.wait != .awaiting) return;
-            if (exchange.kind == .discover) {
-                const content = switch (response.content) {
-                    .result => |result| result,
-                    .rpc_error => |failure| return self.retire(if (failure.code == -32022) .unsupported_version else .{ .probe_rejected = failure.code }, now_ms),
-                    .notification, .progress => unreachable,
-                };
-                switch (reply.discovery(content, message.protocol_version) catch return self.retire(.probe_malformed, now_ms)) {
-                    .supported => self.transition(.ready, now_ms),
-                    .unsupported => return self.retire(.unsupported_version, now_ms),
-                }
-                slot.* = null;
-                return;
+            switch (stdio_answer.of(exchange.kind, response.id, response.content)) {
+                .ready => {
+                    self.transition(.ready, now_ms);
+                    slot.* = null;
+                },
+                .refused => |refusal| self.retire(switch (refusal) {
+                    .unsupported_version => .unsupported_version,
+                    .rejected => |code| .{ .probe_rejected = code },
+                    .malformed => .probe_malformed,
+                }, now_ms),
+                .invalid => self.lose(exchange, .invalid_frame),
+                .keep => if (!self.keepReply(exchange, bytes, .complete)) self.retire(.buffer_full, now_ms),
             }
-            if (exchange.kind == .subscribe_tools and response.content == .result and !reply.subscriptionEnded(response.content.result, response.id)) {
-                self.lose(exchange, .invalid_frame);
-                return;
-            }
-            if (!self.keepReply(exchange, bytes, .complete)) self.retire(.buffer_full, now_ms);
         },
         .acknowledged => |ack| self.keepNotice(ack.id, .{ .acknowledged = ack.tools }, now_ms),
         .tools_changed => |id| self.keepNotice(id, .tools_changed, now_ms),

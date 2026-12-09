@@ -28,31 +28,27 @@ pub fn underlined(style: vaxis.Style) vaxis.Style {
     return drawn;
 }
 
-/// Counts key presses. A point remembers the count it was set at and shows only while no key has come since, so a key
-/// hides every hover until its pointer moves again, whichever widget handled the key. There is one keyboard and one
-/// pointer per terminal, so this count is one per process.
-var keys: u32 = 0;
+var presses_this_process: u32 = 0;
 
-/// The keyboard took over. Root calls this for every key press before routing it.
 pub fn keyPressed() void {
-    keys +%= 1;
+    presses_this_process +%= 1;
 }
 
-const Point = struct { col: i17, row: i17, keys: u32 };
+const Point = struct { col: i17, row: i17, presses_when_set: u32 };
 point: ?Point = null,
 pointing: bool = false,
 targets: []const Rect = &.{},
 
 pub fn contains(self: *const Self, rect: Rect) bool {
     const point = self.point orelse return false;
-    return point.keys == keys and rect.contains(point.col, point.row);
+    return point.presses_when_set == presses_this_process and rect.contains(point.col, point.row);
 }
 
 pub fn handleEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const previous = self.point;
     const pointing = switch (input) {
         .mouse => |mouse| pointing: {
-            self.point = .{ .col = mouse.col, .row = mouse.row, .keys = keys };
+            self.point = .{ .col = mouse.col, .row = mouse.row, .presses_when_set = presses_this_process };
             break :pointing for (self.targets) |rect| {
                 if (self.contains(rect)) break true;
             } else false;
@@ -69,4 +65,15 @@ pub fn handleEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !voi
         self.pointing = pointing;
         try ctx.setMouseShape(if (pointing) .pointer else .default);
     }
+}
+
+test "a key press hides every widget's hover until its pointer moves again" {
+    const rect: Rect = .{ .row = 2, .col = 3, .width = 4 };
+    var first: Self = .{ .point = .{ .col = 4, .row = 2, .presses_when_set = presses_this_process } };
+    var second: Self = .{ .point = .{ .col = 5, .row = 2, .presses_when_set = presses_this_process } };
+    try std.testing.expect(first.contains(rect) and second.contains(rect));
+    keyPressed();
+    try std.testing.expect(!first.contains(rect) and !second.contains(rect));
+    first.point = .{ .col = 4, .row = 2, .presses_when_set = presses_this_process };
+    try std.testing.expect(first.contains(rect) and !second.contains(rect));
 }

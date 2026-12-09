@@ -19,7 +19,7 @@ pub const WaitResult = union(enum) {
 };
 
 pub fn wait(io: std.Io, paths: *const platform.Paths, key: []const u8, timeout_seconds: u32, cancellation: *const client.Cancellation) !WaitResult {
-    if (timeout_seconds == 0 or timeout_seconds > policy.max_timeout_seconds) return error.InvalidArguments;
+    if (!policy.timeoutAccepted(timeout_seconds)) return error.InvalidArguments;
     var waiter: Waiter = .{
         .io = io,
         .paths = paths,
@@ -29,18 +29,23 @@ pub fn wait(io: std.Io, paths: *const platform.Paths, key: []const u8, timeout_s
     };
     defer if (waiter.line) |*line| line.close();
     while (true) {
-        if (waiter.result) |result| return result;
-        if (waiter.over()) return waiter.later();
-        if (!waiter.following and waiter.session != null) {
-            waiter.following = true;
-            try waiter.step(.{ .interest = .command(waiter.session.?) });
-            continue;
+        const waiting: policy.Waiting = .{
+            .settled = waiter.result != null,
+            .over = waiter.over(),
+            .following = waiter.following,
+            .session_known = waiter.session != null,
+            .link_reads = host_link.reads(&waiter.link),
+        };
+        switch (policy.step(waiting, &waiter.direct, nowMs(io))) {
+            .settle => return waiter.result.?,
+            .give_up => return waiter.later(),
+            .follow => {
+                waiter.following = true;
+                try waiter.step(.{ .interest = .command(waiter.session.?) });
+            },
+            .read => try waiter.readDirect(),
+            .poll => try waiter.waitForEvent(),
         }
-        if (waiter.direct.due(nowMs(io), waiter.following and host_link.reads(&waiter.link))) {
-            try waiter.readDirect();
-            continue;
-        }
-        try waiter.waitForEvent();
     }
 }
 
@@ -164,7 +169,7 @@ const Waiter = struct {
                 };
             },
             .read_host => |ticket| return .{ .host_read = hostRead(self.io, self.paths, ticket, self.until) },
-            .start_host => return null,
+            .start_host => unreachable,
         }
     }
 
@@ -183,12 +188,7 @@ const Waiter = struct {
     }
 
     fn waitForEvent(self: *Waiter) !void {
-        const now = nowNs(self.io);
-        var until = self.until;
-        if (host_link.deadline(&self.link)) |ms| until = @min(until, @as(i128, ms) * std.time.ns_per_ms);
-        if (self.direct.dueAt()) |ms| until = @min(until, @as(i128, ms) * std.time.ns_per_ms);
-        const left_ms = @max(0, @divTrunc(until - now + std.time.ns_per_ms - 1, std.time.ns_per_ms));
-        const timeout: c_int = @intCast(@min(100, left_ms));
+        const timeout: c_int = @intCast(policy.pollWaitMs(nowNs(self.io), self.until, host_link.deadline(&self.link), self.direct.dueAt()));
         var fds: [1]std.c.pollfd = .{.{ .fd = -1, .events = std.c.POLL.IN, .revents = 0 }};
         if (self.line) |*line| fds[0].fd = line.fd();
         const ready = std.c.poll(&fds, 1, timeout);
@@ -197,9 +197,10 @@ const Waiter = struct {
             .INTR => return,
             else => return error.PollFailed,
         }
-        if (ready > 0 and self.line != null) return self.readLine();
-        if (host_link.deadline(&self.link)) |ms| {
-            if (nowMs(self.io) >= ms) try self.step(.tick);
+        switch (policy.woken(.{ .readable = ready > 0, .line_open = self.line != null, .link_due_ms = host_link.deadline(&self.link), .now_ms = nowMs(self.io) })) {
+            .read_line => return self.readLine(),
+            .tick => try self.step(.tick),
+            .idle => {},
         }
     }
 
@@ -240,4 +241,19 @@ fn nowNs(io: std.Io) i128 {
 
 fn nowMs(io: std.Io) u64 {
     return @intCast(@divTrunc(nowNs(io), std.time.ns_per_ms));
+}
+
+test "a watch set the line cannot send closes the line and reports its ticket" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "line", .data = "" });
+    const file = try tmp.dir.openFile(io, "line", .{ .mode = .read_only });
+    const ticket: host_link.Ticket = .{ .slot = .line, .epoch = 7 };
+    var waiter: Waiter = .{ .io = io, .paths = undefined, .key = "", .requests = .{ .io = io }, .until = 0 };
+    waiter.line = .{ .socket = file.handle };
+    waiter.line_ticket = ticket;
+    const event = try waiter.run(.{ .send_watch = .all });
+    try std.testing.expect(waiter.line == null);
+    try std.testing.expectEqual(ticket, event.?.closed);
 }

@@ -135,8 +135,6 @@ fn buildSqlite(built: *Built, start: *const Start) !void {
     errdefer built.deinit();
     const database = built.raw.?;
 
-    // Fixture setup writes a complete starting Store. Commit once before
-    // testing the shipped migration on that Store.
     {
         try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON;BEGIN");
         errdefer sqlite.rollback(database);
@@ -160,7 +158,6 @@ fn setSqliteFormat(database: *c.sqlite3, format: u32) !void {
     try sqlite.exec(database, try formatWrite(&buffer, format));
 }
 
-/// The first format whose Store keeps its format and identity in the store row rather than store_meta.
 pub const store_row_format: u32 = blk: {
     @setEvalBranchQuota(100_000);
     const migrations = @import("migrations.zig");
@@ -170,7 +167,6 @@ pub const store_row_format: u32 = blk: {
     @compileError("no step creates the store row");
 };
 
-/// The statement that records `format` as a built Store's format, in the table that format keeps it in.
 pub fn formatWrite(buffer: []u8, format: u32) ![:0]const u8 {
     if (format >= store_row_format) return std.fmt.bufPrintSentinel(buffer, "UPDATE store SET format={d} WHERE slot=1", .{format}, 0);
     return std.fmt.bufPrintSentinel(buffer, "UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{format}, 0);
@@ -273,8 +269,6 @@ fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) 
         defer _ = c.sqlite3_finalize(selector);
         try sqlite.bindText(selector, 1, copy.root());
         try sqlite.expectDone(selector);
-        // Prefixes after format 53 contain an ID. Each restored Store still
-        // gets its own, as it would when replaying that migration in isolation.
         try sqlite.exec(database, if (row) "UPDATE store SET store_id=lower(hex(randomblob(16)))" else "UPDATE store_meta SET meta_value=lower(hex(randomblob(16))) WHERE meta_key='store_id'");
         try setSqliteFormat(database, format);
         try sqlite.exec(database, "COMMIT");
@@ -315,7 +309,6 @@ test "format 106 preserves bound and queued Messages and replays the queued rece
     }.run);
 }
 
-/// The format before the step that creates identity_mark.
 const before_identity_mark: u32 = blk: {
     @setEvalBranchQuota(100_000);
     const migrations = @import("migrations.zig");
@@ -354,8 +347,6 @@ test "the store row keeps each single-row table's facts from the format before i
             defer tmp.cleanup();
             var root_buffer: [protocol.max_store_bytes]u8 = undefined;
             const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-            // A database team deleted rows after the Host issued content identities up to the mark.
-            // A MySQL Store built from the DDL has no id until a Host opens it.
             const facts = "DELETE FROM store_meta WHERE meta_key='store_id';INSERT INTO store_meta(meta_key,meta_value) VALUES('store_id','0123456789abcdef0123456789abcdef');" ++
                 "INSERT INTO identity_mark(slot,turn_id,operation_id,action_id,content_id,created_seq,command_seq,admission_id,tool_record_id,tool_set_id,forward_id) VALUES(1,0,0,0,1000000,0,0,0,0,0,0);" ++
                 "INSERT INTO model_catalog_source(slot,etag,generation,fetched_at) VALUES(1,'v1',3,1793781800);";
@@ -375,7 +366,6 @@ test "the store row keeps each single-row table's facts from the format before i
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store s JOIN tool_set t ON t.tool_set_id=s.host_tool_set_id", .{}));
             switch (case.engine) {
                 .sqlite => try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM store WHERE corpus_generation='0123456789abcdef0123456789abcdef' AND corpus_skipping=1 AND corpus_indexed IS NOT NULL", .{})),
-                // The open raised the epoch the step kept from store_owner.
                 .mysql => try std.testing.expectEqual(@as(u64, 8), try store_testing.queryU64(&storage, "SELECT epoch FROM store", .{})),
             }
         }
@@ -389,8 +379,6 @@ test "a Store built at every format from the baseline to the current one upgrade
         defer seed_tmp.cleanup();
         var seed = try build(io, .sqlite, &seed_tmp, &.{ .format = schema.migration_baseline });
         defer seed.deinit();
-        // Build each prefix once. Only the copies receive per-format metadata
-        // and run the full production upgrade.
         try sqlite.exec(seed.raw.?, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
         var format: u32 = schema.migration_baseline;
         while (format <= schema.schema_version) : (format += 1) {

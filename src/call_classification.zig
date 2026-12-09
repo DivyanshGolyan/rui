@@ -73,6 +73,22 @@ pub const CallFacts = struct {
         return arguments.description.slice();
     }
 
+    pub const LineSource = union(enum) {
+        text: []const u8,
+        description: []const u8,
+        none,
+    };
+
+    pub fn lineSource(self: *const CallFacts) LineSource {
+        if (self.tool) |*tool| {
+            const runner = tool.runner();
+            if (runner == .imported) return .{ .text = tool.name };
+            if (runner.takesForeignArguments()) return if (self.invalid_json_arguments) .{ .text = tool.name } else .{ .description = tool.name };
+        }
+        const text = self.label() orelse return .none;
+        return .{ .text = text };
+    }
+
     pub fn subject(self: *const CallFacts) ?[]const u8 {
         if (self.messageAgentArguments()) |arguments| return arguments.id.slice();
         if (self.read_transcript) if (self.transcript_id) |*id| return id.slice();
@@ -274,6 +290,44 @@ pub fn classifyCall(facts: *const CallFacts) ?tool_proposal.Rejection {
     if (facts.message_agent) |check| if (check == .rejected) return .invalid_arguments;
     return null;
 }
+
+pub const CallSettlement = union(enum) {
+    rejected: tool_proposal.Rejection,
+    action: Action,
+
+    pub const Action = struct {
+        authorized: bool,
+        approval_position: ?u64,
+        timeout_ms: ?u64,
+        app: bool,
+    };
+
+    pub fn of(facts: *const CallFacts, permission_mode: bool, item_position: u64) CallSettlement {
+        if (classifyCall(facts)) |code| return .{ .rejected = code };
+        const tool = &facts.tool.?;
+        const authorized = !tool.runner().asksFirst() or permission_mode;
+        return .{ .action = .{
+            .authorized = authorized,
+            .approval_position = if (authorized) null else item_position,
+            .timeout_ms = if (facts.bashArguments()) |arguments| arguments.timeout_ms else null,
+            .app = tool.owner == .app,
+        } };
+    }
+
+    pub fn rejection(self: CallSettlement) ?tool_proposal.Rejection {
+        return switch (self) {
+            .rejected => |code| code,
+            .action => null,
+        };
+    }
+
+    pub fn accepted(self: CallSettlement) ?Action {
+        return switch (self) {
+            .rejected => null,
+            .action => |action| action,
+        };
+    }
+};
 
 pub fn validBashArguments(source: anytype) !bool {
     var discard: Discard = .{};
@@ -819,6 +873,42 @@ pub fn isBashDescriptorError(err: anyerror) bool {
     };
 }
 
+test "a saved call's line comes from its tool's name, its foreign description or its label" {
+    var described: BashArguments = .{};
+    try described.description.set("list the tree");
+    const Source = CallFacts.LineSource;
+    const Case = struct { owner: ?records.Owner, name: []const u8 = "tool", bash: ?BashCheck = null, invalid_json: bool = false, line: Source };
+    const cases = [_]Case{
+        .{ .owner = null, .line = .none },
+        .{ .owner = null, .bash = .{ .accepted = described }, .line = .{ .text = "list the tree" } },
+        .{ .owner = .imported, .name = "shell", .line = .{ .text = "shell" } },
+        .{ .owner = .imported, .name = "shell", .invalid_json = true, .bash = .{ .accepted = described }, .line = .{ .text = "shell" } },
+        .{ .owner = .mcp, .name = "fs_read", .line = .{ .description = "fs_read" } },
+        .{ .owner = .mcp, .name = "fs_read", .invalid_json = true, .line = .{ .text = "fs_read" } },
+        .{ .owner = .app, .name = "open_tab", .line = .{ .description = "open_tab" } },
+        .{ .owner = .app, .name = "open_tab", .invalid_json = true, .line = .{ .text = "open_tab" } },
+        .{ .owner = .provider, .name = "web_search", .line = .none },
+        .{ .owner = .rui, .name = "search_sessions", .line = .{ .text = "Search sessions" } },
+        .{ .owner = .rui, .name = "bash", .bash = .{ .accepted = described }, .line = .{ .text = "list the tree" } },
+        .{ .owner = .rui, .name = "bash", .bash = .{ .accepted = .{} }, .line = .none },
+        .{ .owner = .rui, .name = "bash", .invalid_json = true, .line = .none },
+    };
+    for (cases) |case| {
+        const facts: CallFacts = .{
+            .tool = if (case.owner) |owner| .{ .name = case.name, .owner = owner } else null,
+            .bash = case.bash,
+            .invalid_json_arguments = case.invalid_json,
+        };
+        const line = facts.lineSource();
+        try std.testing.expectEqual(std.meta.activeTag(case.line), std.meta.activeTag(line));
+        switch (case.line) {
+            .text => |text| try std.testing.expectEqualStrings(text, line.text),
+            .description => |name| try std.testing.expectEqualStrings(name, line.description),
+            .none => {},
+        }
+    }
+}
+
 test "MCP argument validation preserves source read failures" {
     const Source = struct {
         pub fn peek(_: *@This()) error{InjectedReadFailure}!?u8 {
@@ -969,5 +1059,44 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
                 },
             }
         }
+    }
+}
+
+test "a settled call is rejected, or an Action authorized unless its runner asks first outside permission mode" {
+    const bash: Record = .{ .name = "bash", .owner = .rui };
+    const core: Record = .{ .name = "stop_action", .owner = .rui };
+    const mcp: Record = .{ .name = "lookup", .owner = .mcp };
+    const app: Record = .{ .name = "notes", .owner = .app };
+    const imported: Record = .{ .name = "shell", .owner = .imported };
+    const timed: BashCheck = .{ .accepted = .{ .timeout_ms = 5 } };
+    const untimed: BashCheck = .{ .accepted = .{} };
+    const waits = struct {
+        fn at(position: u64, timeout_ms: ?u64, is_app: bool) CallSettlement {
+            return .{ .action = .{ .authorized = false, .approval_position = position, .timeout_ms = timeout_ms, .app = is_app } };
+        }
+        fn not(timeout_ms: ?u64, is_app: bool) CallSettlement {
+            return .{ .action = .{ .authorized = true, .approval_position = null, .timeout_ms = timeout_ms, .app = is_app } };
+        }
+    };
+    const cases = [_]struct { facts: CallFacts, permission_mode: bool, expected: CallSettlement }{
+        .{ .facts = .{ .tool = null, .bash = null }, .permission_mode = false, .expected = .{ .rejected = .unknown_tool } },
+        .{ .facts = .{ .tool = null, .bash = null }, .permission_mode = true, .expected = .{ .rejected = .unknown_tool } },
+        .{ .facts = .{ .tool = bash, .bash = .{ .rejected = .missing_cmd } }, .permission_mode = true, .expected = .{ .rejected = .invalid_arguments } },
+        .{ .facts = .{ .tool = mcp, .bash = null, .invalid_json_arguments = true }, .permission_mode = false, .expected = .{ .rejected = .invalid_arguments } },
+        .{ .facts = .{ .tool = bash, .bash = timed }, .permission_mode = false, .expected = waits.at(7, 5, false) },
+        .{ .facts = .{ .tool = bash, .bash = untimed }, .permission_mode = false, .expected = waits.at(7, null, false) },
+        .{ .facts = .{ .tool = bash, .bash = timed }, .permission_mode = true, .expected = waits.not(5, false) },
+        .{ .facts = .{ .tool = mcp, .bash = null }, .permission_mode = false, .expected = waits.at(7, null, false) },
+        .{ .facts = .{ .tool = mcp, .bash = null }, .permission_mode = true, .expected = waits.not(null, false) },
+        .{ .facts = .{ .tool = app, .bash = null }, .permission_mode = false, .expected = waits.at(7, null, true) },
+        .{ .facts = .{ .tool = app, .bash = null }, .permission_mode = true, .expected = waits.not(null, true) },
+        .{ .facts = .{ .tool = core, .bash = null }, .permission_mode = false, .expected = waits.not(null, false) },
+        .{ .facts = .{ .tool = imported, .bash = null }, .permission_mode = false, .expected = waits.not(null, false) },
+    };
+    for (cases) |case| {
+        const settled = CallSettlement.of(&case.facts, case.permission_mode, 7);
+        try std.testing.expectEqualDeep(case.expected, settled);
+        try std.testing.expectEqual(case.expected == .rejected, settled.rejection() != null);
+        try std.testing.expectEqual(case.expected == .action, settled.accepted() != null);
     }
 }

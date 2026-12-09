@@ -89,6 +89,18 @@ static int screen_fd(int fd) {
 static int command_saved[2] = {-1, -1};
 static int command_page = -1;
 static int command_restore_failed = 0;
+/* A Host stderr write runs enable, write and restore under one lock (src/stderr.zig).
+   Read the arm once per sequence, at its enable, so an arm made mid-sequence records none of it. */
+enum diagnostic_step { diagnostic_enable, diagnostic_body, diagnostic_restore };
+static int diagnostic_sequence = 0;
+static int diagnostic_armed(const char *arm, enum diagnostic_step step) {
+    if (!arm) return 0;
+    const int current = diagnostic_sequence;
+    if (step == diagnostic_enable) diagnostic_sequence = access(arm, F_OK) ? -1 : 1;
+    if (step == diagnostic_restore) diagnostic_sequence = 0;
+    if (step == diagnostic_enable) return diagnostic_sequence > 0;
+    return current ? current > 0 : !access(arm, F_OK);
+}
 
 static int restoration_fault(void) {
     const char *fault = getenv("RUI_TERMINAL_FAULT");
@@ -296,7 +308,7 @@ static ssize_t probe_write(int fd, const void *bytes, size_t count) {
         if (!(fcntl(fd, F_GETFL) & O_NONBLOCK)) record("detach-write-blocking\n");
     }
     const char *diagnostic_arm = getenv("RUI_DIAGNOSTIC_ARM");
-    if (fd == 2 && diagnostic_arm && !access(diagnostic_arm, F_OK)) {
+    if (fd == 2 && diagnostic_armed(diagnostic_arm, diagnostic_body)) {
         const int lifecycle = !strcmp(fault, "diagnostic-contention-host");
         const char *phase = lifecycle ? "{\"rui_test_phase\":\"lifecycle_boundary\"," :
             "{\"rui_test_phase\":\"inspection_captured\",";
@@ -504,7 +516,8 @@ int probe_fcntl(int fd, int command, ...) {
             return result;
         }
     }
-    if (fd == 2 && command == F_SETFL && diagnostic_arm && !access(diagnostic_arm, F_OK)) {
+    if (fd == 2 && command == F_SETFL && diagnostic_armed(diagnostic_arm,
+            value & O_NONBLOCK ? diagnostic_enable : diagnostic_restore)) {
         if (value & O_NONBLOCK) {
             record("diagnostic-enable\n");
             if (!strcmp(diagnostic_fault, "diagnostic-enable-unmutated")) { errno = EIO; return -1; }
@@ -1035,7 +1048,6 @@ def consent_boundary_cases(state):
                 generation = capture.generation
                 os.write(master, b"\x1b[200~")
                 fixture.wait_for(lambda: unread_input(slave) == 0, "terminal reads paste opener")
-                # An unchanged frame can be silent. Resize while the paste is open to observe a real redraw.
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 82, 0, 0))
                 caller.send_signal(signal.SIGWINCH)
                 interim = human.keyed_frame(master, b"", lambda screen, x, y:

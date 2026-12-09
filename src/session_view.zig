@@ -1642,7 +1642,36 @@ test "an ending's place is quiet and joined after its words" {
     try std.testing.expectEqualStrings("× Cause · Place\n", row_text.visible(out.buffered()));
 }
 
-pub const Fold = union(enum) { none, closed, open: tool_fold.Parts };
+pub const Fold = union(enum) {
+    none,
+    closed,
+    open: tool_fold.Parts,
+
+    pub fn toolRow(self: Fold, has_content: bool) ToolRow {
+        return .{
+            .marker = !has_content,
+            .foldable = has_content and self != .none,
+            .parts = if (has_content and self == .open) self.open else null,
+        };
+    }
+};
+
+const ToolRow = struct { marker: bool, foldable: bool, parts: ?tool_fold.Parts };
+
+test "a tool row marks itself bare without content, and with content folds where rows fold and opens its parts" {
+    const Case = struct { fold: Fold, has_content: bool, expected: ToolRow };
+    const both: tool_fold.Parts = .{ .input = true, .output = true };
+    const cases = [_]Case{
+        .{ .fold = .none, .has_content = false, .expected = .{ .marker = true, .foldable = false, .parts = null } },
+        .{ .fold = .closed, .has_content = false, .expected = .{ .marker = true, .foldable = false, .parts = null } },
+        .{ .fold = .{ .open = both }, .has_content = false, .expected = .{ .marker = true, .foldable = false, .parts = null } },
+        .{ .fold = .none, .has_content = true, .expected = .{ .marker = false, .foldable = false, .parts = null } },
+        .{ .fold = .closed, .has_content = true, .expected = .{ .marker = false, .foldable = true, .parts = null } },
+        .{ .fold = .{ .open = .{} }, .has_content = true, .expected = .{ .marker = false, .foldable = true, .parts = .{} } },
+        .{ .fold = .{ .open = both }, .has_content = true, .expected = .{ .marker = false, .foldable = true, .parts = both } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.expected, case.fold.toolRow(case.has_content));
+}
 
 const FeedActivity = struct {
     presentation: union(enum) {
@@ -1697,7 +1726,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     };
     var text: PartText = .{ .heading = headingWords(&item) };
     try text.read(reads, &display, side);
-    if (text.shape == .arguments and text.length == 0) return;
+    if (text.empty()) return;
     const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .part = side };
     try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);
@@ -1728,7 +1757,23 @@ const PartText = struct {
     shape: Shape = .stored,
     small: SmallPart = .{},
 
-    const Shape = enum { stored, arguments, printed };
+    const Shape = enum {
+        stored,
+        arguments,
+        printed,
+
+        fn of(side: tool_fold.Side, shaped: bool) Shape {
+            if (!shaped) return .stored;
+            return switch (side) {
+                .input => .arguments,
+                .output => .printed,
+            };
+        }
+    };
+
+    fn empty(self: *const PartText) bool {
+        return self.shape == .arguments and self.length == 0;
+    }
 
     fn read(self: *PartText, reads: client.SessionReads, display: *const value_reads.Display, side: tool_fold.Side) !void {
         var measure: Measure = .{};
@@ -1739,8 +1784,8 @@ const PartText = struct {
                 break :shaped true;
             },
         };
-        self.shape = if (!shaped) .stored else if (side == .input) .arguments else .printed;
-        if (!shaped) {
+        self.shape = .of(side, shaped);
+        if (self.shape == .stored) {
             self.length = display.length;
             if (self.length <= collapse_bytes) try self.pass(reads, display, &self.small);
             return;
@@ -1774,6 +1819,23 @@ const PartText = struct {
         }
     }
 };
+
+test "a tool part shows arguments for a shaped input, printed lines for a shaped output, stored bytes otherwise, and hides only empty arguments" {
+    const Row = struct { side: tool_fold.Side, shaped: bool, length: usize, shape: PartText.Shape, empty: bool };
+    for ([_]Row{
+        .{ .side = .input, .shaped = true, .length = 0, .shape = .arguments, .empty = true },
+        .{ .side = .input, .shaped = true, .length = 1, .shape = .arguments, .empty = false },
+        .{ .side = .input, .shaped = false, .length = 0, .shape = .stored, .empty = false },
+        .{ .side = .input, .shaped = false, .length = 4, .shape = .stored, .empty = false },
+        .{ .side = .output, .shaped = true, .length = 0, .shape = .printed, .empty = false },
+        .{ .side = .output, .shaped = true, .length = 4, .shape = .printed, .empty = false },
+        .{ .side = .output, .shaped = false, .length = 0, .shape = .stored, .empty = false },
+    }) |row| {
+        const text: PartText = .{ .shape = .of(row.side, row.shaped), .length = row.length };
+        try std.testing.expectEqual(row.shape, text.shape);
+        try std.testing.expectEqual(row.empty, text.empty());
+    }
+}
 
 const Measure = struct {
     count: usize = 0,
@@ -1956,12 +2018,13 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
         };
         switch (projected.presentation) {
             .tool => |presentation| {
-                if (projected.content == null) try sink.feed(tool_fold.row_marker);
-                try toolHeadingWith(presentation.*, sink, colour, projected.content != null and fold != .none);
-                if (projected.content != null and fold == .open) {
+                const shows = fold.toolRow(projected.content != null);
+                if (shows.marker) try sink.feed(tool_fold.row_marker);
+                try toolHeadingWith(presentation.*, sink, colour, shows.foldable);
+                if (shows.parts) |parts| {
                     const result = &item.value.tool_result;
-                    try toolPart(reads, scratch, .{ .position = result.call, .ordinal = 0 }, item, .input, result.input, fold.open.input, false, sink);
-                    try toolPart(reads, scratch, .{ .position = item.position, .ordinal = item.ordinal }, item, .output, result.content, fold.open.output, tiles, sink);
+                    try toolPart(reads, scratch, .{ .position = result.call, .ordinal = 0 }, item, .input, result.input, parts.input, false, sink);
+                    try toolPart(reads, scratch, .{ .position = item.position, .ordinal = item.ordinal }, item, .output, result.content, parts.output, tiles, sink);
                 }
             },
             .received => |received| {
@@ -2020,12 +2083,11 @@ fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protoc
             .page => |page| page,
             .failure => |failure| return reads.failRead(failure),
         };
-        for (page.facts.items[0..page.facts.count]) |item| {
-            const value = item.value.admission;
-            if (value.admission > stop.value.stop.cutoff) continue;
-            if (value.state != .queued) break :search;
-            first = item.position;
-        }
+        for (page.facts.items[0..page.facts.count]) |item| switch (stop.value.stop.reach(item.value.admission)) {
+            .after => {},
+            .settled => break :search,
+            .excluded => first = item.position,
+        };
         cursor = page.continuation() orelse break;
     }
     const lowest = first orelse return false;
@@ -2039,7 +2101,7 @@ fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protoc
         };
         for (page.facts.items[0..page.facts.count]) |item| {
             var value = item.value.admission;
-            if (value.state != .queued or value.admission > stop.value.stop.cutoff or !visibleMessage(value)) continue;
+            if (!stop.value.stop.lists(value)) continue;
             value.state = .excluded;
             if (wrote) try sink.feed("\n");
             wrote = true;

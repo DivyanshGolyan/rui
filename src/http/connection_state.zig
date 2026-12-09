@@ -38,18 +38,31 @@ pub fn afterReport(state: State, report: Report) State {
     return now;
 }
 
+pub const Upkeep = enum { none, close, liveness };
+
+pub fn upkeep(state: State, in_flight: u32) Upkeep {
+    return switch (state) {
+        .ready => .liveness,
+        .draining => if (in_flight == 0) .close else .liveness,
+        .free, .resolving, .connecting, .tunneling, .handshaking, .verifying, .awaiting_settings => .none,
+    };
+}
+
+pub fn reclaimable(state: State, in_flight: u32) bool {
+    return in_flight == 0 and (state == .ready or state == .draining);
+}
+
 test "EXR-116 an h2 connection moves through its lifecycle only by its table" {
-    const States = @typeInfo(State).@"enum".field_names.len;
-    const Row = struct { event: Event, want: [States]?State };
+    const Row = struct { event: Event, to: std.enums.EnumFieldStruct(State, ?State, @as(?State, null)) };
     const rows = [_]Row{
-        .{ .event = .resolve, .want = .{ .resolving, null, null, null, null, null, null, null, null } },
-        .{ .event = .connect, .want = .{ .connecting, .connecting, .connecting, null, null, null, null, null, null } },
-        .{ .event = .tunnel, .want = .{ null, null, .tunneling, null, null, null, null, null, null } },
-        .{ .event = .handshake, .want = .{ null, null, .handshaking, .handshaking, null, null, null, null, null } },
-        .{ .event = .verify, .want = .{ null, null, null, null, .verifying, null, null, null, null } },
-        .{ .event = .await_settings, .want = .{ null, null, .awaiting_settings, null, .awaiting_settings, .awaiting_settings, null, null, null } },
-        .{ .event = .ready, .want = .{ null, null, null, null, null, null, .ready, null, null } },
-        .{ .event = .drain, .want = .{ null, null, null, null, null, null, null, .draining, .draining } },
+        .{ .event = .resolve, .to = .{ .free = .resolving } },
+        .{ .event = .connect, .to = .{ .free = .connecting, .resolving = .connecting, .connecting = .connecting } },
+        .{ .event = .tunnel, .to = .{ .connecting = .tunneling } },
+        .{ .event = .handshake, .to = .{ .connecting = .handshaking, .tunneling = .handshaking } },
+        .{ .event = .verify, .to = .{ .handshaking = .verifying } },
+        .{ .event = .await_settings, .to = .{ .connecting = .awaiting_settings, .handshaking = .awaiting_settings, .verifying = .awaiting_settings } },
+        .{ .event = .ready, .to = .{ .awaiting_settings = .ready } },
+        .{ .event = .drain, .to = .{ .ready = .draining, .draining = .draining } },
     };
     try std.testing.expectEqual(@typeInfo(Event).@"enum".field_names.len, rows.len);
     for (std.enums.values(Event)) |event| {
@@ -58,24 +71,48 @@ test "EXR-116 an h2 connection moves through its lifecycle only by its table" {
         try std.testing.expect(listed);
     }
     for (rows) |row| {
+        const to = std.enums.EnumArray(State, ?State).initDefault(@as(?State, null), row.to);
         for (std.enums.values(State)) |from| {
-            try std.testing.expectEqual(row.want[@backingInt(from)], next(from, row.event));
+            try std.testing.expectEqual(to.get(from), next(from, row.event));
         }
     }
 }
 
 test "EXR-123 a session report moves the lifecycle by one table: SETTINGS readies, then a drain stops new streams" {
-    const States = @typeInfo(State).@"enum".field_names.len;
-    const Row = struct { report: Report, want: [States]State };
+    const Row = struct { report: Report, to: std.enums.EnumFieldStruct(State, ?State, @as(?State, null)) };
     const rows = [_]Row{
-        .{ .report = .{ .settings = false, .drain = false }, .want = .{ .free, .resolving, .connecting, .tunneling, .handshaking, .verifying, .awaiting_settings, .ready, .draining } },
-        .{ .report = .{ .settings = true, .drain = false }, .want = .{ .free, .resolving, .connecting, .tunneling, .handshaking, .verifying, .ready, .ready, .draining } },
-        .{ .report = .{ .settings = false, .drain = true }, .want = .{ .free, .resolving, .connecting, .tunneling, .handshaking, .verifying, .awaiting_settings, .draining, .draining } },
-        .{ .report = .{ .settings = true, .drain = true }, .want = .{ .free, .resolving, .connecting, .tunneling, .handshaking, .verifying, .draining, .draining, .draining } },
+        .{ .report = .{ .settings = false, .drain = false }, .to = .{} },
+        .{ .report = .{ .settings = true, .drain = false }, .to = .{ .awaiting_settings = .ready } },
+        .{ .report = .{ .settings = false, .drain = true }, .to = .{ .ready = .draining } },
+        .{ .report = .{ .settings = true, .drain = true }, .to = .{ .awaiting_settings = .draining, .ready = .draining } },
     };
     for (rows) |row| {
+        const to = std.enums.EnumArray(State, ?State).initDefault(@as(?State, null), row.to);
         for (std.enums.values(State)) |from| {
-            try std.testing.expectEqual(row.want[@backingInt(from)], afterReport(from, row.report));
+            try std.testing.expectEqual(to.get(from) orelse from, afterReport(from, row.report));
         }
+    }
+}
+
+test "only a live connection is kept alive or reclaimed, and a draining one closes once nothing is in flight" {
+    const Row = struct { state: State, idle: Upkeep, busy: Upkeep, reclaimable: bool };
+    const rows = [_]Row{
+        .{ .state = .free, .idle = .none, .busy = .none, .reclaimable = false },
+        .{ .state = .resolving, .idle = .none, .busy = .none, .reclaimable = false },
+        .{ .state = .connecting, .idle = .none, .busy = .none, .reclaimable = false },
+        .{ .state = .tunneling, .idle = .none, .busy = .none, .reclaimable = false },
+        .{ .state = .handshaking, .idle = .none, .busy = .none, .reclaimable = false },
+        .{ .state = .verifying, .idle = .none, .busy = .none, .reclaimable = false },
+        .{ .state = .awaiting_settings, .idle = .none, .busy = .none, .reclaimable = false },
+        .{ .state = .ready, .idle = .liveness, .busy = .liveness, .reclaimable = true },
+        .{ .state = .draining, .idle = .close, .busy = .liveness, .reclaimable = true },
+    };
+    try std.testing.expectEqual(@typeInfo(State).@"enum".field_names.len, rows.len);
+    for (rows) |row| {
+        try std.testing.expectEqual(row.idle, upkeep(row.state, 0));
+        try std.testing.expectEqual(row.busy, upkeep(row.state, 1));
+        try std.testing.expectEqual(row.busy, upkeep(row.state, std.math.maxInt(u32)));
+        try std.testing.expectEqual(row.reclaimable, reclaimable(row.state, 0));
+        try std.testing.expect(!reclaimable(row.state, 1));
     }
 }

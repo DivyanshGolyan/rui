@@ -53,6 +53,7 @@ const line_intake = @import("line_intake.zig");
 const line_wire = @import("line_wire.zig");
 const signal_stack = @import("signal_stack.zig");
 const intake_transitions = @import("intake_transitions.zig");
+const intake_wait = @import("intake_wait.zig");
 const test_poll = @import("test_poll");
 const ExecutionSlot = server_execution.ExecutionSlot;
 const executionMain = server_execution.executionMain;
@@ -136,13 +137,14 @@ const Intake = struct {
     }
 
     fn upgradeLine(self: *Intake, exchange: *Exchange, leftover: []const u8) !void {
-        if (exchange.header.instance) |identity| {
-            if (!std.mem.eql(u8, &identity, &self.facts.instance)) return error.HostInstanceChanged;
-        }
-        if (self.store.isFenced()) return error.CanonicalStoreFailure;
-        if (self.lifecycle.stopping()) return error.HostStopping;
+        try intake_transitions.Line.admit(.{
+            .asked = exchange.header.instance,
+            .host = self.facts.instance,
+            .fenced = self.store.isFenced(),
+            .stopping = self.lifecycle.stopping(),
+        });
         {
-            self.store.lockChanges();
+            _ = self.store.lockChanges();
             defer self.store.unlockChanges();
             try self.lines.open(self.facts.allocator, self.facts.instance, exchange.fd, leftover, exchange.header.line_use, nowNs(self.facts.io) / std.time.ns_per_ms, self.store.settledGeneration());
         }
@@ -360,17 +362,17 @@ const Intake = struct {
 
         fn readHeader(self: *Exchange, bytes: []const u8) !?usize {
             var consumed: usize = 0;
-            for (bytes) |byte| {
-                if (self.header_bytes.items.len == protocol.max_header_bytes) return error.HeaderTooLarge;
-                try self.header_bytes.append(self.owner.facts.allocator, byte);
-                consumed += 1;
-                const header = self.header_bytes.items;
-                if (self.route == null and std.mem.endsWith(u8, header, "\r\n")) try self.classify(header[0 .. header.len - 2]);
-                if (!std.mem.endsWith(u8, header, "\r\n\r\n")) continue;
-                if (!try self.headerComplete(bytes[consumed..])) return null;
-                break;
+            while (true) {
+                const take = intake_transitions.Header.take(self.header_bytes.items, self.route != null, bytes[consumed..]);
+                try self.header_bytes.appendSlice(self.owner.facts.allocator, bytes[consumed..][0..take.bytes]);
+                consumed += take.bytes;
+                switch (take.stop) {
+                    .more => return consumed,
+                    .too_large => return error.HeaderTooLarge,
+                    .request_line => try self.classify(self.header_bytes.items[0 .. self.header_bytes.items.len - 2]),
+                    .end => return if (try self.headerComplete(bytes[consumed..])) consumed else null,
+                }
             }
-            return consumed;
         }
 
         fn classify(self: *Exchange, request_line: []const u8) !void {
@@ -631,7 +633,7 @@ const Intake = struct {
                     continue;
                 }
                 if (exchange.state != .ready) continue;
-                if (exchange.route) |route| if (route.atomicOnly()) continue;
+                if (Route.atomicOnly(exchange.route)) continue;
                 if (next == null) next = exchange;
             }
             if (next) |exchange| {
@@ -648,9 +650,9 @@ const Intake = struct {
         self.lines.rearm();
         if (self.lines.count == 0) return;
         if (woke) {
-            self.store.lockChanges();
+            const changes = self.store.lockChanges();
             const settled = self.store.settledGeneration();
-            self.lines.capture(self.store.changes);
+            self.lines.capture(changes);
             self.store.unlockChanges();
             self.lines.onWake(settled);
         }
@@ -668,7 +670,7 @@ const Intake = struct {
             self.honorStop(listener, listener_open, endpoint);
             const now: i128 = nowNs(self.facts.io);
             const plan = try self.fillPolls(listener, listener_open.*, accept_retry_at, now);
-            const wait_ms: c_int = @intCast(@divFloor(@max(plan.wake_at - now, 0) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+            const wait_ms: c_int = intake_wait.Wait.millis(plan.wake_at, now);
             const count = std.c.poll(self.polls.items.ptr, @intCast(self.polls.items.len), wait_ms);
             if (count < 0 and std.posix.errno(count) != .INTR) return error.IntakePollFailed;
             self.lines.service(self.polls.items[plan.lines_base..plan.lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
@@ -676,9 +678,16 @@ const Intake = struct {
             self.retireExchanges();
             self.lines.reap(nowNs(self.facts.io) / std.time.ns_per_ms);
             if (self.lines.takeCloses()) self.lifecycle.wakeDispatch();
-            if (!listener_open.* and self.exchanges.items.len == 0 and self.lines.count == 0) return failure orelse error.EffectAwareShutdown;
-            if (!listener_open.* or self.polls.items[0].revents == 0) continue;
-            try self.acceptBurst(listener, &accept_retry_at, &failure);
+            switch (intake_wait.Wait.after(.{
+                .listener_open = listener_open.*,
+                .listener_ready = self.polls.items[0].revents != 0,
+                .exchanges = self.exchanges.items.len,
+                .lines = self.lines.count,
+            })) {
+                .finish => return failure orelse error.EffectAwareShutdown,
+                .accept => try self.acceptBurst(listener, &accept_retry_at, &failure),
+                .again => {},
+            }
         }
     }
 
@@ -699,10 +708,10 @@ const Intake = struct {
 
     fn fillPolls(self: *Intake, listener: *std.Io.net.Server, listener_open: bool, accept_retry_at: i128, now: i128) !PollPlan {
         self.polls.clearRetainingCapacity();
-        try self.polls.append(self.facts.allocator, .{ .fd = if (listener_open and now >= accept_retry_at) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
+        const start = intake_wait.Wait.start(now, listener_open, accept_retry_at);
+        try self.polls.append(self.facts.allocator, .{ .fd = if (start.listen) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
         try self.polls.append(self.facts.allocator, .{ .fd = self.wake[0], .events = std.posix.POLL.IN, .revents = 0 });
-        var wake_at: i128 = now + std.time.ns_per_s;
-        if (listener_open and now < accept_retry_at) wake_at = @min(wake_at, accept_retry_at);
+        var wake_at: i128 = start.wake_at;
         for (self.exchanges.items) |exchange| try self.polls.append(self.facts.allocator, pollFor(exchange, now, &wake_at));
         const lines_base = self.polls.items.len;
         try self.lines.appendPolls(self.facts.allocator, &self.polls, nowNs(self.facts.io) / std.time.ns_per_ms);
@@ -713,55 +722,31 @@ const Intake = struct {
     }
 
     fn pollFor(exchange: *Exchange, now: i128, wake_at: *i128) std.posix.pollfd {
-        var fd: std.posix.fd_t = -1;
-        var events: i16 = std.posix.POLL.IN;
-        switch (exchange.state) {
-            .header, .body => {
-                if (now >= exchange.deadline) {
-                    exchange.fail(error.TransferInactive);
-                    wake_at.* = now;
-                } else {
-                    fd = exchange.fd;
-                    wake_at.* = @min(wake_at.*, exchange.deadline);
-                }
-            },
-            .ready => if (exchange.route.?.atomicOnly()) {
+        const wait: intake_wait.Wait = .of(.{
+            .state = exchange.state,
+            .at = now,
+            .deadline = exchange.deadline,
+            .atomic_only = Route.atomicOnly(exchange.route),
+            .reply = if (exchange.state != .reply) null else if (exchange.reply) |reply| reply.next(now) else null,
+        });
+        wake_at.* = @min(wake_at.*, wait.wake_at);
+        switch (wait.act) {
+            .idle => {},
+            .read => return .{ .fd = exchange.fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .write => return .{ .fd = exchange.fd, .events = std.posix.POLL.OUT, .revents = 0 },
+            .expire => exchange.fail(error.TransferInactive),
+            .prepare => {
                 exchange.apply(.prepare);
                 exchange.prepare() catch |err| exchange.fail(err);
-                wake_at.* = now;
             },
-            .reply => {
-                if (exchange.reply) |reply| {
-                    switch (reply.next(now)) {
-                        .retire => {
-                            exchange.apply(.reply_done);
-                            wake_at.* = now;
-                        },
-                        .fill => exchange.handOver(.fill),
-                        .write => |deadline| {
-                            fd = exchange.fd;
-                            events = std.posix.POLL.OUT;
-                            wake_at.* = @min(wake_at.*, deadline);
-                        },
-                        .wait => |until| wake_at.* = @min(wake_at.*, until),
-                    }
-                } else {
-                    exchange.apply(.reply_done);
-                    wake_at.* = now;
-                }
-            },
-            .working, .retired, .closed => {},
+            .reply_done => exchange.apply(.reply_done),
+            .fill => exchange.handOver(.fill),
         }
-        return .{ .fd = fd, .events = events, .revents = 0 };
+        return .{ .fd = -1, .events = std.posix.POLL.IN, .revents = 0 };
     }
 
     fn cleanupWake(self: *Intake, now: i128, wake_at: *i128) void {
-        for (self.exchanges.items) |exchange| {
-            if (exchange.state == .working) continue;
-            if (exchange.cleanup_retry_at > now) {
-                wake_at.* = @min(wake_at.*, exchange.cleanup_retry_at);
-            } else if (exchange.state == .closed) wake_at.* = now;
-        }
+        for (self.exchanges.items) |exchange| wake_at.* = @min(wake_at.*, intake_wait.Wait.cleanup(exchange.state, exchange.cleanup_retry_at, now));
         if (self.lines.deadline()) |at| wake_at.* = @min(wake_at.*, @as(i128, @intCast(at)) * std.time.ns_per_ms);
     }
 
@@ -1262,7 +1247,7 @@ fn serveOpened(
         .bash_path = bash_path,
         .bash_timeout_ms = bash_timeout_ms,
         .background_after_ms = settings.execution.background_after_ms.value,
-        .catalog_url = if (settings.models.catalog_url) |*url| url.slice() else null,
+        .catalog_url = if (settings.models.catalog_url) |*url| .{ .url = url.slice() } else .default,
         .failed_response_store = lease.store_dir,
         .limits = limits,
         .providers = served,
@@ -1566,8 +1551,9 @@ const Route = enum {
         return if (self == .host_info) .discovery else .ordinary;
     }
 
-    fn atomicOnly(self: Route) bool {
-        return self == .host_info or self == .host_stop or self == .host_pause or self == .tools_reload;
+    fn atomicOnly(route: ?Route) bool {
+        const known = route orelse return false;
+        return known == .host_info or known == .host_stop or known == .host_pause or known == .tools_reload;
     }
 
     fn kind(self: Route) protocol.Kind {
@@ -1899,7 +1885,7 @@ const LineDispatchWait = struct {
         host.lifecycle.io = .{ .userdata = base_io.userdata, .vtable = &vtable };
         defer host.lifecycle.io = lifecycle_io;
         var settings = server_execution.testing_parts.settingsOf(host);
-        settings.catalog_url = "";
+        settings.catalog_url = .off;
         executionMain(server_execution.testing_parts.sharedOf(host), settings, state);
         return wait.service_result;
     }

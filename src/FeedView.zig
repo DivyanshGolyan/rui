@@ -87,6 +87,7 @@ pub const Handler = struct {
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
     on_click: ?*const fn (*anyopaque, *vxfw.EventContext, resident.Point) anyerror!void = null,
     on_fold: ?*const fn (*anyopaque, *vxfw.EventContext, resident.FoldHit) anyerror!void = null,
+    on_select: ?*const fn (*anyopaque, *vxfw.EventContext, resident.Point) anyerror!void = null,
     on_retry: ?*const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void = null,
     on_image: ?*const fn (*anyopaque, *vxfw.EventContext, Opened) anyerror!void = null,
     quote: ?struct {
@@ -119,6 +120,7 @@ const Drawn = struct {
     links: []const LinkRegion = &.{},
     retry_regions: []const RetryRegion = &.{},
     reveal: ?Revealed = null,
+    leads: []const u16 = &.{},
 };
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
@@ -772,11 +774,53 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Se
         if (handler.on_open) |open| try open(handler.userdata, ctx, peer);
         return;
     }
-    if (self.rowPosition(@intCast(at.row))) |position| if (self.foldHit(position)) |hit| {
-        if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit);
-        return;
-    };
-    if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, self.laidRows().pin.clickAt(at.row) orelse held.anchor.start);
+    const point = self.laidRows().pin.clickAt(at.row) orelse held.anchor.start;
+    const hit = if (self.rowPosition(@intCast(at.row))) |position| self.foldHit(position) else null;
+    switch (clickAct(.{ .fold = hit != null, .tool = self.window.toolAt(point) != null, .caret = self.onLead(at), .more = self.window.messageAt(point) != null })) {
+        .select => try selectAt(ctx, handler, point),
+        .fold => if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit.?),
+        .open => if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, point),
+    }
+}
+
+pub const ClickOn = struct { fold: bool, tool: bool = false, caret: bool, more: bool };
+pub const ClickAct = enum { select, fold, open };
+
+pub fn clickAct(on: ClickOn) ClickAct {
+    if (!on.caret and !on.more) return .select;
+    if (on.fold) return .fold;
+    return if (on.more or on.tool) .open else .select;
+}
+
+fn selectAt(ctx: *vxfw.EventContext, handler: Handler, point: resident.Point) !void {
+    if (handler.on_select) |on_select| try on_select(handler.userdata, ctx, point);
+}
+
+fn onLead(self: *const Self, at: Cell) bool {
+    if (at.row < 0 or at.row >= self.drawn.leads.len) return false;
+    return at.col >= 0 and at.col < self.drawn.leads[@intCast(at.row)];
+}
+
+fn leadGlyph(grapheme: []const u8) bool {
+    if (grapheme.len == 0) return false;
+    if (grapheme[0] < 0x80) return grapheme[0] > ' ' and !std.ascii.isAlphanumeric(grapheme[0]);
+    const point = std.unicode.utf8Decode(grapheme[0 .. std.unicode.utf8ByteSequenceLength(grapheme[0]) catch return false]) catch return false;
+    return point == 0xd7 or (point >= 0x2000 and point < 0x2c00);
+}
+
+fn leadCells(arena: std.mem.Allocator, win: vaxis.Window, plain: vaxis.Style) ![]const u16 {
+    const leads = try arena.alloc(u16, win.height);
+    for (leads, 0..) |*lead, row| {
+        lead.* = 0;
+        for (0..win.width) |col| {
+            const cell = win.readCell(@intCast(col), @intCast(row)) orelse break;
+            const blank = cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " ");
+            if (blank and std.meta.eql(cell.style.bg, plain.bg)) continue;
+            if (leadGlyph(cell.char.grapheme)) lead.* = @intCast(@min(col + 2, win.width));
+            break;
+        }
+    }
+    return leads;
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -808,6 +852,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const first = self.window.topOf(visible);
     self.drawn = .{ .quote = self.quoteFrame(), .first = first, .row = visible.row, .pad = visible.pad, .width = self.size.width, .height = self.size.height, .visible = visible };
     self.drawn.reveal = try self.drawReveal(ctx.arena, win, gap != 0);
+    self.drawn.leads = try leadCells(ctx.arena, win, self.look.style);
     if (@as(u32, gap) + tail_height != 0) {
         var row: i64 = visible.pad;
         for (entries[@min(visible.first, entries.len)..], @min(visible.first, entries.len)..) |entry, i| {
@@ -1713,14 +1758,89 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
     }
 }
 
-test "FeedView steps fold: a header click opens the group and a step click reports that step" {
+test "FeedView click acts: only a caret or a more-lines row opens; anywhere else selects" {
+    const cases = [_]struct { on: ClickOn, act: ClickAct }{
+        .{ .on = .{ .fold = true, .caret = true, .more = false }, .act = .fold },
+        .{ .on = .{ .fold = true, .caret = false, .more = false }, .act = .select },
+        .{ .on = .{ .fold = false, .caret = true, .more = false }, .act = .select },
+        .{ .on = .{ .fold = false, .caret = false, .more = true }, .act = .open },
+        .{ .on = .{ .fold = false, .caret = false, .more = false }, .act = .select },
+        .{ .on = .{ .fold = true, .caret = false, .more = true }, .act = .fold },
+        .{ .on = .{ .fold = false, .tool = true, .caret = true, .more = false }, .act = .open },
+        .{ .on = .{ .fold = false, .tool = true, .caret = false, .more = false }, .act = .select },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.act, clickAct(case.on));
+}
+
+test "FeedView a click opens only through a drawn caret of an openable row; any other cell selects" {
+    const Actions = struct {
+        opened: usize = 0,
+        selected: usize = 0,
+        fn open(raw: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.opened += 1;
+        }
+        fn select(raw: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.selected += 1;
+        }
+    };
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var heading: viewport.Sized(256, true) = .{};
+    try heading.append(@import("tool_fold.zig").heading_marker ++ "✓ List files\n");
+    try heading.prepare();
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "plain answer\n" }, .tight = true },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&heading), .tight = true },
+        .{ .key = .{ .position = 30 }, .text = .{ .bytes = "* starred answer\n" }, .tight = true },
+    });
+    var anchor: Feed = .{};
+    var actions: Actions = .{};
+    var view: Self = .{
+        .window = window,
+        .anchor = &anchor,
+        .handler = .{ .userdata = &actions, .on_click = Actions.open, .on_select = Actions.select, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+    };
+    view.present(.{ .caps = .{ .width = .unicode } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const surface = try testFrame(&view, arena.allocator(), 40, 3);
+    var tool_row: ?u16 = null;
+    for (0..3) |row| if (std.mem.eql(u8, surface.readCell(0, @intCast(row)).char.grapheme, "✓")) {
+        tool_row = @intCast(row);
+    };
+    const cases = [_]struct { row: u16, col: u16, opens: bool }{
+        .{ .row = tool_row.?, .col = 0, .opens = true },
+        .{ .row = tool_row.?, .col = 5, .opens = false },
+        .{ .row = if (tool_row.? == 0) 1 else 0, .col = 0, .opens = false },
+        .{ .row = 2, .col = 0, .opens = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("row {d} col {d}\n", .{ case.row, case.col });
+        const before: Actions = actions;
+        try retryMouse(&view, &ctx, .{ .row = case.row, .col = case.col }, .press);
+        try retryMouse(&view, &ctx, .{ .row = case.row, .col = case.col }, .release);
+        try std.testing.expectEqual(before.opened + @intFromBool(case.opens), actions.opened);
+        try std.testing.expectEqual(before.selected + @intFromBool(!case.opens), actions.selected);
+        _ = try testFrame(&view, arena.allocator(), 40, 3);
+    }
+}
+
+test "FeedView steps fold: a caret click opens the group or step, a click elsewhere on the row selects it" {
     const Actions = struct {
         hits: usize = 0,
         last: ?resident.FoldHit = null,
+        selected: ?resident.Point = null,
         fn fold(raw: *anyopaque, _: *vxfw.EventContext, hit: resident.FoldHit) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.hits += 1;
             self.last = hit;
+        }
+        fn select(raw: *anyopaque, _: *vxfw.EventContext, at: resident.Point) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.selected = at;
         }
     };
     const window = try testWindow();
@@ -1747,7 +1867,7 @@ test "FeedView steps fold: a header click opens the group and a step click repor
     var view: Self = .{
         .window = window,
         .anchor = &anchor,
-        .handler = .{ .userdata = &actions, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        .handler = .{ .userdata = &actions, .on_fold = Actions.fold, .on_select = Actions.select, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
     view.present(.{ .caps = .{ .width = .unicode } });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1755,6 +1875,11 @@ test "FeedView steps fold: a header click opens the group and a step click repor
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
     _ = try testFrame(&view, arena.allocator(), 40, 3);
+
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 8 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 8 }, .release);
+    try std.testing.expectEqual(@as(usize, 0), actions.hits);
+    try std.testing.expectEqual(resident.Key{ .position = 20 }, actions.selected.?.key);
 
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .release);
@@ -1767,6 +1892,11 @@ test "FeedView steps fold: a header click opens the group and a step click repor
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 3 }, .release);
     try std.testing.expectEqual(@as(usize, 2), actions.hits);
     try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 20 } }, actions.last.?);
+    actions.selected = null;
+    try retryMouse(&view, &ctx, .{ .row = 3, .col = 12 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 3, .col = 12 }, .release);
+    try std.testing.expectEqual(@as(usize, 2), actions.hits);
+    try std.testing.expectEqual(resident.Key{ .position = 30 }, actions.selected.?.key);
 
     try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .release);
@@ -3099,7 +3229,7 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document) }});
     var anchor: Feed = .{};
     var actions: Actions = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_external = Actions.external, .on_click = Actions.click, .on_notice = Actions.notice, .on_scroll = Actions.scroll } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_external = Actions.external, .on_click = Actions.click, .on_select = Actions.click, .on_notice = Actions.notice, .on_scroll = Actions.scroll } };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };

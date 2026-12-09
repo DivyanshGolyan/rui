@@ -1,4 +1,3 @@
-//! Read the exact run commands and dependencies of the configured native gate.
 const std = @import("std");
 const Config = std.Build.Configuration;
 

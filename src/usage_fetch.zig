@@ -4,17 +4,13 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 
-/// Long enough that an open Settings screen, which reads the Host every five seconds, asks ChatGPT about once a minute.
 pub const refresh_seconds = 60;
 pub const max_response_bytes = 64 * 1024;
-/// What `parse` may allocate for a body of `max_response_bytes`; the caller owns it, so no frame holds it.
 pub const parse_scratch_bytes = max_response_bytes * 2;
 
 const responses_suffix = "/codex/responses";
 const usage_path = "/wham/usage";
 
-/// The usage URL beside a device-code endpoint (`…/backend-api/codex/responses` → `…/backend-api/wham/usage`), or null
-/// for an endpoint of another shape.
 pub fn url(buffer: []u8, endpoint: []const u8) ?[]const u8 {
     const base = std.mem.cutSuffix(u8, endpoint, responses_suffix) orelse return null;
     return std.fmt.bufPrint(buffer, "{s}" ++ usage_path, .{base}) catch null;
@@ -24,14 +20,11 @@ pub fn managedUrl(comptime endpoint: []const u8) []const u8 {
     return comptime (std.mem.cutSuffix(u8, endpoint, responses_suffix).? ++ usage_path);
 }
 
-/// Whether a reader's ask for fresh readings is new: none yet, at least `refresh_seconds` since the last, or a clock that
-/// went back (asks again rather than never).
 pub fn askDue(last: ?u64, now: u64) bool {
     const at = last orelse return true;
     return now < at or now - at >= refresh_seconds;
 }
 
-/// Whether a connection's reading is missing or old enough to read again.
 pub fn stale(reading: ?protocol.UsageReading, now: u64) bool {
     const seen = reading orelse return true;
     return now < seen.observed_at or now - seen.observed_at >= refresh_seconds;
@@ -52,9 +45,6 @@ const Body = struct {
 
 pub const Windows = struct { primary: ?protocol.UsageWindow = null, secondary: ?protocol.UsageWindow = null };
 
-/// The two windows of the plan's main limit, in the units the response headers use (used percent, minutes, reset time
-/// in Unix seconds). As with a header, a window lacking a valid used percent or length is left out, and a reset time
-/// that is not a positive number is dropped.
 pub fn parse(body: []const u8, scratch: *[parse_scratch_bytes]u8) Windows {
     var fixed: std.heap.FixedBufferAllocator = .init(scratch);
     const parsed = std.json.parseFromSliceLeaky(Body, fixed.allocator(), body, .{ .ignore_unknown_fields = true }) catch return .{};

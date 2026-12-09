@@ -419,8 +419,6 @@ test "Full revisions show each content whole where it first occurs" {
             const Shape = enum { mixed, same, many };
             const largest_history = 160;
             const content_capacity = largest_history + 11;
-            // The report resolves ownership through covering indexes and
-            // reads two revisions per page. Each shape spans many pages.
             for ([_]Shape{ .mixed, .same, .many }, [_]usize{ 70, 130, largest_history }) |shape, revisions| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();

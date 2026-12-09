@@ -169,8 +169,6 @@ def assert_running_upgrade(dialect, binary, store, seed, ready, previous, versio
 
 
 def supported_range(checkout):
-    """The oldest Store format `checkout` migrates and the format it writes. Since the steps moved to
-    migrations.zig, the format is the baseline plus one per step; earlier checkouts declared both in schema.zig."""
     steps = checkout / "src/store/migrations.zig"
     if steps.exists():
         source = steps.read_text()
@@ -401,8 +399,6 @@ def main():
             publisher = install(candidate).resolve()
         candidate_cli = Dialect(publisher)
         candidate_cli.assert_newest()
-        # Use intentional source publication for the same-format reinstall. A release
-        # installer would leave an already-selected identical version in place.
         same_format_reinstall = bool(args.candidate_release and not args.running_host and previous == candidate)
         source_artifact = publisher if same_format_reinstall else args.previous_source_build
         binary = install(previous, publisher, released=args.running_host, source_artifact=source_artifact)

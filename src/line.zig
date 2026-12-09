@@ -110,15 +110,16 @@ pub const Line = struct {
     pub fn catchUp(self: *Line, view: *const change_ring.Ring.View, settled: u64) void {
         const newest = @min(view.newest, settled);
         if (self.seen >= newest) return;
-        if (!view.covers(self.seen)) {
-            self.wrap(newest);
-            return;
+        switch (view.walk(self.seen)) {
+            .forgotten => self.wrap(newest),
+            .entries => |entries| {
+                var walk = entries;
+                while (walk.next()) |entry| {
+                    if (entry.generation <= newest) self.absorb(entry.session);
+                }
+                self.advance(newest);
+            },
         }
-        var walk = view.newer(self.seen);
-        while (walk.next()) |entry| {
-            if (entry.generation <= newest) self.absorb(entry.session);
-        }
-        self.advance(newest);
     }
 
     pub fn pump(self: *Line, now_ms: u64) void {

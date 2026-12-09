@@ -1,6 +1,3 @@
-//! Plain reads of a Session's own rows, by key: the facts the ready set's rule decides from, batched over up to eight
-//! Sessions, and the picked Session's queued input that model admission's rule selects from. The ready set
-//! (readiness.zig) and model admission (model_admission.zig) both read them, so neither imports the other for them.
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
@@ -22,7 +19,6 @@ comptime {
     std.debug.assert(session_id.bytes == change_ring.id_bytes);
 }
 
-/// The batch's Sessions, `session1` to `session8`; an unused place repeats the last Session.
 pub const Named = blk: {
     var names: [batch][]const u8 = undefined;
     for (&names, 1..) |*name, n| name.* = std.fmt.comptimePrint("session{d}", .{n});
@@ -38,30 +34,25 @@ pub fn named(ids: []const change_ring.Id) Named {
     return out;
 }
 
-/// ` IN (?1,...,?8)`: the batch's Sessions.
 pub const in_batch = blk: {
     var list: []const u8 = "";
     for (1..batch + 1) |n| list = list ++ (if (n == 1) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{n});
     break :blk " IN (" ++ list ++ ")";
 };
 
-/// Per batch Session, rows joined to its open Turn, as `joins` reaches them.
 fn openTurnSql(comptime selected: []const u8, comptime joins: []const u8) []const u8 {
     return "SELECT active.session_ref" ++ selected ++ " FROM turn active " ++ joins ++
         "WHERE active.session_ref" ++ in_batch ++ " AND active.outcome_code IS NULL GROUP BY active.session_ref";
 }
 
-/// `stopped`: the highest admission cutoff of the stops of each Session `sessions` (` IN (...)` or `=?1`) names.
 pub fn stoppedSql(comptime sessions: []const u8) []const u8 {
     return "stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM command WHERE session_ref" ++ sessions ++ " GROUP BY session_ref)";
 }
 
-/// Input `m` of the Sessions `sessions` names, joined to `stopped`, that no Turn took and no stop covers.
 pub fn uncoveredInputSql(comptime sessions: []const u8) []const u8 {
     return "m.session_ref" ++ sessions ++ " AND m.turn_id IS NULL AND (stopped.cutoff IS NULL OR m.admission_id>stopped.cutoff)";
 }
 
-/// Each named Session with its open Turn, the Turn's current Operation, and the counts over them the rule needs.
 pub const session_facts = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
@@ -133,7 +124,6 @@ pub const SessionRow = struct {
     importing: bool,
     owed: bool,
     queued: ?rsql.Positive,
-    /// Null, with the open Turn's key and input range, when the Session has no open Turn.
     operation: ?rsql.Positive,
     turn_id: ?rsql.Positive,
     first_admission_id: ?rsql.Positive,
@@ -145,7 +135,6 @@ pub const SessionRow = struct {
     own: bool,
     resolution_code: ?Bounded(96),
     retry_due_at_ms: ?u64,
-    /// Null when the open Turn's current Operation has no row.
     attempt_ordinal: ?u64,
     proposals: u64,
     calls: u64,
@@ -153,7 +142,6 @@ pub const SessionRow = struct {
     unbound: u64,
 };
 
-/// The rule's view of one Session from its `session_facts` row, with its provider unplaced.
 pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
     return .{
         .provider = null,
@@ -299,7 +287,6 @@ pub const Picked = struct {
     }
 };
 
-/// The picked Session's input that no Turn took and no stop covers, each with its skills.
 const picked_queue = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
         "FROM admission m @index(admission_session_pending) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
@@ -309,8 +296,6 @@ const picked_queue = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// What the plain reads of the picked Session found: its facts as the ready set reads them, and its queued input
-/// folded as each row lands.
 pub const PickedReads = struct {
     facts: Picked = .{},
     queue: admission_rule.Queue = .{},
@@ -326,8 +311,6 @@ pub const PickedReads = struct {
         return true;
     }
 
-    /// What the admission rule selects for `kind` through `gate`; null when the Session
-    /// is gone or takes nothing now.
     pub fn chosen(reads: *const PickedReads, kind: admission_rule.Kind, gate: connection_pause.Gate) error{CorruptStore}!?admission_rule.Selection {
         if (reads.facts.damaged) return error.CorruptStore;
         return admission_rule.select(kind, .{

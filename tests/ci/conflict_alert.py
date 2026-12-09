@@ -54,7 +54,6 @@ class LocalMerge:
 
 
 def local_merge_trees(main_sha, candidates):
-    """Fetch exact heads in one request, then compute their Git merge trees."""
     candidates = {number: head for number, head in candidates.items()
                   if type(number) is int and COMMIT.fullmatch(head)}
     if not candidates or not COMMIT.fullmatch(main_sha):
@@ -91,7 +90,6 @@ def local_merge_trees(main_sha, candidates):
 
 
 def locally_mergeable(main_sha, pulls):
-    """Clear exact heads that Git can merge while GitHub refreshes its preview."""
     heads = {pr["number"]: pr["head"]["sha"] for pr in pulls
              if isinstance(pr.get("number"), int) and COMMIT.fullmatch(pr.get("head", {}).get("sha", ""))}
     try:

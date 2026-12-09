@@ -63,8 +63,6 @@ test "activity revalidation takes the same steps however long a Session's histor
 test "public proposal structural corruption reads the activity page as a damaged Session" {
     const faults = [_][:0]const u8{
         "UPDATE content SET private=1,payload=zeroblob(byte_length) WHERE content_id=(SELECT arguments_content_id FROM model_output_item WHERE call_ordinal=0)",
-        // A call sits on the kind-3 item that proposes it, so a call that is not there is now a kind-3 item whose call
-        // was never written; a deleted item takes its own proposal with it and contradicts nothing (#2369).
         "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE call_ordinal=0",
         "UPDATE turn SET session_ref='f0re1g'",
         "UPDATE model_output_item SET name_content_id=(SELECT call_id_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0",
@@ -490,8 +488,6 @@ fn activityPageSteps(storage: *Store, request: protocol.ActivityPage) !i64 {
 }
 
 test "activity judges every candidate Operation's tool outcomes, not only its kept calls" {
-    // One Operation has more calls than the page keeps; forty Operations pass `CallRows.max_operations`, so both outcome
-    // reads run. The damaged call is the newest one just before the kept window, or the newest kept.
     for ([_]enum { one_operation, many_operations }{ .one_operation, .many_operations }) |shape| inline for (.{ "<", ">=" }) |side| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -534,8 +530,6 @@ test "activity judges every candidate Operation's tool outcomes, not only its ke
         try std.testing.expectEqual(@min(@as(u64, protocol.CallActivity.max_entries), call_activity.total), @as(u64, call_activity.count));
         try std.testing.expect(call_activity.total > protocol.CallActivity.max_entries);
         if (shape == .many_operations) try std.testing.expect(page.aggregates.?.call_activity.total > 32);
-        // A call sits on the kind-3 item that proposes it, so the damage is the call's own certificate: an Operation
-        // whose call is not written at all is no candidate for an outcome and the page waits for it instead (#2369).
         try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET field_metadata=zeroblob(120) WHERE (operation_id,item_ordinal)=" ++
             "(SELECT operation_id,item_ordinal FROM model_output_item WHERE (operation_id,call_ordinal)" ++ side ++ "(?1,?2) ORDER BY operation_id DESC,call_ordinal DESC LIMIT 1)", .{ call_activity.entries[0].operation, call_activity.entries[0].ordinal });
         try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
@@ -566,7 +560,6 @@ test "activity carries the newest window of calls across many Operations, ascend
     try request.session.set(session.slice());
     const page = try store_core.activityPageForTesting(&storage, request);
     const call_activity = page.aggregates.?.call_activity;
-    // Calls at or before the page's last item are presented in the page, so the total is the calls accepted after `as_of`.
     const awaiting = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE acceptance_position>?1", .{page.aggregates.?.as_of});
     try std.testing.expectEqual(awaiting, call_activity.total);
     try std.testing.expect(call_activity.total > protocol.CallActivity.max_entries);
@@ -587,8 +580,6 @@ test "the tool outcome rule counts an Operation's calls against its call items" 
     const session = try configureTestSessionAsk(&storage, "count-config");
     try submitTestMessage(&storage, &tmp, "count-input", "input", session.slice(), "propose");
     try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "count-calls");
-    // A call sits on the kind-3 item that proposes it, so the counted damage is now a kind-3 item whose call was
-    // never written; a call filed under another item kind is refused by the Store's CHECK (#2369).
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE call_ordinal=1", .{});
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
