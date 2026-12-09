@@ -1170,7 +1170,7 @@ test "FeedView selection endpoints survive prepends and edits but not eviction" 
     try std.testing.expect(!view.dragging());
 }
 
-test "FeedView collapsed targets use keyed byte positions, and a row naming a peer opens that chat" {
+test "FeedView collapsed targets use keyed byte positions, and a row naming a peer opens its message, else that chat" {
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
     var prepared: viewport.Sized(1024, true) = .{};
@@ -1198,6 +1198,9 @@ test "FeedView collapsed targets use keyed byte positions, and a row naming a pe
     try prepared.prepare();
     window.trim(1, 0);
     try window.append(&.{.{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&prepared), .messages = &.{.{ .offset = first, .target = a }} }});
+    try std.testing.expectEqual(@as(u64, 11), window.itemAct(.{ .position = 30 }).?.act.message.position);
+    window.trim(1, 0);
+    try window.append(&.{.{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&prepared) }});
     try std.testing.expectEqualStrings("k7m2qx", &window.itemAct(.{ .position = 30 }).?.act.session);
 }
 
