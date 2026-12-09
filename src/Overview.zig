@@ -4636,6 +4636,16 @@ test "a stop captured and then not sent keeps its handle, here and on departure"
     try std.testing.expectEqualStrings("rui: Not sure k7m2qx stopped. Check with: rui request recover stop-handle\n", try finishedGuidance(rig, &buffer));
 }
 
+test "leaving drops a stop still queued instead of sending it" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expect((try rig.press("\x1b[H\x1b[B\x1b[B\x18\x18\x03")).? == .overview);
+    try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
+}
+
 fn openOverview() !*Rig {
     const Shared = struct {
         var cancellation: client.Cancellation = .{};
