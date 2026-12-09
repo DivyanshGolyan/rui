@@ -1526,7 +1526,7 @@ fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void
     var out: [1]change_ring.Id = undefined;
     const changes = storage.lockChanges();
     defer storage.unlockChanges();
-    try std.testing.expectEqualStrings(session, &changes.changed(generation, generation + 1, null, null, &out)[0]);
+    try std.testing.expectEqualStrings(session, &changes.changed(generation, generation + 1, null, null, &out).?[0]);
 }
 
 fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void {

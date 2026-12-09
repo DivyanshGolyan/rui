@@ -448,16 +448,10 @@ pub fn readSessionList(a: *ReadAccess, request: *const session_list.ListSessions
     if (request.window) |window| return readArchivedWindow(a, window, generation, &scratch.archived, visitor);
     if (request.since) |since| {
         const through = if (request.changed) |changed| changed.through else generation;
-        if (std.mem.eql(u8, &since.instance, &self.instance) and through <= generation and remembers(self, since.generation))
-            return readChangedSessions(a, request, since.generation, through, scratch, visitor);
+        if (std.mem.eql(u8, &since.instance, &self.instance) and through <= generation)
+            return readChangedSessions(a, request, since.generation, through, generation, scratch, visitor);
     }
     try readAllSessions(a, request, generation, scratch, visitor);
-}
-
-fn remembers(store: anytype, since: u64) bool {
-    const changes = store.lockChanges();
-    defer store.unlockChanges();
-    return changes.walk(since) != .forgotten;
 }
 
 fn readAllSessions(a: *ReadAccess, request: *const session_list.ListSessions, generation: u64, scratch: *Scratch, visitor: anytype) !void {
@@ -562,7 +556,7 @@ const ChangedCandidates = struct {
     }
 };
 
-fn readChangedSessions(a: *ReadAccess, request: *const session_list.ListSessions, since: u64, through: u64, scratch: *Scratch, visitor: anytype) !void {
+fn readChangedSessions(a: *ReadAccess, request: *const session_list.ListSessions, since: u64, through: u64, generation: u64, scratch: *Scratch, visitor: anytype) !void {
     var workspace: ?u64 = null;
     if (request.workspace) |*scope| {
         var key: workspace_key.Result = undefined;
@@ -577,7 +571,7 @@ fn readChangedSessions(a: *ReadAccess, request: *const session_list.ListSessions
         const changes = self.lockChanges();
         defer self.unlockChanges();
         break :seeds changes.changed(since, through, workspace, null, &scratch.changed);
-    };
+    } orelse return readAllSessions(a, request, generation, scratch, visitor);
     const scope: ?[]const u8 = if (request.workspace) |*workspace_scope| workspace_scope.slice() else null;
     var first: usize = 0;
     while (first < seeds.len) : (first += session_list.session_list_page_size) {
