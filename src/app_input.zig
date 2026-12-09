@@ -129,6 +129,12 @@ pub const State = struct {
         return self.layer.signInOpen();
     }
 
+    /// The first-run sign-in: it covers the main screen while no default chat setting exists yet, so Esc cannot
+    /// leave it and the overview waits behind it.
+    pub fn firstRunSignIn(self: State, has_default: bool) bool {
+        return self.signInOpen() and !self.settingsOpen() and !has_default;
+    }
+
     /// No dialog covers the panes.
     pub fn onMain(self: State) bool {
         return self.layer == .main;
@@ -231,6 +237,37 @@ pub const Input = union(enum) {
     pub const Mouse = enum { click, list_click, chat_click, divider_press, wheel, motion };
 };
 
+/// A mouse event as the root read it: what the terminal reported, and where on the drawn screen it fell.
+pub const Pointer = struct {
+    /// A wheel or trackpad scroll.
+    wheel: bool,
+    motion: bool,
+    /// A press of the left button without Alt.
+    left_press: bool,
+    /// Inside the drawn screen.
+    inside: bool,
+    /// The side of the side-by-side panes under it; null when no split is drawn there.
+    side: ?Side,
+    /// The one pane in front shows the list.
+    list_pane: bool,
+
+    pub const Side = enum { list, divider, chat };
+
+    /// What the event means to the app: a scroll or a move whatever else it was; a press on the list, the divider or
+    /// the chat; or else a plain click, which only a drawn target under it turns into an activation.
+    pub fn mouse(self: Pointer) Input.Mouse {
+        if (self.wheel) return .wheel;
+        if (self.motion) return .motion;
+        if (!self.left_press or !self.inside) return .click;
+        const side = self.side orelse return if (self.list_pane) .list_click else .chat_click;
+        return switch (side) {
+            .list => .list_click,
+            .divider => .divider_press,
+            .chat => .chat_click,
+        };
+    }
+};
+
 pub const Effects = struct {
     page: Page = .keep,
     focus: ?Focus = null,
@@ -273,6 +310,11 @@ pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
 pub const Layout = struct {
     split: bool,
     pane: Pane,
+
+    /// Whether the list is on screen: beside the pane in front, or as that pane.
+    pub fn showsList(self: Layout) bool {
+        return self.split or self.pane == .overview;
+    }
 };
 
 /// The layout the root's focus and clicks follow: a dialog's own pane when one is open.
@@ -1196,4 +1238,46 @@ test "a screen shows the list beside an open chat from the split width up" {
         .{ .width = split_at, .wide = true },
         .{ .width = 140, .wide = true },
     }) |case| try std.testing.expectEqual(case.wide, sideBySide(case.width));
+}
+
+test "only a sign-in over the main screen with no default chat setting is the first run" {
+    const layers = [_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } }, .{ .sign_in = .{ .over = .settings } } };
+    for (layers, 0..) |layer, at| for ([_]bool{ false, true }) |has_default| {
+        const state: State = .{ .layer = layer };
+        try std.testing.expectEqual(at == 2 and !has_default, state.firstRunSignIn(has_default));
+    };
+}
+
+test "a pointer is a scroll or a move first, then a left press inside lands on the list, divider or chat, and anything else is a plain click" {
+    const press: Pointer = .{ .wheel = false, .motion = false, .left_press = true, .inside = true, .side = null, .list_pane = false };
+    const Row = struct { Pointer, Input.Mouse };
+    var rows = [_]Row{
+        .{ press, .chat_click },
+        .{ press, .list_click },
+        .{ press, .list_click },
+        .{ press, .divider_press },
+        .{ press, .chat_click },
+        .{ press, .click },
+        .{ press, .click },
+        .{ press, .motion },
+        .{ press, .wheel },
+        .{ press, .wheel },
+    };
+    rows[1][0].list_pane = true;
+    rows[2][0].side = .list;
+    rows[3][0].side = .divider;
+    rows[4][0] = .{ .wheel = false, .motion = false, .left_press = true, .inside = true, .side = .chat, .list_pane = true };
+    rows[5][0].left_press = false;
+    rows[6][0].inside = false;
+    rows[7][0].motion = true;
+    rows[8][0].wheel = true;
+    rows[9][0] = .{ .wheel = true, .motion = true, .left_press = false, .inside = false, .side = .divider, .list_pane = true };
+    for (rows) |row| try std.testing.expectEqual(row[1], row[0].mouse());
+}
+
+test "the list is on screen beside a split pane or as the overview pane" {
+    for (std.enums.values(Pane)) |pane| for ([_]bool{ false, true }) |split| {
+        const layout_: Layout = .{ .split = split, .pane = pane };
+        try std.testing.expectEqual(split or pane == .overview, layout_.showsList());
+    };
 }

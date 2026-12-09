@@ -404,8 +404,33 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .work = .{ .session = session_ref },
         .tools = &scratch.tools,
     };
+    try queueCurrent(a, session_ref, current, facts);
+    try runCurrentReads(a, session_ref, facts, pressure);
+    const counted = try facts.counts.judge();
+    const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange;
+    const values = try currentValues(session_ref, current, policy, facts, counted, now_ms);
+    try watched.call("current", .{ profile, &values });
+    const all = std.math.maxInt(u64);
+    try readLists(a, watched, .{
+        listOf(.recent_messages, recent_messages, recentRow, 10, true),
+        listOf(.unresolved_actions, unresolved_actions, unresolvedRow, all, counted.actions != 0),
+        listOf(.resolved_actions, resolved_actions, resolvedRow, all, counted.actions != 0),
+        listOf(.rejected_calls, rejected_calls, rejectedRow, all, counted.rejected != 0),
+        listOf(.actionable_permissions, actionable_permissions, actionableRow, all, counted.actions != 0),
+        listOf(.background_actions, background_actions, backgroundRow, all, counted.actions != 0),
+    }, .{ .session = session_ref });
+    try watched.call("end", .{});
+}
+
+/// A content id below zero is a corrupt row; the instructions id is always present.
+fn contentIdsValid(current: *const CurrentConfiguration) bool {
+    return current.instructions_id.? >= 0 and (current.output_schema_id orelse 1) >= 0 and (current.compaction_instructions_id orelse 1) >= 0 and (current.metadata_id orelse 1) >= 0;
+}
+
+/// Queues the reads a current report needs before its first round.
+fn queueCurrent(a: *ReadAccess, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
     const instructions_id = current.instructions_id.?;
-    if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0 or (current.compaction_instructions_id orelse 1) < 0 or (current.metadata_id orelse 1) < 0) return error.CorruptStore;
+    if (!contentIdsValid(current)) return error.CorruptStore;
     const metadata = content_domain.content_field;
     a.read(metadata, .{ .content_id = @intCast(instructions_id) }, &facts.instructions);
     if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.output_schema);
@@ -421,14 +446,18 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     a.readInto(app_names, .{ .lane = current.app_lane.?.slice() }, &facts.tools.app_row, &facts.tools.app_found);
     a.read(report_domain.first_message, .{ .session = session_ref }, &facts.first_row);
     a.readEach(selected_active, .{ .session = session_ref }, 1, &facts.active);
+}
+
+/// Runs the queued reads, then the work and compaction reads until neither owes another round.
+fn runCurrentReads(a: *ReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
+    const metadata = content_domain.content_field;
     try runCurrent(a);
     try pressure.advance(&facts.compaction);
     try facts.work.advance();
 
     facts.counts.queuePending(a);
     if (facts.active.row == null) a.readEach(selected_queued, .{ .session = session_ref, .cutoff = facts.counts.stopCutoff() }, 1, &facts.queued);
-    const outcome = facts.work.outcome();
-    if (outcome) |found| if (found.content_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.outcome);
+    if (facts.work.outcome()) |found| if (found.content_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.outcome);
     var work_more = facts.work.queue(a);
     var compaction_more = facts.compaction.queue(a);
     while (true) {
@@ -439,7 +468,11 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         compaction_more = facts.compaction.queue(a);
         if (!work_more and !compaction_more) break;
     }
-    const counted = try facts.counts.judge();
+}
+
+/// The report's current values from the facts its reads gathered.
+fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, policy: model_capability.CompactionPolicy, facts: *CurrentFacts, counted: report_domain.SessionCounts.Counted, now_ms: u64) !session_report.Current {
+    const outcome = facts.work.outcome();
 
     if (!facts.tools_found.get()) return error.CorruptStore;
     const names = facts.tools;
@@ -450,11 +483,10 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         try report_domain.sortedToolNames(if (names.row.loaded_names) |*joined| joined.slice() else null, &names.loaded);
     const declared = if (!facts.tools.app_found.get() or names.app_row.set_id == null) &.{} else try report_domain.sortedToolNames(if (names.app_row.names) |*joined| joined.slice() else null, &names.app);
     const permission_mode = try configuration_domain.permissionMode(current.permission_mode);
-    const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange;
     const work = try facts.work.work(current.created_at, now_ms);
     const first_message = if (facts.first_row) |*found| try report_domain.firstMessage(found) else null;
-    const selected = if (facts.active.row) |row| row.command_key else if (facts.queued.row) |row| row.command_key else null;
-    const values: session_report.Current = .{
+    const selected = if (facts.active.row) |*row| &row.command_key else if (facts.queued.row) |*row| &row.command_key else null;
+    return .{
         .reference = session_ref,
         .parent = if (current.parent_ref) |*parent| parent.slice() else null,
         .workspace = current.workspace.slice(),
@@ -472,7 +504,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .loaded_tools = loaded_tools,
         .app_tools = declared,
         .permission_mode = permission_mode,
-        .instructions = try publicAvailable(@intCast(instructions_id), facts.instructions),
+        .instructions = try publicAvailable(@intCast(current.instructions_id.?), facts.instructions),
         .output_schema = if (current.output_schema_id) |content_id| try publicAvailable(@intCast(content_id), facts.output_schema) else null,
         .label = if (current.label) |*label| label.slice() else null,
         .compaction_instructions = if (current.compaction_instructions_id) |content_id| try publicAvailable(@intCast(content_id), facts.compaction_instructions) else null,
@@ -487,21 +519,10 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         } else null,
         .peers = .{ .from_person_at = if (facts.person) |found| found.admitted_at.get() else null },
         .first_message = first_message,
-        .selected_message = if (selected) |*key| key.slice() else null,
+        .selected_message = if (selected) |key| if (key.*) |*bytes| bytes.slice() else null else null,
         .actions = counted.actions,
         .rejected_calls = counted.rejected,
     };
-    try watched.call("current", .{ profile, &values });
-    const all = std.math.maxInt(u64);
-    try readLists(a, watched, .{
-        listOf(.recent_messages, recent_messages, recentRow, 10, true),
-        listOf(.unresolved_actions, unresolved_actions, unresolvedRow, all, counted.actions != 0),
-        listOf(.resolved_actions, resolved_actions, resolvedRow, all, counted.actions != 0),
-        listOf(.rejected_calls, rejected_calls, rejectedRow, all, counted.rejected != 0),
-        listOf(.actionable_permissions, actionable_permissions, actionableRow, all, counted.actions != 0),
-        listOf(.background_actions, background_actions, backgroundRow, all, counted.actions != 0),
-    }, .{ .session = session_ref });
-    try watched.call("end", .{});
 }
 
 fn List(comptime list: session_report.List, comptime S: type, comptime values: fn (*const S.Row) ValuesError!session_report.Row) type {

@@ -37,8 +37,9 @@ pub const Form = struct {
         };
     }
     pub fn refusedField(self: *Form) ?core.Field {
-        for (std.enums.values(core.Field)) |field| if (self.editor(field).rejected != null) return field;
-        return null;
+        var refused: core.Refused = .{};
+        for (std.enums.values(core.Field)) |field| refused.fields.setPresent(field, self.editor(field).rejected != null);
+        return refused.first();
     }
     pub fn label(self: *Form, field: core.Field) []const u8 {
         return switch (field) {

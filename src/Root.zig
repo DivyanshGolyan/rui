@@ -160,8 +160,7 @@ pub const Link = struct {
 };
 
 pub fn listVisible(self: *const Self) bool {
-    const layout = self.chooseLayout();
-    return self.size.width > 0 and self.size.height > 0 and (layout.split or layout.pane == .overview);
+    return self.size.width > 0 and self.size.height > 0 and self.chooseLayout().showsList();
 }
 
 const Layout = app_input.Layout;
@@ -388,18 +387,22 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
 }
 
 fn mouseInput(self: *const Self, mouse: vaxis.Mouse) app_input.Input.Mouse {
-    switch (mouse.button) {
-        .wheel_up, .wheel_down, .wheel_left, .wheel_right => return .wheel,
-        else => {},
-    }
-    if (mouse.type == .motion) return .motion;
-    if (mouse.type != .press or mouse.button != .left or mouse.mods.alt or mouse.row < 0 or mouse.col < 0 or mouse.row >= self.size.height or mouse.col >= self.size.width) return .click;
-    if (self.sidebar.geometry().regionAt(mouse)) |region| return switch (region) {
-        .lhs => .list_click,
-        .divider => .divider_press,
-        .rhs => .chat_click,
+    const pointer: app_input.Pointer = .{
+        .wheel = switch (mouse.button) {
+            .wheel_up, .wheel_down, .wheel_left, .wheel_right => true,
+            else => false,
+        },
+        .motion = mouse.type == .motion,
+        .left_press = mouse.type == .press and mouse.button == .left and !mouse.mods.alt,
+        .inside = mouse.row >= 0 and mouse.col >= 0 and mouse.row < self.size.height and mouse.col < self.size.width,
+        .side = if (self.sidebar.geometry().regionAt(mouse)) |region| switch (region) {
+            .lhs => .list,
+            .divider => .divider,
+            .rhs => .chat,
+        } else null,
+        .list_pane = self.chooseLayout().pane == .overview,
     };
-    return if (self.chooseLayout().pane == .overview) .list_click else .chat_click;
+    return pointer.mouse();
 }
 
 fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !bool {
@@ -466,7 +469,7 @@ fn focusOwner(self: *const Self) ?FocusOwner {
 fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
     self.focus_frame = .{};
     self.focus_rects = @splat(null);
-    if (layout.split or layout.pane == .overview) {
+    if (layout.showsList()) {
         const list = if (layout.split) self.list else self.overview;
         if (focus_place.find(surface, list) != null) self.appendFocus(.{ .target = .list, .widget = list });
         if (self.settings_control) |control| if (focus_place.find(surface, control) != null) self.appendFocus(.{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context });
@@ -475,16 +478,16 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
         var candidates: [std.enums.values(app_input.Target).len]Candidate = undefined;
         const projection = owner.candidates(owner.context, &candidates);
         self.focus_frame.markModal(projection.modal);
-        const Placed = struct { candidate: Candidate, row: i32, col: i32 };
+        const Placed = struct { candidate: Candidate, rect: focus_place.Rect };
         var placed: [std.enums.values(app_input.Target).len]Placed = undefined;
         var count: usize = 0;
         for (candidates[0..projection.len]) |candidate| if (focus_place.find(surface, candidate.widget)) |rect| {
-            placed[count] = .{ .candidate = candidate, .row = rect.row, .col = rect.col };
+            placed[count] = .{ .candidate = candidate, .rect = rect };
             count += 1;
         };
         const Order = struct {
             fn less(_: void, a: Placed, b: Placed) bool {
-                return a.row < b.row or (a.row == b.row and a.col < b.col);
+                return a.rect.before(b.rect);
             }
         };
         std.mem.sort(Placed, placed[0..count], {}, Order.less);
@@ -1470,12 +1473,12 @@ test "App root hands list activation unchanged to its one core" {
     }
     try std.testing.expectEqual(@as(usize, 2), selection.calls);
     _ = try root.focusList(&ctx);
+    // Which pointers are plain clicks is app_input's Pointer table; a move and an Alt press show the root reads both facts.
     for ([_]vaxis.Mouse{
         .{ .col = 50, .row = 10, .button = .left, .type = .motion, .mods = .{} },
-        .{ .col = 50, .row = 10, .button = .left, .type = .release, .mods = .{} },
-        .{ .col = 50, .row = 10, .button = .right, .type = .press, .mods = .{} },
         .{ .col = 50, .row = 10, .button = .left, .type = .press, .mods = .{ .alt = true } },
     }) |mouse| {
+        ctx.consume_event = false;
         try root.widget().captureEvent(&ctx, .{ .mouse = mouse });
         try std.testing.expect(root.input.listFocused());
     }
@@ -1525,6 +1528,7 @@ test "Root focus projection excludes nested clipped controls and clips negative 
         .children = &controls,
     } }};
     const surface: vxfw.Surface = .{ .widget = root.widget(), .size = root.size, .buffer = &.{}, .children = &parents };
+    // Clipping and reading order are focus_place's tables; these runs show the root keeps only what find places, from the owner and from the list.
     root.projectFocus(surface, .{ .split = false, .pane = .session });
     try std.testing.expectEqualSlices(app_input.Target, &.{.effort}, root.focus_frame.slice());
     try std.testing.expectEqual(focus_place.Rect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.focus_rects[0].?);

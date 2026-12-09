@@ -13,6 +13,11 @@ pub const Drawn = struct {
     focused: ?struct { control: core.Control, action: core.Action } = null,
     copy: ?core.Code = null,
     hits: []const Hit = &.{},
+
+    /// What this draw showed, for sign_in to judge which control a key acts on.
+    pub fn shown(self: Drawn) core.Shown {
+        return .{ .attempt = self.attempt, .page = self.page, .focused = if (self.focused) |focused| .{ .control = focused.control, .action = focused.action } else null };
+    }
 };
 
 drawn: Drawn = .{},
