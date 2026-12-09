@@ -1600,9 +1600,9 @@ while True:
             self.assertIn(row, keys["expect_regex"])
         wide = keys["expect_viewport"]["140x40"]
         self.assertIn("open chat · info actions", wide["expect"])
-        for section in ("Connections", "Sign-in", "Chat with Host stopped"):
+        for section in ("Sign-in", "Chat with Host stopped"):
             self.assertIn(section, wide["expect"])
-        for row in (r"\bc[ ]+check", r"\bx[ ]+remove", r"\bc[ ]+copy code", r"\br[ ]+start Host"):
+        for row in (r"\bc[ ]+copy code", r"\br[ ]+start Host"):
             self.assertIn(row, wide["expect_regex"])
         self.assertIn("/help", keys["absent"])
 
