@@ -4,7 +4,6 @@ import type { components } from "./wire.ts";
 
 type Schemas = components["schemas"];
 
-/** The hub version these item types mirror, and the only one the Host reads. */
 const TRANSCRIPT_VERSION = "1";
 
 /** One part of a user Message or a tool result. An image is base64 in `data`, of the type
@@ -80,18 +79,6 @@ export interface ImportedHistory {
 	droppedReasoning: number;
 }
 
-/**
- * Imports one foreign conversation into a fresh Session over the Host's three import doors. It
- * begins the import on `source`, sends each item of `items` in order, and seals the import with the
- * number of items it counted.
- *
- * A reader that crashed calls this again with the same source and the whole conversation. Begin
- * answers where the import stands, so the items an earlier call landed are skipped, and the item it
- * stopped inside lands what is still missing. An import that is already sealed returns at once.
- *
- * Every rule an item breaks is the Host's, and rejects with `RuiRequestError` carrying the name of
- * the rule that refused it, such as `head_before_input`, `unsupported_image` or `not_next`.
- */
 export async function importHistory(link: Link, options: ImportHistoryOptions): Promise<ImportedHistory> {
 	const { session, source, items, signal } = options;
 	const begun = parse<Schemas["HistoryImportBeginReply"]>(await link.exchange("/v1/history-import-begin", (store) => JSON.stringify({
@@ -107,7 +94,6 @@ export async function importHistory(link: Link, options: ImportHistoryOptions): 
 	let droppedReasoning = 0;
 	for await (const item of items) {
 		const ordinal = counted++;
-		// A reader resumes only through begin, so an item before `next_ordinal` is already whole.
 		if (ordinal < resumeAt) {
 			skipped++;
 			continue;
