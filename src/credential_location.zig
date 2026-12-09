@@ -30,7 +30,6 @@ pub fn default(environ: *const std.process.Environ.Map, comptime provider: Provi
 
 pub const mcp_variable = "RUI_MCP_SIGN_IN_DIR";
 
-/// The private directory that holds each MCP server's sign-in record.
 pub fn mcpDirectory(environ: *const std.process.Environ.Map, buffer: []u8) Error![]const u8 {
     if (environ.get(mcp_variable)) |path| {
         if (!std.fs.path.isAbsolute(path)) return error.InvalidCredentialPath;

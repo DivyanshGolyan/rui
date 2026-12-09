@@ -16,10 +16,8 @@ const alpha = appTool({
 const beta = appTool({ name: "beta", description: "Beta has the default policy.", inputSchema: { type: "object" }, run: () => "beta" });
 
 test("an app computes the record digests the Host stores for its declaration", () => {
-	// The same values are pinned in src/tool_record.zig, from the Host's own parse of this declaration.
 	assert.equal(recordDigest(alpha), "bff456b1588283b5bcb3927319c37287dbdd91f8067e7342efed86ba95ed0c9c");
 	assert.equal(recordDigest(beta), "d6550c8e402c0f48a42b97754d157d9b67fac73cd30e9a0730d9612654d0b178");
-	// The policy is part of the digest, and an unsafe tool's restart limit is not.
 	assert.notEqual(recordDigest({ ...beta, waitMs: 60_000 }), recordDigest(beta));
 	assert.equal(recordDigest({ ...beta, restartLimit: 5 }), recordDigest(beta));
 });
@@ -64,7 +62,6 @@ function scripted(options: { calls: Call[]; resolved?: Set<string>; argumentsTex
 		async openLine(lineHandler) {
 			handler = lineHandler;
 			current = newLine();
-			// The first line ends before serve sees it open: its close is reported while the open is still awaited.
 			if (options.openedClosed && opens++ === 0) {
 				(current as unknown as { isOpen: boolean }).isOpen = false;
 				lineHandler.closed(current, undefined);
@@ -86,7 +83,6 @@ function scripted(options: { calls: Call[]; resolved?: Set<string>; argumentsTex
 	};
 }
 
-// Waits for serve's own retry and reopen timers by watching what they lead to, never a fixed sleep.
 async function until(done: () => boolean): Promise<void> {
 	const deadline = Date.now() + 5_000;
 	while (!done()) {
@@ -163,12 +159,10 @@ test("a held call aborts and sends no answer once its Action resolves elsewhere 
 	assert.equal(signals.length, 2);
 	const publish = host.requests.find((request) => request.path === "/v1/action-publish");
 	assert.deepEqual(publish && [publish.handle, publish.key, publish.value], ["h1", "progress", "half"]);
-	// A stop resolved the first call: the nudge for its Session aborts it, and only it.
 	resolved.add("1");
 	host.changed("s1aaaa");
 	await settle();
 	assert.deepEqual(signals.map((signal) => signal.aborted), [true, false]);
-	// The line closes: the Host cuts off what it held, so the second call aborts too.
 	host.closeLine();
 	assert.ok(signals[1]!.aborted);
 	for (const release of releases) release();

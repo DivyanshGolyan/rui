@@ -77,7 +77,6 @@ pub const Options = @import("overview_options.zig");
 pub const Relaunch = struct {
     executable: []const u8,
     handoff: []const u8,
-    /// What to show if the new Rui cannot start; null when this window already wrote its parting guidance.
     fallback: ?Fallback,
 
     pub const Fallback = struct {
@@ -138,11 +137,8 @@ pub const Operations = struct {
     models: *const fn (*Self, client.Requests, std.mem.Allocator, ModelWork) anyerror!ModelBody,
     confirm: *const fn (*Self) anyerror!void,
     open: *const fn (*Self, *vxfw.EventContext) anyerror!void,
-    /// Opens the live line. Test doubles keep the default, which polls as an older Host would make it.
     dial: *const fn (*Self, client.Requests, ?*const [16]u8) anyerror!Dialed = refuseLine,
-    /// Restarts this Store's Host so it reads its saved settings. Test doubles keep the default, which has no Host to restart.
     restart: *const fn (*Self, client.Requests) anyerror!Restarted = unavailableRestart,
-    /// Puts back the settings that last started the Host, before a restore start. Test doubles keep the default, which has nothing to put back.
     restore_settings: *const fn (*Self) anyerror!void = unavailableRestoreSettings,
 };
 
@@ -199,19 +195,16 @@ const DefaultsEdit = struct {
     }
 };
 
-/// The new chat's kept creation and draft; whether one is kept is overview_view's (`prospect`).
 const Prospect = struct {
     creation: SessionFrontend.FirstCreation,
     input: @import("session_drafts.zig").Draft,
 
-    /// Nothing typed, pasted or refused.
     fn empty(self: *const Prospect) bool {
         return self.input.snapshot.bytes.len == 0 and self.input.images.slice().len == 0 and self.input.snapshot.rejected == null;
     }
 };
 
 const Job = union(enum) {
-    /// Reads the Host's status; a read host_link asked for carries its ticket.
     host: ?host_link.Ticket,
     start_host: struct { restore: bool = false },
     dial: struct { ticket: host_link.Ticket, instance: ?[16]u8 },
@@ -230,8 +223,6 @@ const Job = union(enum) {
     connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange), receipt: Receipts.Reservation },
     restart,
 
-    /// A later Host read folds into the queued one; one host_link asked for keeps its ticket. A later restart folds into the
-    /// queued one, which starts after the ask anyway.
     pub fn coalesce(queued: *Job, later: Job) void {
         switch (later) {
             .host => |ticket| if (ticket) |value| {
@@ -317,25 +308,17 @@ connection_failures: Receipts = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
-/// The fixed memory the overview core's lists live in, lent to `state` at its init.
 storage: *view.Storage,
-/// The Host's model menu as last installed: a runtime cache beside the core, which knows only
-/// its facts and moves `models.revision` when an answer's menu replaces it.
 models_menu: model_picker.Menu = .{},
 search: overview_search.Search = .{},
-/// The search box's text, edited by the chat box's editor; bound to `search_bytes` when search opens.
 search_editor: @import("DraftEditor.zig") = .init(&.{}),
 search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
 search_worker: ?SearchWorker = null,
-/// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
-/// How the last finished Host restart went; a queued or running one shows as running instead.
 restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
 caps: Caps,
 attention: *TerminalApp.Attention = undefined,
-/// The open chat draft's image thumbnails in the terminal; none while no chat is open.
 thumbnails: @import("composer_thumbnails.zig") = .{},
-/// The draft image store and its bookkeeping.
 images: @import("overview_images.zig") = .{},
 root: Root = undefined,
 sign_in: SignIn = .{},
@@ -350,7 +333,6 @@ frames: @import("overview_frames.zig") = .{},
 app_host_hover: Hover = .{},
 session_screen: *SessionScreen = undefined,
 app_session: ?Left = null,
-/// Outlives the terminal App and the Session readers joined during departure.
 reader_wake: vxfw.App.Wake = .{},
 follow: Follow = .{},
 retired: std.ArrayList(struct { left: Left, frame: u64 }) = .empty,
@@ -362,18 +344,14 @@ host_process: @import("host_pid.zig") = .{},
 memory_override: ?view.Memory,
 host: host_facts.HostFacts = .{},
 connections_seen: ?AppSettings.ConnectionsSnapshot = null,
-/// The live line host_link holds, and the ticket of the dial that opened it.
 line: ?line_client.Line = null,
 line_ticket: ?host_link.Ticket = null,
-/// The line broke while the shell wrote to it; the next tick tells host_link.
 line_lost: ?host_link.Ticket = null,
-/// What finished Upgrades left: the build to relaunch into, its line, the report and owed guidance.
 kept: @import("upgrade_kept.zig") = .{},
 title: session_chrome.Title = .{},
 commands: Commands = .{},
 job: Job = .list,
 answer: Answer = .none,
-/// The chat list read in progress, page by page.
 walk: @import("list_walk.zig") = .{},
 scratch: ?std.Io.File = null,
 
@@ -383,7 +361,6 @@ started: ?view.Reference = null,
 initial_next: ?Next = null,
 
 test "a relaunch that had the new-chat composer open reopens it" {
-    // Whether it reopens is the overview core's (`relaunched`); this runs one restoration through the shell.
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
@@ -439,7 +416,6 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
 }
 
 fn prepareLaunch(self: *Self, intent: view.LaunchIntent) !void {
-    // A relaunch that restored an open new-chat composer has already asked to compose.
     if (try self.event(.{ .launch_start = intent })) |next| self.initial_next = next;
 }
 
@@ -623,12 +599,10 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
     ctx.consumeAndRedraw();
 }
 
-/// The Host adapter takes the latest request; edits supersede work not yet dispatched.
 pub fn takeSearchWork(self: *Self) ?overview_search.Work {
     return self.search.step(.take_work).work;
 }
 
-/// A target carries the exact matching activity, including for the currently open Session.
 fn revealSearchMatch(frontend: *SessionFrontend, activity: overview_search.Activity) void {
     frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
 }
@@ -669,7 +643,6 @@ fn searchPress(input: vxfw.Event) overview_search.Press {
     };
 }
 
-/// Search's keys go to the editor the chat box uses; the core hears the query it holds and the keys it names.
 fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bool) !bool {
     const taken = overview_search.take(searchPress(input), pasted);
     switch (taken) {
@@ -847,7 +820,6 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (click == .search) {
-        // The button toggles: it opens search, and while search is open it closes it.
         if (self.search.presentation() != null) {
             try self.closeSearch(ctx);
             ctx.redraw = true;
@@ -1054,19 +1026,16 @@ fn showThumbnails(raw: *anyopaque, held: []const @import("composer_thumbnails.zi
     return self.thumbnails.reconcile(self.init.gpa, held, self.attention, StoredImages{ .overview = self });
 }
 
-/// Lets the next reconcile read again the held images whose bytes could not be read.
 fn retryThumbnails(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.thumbnails.clearUnread();
 }
 
-/// A history image's thumbnail by its digest, as the last reconcile left it.
 fn historyThumbnail(raw: *anyopaque, digest: [32]u8) ?@import("vaxis").Image {
     const self: *Self = @ptrCast(@alignCast(raw));
     return self.thumbnails.lookup(digest);
 }
 
-/// Reads a held image's bytes from its file in the draft image store.
 const StoredImages = struct {
     overview: *Self,
 
@@ -1081,7 +1050,6 @@ fn openImageStore(self: *Self) void {
     self.images.open(self.init.io, self.options.home, if (self.options.restoration) |value| value.image_store else null);
 }
 
-/// Keeps a pasted image's bytes in the store under its digest, first deleting images no draft holds any more.
 fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const store = self.images.store orelse return error.NoDraftImageStore;
@@ -1089,14 +1057,12 @@ fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: [
     try store.put(self.init.io, image.digest(), bytes);
 }
 
-/// Sweeps the store once the open chat's input holds fewer images than at the last draw: one was removed or sent.
 fn sweepDroppedImages(self: *Self) void {
     const held = self.openHeldImages();
     const count = held[0].len + held[1].len;
     if (self.images.dropped(count)) self.sweepImages();
 }
 
-/// The draft image store for a chat's history reads to write shown images into.
 fn storedImageStore(raw: *anyopaque) ?draft_image_store.Store {
     const self: *Self = @ptrCast(@alignCast(raw));
     return self.images.store;
@@ -1108,7 +1074,6 @@ fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Imag
     return frontend.input.heldImages();
 }
 
-/// Deletes every stored image that neither the open chat's input, a parked draft nor the new chat's draft holds.
 fn sweepImages(self: *Self) void {
     const store = self.images.store orelse return;
     const gpa = self.init.gpa;
@@ -1308,7 +1273,6 @@ fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
     return self.finishDeparture(ended, answered, saved, kept, sign_in_ended, left, departure);
 }
 
-/// The overview's own failure while leaving; when several failed, the last one stands.
 fn overviewEnd(ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void) anyerror!void {
     var end: anyerror!void = {};
     for ([_]anyerror!void{ ended, if (answered) |_| {} else |err| err, saved, kept, sign_in_ended }) |step| step catch |err| {
@@ -1365,7 +1329,6 @@ fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
     try self.connection_failures.write(writer);
 }
 
-/// `guided` says this window writes its parting guidance itself, so the relaunch carries no fallback.
 fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     const gpa = self.init.gpa;
     if (left) |held| if (held.frontend) |frontend| {
@@ -1397,7 +1360,6 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
             .images = try imageNames(temporary, retained.input.images.slice()),
         };
     } else null;
-    // The relaunched TUI inherits the store still locked; without one, no draft holds an image.
     const image_store = self.images.handoffValue();
     const bytes = try handoff.encode(gpa, .{
         .v = if (prospect != null) 3 else version,
@@ -1414,7 +1376,6 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     errdefer gpa.free(executable);
     const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, self.kept.receipt()), .open = open };
     errdefer if (fallback) |value| gpa.free(value.receipt);
-    // Last, so a failure before it leaves the folder private to this TUI and deleted when it exits.
     try self.images.handOver();
     return .{ .executable = executable, .handoff = bytes, .fallback = fallback };
 }
@@ -1454,7 +1415,6 @@ fn imageNames(arena: std.mem.Allocator, images: []const @import("SessionInput.zi
     return names;
 }
 
-/// Reads each handed-over image back from the inherited store; an image it no longer holds fails the restoration.
 fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.zig").Images {
     const Input = @import("SessionInput.zig");
     if (names.len > Input.max_images) return error.InvalidHandoffDraft;
@@ -1560,9 +1520,6 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         return ground;
     }
     const host = if (part == .list) null else hostNotice(self);
-    // The list is a card like the composer, beside a chat or alone: a closed box whose sides take a column each, with the
-    // tabs on its top edge and Settings on its bottom edge. Its edge is indigo while the keyboard is in it, which is always
-    // when no chat is open.
     const keys_here = self.root.session == null or self.root.input.listFocused() or self.root.input.onSettingsRow();
     const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = keys_here } else null;
     const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
@@ -1620,8 +1577,6 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         surface.widget = owner;
         return surface;
     };
-    // The box's corners and sides sit in the card's outer columns; the tabs and Settings rows draw its top and bottom edges.
-    // The box carries the part's widget, so the inside gets the inert list widget and no event reaches the owner twice.
     surface.widget = self.listWidget();
     var boxed = try vxfw.Surface.init(ctx.cell_arena, owner, size);
     @memset(boxed.buffer, .{ .style = normal });
@@ -1742,12 +1697,10 @@ pub fn saveDefaults(self: *Self, edit: preferences.Edit) !void {
     self.queue(.{ .defaults = owned });
 }
 
-/// The queued or running Command of this kind, if any.
 fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
     return self.commands.custody(if (self.worker.thread != null) self.job else null, kind);
 }
 
-/// Pending while a save is queued or running; otherwise how the last one went.
 fn defaultsSave(self: *const Self) AppSettings.SaveState {
     if (self.queuedOrRunning(.defaults) != null) return .pending;
     const written = self.state.defaultsWritten() orelse return .idle;
@@ -1847,7 +1800,6 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            // Queued even while one runs, so the Host that ends up serving started after every save that asked for it.
             if (overview.state.hasLeft()) return;
             overview.commands.add(.restart) catch return;
         }
@@ -1889,21 +1841,17 @@ const Ending = union(enum) { overview, conversation: Left };
 
 const Next = union(enum) { leave, open: struct { reference: view.Reference }, open_settings, open_search, choose_startup_model: view.Provider, compose: Composer, focus_chat, new_session };
 
-/// A new-chat composer with the kept prospect, or fresh from the saved defaults or a binding.
 const Composer = union(enum) { kept, fresh: ?view.Default };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
 }
 
-/// Hands the core a model list answer's menu.
 fn menuRead(self: *Self, menu: model_picker.Menu) error{OutOfMemory}!?Next {
     var owned = menu;
     return self.menuAnswered(.{ .models = .{ .menu = .of(&owned) } }, &owned);
 }
 
-/// Sends the core an event carrying a menu's facts, then keeps the menu exactly when the core
-/// installed it (its revision moved), else frees it.
 fn menuAnswered(self: *Self, value: view.Event, menu: *model_picker.Menu) error{OutOfMemory}!?Next {
     const before = view.models(&self.state).revision;
     defer if (view.models(&self.state).revision != before) {
@@ -1925,13 +1873,11 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
     return self.runEffects(effects);
 }
 
-/// Runs what the view asked for: queues the reads and writes, and runs host_link's line effects.
 fn runEffects(self: *Self, effects: view.Effects) !EventResult {
     if (effects.remember_chat) |remember| try self.rememberConfirmed(remember);
     return self.runQueued(effects);
 }
 
-/// The effects that only queue work or run a line effect, which cannot fail.
 fn runQueued(self: *Self, effects: view.Effects) EventResult {
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
@@ -1967,7 +1913,6 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
 }
 
 fn sendStatuses(self: *Self) void {
-    // Reads the preferences file only when the records need work.
     if (!self.state.statusesDue()) return;
     const out = self.attention;
     switch (self.state.statusWork((preferences.load(self.options.home) catch preferences.Values{}).notifies())) {
@@ -1986,7 +1931,6 @@ fn sendStatuses(self: *Self) void {
     }
 }
 
-/// Callers that a person drives check `commands.full()` first; the rest stay far below capacity.
 fn queue(self: *Self, job: Job) void {
     self.commands.add(job) catch unreachable;
 }
@@ -2023,7 +1967,6 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             self.answer.dialed = try self.ops.dial(self, requests, if (dial.instance) |*id| id else null);
         },
         .start_host => |start| {
-            // A restore that failed says so instead of starting on the settings it could not replace.
             if (start.restore) self.ops.restore_settings(self) catch |err| {
                 self.answer = .{ .start_host = .{ .launch = .{ .failed = .{ .kind = .restore_failed, .err = err } }, .read = self.ops.host(self) } };
                 return;
@@ -2088,7 +2031,6 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
 
 fn readSavedConnections(self: *const Self) ?SavedConnections {
     var failure: @import("start_report.zig").Failure = undefined;
-    // The settings page displays its saved-list error independently of the running Host's status.
     return @import("host_start.zig").inspectSavedConnections(self.init, self.options.store, &failure) catch null;
 }
 
@@ -2224,7 +2166,6 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             if (outcome) |_| {
                 self.restart_words = answer.restarted.words;
                 self.restarted = answer.restarted.category;
-                // The Host that answered before the restart is gone; read the one that is there now.
                 if (self.state.hasLeft()) {
                     if (answer.restarted.failure) |err| return err;
                 } else self.queueHost(null);
@@ -2399,14 +2340,11 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, o
     if (leave.err) |err| return err;
 }
 
-/// Applies a Host read. Only a read host_link asked for (`asked`) answers it, so a read already
-/// under way when host_link asked cannot answer for a Host that changed since.
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     self.host.apply(.{ .read = read.observation });
     self.connections_seen = read.connections;
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
-    // host_link decides whether to start the Host, from what this read says.
     const ticket = asked orelse return null;
     return self.event(.{ .host_seen = .{
         .ticket = ticket,
@@ -2416,7 +2354,6 @@ fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     } });
 }
 
-/// Runs a line effect of host_link. A write that fails closes the line; the next tick says so.
 fn runLink(self: *Self, effect: host_link.Effect) void {
     switch (effect) {
         .dial => |dial| {
@@ -2445,7 +2382,6 @@ fn closeLine(self: *Self) void {
     self.line = null;
 }
 
-/// Reads what the line holds without waiting, once a frame, and hands each frame to the view.
 fn pumpLine(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.line_lost) |ticket| {
         self.line_lost = null;
@@ -2508,10 +2444,6 @@ fn hostHeld(raw: *anyopaque) bool {
     return self.host.held();
 }
 
-/// The line says "Host paused" at once, and host_link hears the loss now: it drops any line and
-/// queues its probe. host_link alone reads the Host after a loss, so the read that can show it
-/// stopped is the one that decides a restart: no `stopped` frame comes before the start. With
-/// nothing watched (the Overview is left) or an Upgrade holding the Host, host_link stays as it is.
 fn hostLost(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.host.apply(.lost);
@@ -2521,7 +2453,6 @@ fn hostLost(raw: *anyopaque) void {
     std.debug.assert(ran.next == null);
 }
 
-/// Queues a Host read; one already queued (not yet started) folds this in and carries host_link's ticket.
 fn queueHost(self: *Self, asked: ?host_link.Ticket) void {
     self.queue(.{ .host = asked });
 }
@@ -2571,7 +2502,6 @@ fn hostNoticeEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) 
     try self.app_host_hover.handleEvent(ctx, input);
     if (input == .mouse and input.mouse.button == .left and input.mouse.type == .press) {
         for (self.app_host_hover.targets, 0..) |target, index| if (target.contains(input.mouse.col, input.mouse.row)) {
-            // The restore tail is the second target.
             _ = try requestStart(raw, ctx, index == 1);
             break;
         };
@@ -2589,12 +2519,10 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
     const display_text = @import("display_text.zig");
     const max_width = ctx.max.width.?;
-    // Restore shows only beside a retry that can start, for a refusal the applied document can answer.
     const restore = self.hostNext() != null and detail != null and detail.?.* == .failed and detail.?.failed.restore();
     const tail: []const u8 = if (restore) " · restore" else "";
     const reason = if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "";
     const short_words = if (detail != null and detail.?.* == .failed) detail.?.failed.words() else reason;
-    // The widest line that fits: the Host's words give way first, then restore, so retry always stays.
     const candidates = [_]struct { notice: []const u8, tail: []const u8 }{
         .{ .notice = reason, .tail = tail },
         .{ .notice = short_words, .tail = tail },
@@ -2604,13 +2532,11 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     };
     var words: []const u8 = "";
     var restore_shown = false;
-    // With no key to keep, the words stay and clip.
     for (candidates[0..if (key.len == 0) 2 else candidates.len]) |candidate| {
         words = try hostNoticeLine(ctx.arena, parts, candidate.notice, candidate.tail);
         restore_shown = candidate.tail.len != 0;
         if (display_text.width(words, .terminal) <= max_width) break;
     }
-    // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
     const room = max_width -| display_text.width(words, .terminal);
     const inset: u16 = if (self.state.drawsCard() and room >= 3) 3 else 0;
     const text = try std.mem.concat(ctx.arena, u8, &.{ "   "[0..inset], words });
@@ -2623,7 +2549,6 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     } }) };
     var surface = try label.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = @min(1, ctx.max.height.?) }));
     const start = @min(inset, surface.size.width);
-    // Retry takes the line up to the restore tail, which is a target of its own.
     const restore_col = if (restore_shown) start + display_text.width(words, .terminal) - display_text.width(tail, .terminal) else surface.size.width;
     const retry: Hover.Rect = .{ .row = 0, .col = start, .width = restore_col -| start, .height = surface.size.height };
     const restore_target: Hover.Rect = .{ .row = 0, .col = restore_col, .width = surface.size.width -| restore_col, .height = surface.size.height };
@@ -2643,7 +2568,6 @@ fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8, 
     return std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else " · ", notice, parts[2], parts[3], tail });
 }
 
-/// The failed start's words; a settings refusal shows the Host's own reason on one line.
 fn hostNoticeWords(arena: std.mem.Allocator, launch: *const HostLaunch) std.mem.Allocator.Error![]const u8 {
     const failure = switch (launch.*) {
         .ready => return "",
@@ -2687,7 +2611,6 @@ fn hostFacts(self: *Self) HostRead {
     return .{ .observation = observation, .memory = self.liveMemory(if (observation.facts()) |host| host.started_at else null), .connections = connections };
 }
 
-/// Finds the running Host's process id, for its memory.
 const HostLookup = struct {
     overview: *Self,
 
@@ -2986,7 +2909,6 @@ const Shown = struct {
     }
 };
 
-/// Test support: the roster changed, so the view asks for it again now.
 fn walkSoon(overview: *Self) !void {
     var effects: view.Effects = .{};
     overview.state.listSoon(&effects);
@@ -3095,7 +3017,6 @@ const Rig = struct {
         return rig.shownTo(width, height, rig.overview.root.session orelse rig.overview.widget());
     }
 
-    /// Draws as the terminal shows it while `focused` has the keyboard: only its caret is drawn.
     fn shownTo(rig: *Rig, width: u16, height: u16, focused: vxfw.Widget) !Shown {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         errdefer arena.deinit();
@@ -3141,8 +3062,6 @@ const Rig = struct {
         }
     }
 
-    /// Runs the startup reads until the roster's is queued next: the dial, which test doubles
-    /// refuse as a Host without a line would, then the Host read that tells host_link the Host.
     fn untilListQueued(rig: *Rig) !void {
         const overview = rig.overview;
         for (0..8) |_| {
@@ -3213,7 +3132,6 @@ test "the first tick dials the live line, and without one the roster is read onc
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
     _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
-    // The dial goes first; the Host facts read follows and also answers host_link once the line is refused.
     try std.testing.expectEqual(Job.dial, std.meta.activeTag(rig.overview.commands.queued()[0]));
     try std.testing.expectEqual(Job.host, std.meta.activeTag(rig.overview.commands.queued()[1]));
     try std.testing.expectEqual(@as(usize, 2), rig.overview.commands.queued().len);
@@ -3297,7 +3215,6 @@ test "SUI-40 pinned Session separator is ground and inert" {
         try std.testing.expectEqual(selection == .new_session, mark.ul_style == .single);
         try std.testing.expect((try shown.line(pinned_row + 2)).len != 0);
         for ([_]u16{ new_mark.row + 1, pinned_row + 1 }) |row| {
-            // Inside the card: its sides hold the outermost columns.
             for (1..width - 1) |col| {
                 const cell = shown.screen.readCell(@intCast(col), row).?;
                 try std.testing.expect(std.mem.trim(u8, cell.char.grapheme, " ").len == 0);
@@ -3509,7 +3426,6 @@ test "the overview asks for frames only while a spinning mark is on screen" {
     };
     try std.testing.expect(try Frames.after(rig, 24));
     _ = try rig.press("\x1b[F\x1b[A");
-    // Five rows leave the card two list rows, so the cursor at the end scrolls the spinning row away.
     try std.testing.expect(!try Frames.after(rig, 5));
     try std.testing.expect(try Frames.after(rig, 24));
     var ctx = rig.context();
@@ -3820,7 +3736,6 @@ test "a stop answered under a conversation says so there, and goes before a list
     try std.testing.expect(try finished.overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
     finished.overview.opened = "k7m2qx".*;
     try finished.lend();
-    // The first listing, the poll that fell due, and the one the stop's answer asks for.
     try std.testing.expectEqual(@as(usize, 3), Seen.now.lists);
     try say_text.expect(unsure, conversationLine(finished.overview, true).notice.?);
 
@@ -3880,7 +3795,6 @@ const HostRecovery = struct {
         starts_before_restore = starts;
         if (restore_fails) return error.InvalidCheckpoint;
     }
-    /// The roster reads as the fake does while the Host is up, and fails while it is not.
     fn list(overview: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
         return switch (availability) {
             .ready, .paused => fake_operations.list(overview, requests, cursor, archive, page),
@@ -3988,7 +3902,6 @@ test "Host line and Settings tail show together without overlap at wide and narr
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "Host stopped ·"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, " Settings "));
         try std.testing.expectEqual(at.list.end, at.host.start);
-        // Settings is the card's bottom edge, the last row; the Host line sits just above it, in the mark column.
         try std.testing.expectEqual(@as(u16, 1), at.settings.len());
         try std.testing.expectEqual(height - 1, at.settings.start);
         try std.testing.expectEqual(at.host.end, at.settings.start);
@@ -4033,7 +3946,6 @@ fn sidebarUpgradeStates() !void {
         defer shown.deinit();
         try std.testing.expect(overview.root.session == null);
         try std.testing.expect(std.mem.startsWith(u8, try shown.line(height - 1), "╰──── Settings "));
-        // Settings is the list card's bottom edge, its last row; the card's side runs above it.
         try std.testing.expectEqualStrings("│", shown.screen.readCell(0, height - 2).?.char.grapheme);
         const at = view.layout(&overview.state);
         try std.testing.expectEqual(height - 1, at.settings.start);
@@ -4216,7 +4128,6 @@ test "Host line offers restore for invalid settings with an applied document and
         try std.testing.expect(std.mem.indexOf(u8, try narrow.text(), "× Host stopped · retry · restore") != null);
     }
     const retry_cell = try Find.restoreCell(rig);
-    // The retry target stops before the restore tail, so a click on the words starts without restoring.
     try std.testing.expect(try rig.click(4, retry_cell.row, 46, 26) == null);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 2), HostRecovery.starts);
@@ -4281,7 +4192,6 @@ test "Host recovery availability is independent of admission pause for the whole
             try out.writeAll("No requests.\n");
         }
     };
-    // Which Host reads hold the chat is host_facts' table; here one reachable and one held Host gate the chat's work.
     for ([_]HostRecovery.Availability{ .paused, .stopped }) |availability| {
         errdefer std.debug.print("availability={s}\n", .{@tagName(availability)});
         var tmp = std.testing.tmpDir(.{});
@@ -4328,8 +4238,6 @@ test "Host recovery availability is independent of admission pause for the whole
         try std.testing.expectEqual(reachable, frontend.app_input.permission != null);
         try std.testing.expectEqual(@as(u64, 1), frontend.queue.queued.count);
         try std.testing.expectEqual(@as(u64, 1), frontend.live.work.state.bash.running);
-        // Readers here scan a Store that does not exist, so each one fails as soon as it runs.
-        // Retire the feed read before polling, so no tick can settle it and the poll owns the next read.
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
@@ -4359,7 +4267,6 @@ test "Host recovery availability is independent of admission pause for the whole
 }
 
 test "Host recovery shows starting while its start job is in custody, then what the Host read says" {
-    // Which jobs are in custody is command_queue's `custody`; this runs one start through the worker.
     const Busy = struct {
         fn run(_: *anyopaque, task: *ClientTask) !void {
             while (!task.cancellation.stopped.load(.acquire)) std.Thread.yield() catch {};
@@ -4463,7 +4370,6 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
             var shown = try rig.shown(width, 26);
             defer shown.deinit();
             const text = try shown.text();
-            // In the 44 cells inside a 46-column card a long cause is clipped with an ellipsis rather than wrapped.
             const clipped = clipped: {
                 var lines = std.mem.splitScalar(u8, text, '\n');
                 while (lines.next()) |line| if (std.mem.indexOf(u8, line, " Host ") != null) break :clipped width < 100 and std.mem.indexOf(u8, line, "…") != null;
@@ -4472,7 +4378,6 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
             const words = if (width < 100) case.narrow orelse case.words else case.words;
             if (words.len != 0 and !clipped) try std.testing.expectEqual(detail, std.mem.indexOf(u8, text, words) != null);
             try std.testing.expectEqual(next == .retry, std.mem.indexOf(u8, text, "· retry") != null);
-            // `start` ends the Host line: only ground and the card's side follow it.
             const start_last = start: {
                 const at = std.mem.indexOf(u8, text, "· start") orelse break :start false;
                 const end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
@@ -4494,9 +4399,6 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
     };
 }
 
-/// Reads the Host once for the Overview's facts. A Host that is not up fails the roster's
-/// next read too, which sends host_link after the Host; its read decides a restart, which is
-/// queued but not run.
 fn readHostOnce(rig: *Rig) !void {
     const overview = rig.overview;
     std.debug.assert(overview.commands.queued().len == 0 and overview.worker.thread == null);
@@ -4524,7 +4426,6 @@ test "only the Host read host_link asked for answers it; a facts read that says 
     try std.testing.expect(try rig.settle() == null);
     HostRecovery.availability = .stopped;
     HostRecovery.last_stop = .unasked;
-    // The walk fails, so host_link asks after the Host and that read is queued with its ticket.
     try walkSoon(overview);
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .list);
@@ -4532,12 +4433,10 @@ test "only the Host read host_link asked for answers it; a facts read that says 
     try std.testing.expect(try rig.next(try overview.complete()) == null);
     try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
     try std.testing.expect(overview.commands.queued()[0].host != null);
-    // A read taken before host_link asked (here, while the Host was up) shows its facts and answers nothing.
     HostRecovery.availability = .ready;
     try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview), null) == null);
     try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
     try std.testing.expect(overview.commands.queued()[0] == .host);
-    // The asked read sees the Host stopped unasked, and host_link starts it.
     HostRecovery.availability = .stopped;
     try overview.dispatch(.all);
     try rig.answered();
@@ -4688,7 +4587,6 @@ fn openListed() !*Rig {
     return rig;
 }
 
-/// Archives a chat the way Chat info and /archive do: the conversation's archive input, with no key left to press.
 fn archiveChat(rig: *Rig, reference: view.Reference) !void {
     try std.testing.expect(try rig.overview.event(.{ .conversed = .{ .reference = reference, .work = .working, .input = .{ .archive = .active } } }) == null);
 }
@@ -4726,12 +4624,10 @@ test "Shift-Up and Shift-Down select the row above and below after ignored input
 
 fn statusRowsShown(shown: *Shown, first: u16, end: u16) ![]const []const u8 {
     const rows = try shown.arena.allocator().alloc([]const u8, end - first);
-    // Status rows sit inside the list card: its sides are not part of the row.
     for (rows, first..) |*row, at| row.* = std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " ");
     return rows;
 }
 
-/// A drawn row of the list card without the card's sides.
 fn cardInside(line: []const u8) []const u8 {
     const side = "│";
     const left = if (std.mem.startsWith(u8, line, side)) line[side.len..] else line;
@@ -4765,7 +4661,6 @@ test "Footer notice domain uses production clipping sanitization and colour" {
         defer shown.deinit();
         var drawn_buffer: [1024]u8 = undefined;
         const drawn = try std.fmt.bufPrint(&drawn_buffer, "{s}{s}", .{ if (colour == .attention) "! " else "", case.displayed });
-        // The footer runs inside the list card, whose sides take the outermost columns; Settings is its bottom edge.
         const inside = width - 2;
         const visible = drawn[0..@min(drawn.len, inside)];
         const footer_row = view.layout(&rig.overview.state).settings.start - 1;
@@ -5328,7 +5223,6 @@ test "Settings' check of a connection runs the model refresh and reads back why 
             return current.worker.thread != null;
         }
     };
-    // The tick's dispatcher, not the callback, starts the refresh.
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Observation.started);
     try rig.answered();
     _ = try overview.complete();
@@ -5356,7 +5250,6 @@ test "Draft Test checks on the command queue cancel by ticket and free what they
             return held;
         }
     };
-    // Queued before any dispatch, so no worker runs; each Request is owned by its queued Command.
     const base = overview.commands.queued().len;
     try check.submit(backend.context, 1, name, .{ .remove = @splat(0) });
     try check.submit(backend.context, 2, name, .{ .remove = @splat(0) });
@@ -5365,7 +5258,6 @@ test "Draft Test checks on the command queue cancel by ticket and free what they
     try std.testing.expectEqual(@as(usize, 0), Held.count(overview, 1));
     try std.testing.expectEqual(@as(usize, 1), Held.count(overview, 2));
     try std.testing.expectEqual(base + 1, overview.commands.queued().len);
-    // A stale ticket withdraws nothing.
     check.cancel(backend.context, 99);
     try std.testing.expectEqual(@as(usize, 1), Held.count(overview, 2));
     try std.testing.expectEqual(base + 1, overview.commands.queued().len);
@@ -5409,7 +5301,6 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
             rig.overview.state.default = view.Default.of("codex", "gpt-6-luna");
             var shown = try rig.shown(width, 30);
             defer shown.deinit();
-            // The top row is the list card's top edge; a click on its line, left of the tabs, does nothing.
             try std.testing.expect(std.mem.startsWith(u8, try shown.line(0), "╭───"));
             try std.testing.expect(try rig.click(3, 0, width, 30) == null);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
@@ -5441,7 +5332,6 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
     }
 }
 
-/// Where the tab row's new-chat mark is drawn: the last `+` on the row that holds the tabs.
 fn newChatMark(shown: anytype, height: u16) !struct { row: u16, col: u16 } {
     for (0..height) |row| {
         const line = try shown.line(@intCast(row));
@@ -5659,7 +5549,6 @@ test "App overview prepares full-width list rows and splits only beside a Sessio
     const header = overview.app_header.widget();
     for ([_]u16{ 46, 140 }) |width| {
         const surface = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 40 }, .cell_size = .{} });
-        // The full list lays out inside its card too, one column in from each side.
         try std.testing.expectEqual(width - 2, overview.state.size.width);
         try std.testing.expectEqual(@as(usize, 1), Find.count(surface, header));
         try std.testing.expectEqual(@as(usize, 1), Find.count(surface, overview.widget()));
@@ -5670,7 +5559,6 @@ test "App overview prepares full-width list rows and splits only beside a Sessio
     try overview.root.openSession(&ctx, chat.widget(), null);
     const wide = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 40 }, .cell_size = .{} });
     const panes = wide.children[0].surface.children;
-    // The list lays out inside the sidebar card, one column in from each side.
     try std.testing.expectEqual(@as(u16, 38), overview.state.size.width);
     try std.testing.expectEqual(@as(u16, 40), panes[0].surface.size.width);
     try std.testing.expectEqual(@as(u16, 99), panes[2].surface.size.width);
@@ -5759,7 +5647,6 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     overview.state.cursor.selected = .{ .session = "b4n8wd".* };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    // Six rows leave the card three list rows, fewer than the listed chats, so the wheel has somewhere to scroll.
     const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 6 }, .cell_size = .{} };
     const frame = try overview.root.widget().draw(draw);
     const selected = overview.app_sessions.props.selected.?;
@@ -6348,7 +6235,6 @@ fn sui4SettingsEntry() !void {
                 try std.testing.expect(overview.root.session.?.eql(widget_));
                 try std.testing.expect(overview.app_session.?.frontend.? == frontend.?);
                 try std.testing.expectEqualStrings("retained draft", frontend.?.input.composition().bytes);
-                // The chat behind Settings keeps its draft but is not shown while the dialog is open.
                 try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "retained draft") == null);
             } else try std.testing.expect(overview.root.session == null);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
@@ -6613,11 +6499,9 @@ test "Settings' restart of the Host runs off the event loop, shows running until
     try std.testing.expect(backend.restart_of.?(backend.context).view == .idle);
     backend.restart_host.?(backend.context);
     try std.testing.expect(backend.restart_of.?(backend.context).view == .running);
-    // A second ask while the first is only queued joins it: that restart starts after the ask.
     const queued = overview.commands.queued().len;
     backend.restart_host.?(backend.context);
     try std.testing.expectEqual(queued, overview.commands.queued().len);
-    // An ask while one runs (a second save) is kept and runs once more after it, never dropped.
     Fake.runs = 0;
     try overview.dispatch(.all);
     while (overview.job != .restart or overview.worker.thread == null) {
@@ -6634,13 +6518,11 @@ test "Settings' restart of the Host runs off the event loop, shows running until
     const shown = backend.restart_of.?(backend.context);
     try std.testing.expect(shown.view == .done);
     try std.testing.expectEqualStrings("restarted", shown.words);
-    // A restart that fails reaches the departure, which has no row left to show it on.
     _ = try overview.event(.leave);
     overview.job = .restart;
     overview.answer = .none;
     try std.testing.expectError(error.HostRefused, overview.deliver(error.HostRefused));
     try std.testing.expect(backend.restart_of.?(backend.context).view == .done);
-    // A restart still queued when the terminal leaves is run and reported, whatever it came to.
     for ([_]?anyerror{ null, error.HostRefused }) |failure| {
         const Later = struct {
             var failing: ?anyerror = null;
@@ -6699,7 +6581,6 @@ fn controlsAboveScroll() !void {
         rig.overview.state.default = view.Default.of("codex", "gpt-6-luna");
         _ = try rig.press("\x1b[F\x1b[A");
         const selected = rig.overview.state.cursor.selected.session;
-        // Seven rows leave the card four list rows for five chats, so the list scrolls.
         for (0..2) |_| {
             var shown = try rig.shown(width, 7);
             defer shown.deinit();
@@ -6833,12 +6714,7 @@ fn sidebarLateListing() !void {
             var shown = try rig.shown(width, height);
             defer shown.deinit();
             const last_row = height - 1;
-            // The box's footer rule is the last terminal row; its top rule sits above the typing rows, lifted by a multi-line draft.
             const box_rows: u16 = if (draft.len == 0) 3 else 5;
-            // The box is the feed column of the chat pane, so its top rule starts at that column's left edge. Hand-computed:
-            // the chat pane starts 41 columns in at 100 and above (sidebar 40 plus its divider). The feed column is at most
-            // 84 cells, centred in the room left after the feed inset: at 46 that room is 45 cells, so the column starts at 1;
-            // at 99 it is 84 of 98 cells, starting at 1 + 7; at 100 and 140 the chat pane is 59 and 99 wide.
             const box_left: u16 = switch (width) {
                 46 => 1,
                 99 => 8,
@@ -6846,12 +6722,9 @@ fn sidebarLateListing() !void {
                 140 => 49,
                 else => unreachable,
             };
-            // An open info panel grows the box upward past the rule, so its top rule is not seated there.
             if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_row + 1 - box_rows).?.char.grapheme);
             try std.testing.expectEqualStrings(if (unicode) "╰" else "+", shown.screen.readCell(box_left, last_row).?.char.grapheme);
             if (width >= Root.split_at) {
-                // The sidebar card ends on the composer's bottom row, whatever the draft, with Settings on its edge and
-                // page ground (no rule) between the card and the chat.
                 try std.testing.expectEqualStrings(if (unicode) "╰" else "+", shown.screen.readCell(0, last_row).?.char.grapheme);
                 try std.testing.expectEqualStrings(if (unicode) "╯" else "+", shown.screen.readCell(Root.list_width - 1, last_row).?.char.grapheme);
                 try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, last_row).?.char.grapheme);
@@ -6885,15 +6758,12 @@ fn sidebarLateListing() !void {
         defer shown.deinit();
         const row: u16 = if (mode == .unconfirmed or mode == .rejected) 26 else 27;
         try std.testing.expectEqual(row, laid.rule.?);
-        // An open info panel grows the box upward past the rule, so its top rule is not seated there.
-        // Hand-computed as above: the feed column starts at 1 in the 46-wide pane and at 49 in the 140-wide one (41 + 8).
         const box_left: u16 = if (width == 46) 1 else 49;
         if (mode != .info) try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
         if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(29), "Copied 3 lines") != null);
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);
         if (width >= Root.split_at) {
-            // Settings is the card's bottom edge, on the composer's bottom row whatever sits above the box.
             try std.testing.expectEqual(@as(u16, 29), view.layout(&overview.state).settings.start);
             try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, 29).?.char.grapheme);
             try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
@@ -6910,11 +6780,9 @@ fn sidebarLateListing() !void {
         defer shown.deinit();
         const bottom = laid;
         if (bottom.rule) |row| {
-            // The open line box's bottom rule runs along the feed column, from its left edge: 41 + 8 at 140 columns (the 99-cell chat pane, inset 2, 84 cells centred).
             const box_left: u16 = 49;
             try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
         }
-        // However short the screen, the card closes on its last row and no rule stands between it and the chat.
         for (0..height) |row| try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, @intCast(row)).?.char.grapheme);
         if (height >= 2) try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, height - 1).?.char.grapheme);
     };
@@ -6949,7 +6817,6 @@ fn controlsAboveProvider() !void {
         try std.testing.expect(view.band(state) != null);
         var shown = try rig.shown(width, 4);
         defer shown.deinit();
-        // The tabs stay on the card's top edge, above the provider band.
         try std.testing.expect(std.mem.indexOf(u8, try shown.line(0), "Chats  Archived") != null);
     }
 }
@@ -7138,7 +7005,6 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
         break :parsed try handoff.decode(gpa, request.handoff, "/store");
     };
     defer parsed.deinit();
-    // The old TUI left its folder to the new one, which reads the image back from it.
     const new = try Rig.open(options, fake_operations, &cancellation);
     new.overview.options.restoration = &parsed.value;
     new.overview.openImageStore();
@@ -7149,14 +7015,12 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
         const draft = new.overview.session_drafts.take(gpa, "aaaaaa").?;
         defer draft.deinit(gpa);
         try std.testing.expectEqual(image.digest(), draft.images.slice()[0].digest());
-        // With the draft gone, the next paste deletes the image no draft holds.
         try keepImage(new.overview, other, jpeg);
     }
     const kept = try store.read(gpa, io, other.digest());
     gpa.free(kept);
     try std.testing.expectError(error.FileNotFound, store.read(gpa, io, image.digest()));
     new.close();
-    // Leaving removes the folder.
     var drafts = try tmp.dir.openDir(io, draft_image_store.directory_name, .{ .iterate = true });
     defer drafts.close(io);
     var entries = drafts.iterate();
@@ -7180,7 +7044,6 @@ test "a sweep keeps the images of held history rows and deletes the rest" {
     const stray: draft_image_store.Digest = @splat(2);
     try store.put(io, held, "held");
     try store.put(io, stray, "stray");
-    // A history row on screen holds the image; the frontend is otherwise idle.
     var frontend: SessionFrontend = undefined;
     frontend.screen = rig.screen;
     frontend.input.init();
@@ -7195,10 +7058,7 @@ test "a sweep keeps the images of held history rows and deletes the rest" {
     try std.testing.expect(!store.has(io, stray));
 }
 
-// A replaced menu rebinds the open picker by entry id, so a focused row that survives is still chosen by Enter.
-// A release ends the borrow: the next input cancels it before the Enter reaches the Model row.
 test "App settings Model borrow rebinds on every Overview menu replacement" {
-    // A release (the overview left) ends the choice: overview_view's menu owner and model_choice_step own that case.
     const rig = try openOverview();
     defer rig.close();
     const overview = rig.overview;
@@ -7215,7 +7075,6 @@ test "App settings Model borrow rebinds on every Overview menu replacement" {
     try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }})) == null);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(!page.hasChoice());
-    // The retained focused row (gpt-5.5) is chosen and saves.
     try std.testing.expectEqual(AppSettings.SaveState.pending, overview.defaultsSave());
     try std.testing.expect(overview.root.input.layer.settingsOpen());
 }
@@ -7430,7 +7289,6 @@ fn sui4Hover() !void {
     defer ctx.cmds.deinit(std.testing.allocator);
     try rig.overview.app_settings_line.widget().handleEvent(&ctx, .mouse_enter);
     try rig.overview.app_settings_line.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 5, .row = 0, .button = .none, .type = .motion, .mods = .{} } });
-    // Settings is the card's bottom edge: its own row 0, one column in from the screen.
     var hovered = try rig.shown(80, 24);
     defer hovered.deinit();
     try std.testing.expectEqual(@import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover }).bg, hovered.screen.readCell(6, row).?.style.bg);
@@ -7473,7 +7331,6 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
         var events = rig.context();
         defer events.cmds.deinit(std.testing.allocator);
         try host_widget.handleEvent(&events, .mouse_enter);
-        // Inside the list card the line starts in the mark column; the cells before it are not its target.
         const inset: usize = if (overview.state.card) 3 else 0;
         try host_widget.handleEvent(&events, .{ .mouse = .{ .col = 5, .row = 0, .button = .none, .type = .motion, .mods = .{} } });
         const hovered = try host_widget.draw(draw_ctx);
@@ -7529,7 +7386,6 @@ test "Overview Host line inside the card starts in the mark column or the left e
         words = @intCast(col + 1);
     };
     overview.state.card = true;
-    // Room after the words of 0, 1, 2, 3 and more: the mark is in column 0 until three cells are free, then in column 3.
     for (0..6) |room| {
         const width: u16 = words + @as(u16, @intCast(room));
         const drawn = try host_widget.draw(wide.withConstraints(.{}, .{ .width = width, .height = 1 }));
@@ -7596,7 +7452,6 @@ test "Overview pinned New Session hover survives unchanged frames without select
         const pinned = rig.overview.app_new_session.widget();
         const mark = try newChatMark(&plain, 30);
         const new_row = mark.row;
-        // The tabs row sits inside the card, one column in from the screen.
         const motion: vxfw.Event = .{ .mouse = .{ .col = @intCast(mark.col - 1), .row = 0, .button = .none, .type = .motion, .mods = .{} } };
         try pinned.handleEvent(&ctx, .mouse_enter);
         try pinned.handleEvent(&ctx, motion);
@@ -7707,7 +7562,6 @@ test "Sign-in admission waits for every pending default writer and Host upgrade"
     const overview = rig.overview;
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
-    // Which overview states admit a defaults edit is overview_view's admitsDefaultsEdit table; one of them (an Upgrade) shows the shell asks it.
     const Busy = enum { defaults_pending, upgrade_checking };
     for (std.enums.values(Busy)) |busy| {
         switch (busy) {
@@ -7749,8 +7603,6 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     Nav.dir = tmp.dir;
-    // Which layer and default make the first run is app_input's firstRunSignIn table. These runs feed it each fact once
-    // (no default over the main screen, a default, the Settings layer) and show where Esc returns.
     const Case = struct { Origin, bool, bool };
     for ([_]Case{ .{ .first_run, false, false }, .{ .first_run, true, false }, .{ .first_run, true, true }, .{ .settings, false, false } }) |case| {
         const from, const default, const retained = case;
@@ -8224,7 +8076,6 @@ const EmptySessionOwner = struct {
     }
 
     fn refresh(self: *EmptySessionOwner) !void {
-        // A freshly mounted Overview wants the roster from its first frame.
         const overview = self.rig.overview;
         if (overview.state.link.link == .idle) _ = try overview.event(.{ .tick = overview.state.now_ms });
         try walkSoon(overview);
@@ -8452,7 +8303,6 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     const current = fixture.frontend();
     var ctx = fixture.rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
-    // The previous reader notified, but the replacement has no result to settle.
     current.pace.update(.poll_now);
     ctx.redraw = false;
     try appReaderWake(overview, &ctx);
@@ -8745,9 +8595,6 @@ test "typed model and footer picker configure the same Session owner and show Cu
     }
 }
 
-// Upstream #1396 drops unknown terminal sequences rather than synthesizing an
-// invalid-key event. Overview has no draft to recover: those bytes authorize
-// nothing, and the next ordinary New Session still opens the real blank chat.
 test "unknown terminal sequences leave Overview available to open a prospective draft" {
     for ([_][]const u8{ "\x1b[1114112u", "\x1b[27;3;1114112~" }) |sequence| {
         const fixture = try EmptySessionOwner.create();
@@ -8803,7 +8650,6 @@ fn sui4Pointer() !void {
         _ = try view.step(&rig.overview.state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        // Settings is the list card's bottom edge: the word spans columns 6 to 13, one in from the card's side.
         const row = view.layout(&rig.overview.state).settings.start;
         const selection = rig.overview.state.cursor.selected;
         for ([_]u16{ 0, 4, 5, 14, 20, width - 1 }) |col| {
@@ -9031,7 +8877,6 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
         const overview = rig.overview;
         const frontend = fixture.frontend();
         if (rig.last_focus.?.eql(frontend.widget())) {
-            // The terminal delivers focus_in to the chat, which focuses its composer.
             var ctx = rig.context();
             defer ctx.cmds.deinit(ctx.alloc);
             try frontend.widget().handleEvent(&ctx, .focus_in);
@@ -9226,7 +9071,6 @@ test "wide launch opens a focused prospective composer and Escape returns to ove
     try overview.root.focusChat(&ctx);
     try std.testing.expectEqual(true, try rig.press("\x1b") == null);
     try std.testing.expectEqual(true, overview.root.session == null);
-    // Nothing was typed, so the composer's prospect is not kept.
     try std.testing.expect(overview.prospect == null and !overview.state.prospect_kept);
     try std.testing.expect(overview.root.listVisible());
     try overview.appNext(&ctx, try overview.event(.launch_poll));
@@ -9234,7 +9078,6 @@ test "wide launch opens a focused prospective composer and Escape returns to ove
 }
 
 test "launch threshold follows split width" {
-    // Which widths are wide is app_input.wide's; this draws one wide frame and sees the launch hear it.
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
@@ -9370,7 +9213,6 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
             try std.testing.expect(ctx.redraw);
             stage = "spinner paint";
             try Frames.paint(rig, &vx, &output.writer, size);
-            // The mark column is column 3 inside the list card, column 4 on screen.
             const glyph = vx.screen_last.readCell(4, working_row).?.char.grapheme;
             if (previous.len != 0 and !std.mem.eql(u8, previous.slice(), glyph)) changed = true;
             try previous.set(glyph);
@@ -9410,11 +9252,8 @@ test "SUI-108 App overview keyboard and pointer precedence" {
     try keyboardOriginCase();
 }
 
-/// Polls with the first roster page answered and the archived view opened while it was read;
-/// the Host facts read runs, leaving the archived window and the rest of the walk queued.
 fn pollIntoArchived(rig: *Rig) !void {
     const overview = rig.overview;
-    // The poll reads the roster, then the Host's facts.
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .list);
@@ -9548,7 +9387,6 @@ fn archivedLaterWindowCase() !void {
 }
 
 test "SUI-138 Archived membership respects observed Host order" {
-    // Membership by Host order, both ways, is overview_view's SUI-138 test; this one runs the reads through the shell's queue.
     try archivedLaterWindowCase();
 }
 
@@ -9706,7 +9544,6 @@ test "search opens and closes by its button, Ctrl-S and Esc, from the list and f
             rig.overview.root.input.area = .main;
         }
         var start = try rig.shown(width, 24);
-        // A narrow screen shows only the open chat, so its button is not on screen; Ctrl-S still opens search.
         const hidden = chat_open and width < Root.split_at;
         const button = cellOf(&start, "⌕");
         start.deinit();
@@ -9729,13 +9566,11 @@ test "search opens and closes by its button, Ctrl-S and Esc, from the list and f
         try std.testing.expect(rig.overview.search.presentation() == null);
         var closed = try rig.shown(width, 24);
         defer closed.deinit();
-        // Leaving search returns a narrow screen to the chat it came from.
         try std.testing.expectEqual(hidden, cellOf(&closed, "⌕") == null);
     };
 }
 
 test "overview search never acts on the hidden roster selection" {
-    // Which presses search swallows is overview_search's `route`; this sends one list key past an open search.
     const rig = try openListed();
     defer rig.close();
     const overview = rig.overview;
@@ -9758,7 +9593,6 @@ test "overview search never acts on the hidden roster selection" {
 }
 
 test "overview search leaves focus traversal and Ctrl-C to the app" {
-    // Which presses pass is overview_search's `route` and `take`; this runs Tab, Ctrl-S and Ctrl-C once each.
     const rig = try openListed();
     defer rig.close();
     {
@@ -9822,7 +9656,6 @@ test "search opens exact Activity and preserves a prospective composer" {
         try std.testing.expect(fixture.frontend().isDraft());
         try std.testing.expectEqualStrings("unsent draft", fixture.frontend().input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), fixture.frontend().input.composition().cursor);
-        // The reopened composer holds the draft now, so none is kept.
         try std.testing.expect(overview.prospect == null and !overview.state.prospect_kept);
     }
 }

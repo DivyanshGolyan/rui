@@ -117,7 +117,6 @@ pub fn firstMessageSkillSql(comptime e: []const u8, comptime first_message: []co
 }
 
 pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
-    // A hosted call's targets share the part table but never replay, so the estimate leaves part array 3 out.
     "(SELECT coalesce(sum(coalesce(p.text_length,text.byte_length,0)+coalesce(bag.byte_length,0)),0) FROM model_output_part p " ++
     content_domain.Field.join("text", "p.text_content_id") ++ content_domain.Field.join("bag", "p.extras_content_id") ++
     "WHERE p.operation_id=i.operation_id AND p.item_ordinal=i.item_ordinal AND p.part_array<>3) + " ++
@@ -127,7 +126,6 @@ pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length
     content_domain.Field.join("arguments", "i.arguments_content_id");
 
 const units = rsql.Read(.{
-    // A message or skill body a database team deleted (#2371) weighs nothing, as its empty stand-in does.
     .sql = "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM context_capture skill " ++
         content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_call current " ++
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++

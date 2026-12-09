@@ -17,8 +17,6 @@ pub const Limitation = enum {
     not_start_eligible,
 };
 
-/// Why a Host was left running: the rule that held it back, and the check's own
-/// cause (an error name or the identity fact that differed) when one refused.
 pub const Unsupported = struct {
     limitation: Limitation,
     cause: protocol.Bounded(64) = .{},
@@ -223,15 +221,12 @@ pub const Facts = struct {
     proof: ?Outcome = null,
 };
 
-/// How a child `rui` run the activation waited for ended: whether it exited successfully, the
-/// typed refusal it printed if it failed, and what it wrote to stdout.
 pub const Run = struct {
     succeeded: bool,
     refusal: ?start_report.Failure = null,
     stdout: []const u8 = "",
 };
 
-/// What the target's settings check said, or why it said nothing.
 pub const Check = union(enum) {
     cancelled,
     unavailable,
@@ -240,8 +235,6 @@ pub const Check = union(enum) {
     bad_frame,
     ok: settings_handoff.Digest,
 
-    /// A check that ran: a failure carries its refusal if it printed one; a success must hand
-    /// over a settings frame the Host accepts.
     pub fn of(run: Run) Check {
         if (!run.succeeded) return if (run.refusal) |failure| .{ .refused = failure } else .untyped;
         settings_handoff.accept(run.stdout) catch return .bad_frame;
@@ -249,7 +242,6 @@ pub const Check = union(enum) {
     }
 };
 
-/// What starting the target Host said.
 pub const Start = union(enum) {
     unavailable,
     refused: start_report.Failure,
@@ -1060,10 +1052,8 @@ test "a finished check or start says what its child run reported" {
     const Case = struct { run: Run, check: std.meta.Tag(Check), start: std.meta.Tag(Start) };
     const cases = [_]Case{
         .{ .run = .{ .succeeded = true, .stdout = frame.bytes }, .check = .ok, .start = .started },
-        // A success that hands over no settings frame, or a broken one, is no check.
         .{ .run = .{ .succeeded = true }, .check = .bad_frame, .start = .started },
         .{ .run = .{ .succeeded = true, .stdout = frame.bytes[0 .. frame.bytes.len / 2] }, .check = .bad_frame, .start = .started },
-        // A failure carries its typed refusal when it printed one, whatever else it wrote.
         .{ .run = .{ .succeeded = false, .refusal = refused, .stdout = frame.bytes }, .check = .refused, .start = .refused },
         .{ .run = .{ .succeeded = false, .stdout = frame.bytes }, .check = .untyped, .start = .untyped },
         .{ .run = .{ .succeeded = false }, .check = .untyped, .start = .untyped },

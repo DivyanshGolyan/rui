@@ -9,7 +9,6 @@ pub const Rest = union(enum) {
     exact_attempt: attempt.Attempt.Key,
     candidates: struct { source_owner: []const u8, source_ref: []const u8, page: u8 },
 
-    /// Returns an owned API path for a GET against the transport's fixed origin.
     pub fn path(self: Rest, allocator: std.mem.Allocator, pr: watch.PrKey) ![]u8 {
         try validatePr(pr);
         return switch (self) {
@@ -89,7 +88,6 @@ pub const Rollup = struct {
     page: u8,
     after: ?[]const u8 = null,
 
-    /// Returns an owned JSON body for the transport's fixed /graphql endpoint.
     pub fn body(self: Rollup, allocator: std.mem.Allocator, pr: watch.PrKey) ![]u8 {
         try validatePr(pr);
         try validatePage(self.page);

@@ -83,7 +83,6 @@ pub fn finish(stream: *const Stream) ?Reason {
 }
 
 pub const compacts = false;
-/// A Messages Session compacts only when it has compaction instructions.
 pub const summarizes = false;
 
 pub fn declaresTools() bool {
@@ -642,7 +641,6 @@ fn rangeBytes(data: []const u8, range: Range) []const u8 {
 const EventType = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error", ping };
 const BlockType = enum { text, thinking, redacted_thinking, tool_use };
 
-/// The stream's phase. `next` is the one table of which event each phase takes and where it goes.
 const Phase = enum(u8) {
     before_start,
     started,
@@ -698,7 +696,6 @@ fn orderError(stream: *const Stream) anyerror {
     return reasonError(if (stream.phase == .stopped) .late_provider_output else .contradictory_provider_output);
 }
 
-// Each event reports whether it ends a unit the reader must emit alone; normalize records it once.
 pub fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized) void {
     out.* = .{};
     out.whole = normalizeEvent(stream, scratch, data, out) catch |err| blk: {
@@ -942,7 +939,6 @@ fn writeCount(writer: *std.Io.Writer, count: ?u64) std.Io.Writer.Error!void {
     if (count) |value| try writer.print("{d}", .{value}) else try writer.writeAll("null");
 }
 
-/// Per-event working space, shared by every stream: nothing in it outlives one event.
 pub const InterpretScratch = struct {
     reader: json.Reader = undefined,
     scan: Scan = .{},
@@ -1400,7 +1396,6 @@ const accepted = "accepted";
 const contradictory = "{\"type\":\"rui.invalid\",\"reason\":\"contradictory_provider_output\"}";
 const late = "{\"type\":\"rui.invalid\",\"reason\":\"late_provider_output\"}";
 
-/// The literal a normalized event wrote when the stream refused it, or `accepted`.
 fn streamOutcome(out: *const codec_abi.Normalized) []const u8 {
     for (out.slice()) |fragment| switch (fragment) {
         .literal => |bytes| if (std.mem.startsWith(u8, bytes, "{\"type\":\"rui.invalid\"")) return bytes,
@@ -1421,7 +1416,6 @@ test "MSG-17 the history opens once, at its start, and an instruction after it i
 }
 
 test "CM-79 each stream event is accepted only in the phase that allows it, and any other names its order fault" {
-    // Columns: message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, ping, error.
     const Row = struct { prefix: []const []const u8, probes: *const [8][]const u8, expect: [8][]const u8 };
     const p = probes_at_0;
     const rows = [_]Row{
@@ -1499,9 +1493,6 @@ test "CM-85 an event is whole, ready to emit alone, exactly when it closes a blo
     try std.testing.expectEqual(true, fault.whole);
 }
 
-/// Writes one imported assistant item as the stream this codec would have received for it, so
-/// the importer settles it through the same decoder as a live response. A reasoning bag must be
-/// the `thinking` or `redacted_thinking` content block exactly as the provider sent it.
 pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
     try writer.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"imported\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"model\":");
     try std.json.Stringify.value(model, .{}, writer);

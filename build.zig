@@ -189,7 +189,6 @@ pub fn build(b: *std.Build) void {
         product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b))
     else
         production_safe;
-    // Promotion tests the release archive's own executable instead of compiling a second ReleaseSafe rui.
     const rui_under_test = b.option([]const u8, "rui-under-test", "Run ReleaseSafe integrations against this prebuilt rui instead of compiling one");
     const release_safe: std.Build.LazyPath = if (rui_under_test) |path| .{ .cwd_relative = path } else ci.path(release_safe_compile);
     const debug = product.addRui(b, target, .Debug, "rui-debug-check", pinned_transport);
@@ -438,7 +437,6 @@ pub fn build(b: *std.Build) void {
         product.linkPrActor(b, core, "rui-upgrade-release-fixture", upgrade_identity)
     else
         product.addIntegrationRui(b, target, "rui-upgrade-release-fixture", pinned_transport, pr_ci, upgrade_identity);
-    // Keep PR archive work representative of stripped Linux release payloads.
     if (pr_ci) upgrade_release.root_module.strip = true;
     const upgrade_fixture_step = b.step("upgrade-fixture", "Build the same-source native actor with synthetic release identity for upgrade evidence");
     upgrade_fixture_step.dependOn(&b.addInstallArtifact(upgrade_release, .{}).step);
@@ -543,7 +541,6 @@ pub fn build(b: *std.Build) void {
     fast_integrations.step.dependOn(&units.signal_stack_probe.step);
     fast_integrations.step.dependOn(&units.run_os_tests.step);
     check_step.dependOn(&fast_integrations.step);
-    // Not a dependency of `check`: Promote measures the release archive once, in its own job.
     const host_memory_step = b.step(
         "host-memory",
         "Fail when an agent waiting on the model costs the Host more than its per-agent memory budget (Linux only; -Drui-under-test=<rui> measures that executable)",
@@ -598,8 +595,6 @@ pub fn build(b: *std.Build) void {
         native_gate.dependOn(&units.run_renderer_allocation.step);
         native_gate.dependOn(&units.run_os_tests.step);
     }
-    // A prebuilt ReleaseSafe executable is the product under test. Keep the
-    // extra compile-mode check in the local graph and CI's source fallback.
     if (!pr_ci and rui_under_test == null) process_integrations.addFileInput(ci.path(release_small));
     if (full_execution != .units) full_check_step.dependOn(&process_integrations.step);
 

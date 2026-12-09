@@ -36,12 +36,9 @@ pub const Item = struct {
     pub const Body = union(enum) {
         none,
         value: content_value.Value,
-        /// Content a database team deleted (#2371).
         unavailable,
-        /// Each null where a database team deleted it (#2371).
         call: struct { name: ?activity_read.ProposalFieldReference, arguments: ?activity_read.ProposalFieldReference },
         hosted: HostedBody,
-        /// A failed Turn's words are saved inline as its report, not as content.
         report: *const failure_report.Report,
 
         fn available(content: content_value.Available) Body {
@@ -122,7 +119,6 @@ pub const Item = struct {
         targets_total: u64 = 0,
         pattern: ?Text = null,
 
-        /// A target or pattern's text, or `unavailable` once a database team deleted it (#2371).
         pub const Text = union(enum) {
             text: content_value.Reference,
             unavailable,
@@ -151,7 +147,6 @@ pub const Item = struct {
             }
         };
 
-        /// The stored texts, targets then pattern; a deleted one is left out.
         pub fn body(self: *const HostedAction) HostedBody {
             var out: HostedBody = .{};
             for (self.targets.served()) |target| if (target.reference()) |reference| {
@@ -165,15 +160,12 @@ pub const Item = struct {
             return out;
         }
 
-        /// True when a database team deleted any served target or the pattern.
         fn anyUnavailable(self: *const HostedAction) bool {
             for (self.targets.served()) |target| if (target == .unavailable) return true;
             return if (self.pattern) |pattern| pattern == .unavailable else false;
         }
     };
-    /// `content` is the answer's text, or `unavailable` once a database team deleted it (#2371).
     pub const Assistant = struct { content: content_value.Available, final: bool = false };
-    /// `content` is a completed Turn's answer text, or `unavailable` once a database team deleted it (#2371).
     pub const TurnEnded = struct { session: Bounded(session_id.bytes), turn: u64, operation: u64, ending: turn_ending.TurnEnding, code: Bounded(outcome_code.max_bytes), content: ?content_value.Available, report: failure_report.Report = .empty };
     pub const Stop = struct { key: Bounded(idempotency_key.max_bytes), turn: ?u64, cutoff: u64, completion: mutation_answer.SessionStopCompletion };
     pub const ApprovalRequested = struct {
@@ -186,24 +178,14 @@ pub const Item = struct {
         server: ?activity_read.CallText.Server = null,
     };
     pub const SessionChanged = struct { revision: u64, field: session_settings.SessionField, report: failure_report.Report = .empty, provider: ?connection.Name = null };
-    /// `content` is a tool's result, or `unavailable` once a database team deleted it (#2371).
-    /// `call` is the position of the call this result answers; `input` is that call's arguments, or `unavailable`
-    /// once a database team deleted them (#2371). Activity content at `call`, ordinal 0, streams `input`.
     pub const ToolResult = struct { content: content_value.Available, presentation: ToolPresentation, call: u64, input: content_value.Available };
-    /// `content` is the instructions' text, or `unavailable` once a database team deleted it (#2371).
     pub const Instruction = struct { turn: ?u64, revision: ?u64, content: content_value.Available };
-    /// An AGENTS.md file shown to the model in Turn `turn`, as the text the model read, or `unavailable` once a database team deleted it (#2371).
     pub const AgentsMd = struct { turn: u64, content: content_value.Available };
-    /// `content` is the skill's text, or `unavailable` once a database team deleted it (#2371).
     pub const Skill = struct { admission: u64, turn: u64, ordinal: u64, name: Bounded(skill_reference.max_name_bytes), content: content_value.Available };
-    /// One readable part of a model's reasoning in Operation `operation`: a summary the provider wrote or the reasoning text itself, or `unavailable` once a database team deleted it (#2371). Encrypted reasoning has no row.
     pub const Reasoning = struct { operation: u64, part: ReasoningPart, content: content_value.Available };
     pub const ReasoningPart = enum { summary, text };
-    /// `summary` is the text the Host asked the model for when the Session had compaction instructions (#1650), or
-    /// `unavailable` once a database team deleted it; null when the provider wrote an opaque compaction.
     pub const Compacted = struct { operation: u64, dropped: u64, summary: ?content_value.Available = null };
     pub const ModelCall = struct {
-        /// The model Operation, which names the request in a request read.
         operation: u64,
         model: Bounded(model_capability.max_model_bytes),
         served_model: ?Bounded(model_capability.max_model_bytes),
@@ -214,15 +196,12 @@ pub const Item = struct {
         first_event_ms: ?u64,
         status: Bounded(outcome_code.max_bytes),
         attempts: u64,
-        /// The tools offered to the model, or null when the call offered none.
         tools: ?ToolSet = null,
     };
-    /// A tool set's identity (tool_set.digest) and its number of tools.
     pub const ToolSet = struct { digest: [32]u8, count: u64 };
 };
 
 pub const CallActivity = struct {
-    /// The newest calls awaiting presentation, enough to hold a running batch for the activity tail and its group.
     pub const max_entries = 16;
     pub const Entry = struct { operation: u64, ordinal: u64, presentation: ToolPresentation };
     entries: [max_entries]Entry = undefined,
@@ -307,7 +286,6 @@ pub const PageWork = struct {
     revision: u64 = 0,
     workspace: Bounded(workspace_path.max_bytes) = .{},
 
-    /// What the overview adopts from this read: its version and the Session's work.
     pub fn snapshot(self: PageWork) session_list.Snapshot {
         return .{ .read_version = self.read_version, .work = self.work };
     }

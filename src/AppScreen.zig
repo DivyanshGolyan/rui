@@ -23,8 +23,6 @@ fn Screen(comptime Body: type) type {
         header: ?vxfw.Widget = null,
         tail: ?vxfw.Widget = null,
         host: ?vxfw.Widget = null,
-        /// The columns the content, the activity tail and the Host row are drawn in; null is the whole pane.
-        /// Each is drawn exactly this wide, so nothing it paints passes the column's edges.
         column: ?@import("ConversationViewport.zig").Span = null,
         userdata: *anyopaque,
         on_event: *const fn (*anyopaque, *vxfw.EventContext, vxfw.Event) anyerror!void,
@@ -149,7 +147,6 @@ const Ground = struct {
             const height = @min(child.surface.size.height, size.height - top);
             const width = @min(child.surface.size.width, size.width - left);
             if (height == 0) continue;
-            // A child wholly inside rows an earlier sibling covered (a footer on a painted box's bottom edge) needs no ground.
             if (top + height <= bottom) continue;
             std.debug.assert(top >= bottom);
             try self.strip(.{ .row = origin.row + bottom, .col = origin.col }, .{ .width = size.width, .height = top - bottom });
@@ -242,7 +239,6 @@ test "App screens render the original composition with the way back on the input
             std.hash.autoHash(&hash, cell.style);
         }
     };
-    // Digest refreshed when the way back moved from its own row to the input box's top edge (2026-12-02).
     try std.testing.expectEqual(@as(u64, 7439237918696307135), hash.final());
 }
 
@@ -352,8 +348,6 @@ test "SUI-35 App screens retain one pane of cells in the cell arena" {
             for (surface.children) |child| count += try cells(child.surface, storage);
             return count;
         }
-        // A sibling that paints over another (a footer on a composer's bottom edge) is an intended double count.
-        // Only siblings that hold their own cells count; a wrapper's rect is allocated in its descendants.
         fn painted(surface: vxfw.Surface) usize {
             var count: usize = 0;
             for (surface.children, 0..) |a, i| {
@@ -445,7 +439,6 @@ test "App screens draw the content exactly as wide as its column, so nothing it 
         fn event(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {}
         fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            // A body that fills all the room it is given, as a code band or a hover look does.
             const size = ctx.max.size();
             self.width = size.width;
             const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
@@ -463,7 +456,6 @@ test "App screens draw the content exactly as wide as its column, so nothing it 
     var terminal: vaxis.Screen = .{ .width = 20, .height = 4, .width_method = .unicode, .buf = try alloc.alloc(vaxis.Cell, 20 * 4) };
     @memset(terminal.buf, .{});
     try frame.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 20, .height = 4, .screen = &terminal }, empty.widget());
-    // Hand-computed: the column is cells 3 to 12 of a 20-cell pane.
     try std.testing.expectEqual(@as(u16, 10), body.width);
     for (0..20) |x| try std.testing.expectEqual(x >= 3 and x < 13, std.mem.eql(u8, terminal.readCell(@intCast(x), 0).?.char.grapheme, "x"));
 }

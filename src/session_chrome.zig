@@ -26,35 +26,26 @@ pub const Footer = struct {
         return decision;
     }
 
-    /// Whether a footer choice waits to open.
     pub fn waiting(self: *const Footer) bool {
         return self.pending != null;
     }
 
-    /// Whether the waiting choice is the model, whose list a draft asks for before it opens.
     pub fn waitsForModels(self: *const Footer) bool {
         return self.pending == .model;
     }
 
-    /// Whether the footer offers an effort to choose: one is set, or the model's default is shown.
     pub fn offersEffort(facts: ?session_line.Facts) bool {
         const shown = facts orelse return false;
         return shown.effort != null or shown.show_default_effort;
     }
 
-    /// What the chat can say about opening a waiting choice: whether chat info has read the
-    /// status page (or a draft needs none), whether the chat is busy with its first message,
-    /// and whether the model list is ready.
     pub const Readiness = struct { info_read: bool, busy: bool, models_ready: bool };
 
     pub const Event = union(enum) {
-        /// The chat could open the waiting choice now; it opens unless something it needs is not ready.
         settle: Readiness,
-        /// Focus moved away or the chat refused the choice, so nothing waits any more.
         drop,
     };
 
-    /// Returns the choice to open now, if any. A busy chat drops the choice instead of keeping it.
     pub fn update(self: *Footer, event: Event) ?FooterField {
         const ready = switch (event) {
             .drop => {
@@ -176,30 +167,19 @@ pub fn Notice(comptime capacity: usize) type {
     };
 }
 
-/// The chat bar's notice. A notice posted while the chat handles an event shows when the chat next
-/// presents: a later post replaces it, a withdraw takes it back, and an offer posts only when
-/// nothing waits. A notice shown at once replaces the one on show but not one waiting to present.
-/// The one on show lasts `notice_ms`, or until the person's next input dismisses it.
 pub fn Board(comptime capacity: usize) type {
     return struct {
         const Self = @This();
         posted: ?Say = null,
-        /// Where a notice is composed before it is posted; the post may point into it.
         text: [capacity]u8 = undefined,
         shown: Notice(capacity) = .{},
 
         pub const Event = union(enum) {
-            /// Show this notice when the chat next presents, in place of any waiting.
             post: Say,
-            /// Post this notice only when none waits.
             offer: Say,
-            /// Take back the waiting notice.
             withdraw,
-            /// Show this notice at once, in place of the one on show.
             show: struct { say: Say, now_ms: u64 },
-            /// Say the copy reached the clipboard, and what the copy answers.
             copied: struct { now_ms: u64, answers: NoticeAnswers },
-            /// The person's input takes the notice on show down.
             dismiss,
         };
 
@@ -224,13 +204,10 @@ pub fn Board(comptime capacity: usize) type {
             return .fixed(&self.text);
         }
 
-        /// The first `len` bytes of the compose buffer, for a notice written by a function that
-        /// takes a buffer.
         pub fn scratch(self: *Self, comptime len: usize) *[len]u8 {
             return self.text[0..len];
         }
 
-        /// Shows the posted notice, and says whether the bar changed.
         pub fn present(self: *Self, now_ms: u64) bool {
             const say = self.posted orelse return false;
             self.shown.show(say, now_ms);
@@ -246,7 +223,6 @@ pub fn Board(comptime capacity: usize) type {
             return self.shown.current(now_ms);
         }
 
-        /// Takes down a notice whose time ran out, and says whether the bar changed.
         pub fn expire(self: *Self, now_ms: u64) bool {
             return self.shown.expire(now_ms);
         }
@@ -355,7 +331,6 @@ pub fn stopChip(unicode: bool) []const u8 {
 
 pub const background_bytes = "& ".len + std.fmt.count("{d}", .{std.math.maxInt(u64)});
 
-/// The bottom edge's count of running background Actions, `& N` in every charset, or null when none run.
 pub fn backgroundWords(buffer: *[background_bytes]u8, facts: ?session_line.Facts) ?[]const u8 {
     const count = (facts orelse return null).background;
     if (count == 0) return null;
@@ -370,7 +345,6 @@ test "SUI-248 the bottom edge counts running background Actions as & N and shows
     try std.testing.expectEqualStrings("& 18446744073709551615", backgroundWords(&buffer, .{ .model = "m", .background = std.math.maxInt(u64) }).?);
 }
 
-/// The right side of the bottom edge when no key or notice claims it: the context words when they are shown, else the short folder path.
 pub fn factsRight(buffer: *[facts_right_bytes]u8, facts: ?session_line.Facts) ?[]const u8 {
     const value = facts orelse return null;
     if (value.context) |context| if (context.footerWords(buffer[0..session_line.Context.footer_bytes])) |words| return words;
@@ -542,7 +516,6 @@ pub const title_name_bytes = 80;
 pub const name_bytes = TerminalText.max_bytes_per_byte * title_name_bytes + session_line.ellipsis.len;
 pub const title_bytes = name_bytes + " · rui · ".len + 20 + " needs you".len;
 
-/// The session's name as one line of label text, cut at `title_name_bytes` with an ellipsis.
 pub fn name(buffer: *[name_bytes]u8, session: []const u8) []const u8 {
     var out = std.Io.Writer.fixed(buffer);
     const cut = utf8_validation.scalarStart(session, @min(session.len, title_name_bytes));

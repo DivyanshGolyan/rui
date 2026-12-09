@@ -42,8 +42,6 @@ pub const Snapshot = struct {
         return .{ .path = try preferences.defaultStore(home, fallback), .saved = false };
     }
 
-    /// Explicit selectors take precedence. A missing remembered connection remains
-    /// visible in the composer so the person can choose its replacement.
     pub fn rememberedBinding(self: *const Snapshot, store: []const u8) ?Binding {
         const choice = self.defaults.lastChat(store) orelse return null;
         if (self.intent.provider) |name| if (!choice.connection.eql(@import("connection.zig").Name.parse(name) orelse return null)) return null;
@@ -57,7 +55,6 @@ pub const Snapshot = struct {
         return self.resolveWith(self.intent.provider, readiness);
     }
 
-    /// Apply the running Host's route policy to the provisional model selected by resolve.
     pub fn startupBinding(self: *const Snapshot, binding: Binding, route: provider_route.Route) Binding {
         var startup = binding;
         if (route == .chatgpt_device or route == .chatgpt_plan) return startup;
@@ -101,10 +98,6 @@ pub const Snapshot = struct {
     }
 };
 
-/// The connection and model saved defaults leave the next new chat on: the intent's own names
-/// first, then the saved ones, then `fallback` for the connection; `served` limits the connections
-/// that may answer (null when the Host has not said). Null when the intent names everything or
-/// nothing resolves.
 pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?[]const connection.Name) ?Binding {
     if (!intent.needsPreferences()) return null;
     var snapshot: Snapshot = .{ .intent = intent, .defaults = defaults };

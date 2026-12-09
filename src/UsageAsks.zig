@@ -1,14 +1,10 @@
-//! Readers' asks for fresh usage readings, handed from the reply threads to the execution thread: each new ask is
-//! taken once. When an ask is due is `usage_fetch.askDue`.
 const std = @import("std");
 const usage_fetch = @import("usage_fetch.zig");
 const Self = @This();
 
-// One more than the Unix second of the last ask, so 0 means none yet.
 asked_after: std.atomic.Value(u64) = .init(0),
 pending: std.atomic.Value(bool) = .init(false),
 
-/// True when this read makes a new ask, so the caller wakes the execution thread.
 pub fn ask(self: *Self, now: u64) bool {
     const stored = self.asked_after.load(.acquire);
     if (!usage_fetch.askDue(if (stored == 0) null else stored - 1, now)) return false;

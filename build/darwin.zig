@@ -75,7 +75,6 @@ pub fn configureClipboard(
         module.addSystemIncludePath(output.path(b, "sdk/usr/include"));
         module.addLibraryPath(output.path(b, "sdk/usr/lib"));
     } else if (b.graph.host.result.os.tag != .macos) {
-        // The unpinned macOS type check must work without an Apple SDK on Linux.
         return;
     }
     module.addCSourceFile(.{
@@ -87,7 +86,6 @@ pub fn configureClipboard(
     module.linkFramework("ImageIO", .{});
 }
 
-/// Verified native Mac acceptance can buffer output instead of owning the terminal.
 pub fn configureAcceptance(b: *std.Build, artifacts: ?[]const u8) void {
     if (artifacts != null and b.graph.host.result.os.tag == .macos)
         @import("ci.zig").concurrentAcceptance(b);

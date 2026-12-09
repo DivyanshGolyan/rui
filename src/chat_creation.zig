@@ -1,5 +1,3 @@
-//! A new chat's draft before its first message: the route, folder and preferences it will be created with, whether it
-//! is ready, and how the person's choices change it. Pure: the chat screen holds one and steps it.
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const ConfigureInput = @import("configure_input.zig").ConfigureInput;
@@ -18,7 +16,6 @@ pub const Settings = struct {
     served: NameSet,
 };
 
-/// A draft as plain text and choices, which a relaunched TUI turns back into one.
 pub const Saved = struct {
     connection: []const u8,
     model: []const u8,
@@ -57,9 +54,6 @@ pub const FirstCreation = struct {
     preferences: ConfigureInput.Preferences,
     defaults_revision: ?u64 = null,
 
-    /// A new chat on `connection` and `model`: the effort the person last used on that same route
-    /// in this Store (`store`, null when unknown), else none; their saved effort default applies
-    /// only when nothing was remembered, and their saved permission mode always.
     pub fn first(connection: Connection, model: @FieldType(Choice, "model"), saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ ValueTooLong, InvalidUtf8 }!FirstCreation {
         const last = if (store) |identity| saved.lastChat(identity) else null;
         const remembered = if (last) |chat| (if (chat.connection.eql(connection) and chat.model.eql(model.slice())) chat else null) else null;
@@ -70,37 +64,29 @@ pub const FirstCreation = struct {
         };
     }
 
-    /// The draft as sent under the defaults revision its chat saw.
     pub fn under(self: FirstCreation, defaults_revision: ?u64) FirstCreation {
         var sent = self;
         sent.defaults_revision = defaults_revision;
         return sent;
     }
 
-    /// Whether the draft can be created: a model is chosen and its connection is served. `served`
-    /// is null when the chat cannot tell, which counts as served.
     pub fn ready(self: *const FirstCreation, served: ?*const NameSet) bool {
         return self.route.model.len != 0 and self.servedBy(served);
     }
 
-    /// What the person must choose before the draft can be created.
     pub fn missing(self: *const FirstCreation, served: ?*const NameSet) []const u8 {
         return if (self.servedBy(served)) "Choose a model first." else "Choose an available connection.";
     }
 
-    /// What the chat info panel edits for the draft: its route, the effort the footer shows, and
-    /// the connections it may pick from.
     pub fn settings(self: *const FirstCreation, known: ?*const NameSet, served: NameSet, pending: bool) Settings {
         return .{ .connection = self.route.connection, .model = self.route.model.slice(), .effort = self.shownEffort(known, pending), .served = served };
     }
 
-    /// The effort shows once creation can go ahead, falling back to the one its model starts at.
     fn shownEffort(self: *const FirstCreation, served: ?*const NameSet, pending: bool) ?session_line.ReasoningEffort {
         if (!pending and !self.ready(served)) return null;
         return self.route.effort orelse model_capability.startEffort(model_catalog.shipped, self.preferences.reasoning_effort, self.route.model.slice());
     }
 
-    /// The footer's view of the draft: `pending` while its creation is under way.
     pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool) session_line.Line.Draft {
         return .{
             .connection = &self.route.connection,
@@ -112,8 +98,6 @@ pub const FirstCreation = struct {
         };
     }
 
-    /// Picks the draft's connection. A new connection clears the model, and the result says so,
-    /// so the person is asked for one next.
     pub fn chooseConnection(self: *FirstCreation, connection: Connection, served: ?*const NameSet) error{ConnectionUnavailable}!enum { kept, model_cleared } {
         if (!offered(served, connection)) return error.ConnectionUnavailable;
         if (self.route.connection.eql(connection)) return .kept;
@@ -121,7 +105,6 @@ pub const FirstCreation = struct {
         return .model_cleared;
     }
 
-    /// Picks the draft's model on its connection. A new model clears the chosen effort.
     pub fn chooseModel(self: *FirstCreation, model: []const u8, served: ?*const NameSet) !void {
         if (!self.servedBy(served)) return error.ConnectionUnavailable;
         if (!@import("model_catalog.zig").validModelSyntax(model)) return error.InvalidModel;
@@ -130,7 +113,6 @@ pub const FirstCreation = struct {
         self.route.effort = null;
     }
 
-    /// Picks the draft's effort once it is ready; clearing it also drops the saved default.
     pub fn chooseEffort(self: *FirstCreation, effort: ?@import("model_capability.zig").ReasoningEffort, served: ?*const NameSet) error{ModelRequired}!void {
         if (!self.ready(served)) return error.ModelRequired;
         self.route.effort = effort;
@@ -141,13 +123,11 @@ pub const FirstCreation = struct {
         return offered(served, self.route.connection);
     }
 
-    /// The one rule for a draft's connection: served when the chat cannot tell.
     fn offered(served: ?*const NameSet, connection: Connection) bool {
         const names = served orelse return true;
         return names.contains(connection);
     }
 
-    /// The Configure that creates this draft's chat in `store`.
     pub fn configuration(self: *const FirstCreation, store: []const u8) ConfigureInput {
         return .{
             .store = store,
@@ -200,7 +180,6 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
         .{ .model = efforts, .effort = null, .saved = .low, .served = codex, .pending = false, .shown = .low },
         .{ .model = efforts, .effort = null, .saved = null, .served = codex, .pending = false, .shown = null },
         .{ .model = "@cf/aisingapore/gemma-sea-lion-v4-27b-it", .effort = null, .saved = .low, .served = codex, .pending = false, .shown = null },
-        // A listed model that takes efforts but not the saved one shows none: the next start will not use it.
         .{ .model = "gpt-5.5", .effort = null, .saved = .max, .served = codex, .pending = false, .shown = null },
         .{ .model = efforts, .effort = .high, .saved = .low, .served = claude, .pending = false, .shown = null },
     };
@@ -236,10 +215,8 @@ test "a draft's choices refuse an unserved connection, clear what a new pick out
     try draft.chooseEffort(null, &only_codex);
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, null), draft.preferences.reasoning_effort);
 
-    // The chat cannot tell what is served: every connection counts as served.
     try std.testing.expect(try draft.chooseConnection(claude, null) == .model_cleared);
     try std.testing.expectEqualStrings("", draft.route.model.slice());
-    // The draft's own connection stops being served: its model can no longer be picked.
     try std.testing.expectError(error.ConnectionUnavailable, draft.chooseModel("gpt", &only_codex));
 }
 
@@ -259,7 +236,6 @@ test "a new chat takes the effort last used on its own route in its Store, else 
         .{ .saved = &remembered, .connection = work, .model = "gpt-x", .store = "/elsewhere", .effort = null, .preferred = .low },
         .{ .saved = &remembered, .connection = work, .model = "gpt-x", .store = null, .effort = null, .preferred = .low },
         .{ .saved = &forgotten, .connection = work, .model = "gpt-x", .store = "/s", .effort = null, .preferred = .low },
-        // A saved effort the model does not take stays the preference; only the start leaves it out.
         .{ .saved = &unsupported, .connection = work, .model = "gpt-5.5", .store = "/s", .effort = null, .preferred = .max },
     }) |case| {
         var model: @FieldType(Choice, "model") = .{};

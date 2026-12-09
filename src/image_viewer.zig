@@ -1,14 +1,9 @@
-//! The draft's image viewer: which held image it shows, and what each of its keys does. The draft owns the images; the
-//! viewer holds only the place of the one it shows, so a removal here and the draft's own count cannot disagree.
 const std = @import("std");
 
 pub const Key = enum { previous, next, remove, close };
 
-/// What a key leaves: the place now shown, or the viewer closed; `removed` names the place the draft must drop first.
 pub const Outcome = struct { removed: ?usize = null, shown: ?usize };
 
-/// The outcome of `key` while the viewer shows place `at` of `count` held images. Arrows stop at the ends; removing
-/// shows the image that took the removed one's place, or the one before it at the end, and closes on the last.
 fn step(at: usize, count: usize, key: Key) Outcome {
     std.debug.assert(at < count);
     return switch (key) {
@@ -19,15 +14,11 @@ fn step(at: usize, count: usize, key: Key) Outcome {
     };
 }
 
-/// The viewer the chat holds: which place it shows, if any. Each answer takes the draft's current image count.
 pub const Viewer = struct {
     at: ?usize = null,
 
-    /// A click opens a place, a tile's own remove closes the viewer, and a key steps it.
     pub const Event = union(enum) { open: usize, close, key: Key };
 
-    /// Steps the viewer over `count` held images; returns the place the draft must drop first, if any. A key
-    /// while nothing is shown does nothing.
     pub fn update(self: *Viewer, count: usize, event: Event) ?usize {
         switch (event) {
             .open => |place| self.at = place,
@@ -46,17 +37,13 @@ pub const Viewer = struct {
         return shownOf(self.at, count);
     }
 
-    /// A place the draft no longer holds closes the viewer for good, so a later paste cannot reopen it.
     pub fn settle(self: *Viewer, count: usize) void {
         self.at = self.shown(count);
     }
 };
 
-/// Which image the viewer shows over the screen: one the draft holds, or one a sent message carries.
 pub const Shown = enum { draft, history };
 
-/// The key a shown image takes: a draft image all four, a sent message's image only close; null leaves the key unused
-/// and the viewer as it is.
 pub fn takes(shown: Shown, key: ?Key) ?Key {
     const taken = key orelse return null;
     return switch (shown) {
@@ -65,7 +52,6 @@ pub fn takes(shown: Shown, key: ?Key) ?Key {
     };
 }
 
-/// The place the viewer shows while the draft holds `count` images: none once its place is gone.
 fn shownOf(viewing: ?usize, count: usize) ?usize {
     const at = viewing orelse return null;
     return if (at < count) at else null;

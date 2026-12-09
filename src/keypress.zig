@@ -55,7 +55,6 @@ fn isDelete(value: vaxis.Key) bool {
     return value.matchExact(vaxis.Key.delete, .{});
 }
 
-/// A screen's own letter, as the Keys page lists it: the plain letter with no modifier held.
 fn isLetter(value: vaxis.Key, comptime action: keymap.Local) bool {
     return value.matchExact(keymap.letter(action), .{});
 }
@@ -68,8 +67,6 @@ fn isPasteImage(value: vaxis.Key, command_key: bool) bool {
         (!command_key and value.matchExact('v', .{ .alt = true }));
 }
 
-/// The chat box's input for an event: what the key means, and the action the session table binds it to. `command_key`
-/// says whether the platform has a command key for the image paste.
 pub fn sessionInput(event: vaxis.vxfw.Event, command_key: bool) session_keys.Input {
     return switch (event) {
         .paste_start => .{ .key = .paste_start },
@@ -82,7 +79,6 @@ pub fn sessionInput(event: vaxis.vxfw.Event, command_key: bool) session_keys.Inp
     };
 }
 
-/// A key as the sign-in screen reads it: its copy letter, or a named key from the key table.
 pub fn signInPress(value: vaxis.Key) sign_in_keys.Press {
     if (isLetter(value, .copy_code)) return .{ .key = .copy_code, .text = value.text };
     const key: sign_in_keys.Press.Key = switch (classify(value)) {
@@ -284,7 +280,6 @@ test "Tab names are central while the draft retains its Tab edit" {
 
 test "every encoding a terminal sends for a chat key reads as that one key, and Shift or a release never does" {
     const Events = @import("testing/app_events.zig").Events;
-    // null: the bytes make no key press at all (a Kitty release event).
     const Case = struct { bytes: []const u8, press: ?Press };
     const ctrl_d: Press = .{ .key = .ctrl_d };
     const ctrl_r: Press = .{ .key = .ctrl_r };

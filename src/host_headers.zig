@@ -13,10 +13,8 @@ pub fn hostField(name: []const u8) bool {
     return false;
 }
 
-/// The request headers the codecs add after the Host's own; a request carries one of each.
 pub const codec_fields = [_][]const u8{ "accept", "session-id", "originator", "anthropic-version" };
 
-/// Whether a connection's extra header may not name this field: anything a request already carries.
 pub fn reservedForConnection(name: []const u8) bool {
     if (hostField(name)) return true;
     for (codec_fields) |owned| {

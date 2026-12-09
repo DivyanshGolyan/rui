@@ -20,7 +20,6 @@ pub const Lease = struct {
     owner: Owner,
     lock: std.Io.File,
     record: Record,
-    /// The signed-in account's email from the ID token, empty when the token names none.
     email: policy.Email = .{},
 
     pub fn release(self: *Lease) void {
@@ -29,7 +28,6 @@ pub const Lease = struct {
         self.owner.close();
     }
 
-    /// Digest that keys turn routing to this account and region.
     pub fn routingOwner(self: *const Lease) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update(&.{@intFromBool(self.record.fedramp)});
@@ -37,12 +35,10 @@ pub const Lease = struct {
         return hash.finalResult();
     }
 
-    /// The signed-in account's email, empty when the ID token names none.
     pub fn accountEmail(self: *const Lease) []const u8 {
         return self.email.slice();
     }
 
-    // Read at acquisition, where the claim scratch is, so a lease names its account without a second decode.
     fn readAccount(self: *Lease, admission: Admission) void {
         policy.emailOf(self.record.id_token.slice(), admission.claims, &self.email) catch {
             self.email = .{};
@@ -59,8 +55,6 @@ pub const Lease = struct {
     }
 };
 
-/// What the caller's source requires of a lease: its synthetic and fixture
-/// flags, the clock, and the claims scratch the policy checks use.
 pub const Admission = struct {
     io: std.Io,
     synthetic: bool,
@@ -83,9 +77,6 @@ pub fn leaseInto(path: []const u8, destination: *Lease, scratch: *Scratch) !void
     try policy.requireReady(&destination.record);
 }
 
-/// Leases the record at `path` for a launch: selects it, refreshes it through
-/// `refresh(context, generation)` when the policy says a refresh is due, then
-/// launch-checks the refreshed record. On success `destination` holds the lease.
 pub fn acquireInto(path: []const u8, destination: *Lease, scratch: *Scratch, admission: Admission, context: anytype, refresh: anytype) !void {
     try leaseInto(path, destination, scratch);
     const selection = destination.select(admission) catch |err| {
@@ -639,7 +630,6 @@ test "private creation preserves a destination that appears after the absence ch
     var buffer: [128]u8 = undefined;
     try std.testing.expectError(error.FileNotFound, owner.readBytes(&buffer));
 
-    // An external writer publishes at the vacant name without Rui's lock.
     const independent = try owner.parent.createFile(io, owner.finalName(), .{
         .exclusive = true,
         .permissions = .fromMode(0o600),

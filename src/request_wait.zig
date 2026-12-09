@@ -8,24 +8,14 @@ pub const max_timeout_seconds: u32 = 86_400;
 const first_poll_ms: u32 = 250;
 const max_poll_ms: u32 = 2_000;
 
-/// The one command poll schedule: the delay before read `polls + 1` of a command that has not
-/// changed, 250 ms doubling to 2 s. Both the direct reads of `rui wait` and host_link's polling
-/// of a command target follow it.
 pub fn pollDelayMs(polls: u32) u32 {
     return @min(max_poll_ms, first_poll_ms << @intCast(@min(polls, 3)));
 }
 
-/// Who reads the command next. host_link recovers a line for clients that stay; `rui wait` only
-/// reads. Until the Session is known, and whenever the link cannot read (dialing, held,
-/// recovering a Store, or looking for a lost Host), the wait reads the command directly on the
-/// command poll schedule. While the link reads, it reads nothing itself, and the schedule starts
-/// over when the link stops reading.
 pub const DirectReads = struct {
-    // The next direct read, in awake milliseconds; null while the link reads.
     at: ?u64 = 0,
     polls: u32 = 0,
 
-    /// Whether a direct read is due now, given whether host_link reads for this wait.
     pub fn due(self: *DirectReads, now_ms: u64, link_reads: bool) bool {
         if (link_reads) {
             self.* = .{ .at = null };
@@ -43,7 +33,6 @@ pub const DirectReads = struct {
         self.polls +|= 1;
     }
 
-    /// When the next direct read falls due, for the shell's sleep; null while the link reads.
     pub fn dueAt(self: *const DirectReads) ?u64 {
         return self.at;
     }
@@ -97,7 +86,6 @@ test "request wait timeout policy is five minutes bounded to one day" {
 
 test "direct reads run before the Session is known, back off on the command schedule, and stop while the link reads" {
     var reads: DirectReads = .{};
-    // Session unknown, or the link not yet reading: the first read is due at once.
     try std.testing.expect(reads.due(0, false));
     var now: u64 = 0;
     for ([_]u64{ 250, 500, 1_000, 2_000, 2_000 }) |gap| {
@@ -106,11 +94,9 @@ test "direct reads run before the Session is known, back off on the command sche
         try std.testing.expect(reads.due(now + gap, false));
         now += gap;
     }
-    // The link reads (open, or polling on a refused line): no direct read, however late.
     try std.testing.expect(!reads.due(now, true));
     try std.testing.expect(!reads.due(now + 3_600_000, true));
     try std.testing.expectEqual(@as(?u64, null), reads.dueAt());
-    // The link stops reading (dialing, backoff, held, store failed, idle): the schedule starts over at 250 ms.
     now += 3_600_000;
     try std.testing.expect(!reads.due(now, false));
     try std.testing.expect(!reads.due(now + 249, false));

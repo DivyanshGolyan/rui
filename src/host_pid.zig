@@ -1,13 +1,9 @@
-//! The running Host's process id as the overview last found it, remembered per Host start so each start is looked up
-//! once. Runtime bookkeeping beside the Host facts, not a person's choice.
 const std = @import("std");
 
 const Self = @This();
 
 sampled: ?struct { started_at: u64, pid: i32 } = null,
 
-/// The process id of the Host that started at `started_at`, asking `lookup.pid()` only when that start is new; a
-/// failed lookup is asked again next time. No start means no Host runs, which forgets the last one.
 pub fn of(self: *Self, started_at: ?u64, lookup: anytype) ?i32 {
     const at = started_at orelse {
         self.sampled = null;
