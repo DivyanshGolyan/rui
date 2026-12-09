@@ -1675,13 +1675,13 @@ test "Root routes Keys scrolling to Settings over a retained multiline draft" {
         const bottom = page.reference_list.total_rows -| page.reference_list.viewport_height;
         try std.testing.expect(bottom > 0);
         try app_events.send(&events, "\x1b[B", root.widget(), page.widget());
-        try std.testing.expectEqual(@as(usize, 1), page.reference_list.at.row_offset);
+        try std.testing.expectEqual(@as(usize, 1), page.reference_list.row_offset);
         try app_events.send(&events, "\x1b[A", root.widget(), page.widget());
-        try std.testing.expectEqual(@as(usize, 0), page.reference_list.at.row_offset);
+        try std.testing.expectEqual(@as(usize, 0), page.reference_list.row_offset);
         try app_events.send(&events, "\x1b[6~", root.widget(), page.widget());
-        try std.testing.expectEqual(@min(page.reference_list.viewport_height, bottom), page.reference_list.at.row_offset);
+        try std.testing.expectEqual(@min(page.reference_list.viewport_height, bottom), page.reference_list.row_offset);
         try app_events.send(&events, "\x1b[5~", root.widget(), page.widget());
-        try std.testing.expectEqual(@as(usize, 0), page.reference_list.at.row_offset);
+        try std.testing.expectEqual(@as(usize, 0), page.reference_list.row_offset);
         try std.testing.expectEqualStrings(draft, editor.text());
         try std.testing.expectEqual(@as(usize, 7), editor.cursor());
         try std.testing.expect(root.input.layer.settingsOpen());

@@ -991,32 +991,41 @@ pub const KeyList = struct {
     single_column: bool = false,
     /// A block taller than the viewport scrolls within itself before the selection moves on. The policy is in key_list_step.zig.
     blocks: []const Block = &.{},
-    /// The block the person is on and how far they scrolled; key_list_step moves it.
-    at: key_list_step.Position = .{},
+    /// The block the person is on, owned by the parent's core and passed down at `present`.
+    picked: Picked = .{},
+    /// How far the list is scrolled: measured against the viewport, so it stays here.
+    row_offset: usize = 0,
     hover: Hover = .{},
     total_rows: usize = 0,
     viewport_height: usize = 0,
 
-    /// The block the person is on.
-    pub fn selected(self: *const KeyList) usize {
-        return self.at.selected;
-    }
+    pub const Picked = struct {
+        selected: usize = 0,
+        /// Where a move goes back up to; without it the selection stays where the parent put it.
+        on_pick: ?Pick = null,
+    };
+
+    pub const Pick = struct {
+        userdata: *anyopaque,
+        picked: *const fn (*anyopaque, usize) void,
+    };
 
     pub fn widget(self: *KeyList) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = KeyList.event, .drawFn = drawReference };
     }
 
-    /// The position (scroll, selection) stays here, so rebuilding the content never resets it.
-    pub fn present(self: *KeyList, next: KeyList) void {
+    /// The scroll stays here, so rebuilding the content never resets it.
+    pub fn present(self: *KeyList, next: KeyList, picked: Picked) void {
         self.fields = next.fields;
         self.style = next.style;
         self.strong = next.strong;
         self.single_column = next.single_column;
         self.blocks = next.blocks;
+        self.picked = picked;
     }
 
     pub fn rewind(self: *KeyList) void {
-        self.at = .{};
+        self.row_offset = 0;
     }
 
     fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -1051,15 +1060,21 @@ pub const KeyList = struct {
         return .{ .blocks = self.blocks, .total_rows = self.total_rows, .viewport_height = self.viewport_height };
     }
 
-    fn apply(self: *KeyList, step: key_list_step.Event) void {
-        self.at = key_list_step.next(self.shape(), self.at, step);
+    fn position(self: *const KeyList) key_list_step.Position {
+        return .{ .selected = self.picked.selected, .row_offset = self.row_offset };
     }
 
-    /// Runs after `drawReference` has settled `selected`.
-    fn tintAt(self: *const KeyList, index: usize, targets: []const Hover.Rect) ?vaxis.Style {
+    fn apply(self: *KeyList, step: key_list_step.Event) void {
+        const at = key_list_step.next(self.shape(), self.position(), step);
+        self.row_offset = at.row_offset;
+        if (at.selected != self.picked.selected) if (self.picked.on_pick) |pick| pick.picked(pick.userdata, at.selected);
+    }
+
+    /// `shown` is the selection as `drawReference` settled it against the blocks it has.
+    fn tintAt(self: *const KeyList, shown: usize, index: usize, targets: []const Hover.Rect) ?vaxis.Style {
         for (self.blocks, 0..) |block, at| {
             if (index < block.first or index >= block.end) continue;
-            return switch (lit.row(.{ .live = .{ .cursor = if (at == self.at.selected) .enter else .none, .hovered = self.hover.contains(targets[at]) } })) {
+            return switch (lit.row(.{ .live = .{ .cursor = if (at == shown) .enter else .none, .hovered = self.hover.contains(targets[at]) } })) {
                 .plain, .kept => null,
                 else => |which| self.style.of(which),
             };
@@ -1098,16 +1113,17 @@ pub const KeyList = struct {
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
         @memset(surface.buffer, .{ .style = self.style.ground });
         self.viewport_height = size.height;
-        self.at = key_list_step.settle(self.shape(), self.at);
+        const at = key_list_step.settle(self.shape(), self.position());
+        self.row_offset = at.row_offset;
         const targets = try ctx.arena.alloc(Hover.Rect, self.blocks.len);
-        for (self.blocks, targets) |block, *rect| rect.* = blockRect(block, self.at.row_offset, size.width, size.height);
+        for (self.blocks, targets) |block, *rect| rect.* = blockRect(block, at.row_offset, size.width, size.height);
         self.hover.targets = targets;
         for (self.fields, 0..) |field, index| {
             const logical_row = index / columns;
-            if (logical_row < self.at.row_offset) continue;
-            const row: u16 = @intCast(logical_row - self.at.row_offset);
+            if (logical_row < at.row_offset) continue;
+            const row: u16 = @intCast(logical_row - at.row_offset);
             if (row >= size.height) break;
-            const tint = self.tintAt(index, targets);
+            const tint = self.tintAt(at.selected, index, targets);
             if (tint != null) fillRow(surface, row, tinted(self.style.ground, tint));
             const column = index % columns;
             const start = if (column == 0) 0 else left_width + column_gap;
@@ -1146,6 +1162,12 @@ fn testBlockFields(fields: []Field, blocks: []Block, count: usize) usize {
     return rows;
 }
 
+/// Test support: a parent that keeps each pick, as a core would, and passes it straight back down.
+fn pickBack(raw: *anyopaque, entry: usize) void {
+    const list: *KeyList = @ptrCast(@alignCast(raw));
+    list.picked.selected = entry;
+}
+
 fn testContext(arena: *std.heap.ArenaAllocator, height: u16) vxfw.DrawContext {
     return .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = height }, .cell_size = .{} };
 }
@@ -1156,22 +1178,23 @@ test "SUI-208 Up and Down move the selected block through zero, one, many and si
         var blocks: [16]Block = undefined;
         const rows = testBlockFields(&fields, &blocks, count);
         var list: KeyList = .{ .fields = fields[0..rows], .blocks = blocks[0..count], .style = .{ .selection = .{ .bg = .{ .index = 2 } } } };
+        list.picked.on_pick = .{ .userdata = &list, .picked = pickBack };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = try list.widget().draw(testContext(&arena, 60));
         for (0..count + 2) |step| {
             try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
-            try std.testing.expectEqual(@min(step + 1, count -| 1), list.at.selected);
+            try std.testing.expectEqual(@min(step + 1, count -| 1), list.picked.selected);
             if (count == 0) continue;
             const surface = try list.widget().draw(testContext(&arena, 60));
-            const selected = blocks[list.at.selected];
+            const selected = blocks[list.picked.selected];
             for (selected.first..selected.end) |row| {
                 try std.testing.expectEqual(list.style.selection.bg, surface.readCell(0, @intCast(row)).style.bg);
             }
         }
         for (0..count + 2) |_| try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.up } });
-        try std.testing.expectEqual(@as(usize, 0), list.at.selected);
+        try std.testing.expectEqual(@as(usize, 0), list.picked.selected);
     }
 }
 
@@ -1181,20 +1204,21 @@ test "SUI-210 a left press selects the block under the pointer through zero, one
         var blocks: [16]Block = undefined;
         const rows = testBlockFields(&fields, &blocks, count);
         var list: KeyList = .{ .fields = fields[0..rows], .blocks = blocks[0..count] };
+        list.picked.on_pick = .{ .userdata = &list, .picked = pickBack };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = try list.widget().draw(testContext(&arena, 60));
         for (blocks[0..count], 0..) |block, index| {
-            list.at.selected = 0;
+            list.picked.selected = 0;
             try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(block.end - 1), .col = 5 } });
-            try std.testing.expectEqual(index, list.at.selected);
-            list.at.selected = 0;
+            try std.testing.expectEqual(index, list.picked.selected);
+            list.picked.selected = 0;
             try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .right, .type = .press, .mods = .{}, .row = @intCast(block.first), .col = 5 } });
-            try std.testing.expectEqual(@as(usize, 0), list.at.selected);
+            try std.testing.expectEqual(@as(usize, 0), list.picked.selected);
             if (index + 1 < count) {
                 try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(block.end), .col = 5 } });
-                try std.testing.expectEqual(@as(usize, 0), list.at.selected);
+                try std.testing.expectEqual(@as(usize, 0), list.picked.selected);
             }
         }
     }
@@ -1206,6 +1230,7 @@ test "SUI-207 Down scrolls a block taller than the viewport until its last row s
     for (&fields, labels) |*field, label| field.* = .{ .label = label, .value = "" };
     var blocks = [_]Block{.{ .first = 0, .end = 6 }};
     var list: KeyList = .{ .fields = &fields, .blocks = &blocks };
+    list.picked.on_pick = .{ .userdata = &list, .picked = pickBack };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1213,8 +1238,8 @@ test "SUI-207 Down scrolls a block taller than the viewport until its last row s
     try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
     try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
     const surface = try list.widget().draw(testContext(&arena, 4));
-    try std.testing.expectEqual(@as(usize, 2), list.at.row_offset);
-    try std.testing.expectEqual(@as(usize, 0), list.at.selected);
+    try std.testing.expectEqual(@as(usize, 2), list.row_offset);
+    try std.testing.expectEqual(@as(usize, 0), list.picked.selected);
     try std.testing.expectEqualStrings("c", surface.readCell(1, 0).char.grapheme);
     try std.testing.expectEqualStrings("f", surface.readCell(1, 3).char.grapheme);
 }
