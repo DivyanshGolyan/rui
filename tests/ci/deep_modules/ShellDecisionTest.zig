@@ -183,6 +183,7 @@ test "a comptime if, a while (true) and a handler that passes errors on or names
         .{ .shape = "const a = get(io) catch |err| if (err == error.Canceled) .cancelled else .unavailable;\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| if (err == error.OutOfMemory) return error.Failed else .unreadable;\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| if (n == 0) return err else .unreadable;\n    _ = a;", .counts = true },
+        .{ .shape = "const last = get(io);\n    const a = get(io) catch |err| if (last == error.OutOfMemory) return err else .unreadable;\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => return err,\n        else => blk: {\n            other();\n            break :blk .unreadable;\n        },\n    };\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| if (err == error.OutOfMemory) return err;\n    _ = a;", .counts = true },
     };
