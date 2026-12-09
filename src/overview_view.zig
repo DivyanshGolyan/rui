@@ -3807,8 +3807,22 @@ fn foldSelected(state: *State, folded: bool) error{OutOfMemory}!void {
         return;
     }
     if (!folded) return;
+    if (state.folded.items.len == max_rows and !forgetFold(state)) return;
     try state.folded.append(state.gpa, reference);
     try arrange(state);
+}
+
+/// Makes room for one more fold by forgetting the oldest fold of a chat the overview no longer
+/// holds. Returns false when every fold is of a chat it holds: a fold the person can see is
+/// never dropped, so the new fold is refused instead.
+fn forgetFold(state: *State) bool {
+    const folds = state.folded.items;
+    for (folds, 0..) |reference, at| if (lookup(state.by_reference.items, reference) == null) {
+        std.mem.copyForwards(Reference, folds[at .. folds.len - 1], folds[at + 1 ..]);
+        state.folded.items.len -= 1;
+        return true;
+    };
+    return false;
 }
 
 fn counts(state: *const State) Counts {
@@ -5692,6 +5706,34 @@ test "SUI-101 creator tree folding and expansion" {
     try creatorFoldCase();
     try creatorClickCase();
     try creatorHiddenOpenCase();
+}
+
+test "the person folds at most as many chats as the overview holds, forgetting the oldest fold of a chat it no longer holds" {
+    const root = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Root", .subtree_state_change_at = test_now_s - 1, .descendant_count = 1 });
+    const leaf = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = "a1b2c3".* });
+    var state = try opened(&.{ root, leaf });
+    defer state.deinit();
+    try state.folded.append(state.gpa, leaf.reference);
+    var gone: Reference = undefined;
+    for (1..max_rows) |i| {
+        _ = std.fmt.bufPrint(&gone, "g{d:0>5}", .{i}) catch unreachable;
+        try state.folded.append(state.gpa, gone);
+    }
+    state.cursor.selected = .{ .session = root.reference };
+    try foldSelected(&state, true);
+    try std.testing.expectEqual(@as(usize, max_rows), state.folded.items.len);
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[0], &leaf.reference));
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[1], "g00002"));
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[max_rows - 1], &root.reference));
+
+    // Every fold now of a held chat: a new fold is refused, none is dropped.
+    var held = try opened(&.{ root, leaf });
+    defer held.deinit();
+    for (0..max_rows) |_| try held.folded.append(held.gpa, leaf.reference);
+    held.cursor.selected = .{ .session = root.reference };
+    try foldSelected(&held, true);
+    try std.testing.expectEqual(@as(usize, max_rows), held.folded.items.len);
+    for (held.folded.items) |reference| try std.testing.expect(std.mem.eql(u8, &reference, &leaf.reference));
 }
 
 test "SUI-102 creator tree order hold and release" {
