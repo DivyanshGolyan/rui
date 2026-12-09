@@ -61,7 +61,7 @@ pub fn cause(code: []const u8, provider: ?connection.Name) Cause {
         .unreachable_provider => .{ .words = "Provider unreachable", .detail = true },
         .retries_exhausted => .{ .words = "Retries ran out", .detail = true },
         .interrupted => .{ .words = turn_ending.TurnEnding.stopped.words().? },
-        .refused => .{ .words = "Provider refused the request" },
+        .refused => .{ .words = "Provider refused the request", .detail = true },
         .other => .{ .words = "That didn't work" },
     };
 }
