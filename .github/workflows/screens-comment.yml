@@ -56,7 +56,7 @@ jobs:
           for manifest in shots.json diff.json shots-meta.json; do
             git show "FETCH_HEAD:pr-$PR/$HEAD_SHA/$GEN/$manifest" > "$RUNNER_TEMP/$manifest"
           done
-          jq -e --arg head "$HEAD_SHA" '.head == $head and (.base == null or (.base | type == "string" and test("^[0-9a-f]{40}$")))' "$RUNNER_TEMP/shots-meta.json" > /dev/null
+          jq -e --arg head "$HEAD_SHA" '.head == $head and (.base == null or (.base | type == "string" and test("^[0-9a-f]{40}$"))) and (.media == null or (.media | type == "string" and test("^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)*$")))' "$RUNNER_TEMP/shots-meta.json" > /dev/null
           base=$(jq -r '.base // ""' "$RUNNER_TEMP/shots-meta.json")
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "media=$(jq -r '.media // ""' "$RUNNER_TEMP/shots-meta.json")" >> "$GITHUB_OUTPUT"
