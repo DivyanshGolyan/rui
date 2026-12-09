@@ -1974,9 +1974,6 @@ test "App Session approval routing gives the draft editor first refusal for sing
         .{ .text = "alpha\nbravo\ncharlie", .cursor = 8, .carets = .{ 2, 14, 6, 11, 7, 9, 8 }, .deleted = "alpha\nbrvo\ncharlie", .multiline = true },
         .{ .text = "alphabet", .cursor = 3, .carets = .{ 3, 3, 0, 8, 2, 4, 3 }, .deleted = "alpabet", .multiline = false },
     };
-    // Which row takes which key is session_keys "every key Root hands the Session means one thing ..."; what the
-    // editor does with a key is DraftEditor's. These runs reach each distinct effect once: an edit and a browse on the
-    // draft row, and on the selector a scroll each way, the latest view, a choice move, no move, and the detach.
     for ([_]struct { draft: usize, row: ConsentPolicy.Row, key: Key }{
         .{ .draft = 0, .row = .draft, .key = .up },
         .{ .draft = 1, .row = .draft, .key = .up },
@@ -2511,7 +2508,6 @@ test "Root paste delivery keeps a pending recall from replacing the pasted draft
 }
 
 test "SUI-129 Ctrl-D detaches only an empty draft and otherwise deletes text at the caret" {
-    // keypress "every encoding a terminal sends for a chat key ..." reads each Ctrl-D encoding as this one key.
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
     for ([_]bool{ false, true }) |attached| for ([_]bool{ false, true }) |captioned| {
         const held = try HeldFrontend.create();
@@ -5939,8 +5935,6 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
         draft: []const u8,
         command: ?[]const u8 = null,
     };
-    // Which rows add a word and which run is slash_commands "Enter on a /setup row adds an option ..." and
-    // skill_completion "chat table lists visible commands ..."; keypress reads every Tab encoding.
     const cases = [_]Case{
         .{ .text = "/eff", .draft = "/effort " },
         .{ .text = "/r", .down = true, .draft = "", .command = "/reload-tools" },
@@ -5984,7 +5978,6 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         draft: []const u8,
         cursor: usize,
     };
-    // skill_completion "Tab or Enter on a row replaces the caret's name ..." owns each replacement.
     for ([_]Case{
         .{ .text = "Use /re", .down = true, .draft = "Use /review ", .cursor = "Use /review ".len },
         .{ .text = "please /rev now", .caret = "please /rev".len, .draft = "please /review now", .cursor = "please /review".len },
@@ -6634,9 +6627,6 @@ test "chat info owns typed keys before Host restart across every modal editor an
             return null;
         }
     };
-    // session_keys "every key Root hands the Session means one thing ..." gives these keys to the panel, and "a held
-    // Host starts on its key only from an empty draft ..." owns the draft's part; with a stopped Host and an empty
-    // draft, every key the panel failed to take would start the Host.
     const Mode = enum { rows, effort, permissions, tools, rename, model };
     const stopped = true;
     const draft = false;
@@ -6970,8 +6960,6 @@ test "an Upgrade's hold shows no permission card and sends no decision, shown or
 }
 
 test "an Upgrade hold refuses a fresh Message without clearing its draft" {
-    // session_upgrade "an Upgrade holds Host requests from its start ..." and "a block lasts until another Upgrade ..."
-    // say which phases hold; this is the shell's refusal under one of them.
     const held = try HeldFrontend.create();
     defer held.destroy();
     held.upgrade = .{ .run = .checking };
@@ -8686,7 +8674,6 @@ test "App Session question mark encodings append ordinary text to empty and none
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    // keypress "every encoding a terminal sends for a chat key ..." reads each question mark encoding as the text "?".
     const key: vaxis.Key = .{ .codepoint = '/', .text = "?", .mods = .{ .shift = true } };
     for ([_]bool{ false, true }) |has_draft| {
         _ = self.input.clear();
@@ -10141,9 +10128,6 @@ test "SessionFrontend history physical feed geometry" {
 }
 
 test "SessionFrontend End returns a browsed feed to its end only when the editor hands the key on" {
-    // DraftEditor "End moves the caret to its line's end in a draft ..." decides which End the editor keeps;
-    // keypress "every encoding a terminal sends for a chat key ..." reads every End and Ctrl-End encoding, and
-    // tui_keys binds both to the latest view.
     inline for (.{ "", "first line\nsecond line" }) |draft| {
         const fixture = try FeedFixture.create();
         defer fixture.destroy();
@@ -11533,8 +11517,6 @@ test "chat info supplies the one bottom footer after the input and both dividers
 }
 
 test "App Session Escape closes drawn command list before leaving chat" {
-    // When a list is drawn and closable is slash_menu "close persists until edit ..." and "close authority survives
-    // refresh navigation and repaint in every order"; session_keys keeps Escape for an open list.
     const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     try held.frame();
@@ -11648,8 +11630,6 @@ test "App Session palette total budget stays between input rules and reserves fe
 
 test "App Session palette clicks follow Enter for command words options and values and retain hover across frames" {
     const Case = struct { draft: []const u8, word: []const u8, after: []const u8, queued: ?[]const u8 = null, notice: ?[]const u8 = null };
-    // Which row adds a word and which runs is slash_commands' and skill_completion's (see "Tab accepts the drawn slash
-    // row exactly as Enter ..."); a click takes either path.
     for ([_]Case{
         .{ .draft = "/ef", .word = "effort ", .after = "/effort " },
         .{ .draft = "/effort ", .word = "low", .after = "", .queued = "/effort low" },
@@ -12388,9 +12368,6 @@ test "App Session copy button feedback follows only its own clipboard completion
 }
 
 test "App Session Left at the draft's start focuses the list when wide and leaves when narrow, while Esc leaves only an empty draft" {
-    // app_input "draft list domain sends Left at the draft's start to the list" and session_keys "Left at the start of a
-    // typed draft goes back to the list ..." own which Left leaves the draft; Esc on a typed draft arms the clear
-    // ("Esc twice in a row clears a typed draft ...").
     const Key = enum { left, escape };
     for ([_]struct { width: u16, draft: struct { bytes: []const u8, cursor: usize }, key: Key }{
         .{ .width = 140, .draft = .{ .bytes = "draft", .cursor = 0 }, .key = .left },
@@ -12622,9 +12599,6 @@ test "App Session composer click recovers submission from every drawn focus targ
 }
 
 test "App Session Tab and Shift-Tab beside no row they accept keep the draft and its caret" {
-    // Accepting a drawn row is "Tab accepts the drawn slash row exactly as Enter ..."; which drafts draw a row is
-    // slash_menu's and skill_completion's, Shift-Tab's refusal is app_input "drawn slash acceptance owns Tab but not
-    // reverse focus traversal", and keypress reads every Tab and Shift-Tab encoding.
     const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
     for ([_]struct { text: []const u8, key: []const u8 }{
         .{ .text = "plain text", .key = "\t" },
@@ -12647,8 +12621,6 @@ test "App Session Tab and Shift-Tab beside no row they accept keep the draft and
 }
 
 test "App Session bracketed paste keeps Tab literal with drawn command and skill rows" {
-    // session_keys "drawn slash Tab acceptance preserves modal consent paste and footer focus owners" gives a pasted
-    // Tab to the draft; DraftEditor inserts any paste at the caret.
     const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
     const held = try HeldFrontend.create();
     defer held.destroy();
