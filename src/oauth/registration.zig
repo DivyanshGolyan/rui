@@ -1,30 +1,18 @@
-//! How Rui gets a client id from an MCP server's authorization server, in the
-//! MCP 2026-07-28 priority order: a client id the person configured, Rui's
-//! Client ID Metadata Document, then Dynamic Client Registration (RFC 7591).
-//! Pure: it writes request bodies and reads answers; the Host sends them.
 const std = @import("std");
 const authorize = @import("authorize.zig");
 
-/// Rui's Client ID Metadata Document: its address is the client id. `client.json`
-/// beside this file is what that address serves.
 pub const document_client_id = "https://ruicode.com/oauth/client.json";
-/// Until `document_client_id` serves `client.json`, Rui does not offer it.
 pub const document_hosted = false;
-/// The listener's ports, in the order tried. A metadata document must name every
-/// redirect address, so they are fixed rather than any free port.
 pub const redirect_ports = [_]u16{ 33418, 33419, 33420 };
 const client_name = "Rui";
 
 pub const Method = enum { configured, metadata_document, dynamic };
 
-/// What the authorization server's metadata says it accepts.
 pub const Offered = struct {
     client_id_metadata: bool,
     registration_endpoint: bool,
 };
 
-/// The registration to use, or null when the server offers none Rui can use:
-/// the person must then register a client and configure its id.
 pub fn choose(configured: bool, offered: Offered) ?Method {
     if (configured) return .configured;
     if (offered.client_id_metadata and document_hosted) return .metadata_document;
@@ -32,7 +20,6 @@ pub fn choose(configured: bool, offered: Offered) ?Method {
     return null;
 }
 
-/// The metadata both the hosted document and a dynamic registration state.
 fn writeMetadata(writer: *std.Io.Writer, client_id: ?[]const u8) std.Io.Writer.Error!void {
     try writer.writeAll("{\n");
     if (client_id) |id| try writer.print("  \"client_id\": \"{s}\",\n", .{id});
@@ -47,12 +34,10 @@ fn writeMetadata(writer: *std.Io.Writer, client_id: ?[]const u8) std.Io.Writer.E
     try writer.writeAll("  \"grant_types\": [\"authorization_code\", \"refresh_token\"],\n");
     try writer.writeAll("  \"response_types\": [\"code\"],\n");
     try writer.writeAll("  \"token_endpoint_auth_method\": \"none\",\n");
-    // OpenID servers otherwise assume "web" and refuse loopback redirects.
     try writer.writeAll("  \"application_type\": \"native\"\n");
     try writer.writeAll("}\n");
 }
 
-/// The body of a dynamic registration request (RFC 7591 §3.1).
 pub fn writeRequest(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     return writeMetadata(writer, null);
 }
@@ -65,7 +50,6 @@ pub const Registered = struct {
 
 pub const AnswerError = error{ Refused, InvalidAnswer, OutOfMemory };
 
-/// Reads a registration answer: 201 with a client id (RFC 7591 §3.2.1). Values borrow `arena`.
 pub fn readAnswer(arena: std.mem.Allocator, status: u16, json: []const u8) AnswerError!Registered {
     if (status != 201 and status != 200) return error.Refused;
     const Wire = struct { client_id: []const u8, client_secret: ?[]const u8 = null };

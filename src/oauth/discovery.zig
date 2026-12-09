@@ -1,13 +1,8 @@
-//! Finds where to sign in to an OAuth-protected resource: its Protected Resource
-//! Metadata (RFC 9728), then its authorization server's metadata (RFC 8414 or
-//! OpenID Connect Discovery), in the order the MCP 2026-07-28 authorization spec sets.
-//! Pure: callers fetch each address in turn and hand the bodies back.
 const std = @import("std");
 const url_value = @import("url");
 
 pub const max_candidates = 3;
 
-/// Addresses to fetch, best first; the first that answers 200 with valid metadata wins.
 pub const Candidates = struct {
     bytes: [max_candidates][url_value.max_url_bytes]u8 = undefined,
     lens: [max_candidates]usize = @splat(0),
@@ -49,7 +44,6 @@ pub fn serverMetadataUrls(issuer: []const u8) error{InvalidUrl}!Candidates {
     return found;
 }
 
-/// A path without its trailing slash; empty at the root.
 fn pathOf(parsed: url_value.Url) []const u8 {
     return std.mem.trimEnd(u8, parsed.path, "/");
 }
@@ -59,19 +53,13 @@ fn parse(text: []const u8) error{InvalidUrl}!url_value.Url {
 }
 
 pub const Resource = struct {
-    /// The resource identifier to send as `resource` (RFC 8707).
     resource: []const u8,
-    /// The first listed authorization server; Rui signs in with one.
     issuer: []const u8,
     scopes_supported: ?[]const []const u8,
 };
 
 pub const MetadataError = error{ InvalidMetadata, ResourceMismatch, Unreachable, OutOfMemory };
 
-/// Reads Protected Resource Metadata for `configured`, the server URL in settings.
-/// Its `resource` must name that server (RFC 9728 §3.3); scheme and host case
-/// and a trailing slash are not differences. Every address in it must be one
-/// Rui may fetch from that server (see `reachable`). Values borrow `arena`.
 pub fn readResource(arena: std.mem.Allocator, configured: []const u8, json: []const u8) MetadataError!Resource {
     const Wire = struct {
         resource: []const u8,
@@ -112,19 +100,12 @@ pub const Server = struct {
     token_endpoint: []const u8,
     registration_endpoint: ?[]const u8,
     revocation_endpoint: ?[]const u8,
-    /// Accepts an HTTPS URL as client_id (Client ID Metadata Documents).
     client_id_metadata: bool,
-    /// Promises `iss` on every authorization response (RFC 9207 §2.3).
     iss_in_response: bool,
-    /// How a client with a secret authenticates; absent means `client_secret_basic` (RFC 8414 §2).
     auth_methods: []const []const u8,
-    /// Whether `offline_access` may be asked for, so a refresh token may come.
     offline_access: bool,
 };
 
-/// Reads authorization server metadata fetched for `issuer`. Its `issuer` must be
-/// identical (RFC 8414 §3.3), it must offer S256 PKCE (MCP refuses a server
-/// that lists none), and its endpoints must be reachable from `configured`.
 pub fn readServer(arena: std.mem.Allocator, configured: []const u8, issuer: []const u8, json: []const u8) MetadataError!Server {
     const Wire = struct {
         issuer: []const u8,
@@ -166,16 +147,11 @@ fn listed(values: []const []const u8, wanted: []const u8) bool {
     return false;
 }
 
-/// Whether Rui may fetch `address`, named by metadata that `configured`'s server
-/// served. A server could name any address, so: HTTPS to a name or a public
-/// address; plain HTTP or a loopback address only when the server itself is on
-/// this machine; never a private, link-local or unspecified address literal.
 pub fn reachable(configured: []const u8, address: []const u8) error{Unreachable}!void {
     const server = parse(configured) catch return error.Unreachable;
     const target = parse(address) catch return error.Unreachable;
     const local_server = url_value.isLoopbackHost(server.host);
     if (target.scheme == .http and !local_server) return error.Unreachable;
-    // "localhost." and "10.0.0.1." resolve as their undotted forms.
     const host = std.mem.trimEnd(u8, target.host, ".");
     if (url_value.isLoopbackHost(host)) {
         if (!local_server) return error.Unreachable;
@@ -184,15 +160,11 @@ pub fn reachable(configured: []const u8, address: []const u8) error{Unreachable}
     if (!plainName(host) and !publicLiteral(host)) return error.Unreachable;
 }
 
-/// A DNS name: its last label starts with a letter, as no top-level domain starts
-/// with a digit. Anything else the resolver would read as a number, including
-/// forms like "127.1" or "0x7f000001", so it must be an address in canonical form.
 fn plainName(host: []const u8) bool {
     const last = host[(std.mem.lastIndexOfScalar(u8, host, '.') orelse return false) + 1 ..];
     return last.len != 0 and std.ascii.isAlphabetic(last[0]) and std.mem.indexOfScalar(u8, host, ':') == null;
 }
 
-/// A canonical IPv4 or IPv6 literal outside every private, local or special range.
 fn publicLiteral(host: []const u8) bool {
     if (std.Io.net.Ip4Address.parse(host, 0)) |_| {} else |_| if (std.Io.net.Ip6Address.parse(host, 0)) |_| {} else |_| return false;
     return !privateLiteral(host);
@@ -214,8 +186,6 @@ fn privateLiteral(host: []const u8) bool {
     return false;
 }
 
-/// The scope to ask for at first sign-in: the challenge's, else every scope the
-/// resource lists, else none (MCP Scope Selection Strategy). Written into `writer`.
 pub fn firstScope(writer: *std.Io.Writer, challenged: ?[]const u8, supported: ?[]const []const u8) std.Io.Writer.Error!void {
     if (challenged) |scope| return writer.writeAll(scope);
     for (supported orelse return, 0..) |scope, index| {

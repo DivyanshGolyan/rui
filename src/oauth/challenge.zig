@@ -1,6 +1,3 @@
-//! Reads the Bearer challenge an OAuth-protected resource sends in
-//! `WWW-Authenticate` (RFC 6750 §3): where its metadata lives (RFC 9728 §5.1),
-//! the scope it asks for, and why it refused.
 const std = @import("std");
 
 pub const Refusal = enum { invalid_request, invalid_token, insufficient_scope, other };
@@ -19,9 +16,6 @@ const Found = struct {
 
 pub const Error = error{ Malformed, NoSpace };
 
-/// The first Bearer challenge in `value`, a field value or every field line of
-/// it joined by ", " (RFC 9110 §5.3), or null when none is Bearer.
-/// Quoted values are unescaped into `buffer`, which the result borrows.
 pub fn bearer(value: []const u8, buffer: []u8) Error!?Challenge {
     var reader: Reader = .{ .text = value, .out = buffer };
     reader.skipSeparators();
@@ -31,7 +25,6 @@ pub fn bearer(value: []const u8, buffer: []u8) Error!?Challenge {
         const is_bearer = std.ascii.eqlIgnoreCase(scheme, "Bearer");
         if (reader.peek() == ' ') {
             reader.skipSpace();
-            // A credential in token68 form, not params; Bearer challenges never send one.
             if (!reader.atParam()) reader.skipToken68();
         }
         var found: Found = .{};
@@ -101,8 +94,6 @@ const Reader = struct {
         while (self.peek() == '=') self.at += 1;
     }
 
-    /// Whether an auth-param (`name = value`) starts here, rather than the next
-    /// challenge's scheme or a token68 ending in '=' padding.
     fn atParam(self: *Reader) bool {
         const start = self.at;
         defer self.at = start;
@@ -115,7 +106,6 @@ const Reader = struct {
         return next != ',' and next != '=';
     }
 
-    /// The current challenge's next auth-param, or null where it ends.
     fn param(self: *Reader) Error!?Param {
         const start = self.at;
         self.skipSeparators();
