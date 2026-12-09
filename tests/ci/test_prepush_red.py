@@ -358,7 +358,6 @@ AssertionError
                 patch.object(prepush, "pushed_key", return_value=("tree", str(self.directory / "cache"))), \
                 patch.object(prepush.subprocess, "run", side_effect=execute), \
                 patch.object(prepush, "checks", return_value=[("probe", ["true"])]), redirect_stdout(io.StringIO()):
-            # A new red reruns the probe (its receipt no longer covers the push); the Zig red itself is PR CI's.
             for conclusion, calls in (("success", 1), ("failure", 2), ("failure", 2)):
                 self.configure(run=dict(RUN, conclusion=conclusion), log="error: 'store.test.foo' failed\n")
                 with patch.dict(os.environ, environ), patch("sys.argv", ["prepush.py", "--quick"]), \

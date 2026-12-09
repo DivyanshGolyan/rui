@@ -23,7 +23,6 @@ EDITS = DIRECTORY / "codex_edits.txt"
 CODEX_RELEASE = "rust-v0.172.0"
 CODEX_COMMIT = "3d86e43b075adeba2193ec5c22ac92f55afd82e6"
 
-# Each template and the Codex model slugs that carry it; every slug must carry identical bytes.
 TEMPLATES = {
     "luna": ("gpt-6-luna",),
     "terra-astra": ("gpt-6.1-terra", "gpt-6-astra"),
@@ -31,7 +30,6 @@ TEMPLATES = {
     "sol-astra-62": ("gpt-6.2-sol", "gpt-6.2-astra"),
 }
 
-# SHA-256 of each template's UTF-8 bytes in Codex's models.json at CODEX_COMMIT.
 PINNED_SHA256 = {
     "luna": "e52174f354e3970ad8de5935fff8d04ddf2890a35659283d163befb56490198c",
     "terra-astra": "4ddce5803b638f01342f657002289d1307634c677df840eeefdd4bc5b451276d",
@@ -45,7 +43,6 @@ class EditError(ValueError):
 
 
 def parse_edits(text):
-    """The edits as (templates, old, new): old and new are whole lines, each ending in a newline."""
     preamble, *blocks = text.split("\n@ ")
     if any(line and not line.startswith("#") for line in preamble.split("\n")):
         raise EditError("codex_edits.txt: text before the first edit")
@@ -72,7 +69,6 @@ def parse_edits(text):
 
 
 def apply(name, upstream, edits):
-    """Codex's template `name` with each listed edit applied; an edit's old lines must occur exactly once."""
     lines = upstream.splitlines(keepends=True)
     for templates, old, new in edits:
         if name not in templates:
@@ -103,7 +99,6 @@ def built(name):
 
 
 def upstream_templates(commit):
-    """Each template's bytes in Codex's models.json at `commit`."""
     url = f"https://raw.githubusercontent.com/openai/codex/{commit}/codex-rs/models-manager/models.json"
     with urllib.request.urlopen(url, timeout=60) as response:
         models = json.load(response)["models"]

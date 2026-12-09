@@ -1,24 +1,17 @@
-//! Sizes shared by the composer thumbnails and the history tiles, so the draft and a sent message draw their images alike.
 const std = @import("std");
 const vxfw = @import("vaxis").vxfw;
 const input_media = @import("input_media.zig");
 
-/// An image a feed row or the draft holds: its digest names the bytes in the draft image store, and its media sizes the tile.
 pub const Held = struct {
     digest: [32]u8,
     media: input_media.Metadata,
 };
 
-/// Rows a tile takes: its thumbnail, so the composer and history agree on how tall a tile is.
 pub const thumbnail_rows: u16 = 3;
-/// The most columns a tile's thumbnail may take.
 pub const tile_cols: u16 = 16;
-/// Columns after a tile's image before the next tile starts.
 pub const tile_gap: u16 = 3;
-/// Rows a history band takes: a tile row, and the blank row under it before the text.
 pub const band_rows = thumbnail_rows + 1;
 
-/// The cells an image of `width` by `height` pixels takes inside `slot` cells, keeping its shape, given the terminal's `cell` size in pixels.
 pub fn fitted(width: u32, height: u32, cell: vxfw.Size, slot: vxfw.Size) vxfw.Size {
     std.debug.assert(cell.width != 0 and cell.height != 0 and slot.width != 0 and slot.height != 0);
     const cell_width: f64 = @floatFromInt(cell.width);
@@ -34,13 +27,10 @@ pub fn fitted(width: u32, height: u32, cell: vxfw.Size, slot: vxfw.Size) vxfw.Si
     };
 }
 
-/// The cells a tile takes: an image of `width` by `height` pixels fitted inside tile_cols by thumbnail_rows.
 pub fn tileSize(width: u32, height: u32, cell: vxfw.Size) vxfw.Size {
     return fitted(width, height, cell, .{ .width = tile_cols, .height = thumbnail_rows });
 }
 
-/// How many whole tiles fit in `room` cells, leaving room for "+N" when some of the `total` held images do not fit; at least one.
-/// `widths` are the first tiles in paste order, so it is no longer than `total`.
 pub fn tilesShown(widths: []const u16, total: usize, room: usize) usize {
     var shown = widths.len;
     while (shown > 1) : (shown -= 1) {

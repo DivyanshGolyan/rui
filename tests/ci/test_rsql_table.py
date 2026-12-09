@@ -7,7 +7,6 @@ from rsql_table import render, slot, table_error, unsound_keys
 
 class RsqlTableTest(unittest.TestCase):
     def test_every_comptime_slot_kind_keeps_its_kind_in_the_table(self):
-        # rsql.zig writes these letters in templateRecord; a slot written as another kind binds the wrong value.
         self.assertEqual(slot("n"), ".now")
         self.assertEqual(slot("a3"), ".{ .argument = 3 }")
         self.assertEqual(slot("s2"), ".{ .served = 2 }")
