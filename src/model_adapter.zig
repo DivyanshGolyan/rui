@@ -1281,7 +1281,7 @@ pub const Preparation = struct {
 
     fn memoKey(self: *Preparation) !history_memo.Key {
         const binding = store.historicalRequestBinding(&self.settings);
-        var key: history_memo.Key = .{ .session = self.settings.session, .wire = binding.wire, .model = .{}, .anchor = (try self.page.coverage()).anchor };
+        var key: history_memo.Key = .{ .session = self.settings.session, .wire = binding.wire, .codec = self.settings.codec, .model = .{}, .anchor = (try self.page.coverage()).anchor };
         try key.model.set(binding.model);
         return key;
     }

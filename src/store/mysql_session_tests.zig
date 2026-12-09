@@ -20,7 +20,7 @@ pub fn open(connection: *Connection) !?void {
         return err;
     };
     errdefer connection.close();
-    for (schema.mysql_session) |text| _ = try expectOks(connection, text);
+    _ = try expectOks(connection, schema.mysql_session);
     _ = try expectOks(connection, "DROP DATABASE IF EXISTS " ++ database ++ ";CREATE DATABASE " ++ database ++ ";USE " ++ database ++
         ";CREATE TABLE value_check (id BIGINT PRIMARY KEY, text_value LONGTEXT NULL, bytes_value LONGBLOB NULL," ++
         " count_value BIGINT NULL, flag_value TINYINT NULL, tag_value VARCHAR(16) NULL, digest_value VARBINARY(32) NULL," ++
