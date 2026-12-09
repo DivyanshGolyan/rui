@@ -3737,6 +3737,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         switch (failure) {
             .superseded => run.shared.probes.traceOperation("model_settlement_superseded", owner.binding),
             .contradictory => rejectContradictoryOutput(run, rejected, &answered, err, http_status),
+            .ask_again => saveImmediateFailure(run, owner.binding, answered.rejection("summary_called_tool", "the summary called a tool", .empty), .{ .retryable = .{ .waits_ms = run.settings.limits.retry_waits_ms } }),
             .fence => run.shared.lifecycle.fenceDispatch("model output import", err),
         }
         return .{ .model = if (failure.provesModel()) .served else .none, .next = .cleanup };

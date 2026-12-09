@@ -204,6 +204,8 @@ pub const SettlementFailure = enum {
     superseded,
     /// The Store refused the decoded envelope as contradictory.
     contradictory,
+    /// A Host summary called a tool, which its request asked it not to; the Operation asks again.
+    ask_again,
     /// Anything else leaves the Store's state unknown.
     fence,
 
@@ -211,6 +213,7 @@ pub const SettlementFailure = enum {
         return switch (err) {
             error.SupersededByControl => .superseded,
             error.InvalidProviderEnvelope => .contradictory,
+            error.SummaryCalledTool => .ask_again,
             else => .fence,
         };
     }
@@ -224,8 +227,10 @@ pub const SettlementFailure = enum {
 test "a settlement failure names what the shell does and whether the output proved the model" {
     try std.testing.expectEqual(SettlementFailure.superseded, SettlementFailure.of(error.SupersededByControl));
     try std.testing.expectEqual(SettlementFailure.contradictory, SettlementFailure.of(error.InvalidProviderEnvelope));
+    try std.testing.expectEqual(SettlementFailure.ask_again, SettlementFailure.of(error.SummaryCalledTool));
     try std.testing.expectEqual(SettlementFailure.fence, SettlementFailure.of(error.OutOfMemory));
     try std.testing.expect(SettlementFailure.superseded.provesModel());
+    try std.testing.expect(SettlementFailure.ask_again.provesModel());
     try std.testing.expect(SettlementFailure.fence.provesModel());
     try std.testing.expect(!SettlementFailure.contradictory.provesModel());
 }

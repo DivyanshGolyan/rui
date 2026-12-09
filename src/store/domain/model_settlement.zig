@@ -1287,7 +1287,11 @@ fn validateCandidate(io: std.Io, output: *const ValidatedOutput, candidate: turn
         },
         else => {},
     };
-    if (!turn_policy.accepts(candidate, shape)) return error.InvalidProviderEnvelope;
+    switch (turn_policy.judge(candidate, shape)) {
+        .accepted => {},
+        .contradictory => return error.InvalidProviderEnvelope,
+        .ask_again => return error.SummaryCalledTool,
+    }
 }
 
 /// An imported assistant item that an Operation settles: its Session, its step in the import,

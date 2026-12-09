@@ -1029,8 +1029,16 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
             try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
             const host = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(host));
+            // A summary that calls a tool is asked for again; one that compacts is contradictory.
+            try std.testing.expectError(error.SummaryCalledTool, settleCompactionForTesting(&storage, &tmp, host, &.{ .message, .function_call }));
+            try std.testing.expectError(error.SummaryCalledTool, settleCompactionForTesting(&storage, &tmp, host, &.{.web_search_call}));
+            try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, host, &.{ .compaction, .function_call }));
+            try storage.settleModelAttemptFailure(host, .{ .uncorrelated = "summary_called_tool" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
+            const asked_again = (try admitRetryForTesting(&storage)).?.permit.binding;
+            try std.testing.expectEqual(host.operation_id, asked_again.operation_id);
             const summary = "the ledger summary";
-            try store_testing.settleItemsForTesting(&storage, &tmp, host, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
+            try store_testing.settleItemsForTesting(&storage, &tmp, asked_again, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
             // Clearing the instructions hands the next compaction back to the provider.
             var clear: wire_request.ConfigureCommand = .{};
             try clear.key.set("summary-row-clear");
