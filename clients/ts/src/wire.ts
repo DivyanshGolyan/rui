@@ -822,6 +822,8 @@ export interface components {
                 tool_result: {
                     content: components["schemas"]["AvailableContent"];
                     presentation: components["schemas"]["ToolPresentation"];
+                    call: components["schemas"]["Decimal"];
+                    input: components["schemas"]["AvailableContent"];
                 };
             };
         } | {
