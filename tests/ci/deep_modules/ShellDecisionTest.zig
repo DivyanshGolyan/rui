@@ -186,6 +186,13 @@ test "a comptime if, a while (true) and a handler that passes errors on or names
         .{ .shape = "const last = get(io);\n    const a = get(io) catch |err| if (last == error.OutOfMemory) return err else .unreadable;\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => return err,\n        else => blk: {\n            other();\n            break :blk .unreadable;\n        },\n    };\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| if (err == error.OutOfMemory) return err;\n    _ = a;", .counts = true },
+        // Only the free part is free: a decision inside the loop, or in the success branch, still counts.
+        .{ .shape = "while (true) { if (n == 0) break; }", .counts = true },
+        .{ .shape = "const a = if (get(io)) |v| (if (n == 0) v else 0) else |err| .unreadable;\n    _ = a;", .counts = true },
+        // A switch over something else, or prongs that are no plain errors.
+        .{ .shape = "const a = get(io) catch |err| switch (n) {\n        0 => return err,\n        else => .unreadable,\n    };\n    _ = a;", .counts = true },
+        .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => |e| return e,\n        else => .unreadable,\n    };\n    _ = a;", .counts = true },
+        .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => return err,\n        else => if (n == 0) .unreadable else .unreadable,\n    };\n    _ = a;", .counts = true },
     };
     for (cases) |case| {
         errdefer std.debug.print("shape: {s}\n", .{case.shape});
@@ -193,6 +200,15 @@ test "a comptime if, a while (true) and a handler that passes errors on or names
         const want: []const []const u8 = if (case.counts) &.{"shell.shaped"} else &.{};
         try expectKeys(arena.allocator(), want, source);
     }
+}
+
+test "every free handler is free however many come before it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var body: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (0..100) |_| try body.writer.writeAll("    _ = get(io) catch |err| if (err == error.OutOfMemory) return err else .unreadable;\n");
+    const source = try std.fmt.allocPrint(arena.allocator(), "const std = @import(\"std\");\npub fn go() void {{}}\nfn get(io: std.Io) !u8 {{\n    _ = io;\n    return 1;\n}}\npub fn many(io: std.Io, n: u8) !u8 {{\n{s}\n{s}    return 0;\n}}\n", .{ ten, body.written() });
+    try expectKeys(arena.allocator(), &.{}, source);
 }
 
 test "a function only test code runs is not flagged" {

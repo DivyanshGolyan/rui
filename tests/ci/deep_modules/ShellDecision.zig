@@ -11,13 +11,13 @@
 //! does a `catch` whose handler is only an enum literal, such as `read() catch .unreadable`: it
 //! names the failure as a fact for a core to judge, which is the shell's job, since an error cannot
 //! reach a core as a value any other way. A handler of `null`, `false`, `0` or a string still
-//! counts: it stands in a value the success path can give, so the shell picks the fallback. The
-//! same goes for a handler whose every outcome passes the captured error on or names one and the
-//! same enum literal (`if (err == error.OutOfMemory) return err else .unreadable`), and for the
-//! `else |err|` arm of an `if` written that way: picking between two facts is a core's job, so a
-//! handler with two literals still counts. An `if (comptime ...)` and a `while (true)` decide
-//! nothing either: the build decides the first, and the second only repeats, leaving its exits to
-//! the `if`s and `switch`es that take them.
+//! counts: it stands in a value the success path can give, so the shell picks the fallback.
+//! A handler, a `catch` or the `else |err|` arm of an `if`, also decides nothing when every outcome
+//! passes the captured error on or names one and the same enum literal (`if (err ==
+//! error.OutOfMemory) return err else .unreadable`); one that picks between two facts still counts,
+//! since that choice is a core's. An `if (comptime ...)` and a `while (true)` decide nothing either:
+//! the build decides the first, and the second only repeats, leaving its exits to the `if`s and
+//! `switch`es that take them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -57,7 +57,7 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     const helpers = try foldedHelpers(arena, sources, items, refs, reasons, test_functions);
     const own = try arena.alloc(usize, items.list.len);
     for (items.list, own, 0..) |item, *slot, index| {
-        slot.* = if (reasons[index] == null) 0 else decisions(&sources.files[@backingInt(item.file)].ast, bodies.nodes[index]);
+        slot.* = if (reasons[index] == null) 0 else try decisions(arena, &sources.files[@backingInt(item.file)].ast, bodies.nodes[index]);
     }
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
     for (items.list, reasons, 0..) |item, reason, index| {
@@ -261,17 +261,13 @@ fn startsWithAny(list: []const []const u8, text: []const u8) bool {
 }
 
 /// The decisions among a function's body nodes.
-pub fn decisions(ast: *const Ast, nodes: []const Ast.Node.Index) usize {
+pub fn decisions(arena: Allocator, ast: *const Ast, nodes: []const Ast.Node.Index) Allocator.Error!usize {
     // Subtrees that decide nothing: a comptime condition and a handler that only passes on or names a fact.
-    var free: [64]Ast.Node.Index = undefined;
-    var free_count: usize = 0;
-    for (nodes) |node| if (freeRegion(ast, node)) |region| if (free_count < free.len) {
-        free[free_count] = region;
-        free_count += 1;
-    };
+    var free: std.ArrayList(Ast.Node.Index) = .empty;
+    for (nodes) |node| if (freeRegion(ast, node)) |region| try free.append(arena, region);
     var count: usize = 0;
     for (nodes) |node| {
-        if (insideAny(ast, node, free[0..free_count])) continue;
+        if (insideAny(ast, node, free.items)) continue;
         count += switch (ast.nodeTag(node)) {
             .if_simple, .@"if" => @intFromBool(freeRegion(ast, node) == null),
             .while_simple, .while_cont, .@"while" => @intFromBool(!forever(ast, node)),
