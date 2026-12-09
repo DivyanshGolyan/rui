@@ -1095,7 +1095,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         };
     };
     const selected: ?Reveal.Spot = if (self.props.keys) self.reveal.spot() else null;
-    // The line the keys light: a tool part's heading line when they are on a part.
+    // The line the keys light: a tool part's `┄` mark line when they are on a part.
     const part_line: ?usize = if (selected) |at| if (at.part) |side| self.window.partLine(at.key, side) else null else null;
     for (lines.items) |line| {
         const rect = targets.items[line.target];

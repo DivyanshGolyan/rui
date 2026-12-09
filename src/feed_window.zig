@@ -976,7 +976,8 @@ pub const Window = struct {
         }
     }
 
-    /// Where the line that heads part `side` of row `key` starts in the document, if that part is long enough to open.
+    /// Where the line of the mark that opens or closes part `side` of row `key` starts in the document (`┄ N more lines`
+    /// or `┄ show less`), if that part is long enough to open.
     pub fn partLine(self: *const Window, key: Key, side: tool_fold.Side) ?usize {
         const entry = self.entries[self.indexOf(key) orelse return null];
         var first: ?usize = null;

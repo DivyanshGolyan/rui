@@ -3984,7 +3984,7 @@
     },
     {
       "name": "feed-keys-part",
-      "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose line is lit; Enter opens the output in place.",
+      "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose ┄ line is lit; Enter opens the output in place.",
       "open": "Feed keys part",
       "cast": [
         {
@@ -4045,7 +4045,6 @@
         }
       ],
       "expect": [
-        "✓ Print thirty-two lines",
         "  output line 32",
         "  ┄ show less"
       ],
