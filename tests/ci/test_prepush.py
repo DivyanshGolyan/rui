@@ -256,6 +256,18 @@ class PrepushTest(unittest.TestCase):
         policy = (Path(__file__).resolve().parents[2] / ".github/actions/policy/checks.sh").read_text()
         self.assertIn(" python3 -B tests/ci/deep_modules_allowance.py\n", policy)
 
+    def test_comment_lint_runs_for_its_inputs(self):
+        for path in ("tests/ci/comments.allow", "tests/ci/comment_lex.py", "src/store.zig"):
+            with self.subTest(path=path):
+                self.file(path)
+                commands = dict(prepush.checks([path], AVAILABLE, "BASE", "quick"))
+                self.assertEqual(commands["comments"][:5],
+                                 [sys.executable, "-B", "tests/ci/comments.py", "--base", "BASE"])
+                self.assertIn(path, commands["comments"])
+        self.assertNotIn("comments", self.commands(["docs/example.md"]))
+        policy = (Path(__file__).resolve().parents[2] / ".github/actions/policy/checks.sh").read_text()
+        self.assertIn(" python3 -B tests/ci/comments.py\n", policy)
+
     def test_sleep_policy_selects_the_moved_owner(self):
         for path in ("src/store/creator_tests.zig", "tests/integration/host_process.py"):
             with self.subTest(path=path):
