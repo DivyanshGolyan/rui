@@ -4088,7 +4088,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
             error.WindowFull => {},
         }
         const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
-        if (trim.drop_front == 0 and trim.drop_back == 0) {
+        if (trim.dropsNothing()) {
             self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
             break;
         }
@@ -4103,7 +4103,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
         if (inserted) |_| return true else |_| {}
         var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (backward) trim.drop_front = 0 else trim.drop_back = 0;
-        if (trim.drop_front == 0 and trim.drop_back == 0) {
+        if (trim.dropsNothing()) {
             if (backward or window.count == 0 or !self.screen.anchor.following()) return false;
             trim.drop_front = 1;
         }
