@@ -1086,7 +1086,7 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .observation = .{ .turn_state = run.turn_states.sink() },
             .scratch_path = run.shared.lease.paths.scratch.slice(),
             .budget = budget,
-            .credentials = run.credentials,
+            .credentials = &run.credentials,
             .listing_urls = listing_urls,
             .wake = run.shared.lifecycle.childExitWake(),
         }) catch |err| {
