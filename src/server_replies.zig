@@ -478,9 +478,9 @@ pub const Replies = struct {
 
     noinline fn replyHistoryImportItem(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_item"), retained: *?named_scratch.Owner, request_number: u64) !void {
         var doors = Replies.importer(self, retained, request_number);
-        const answer = doors.landItem(command) catch |err| {
-            if (InputCapture.inputRefusal(err)) |refused| return refused;
-            return Replies.refuseRead(self, fd, "history import item", err);
+        const answer = doors.landItem(command) catch |err| switch (InputCapture.fault(err)) {
+            .caller => |refused| return refused,
+            .host => return Replies.refuseRead(self, fd, "history import item", err),
         };
         switch (answer) {
             .refused => |code| return refuse(fd, 409, .invocation_error, code),
