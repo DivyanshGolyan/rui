@@ -72,6 +72,34 @@ pub const Do = union(enum) {
     unknown,
 };
 
+/// A typed line that changes the chat's configuration; `remember` keeps the effort it sets for the connection.
+pub const Configure = struct { remember: bool };
+
+pub fn configures(text: []const u8) ?Configure {
+    return switch (conversation.parse(text)) {
+        .command => |command| switch (command.name) {
+            .effort => .{ .remember = true },
+            .rename, .@"reload-skills" => .{ .remember = false },
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// How the chat runs a typed line, before `route` says what it does.
+pub const Line = union(enum) {
+    /// A configuring line waits while a save awaits Current, so it never overwrites that save (SUI-136).
+    busy: Say,
+    /// `clears`: the draft gives the line up once it runs, except under an Upgrade hold, where the line stays to send again.
+    run: struct { configure: ?Configure, clears: bool },
+};
+
+pub fn lineRun(text: []const u8, saving: bool, upgrade: session_upgrade.Phase) Line {
+    const configure = configures(text);
+    if (configure != null and saving) return .{ .busy = .attention("Busy; try again shortly.") };
+    return .{ .run = .{ .configure = configure, .clears = upgrade == .active } };
+}
+
 pub fn route(text: []const u8, facts: Facts) Do {
     const command = parse(text);
     switch (command) {
@@ -248,4 +276,23 @@ test "recovering acts on the held send, a settled message or a drawn retry, and 
         try std.testing.expectEqual(want, recovery(facts));
         try std.testing.expectEqual(!facts.card_waits and facts.held_send, recoverOffered(facts.card_waits, facts.held_send));
     }
+}
+
+test "a configuring line waits for a save that awaits Current, and an Upgrade hold keeps any line in the draft" {
+    const Case = struct { text: []const u8, configure: ?Configure };
+    for ([_]Case{
+        .{ .text = "/effort high", .configure = .{ .remember = true } },
+        .{ .text = "/rename lane four", .configure = .{ .remember = false } },
+        .{ .text = "/reload-skills", .configure = .{ .remember = false } },
+        .{ .text = "/archive", .configure = null },
+        .{ .text = "/requests", .configure = null },
+        .{ .text = "/foo", .configure = null },
+    }) |case| for ([_]bool{ false, true }) |saving| for (std.enums.values(session_upgrade.Phase)) |upgrade| {
+        errdefer std.debug.print("text={s} saving={} upgrade={s}\n", .{ case.text, saving, @tagName(upgrade) });
+        try std.testing.expectEqual(case.configure, configures(case.text));
+        const ran = lineRun(case.text, saving, upgrade);
+        if (case.configure != null and saving) {
+            try say_text.expect("! Busy; try again shortly.", ran.busy);
+        } else try std.testing.expectEqual(Line{ .run = .{ .configure = case.configure, .clears = upgrade == .active } }, ran);
+    };
 }

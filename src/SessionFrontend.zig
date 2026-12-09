@@ -718,13 +718,6 @@ fn configureJob(self: *const Self) bool {
     return self.job.request.info != null or self.job.request.info_slash;
 }
 
-fn configuresLine(text: []const u8) bool {
-    return switch (slash_commands.parse(text)) {
-        .command => |command| command.name == .effort or command.name == .rename or command.name == .@"reload-skills",
-        else => false,
-    };
-}
-
 fn settleConfigure(self: *Self) !void {
     return self.finishConfigure(self.job.result.configure);
 }
@@ -3001,11 +2994,21 @@ fn upgradeHeld(self: *const Self) bool {
 }
 
 pub fn admitsUpgrade(self: *const Self) bool {
-    return !self.inspectionQueued() and !self.inspection.running();
+    return self.busy().admits();
 }
 
 pub fn atRest(self: *const Self) bool {
-    return self.reader.thread == null and !self.submission.facts().running and self.skill_task.thread == null;
+    return self.busy().atRest();
+}
+
+fn busy(self: *const Self) session_upgrade.Busy {
+    return .{
+        .queued = self.inspectionQueued(),
+        .inspecting = self.inspection.running(),
+        .reading = self.reader.thread != null,
+        .sending = self.submission.facts().running,
+        .loading_skills = self.skill_task.thread != null,
+    };
 }
 
 fn quiesceUpgrade(self: *Self) !void {
@@ -3048,7 +3051,7 @@ fn startQueuedCommand(self: *Self) !void {
         @memcpy(job.request.command_text[0..text.len], text);
         job.request.command_text_length = text.len;
         job.request.inspection_submission = self.submission.facts().view;
-        job.request.info_slash = self.panel.saveEffect() == .configure and configuresLine(text);
+        job.request.info_slash = self.panel.saveEffect() == .configure and slash_route.configures(text) != null;
 
         self.toPanel(.command_started);
 
@@ -3464,7 +3467,7 @@ fn inspectionQueued(self: *const Self) bool {
 }
 
 fn commandActive(self: *const Self) bool {
-    return self.upgradeHeld() or self.inspectionQueued() or self.inspection.running();
+    return self.upgradeHeld() or !self.busy().admits();
 }
 
 const ConversationAction = session_keys.Action;
@@ -3549,17 +3552,14 @@ fn converse(self: *Self, input: overview_view.ConversationInput) !void {
 }
 
 fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
-    const host_intent = switch (input) {
-        .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
-        .stop, .stop_action, .archive, .unarchive, .pin => true,
-    };
-    if (host_intent and self.prospective != null) return .refused;
-    if (host_intent and self.hostHeld()) return .refused;
-    if (host_intent and self.upgradeHeld()) {
-        self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
-        return .refused;
+    switch (overview_view.admitIntent(input, .{ .prospective = self.prospective != null, .host_held = self.hostHeld(), .upgrade = self.upgradePhase() })) {
+        .forward => return self.lender.step(self.lender.context, self.shownWork(), input),
+        .refused => return .refused,
+        .said => |said| {
+            self.notice.update(.{ .post = said });
+            return .refused;
+        },
     }
-    return self.lender.step(self.lender.context, self.shownWork(), input);
 }
 
 fn shownWork(self: *const Self) protocol.session_work.Kind {
@@ -3747,30 +3747,27 @@ fn heldOriginal(self: *const Self) ?session_notice.Held {
 
 fn runLine(self: *Self) !void {
     const text = self.input.composition().bytes;
-    const configure = configuresLine(text);
-    if (configure) {
+    const line = switch (slash_route.lineRun(text, info_save.saving(self.panel.saveEffect()), self.upgradePhase())) {
+        .busy => |said| return self.notice.update(.{ .post = said }),
+        .run => |run| run,
+    };
+    if (line.configure) |configure| {
         var bytes: [1024]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
         var safe: TerminalText = .{ .mode = .line };
         const intent = if (safe.feed(&out, text)) |_| if (safe.finish(&out)) |_| out.buffered() else |_| "configuration (see the saved request)" else |_| "configuration (see the saved request)";
-        if (info_save.saving(self.panel.saveEffect())) {
-            self.notice.update(.{ .post = Say.attention("Busy; try again shortly.") });
-            return;
-        }
-        const remember = slash_commands.parse(text).command.name == .effort;
-        if (try self.reserveConfigure(intent, remember) != .admitted) {
+        if (try self.reserveConfigure(intent, configure.remember) != .admitted) {
             self.notice.update(.{ .post = Say.attention("Configure not admitted; use /requests or exit for details.") });
             return;
         }
         self.toPanel(.{ .save = .{ .started = .edit } });
     }
-    const held = self.upgradeHeld();
-    defer if (!held) self.input.clear();
+    defer if (line.clears) self.input.clear();
     self.slashCommand(text) catch |err| {
-        if (configure) try self.finishConfigure(.{});
+        if (line.configure != null) try self.finishConfigure(.{});
         return err;
     };
-    if (configure and self.pending.admitsCommand()) try self.finishConfigure(.{});
+    if (line.configure != null and self.pending.admitsCommand()) try self.finishConfigure(.{});
 }
 
 fn takeRow(self: *Self, shown: *const slash_commands_shared.Shown) !void {
@@ -3837,12 +3834,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
     const show = chat_compose.ended(switch (end) {
         .absent => .absent,
         .accepted => |accepted| .{ .accepted = .{ .kind = accepted.kind, .confirmed = accepted.confirmed, .created = accepted.created != null } },
-        .rejected => |rejected| .{ .rejected = .{
-            .kind = rejected.kind,
-            .first = rejected.first_key != null,
-            .retry_gone = std.mem.eql(u8, rejected.code.slice(), "retry_unavailable"),
-            .unserved = std.mem.eql(u8, rejected.code.slice(), @tagName(protocol.MessageRejection.model_capability_unavailable)),
-        } },
+        .rejected => |rejected| chat_compose.refusedWith(rejected.kind, rejected.first_key != null, rejected.code.slice()),
         .failed => |failed| .{ .failed = .{ .first_not_sent = failed.first_not_sent, .too_large = failed.err == error.EnvironmentTooLarge } },
     });
     if (show == .nothing) return;
@@ -6807,7 +6799,9 @@ test "a run quiesces the conversation's Client work, and its end holds Host requ
 }
 
 test "app settings Upgrade admission includes pending typed chat edits and commands" {
-    for ([_]bool{ false, true }) |typed| for ([_]bool{ false, true }) |command| for ([_]bool{ false, true }) |running| {
+    // session_upgrade "an Upgrade starts only with no typed work ..." owns the rule; this reads each fact once.
+    for ([_][3]bool{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ false, false, true } }) |facts| {
+        const typed, const command, const running = facts;
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
@@ -6822,7 +6816,7 @@ test "app settings Upgrade admission includes pending typed chat edits and comma
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         _ = self.pending.takeEdit();
         self.inspection.update(.ended);
-    };
+    }
 }
 
 test "a conversation is at rest for an Upgrade only with no work running or finished and not yet joined" {
@@ -7199,57 +7193,53 @@ test "conversation slash archive errors propagate and consume only the submitted
 }
 
 test "upgrade holds classify every lender intent before forwarding and allow local cancellation" {
-    const inputs: []const overview_view.ConversationInput = &.{ .{ .stop = true }, .{ .archive = .active }, .unarchive };
-    for (0..3) |hold| for (inputs) |input| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        var overview: ArchiveOverview = .{ .state = undefined };
-        try overview.init();
-        defer overview.deinit();
-        held.self.lender = overview.lender();
-        overview.state.upgrade = heldUpgrade(hold, .{ .blocked, .reobserving });
-        try held.self.converse(input);
-        try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
-        try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-        try say_text.expect(session_upgrade.refusal(held.self.upgradePhase()), held.self.notice.pending().?);
-        try held.self.converse(.other);
-        try std.testing.expectEqual(@as(usize, 0), overview.archives);
-        try std.testing.expectEqual(@as(usize, 0), overview.stops);
-    };
+    // Which intents each hold refuses is overview_view "holds refuse every intent that reaches the Host ..."; this runs one.
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
+    held.self.lender = overview.lender();
+    overview.state.upgrade = heldUpgrade(0, .{ .blocked, .reobserving });
+    try held.self.converse(.{ .stop = true });
+    try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
+    try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
+    try say_text.expect(session_upgrade.refusal(held.self.upgradePhase()), held.self.notice.pending().?);
+    try held.self.converse(.other);
+    try std.testing.expectEqual(@as(usize, 0), overview.archives);
+    try std.testing.expectEqual(@as(usize, 0), overview.stops);
 }
 
 test "upgrade holds refuse slash archive commands without consuming custody" {
-    // Which intents each hold refuses is "upgrade holds classify every lender intent ..."; here a typed line keeps its custody.
-    for (0..3) |hold| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        var overview: ArchiveOverview = .{ .state = undefined };
-        try overview.init();
-        defer overview.deinit();
-        held.self.lender = overview.lender();
-        held.self.line.read = .{ .revision = 1, .end = 1 };
-        held.self.live.work.state = .{ .working = .{ .since = 1 } };
-        const original = held.self.input.submitText("original request");
-        held.self.submission.core.intent = .{ .message = original };
-        held.self.submission.core.progress.state = .unconfirmed;
-        held.self.submission.core.key = @splat('H');
-        try held.keys("/archive");
-        const before = held.self.input.composition();
-        const revision = held.self.input.revision;
-        overview.state.upgrade = heldUpgrade(hold, .{ .blocked, .reobserving });
-        try held.keys("\r");
-        try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
-        try std.testing.expectEqual(@as(usize, 0), overview.archives);
-        try std.testing.expectEqual(@as(usize, 0), overview.stops);
-        try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-        try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
-        try std.testing.expectEqual(before.cursor, held.self.input.composition().cursor);
-        try std.testing.expectEqual(revision, held.self.input.revision);
-        try std.testing.expectEqualStrings("original request", try held.self.input.message(original));
-        try std.testing.expectEqualStrings(&@as([36]u8, @splat('H')), &held.self.submission.facts().view.?.key);
-        try std.testing.expect(held.self.pending.command() == null);
-        try std.testing.expect(held.self.reader.thread == null and held.self.submission.task.thread == null);
-    }
+    // Which intents each hold refuses is overview_view "holds refuse every intent ..."; here a typed line keeps its custody.
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
+    held.self.lender = overview.lender();
+    held.self.line.read = .{ .revision = 1, .end = 1 };
+    held.self.live.work.state = .{ .working = .{ .since = 1 } };
+    const original = held.self.input.submitText("original request");
+    held.self.submission.core.intent = .{ .message = original };
+    held.self.submission.core.progress.state = .unconfirmed;
+    held.self.submission.core.key = @splat('H');
+    try held.keys("/archive");
+    const before = held.self.input.composition();
+    const revision = held.self.input.revision;
+    overview.state.upgrade = heldUpgrade(0, .{ .blocked, .reobserving });
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
+    try std.testing.expectEqual(@as(usize, 0), overview.archives);
+    try std.testing.expectEqual(@as(usize, 0), overview.stops);
+    try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
+    try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
+    try std.testing.expectEqual(before.cursor, held.self.input.composition().cursor);
+    try std.testing.expectEqual(revision, held.self.input.revision);
+    try std.testing.expectEqualStrings("original request", try held.self.input.message(original));
+    try std.testing.expectEqualStrings(&@as([36]u8, @splat('H')), &held.self.submission.facts().view.?.key);
+    try std.testing.expect(held.self.pending.command() == null);
+    try std.testing.expect(held.self.reader.thread == null and held.self.submission.task.thread == null);
 }
 
 test "upgrade reobservation retains a refused archive command from the completion list" {
