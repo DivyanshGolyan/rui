@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from urllib.parse import quote
 
 import host_process
@@ -275,13 +274,11 @@ def main():
         connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
         assert connection.isdecimal(), "expected one Host connection"
         sql(f"KILL CONNECTION {connection}")
-        served = None
-        for _ in range(50):
+        def served():
             with contextlib.suppress(OSError, AssertionError):
-                served = frame_host.post(sock, "inspect-session", request)
-                break
-            time.sleep(0.1)
-        assert served is not None and served["session"]["reference"] == session, "a lost connection stopped the Host"
+                return frame_host.post(sock, "inspect-session", request)["session"]["reference"] == session
+            return False
+        host_process.wait_for(served, "the Host to serve again after its MySQL connection was killed", timeout=10)
         assert host.poll() is None, f"a lost connection ended the Host: {frame_host.output(host)!r}"
         # Another owner took the Store meanwhile, so the reconnect finds the owner row moved and fences.
         sql(f"UPDATE {database}.store SET epoch=epoch+1 WHERE slot=1")
