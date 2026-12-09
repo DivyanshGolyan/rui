@@ -9,6 +9,7 @@ const Bounded = @import("../bounded.zig").Bounded;
 const session_id = @import("../session_id.zig");
 const action_domain = @import("domain/action.zig");
 const change_ring = @import("../change_ring.zig");
+const session_head = @import("../session_head.zig");
 const wire_request = @import("../wire_request.zig");
 const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
@@ -578,13 +579,61 @@ fn fixtureText(comptime text: [:0]const u8) [:0]const u8 {
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
-    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try forgetHeads(storage);
+    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
 }
 
-fn forgetHeads(storage: *Store) !void {
-    const sql = "UPDATE session SET head=NULL WHERE head IS NOT NULL";
-    if (storage.engine == .mysql) return mysql_testing.exec(storage, sql, .{});
-    return sqliteExec(storage.sqliteDatabase(), sql, .{});
+pub fn writeHeadForTesting(storage: *Store, session: []const u8, bytes: []const u8) !void {
+    const sql = "UPDATE session SET head=?1 WHERE session_ref=?2";
+    const args = .{ Blob{ .bytes = bytes }, session };
+    if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+}
+
+pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []const u8) !?[]const u8 {
+    const table = try tableRows(storage, arena, "session");
+    const ref_at = columnIndex(table.names, "session_ref");
+    const head_at = columnIndex(table.names, "head");
+    for (table.rows) |row| if (std.mem.eql(u8, row[ref_at].?, session)) return row[head_at];
+    return error.TestUnexpectedResult;
+}
+
+fn rederiveHeads(storage: *Store) !void {
+    if (storage.queue().owned() or storage.isFenced()) return;
+    const edits = &storage.identities().hand_edits;
+    const seen = edits.seen;
+    defer edits.seen = seen;
+    edits.left(storage.engine.totalChanges());
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sessions = try tableRows(storage, arena, "session");
+    const turns = try tableRows(storage, arena, "turn");
+    const ref_at = columnIndex(sessions.names, "session_ref");
+    const head_at = columnIndex(sessions.names, "head");
+    const turn_ref_at = columnIndex(turns.names, "session_ref");
+    const outcome_at = columnIndex(turns.names, "outcome_code");
+    var ids: std.ArrayList(change_ring.Id) = .empty;
+    var stored: std.ArrayList(?[]const u8) = .empty;
+    for (sessions.rows) |row| {
+        const ref = row[ref_at].?;
+        const open_head = if (row[head_at]) |head| !std.mem.eql(u8, head, &session_head.encoding.idle_bytes) else true;
+        const open_turn = for (turns.rows) |turn| {
+            if (turn[outcome_at] == null and std.mem.eql(u8, turn[turn_ref_at].?, ref)) break true;
+        } else false;
+        if (!open_head and !open_turn) continue;
+        try ids.append(arena, ref[0..change_ring.id_bytes].*);
+        try stored.append(arena, row[head_at]);
+    }
+    var start: usize = 0;
+    while (start < ids.items.len) : (start += 8) {
+        const stop = @min(ids.items.len, start + 8);
+        var heads: [8]?session_head.Head = undefined;
+        try store_core.deriveHeadsForTesting(storage, ids.items[start..stop], heads[0 .. stop - start]);
+        for (ids.items[start..stop], heads[0 .. stop - start], stored.items[start..stop]) |*id, head, was| {
+            const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
+            if (was) |old| if (std.mem.eql(u8, old, bytes.slice())) continue;
+            try writeHeadForTesting(storage, id, bytes.slice());
+        }
+    }
 }
 
 pub fn setLoadedToolsForTesting(storage: *Store, session: []const u8, source: []const u8) !void {
@@ -648,7 +697,8 @@ pub fn zeroContent(storage: *Store, comptime ids: [:0]const u8) !void {
 pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (storage.engine == .mysql) {
         _ = fixtureText(sql);
-        return mysql_testing.execWithoutForeignKeys(storage, sql, args);
+        try mysql_testing.execWithoutForeignKeys(storage, sql, args);
+        return rederiveHeads(storage);
     }
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON") catch @panic("foreign keys stayed off");

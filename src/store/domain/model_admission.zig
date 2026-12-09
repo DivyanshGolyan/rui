@@ -187,9 +187,9 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
-fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) ?Selection {
+fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
-    const chosen = reads.chosen(kind, gate) orelse return null;
+    const chosen = try reads.chosen(kind, gate) orelse return null;
     return .{
         .session = context.session,
         .first_admission = .of(chosen.first_admission),
@@ -220,7 +220,7 @@ pub const Probe = if (@import("builtin").is_test) struct {
     }
 
     pub fn answers(probe: *const Probe, kind: ModelAdmissionKind, gate: connection_pause.Gate) Answers {
-        return .{ .plain = pickedSelection(&probe.plain, kind, gate, &probe.context, probe.context_found), .statement = probe.statement };
+        return .{ .plain = pickedSelection(&probe.plain, kind, gate, &probe.context, probe.context_found) catch @panic("the picked Session's head is damaged"), .statement = probe.statement };
     }
 } else struct {};
 
@@ -1434,7 +1434,7 @@ pub const AdmitModel = struct {
         switch (at) {
             .select => {
                 const store = t.input.entry.store;
-                if (t.input.picked != null) t.found = pickedSelection(&t.plain, t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
+                if (t.input.picked != null) t.found = try pickedSelection(&t.plain, t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
                 return t.decide(r);
             },
             .floor_facts, .floor_page => {
