@@ -184,6 +184,8 @@ jobs:
       sha: ${{ needs.batch.outputs.head }}
       version: ${{ needs.batch.outputs.reuse == 'true' && needs.batch.outputs.version || needs.qualify.outputs.version }}
       artifact-run: ${{ needs.batch.outputs.run }}
+    secrets:
+      STATEMENT_TABLE_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
   dependency_lag:
     # Keeps the deps-behind issue current (#1893); a skipped job uses no runner.
     # Runs when batch chose a weekly check even if batch then failed on a red HEAD.

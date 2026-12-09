@@ -20,6 +20,10 @@ on:
         type: string
         required: false
         default: ''
+    secrets:
+      STATEMENT_TABLE_TOKEN:
+        description: Fine-grained token with Contents and Workflows write; creates the release and its tag
+        required: true
 
 permissions:
   contents: read
@@ -62,12 +66,19 @@ jobs:
       - name: Resume and publish archives, digests and installer
         if: ${{ inputs.version != '' }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Creating the release creates its tag at the qualified SHA. When main has since merged a workflow
+          # change, GitHub counts that new tag as a workflow edit and refuses github.token (HTTP 403 "Resource
+          # not accessible by integration"), so publication uses STATEMENT_TABLE_TOKEN, which holds Workflows write.
+          GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
           ARTIFACT_RUN: ${{ inputs.artifact-run || github.run_id }}
           VERSION: ${{ inputs.version }}
           SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::STATEMENT_TABLE_TOKEN is missing; see the comment on this step's GH_TOKEN" >&2
+            exit 1
+          fi
           for delay in 10 30 ''; do
             rm -rf "$RUNNER_TEMP/artifacts"
             gh run download "$ARTIFACT_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'rui-*' --dir "$RUNNER_TEMP/artifacts" && break
