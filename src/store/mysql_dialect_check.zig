@@ -252,7 +252,7 @@ fn connection() ?*mysql_connection.Connection {
 fn bootstrap() !void {
     try setupNamed("DROP DATABASE IF EXISTS " ++ database_sql ++ ";DROP DATABASE IF EXISTS " ++ oracle_database_sql ++
         ";CREATE DATABASE " ++ database_sql ++ ";CREATE DATABASE " ++ oracle_database_sql ++ ";USE " ++ database_sql);
-    for (schema.mysql_session) |text| try setup(text);
+    try setup(schema.mysql_session);
     const objects = comptime schema.objects(.mysql);
     for (objects) |object| try ddl(object.name, object.sql);
     try ddlNamed("touch oracle", "CREATE TABLE " ++ oracle_database_sql ++ ".touched_oracle" ++ touch_oracle_definition);
