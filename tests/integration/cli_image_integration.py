@@ -256,9 +256,10 @@ def main():
     root = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-cli-image."))
     completed = False
     try:
-        for provider in ("codex", "openai", "chatgpt"):
-            for operation in ("start", "send"):
-                run_case(root, provider, operation)
+        # Lowering images for each codec is model_adapter's "canonical ordered Message lowers original
+        # PNG JPEG and Text parts on every Responses codec"; each provider route and each door runs once.
+        for provider, operation in (("codex", "start"), ("openai", "send"), ("chatgpt", "start")):
+            run_case(root, provider, operation)
         cli_rules(root)
         unsupported_model(root)
         completed = True
