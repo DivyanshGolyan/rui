@@ -5,6 +5,7 @@ const failure_class = @import("failure_class.zig");
 const transport_policy = @import("transport_policy.zig");
 const Reserved = @import("os").reserved.Reserved;
 const index_list = @import("index_list.zig");
+const failed_response_record = @import("failed_response_record.zig");
 
 const CaptureFailure = transport_policy.CaptureFailure;
 const TransferOutcome = transport_policy.TransferOutcome;
@@ -111,7 +112,7 @@ pub fn quotaDetail(decision: TransferDecision, buffer: *[transport_policy.Quota.
 }
 
 pub const FailurePlan = struct {
-    pause_connection: bool,
+    pause: ?[]const u8,
     settle: union(enum) { answered: Answered, unanswered: Unanswered },
 
     pub const Answered = struct {
@@ -125,45 +126,44 @@ pub const FailurePlan = struct {
 };
 
 pub const FailureFacts = struct {
-    routed: bool,
+    routed: ?[]const u8,
     may_refresh: bool,
     words: ?[]const u8,
 };
 
-pub const PartialEnding = enum { capture_failed, interrupted };
-
-pub fn partialEnding(partial_bytes: u64, capture_failed: bool) ?PartialEnding {
+pub fn partialEnding(partial_bytes: u64, capture_failed: bool) ?failed_response_record.Transfer {
     if (partial_bytes == 0) return null;
     return if (capture_failed) .capture_failed else .interrupted;
 }
 
 pub fn failurePlan(failure: TransferFailure, facts: FailureFacts) FailurePlan {
-    const pause = facts.routed and failure.code == .temporary_http and failure.code.temporary_http == 429;
-    if (failure.answered) return .{ .pause_connection = pause, .settle = .{ .answered = .{
+    const pause = if (failure.code == .temporary_http and failure.code.temporary_http == 429) facts.routed else null;
+    if (failure.answered) return .{ .pause = pause, .settle = .{ .answered = .{
         .refresh_first = facts.may_refresh and rejectsCredential(failure),
         .rejected = failure.quota != null,
     } } };
-    return .{ .pause_connection = pause, .settle = .{ .unanswered = .{ .words = facts.words } } };
+    return .{ .pause = pause, .settle = .{ .unanswered = .{ .words = facts.words } } };
 }
 
 test "a failed transfer's plan over its whole domain" {
     const quota: transport_policy.Quota = .{ .refusal = .quota };
     const Case = struct { failure: TransferFailure, facts: FailureFacts, want: FailurePlan };
-    const facts: FailureFacts = .{ .routed = true, .may_refresh = true, .words = null };
+    const facts: FailureFacts = .{ .routed = "work", .may_refresh = true, .words = null };
     const cases = [_]Case{
-        .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = true, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = .{ .routed = true, .may_refresh = false, .words = null }, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .http = 403 }, .answered = true }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .named = "provider_quota" }, .answered = true, .quota = quota }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = true } } } },
-        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause_connection = true, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = .{ .routed = false, .may_refresh = true, .words = null }, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .temporary_http = 503 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .http = 401 } }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .unanswered = .{ .words = null } } } },
-        .{ .failure = .{ .code = .{ .named = "provider_transport_failure" }, .kind = .temporary }, .facts = .{ .routed = true, .may_refresh = false, .words = "connection reset" }, .want = .{ .pause_connection = false, .settle = .{ .unanswered = .{ .words = "connection reset" } } } },
+        .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = facts, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = true, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = .{ .routed = "work", .may_refresh = false, .words = null }, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .http = 403 }, .answered = true }, .facts = facts, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .named = "provider_quota" }, .answered = true, .quota = quota }, .facts = facts, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = true } } } },
+        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause = "work", .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = .{ .routed = null, .may_refresh = true, .words = null }, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .temporary_http = 503 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .http = 401 } }, .facts = facts, .want = .{ .pause = null, .settle = .{ .unanswered = .{ .words = null } } } },
+        .{ .failure = .{ .code = .{ .named = "provider_transport_failure" }, .kind = .temporary }, .facts = .{ .routed = "work", .may_refresh = false, .words = "connection reset" }, .want = .{ .pause = null, .settle = .{ .unanswered = .{ .words = "connection reset" } } } },
     };
     for (cases) |case| {
         const got = failurePlan(case.failure, case.facts);
-        try std.testing.expectEqual(case.want.pause_connection, got.pause_connection);
+        try std.testing.expectEqual(case.want.pause == null, got.pause == null);
+        if (case.want.pause) |name| try std.testing.expectEqualStrings(name, got.pause orelse "");
         try std.testing.expectEqual(std.meta.activeTag(case.want.settle), std.meta.activeTag(got.settle));
         switch (case.want.settle) {
             .answered => |want| try std.testing.expectEqual(want, got.settle.answered),
@@ -175,10 +175,10 @@ test "a failed transfer's plan over its whole domain" {
 }
 
 test "a partial response is kept, named by how its transfer ended, only when bytes arrived" {
-    try std.testing.expectEqual(@as(?PartialEnding, null), partialEnding(0, false));
-    try std.testing.expectEqual(@as(?PartialEnding, null), partialEnding(0, true));
-    try std.testing.expectEqual(@as(?PartialEnding, .interrupted), partialEnding(7, false));
-    try std.testing.expectEqual(@as(?PartialEnding, .capture_failed), partialEnding(7, true));
+    try std.testing.expectEqual(@as(?failed_response_record.Transfer, null), partialEnding(0, false));
+    try std.testing.expectEqual(@as(?failed_response_record.Transfer, null), partialEnding(0, true));
+    try std.testing.expectEqual(@as(?failed_response_record.Transfer, .interrupted), partialEnding(7, false));
+    try std.testing.expectEqual(@as(?failed_response_record.Transfer, .capture_failed), partialEnding(7, true));
 }
 
 test "only a failure the quota caused carries the quota's words" {
