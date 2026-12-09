@@ -521,7 +521,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             for (a.claims[0..a.claimed]) |*claim| if (claim.sessionWrite()) |args| {
                 _ = a.queueStatement(advance, &args, runWrite(advance), .{ .none = {} });
             };
-            if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a);
+            if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (mode != .single and a.obligation_count != 0) {
                 try a.reconcileObligations();
             }
