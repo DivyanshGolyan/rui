@@ -4,6 +4,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const os = @import("os");
+const Guarded = @import("../guarded.zig").Guarded;
 
 /// A point in the WAL: durable once `Syncer.durable` says so.
 pub const Ticket = u64;
@@ -21,21 +22,25 @@ pub const Landed = struct {
 pub const Syncer = struct {
     io: std.Io,
     landed: Landed,
-    mutex: std.Io.Mutex = .init,
+    shared: Guarded(Shared) = .init(.{}),
     work: std.Io.Condition = .init,
     synced: std.Io.Condition = .init,
-    requested: Ticket = 0,
-    requested_version: u32 = 0,
-    requested_generation: u64 = 0,
     done: std.atomic.Value(Ticket) = .init(0),
-    failed: bool = false,
-    stopping: bool = false,
-    /// Tickets in (after, through] were given up (`giveUpAsked`). Written by whichever thread runs
-    /// the rewind and read by the loop, so both hold the mutex.
-    given_up: struct { after: Ticket = 0, through: Ticket = 0 } = .{},
     wal: std.posix.fd_t = -1,
     thread: ?std.Thread = null,
     testing_fault: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
+
+    const Shared = struct {
+        requested: Ticket = 0,
+        requested_version: u32 = 0,
+        requested_generation: u64 = 0,
+        failed: bool = false,
+        stopping: bool = false,
+        /// Tickets in (after, through] were given up (`giveUpAsked`).
+        given_up: struct { after: Ticket = 0, through: Ticket = 0 } = .{},
+    };
+
+    pub const State = enum { given_up, durable, pending };
 
     pub fn init(io: std.Io, landed: Landed) Syncer {
         return .{ .io = io, .landed = landed };
@@ -51,7 +56,7 @@ pub const Syncer = struct {
             self.fail(err);
             return null;
         };
-        if (version == self.requested_version and generation <= self.requested_generation) return self.newest();
+        if (self.covered(version, generation)) |ticket| return ticket;
         const ticket = self.ask(version, generation);
         if (self.thread != null) return ticket;
         engine.syncWal() catch |err| {
@@ -70,8 +75,8 @@ pub const Syncer = struct {
     /// Only the thread holding the Store asks, and only while no helper thread syncs.
     pub fn askUncommitted(self: *Syncer, generation: u64) Ticket {
         std.debug.assert(self.thread == null);
-        if (generation <= self.requested_generation) return self.newest();
-        return self.ask(self.requested_version, generation);
+        if (self.covered(null, generation)) |ticket| return ticket;
+        return self.ask(null, generation);
     }
 
     /// Lands every ticket asked so far: the writes they cover were just committed, which on an
@@ -79,9 +84,9 @@ pub const Syncer = struct {
     pub fn landAsked(self: *Syncer) void {
         std.debug.assert(self.thread == null);
         const ticket, const generation = blk: {
-            self.hold();
-            defer self.mutex.unlock(self.io);
-            break :blk .{ self.requested, self.requested_generation };
+            const shared = self.shared.lock(self.io);
+            defer self.shared.unlock(self.io);
+            break :blk .{ shared.requested, shared.requested_generation };
         };
         if (ticket > self.done.raw) self.land(ticket, generation);
     }
@@ -89,15 +94,19 @@ pub const Syncer = struct {
     /// Gives up every ticket asked and not landed: the writes they waited on were lost with
     /// their connection, so they never land, even once a later ticket does.
     pub fn giveUpAsked(self: *Syncer) void {
-        self.hold();
-        defer self.mutex.unlock(self.io);
-        self.given_up = .{ .after = self.done.raw, .through = self.requested };
+        const shared = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        shared.given_up = .{ .after = self.done.raw, .through = shared.requested };
     }
 
-    pub fn givenUp(self: *Syncer, ticket: Ticket) bool {
-        self.hold();
-        defer self.mutex.unlock(self.io);
-        return ticket > self.given_up.after and ticket <= self.given_up.through;
+    /// Where `ticket` stands. A given-up ticket stays given up even once a later ticket lands and
+    /// `durable` would answer true for it.
+    pub fn state(self: *Syncer, ticket: Ticket) State {
+        const shared = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        const given_up = shared.given_up;
+        if (ticket > given_up.after and ticket <= given_up.through) return .given_up;
+        return if (self.durable(ticket)) .durable else .pending;
     }
 
     pub fn durable(self: *const Syncer, ticket: Ticket) bool {
@@ -107,39 +116,44 @@ pub const Syncer = struct {
     /// Blocks until `ticket` is durable; false once a sync failed.
     pub fn wait(self: *Syncer, ticket: Ticket) bool {
         if (self.durable(ticket)) return true;
-        self.hold();
-        defer self.mutex.unlock(self.io);
-        while (!self.durable(ticket) and !self.failed) self.synced.waitUncancelable(self.io, &self.mutex);
+        const shared = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        while (!self.durable(ticket) and !shared.failed) self.shared.wait(self.io, &self.synced);
         return self.durable(ticket);
     }
 
     /// Syncs what is still requested, then ends the thread.
     pub fn stop(self: *Syncer) void {
         const thread = self.thread orelse return;
-        self.hold();
-        self.stopping = true;
-        self.work.signal(self.io);
-        self.mutex.unlock(self.io);
+        {
+            const shared = self.shared.lock(self.io);
+            defer self.shared.unlock(self.io);
+            shared.stopping = true;
+            self.work.signal(self.io);
+        }
         thread.join();
         self.thread = null;
         _ = std.c.close(self.wal);
         self.wal = -1;
     }
 
-    fn ask(self: *Syncer, version: u32, generation: u64) Ticket {
-        self.hold();
-        defer self.mutex.unlock(self.io);
-        self.requested_version = version;
-        self.requested += 1;
-        self.requested_generation = @max(self.requested_generation, generation);
-        self.work.signal(self.io);
-        return self.requested;
+    /// The newest ticket when it already covers `generation` at `version` (null: the version
+    /// last asked for); null when a new ticket is needed.
+    fn covered(self: *Syncer, version: ?u32, generation: u64) ?Ticket {
+        const shared = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        if ((version orelse shared.requested_version) != shared.requested_version or generation > shared.requested_generation) return null;
+        return shared.requested;
     }
 
-    fn newest(self: *Syncer) Ticket {
-        self.hold();
-        defer self.mutex.unlock(self.io);
-        return self.requested;
+    fn ask(self: *Syncer, version: ?u32, generation: u64) Ticket {
+        const shared = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        shared.requested_version = version orelse shared.requested_version;
+        shared.requested += 1;
+        shared.requested_generation = @max(shared.requested_generation, generation);
+        self.work.signal(self.io);
+        return shared.requested;
     }
 
     /// From now on a request is synced on the helper thread through `wal`, which `stop` closes.
@@ -153,13 +167,14 @@ pub const Syncer = struct {
     }
 
     fn run(self: *Syncer) void {
-        self.hold();
         while (true) {
-            while (self.requested == self.done.raw and !self.stopping and !self.failed) self.work.waitUncancelable(self.io, &self.mutex);
-            if (self.failed or self.requested == self.done.raw) break;
-            const ticket = self.requested;
-            const generation = self.requested_generation;
-            self.mutex.unlock(self.io);
+            const ticket, const generation = blk: {
+                const shared = self.shared.lock(self.io);
+                defer self.shared.unlock(self.io);
+                while (shared.requested == self.done.raw and !shared.stopping and !shared.failed) self.shared.wait(self.io, &self.work);
+                if (shared.failed or shared.requested == self.done.raw) return;
+                break :blk .{ shared.requested, shared.requested_generation };
+            };
             const synced = if (builtin.is_test and self.testing_fault.load(.acquire)) error.SyncFailed else os.syncData(self.wal);
             if (synced) {
                 self.land(ticket, generation);
@@ -167,29 +182,22 @@ pub const Syncer = struct {
                 self.fail(err);
             }
             self.landed.woken(self.landed.context);
-            self.hold();
         }
-        self.mutex.unlock(self.io);
-    }
-
-    /// The Syncer's one lock, which guards every field but `done`'s lock-free reads.
-    fn hold(self: *Syncer) void {
-        self.mutex.lockUncancelable(self.io);
     }
 
     fn land(self: *Syncer, ticket: Ticket, generation: u64) void {
         self.landed.durable(self.landed.context, generation);
-        self.hold();
-        defer self.mutex.unlock(self.io);
+        _ = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
         if (ticket > self.done.raw) self.done.store(ticket, .release);
         self.synced.broadcast(self.io);
     }
 
     fn fail(self: *Syncer, err: anyerror) void {
         self.landed.failed(self.landed.context, err);
-        self.hold();
-        defer self.mutex.unlock(self.io);
-        self.failed = true;
+        const shared = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        shared.failed = true;
         self.synced.broadcast(self.io);
     }
 };
@@ -265,17 +273,17 @@ test "requests made before a sync starts share it" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
     // Hold the lock so the thread cannot take any request until all are in.
-    syncer.hold();
+    const shared = syncer.shared.lock(std.testing.io);
     try syncer.start(try tempWal(&tmp));
     defer syncer.stop();
     var tickets: [16]Ticket = undefined;
     for (&tickets, 1..) |*ticket, generation| {
-        syncer.requested += 1;
-        syncer.requested_generation = generation;
-        ticket.* = syncer.requested;
+        shared.requested += 1;
+        shared.requested_generation = generation;
+        ticket.* = shared.requested;
     }
     syncer.work.signal(std.testing.io);
-    syncer.mutex.unlock(std.testing.io);
+    syncer.shared.unlock(std.testing.io);
     for (tickets) |ticket| try std.testing.expect(syncer.wait(ticket));
     try std.testing.expectEqual(@as(u32, 1), recorder.landings.load(.acquire));
     try std.testing.expectEqual(@as(u64, 16), recorder.generations.load(.acquire));
@@ -328,10 +336,13 @@ test "a ticket asked before its writes commit lands only when they do, and lands
     // Tickets whose writes were lost are given up, and stay given up once a later one lands.
     const lost = syncer.askUncommitted(7);
     syncer.giveUpAsked();
-    try std.testing.expect(syncer.givenUp(lost) and !syncer.givenUp(second));
+    try std.testing.expectEqual(Syncer.State.given_up, syncer.state(lost));
+    try std.testing.expectEqual(Syncer.State.durable, syncer.state(second));
     const later = syncer.askUncommitted(9);
     syncer.landAsked();
-    try std.testing.expect(syncer.durable(later) and syncer.givenUp(lost) and !syncer.givenUp(later));
+    try std.testing.expect(syncer.durable(lost));
+    try std.testing.expectEqual(Syncer.State.given_up, syncer.state(lost));
+    try std.testing.expectEqual(Syncer.State.durable, syncer.state(later));
 }
 
 test "a ticket landed inline before the thread starts is durable" {
