@@ -2162,6 +2162,9 @@ const CaptureRouting = struct {
 
 test "a capture's routing file names exactly one absolute place in this format" {
     const long = "/" ++ @as([CaptureRouting.Path.max_bytes]u8, @splat('a'));
+    const fits = "/" ++ @as([CaptureRouting.Path.max_bytes - 1]u8, @splat('a'));
+    const long_hint = "/" ++ @as([CaptureRouting.Runtime.max_bytes]u8, @splat('a'));
+    const fitting_hint = "/" ++ @as([CaptureRouting.Runtime.max_bytes - 1]u8, @splat('a'));
     const Row = struct { text: []const u8, host: ?[]const u8 = null, runtime: ?[]const u8 = null };
     for ([_]Row{
         .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"\"}", .host = "/h/rui", .runtime = "" },
@@ -2172,6 +2175,9 @@ test "a capture's routing file names exactly one absolute place in this format" 
         .{ .text = "{\"format\":1,\"host_directory\":\"h/rui\",\"runtime_hint\":\"\"}" },
         .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"run/user/1\"}" },
         .{ .text = "{\"format\":1,\"host_directory\":\"" ++ long ++ "\",\"runtime_hint\":\"\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"" ++ fits ++ "\",\"runtime_hint\":\"\"}", .host = fits, .runtime = "" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"" ++ long_hint ++ "\"}" },
+        .{ .text = "{\"format\":1,\"host_directory\":\"\",\"runtime_hint\":\"" ++ fitting_hint ++ "\"}", .host = "", .runtime = fitting_hint },
         .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\"}" },
         .{ .text = "{\"format\":1,\"host_directory\":\"/h/rui\",\"runtime_hint\":\"\",\"extra\":1}" },
         .{ .text = "not json" },
