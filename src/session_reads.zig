@@ -2201,6 +2201,8 @@ test "SUI-126 closed tool headings defer missing, truncated and corrupt output u
             const item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{ .tool_result = .{
                 .content = .{ .value = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } } },
                 .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 1 },
+                .call = 1,
+                .input = .unavailable,
             } } };
             var buffer: [512]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
@@ -2233,6 +2235,8 @@ test "a tool result a database team deleted keeps its row and opens to content u
     const item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{ .tool_result = .{
         .content = .unavailable,
         .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 1 },
+        .call = 1,
+        .input = .unavailable,
     } } };
     var output: tool_fold.Output = undefined;
     for ([_]View.Fold{ .closed, .{ .open = &output }, .none }) |fold| {
