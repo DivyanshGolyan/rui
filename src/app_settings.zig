@@ -219,10 +219,11 @@ fn openConnection(self: *Self, entry: usize) void {
     if (entry < self.drawn.saved.len) if (self.drawn.saved[entry]) |saved| if (saved.credential != .sign_in) {
         if (self.backend) |backend| if (backend.edit_connections != null) return self.editorAction(.edit);
     };
-    const snapshot = self.fetched.facts orelse return;
-    const facts = snapshot.facts.slice();
-    if (entry >= facts.len) return;
-    const name = connection.Name.parse(facts[entry].name.slice()) orelse return;
+    // The list's rows are the Host's served connections, then the ones only the saved file lists.
+    const facts = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
+    const name = if (entry < facts.len)
+        connection.Name.parse(facts[entry].name.slice()) orelse return
+    else if (entry < self.drawn.saved.len) if (self.drawn.saved[entry]) |saved| saved.name else return else return;
     self.connection_info = .{ .name = name, .entry = entry };
     // The kind and account rows only read; the keyboard starts on Check.
     self.connection_info.?.panel.place(2);
@@ -1943,6 +1944,31 @@ test "SUI-193 an open Connections reference asks its owner for a newer reading o
     fixture.snapshot = null;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(page.fetched.facts == null);
+}
+
+test "a connection only the saved file lists opens its own dialog too, with Check idle when the Host cannot check it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    for ([_]@FieldType(host_settings.SavedConnection, "credential"){ .sign_in, .keyless }) |credential| {
+        var fixture: Fixture = .{};
+        var page: Self = .{ .backend = fixture.backend() };
+        defer page.closeReference();
+        page.select(.connections);
+        try press(&page, &ctx, vaxis.Key.enter);
+        var snapshot: host_settings.SavedConnections = .{ .len = 1 };
+        snapshot.entries[0] = .{ .name = connection.Name.parse("later").?, .label = try .from("Later"), .revision = @splat(1), .credential = credential };
+        page.updateConnections(.{ .saved = snapshot });
+        _ = try pageText(&page, a, 46, 30);
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(Page.connection, page.shownPage());
+        try std.testing.expectEqualStrings("later", page.edgeLabels().title);
+        _ = try pageText(&page, a, 46, 30);
+        try std.testing.expect(page.connection_info.?.panel.props.idle_actions & 1 != 0);
+        try press(&page, &ctx, vaxis.Key.escape);
+        try std.testing.expectEqual(Page.connections, page.shownPage());
+    }
 }
 
 test "SUI-251 Enter opens the selected connection in its own dialog, whose Check checks that connection alone and shows what it found, and Esc goes back to the list" {
