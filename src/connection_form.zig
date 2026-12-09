@@ -1,6 +1,3 @@
-//! What the person chose in Settings' connection form: which form is open and for which saved
-//! connection, how it authenticates, whether they saved, and the connection test they started.
-//! The terminal widget (ConnectionEditor.zig) holds the typed text and draws this.
 const std = @import("std");
 const connection = @import("connection.zig");
 const Bounded = @import("bounded.zig").Bounded;
@@ -9,7 +6,6 @@ const endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
 pub const Target = struct {
     name: connection.Name,
     label: Bounded(connection.max_label_bytes),
-    /// The saved entry's SHA-256, so a save names the version the person opened.
     revision: [32]u8,
 };
 
@@ -20,7 +16,6 @@ pub const Screen = union(enum) {
         base_url: Bounded(endpoint_bytes),
         responses_path: ?Bounded(endpoint_bytes) = null,
         keyless: bool = false,
-        /// The saved Responses format's dialect; null when the connection has another shape of formats.
         dialect: ?connection.Codec = null,
     },
     remove: Target,
@@ -59,12 +54,8 @@ pub const Authentication = enum {
     }
 };
 
-/// Which request shape a Responses connection sends. The form offers these two; any other saved
-/// dialect (`openai-responses/1` or `/3`) reads as OpenAI and is kept unless the person picks again.
 pub const RequestFormat = enum {
-    /// Open Responses: what any Responses server accepts. New endpoints start here.
     open_responses,
-    /// OpenAI's API, with its own input items.
     openai_responses,
 
     pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses" };
@@ -81,11 +72,8 @@ pub const RequestFormat = enum {
     }
 };
 
-/// The form's fields, top to bottom.
 pub const Field = enum { label, url, authentication, source, format };
 
-/// Where a bracketed paste goes: nowhere yet, into the field it started in, or away because it
-/// started outside a text field or the field lost focus mid-paste.
 pub const Paste = union(enum) { idle, discard, field: Field };
 
 pub const Check = union(enum) { idle, pending, finished: []const u8 };
@@ -95,14 +83,11 @@ pub const CheckEvent = union(enum) { invalidate, submitted, failed_to_submit, an
 pub const State = struct {
     screen: Screen,
     authentication: Authentication,
-    /// Null where the form offers no choice: removal, or a saved connection without one Responses format.
     format: ?RequestFormat,
     submitted: bool = false,
     check: Check = .idle,
     paste: Paste = .idle,
 
-    /// A new form keeps an edited connection's current key source and request format; a new connection
-    /// starts keyless, on Open Responses.
     pub fn opened(screen: Screen) State {
         return .{
             .screen = screen,
@@ -115,8 +100,6 @@ pub const State = struct {
         };
     }
 
-    /// The dialect a save writes: always for a new connection, and for an edit only when the person
-    /// picked a different format, so an unchanged `/1` or `/3` stays as saved.
     pub fn dialectChange(self: *const State) ?connection.Codec {
         const format = self.format orelse return null;
         return switch (self.screen) {
@@ -126,7 +109,6 @@ pub const State = struct {
         };
     }
 
-    /// Moves the connection test along; true when a test in flight must be cancelled.
     pub fn updateCheck(self: *State, change: CheckEvent) bool {
         const cancel = change == .invalidate and self.check == .pending;
         self.check = switch (change) {

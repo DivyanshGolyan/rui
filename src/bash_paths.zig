@@ -1,14 +1,8 @@
-//! The places a Bash command names, for the AGENTS.md files it reaches. Pure: no I/O, no allocation.
 const std = @import("std");
 
-/// Places past this are not read, so one command cannot make Rui load an unbounded number of AGENTS.md files.
 pub const max_paths = 32;
-/// The Host's Workspace limit: a longer path cannot name a Workspace directory.
 const max_path_bytes = 4096;
 
-/// The places a command names, kept in a fixed buffer with the scanner's scratch, so a running command holds them from
-/// launch, which frees its text, to settlement, and the scan needs no stack. A place that does not fit is dropped:
-/// loading is best effort.
 pub const Places = struct {
     count: u8 = 0,
     used: u16 = 0,
@@ -19,10 +13,6 @@ pub const Places = struct {
 
     pub const capacity = 8 * 1024;
 
-    /// Fills `places` with what `command` names: absolute, `.` components dropped and `..` kept for the filesystem, in
-    /// command order, each once, at most `max_paths`. Words that contain `/` or start with `~` or `.` name places; a word's text after its last `=` counts
-    /// (`--manifest-path=a/x`). Best effort: the lexer does not parse the shell, so variables, globs, URLs and words
-    /// joined to a command substitution are dropped.
     pub fn scan(places: *Places, command: []const u8, workspace: []const u8, home: ?[]const u8) void {
         places.count = 0;
         places.used = 0;
@@ -41,7 +31,6 @@ pub const Places = struct {
                     index += 1;
                 }
             } else if (substitutions.opener(command, index - 1)) |closer| {
-                // The text before a substitution joins its output, so it names no fixed place.
                 places.word = .{ .len = 0 };
                 if (closer == ')') index += 1;
                 substitutions.open(quote, closer);
@@ -91,13 +80,10 @@ pub const Places = struct {
     }
 };
 
-/// Substitutions nested deeper than this lose their enclosing quote and closer, which only changes how far one word runs.
 const max_nesting = 8;
 
 const Quote = enum { none, single, double };
 
-/// The open command substitutions, `$(…)` and `` `…` ``, innermost last: each keeps the quote it opened in, which its
-/// closer restores, so a substitution's command is scanned in both forms, quoted or not.
 const Substitutions = struct {
     depth: usize = 0,
     stack: [max_nesting]Open = undefined,
@@ -123,14 +109,12 @@ const Substitutions = struct {
         return substitutions.stack[substitutions.depth - 1].closer == byte;
     }
 
-    /// Closes the innermost substitution and returns the quote it opened in.
     fn close(substitutions: *Substitutions) Quote {
         substitutions.depth -= 1;
         return if (substitutions.depth < max_nesting) substitutions.stack[substitutions.depth].quote else .none;
     }
 };
 
-/// The word being lexed. A word longer than any place is dropped whole, as is one joined to a substitution's output.
 const Word = struct {
     bytes: [max_path_bytes]u8 = undefined,
     len: usize,
@@ -153,7 +137,6 @@ const Resolved = struct {
     bytes: [max_path_bytes]u8 = undefined,
     len: usize = 0,
 
-    /// Null when the word names a home this scan does not have, or the path is longer than any place.
     fn of(resolved: *Resolved, text: []const u8, workspace: []const u8, home: ?[]const u8) ?[]const u8 {
         resolved.len = 0;
         if (text[0] == '/') return resolved.join("", text);
@@ -180,13 +163,11 @@ const Resolved = struct {
     }
 };
 
-/// `--flag=path` and `NAME=path` both name the place after the last `=`.
 fn afterLastEquals(word: []const u8) []const u8 {
     const at = std.mem.lastIndexOfScalar(u8, word, '=') orelse return word;
     return word[at + 1 ..];
 }
 
-/// Variables, globs and URLs name no fixed place until the shell runs, so they are dropped.
 fn namesPlace(text: []const u8) bool {
     if (text.len == 0) return false;
     if (std.mem.indexOfAny(u8, text, "$*?[{") != null) return false;

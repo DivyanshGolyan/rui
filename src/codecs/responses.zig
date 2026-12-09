@@ -27,7 +27,6 @@ pub const Version = enum {
     one,
     two,
     three,
-    /// The Open Responses shape: /1 without OpenAI's own input items, so the provider never compacts.
     open,
 
     pub fn declaresTools(self: Version) bool {
@@ -38,7 +37,6 @@ pub const Version = enum {
         return self == .two;
     }
 
-    /// The first instruction is the top-level `instructions` field rather than a developer message.
     pub fn instructsAtTop(self: Version) bool {
         return self == .one or self == .open;
     }
@@ -49,7 +47,6 @@ pub const Version = enum {
         return self == .open;
     }
 
-    /// The provider compacts on request; otherwise Rui writes the summary itself.
     pub fn compacts(self: Version) bool {
         return self != .open;
     }
@@ -63,13 +60,9 @@ pub const Version = enum {
 };
 
 const no_calls = ",\"tool_choice\":\"none\"";
-/// What a summary request on a version without `tool_choice: "none"` adds to the instructions; settlement asks again
-/// when the model calls a tool anyway.
 const no_calls_in_words = ",{\"type\":\"input_text\",\"text\":\"Write the summary as text. Do not call any tool.\"}";
 const compaction_request = no_calls ++ ",\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":1000}]";
 
-/// The input array: `unopened` before anything opens it, `first` once opened with no item yet,
-/// `comma` after an item (the next item needs its separator), `owed` once history wrote that separator.
 pub const Input = enum {
     unopened,
     first,
@@ -79,7 +72,6 @@ pub const Input = enum {
     const Event = enum { item, open, tools };
     const Step = struct { literal: ?[]const u8, next: Input };
 
-    /// The one decision table for the input array; null declines the event in this state.
     fn step(input: Input, event: Event) ?Step {
         return switch (event) {
             .item => switch (input) {
@@ -103,7 +95,6 @@ pub const Input = enum {
     }
 };
 
-/// Whether the tool list now open has written a tool, so the next tool needs a comma.
 const ToolList = enum {
     empty,
     written,
@@ -2580,7 +2571,6 @@ test "CM-80 each item that moves the input array leaves the state its table name
 }
 
 test "CM-81 a tool gets a leading comma only after a tool in the same tool list" {
-    // null: the item moves the input array, not the tool list, so its first piece is not checked.
     const Step = struct { item: codec_abi.Item, comma: ?bool };
     const lists = [_]struct { version: Version, steps: []const Step }{
         .{ .version = .one, .steps = &.{
@@ -2621,9 +2611,6 @@ test "CM-81 a tool gets a leading comma only after a tool in the same tool list"
     }
 }
 
-/// Writes one imported assistant item as the stream this codec would have received for it, so
-/// the importer settles it through the same decoder as a live response. A reasoning bag must be
-/// the `reasoning` output item exactly as the provider sent it.
 pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
     for (replies, 0..) |reply, index| {
         try writer.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":", .{index});

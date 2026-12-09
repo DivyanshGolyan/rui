@@ -3,11 +3,9 @@ const std = @import("std");
 pub const minimum_intake: usize = 10;
 pub const ordinary_exchange_descriptors: usize = @import("protocol.zig").max_request_contents + 2;
 
-/// The most running calls, at least one, whose descriptors fit under `limit` beside `reserve`, the descriptors the Host holds whatever runs (Store, listener, every client at full intake, lines).
 pub fn fitCalls(reserve: usize, limit: usize) !usize {
     const room = std.math.sub(usize, limit, reserve) catch return error.DescriptorCapacityInsufficient;
     if (!callsFit(1, room)) return error.DescriptorCapacityInsufficient;
-    // Every call holds at least five descriptors, so `room` bounds the answer.
     var low: usize = 1;
     var high: usize = room;
     while (low < high) {
@@ -22,7 +20,6 @@ fn callsFit(calls: usize, room: usize) bool {
     return descriptors <= room;
 }
 
-/// The descriptors `calls` running calls may hold at once.
 pub fn callDescriptors(calls: usize) !usize {
     return (try executionPopulation(calls)).maximum;
 }
@@ -66,7 +63,6 @@ pub fn calculate(
     os_tag: std.Target.Os.Tag,
 ) !Requirement {
     const store_lease: usize = 2;
-    // SQLite's four, and the Syncer's own read-only WAL descriptor.
     const sqlite: usize = 5;
     const listener: usize = 1;
     const bash_ready_set: usize = 1;
@@ -124,7 +120,6 @@ pub fn calculate(
 fn executionPopulation(calls: usize) !ExecutionPopulation {
     std.debug.assert(calls != 0);
     const model_slot = try add(1, try add(2, 1));
-    // Two output pipes, three capture files and the leader's exit watch.
     const bash_slot = try add(3, 3);
     const occupied_slot = @max(model_slot, bash_slot);
     const other_slots = try multiply(calls - 1, occupied_slot);
@@ -148,7 +143,6 @@ fn executionPopulation(calls: usize) !ExecutionPopulation {
     };
 }
 
-/// What the Host holds besides its running calls, and the descriptors other owners (MCP servers) add to execution.
 pub const Needs = struct {
     inherited: usize,
     line_capacity: usize,
@@ -167,9 +161,6 @@ pub const Needs = struct {
     }
 };
 
-/// How many calls the Host runs under its descriptor soft limit, and what that many need; or, when not even one
-/// call fits, what one call needs. A test ceiling (0 holds every call) lowers the calls but never below the
-/// descriptors one call needs.
 pub const Plan = union(enum) {
     serving: struct { calls: usize, requirement: Requirement },
     short: Requirement,

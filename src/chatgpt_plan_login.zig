@@ -152,7 +152,6 @@ fn hostId(io: std.Io, path: []const u8, host_id: *[wire.host_id_len]u8) !void {
     @memcpy(host_id, text);
 }
 
-/// Judges each address for the loopback wait: this sign-in's callback ends it.
 fn Judge(comptime display: anytype) type {
     return struct {
         room: *Room,
