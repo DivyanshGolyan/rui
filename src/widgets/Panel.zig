@@ -441,8 +441,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             col = @intCast(@min(@as(u32, col) + 5, size.width));
         }
     }
-    if (status_surface) |status| if (self.visible(self.rowOf(self.props.fields.len) - self.props.action_gap - self.status_height)) |row| {
-        try children.append(.{ .origin = .{ .row = row, .col = 3 }, .surface = status });
+    // The status is copied into the panel's own cells, not kept as a child surface, since children paint over those cells
+    // and a floating list drawn next must cover it.
+    if (status_surface) |status| if (self.visible(self.rowOf(self.props.fields.len) - self.props.action_gap - self.status_height)) |top| {
+        for (0..status.size.height) |line_at| {
+            const row = top + line_at;
+            if (row >= size.height) break;
+            for (0..@min(status.size.width, size.width -| 3)) |col| surface.writeCell(@intCast(3 + col), @intCast(row), status.readCell(@intCast(col), @intCast(line_at)));
+        }
     };
     if (self.props.overlay_choices) if (self.cursor.choice) |choice| {
         // Only the floating list answers the pointer while it is open: the rows under it are covered.
@@ -1899,7 +1905,7 @@ test "Panel floating list covers the rows below without moving them, keeps the p
     var fixture: Fixture = .{};
     const fields: []const Field = &.{ .{ .label = "Pick", .value = "B" }, .{ .label = "Later", .value = "x", .quiet = true, .selectable = false }, .{ .label = "Last", .value = "y" } };
     const labels: []const []const u8 = &.{ "A", "B", "C" };
-    var panel: Self = .{ .props = .{ .show_title = false, .top_rule = false, .overlay_choices = true, .reserve_rows = 5, .status = "", .action_gap = 1, .fields = fields, .actions = &.{"Save"}, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow } };
+    var panel: Self = .{ .props = .{ .show_title = false, .top_rule = false, .overlay_choices = true, .reserve_rows = 5, .status = "Status", .action_gap = 1, .fields = fields, .actions = &.{"Save"}, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow } };
     const closed = try panel.widget().draw(draw_ctx);
     // Three fields, a gap, the status line, a gap and the actions.
     try std.testing.expectEqual(@as(u16, 7), closed.size.height);
@@ -1914,6 +1920,8 @@ test "Panel floating list covers the rows below without moving them, keeps the p
     try std.testing.expectEqualStrings("A", open.readCell(value_column, 1).char.grapheme);
     try std.testing.expectEqualStrings("✓", open.readCell(value_column - 2, 2).char.grapheme);
     try std.testing.expectEqualStrings("│", open.readCell(value_column + 2, 3).char.grapheme);
+    // The status line shares row 4 with the list's bottom rule: the list covers it, and the status keeps its start.
+    try std.testing.expectEqualStrings("S", open.readCell(3, 4).char.grapheme);
     try std.testing.expectEqualStrings("╰", open.readCell(floating_left, 4).char.grapheme);
     try std.testing.expectEqualStrings("╯", open.readCell(value_column + 2, 4).char.grapheme);
     try std.testing.expect(panel.targets.len == labels.len);

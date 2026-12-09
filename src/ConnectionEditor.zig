@@ -465,16 +465,14 @@ const TestDriver = struct {
 
     fn previewDraws(self: *TestDriver, width: u16, request: []const u8) !bool {
         const surface = try self.frame(width, 30);
-        for (surface.children) |child| {
-            var text: std.Io.Writer.Allocating = .init(self.arena.allocator());
-            for (0..child.surface.size.height) |row_index| {
-                for (0..child.surface.size.width) |col| {
-                    try text.writer.writeAll(child.surface.readCell(@intCast(col), @intCast(row_index)).char.grapheme);
-                }
-            }
-            if (std.mem.indexOf(u8, text.written(), request) != null) return true;
+        // The status line may wrap: join the rows, each without its trailing blanks.
+        var text: std.Io.Writer.Allocating = .init(self.arena.allocator());
+        for (0..surface.size.height) |row_index| {
+            var cells: std.Io.Writer.Allocating = .init(self.arena.allocator());
+            for (3..surface.size.width) |col| try cells.writer.writeAll(surface.readCell(@intCast(col), @intCast(row_index)).char.grapheme);
+            try text.writer.writeAll(std.mem.trimEnd(u8, cells.written(), " "));
         }
-        return false;
+        return std.mem.indexOf(u8, text.written(), request) != null;
     }
 
     fn row(self: *TestDriver, label: []const u8) !void {
