@@ -564,37 +564,17 @@ def main():
                 "paused": False, "capabilities": {"bash": True, "connections": []},
             }).encode()
             valid_body = noncanonical.replace(b'"active_capacity": "01"', b'"active_capacity": "1"')
-            ambiguous_bodies = (
-                valid_body.replace(b'"store": ', b'"store": "/wrong", "store": ', 1),
-                valid_body.replace(b'"bash": true', b'"bash": false, "bash": true'),
-                *(valid_body.replace(b'"capabilities":', f'"{field}": "{value}", "capabilities":'.encode())
-                  for field in ("intake_capacity", "descriptor_limit") for value in ("010", "+10", "1_0")),
-                *(valid_body.replace(b'"started_at": "1792918800"', f'"started_at": "{value}"'.encode())
-                  for value in ("0", "01792918800", "+1792918800")),
-                valid_body.replace(b'"custody_occupied": "1"', b'"custody_occupied": "2"'),
-                valid_body.replace(b'"started_at": "1792918800", ', b''),
-                valid_body.replace(b'"custody_occupied": "1", ', b''),
-                valid_body.replace(b'"paused": false, ', b''),
-            )
+            # Each malformed head is client.zig's "upgrade Host observation headers preserve strict framing
+            # and the current wire"; each malformed or ambiguous body is protocol_reply.zig's Host information
+            # tables. One reply per way readHostInfo reads incompatible: a refused head, a body past the
+            # bound, a 503 without the unavailable envelope, and a refused body.
             for response in (
-                b"HTTP/1.1 bogus OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n{}",
-                (f"HTTP/1.1 200\r\nContent-Type: application/json\r\nContent-Length: {len(valid_body)}\r\n"
-                 f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\n\r\n").encode() + valid_body,
-                (f"HTTP/1.1 0200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(valid_body)}\r\n"
-                 f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\n\r\n").encode() + valid_body,
-                (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(valid_body)}\r\n"
-                 f"X-Rui-Wire-Version : {host_process.WIRE_VERSION}\r\n\r\n").encode() + valid_body,
                 (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(valid_body)}\r\n"
                  f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nTransfer-Encoding: chunked\r\n\r\n").encode() + valid_body,
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n{}",
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999999999\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n",
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " + b"zzzzzzzz" + b"\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n{}",
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n{}",
                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n{}",
                 (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(noncanonical)}\r\n"
                  f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\n\r\n").encode() + noncanonical,
-                *((f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
-                   f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\n\r\n").encode() + body for body in ambiguous_bodies),
             ):
                 with claimed_endpoint(stale, time.monotonic() + 10), os_semantics.unix_stream() as endpoint:
                     endpoint.bind(str(stale))
