@@ -2367,6 +2367,15 @@ def needs_closure(needed, needs):
     return set(needs).union(*(needed[need] for need in needs))
 
 
+def chosen_sizes(override, state_sizes, pinned):
+    """A run's --sizes picks among a state's own sizes; a state that names its sizes is never drawn at one it left out."""
+    if override is None:
+        return state_sizes
+    if not pinned:
+        return override
+    return [size for size in override if size in state_sizes] or state_sizes
+
+
 def validate_scenario(data, sizes=None):
     def require(ok, message):
         if not ok:
@@ -2598,7 +2607,7 @@ def validate_scenario(data, sizes=None):
             match = re.fullmatch(r"\{session:(.+)\}", text)
             require(match is None or match.group(1) in visible,
                     f"{name}: unknown cast label in absent: {text}")
-        normalized_states.append({**state, "sizes": override or state_sizes, "expect": frame_expectations(state),
+        normalized_states.append({**state, "sizes": chosen_sizes(override, state_sizes, "sizes" in state), "expect": frame_expectations(state),
                                   "absent": frame_absences(state)})
     if any(state.get("comparison") for state in states):
         for side in ("before", "after"):

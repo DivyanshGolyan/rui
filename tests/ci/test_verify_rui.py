@@ -2404,20 +2404,25 @@ while True:
         self.assertEqual(calls[:2], [("new run",), ("open", "empty", (100, 30), "day")])
         self.assertNotIn("tmux", repr(calls))
 
-    def test_comma_sizes_at_both_levels_execute_two_sizes_and_cli_overrides_both(self):
+    def test_comma_sizes_at_both_levels_execute_two_sizes_and_cli_sizes_pick_among_a_states_own(self):
         scenario = {"sizes": "100x30,46x30", "states": [
             {"name": "default", "open": "overview", "steps": []},
-            {"name": "override", "open": "overview", "steps": [], "sizes": "100x30,46x30"},
+            {"name": "pinned", "open": "overview", "steps": [], "sizes": "100x30"},
         ]}
-        for override, expected in ((None, [(100, 30), (46, 30)]), ("90x20,50x15", [(90, 20), (50, 15)])):
+        # A run's --sizes replaces the scenario's sizes but only picks among a state's own; a pinned state
+        # sharing none of them keeps its own, as CI captures every state at 140x40 and 46x30.
+        cases = ((None, [(100, 30), (46, 30)], [(100, 30)]),
+                 ("90x20,50x15", [(90, 20), (50, 15)], [(100, 30)]),
+                 ("46x30,100x30", [(46, 30), (100, 30)], [(100, 30)]))
+        for override, default, pinned in cases:
             with self.subTest(override=override):
                 calls, records = self.run_frames_scenario(scenario, override)
-                self.assertEqual([c[1] for c in calls if c[0] == "capture"], expected * 2)
-                self.assertEqual([r["size"] for r in records], [self.helper["size_name"](size) for size in expected] * 2)
+                self.assertEqual([c[1] for c in calls if c[0] == "capture"], default + pinned)
+                self.assertEqual([r["size"] for r in records], [self.helper["size_name"](size) for size in default + pinned])
                 first = next(i for i, call in enumerate(calls) if call[0] == "capture")
                 self.assertEqual(calls[first - 1], ("ready", "default"))
                 second = next(i for i, call in enumerate(calls) if i > first and call[0] == "capture")
-                self.assertEqual(calls[second - 2:second + 1], [("resize", expected[1]), ("ready", "default"), ("capture", expected[1])])
+                self.assertEqual(calls[second - 2:second + 1], [("resize", default[1]), ("ready", "default"), ("capture", default[1])])
 
     def test_failed_capture_makes_the_command_fail(self):
         scenario = {"sizes": ["100x30"], "states": [{"name": "working", "open": "overview", "steps": []}]}
