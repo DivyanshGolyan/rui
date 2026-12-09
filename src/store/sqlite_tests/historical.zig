@@ -246,8 +246,6 @@ test "historical preparation rejects missing extra and reordered sibling classif
         cases: for ([_]struct { sql: [:0]const u8, corrupts_bytes: bool = false }{
             .{ .sql = "UPDATE model_output_item SET call_ordinal=99 WHERE call_ordinal=0; UPDATE model_output_item SET call_ordinal=0 WHERE call_ordinal=1; UPDATE model_output_item SET call_ordinal=1 WHERE call_ordinal=99" },
             .{ .sql = "DELETE FROM model_output_item WHERE call_ordinal=1" },
-            // A call sits on the kind-3 item that proposes it, so the Store's CHECK refuses a call filed under another
-            // item kind; the damage that remains is a kind-3 item whose call was never written (#2369).
             .{ .sql = "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE item_ordinal=1" },
             .{ .sql = "DELETE FROM model_output_item WHERE item_ordinal=1; DELETE FROM model_output_item WHERE call_ordinal=1" },
             .{ .sql = "DELETE FROM model_output_item WHERE operation_id IN (SELECT operation_id FROM model_output_item WHERE call_ordinal IS NOT NULL)" },
@@ -313,7 +311,6 @@ test "historical preparation rejects missing extra and reordered sibling classif
                     },
                 }
             }
-            // Only a content-bytes read fences (its own read owner); history-preparation damage does not.
             try std.testing.expectEqual(bytes_fault, storage.isFenced());
         }
     }
@@ -393,11 +390,9 @@ test "replay answers part damage as a damaged Session and fences only content da
             if (entry.kind != .provider_output) continue;
             const result = renderTestingEntry(&view, entry, &bytes);
             if (std.mem.indexOf(u8, fault, "content SET payload") != null) {
-                // Content bytes are read through the content domain, which still fences the Store.
                 try std.testing.expectError(error.CorruptStore, result);
                 try std.testing.expect(storage.isFenced());
             } else {
-                // History reads answer part damage with SessionDamaged and leave the Store open.
                 try std.testing.expectError(error.SessionDamaged, result);
                 try std.testing.expect(!storage.isFenced());
             }
@@ -428,7 +423,6 @@ test "canonical historical read damage settles the attempt without fencing the S
     var admitted_attempt = (try storage.admitNextModelAttempt(.{})).?;
     const binding = try admitted_attempt.permit.consume();
 
-    // Instructions are never private, so a private row is corruption, unlike a deleted one.
     try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)", .{created_session_0.slice()});
     var view: TestingPage = undefined;
     view.open(&storage, binding);
@@ -498,14 +492,12 @@ test "historical accepted output damage reads as a damaged Session on both read 
                 var view: TestingPage = undefined;
                 view.open(&storage, next);
                 defer view.close();
-                // History reads answer damage with SessionDamaged, so the Store stays open for later reads.
                 if (context_read) {
                     try std.testing.expectError(error.SessionDamaged, view.coverage());
                 } else {
                     try std.testing.expectError(error.SessionDamaged, view.nextEntry(0));
                 }
                 try std.testing.expect(!storage.isFenced());
-                // The Store stays open, so the Session's settings still read.
                 _ = try testSettings(&view);
             }
         }
@@ -618,7 +610,6 @@ test "a failed context read answers its reader's name and fences only Turn reads
         else
             try std.testing.expectError(if (case.read == .bytes) error.StatementFailed else error.SessionReadFailed, storage.admitNextModelAttempt(.{}));
         try std.testing.expect(fault.failed > 0);
-        // A Session report's damage is that Session's; the Turn read still fences (#3221).
         try std.testing.expectEqual(!report, storage.isFenced());
     }
 }

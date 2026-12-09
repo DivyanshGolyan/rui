@@ -225,7 +225,6 @@ def attributed(shas, attribute=snapshot_attribution):
             entries = list(pool.map(attribute_or_unattributed, shas))
     else:
         entries = [attribute_or_unattributed(sha, attribute) for sha in shas]
-    # The position in first-parent order breaks ties in the report.
     for entry in entries:
         if "error" in entry:
             print(f"{SUSPECT_PREFIX}note: could not attribute {entry['sha']} ({entry['error']}); "

@@ -519,9 +519,6 @@ test "compaction pressure anchors only usage of the selected replay recipe acros
 test "compaction pressure uses the latest accepted output even without usage" {
     try store_testing.forEachEngine(struct {
         fn run(store_case: *store_testing.Case) !void {
-            // The output decoder checks every usage shape. Exercise the Store
-            // with absent evidence, unusable evidence and measured counts in
-            // each content context, including usable zero counts.
             for ([_]struct { usage: ?[]const u8, usable: bool }{
                 .{ .usage = null, .usable = false },
                 .{ .usage = "{\"total_tokens\":1}", .usable = false },
@@ -751,7 +748,6 @@ test "compaction selected newest base damage never falls back to an older base" 
                 view.open(&storage, next);
                 defer view.close();
                 if (corruption != .payload) {
-                    // Coverage is a history read, so damage answers SessionDamaged and leaves the Store open.
                     try std.testing.expectError(error.SessionDamaged, view.coverage());
                 } else {
                     const anchor = (try view.coverage()).anchor.?;
@@ -763,7 +759,6 @@ test "compaction selected newest base damage never falls back to an older base" 
                     var bytes: [4096]u8 = undefined;
                     try std.testing.expectError(error.CorruptStore, reader.read(0, &bytes));
                 }
-                // Only the content-bytes read fences the Store.
                 try std.testing.expectEqual(corruption == .payload, storage.isFenced());
             }
         }
@@ -1056,7 +1051,6 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
             try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
             const host = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(host));
-            // A summary that calls a tool is asked for again; one that compacts is contradictory.
             try std.testing.expectError(error.SummaryCalledTool, settleCompactionForTesting(&storage, &tmp, host, &.{ .message, .function_call }));
             try std.testing.expectError(error.SummaryCalledTool, settleCompactionForTesting(&storage, &tmp, host, &.{.web_search_call}));
             try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, host, &.{ .compaction, .function_call }));
@@ -1066,7 +1060,6 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
             try std.testing.expectEqual(host.operation_id, asked_again.operation_id);
             const summary = "the ledger summary";
             try store_testing.settleItemsForTesting(&storage, &tmp, asked_again, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
-            // Clearing the instructions hands the next compaction back to the provider.
             var clear: wire_request.ConfigureCommand = .{};
             try clear.key.set("summary-row-clear");
             try clear.session.set(session.slice());
@@ -1101,12 +1094,10 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
                 const count = try reader.read(0, &bytes);
                 try std.testing.expectEqualStrings(summary, bytes[0..count]);
             }
-            // The summary is the compaction's row, never an assistant answer.
             var answers: protocol.ActivityPage = .{ .kinds = .initOne(.assistant) };
             try answers.session.set(session.slice());
             try std.testing.expectEqual(@as(usize, 0), (try store_core.activityPageForTesting(&storage, answers)).count);
 
-            // A database team deletes the summary: the row stays where it was and reads unavailable.
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{opened.content_id});
             const after = try store_core.activityPageForTesting(&storage, request);
             try std.testing.expectEqual(@as(usize, 2), after.count);

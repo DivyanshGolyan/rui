@@ -64,7 +64,6 @@ RECORD = re.compile(r"^([a-z0-9-]+) (passed|failed): exit=\d+.*$", re.M)
 COMMAND = re.compile(r"^error: process (?:exited with code \d+|terminated with signal \w+)(?: \(expected exited with code 0\))?\n"
                      r"failed command: (.+)$", re.M)
 SCRIPT = re.compile(r"tests/integration/[\w./-]+\.py")
-# host_process.py also launches non-Python suites (`host_process.py exec-mysql node --test ...`); it names no fixture.
 LAUNCHER = "tests/integration/host_process.py"
 LAUNCHED = re.compile(r"tests/integration/host_process\.py (\S+) (?:\w+=\S+ )*(?:env )?(?:\w+=\S+ )*(\S+)")
 # A node:test failure of its own (assertion, timeout, hook, cancellation); a parent suite reports only subtestsFailed.
@@ -160,7 +159,6 @@ def zig_paths(test):
 
 
 def step_start(log, end):
-    """Where the step whose output ends at `end` began: after the last step Zig closed before it."""
     closed = [match.end() for match in FAILED_COMMAND.finditer(log, 0, end)]
     closed += [match.end() for match in RECORD.finditer(log, 0, end)]
     return max(closed, default=0)

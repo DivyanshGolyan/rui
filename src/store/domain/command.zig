@@ -446,18 +446,15 @@ pub const SubmitMessage = struct {
         const session = command.session.slice();
         const target = t.target;
         if (target != null and !t.selected_found.get()) return error.CorruptStore;
-        const rejection: ?message_admission.Rejection = if (!session_id.valid(session))
-            .invalid_session_reference
-        else if (target == null)
-            .unknown_session
-        else if (target.?.archive_state == .archiving)
-            .session_archiving
-        else if (!history_import_domain.Step.admits(t.input.import_step, command.key.slice(), target.?.importing, t.import_next.fits))
-            .session_importing
-        else if (command.require_model and !target.?.served)
-            .model_capability_unavailable
-        else
-            null;
+        const rejection = message_admission.Rejection.of(.{
+            .valid_reference = session_id.valid(session),
+            .require_model = command.require_model,
+            .target = if (target) |found| .{
+                .archiving = found.archive_state == .archiving,
+                .importing_admitted = history_import_domain.Step.admits(t.input.import_step, command.key.slice(), found.importing, t.import_next.fits),
+                .served = found.served,
+            } else null,
+        });
         if (rejection) |code| return t.refuse(r, code, null);
         if (t.input.captured) |captured| switch (captured.*) {
             .failed => |failed| return t.refuse(r, failed.skill.rejection(), failed.skill.bytes),
@@ -530,12 +527,11 @@ pub const SubmitMessage = struct {
     fn decideCreation(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         const command = t.input.command;
         const creation = t.creation;
-        const rejection: ?message_admission.Rejection = if (command.session.len != 0)
-            .invalid_session_reference
-        else if (command.require_model and !creation.servesProvider(t.input.served, &command.configuration.?))
-            .model_capability_unavailable
-        else
-            null;
+        const rejection = message_admission.Rejection.of(.{
+            .valid_reference = command.session.len == 0,
+            .require_model = command.require_model,
+            .target = .{ .served = creation.servesProvider(t.input.served, &command.configuration.?) },
+        });
         if (rejection) |code| return t.refuse(r, code, null);
         t.later = .{ .saved = undefined };
         return (try t.validate(r, null)).?;

@@ -46,11 +46,8 @@ pub fn outputFact(purpose: Purpose, calls: u64) OutputFact {
     return if (purpose == .compaction) .compacted else if (calls != 0) .tool_proposals else .answer;
 }
 
-/// Who writes a compaction: the provider's opaque compaction item, or the Host's summary request, whose accepted
-/// output is an ordinary message.
 pub const Writer = enum { provider, host };
 
-/// What an Operation's accepted output must be.
 pub const Candidate = enum {
     assistant_response,
     provider_compaction,
@@ -78,7 +75,6 @@ pub const Candidate = enum {
     }
 };
 
-/// The counts settlement reads from a candidate output's items and parts.
 pub const OutputShape = struct {
     compactions: u64 = 0,
     empty_compactions: u64 = 0,
@@ -89,9 +85,6 @@ pub const OutputShape = struct {
     refusals: u64 = 0,
 };
 
-/// Whether `shape` is an acceptable output for `candidate`. A provider compaction is exactly one non-empty compaction
-/// item and no Actions; a Host summary is exactly one message with text, no refusal, and nothing else that acts or
-/// compacts; an assistant response carries no compaction item.
 fn accepts(candidate: Candidate, shape: OutputShape) bool {
     if (shape.empty_compactions != 0) return false;
     return switch (candidate) {
@@ -102,7 +95,6 @@ fn accepts(candidate: Candidate, shape: OutputShape) bool {
     };
 }
 
-/// What a codec decodes an Operation's response as: a summary the Host writes is an ordinary assistant response.
 pub fn decodedAs(purpose: Purpose, host_compacts: bool) Purpose {
     return if (purpose == .compaction and !host_compacts) .compaction else .assistant_response;
 }
@@ -125,7 +117,6 @@ pub const Previous = struct {
 pub const CompactionFacts = struct {
     previous: ?Previous = null,
     trigger: ?u64,
-    /// The Session's pinned codec compacts (codecs.compacts). A codec that does not never gets a compaction Operation.
     compacts: bool,
     context_changed: bool,
     usage_tokens: ?u64,
@@ -169,6 +160,26 @@ pub fn compactingBytes(facts: CompactionFacts) ?u64 {
     const limit = @as(u128, trigger - pressure) * 4 - estimatedBytes(none) % 4;
     return std.math.cast(u64, limit);
 }
+
+pub const Pressure = enum { weighed, over };
+
+pub const Preparation = struct { matching: bool, ready: bool };
+
+pub const Weighing = union(enum) {
+    unguarded,
+    compact,
+    prepared,
+    candidate: u64,
+
+    pub fn of(purpose: Purpose, compacting: ?u64, pressure: Pressure, preparation: Preparation) Weighing {
+        if (purpose == .compaction) return .unguarded;
+        const limit = compacting orelse return .unguarded;
+        return switch (pressure) {
+            .over => .compact,
+            .weighed => if (preparation.matching and preparation.ready) .prepared else .{ .candidate = limit },
+        };
+    }
+};
 
 test "output facts do not encode the Turn continuation decision" {
     for ([_]Purpose{ .assistant_response, .compaction }) |purpose| {
@@ -317,7 +328,6 @@ test "each candidate accepts exactly its own output shape, and a Host summary th
     const a: Candidate.Verdict = .accepted;
     const c: Candidate.Verdict = .contradictory;
     const again: Candidate.Verdict = .ask_again;
-    // Columns follow Candidate: assistant_response, provider_compaction, host_summary.
     const cases = [_]struct { shape: OutputShape, verdicts: [3]Candidate.Verdict }{
         .{ .shape = summary, .verdicts = .{ a, c, a } },
         .{ .shape = anchor, .verdicts = .{ c, a, c } },
@@ -344,4 +354,27 @@ test "a Host summary decodes as a response" {
     try std.testing.expectEqual(Purpose.compaction, decodedAs(.compaction, false));
     try std.testing.expectEqual(Purpose.assistant_response, decodedAs(.compaction, true));
     for ([_]bool{ false, true }) |has_instructions| try std.testing.expectEqual(Purpose.assistant_response, decodedAs(.assistant_response, has_instructions));
+}
+
+test "an admission inside the compacting band compacts when over, uses a matching ready preparation, or weighs a candidate" {
+    const none: Preparation = .{ .matching = false, .ready = false };
+    const stale: Preparation = .{ .matching = false, .ready = true };
+    const unready: Preparation = .{ .matching = true, .ready = false };
+    const ready: Preparation = .{ .matching = true, .ready = true };
+    const cases = [_]struct { purpose: Purpose, compacting: ?u64, pressure: Pressure, preparation: Preparation, expected: Weighing }{
+        .{ .purpose = .compaction, .compacting = 40, .pressure = .over, .preparation = ready, .expected = .unguarded },
+        .{ .purpose = .compaction, .compacting = 40, .pressure = .weighed, .preparation = ready, .expected = .unguarded },
+        .{ .purpose = .compaction, .compacting = null, .pressure = .weighed, .preparation = none, .expected = .unguarded },
+        .{ .purpose = .assistant_response, .compacting = null, .pressure = .over, .preparation = ready, .expected = .unguarded },
+        .{ .purpose = .assistant_response, .compacting = null, .pressure = .weighed, .preparation = none, .expected = .unguarded },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .over, .preparation = none, .expected = .compact },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .over, .preparation = ready, .expected = .compact },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = ready, .expected = .prepared },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = none, .expected = .{ .candidate = 40 } },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = stale, .expected = .{ .candidate = 40 } },
+        .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = unready, .expected = .{ .candidate = 40 } },
+        .{ .purpose = .assistant_response, .compacting = 0, .pressure = .weighed, .preparation = none, .expected = .{ .candidate = 0 } },
+        .{ .purpose = .assistant_response, .compacting = std.math.maxInt(u64), .pressure = .weighed, .preparation = none, .expected = .{ .candidate = std.math.maxInt(u64) } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.expected, Weighing.of(case.purpose, case.compacting, case.pressure, case.preparation));
 }

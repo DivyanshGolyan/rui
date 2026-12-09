@@ -909,8 +909,6 @@ test "INS-12 every public reader projects parts with their owner" {
             try deleted(case, .private_part);
         }
 
-        /// A database team may delete a message's content or one of its parts (#2371): opening it answers
-        /// not found and the Store stays open; a private part answers SessionDamaged and the Store stays open.
         fn deleted(case: *store_testing.Case, target: enum { part, message, private_part }) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();

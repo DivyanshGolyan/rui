@@ -77,8 +77,6 @@ def assert_reaped(source, description, *, timeout=0.2, required_fields=None, obs
 
 
 def prove_wait_deadline():
-    """An explicit deadline is a claim: only evidence returned before it counts. A timeout only bounds polling:
-    a ready result from an observation that started inside it counts, however late it returns."""
     for budget, deadline in (({}, 8), ({"timeout": 0.5}, 0.5), ({"deadline": 1}, 1)):
         for returned in (deadline - 0.001, deadline, deadline + 0.2):
             for ready in (True, False):

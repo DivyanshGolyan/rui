@@ -10,7 +10,6 @@ notice: ?[]const u8 = null,
 style: vaxis.Style = .{},
 right_style: ?vaxis.Style = null,
 left_inset: u16 = 0,
-/// The cell the gaps show; null is the plain style. The bottom edge of the composer box uses its edge glyph here.
 fill: ?vaxis.Cell = null,
 
 pub fn widget(self: *const Self) vxfw.Widget {
@@ -21,7 +20,6 @@ pub fn rightText(self: *const Self) []const u8 {
     return self.notice orelse self.right;
 }
 
-/// The column the right text starts on in a footer `width` wide, after fitting it beside the inset; controls laid over the right text start here.
 pub fn rightColumn(self: *const Self, ctx: vxfw.DrawContext, width: u16) u16 {
     const start = @min(self.left_inset, width);
     return width - cell_line.fit(ctx, self.rightText(), width - start).width;
