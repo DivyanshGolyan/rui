@@ -144,7 +144,6 @@ shell-decision client.connectRequest
 shell-decision client.discoverUpgradeHosts
 shell-decision client.hostStatusAt
 shell-decision client.runCapture
-shell-decision client.stopHost
 shell-decision client.uploadRequest
 shell-decision client.writeMessageRequest
 shell-decision codex_credentials.Owner.publishBytesObserved
