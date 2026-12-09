@@ -3586,9 +3586,12 @@ fn dropOpenRequest(self: *Self) void {
     _ = self.asks.update(.dropped);
 }
 
-/// A revealed row is the feed's selected item, opened in place when it opens there: a tool row or a collapsed message.
+/// A revealed row is the feed's selected item, its closed group opened, and the row opened in place when it opens
+/// there: a tool row or a collapsed message.
 fn landOn(self: *Self, landed: ?feed_window.Key) void {
     const key = landed orelse return;
+    // A step of a closed group shows once its group opens.
+    if (self.screen.feed.closedGroupAround(key)) |head| self.toggleGroup(head);
     self.app_content.select(.{ .key = key });
     const item = self.screen.feed.itemAct(key) orelse return;
     if (item.open) return;
@@ -4262,6 +4265,31 @@ test "a landed reveal selects its row and opens a closed tool row or a collapsed
             try std.testing.expectEqualDeep(asked, held.self.asks.queued.ready.target);
         } else try std.testing.expect(held.self.asks.queued == .none);
     }
+}
+
+test "a landed reveal on a step of a closed group opens the group, selects the step and opens it" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const document = try std.testing.allocator.create(viewport.Document);
+    defer std.testing.allocator.destroy(document);
+    const rows = [_]struct { key: u64, text: []const u8, joins: bool }{
+        .{ .key = 10, .text = "user\n", .joins = false },
+        .{ .key = 20, .text = tool_fold.heading_marker ++ "✓ Read the configuration\n", .joins = true },
+        .{ .key = 30, .text = tool_fold.heading_marker ++ "× Fail with an excerpt\n", .joins = true },
+        .{ .key = 40, .text = "answer\n", .joins = false },
+    };
+    for (rows, 0..) |row, at| {
+        document.* = .{ .width_method = held.screen.vx.caps.unicode };
+        try document.append(row.text);
+        try document.prepare();
+        try held.screen.feed.append(&.{.{ .key = .{ .position = row.key }, .text = feed_window.Text.fromDocument(document), .tight = true, .at = 100 + at, .joins_group = row.joins }});
+    }
+    const head = held.screen.feed.closedGroupAround(.{ .position = 30 }).?;
+    try std.testing.expect(held.screen.feed.closedGroupAround(.{ .position = 40 }) == null);
+    held.self.landOn(.{ .position = 30 });
+    try std.testing.expect(held.screen.feed.groupOpen(head));
+    try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = 30 } }, held.self.app_content.selectedSpot().?);
+    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 30 }, .open = true } }, held.self.asks.queued.ready.target);
 }
 
 test "Activity reveal retains the exact folded row while surrounding rows exceed the window" {
