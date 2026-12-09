@@ -1922,7 +1922,8 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     const cases = [_]Case{
         .{ .width = 48, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
         .{ .width = 48, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
-        .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 9 }, .text = "zig build\n  build ok" },
+        // The open step's later line sits under the step's words, four cells in.
+        .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 13 }, .text = "zig build\n  build ok" },
         .{ .width = 48, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
         .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 4, 7 }, .text = "Read the project configuration file" },
         .{ .width = 20, .from = .{ 3, 4 }, .to = .{ 5, 16 }, .text = "configuration file\nRun zig build" },
