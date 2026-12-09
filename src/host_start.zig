@@ -4773,3 +4773,25 @@ test "command key deadline stops running commands and descendants holding stdout
         try dir.dir.deleteFile(io, "hold");
     }
 }
+
+test "a failed handover is unconfirmed only where the old Host may still be running, and a refusal is the child's" {
+    const activation = @import("host_activation.zig");
+    const cause = try protocol.Bounded(64).from("OutOfMemory");
+    const Row = struct { selected: activation.Selected, kind: HostLaunchResult.Cause.Kind, err: anyerror };
+    const rows = [_]Row{
+        .{ .selected = .{ .outcome = .{ .unconfirmed = .verifying } }, .kind = .setup, .err = error.HostRestartUnconfirmed },
+        .{ .selected = .{ .outcome = .{ .faulted = .{ .effect = .stop, .cause = cause } } }, .kind = .setup, .err = error.HostRestartUnconfirmed },
+        .{ .selected = .{ .outcome = .{ .faulted = .{ .effect = .resolve_target, .cause = cause } } }, .kind = .setup, .err = error.HostRestartFailed },
+        .{ .selected = .{ .outcome = .{ .failed = .stopping } }, .kind = .setup, .err = error.HostRestartFailed },
+        .{ .selected = .{ .failed = .of(.observation, error.OutOfMemory) }, .kind = .setup, .err = error.HostRestartFailed },
+        .{ .selected = .{ .failed = .of(.selection, error.NoVerifiedRelease) }, .kind = .setup, .err = error.HostRestartFailed },
+        .{ .selected = .{ .outcome = .{ .refused = .{ .stage = .starting, .failure = start_report.Failure.init(.settings_invalid, "refused") } } }, .kind = .child_refused, .err = error.HostStartupFailed },
+    };
+    for (rows) |row| {
+        var result: HostLaunchResult = .failed(.setup, error.HostStartupFailed);
+        handoverFailed(&result, row.selected);
+        try std.testing.expectEqual(row.kind, result.outcome.failed.cause.kind);
+        try std.testing.expectEqual(row.err, result.outcome.failed.cause.err);
+        try std.testing.expect(result.outcome.failed.detail == .handover);
+    }
+}

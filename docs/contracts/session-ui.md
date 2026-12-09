@@ -130,7 +130,8 @@ A turn still working folds its finished steps like a finished one.
 A step heading too wide for its row drops the duration and wraps under its text, and its rows are one target: the pointer on any of them lights them all, as it does for any wrapped heading.
 A step group's count and duration are derived at draw time, never stored.
 Copying across a closed group copies its hidden text.
-Opening tool output changes neither the Store, model-facing text nor the wire protocol.
+Opening tool output, or a long sent message's whole text, changes neither the Store, model-facing text nor the wire protocol.
+A sent message opens in place under the same open set as tool rows, and ends in a mark that closes it; an answer cut at the feed's row limit still opens on a Message page.
 Row text is a function of its Activity row and the open facts.
 The open sets change only when a toggle's read lands: a failed, cancelled or superseded read leaves the row as it was.
 Neither open set nor any output is saved.
