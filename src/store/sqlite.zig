@@ -6,6 +6,7 @@ const isBounded = @import("../bounded.zig").isBounded;
 const model_capability = @import("../model_capability.zig");
 const provider_name = @import("../provider_name.zig");
 const rsql = @import("rsql.zig");
+const session_head = @import("../session_head.zig");
 const isBlob = rsql.isBlob;
 const store_schema = @import("schema.zig");
 const change_ring = @import("../change_ring.zig");
@@ -397,7 +398,7 @@ pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row) erro
     const info = @typeInfo(Row).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
         decodeValue(Field, statement, column, &@field(row, name)) catch return error.CorruptStore;
-        column += if (Field == rsql.SessionHead) 3 else 1;
+        column += if (Field == rsql.SessionHead) rsql.session_head_names.len else 1;
     }
 }
 
@@ -409,6 +410,7 @@ fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out:
             .ref = ref[0..@sizeOf(@FieldType(rsql.SessionHead, "ref"))].*,
             .workspace_key = .of(try readPositive(statement, column + 1)),
             .next_position = .of(try readPositive(statement, column + 2)),
+            .state = if (c.sqlite3_column_type(statement, column + 3) == c.SQLITE_NULL) null else session_head.encoding.decode(columnBytes(statement, column + 3)),
         };
         return;
     }

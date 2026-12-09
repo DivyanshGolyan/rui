@@ -2168,4 +2168,14 @@ pub const steps = [_]Step{
             "CREATE INDEX model_call_import_ordinal ON model_call(session_ref,import_ordinal)",
         },
     },
+    .{
+        // Each Session's head (session_head.zig): nullable with no CHECK, no key and no foreign key, so MySQL adds it
+        // in place (Store rule 4). Every head starts NULL, and the Store derives it at the next open.
+        .sqlite = &.{
+            "ALTER TABLE session ADD COLUMN head BLOB CHECK(head IS NULL OR length(head) BETWEEN 2 AND 83)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session ADD COLUMN head VARBINARY(83) AFTER updated_at",
+        },
+    },
 };

@@ -20,7 +20,7 @@ const statementWorkSince = shared_fixtures.statementWorkSince;
 
 /// The one statement the obligation reconciliation reads a level of Sessions with: its cost is what must stay flat in
 /// a Session's children and in its finished Actions.
-const reconcile_read = "SELECT s.session_ref,s.workspace_key,s.next_position,s.parent_ref";
+const reconcile_read = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,s.parent_ref";
 
 const DescendantHistory = enum { settled, queued, active };
 

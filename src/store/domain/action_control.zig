@@ -14,13 +14,13 @@ const content_domain = @import("content.zig");
 const turn_domain = @import("turn.zig");
 
 const target = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position FROM session WHERE session_ref=?1",
+    .sql = "SELECT session_ref,workspace_key,next_position,head FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead },
     .cardinality = .optional,
 });
 const facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,action.parent_operation_id,operation.turn_id," ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,action.parent_operation_id,operation.turn_id," ++
         "action.background_position,action.acceptance_position," ++ action_domain.coreCallSql(2) ++ " AS core_tool," ++
         rules.render(action_domain.actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref WHERE action.action_id=?1",
@@ -151,7 +151,7 @@ pub const Control = struct {
             .selected => |selected| selected,
             .background => selected: {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
-                const position = try background(r, .{ .action_id = request.action_id, .turn_id = found.turn_id.get(), .session = found.session }, &t.content, t.text);
+                const position = try background(r, .{ .action_id = request.action_id, .operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get(), .session = found.session }, &t.content, t.text);
                 break :selected .{ .kind = .background, .position = position };
             },
             .refused => unreachable,
@@ -181,7 +181,7 @@ pub const Control = struct {
     }
 };
 
-pub const Live = struct { action_id: u64, turn_id: u64, session: rsql.SessionHead };
+pub const Live = struct { action_id: u64, operation_id: u64, turn_id: u64, session: rsql.SessionHead };
 
 /// Background a live Action: `receipt` (looked up in an earlier round) becomes the call's
 /// result for the model and its Turn continues. Returns the receipt's Session position.
@@ -189,7 +189,8 @@ pub fn background(r: anytype, live: Live, receipt: *content_domain.Import, text:
     const content_id = try content_domain.importBytes(r, receipt, text);
     const position = try (try r.positions(live.session)).take(1);
     r.write(accept_background, .{ .action_id = live.action_id, .session = live.session, .content_id = content_id, .position = position });
-    turn_domain.queueContinuation(r, live.turn_id, live.session);
+    (try r.positions(live.session)).event(.{ .call_answered = .{ .operation = live.operation_id } });
+    try turn_domain.queueContinuation(r, live.turn_id, live.session);
     return position;
 }
 

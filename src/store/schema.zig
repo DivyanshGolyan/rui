@@ -2627,7 +2627,7 @@ fn isStampIndex(comptime index: Index) bool {
 
 /// Takes the import-ordinal steps back out of a fresh SQLite Store, so a test can recreate a format from before them.
 /// The index over the column goes first, because SQLite refuses to drop a column an index still names.
-pub const drop_import_ordinal_for_testing: []const u8 = "DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
+pub const drop_import_ordinal_for_testing: []const u8 = "ALTER TABLE session DROP COLUMN head;DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
 
 /// Takes the stamp step back out of a fresh SQLite Store, so a test can recreate a format from before it.
 pub const unstamp_for_testing = blk: {

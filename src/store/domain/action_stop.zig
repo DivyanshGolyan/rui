@@ -12,7 +12,7 @@ const rsql = @import("../rsql.zig");
 const rules = @import("../rules/rule.zig");
 
 const target = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,a.parent_operation_id,op.turn_id,a.attempt_ordinal,a.acceptance_position," ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,a.parent_operation_id,op.turn_id,a.attempt_ordinal,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
         rules.render(action.directStop("a")) ++ " AS selected " ++
         "FROM action_operation a JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
         "JOIN session s ON s.session_ref=a.session_ref WHERE a.action_id=?1",
@@ -23,6 +23,7 @@ const target = rsql.Read(.{
         turn_id: rsql.Positive,
         attempt_ordinal: u64,
         acceptance_position: ?rsql.Positive,
+        background: bool,
         selected: bool,
     },
     .cardinality = .optional,
@@ -137,7 +138,7 @@ pub const Stop = struct {
         const found = t.target.?;
         if (at == .content) {
             const content_id = try content.importBytes(r, &t.content, stopped_text);
-            try action.queueResolution(r, .{ .action_id = id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, .cancelled, content_id, .call_line);
+            try action.queueResolution(r, .{ .action_id = id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, .cancelled, content_id, .call_line, found.background);
             if (r.faults().before_commit) return error.InjectedCommitFailure;
             return .commit;
         }

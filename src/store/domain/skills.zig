@@ -38,7 +38,7 @@ pub fn sourcesConsistentSql(comptime session: []const u8, comptime scope: []cons
 pub const latest = rsql.Read(.{
     // The catalog the Session offers now is the one its newest skills entry announced; a catalog that offers none
     // was written without an entry and reads as no catalog (#2369).
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.workspace," ++ content.Field.columns("catalog", "head.catalog_content_id") ++ "," ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,s.workspace," ++ content.Field.columns("catalog", "head.catalog_content_id") ++ "," ++
         "CASE WHEN head.entry_ordinal IS NOT NULL AND " ++ instructionConsistentSql("head") ++ " THEN 1 ELSE 0 END AS source_consistent " ++
         "FROM session s LEFT JOIN conversation_entry head ON head.session_ref=s.session_ref AND head.session_position=" ++
         "(SELECT max(newest.session_position) FROM conversation_entry newest WHERE newest.session_ref=s.session_ref AND newest.catalog_content_id IS NOT NULL) " ++
@@ -433,7 +433,7 @@ pub const SettleTool = struct {
             .outcome => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
                 const outcome_id = try content.importBytes(r, &t.outcome, t.bytes);
-                try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.succeeded) .succeeded else .failed, outcome_id, .call_line);
+                try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.succeeded) .succeeded else .failed, outcome_id, .call_line, t.facts.?.background);
                 if (r.faults().before_commit) return error.InjectedCommitFailure;
                 return .commit;
             },

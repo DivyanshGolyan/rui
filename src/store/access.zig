@@ -11,6 +11,7 @@ const pass_plan = @import("pass_plan.zig");
 const write_batch = @import("write_batch.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
 const tool_set = @import("domain/tool_set.zig");
+const session_head = @import("../session_head.zig");
 
 pub const Mode = pass_plan.Mode;
 
@@ -19,6 +20,29 @@ pub const Failure = engine.Failure;
 pub const Positions = struct {
     head: rsql.SessionHead,
     taken: u64 = 0,
+    /// The Session's head with the events this Access's writes stated folded in; null while the Store has not
+    /// derived it.
+    state: ?session_head.Head = null,
+    /// The head's bytes, which the queued write reads in place until the Access ends.
+    encoded: ?session_head.encoding.Bytes = null,
+
+    fn of(head: rsql.SessionHead) Positions {
+        return .{ .head = head, .state = head.state };
+    }
+
+    /// Folds what a queued write did to the Session into the head the Access writes for it. A Session whose head
+    /// the Store has not derived keeps none: the Store derives it at its next open.
+    pub fn event(self: *Positions, change: session_head.Event) void {
+        if (self.state) |state| self.state = session_head.transition(state, change);
+    }
+
+    /// Whether the claim's Session row must be written: positions were taken, or its head moved.
+    fn writes(self: *const Positions) bool {
+        if (self.taken != 0) return true;
+        const state = self.state orelse return false;
+        const stored = self.head.state orelse return true;
+        return !std.meta.eql(state, stored);
+    }
 
     pub fn take(self: *Positions, count: u64) error{SessionPositionExhausted}!u64 {
         const first = self.head.next_position.get() + self.taken;
@@ -34,8 +58,8 @@ pub const Positions = struct {
 };
 
 const advance = rsql.Write(.{
-    .sql = "UPDATE session SET next_position=?3 WHERE session_ref=@session(?1) AND next_position=?2",
-    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64 },
+    .sql = "UPDATE session SET next_position=?3,head=?4 WHERE session_ref=@session(?1) AND next_position=?2",
+    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64, head: ?[]const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -283,7 +307,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.touch(head);
             for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &head.ref)) return claim;
             if (a.claimed == a.claims.len) return error.TooManyPositionClaims;
-            a.claims[a.claimed] = .{ .head = head };
+            a.claims[a.claimed] = .of(head);
             a.claimed += 1;
             return &a.claims[a.claimed - 1];
         }
@@ -473,9 +497,11 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             if (a.failure) |err| return err;
-            for (a.claims[0..a.claimed]) |*claim| if (claim.taken != 0) {
+            for (a.claims[0..a.claimed]) |*claim| if (claim.writes()) {
                 const expected = claim.head.next_position.get();
-                _ = a.queueStatement(advance, &.{ .session = claim.head, .expected = expected, .next = expected + claim.taken }, runWrite(advance), .{ .none = {} });
+                claim.encoded = if (claim.state) |state| session_head.encoding.encode(state) else null;
+                const head: ?[]const u8 = if (claim.encoded) |*bytes| bytes.slice() else null;
+                _ = a.queueStatement(advance, &.{ .session = claim.head, .expected = expected, .next = expected + claim.taken, .head = head }, runWrite(advance), .{ .none = {} });
             };
             if (mode != .single and a.obligation_count != 0) {
                 try a.reconcileObligations();
