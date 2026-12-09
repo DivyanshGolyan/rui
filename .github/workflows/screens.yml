@@ -11,15 +11,15 @@ permissions:
   pull-requests: read
   actions: write
 
-concurrency:
-  group: screens-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   capture:
     if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'edited' || github.event.changes.body != null) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # On the job, so an event whose job is skipped (a title edit) never cancels a running capture.
+    concurrency:
+      group: screens-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       PR: ${{ github.event.pull_request.number }}
@@ -76,7 +76,7 @@ jobs:
           echo "VERIFY_RUI_CACHE=$RUNNER_TEMP/verify-rui" >> "$GITHUB_ENV"
           export VERIFY_RUI_CACHE="$RUNNER_TEMP/verify-rui"
           bash src/fetch_screen_dependencies.sh
-          .claude/skills/verify-rui/scripts/verify-rui build --here $([ "$UPGRADE" = true ] && echo --upgrade)
+          .claude/skills/verify-rui/scripts/verify-rui build "$HEAD_SHA" --source "$GITHUB_WORKSPACE" $([ "$UPGRADE" = true ] && echo --upgrade)
       - name: Capture the named states
         id: frames
         if: ${{ steps.select.outputs.states != '' }}
