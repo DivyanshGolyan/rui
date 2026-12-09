@@ -1,6 +1,3 @@
-//! The execution loop's per-call slots, indexed by custody token, with every kind of slot on its own list.
-//! A pass visits only the slots of the kind it serves, and asks counts instead of walking every running call,
-//! so the loop's cost follows the work in front of it rather than how many calls are running.
 const std = @import("std");
 
 pub fn Table(comptime Slot: type) type {
@@ -9,10 +6,8 @@ pub fn Table(comptime Slot: type) type {
     return struct {
         const Self = @This();
 
-        /// A zeroed Entry is a free slot on no list, so tables can live in lazily mapped zero pages.
         pub const Entry = struct {
             slot: Slot = .free,
-            /// Neighbours on this slot's kind list, stored as index + 1 so zero ends the list.
             previous: u32 = 0,
             next: u32 = 0,
         };
@@ -32,7 +27,6 @@ pub fn Table(comptime Slot: type) type {
             return &self.entries[index].slot;
         }
 
-        /// Takes in more entries after the existing ones, which stay where they are; the new ones must be free.
         pub fn extend(self: *Self, entries: []Entry) void {
             std.debug.assert(entries.ptr == self.entries.ptr and entries.len >= self.entries.len);
             self.entries = entries;
@@ -45,7 +39,6 @@ pub fn Table(comptime Slot: type) type {
             return index;
         }
 
-        /// The one way a slot changes, so its list always matches its kind.
         pub fn set(self: *Self, slot: *Slot, value: Slot) void {
             const index = self.indexOf(slot);
             const from = std.meta.activeTag(slot.*);
@@ -55,7 +48,6 @@ pub fn Table(comptime Slot: type) type {
             if (from != to) self.link(index, to);
         }
 
-        /// Moves a slot to the back of its kind's list, so the next walk reaches it last.
         pub fn requeue(self: *Self, slot: *Slot) void {
             const index = self.indexOf(slot);
             const kind = std.meta.activeTag(slot.*);
@@ -73,8 +65,6 @@ pub fn Table(comptime Slot: type) type {
             return if (head == 0) null else &self.entries[head - 1].slot;
         }
 
-        /// Visits each slot of `kind` oldest first. The visited slot may change kind; a pass that
-        /// changes a slot it has not reached yet ends the walk early, and the next pass sees the rest.
         pub fn each(self: *Self, kind: Kind) Iterator {
             return .{ .table = self, .kind = kind, .next_index = self.lists.get(kind).first };
         }

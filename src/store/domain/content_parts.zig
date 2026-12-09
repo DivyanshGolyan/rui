@@ -399,7 +399,6 @@ pub fn publicValue(row: *const content.content_metadata.Row, owner: ?content_val
     };
 }
 
-/// The public value of content a database team may have deleted, or that it is unavailable.
 pub fn publicAvailable(field: content.Field, owner: ?content_value.Owner) error{CorruptStore}!content_value.Available {
     return switch (field) {
         .present => |found| .{ .value = try publicValue(&found.metadata, owner) },

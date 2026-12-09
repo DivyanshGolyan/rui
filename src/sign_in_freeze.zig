@@ -1,6 +1,3 @@
-//! What a sign-in attempt is frozen with: the connection frozen for OpenAI run again, the account
-//! its method names, or the API form read in its fields' order.
-
 const std = @import("std");
 const core = @import("sign_in.zig");
 const Attempt = core.Attempt;
@@ -8,23 +5,15 @@ const Action = core.Action;
 const Field = core.Field;
 const Provider = core.Provider;
 
-/// What an attempt is frozen with.
 pub const Freeze = union(enum) {
-    /// Nothing to run again: no saved connection was frozen for OpenAI.
     nothing,
-    /// Run again the connection last frozen for OpenAI, with its saved key.
     again,
-    /// The selectors, for this provider.
     account: Provider,
-    /// The API form, as `formModel` reads it.
     form,
 };
 
-/// The connection the last attempt froze, and whether its settings are saved.
 pub const Frozen = struct { provider: ?Provider = null, saved: bool = false };
 
-/// A recheck, or a retry over a saved connection, runs the frozen OpenAI connection again; an API key
-/// attempt reads the form; any other freezes the account its method or reused connection names.
 pub fn freeze(attempt: Attempt, action: Action, frozen: Frozen) Freeze {
     if (attempt == .recheck or (attempt == .existing and action != .reuse and frozen.saved)) {
         return if (frozen.provider == .openai and frozen.saved) .again else .nothing;
@@ -38,30 +27,20 @@ pub fn freeze(attempt: Attempt, action: Action, frozen: Frozen) Freeze {
     } };
 }
 
-/// What the API form holds when Connect freezes it.
 pub const FormFacts = struct {
-    /// The first refused field (`Refused.first`).
     refused: ?Field = null,
-    /// The endpoint is kept, or the typed base URL makes a valid one.
     endpoint_valid: bool = true,
-    /// The endpoint is not OpenAI's own.
     custom: bool = false,
-    /// The form submits one valid key, typed or saved.
     key: bool = true,
-    /// The typed model.
     model: []const u8 = "",
-    /// The model OpenAI's own endpoint serves when none is typed; the shell reads it from the product's defaults.
     recommended: []const u8 = "",
 };
 
 pub const FormAnswer = union(enum) {
-    /// Focus `field`; `issue` replaces the page's words, which a refused field leaves as they are.
     invalid: struct { field: Field, issue: ?[]const u8 = null },
-    /// The model to freeze: the typed one, else the recommended one on OpenAI's own endpoint.
     model: []const u8,
 };
 
-/// Connect stops at the first refused field, then the endpoint, the key and the model, in that order.
 pub fn formModel(facts: FormFacts) FormAnswer {
     if (facts.refused) |field| return .{ .invalid = .{ .field = field } };
     if (!facts.endpoint_valid) return .{ .invalid = .{ .field = .base, .issue = "Use an HTTPS base URL without credentials, query or fragment." } };

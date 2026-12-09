@@ -63,7 +63,6 @@ pub fn order(left_rank: Rank, left_name: []const u8, right_rank: Rank, right_nam
 
 pub const max_prefix_bytes = 64;
 
-/// A typed skill name prefix, copied so a read on another thread keeps it while the draft changes.
 pub const Prefix = struct {
     bytes: [max_prefix_bytes]u8 = undefined,
     len: u8 = 0,
@@ -79,12 +78,10 @@ pub const Prefix = struct {
     }
 };
 
-/// One skill read to start: its number and the prefix it asks about, owned by the value.
 pub const Ask = struct {
     read: u64,
     prefix: Prefix,
 
-    /// The typed name the read asks the Host about.
     pub fn name(self: *const Ask) []const u8 {
         return self.prefix.slice();
     }
@@ -127,8 +124,6 @@ pub const Reads = struct {
         return typed.len <= max_prefix_bytes and !self.failedFor(typed) and self.covering(typed) == null;
     }
 
-    /// The next read to start for the caret's word, if any: one at a time, never while an update or a
-    /// lost Host holds the chat, and never for a name the held page answers or a read already failed.
     pub fn next(self: *Reads, typed: ?[]const u8, held: bool) ?Ask {
         if (held) return null;
         return self.ask(typed orelse return null);
@@ -136,19 +131,15 @@ pub const Reads = struct {
 
     pub const Ended = union(enum) {
         answered: skill_suggestions.Page,
-        /// `transport` says the Host's line failed under the read; `host_linked` says a Host link can be told.
         failed: struct { cancelled: bool = false, transport: bool = false, host_linked: bool = false },
     };
 
     pub const Settled = union(enum) {
         none,
-        /// A page no longer held; the shell frees it.
         free: skill_suggestions.Page,
-        /// The Host's line dropped: tell the link, and the same name may be asked again once it is back.
         host_lost,
     };
 
-    /// How the read `asked` started ended, with the caret's word as it is now.
     pub fn end(self: *Reads, asked: Ask, ended: Ended, typed: ?[]const u8) Settled {
         const read = asked.read;
         switch (ended) {

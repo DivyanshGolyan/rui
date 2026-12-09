@@ -26,7 +26,6 @@ pub const Positions = struct {
         return first;
     }
 
-    /// Queue the ending forward for a Turn of this Session. Queued statements read the session ref in place, so the ref must stay in this Positions.
     pub fn queueEnding(self: *Positions, a: anytype, turn_id: u64) !void {
         try forward.queue(a, &self.head.ref, &self.head.ref, .ending, turn_id);
     }
@@ -480,7 +479,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 try a.reconcileObligations();
             }
             if (mode != .single) {
-                // The open transaction saves the highest identity of each column it issued (IdentityMarks).
                 const values = a.store.identities();
                 if (values.taken.count() != 0) {
                     var marks: store_core.IdentityMarks.Args = undefined;
@@ -550,7 +548,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             const touched = &a.store.touched;
             if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
             if (reads_only or mode == .single) return;
-            // The reconciliation writes the Sessions it decided; they are changed rows, not new obligation work.
             if (a.reconciling) return;
             for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known.ref, &head.ref)) return;
             if (a.obligation_count == a.obligation_heads.len) {
@@ -568,14 +565,11 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.touch(head);
         }
 
-        /// Records a Session the obligation reconciliation decided, which it may not have written, as changed.
         pub fn obligationTouch(a: *Self, head: rsql.SessionHead) void {
             const touched = &a.store.touched;
             if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
         }
 
-        /// Runs what is queued, so the next statement reads what the queued writes left. The obligation
-        /// reconciliation takes one of these for each level of parents it walks.
         pub fn stepQueued(a: *Self) Error!void {
             comptime std.debug.assert(!reads_only and mode != .single);
             a.pass();
