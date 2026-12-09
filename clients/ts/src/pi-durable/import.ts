@@ -204,14 +204,14 @@ export async function importConversation(
  * stands. An abandoned run (`options.signal`) rejects instead, because its caller asked it to stop.
  */
 export async function importAll(host: PiImportHost, storage: PiStorage, options: PiImportOptions): Promise<PiImportAll> {
-	const version = options.version ?? piDurableVersion();
-	const run: PiImportOptions = { ...options, version };
+	const runVersion = options.version ?? piDurableVersion();
+	const pinned: PiImportOptions = { ...options, version: runVersion };
 	const conversations: PiConversationImport[] = [];
 	const failed: { conversationId: number; error: unknown }[] = [];
 	const skipped = noneSkipped();
-	for await (const conversationId of listConversations(storage, run)) {
+	for await (const conversationId of listConversations(storage, pinned)) {
 		try {
-			const imported = await importConversation(host, storage, conversationId, run);
+			const imported = await importConversation(host, storage, conversationId, pinned);
 			if (imported === undefined) throw new Error(`pi-durable conversation ${conversationId} is gone from the storage this run scanned`);
 			conversations.push(imported);
 			addSkipped(skipped, imported.skipped);

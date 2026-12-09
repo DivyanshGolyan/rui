@@ -208,7 +208,8 @@ pub const Pending = struct {
                 .entries = entries,
                 .arena = room[0..arena_bytes],
                 .answer = if (target == .http) room[arena_bytes..][0..answer_bytes] else &.{},
-                .request = if (target == .http) room[arena_bytes + answer_bytes ..] else &.{},
+                .request = if (target == .http) room[arena_bytes + answer_bytes ..][0..request_bytes] else &.{},
+                .token = if (target == .http) room[arena_bytes + answer_bytes + request_bytes ..] else &.{},
             },
         ) catch {
             pages.unmapZeroed(room);

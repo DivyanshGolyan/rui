@@ -1,0 +1,17 @@
+{
+  "declaration": [
+    {
+      "name": "alpha",
+      "description": "Alpha runs the first app tool.",
+      "input_schema": { "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] },
+      "replay": "safe",
+      "restart_limit": 2,
+      "wait_ms": 5000
+    },
+    { "name": "beta", "description": "Beta has the default policy.", "input_schema": { "type": "object" } }
+  ],
+  "digests": {
+    "alpha": "bff456b1588283b5bcb3927319c37287dbdd91f8067e7342efed86ba95ed0c9c",
+    "beta": "d6550c8e402c0f48a42b97754d157d9b67fac73cd30e9a0730d9612654d0b178"
+  }
+}

@@ -223,7 +223,8 @@ export class PiTranslator {
 					this.skipped.call += 1;
 					continue;
 				}
-				if (outstanding.has(call.call_id) || replies.some((reply) => reply.kind === "call" && reply.call_id === call.call_id)) {
+				const repeatedCallId = (id: string) => outstanding.has(id) || replies.some((reply) => reply.kind === "call" && reply.call_id === id);
+				if (repeatedCallId(call.call_id)) {
 					this.skipped.call += 1;
 					continue;
 				}
