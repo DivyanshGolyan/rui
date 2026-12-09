@@ -601,7 +601,7 @@ fn rederiveHeads(storage: *Store) !void {
         var ids: [8]change_ring.Id = undefined;
         for (rows, ids[0..rows.len]) |row, *id| id.* = row[at].?[0..change_ring.id_bytes].*;
         var heads: [8]?session_head.Head = undefined;
-        try storage.deriveHeadsForTesting(ids[0..rows.len], heads[0..rows.len]);
+        try store_core.deriveHeadsForTesting(storage, ids[0..rows.len], heads[0..rows.len]);
         for (ids[0..rows.len], heads[0..rows.len]) |*id, head| {
             const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
             const hex = std.fmt.bytesToHex(bytes.buffer, .lower);
