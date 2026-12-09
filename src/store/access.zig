@@ -8,6 +8,7 @@ const engine = @import("engine.zig");
 const forward = @import("domain/forward.zig");
 const sqlite = @import("sqlite.zig");
 const pass_plan = @import("pass_plan.zig");
+const write_batch = @import("write_batch.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
 const tool_set = @import("domain/tool_set.zig");
 
@@ -489,9 +490,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 }
             }
             const commits = a.bindCommit();
-            // A held Access's writes carry the dispatch survey as a COMMIT does, so the loop's next
-            // dispatch read finds it kept instead of sending its own message. Nothing queued, no message.
-            if (transacts and (commits or (a.store.engine.batches() and a.queued != 0))) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
+            if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;
             if (commits) {
                 if (a.store.engine.settleCommit()) |_| {
