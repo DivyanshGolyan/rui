@@ -1698,6 +1698,7 @@ test "SH-171 a detached child shares its lane's app tools, as an attached child 
 
 const app_wait_text = "No app claimed this call within 15 minutes.";
 
+/// A lane root with the two app tools in `mode`, and one call to `ask` that the model made.
 fn appCall(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, mode: []const u8, declaration: []const u8, buffer: []u8) !struct { root: []const u8, operation: AttemptBinding, action_id: u64 } {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var key_buffer: [64]u8 = undefined;
@@ -1775,6 +1776,7 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             const decided_ms = 1000 * try store_testing.queryU64(&storage, "SELECT decided_at FROM action_operation WHERE action_id=?1", .{call.action_id});
             try std.testing.expectEqual(decided_ms + tool_record.default_app_wait_ms, due);
             try std.testing.expectEqual(@as(?u64, due), try storage.nextAppCallDue());
+            // Nothing ends before the limit, and an unanswered call holds no Attempt.
             try std.testing.expect(!try storage.expireAppCall(due - 1, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, unresolved, .{call.action_id}));
             try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
@@ -1864,6 +1866,7 @@ test "SH-192 a passed wait whose app call already resolved only ends, and a dele
             try std.testing.expect(try storage.expireAppCall(due, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{call.action_id}));
             try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, call.action_id));
+            // A database team deleted an Action row: its wait goes with it.
             try store_testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{call.action_id});
             try std.testing.expectEqual(@as(?u64, 5), try storage.nextAppCallDue());
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{call.action_id});
@@ -2233,6 +2236,7 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
                     .encoded_arguments = "{}",
                     .decoded_arguments = "{}",
                 }});
+                // The frozen offer made it an app call: it waits as one, then fails at its limit.
                 const app_action = try store_testing.queryU64(&storage, "SELECT a.action_id FROM action_operation a WHERE a.app_wait_ms IS NOT NULL AND a.parent_operation_id=?1 AND a.resolution_code IS NULL", .{binding.operation_id});
                 try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, app_action)).?, .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code='failed'", .{binding.operation_id}));
@@ -2261,6 +2265,7 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
 const app_call_domain = @import("../domain/app_call.zig");
 const app_call_steps = @import("../domain/app_call_steps.zig");
 
+/// The record digest an app serving the `ask` tool of `two_app_tools` names in its claim.
 fn askDigest() [32]u8 {
     return tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" });
 }
@@ -2280,16 +2285,20 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             const now = (try waitUntil(&storage, call.action_id)).? - 1;
             const first = (app_call_domain.Claimant{ .instance = hostId(1), .line = 1 }).handle(1);
             const second = (app_call_domain.Claimant{ .instance = hostId(1), .line = 2 }).handle(1);
+            // A claimant serving another declaration of the tool gets nothing.
             const other = tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask differently.", .input_schema = "{\"type\":\"object\"}" });
             try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.claimAppCall(call.root, &.{other}, &first, now, .{}));
             const claimed = (try storage.claimAppCall(call.root, &.{ other, askDigest() }, &first, now, .{})).?;
             const binding = claimed.binding;
             try std.testing.expectEqual(call.action_id, binding.action_id);
             try std.testing.expectEqualStrings("ask", claimed.name.slice());
+            // A retried claim with the same handle gets the same call back.
             const again = (try storage.claimAppCall(call.root, &.{askDigest()}, &first, now, .{})).?;
             try std.testing.expectEqual(binding, again.binding);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ call.action_id, @as([]const u8, &first) }));
+            // The second claim finds the call taken; a claim past the wait finds nothing either.
             try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.claimAppCall(call.root, &.{askDigest()}, &second, now, .{}));
+            // An answer with no claimant, another line's answer, then the claimant's, then a repeat.
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttempt(binding, .succeeded, "nobody's", .{}));
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "theirs" }, .claimant = &second }, .{}));
             try std.testing.expectEqual(binding, (try storage.heldAppCall(&first)).?.binding);
@@ -2299,9 +2308,11 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             try resolutionText(&storage, call.action_id, "answered");
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{call.action_id}));
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "again" }, .claimant = &first }, .{}));
+            // The answered call's wait passes harmlessly.
             try std.testing.expect(try storage.expireAppCall(now + 1, .{}));
             try resolutionText(&storage, call.action_id, "answered");
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
+            // A call in a stopped Session is never offered.
             var stopped_buffer: [128]u8 = undefined;
             const stopped = try appCall(&storage, &tmp, "sh193-stopped", "bypass", two_app_tools, &stopped_buffer);
             var stop = try shared_fixtures.completeSessionStop("sh193-stop", stopped.root);
@@ -2329,6 +2340,7 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
             const gone: app_call_domain.Claimant = .{ .instance = hostId(6), .line = 1 };
             const handles = [_][32]u8{ live.handle(1), neighbour.handle(1), gone.handle(1), neighbour.handle(2) };
             for (calls, handles) |call, handle| try std.testing.expectEqual(call.action_id, (try storage.claimAppCall(call.root, &.{askDigest()}, &handle, now, .{})).?.binding.action_id);
+            // Line 1 closes while line 2 stays open: only line 1's claim ends, and no other instance's.
             storage.instance[0..4].* = .{ 0, 0, 0, 7 };
             const OnlyLineTwo = struct {
                 fn contains(_: *const anyopaque, line: u64) bool {
@@ -2341,10 +2353,12 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{calls[0].action_id}));
             try resolutionText(&storage, calls[0].action_id, app_call_domain.cut_off_text);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ calls[1].action_id, @as([]const u8, &handles[1]) }));
+            // A Host start ends the earlier instance's claim and spares this instance's lines.
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
             try resolutionText(&storage, calls[2].action_id, tool_record.Runner.app.indeterminateText());
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ calls[1].action_id, @as([]const u8, &handles[1]) }));
+            // A claimed call whose wait passes ends indeterminate, naming the stage.
             const due = (try waitUntil(&storage, calls[3].action_id)).?;
             while (try storage.expireAppCall(due, .{})) {}
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{calls[3].action_id}));
@@ -2357,6 +2371,7 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
 
 const safe_ask_tool = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":1}]";
 
+/// A Host instance id whose claimant number is `number`.
 fn hostId(number: u8) [16]u8 {
     return .{ 0, 0, 0, number } ++ @as([12]u8, @splat(0));
 }
@@ -2383,6 +2398,7 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             const first = (app_call_domain.Claimant{ .instance = hostId(7), .line = 1 }).handle(1);
             const second = (app_call_domain.Claimant{ .instance = hostId(7), .line = 2 }).handle(1);
             const binding = (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &first, now, .{})).?.binding;
+            // Its line closes: the call is offered again, with one restart spent and its wait started over.
             const NoLine = struct {
                 fn contains(_: *const anyopaque, _: u64) bool {
                     return false;
@@ -2392,14 +2408,17 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{call.action_id}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT app_restarts_left FROM action_operation WHERE action_id=?1", .{call.action_id}));
             try std.testing.expect((try waitUntil(&storage, call.action_id)) != null);
+            // The first claimant's late answer settles nothing; a new claim gets the same call.
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "late" }, .claimant = &first }, .{}));
             try std.testing.expectEqual(call.action_id, (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &second, now, .{})).?.binding.action_id);
+            // A Host start finds it held by an earlier instance, with no restarts left: it fails at its limit.
             storage.instance[0..4].* = .{ 0, 0, 0, 8 };
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{call.action_id}));
             try resolutionText(&storage, call.action_id, app_call_domain.restart_limit_text);
 
+            // A claimed safe call in a stopped Session ends as before and is never offered again.
             var stopped_buffer: [128]u8 = undefined;
             const stopped = try appCall(&storage, &tmp, "sh195-stopped", "bypass", safe_ask_tool, &stopped_buffer);
             const held = (app_call_domain.Claimant{ .instance = hostId(8), .line = 3 }).handle(1);
@@ -2454,6 +2473,7 @@ test "SH-197 after a real Store reopen clears every claim, recovery still offers
             const claimant: app_call_domain.Claimant = .{ .instance = hostId(7), .line = 1 };
             _ = (try storage.claimAppCall(safe.root, &.{safeAskDigest()}, &claimant.handle(1), now, .{})).?;
             _ = (try storage.claimAppCall(unsafe.root, &.{askDigest()}, &claimant.handle(2), now, .{})).?;
+            // The Host stops while the app holds both calls; the next open clears every claim handle.
             try storage.close();
             opened = false;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);

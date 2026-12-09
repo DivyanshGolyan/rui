@@ -67,8 +67,11 @@ pub fn List(comptime Target: type) type {
         pub const Scroll = struct { top: u32, height: u32, pointer_row: i16 };
         pub const Edge = enum { above, below };
         pub const Counts = struct { above: u32, below: u32 };
+        /// An edge's line and the press it makes. A marker with no target stays inert, as a heading or the count-only line does.
         pub const Marker = struct { line: Line, target: ?Target = null };
         pub const Edges = struct { userdata: *const anyopaque, lineFn: *const fn (*const anyopaque, Edge, Range, Counts, std.mem.Allocator) std.mem.Allocator.Error!?Marker };
+        /// The tint each `lit.Look` lays over a row's cells; a plain row keeps its own styles. Only the background,
+        /// reverse and an underline come from a tint, so a lit row keeps its text, weight and ink (lit SUI-246).
         pub const Looks = struct {
             cursor: vaxis.Style = .{},
             hover: vaxis.Style = .{},
@@ -97,6 +100,7 @@ pub fn List(comptime Target: type) type {
         on_press: ?Press = null,
         on_pointer: ?Pointer = null,
         base_style: vaxis.Style = .{},
+        /// The selected row is a cursor the list keeps while the keyboard is elsewhere, not the row Enter acts on.
         kept: bool = false,
         looks: Looks = .{},
         indicator_style: ?vaxis.Style = null,
@@ -106,6 +110,7 @@ pub fn List(comptime Target: type) type {
         list: vxfw.ListView = .{ .children = .{ .slice = &.{} }, .draw_cursor = false },
         shown: Range = .{},
         shown_at: []const Span = &.{},
+        /// The above and below edge markers as drawn, indexed by `Edge`, when a marker carries a target.
         edge_spans: [2]?Span = .{ null, null },
         last_size: ?vxfw.Size = null,
         hover: Hover = .{},
@@ -202,6 +207,8 @@ pub fn List(comptime Target: type) type {
                 return .{ .userdata = self, .drawFn = drawRow };
             }
 
+            /// The look of this row's cells, pointed at or not: the one rule in `lit` decides, so the list never ranks
+            /// the cursor, hover and a kept cursor itself.
             fn look(self: *const Lazy, hovered: bool) lit.Look {
                 const cursor: lit.Cursor = if (self.owner.selected != self.index) .none else if (self.owner.kept) .kept else .enter;
                 return lit.row(.{ .live = .{ .cursor = cursor, .hovered = hovered } });
@@ -247,6 +254,8 @@ pub fn List(comptime Target: type) type {
             }
         };
 
+        /// Lays a tint over a style: its background, reverse and underline, never the text's ink or weight. A tint
+        /// does not erase an underline the cell already draws (the keyboard cursor's mark), and a lit cell is never dim.
         fn tinted(style: vaxis.Style, tint: ?vaxis.Style) vaxis.Style {
             const over = tint orelse return style;
             var result = style;
@@ -485,6 +494,7 @@ pub fn List(comptime Target: type) type {
             return .{ .origin = .{ .row = row, .col = 0 }, .surface = surface };
         }
 
+        /// Lays the tint of `pointed` over the cells `range` of every row of `surface`. Rows and edge markers share this path.
         fn tintCells(self: *const Self, surface: vxfw.Surface, range: Cells, pointed: lit.Look) void {
             for (0..surface.size.height) |y| {
                 for (range.start..range.end) |x| {

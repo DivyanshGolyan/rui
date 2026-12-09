@@ -1,6 +1,6 @@
 # Chat info and navigation
 
-Clicking the chat footer opens Chat info above the input. Recent messages stay visible above the panel, and the draft stays in place. With the panel closed, the feed scrolls through messages and tool results; a click, or Enter after Shift+Tab, opens tool output or a collapsed message in place.
+Clicking the chat footer opens Chat info above the input. Recent messages stay visible above the panel, and the draft stays in place. With the panel closed, the feed scrolls through messages and tool results; a click on a row's caret (›, ▾, or a closed group's ✓) or on a "more lines" row, or Enter after Shift+Tab, opens tool output or a collapsed message in place. A click anywhere else on a row selects it and puts the keys on the feed.
 
 ## Sub-features
 
@@ -14,9 +14,9 @@ For an unresolved or rejected submission, the footer offers a clickable **detail
 
 ## Driving it with verify-rui
 
-Frame states: `chat-footer-below-half`, `chat`, `message-revealed`, `answer-revealed`, `fold-hover`, `fold-mixed-activity`, `deleted-message-content`, `deleted-first-message-content`, `deleted-answer-content`, `deleted-tool-result`, `fold-peer-exchange`, `empty-answer-after-tools`, `tool-open`, `tool-open-two`, `tool-open-long`, `tool-output-open`, `tool-output-pieces`, `message-open-in-place`, `feed-keys-open`, `feed-keys-selected`, `feed-keys-tool`, `feed-keys-part`, `tool-open-nocolor`, `chat-scrolled`, `chat-top`, `chat-new-below`, `markdown`, `markdown-wrapped`, `chat-info`, `chat-info-model`, `chat-info-tools`, `chat-info-archive`, `chat-info-copied`, `chat-info-stacked-actions`, `panels-chat-info`
+Frame states: `chat-footer-below-half`, `chat`, `message-revealed`, `answer-revealed`, `fold-hover`, `fold-mixed-activity`, `deleted-message-content`, `deleted-first-message-content`, `deleted-answer-content`, `deleted-tool-result`, `fold-peer-exchange`, `empty-answer-after-tools`, `tool-open`, `click-selects-tool`, `tool-open-two`, `tool-open-long`, `tool-output-open`, `tool-output-pieces`, `message-open-in-place`, `feed-keys-open`, `feed-keys-selected`, `feed-keys-tool`, `feed-keys-part`, `tool-open-nocolor`, `chat-scrolled`, `chat-top`, `chat-new-below`, `markdown`, `markdown-wrapped`, `chat-info`, `chat-info-model`, `chat-info-tools`, `chat-info-archive`, `chat-info-copied`, `chat-info-stacked-actions`, `panels-chat-info`
 
-Run `$V frames FULLSHA --only chat-footer-below-half,chat,fold-hover,fold-mixed-activity,fold-peer-exchange,empty-answer-after-tools,tool-open,tool-open-two,tool-open-long,tool-output-open,tool-output-pieces,message-open-in-place,feed-keys-open,feed-keys-selected,feed-keys-tool,feed-keys-part,tool-open-nocolor,chat-scrolled,chat-top,chat-new-below,markdown,markdown-wrapped,chat-info,chat-info-model,chat-info-tools,chat-info-archive,chat-info-copied,chat-info-stacked-actions,panels-chat-info`.
+Run `$V frames FULLSHA --only chat-footer-below-half,chat,fold-hover,fold-mixed-activity,fold-peer-exchange,empty-answer-after-tools,tool-open,click-selects-tool,tool-open-two,tool-open-long,tool-output-open,tool-output-pieces,message-open-in-place,feed-keys-open,feed-keys-selected,feed-keys-tool,feed-keys-part,tool-open-nocolor,chat-scrolled,chat-top,chat-new-below,markdown,markdown-wrapped,chat-info,chat-info-model,chat-info-tools,chat-info-archive,chat-info-copied,chat-info-stacked-actions,panels-chat-info`.
 
 Use both 140×40 and 46×30 captures. In the info states, two completed answer lines must stay above the panel and the retry draft must stay in the input. Check one info footer on the last terminal row, and the numeric **Context** row in `chat-info`, `chat-info-model` and `panels-chat-info` (the fixture reply carries usage, so the estimate is known).
 

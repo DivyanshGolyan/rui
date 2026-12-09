@@ -136,8 +136,12 @@ const recent_messages = rsql.Read(.{
     .cardinality = .each,
 });
 
+/// A listed Action's tool name, which a database team may have deleted (#2371).
 const call_name_columns = content_domain.Field.bytes("call_name") ++ " AS tool_name,call_name.private AS name_private";
 
+/// One branch of the background list (attempted, ready to start, or awaiting permission): unresolved background
+/// Actions found through `index`, a partial index whose rows are only live Actions, so the read costs what is
+/// running, not the Session's history.
 fn backgroundBranchSql(comptime index: []const u8) []const u8 {
     return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at," ++ call_name_columns ++ "," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
@@ -225,6 +229,7 @@ const unresolved_actions = rsql.Read(.{
 });
 
 const Description = Bounded(tool_presentation.max_description_bytes);
+/// The bytes of a published value read to find its first line: a line longer than this is cut anyway.
 const latest_head_bytes = 4 * first_line.max_line_bytes;
 
 const publications_sql = "WITH publications AS (SELECT operation.operation_id," ++
@@ -381,6 +386,7 @@ const set_names = rsql.Read(.{
     .cardinality = .optional,
 });
 
+/// Content the report reads by id, which a database team may have deleted (#2371).
 fn publicAvailable(content_id: u64, metadata: content_domain.content_field.Result) error{CorruptStore}!@import("../../content_value.zig").Available {
     return content_parts.publicAvailable(.ofMetadata(content_id, metadata), null);
 }
@@ -416,10 +422,12 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     try watched.call("end", .{});
 }
 
+/// A content id below zero is a corrupt row; the instructions id is always present.
 fn contentIdsValid(current: *const CurrentConfiguration) bool {
     return current.instructions_id.? >= 0 and (current.output_schema_id orelse 1) >= 0 and (current.compaction_instructions_id orelse 1) >= 0 and (current.metadata_id orelse 1) >= 0;
 }
 
+/// Queues the reads a current report needs before its first round.
 fn queueCurrent(a: *ReadAccess, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
     const instructions_id = current.instructions_id.?;
     if (!contentIdsValid(current)) return error.CorruptStore;
@@ -440,6 +448,7 @@ fn queueCurrent(a: *ReadAccess, session_ref: []const u8, current: *const Current
     a.readEach(selected_active, .{ .session = session_ref }, 1, &facts.active);
 }
 
+/// Runs the queued reads, then the work and compaction reads until neither owes another round.
 fn runCurrentReads(a: *ReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
     const metadata = content_domain.content_field;
     try runCurrent(a);
@@ -461,6 +470,7 @@ fn runCurrentReads(a: *ReadAccess, session_ref: []const u8, facts: *CurrentFacts
     }
 }
 
+/// The report's current values from the facts its reads gathered.
 fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, policy: model_capability.CompactionPolicy, facts: *CurrentFacts, counted: report_domain.SessionCounts.Counted, now_ms: u64) !session_report.Current {
     const outcome = facts.work.outcome();
 
@@ -535,6 +545,8 @@ fn listOf(
     return .{ .limit = limit, .read = read };
 }
 
+/// Reads every list in one round, since none depends on another, and opens each list in order as the first row
+/// that follows it arrives, so the report still writes the lists one after another.
 fn readLists(a: *ReadAccess, watched: anytype, lists: anytype, args: struct { session: []const u8 }) !void {
     const Watcher = @TypeOf(watched);
     const Lists = @TypeOf(lists);
@@ -570,6 +582,7 @@ fn ListOpener(comptime Watcher: type) type {
         lists: []const session_report.List,
         opened: usize = 0,
 
+        /// Opens every list before `end` not yet opened.
         fn through(opener: *@This(), end: usize) !void {
             while (opener.opened < end) : (opener.opened += 1) try opener.watched.call("open", .{opener.lists[opener.opened]});
         }
@@ -607,6 +620,9 @@ fn recentRow(row: *const recent_messages.Row) ValuesError!session_report.Row {
     return .{ .recent_messages = .{ .turn = row.turn_id.get(), .message = row.command_key.slice(), .outcome = row.outcome_code.slice() } };
 }
 
+/// The reported name of a listed Action's tool: an MCP tool's own name under its server, a built-in's, or null
+/// once a database team deleted the name (#2371). The call's certified name digest says whether it is a built-in
+/// even then; a private name fences.
 fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[]const u8, built_in: ?built_in_tool.BuiltInTool } {
     const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
     const tool = if (row.tool_name) |*name| name.slice() else {

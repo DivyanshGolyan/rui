@@ -118,6 +118,7 @@ def run_case(root, provider, operation):
         args += part_args
         record = state / "message.json"
         receipt = None
+        # The send door also proves a lost reply recovers from the frozen record alone.
         if operation == "send":
             lost = subprocess.run([str(fixture.RUI), *map(str, args), "--test-drop-reply", "after-commit"],
                                   text=True, input="", capture_output=True, timeout=15)
@@ -256,6 +257,9 @@ def main():
     root = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-cli-image."))
     completed = False
     try:
+        # Lowering images for each codec is model_adapter's "canonical ordered Message lowers original
+        # PNG JPEG and Text parts on every Responses codec"; each provider route and each door runs once,
+        # so the send door's lost-reply recovery and codex start's rejected image both still run.
         for provider, operation in (("codex", "start"), ("openai", "send"), ("chatgpt", "start")):
             run_case(root, provider, operation)
         cli_rules(root)

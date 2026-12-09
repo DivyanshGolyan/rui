@@ -293,6 +293,7 @@ def scan(source, relative="src/cli.zig", derived=None):
     return sorted(found)
 
 
+# The one function that builds a Host child's argv (host_start.ServeArgv.init).
 HOST_ARGV_OWNER = "init"
 
 
@@ -322,6 +323,7 @@ def host_child_violations(root=ROOT):
 
 
 HOST_ENV_ALLOW = frozenset("HOME TMPDIR PATH HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE".split())
+# The launch step that waits on each test gate, in host_start.zig.
 HOST_LAUNCH_TEST_GATES = {"RUI_TEST_HOST_AFTER_FREEZE_GATE": "launchChild", "RUI_TEST_HOST_STORE_LOCKED_GATE": "holdForLockGate"}
 
 

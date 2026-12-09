@@ -88,6 +88,7 @@ def json_strings(value):
 
 def permission_row(frame, mode):
     value = "run without asking" if mode == "bypass" else "ask first"
+    # Chat info draws inside the composer box, so its rows are read without the box's side.
     return f"Permissions {value} Allowed tools" in " ".join((composer_text(frame) or frame).split())
 
 
@@ -414,6 +415,7 @@ def command_wait_oracles():
     command = "/setup --model new"
 
     def frame(page, draft=""):
+        # The cursor sits after the draft on the box's one typing row.
         return terminal_frame([*page, *composer_drawing(30, [draft])], (len(page) + 2, BOX_TEXT_INSET + len(draft) + 1))
 
     old, new = ["Saved.", "Model: old"], ["Saved.", "Model: new"]
@@ -471,6 +473,7 @@ def conversation_wait_oracles():
             chat = ["", answer, "◝ Waiting" if answer != marker else "", *composer_drawing(30, [draft])]
             lines = ([f"{left:40}│ {right}" for left, right in zip(
                 ("    Chats  Archived", listed) + ("",) * (len(chat) - 2), chat)] if wide else [" " + row for row in chat])
+            # The cursor sits after the draft on the box's one typing row.
             return terminal_frame(lines, (len(lines) - 1, (43 if wide else 2) + BOX_TEXT_INSET + len(draft)))
 
         pending, complete = rows("edited 1"), rows(marker)
@@ -657,6 +660,8 @@ def clipboard_paste_case(*, protocol_only=False):
             raw_output(master, lambda screen: "Clipboard caption" in screen)
             os.write(master, b"\x1b[200~ ordinary\x1b[201~")
             raw_output(master, lambda screen: "Clipboard caption ordinary" in screen)
+            # A terminal blur cancels the open bracketed paste. Its remaining
+            # bytes, including shortcuts, must not reach the draft or the root.
             os.write(master, b"\x1b[200~\x1b[O\x03stale\x1b[201~\x1b[I after-blur")
             raw_output(master, lambda screen: "Clipboard caption ordinary after-blur" in screen)
             assert caller.poll() is None, "stale pasted Ctrl-C exited Rui"
@@ -815,6 +820,7 @@ def persistent_copy_case():
             terminal_step(master, "/copy file", f"Saved to ./{name}", composer=True)
             saved = here / name
             assert saved.read_bytes() == answer.encode() and saved.stat().st_mode & 0o777 == 0o600, saved
+            # An answer past the row limit reads whole, in pieces, down to its last line.
             terminal_step(master, "Large request", "Large done.", composer=True)
             before = len(capture.clipboard)
             terminal_step(master, "/copy", "Too large for the clipboard · /copy file", composer=True)
@@ -872,6 +878,7 @@ def sign_in_focus(master, keys, previous, target):
     assert selected is not None, (previous, capture.completed)
     selection = selected.bg, selected.reverse
 
+    # The keyboard cursor lights a row with the selection tint and a control (a button) with an underline.
     def lit(cell):
         return cell is not None and ((cell.bg, cell.reverse) == selection or cell.underline != 0)
 
@@ -1372,6 +1379,8 @@ def renderer_cases():
                 assert f"rui action {name} --store $'{store}' --session {oversized_session} --action {action}" in detached, detached
             assert not (workspace / "renderer-oversized-effect").exists()
         marker = answer("oversized")
+        # This Session already has a pending proposal. Its first complete
+        # frame can show the choice with the editor hidden.
         with terminal(oversized_session, opening=False) as tty:
             tty.wait(CHOICE)
             assert "printf oversized" not in tty.capture.completed, tty.capture.completed
@@ -1662,6 +1671,9 @@ def main(selected="all"):
             str(store.resolve()), "codex", "gpt-6-luna", "on", "", "")
         preference_edits(preferences_home, store)
         original_preferences = saved.read_text()
+        # Each invalid field, through load and update, is preferences.zig's "saved invalid preference
+        # fields are environment failures and never get overwritten"; codes are cli.zig's error table.
+        # One invalid file per door here.
         for invalid_saved, defaults_args in (
                 (original_preferences.replace(f"store={store.resolve()}", "store=relative"), ("inspect",)),
                 (original_preferences.replace("connection=codex", "connection=bad!connection"),
@@ -1746,6 +1758,8 @@ def main(selected="all"):
         defaults(preferences_home, "--model", "gpt-6-luna")
         assert saved_fields(saved, "model") == ("gpt-6-luna",)
         original_defaults = saved.read_bytes()
+        # Codes and wording for each refused flag are cli.zig's error table; the refused edit that
+        # leaves the file untouched is the path kept.
         for flag, value, code, accepted in (
                 ("--store", str(state / "missing"), "preference_store_invalid",
                  "an existing private absolute Store directory"),):
@@ -2158,6 +2172,7 @@ def main(selected="all"):
         try:
             greeting = read_terminal(master)
             assert all(noise not in greeting for noise in ("Session:", "Workspace:", "Provider:", "Model:", "Permission:", "Store:", queued)), greeting
+            # The sent message sits right, in its bubble; the answer starts the column.
             assert re.search(r"\n +first input", conversation_text(greeting)) and "\nfirst answer" in conversation_text(greeting), greeting
             binding = chat_info_frame(master)
             bound_session = fixture.command("session", "inspect", "--store", store, "--session", session)["session"]

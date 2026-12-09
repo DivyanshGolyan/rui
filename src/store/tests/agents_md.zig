@@ -22,6 +22,7 @@ fn offer(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, message
     return storage.submitMessageCapturedSkills(&command, null, null, &message.capture, faults);
 }
 
+/// Asks the Store which of up to four directories a Session captured.
 const Captured = struct {
     digests: [4][32]u8 = undefined,
     found: [4]agents_md_domain.captured.Result = undefined,
@@ -131,9 +132,11 @@ test "agents md files read beside a skill that failed are saved only where the M
                 .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} },
             } };
 
+            // A Message door refuses the whole Message, so it saves none of the files read beside the skill.
             try std.testing.expect(try offer(&storage, &tmp, parent.slice(), .{ .key = "agents-failed-message", .text = "use /demo", .capture = failed }, .{}) != .accepted);
             try std.testing.expectEqual(@as(u64, 0), try captures(&storage, parent.slice()));
 
+            // A child's ending answer is delivered whatever its skills did, so the parent still captures its files.
             const child = try store_testing.configureTestSession(&storage, "agents-failed-child");
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
             try store_testing.submitTestMessage(&storage, &tmp, "agents-failed-task", "agents-failed-task", child.slice(), "answer");
@@ -148,6 +151,7 @@ test "agents md files read beside a skill that failed are saved only where the M
 
 const BashCall = struct { session: []const u8, model: @import("../../attempt.zig").AttemptBinding, action: @import("../../attempt.zig").ActionAttemptBinding };
 
+/// A Session whose model asked for one Bash call, admitted and running.
 fn runningBash(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8) !BashCall {
     const session = try shared_fixtures.configureTestSessionWithMode(storage, key, "bypass");
     try store_testing.submitTestMessage(storage, tmp, "agents-bash-message", "agents-bash-message", session.slice(), "look around");
@@ -178,10 +182,12 @@ test "agents md files a Bash call reached commit with its result, once per direc
             defer std.testing.allocator.free(call.session);
             const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
             const sub = "# AGENTS.md instructions for /repo/sub\n\n<INSTRUCTIONS>\nsub\n</INSTRUCTIONS>";
+            // A Message captured /repo while the command ran; the settlement brings /repo again and /repo/sub twice.
             try submit(&storage, &tmp, call.session, .{ .key = "agents-bash-meanwhile", .text = "meanwhile", .capture = .{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} } } });
             const reached = [_]@import("../domain/agents_md.zig").Candidate{ .{ .directory = "/repo", .text = root }, .{ .directory = "/repo/sub", .text = sub }, .{ .directory = "/repo/sub", .text = sub } };
             _ = try storage.settleActionAttemptResult(call.action, .succeeded, .{ .value = .{ .text = "x.zig" }, .agents_md = &reached }, .{});
             try std.testing.expectEqual(@as(u64, 2), try captures(&storage, call.session));
+            // A late settlement saves nothing, captures included.
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(call.action, .failed, .{ .value = .{ .text = "late" }, .agents_md = &.{.{ .directory = "/repo/late", .text = sub }} }, .{}));
             try std.testing.expectEqual(@as(u64, 2), try captures(&storage, call.session));
 
@@ -299,6 +305,9 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
     try store_testing.forEachEngine(struct {
         const Target = enum { agents_md, skill };
         const Damage = enum { deleted, private };
+        /// `projected` damages the row after the request that projected it and reads that request again; `latest`,
+        /// `door` and `reload` are the AGENTS.md reads that compare a capture with the file. A row deleted before its
+        /// projection is not provoked here: a unit test's strict Store refuses the projected entry's foreign key.
         const Reader = enum { projected, latest, door, reload };
         const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
         const skill = "demo body";
@@ -352,6 +361,7 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
             switch (reader) {
                 .projected => {
                     const request = shared_fixtures.renderTestingRequest(&storage, projected, &rendered);
+                    // The next request's history preparation answers SessionDamaged and leaves the Store open (#3221).
                     if (damage == .private) {
                         try std.testing.expectError(error.SessionDamaged, request);
                         try std.testing.expect(!storage.isFenced());
@@ -380,6 +390,7 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
                         if (damage == .private) return expectFenced(&storage, if (reply == .accepted) {} else error.CorruptStore);
                         try std.testing.expect(reply == .accepted);
                     }
+                    // The file is captured again, so the next request shows it.
                     try std.testing.expectEqual(@as(u64, 2), try captures(&storage, session.slice()));
                     try std.testing.expect((try storage.readAgentsMdLatest(arena.allocator(), session.slice()))[0].holds(root));
                 },
@@ -408,6 +419,7 @@ test "a content row a database team deleted keeps its identity when the Store re
             const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
             const later = "a later Message's text";
             try submit(&storage, &tmp, session.slice(), .{ .key = "agents-reissue-first", .text = "first", .capture = .{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} } } });
+            // The capture is the newest content row, so deleting it lowers the content table's highest identity.
             const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{session.slice()});
             try std.testing.expectEqual(content_id, try store_testing.queryU64(&storage, "SELECT max(content_id) FROM content", .{}));
             var before_buffer: [1024]u8 = undefined;
@@ -415,6 +427,7 @@ test "a content row a database team deleted keeps its identity when the Store re
             const before = try shared_fixtures.renderTestingRequest(&storage, projected, &before_buffer);
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
 
+            // A rollback or a reconnect reloads the Store's identities from its tables, as this does.
             try store_core.reloadIdentitiesForTesting(&storage);
             try submit(&storage, &tmp, session.slice(), .{ .key = "agents-reissue-later", .text = later, .capture = .{ .bound = .{} } });
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{content_id}));

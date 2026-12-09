@@ -69,6 +69,8 @@ test "a Store at the migration baseline with its rows takes every migration at o
     }
     try std.testing.expect(migrated_rows.written().len > 1000);
     try std.testing.expectEqualStrings(fresh_rows.written(), migrated_rows.written());
+    // The format number comes from the step count alone, so this is what refuses a bootstrap edit without a step:
+    // the steps must write exactly the objects a fresh Store of the form they produce (plain) starts with.
     var plain_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const plain = try std.fmt.bufPrint(&plain_buffer, "{s}/plain.sqlite3", .{root});
     {

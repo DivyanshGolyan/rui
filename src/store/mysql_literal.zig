@@ -72,11 +72,13 @@ fn argument(comptime Args: type, comptime index: usize, args: *const Args) ArgTy
     return @field(args, @typeInfo(Args).@"struct".field_names[index]);
 }
 
+/// The text served slot `index` binds: that served entry's name, or '' past the served set.
 fn servedName(index: usize, bound: Bound) []const u8 {
     const entries = bound.served.items();
     return if (index < entries.len) entries[index].name.slice() else "";
 }
 
+/// The text admits slot `index` binds: that served entry's name while it is admitted (not paused), or '' otherwise.
 fn admitsName(index: usize, bound: Bound) []const u8 {
     const entries = bound.served.items();
     if (index >= entries.len) return "";

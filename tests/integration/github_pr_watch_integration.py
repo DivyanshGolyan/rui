@@ -219,6 +219,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         with self.server.lock:
             head = FIRST_HEAD
+            # Sample once so both PR reads and the optional reads see the same poll.
             if path == "/user":
                 self.server.poll_workflow_state = self.server.workflow_state
             workflow = self.server.poll_workflow_state
@@ -428,6 +429,7 @@ def prove_watch(state, mode):
             if mode == "queue":
                 github.set_queue_state("rate_limited")
                 wait(lambda: github.queue_requests("rate_limited") == 1, "optional rate limit")
+                # Observe a whole later REST poll before merging, without waiting for Retry-After.
                 after_limit = github.poll_start_count()
                 wait(lambda: github.poll_start_count() >= after_limit + 2, "mandatory REST poll during queue cooldown")
             github.merge(edit_discussion=mode == "discussion")
@@ -527,6 +529,7 @@ def prove_watch(state, mode):
         assert limited is not None and len(polls) >= limited + 2, polls
         assert all(poll == first_poll for poll in polls[:limited - 1]), polls
         limited_poll = polls[limited - 1]
+        # Rotation allows discussion before the first queue 429, never after it.
         assert limited_poll in (first_poll[:-2], first_poll) and len(limited_poll) == limited_request, polls
         assert all(poll == first_poll[:-3] for poll in polls[limited:]), polls
         receipt.update(open_polls=len(polls) - 1, open_requests_per_poll=len(first_poll),

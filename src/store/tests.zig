@@ -332,6 +332,7 @@ pub fn settleCallsForTestingWithFaults(
     return settleCalls(storage, tmp, binding, file_prefix, calls, faults, usage_json, null);
 }
 
+/// Settles an imported assistant item's Operation with `calls`; see `Store.settleImportedOperation`.
 pub fn settleImportedCallsForTesting(
     storage: *Store,
     tmp: *std.testing.TmpDir,
@@ -1042,6 +1043,7 @@ pub fn renderTestingEntry(view: *TestingPage, entry: HistoricalEntry, buffer: []
     return out.buffered();
 }
 
+/// The whole request a model attempt reads, as `instructions;entry;...`, a tool result group as `results[call_id=output,...]`.
 pub fn renderTestingRequest(storage: *Store, binding: AttemptBinding, buffer: []u8) ![]const u8 {
     var view: TestingPage = undefined;
     view.open(storage, binding);

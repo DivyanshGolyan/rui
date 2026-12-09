@@ -180,6 +180,8 @@ test "a stored continuation never names a later Operation than its Turn's" {
 
 const survey_capacity: @import("../domain/action.zig").Capacity = .{ .free_credit = .one, .mcp_open = true };
 
+/// Two Sessions, each with an open Turn waiting on its model call; the first one's continuation marker is then set,
+/// which disagrees with its unresolved call.
 fn twoOpenTurns(storage: *Store, tmp: *std.testing.TmpDir) ![2]protocol.Bounded(protocol.max_session_bytes) {
     const sessions: [2]protocol.Bounded(protocol.max_session_bytes) = .{ try configureTestSession(storage, "marked-config"), try configureTestSession(storage, "other-config") };
     try submitTestMessage(storage, tmp, "marked-start", "marked-start", sessions[0].slice(), "start");

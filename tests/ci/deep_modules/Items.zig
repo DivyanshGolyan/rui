@@ -22,6 +22,7 @@ pub const Item = struct {
     plain: Plain,
     type_expr: ?Ast.Node.Index,
     alias_of: ?Ast.Node.Index,
+    /// A field's own struct type, which has no name of its own: it is part of the field's owner.
     unnamed: bool = false,
 
     pub fn takesSelf(self: Item) bool {
@@ -37,6 +38,7 @@ pub const Items = struct {
     list: []Item,
     files: []const ItemId,
     children: []const []ItemId,
+    /// Each field's own struct type, by the type expression that declares it.
     field_types: std.AutoHashMapUnmanaged(Declared, ItemId),
 
     pub const Declared = struct { file: FileId, node: Ast.Node.Index };

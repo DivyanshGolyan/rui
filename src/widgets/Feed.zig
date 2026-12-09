@@ -66,6 +66,7 @@ pub fn Feed(comptime Key: type) type {
             if (self.banked_rows < 0 and !edges.start) return .{ .viewport = .above };
             if (self.banked_rows > 0 and !edges.end) return .{ .viewport = .below };
             if (layout.total - layout.top < height) {
+                // Older rows fill the padding above a following feed. A pin holds its top row through a prepend.
                 if ((self.following() or layout.total == 0) and !edges.start) return .{ .viewport = .above };
                 if (!edges.end) return .{ .viewport = .below };
             }
@@ -85,6 +86,9 @@ pub fn Feed(comptime Key: type) type {
             self.move(entries, height, amount, edges);
         }
 
+        /// Scrolls the least that shows entry `key`: its top at the view's top when it lies above or is taller than
+        /// the view, otherwise its bottom at the view's bottom. An entry already in full view stays put. With `line`,
+        /// an entry taller than the view shows that line of it instead.
         pub fn show(self: *Self, entries: []const Entry, height: u32, key: Key, line: ?u32, edges: Edges) void {
             if (height == 0) return;
             const layout = self.measure(entries, height);
@@ -511,6 +515,7 @@ test "Feed hidden keyed entries have no height and never become scroll anchors" 
 
 test "Feed show scrolls the least that brings an entry into full view" {
     const F = Feed(i32);
+    // Ten entries of two rows each: twenty rows in all, a view of four rows.
     const entries: []const F.Entry = &.{
         .{ .key = 1, .lines = &.{2} }, .{ .key = 2, .lines = &.{2} }, .{ .key = 3, .lines = &.{2} }, .{ .key = 4, .lines = &.{2} },      .{ .key = 5, .lines = &.{2} },
         .{ .key = 6, .lines = &.{2} }, .{ .key = 7, .lines = &.{2} }, .{ .key = 8, .lines = &.{2} }, .{ .key = 9, .lines = &.{ 3, 3 } }, .{ .key = 10, .lines = &.{2} },

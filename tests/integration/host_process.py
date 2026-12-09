@@ -393,10 +393,12 @@ def _owned(path, pattern, name):
     return match[1]
 
 
+# The first 8 hex digits of SHA-256 over openapi.json (src/wire_version.zig).
 WIRE_VERSION = hashlib.sha256((pathlib.Path(__file__).parents[2] / "openapi.json").read_bytes()).hexdigest()[:8]
 
 
 def _store_format():
+    """The baseline plus one per migration step; each step starts a line at four spaces (as install.sh counts)."""
     source = (pathlib.Path(__file__).parents[2] / "src/store/migrations.zig").read_text()
     return int(_owned("src/store/migrations.zig", r"^pub const baseline: u32 = (\d+);$", "baseline")) + len(
         re.findall(r"^    \.\{", source, re.MULTILINE))
@@ -496,6 +498,8 @@ def canonical_fixture_root(path):
 
 @functools.cache
 def fixture_workspace():
+    """The Workspace fixtures configure Sessions in: an empty directory outside the checkout, so a request a test states
+    never carries the checkout's AGENTS.md. Each test process makes its own on first use and removes it at exit."""
     workspace = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-workspace-"))
     atexit.register(shutil.rmtree, workspace, True)
     return workspace
@@ -587,6 +591,7 @@ WAIT_HOOKS = []
 
 def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, ready=bool, drain=True,
              clock=None):
+    """Poll within a timeout, or require a ready result before an explicit deadline."""
     must_finish_in_budget = deadline is not None
     if clock is None:
         clock = time
@@ -613,6 +618,7 @@ def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, 
         else:
             clock.sleep(pause)
         now = clock.monotonic()
+    # The timeline tells a starved observer apart from a state that never arrived.
     raise WaitTimeout(f"timed out waiting for {description} after {now - started:.3f}s; "
                       f"{observations} observations, slowest {slowest:.3f}s; last observed {value!r}")
 

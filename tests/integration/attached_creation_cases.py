@@ -141,6 +141,9 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         saved_parent = configuration(parent)
         assert saved_parent["tools"] == ["bash", "find_tools"], saved_parent
         assert saved_parent["loaded_tools"] == ["find_tools"], saved_parent
+        # Omitted compaction across saved provider bindings is store/tests/configuration.zig "parent
+        # creation uses inherited provider for omitted compaction ..."; every pair of saved provider,
+        # door and explicit trigger runs once here.
         for saved_provider, door, explicit in (("openai", "configure", False), ("openai", "start", True),
                                                ("codex", "configure", True), ("codex", "start", False)):
             invoke("defaults", "configure", "--connection", saved_provider, "--model", "gpt-6.1-sol")
@@ -272,6 +275,9 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             ("unknown", unknown, [], "unknown_session"),
             ("archived", archived, [], "unknown_session"),
         ]
+        # Which parent widenings refuse with which code is store/tests/agent.zig "configure parent
+        # refuses every widening field ..." and "parent authority refuses omitted defaults ..."; each
+        # refusal runs once here, alternating the two doors, to prove the answer and its replay.
         for ordinal, (name, selected, extra, code) in enumerate(cases):
             door = ("configure", "start")[ordinal % 2]
             options = list(asking_spec)

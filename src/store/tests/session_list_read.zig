@@ -8,6 +8,8 @@ const configureTestSession = store_testing.configureTestSession;
 
 const Callback = enum { head, row, archived_row, tail };
 
+// Counts each callback it receives, keeps the argument of the last row-shaped or tail call,
+// and refuses every call while `fail` is set.
 const Recorder = struct {
     fail: bool,
     calls: std.enums.EnumArray(Callback, usize) = .initFill(0),
@@ -56,6 +58,7 @@ fn invoke(
     };
 }
 
+// Only `callback` reached the visitor, exactly once, and it got the caller's argument.
 fn expectForwarded(
     recorder: Recorder,
     comptime callback: Callback,
@@ -92,6 +95,7 @@ test "Watched forwards each visitor callback and records only a visitor refusal"
             try expectForwarded(watched.visitor, callback, &row_values, &archived_values);
             try std.testing.expectEqual(refuse, watched.failed);
 
+            // A later accepted call still reaches the visitor and does not clear `failed`.
             watched.visitor.fail = false;
             try invoke(&watched, callback, &row_values, &archived_values);
             try std.testing.expectEqual(@as(usize, 2), watched.visitor.calls.get(callback));
@@ -100,6 +104,7 @@ test "Watched forwards each visitor callback and records only a visitor refusal"
     }
 }
 
+// Records the shape of the tail, which says whether a further page follows.
 const PageRecorder = struct {
     rows: usize = 0,
     more: bool = false,

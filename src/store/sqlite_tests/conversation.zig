@@ -204,6 +204,7 @@ fn testingToolPublicCorruption(route: TestingPublicReadRoute, damage: enum { pri
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
 }
 
+// A rejection text a database team deleted (#2371) reads as unavailable on its own row and leaves its group whole.
 fn testingDeletedRejection(storage: *Store, route: TestingPublicReadRoute, request: store_testing.ConversationRows, item: anytype, target_sibling: bool) !void {
     const location: @import("../../activity_read.zig").ReadActivityContent = .{ .session = request.session, .position = item.position, .ordinal = item.ordinal };
     if (route == .content) {
@@ -214,6 +215,7 @@ fn testingDeletedRejection(storage: *Store, route: TestingPublicReadRoute, reque
         } else try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&location));
     } else {
         const page = try store_testing.conversationRows(storage, request);
+        // The cursor reads the rows before the damaged one, which its group's check still covers.
         if (route == .cursor) try std.testing.expect(page.count != 0) else {
             const read = for (page.items[0..page.count]) |*row| {
                 if (row.position == item.position and row.ordinal == item.ordinal) break row;
@@ -246,6 +248,8 @@ test "INS-4 a completed tool group whose rejection text a database team deleted 
 }
 
 test "INS-4 a completed tool group with corrupt sibling provenance reads as a damaged Session" {
+    // A call sits on the kind-3 item that proposes it, so a call can no longer name the wrong item and only the content
+    // a call names is left to go wrong (#2369).
     for ([_]TestingPublicReadRoute{ .page, .cursor, .content }) |route| {
         try testingToolPublicCorruption(route, .sibling_call_id, true);
         try testingToolPublicCorruption(route, .sibling_arguments, true);
@@ -254,10 +258,12 @@ test "INS-4 a completed tool group with corrupt sibling provenance reads as a da
 }
 
 test "INS-4 a completed Action sibling's corruption reads the first conversation read as a damaged Session" {
+    // A call sits on the kind-3 item that proposes it, so a call can no longer name the wrong item (#2369).
     const faults = [_][:0]const u8{
         "UPDATE model_output_item SET call_id_content_id=(SELECT name_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0",
         "UPDATE model_output_item SET arguments_content_id=(SELECT arguments_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0",
         "UPDATE content SET private=1 WHERE content_id=(SELECT resolution_content_id FROM action_operation WHERE call_ordinal=0)",
+        // A sibling's result a database team deleted reads as unavailable on its own row and leaves this read whole (#2371).
         "DELETE FROM content WHERE content_id=(SELECT resolution_content_id FROM action_operation WHERE call_ordinal=0)",
     };
     for (faults, 0..) |fault, index| {

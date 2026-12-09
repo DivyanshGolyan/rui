@@ -591,6 +591,7 @@ fn rowQueries(comptime name: []const u8) []const []const u8 {
     for (schema.tables) |table| if (table.engines.on(.mysql)) {
         var order: []const u8 = "";
         for (table.primary_key, 0..) |column, position| order = order ++ (if (position == 0) "" else ",") ++ column;
+        // Each Store draws its own id.
         var selected: []const u8 = "*";
         if (std.mem.eql(u8, table.name, "store")) {
             selected = "";
@@ -603,6 +604,7 @@ fn rowQueries(comptime name: []const u8) []const []const u8 {
     return queries;
 }
 
+/// A fresh Store's id in fixtures that compare it with a migrated one, which compare every other store column.
 const fresh_store_id = "0123456789abcdef0123456789abcdef".*;
 
 fn expectCatalog(comptime name: []const u8, comptime form: schema.Form) !void {
@@ -700,7 +702,7 @@ fn templateBuilt(shape: Shape) bool {
 fn loadIn(database: []const u8, text: []const u8, unchecked: bool) !void {
     var use_buffer: [128]u8 = undefined;
     try setup(try std.fmt.bufPrint(&use_buffer, "USE {s}", .{database}));
-    if (text.len == 0) return;
+    if (text.len == 0) return; // A migration can have no statements for MySQL.
     if (unchecked) try setup("SET FOREIGN_KEY_CHECKS=0");
     defer if (unchecked) restore("SET FOREIGN_KEY_CHECKS=1");
     if (try run(text)) |refused| {
@@ -1406,6 +1408,7 @@ test "schema 66 MySQL migration freezes actual effort emission and prior admitte
     defer mutex.unlock(io);
     _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
     defer restoreNamed("USE " ++ database_sql);
+    // Every case starts from the same seeded format-65 Store, so build it once and copy it.
     const base = "{[effort_base]s}";
     try setupNamed("DROP DATABASE IF EXISTS " ++ base ++ ";CREATE DATABASE " ++ base);
     defer restoreNamed("DROP DATABASE IF EXISTS " ++ base);

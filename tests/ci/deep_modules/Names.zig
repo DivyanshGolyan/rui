@@ -11,6 +11,8 @@ pub fn resolvePath(items: *const Items.Items, sources: *const Sources, scope: It
     return resolveNode(items, sources, scope, file, node, 0);
 }
 
+/// The item a path names, following aliases while they name loaded items: an alias whose value
+/// names nothing loaded, such as `const Flag = bool;`, is returned as itself.
 pub fn resolveToLastAlias(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?ItemId {
     var found = resolveOneHop(items, sources, scope, file, node) orelse return null;
     var hops: u32 = 0;
@@ -22,6 +24,7 @@ pub fn resolveToLastAlias(items: *const Items.Items, sources: *const Sources, sc
     return found;
 }
 
+/// Resolves a path without following an alias its last name lands on.
 fn resolveOneHop(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?ItemId {
     const ast = &sources.files[@backingInt(file)].ast;
     return switch (ast.nodeTag(node)) {

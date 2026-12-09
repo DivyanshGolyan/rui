@@ -19,6 +19,8 @@ fn nextWork(storage: *Store) !?action_domain.CoreWork {
     return storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true });
 }
 
+// Foreign keys stay off after the delete: the rows that still name the gone Session are what a plain Store holds, and
+// a strict test Store would refuse the Host's later writes to them.
 fn deleteSessionRow(storage: *Store, session: []const u8) !void {
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     try store_testing.sqlite_only.exec(storage, "DELETE FROM session WHERE session_ref=?1", .{session});
@@ -173,6 +175,7 @@ test "a Turn ending under a gone parent queues no forward" {
     try std.testing.expectEqual(false, storage.isFenced());
 }
 
+// 0 stands for no obligation, which the column stores as NULL.
 fn obligationOf(storage: *Store, session: []const u8) !u64 {
     return store_testing.sqlite_only.queryU64(storage, "SELECT coalesce(obligation_since,0) FROM session WHERE session_ref=?1", .{session});
 }

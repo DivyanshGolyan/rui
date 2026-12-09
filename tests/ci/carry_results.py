@@ -36,6 +36,7 @@ def git(*args):
 
 
 def previous(api, repo, branch, run_id, number):
+    """The newest earlier run of this same-repository PR that recorded a green linux pr."""
     runs = api(f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&branch={branch}"
                f"&status=completed&per_page={LOOKBACK}")["workflow_runs"]
     for run in runs:
@@ -57,6 +58,7 @@ def candidate(entry):
 
 
 def carried(entry, fast_targets, select, tested=candidate):
+    """Targets in this push's fast tier that the earlier green run passed and the new diff cannot reach."""
     since = set(select(tested(entry))["fast_targets"])
     return sorted(set(fast_targets) & set(entry["targets"]) - since)
 

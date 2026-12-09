@@ -12,6 +12,7 @@ pub const Events = struct {
         return continuing(bytes, false);
     }
 
+    /// Starts a stream that is already inside a bracketed paste when `pasting` is set.
     pub fn continuing(bytes: []const u8, pasting: bool) Events {
         return .{ .bytes = bytes, .pasting = pasting };
     }

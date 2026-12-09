@@ -314,6 +314,8 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
             for (efforts) |effort| {
                 var prefix: Prefix = .{};
                 defer prefix.deinit();
+                // Each MySQL pass exercises its own first Turn through the
+                // ordinary or injected-retry write path before forking cases.
                 if (case.engine == .mysql) try prefix.build(case, workspace, effort);
                 try runCases(case, &prefix, workspace, effort);
             }

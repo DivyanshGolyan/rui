@@ -11,6 +11,8 @@ def help_text(binary, *command):
 
 
 class HostServeDialect:
+    # True only for the build under test: its call ceiling is the hidden test flag, because
+    # the configured active-call count was removed. Older builds keep their own spelling.
     newest = False
 
     def __init__(self, binary, *, newest=False):

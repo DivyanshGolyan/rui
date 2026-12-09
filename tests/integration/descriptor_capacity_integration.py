@@ -523,6 +523,8 @@ def prove_accept_pressure(state):
     source.write_text(ACCEPT_PROBE)
     subprocess.run(os_semantics.shared_library_command(source, library), check=True)
     prove_accept_inheritance(state, library)
+    # Which accept errors mean "wait for capacity" is server.zig's acceptFailure table; one injected
+    # error, a real descriptor limit and a stop during the cooldown are the paths.
     for label, injected in (("mfile", errno.EMFILE), ("real-mfile", None), ("shutdown-mfile", errno.EMFILE)):
         root = state / label
         root.mkdir(mode=0o700)
@@ -722,7 +724,7 @@ def main():
                 assert os.environ.get(name, "1") == "1", (name, os.environ.get(name))
         prove_accept_pressure(state)
         fixed_host = os_semantics.HOST_FIXED_DESCRIPTORS
-        execution = 6 + 10
+        execution = 6 + 10  # one running Bash (pipes, captures, exit watch) beside a spawning one
         clients = 100 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3
         fixed = fixed_host + clients + execution + 0 + 2 + LINE_DESCRIPTORS
         one_call = 5 + 5
@@ -838,7 +840,7 @@ def main():
             required_fields={"descriptor_limit": "1024"},
         )
         requirement = int(documented_fields["descriptor_requirement"])
-        assert requirement <= 1024 < requirement + 6, documented_fields
+        assert requirement <= 1024 < requirement + 6, documented_fields  # one more running Bash costs 6
         assert int(documented_fields["active_capacity"]) >= 1, documented_fields
         stop_process(documented)
         documented = None

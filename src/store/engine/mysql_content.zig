@@ -16,6 +16,7 @@ pub const Observer = struct {
     }
 };
 
+/// The one content_chunk insert rsql does not render, so it writes the stamp columns rsql writes for every other row.
 pub const insert_prefix = "INSERT INTO content_chunk(content_id,chunk_index,created_at,updated_at,bytes) VALUES({d},{d},{d},{d},X'";
 pub const insert_suffix = "');";
 
@@ -100,6 +101,7 @@ pub const SinkState = struct {
     }
 };
 
+// A scalar subquery answers every chunk, NULL for one a database team deleted.
 const select_piece = "SELECT {d} AS chunk_index,(SELECT SUBSTRING(bytes,{d},{d}) FROM content_chunk WHERE content_id={d} AND chunk_index={d}) AS part";
 const select_start = "SELECT part FROM (";
 const select_end = ") AS chunks ORDER BY chunk_index";
@@ -147,6 +149,8 @@ fn writeRawQuery(connection: *wire.Connection, id: u64, offset: u64, length: usi
     try connection.endQuery();
 }
 
+/// The chunk pieces a raw read of `length` bytes at `offset` spans: each piece is one chunk's bytes, from
+/// 1-based `from` inside chunk `chunk`.
 const Pieces = struct {
     position: u64,
     left: usize,
@@ -167,6 +171,8 @@ const Pieces = struct {
     }
 };
 
+/// Checks a raw read's reply against the query: one binary column, one row per piece, each value exactly its piece's
+/// length, and copies the bytes into `dest`. A null value means the content is gone. Any other shape is corrupt.
 const RawReply = struct {
     dest: []u8,
     offset: u64,
@@ -309,7 +315,9 @@ test "a raw read's reply is one binary column and one row per piece, each value 
         .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = {} },
         .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 4 }, .{ .bytes = 2 }, .{ .bytes = 2 } }, .want = {} },
         .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 1 }, .{ .bytes = 1 }, .row, .{ .value = 1 }, .{ .bytes = 1 } }, .want = {} },
+        // A null value: the content is gone, whatever its length.
         .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = null } }, .want = error.ContentNotFound },
+        // Corrupt shapes.
         .{ .events = &.{ .{ .columns = 2 }, .{ .column = 63 }, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = error.CorruptStore },
         .{ .events = &.{ .{ .columns = 1 }, .{ .column = 33 }, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = error.CorruptStore },
         .{ .events = &.{ .{ .columns = 1 }, .text_column, .row, .{ .value = 4 }, .{ .bytes = 4 } }, .want = error.CorruptStore },
@@ -324,6 +332,7 @@ test "a raw read's reply is one binary column and one row per piece, each value 
         .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .bytes = 1 } }, .want = error.CorruptStore },
         .{ .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = 0 } }, .want = error.CorruptStore },
         .{ .events = &.{.{ .columns = 0 }}, .want = error.CorruptStore },
+        // A corrupt shape outranks a gone value; a gone piece still moves the read on to the next piece's length.
         .{ .events = &.{ .{ .columns = 2 }, .{ .column = 63 }, .row, .{ .value = null } }, .want = error.CorruptStore },
         .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = null }, .row, .{ .value = 1 }, .{ .bytes = 1 } }, .want = error.ContentNotFound },
         .{ .offset = c - 1, .length = 2, .events = &.{ .{ .columns = 1 }, .{ .column = 63 }, .row, .{ .value = null }, .row, .{ .value = 2 }, .{ .bytes = 1 } }, .want = error.CorruptStore },

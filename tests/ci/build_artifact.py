@@ -105,6 +105,7 @@ def install_release_actor(executable, binaries, linux):
 
 
 def compile_or_reuse_linux(command, prefix, sha):
+    """Let a verified same-run upload replace the fallback while it is still compiling."""
     binaries = prefix / "bin"
     with tempfile.TemporaryDirectory(prefix="rui-late-release-", dir=prefix) as directory:
         temporary = Path(directory)
@@ -251,6 +252,8 @@ def unpack(archive, receipt, targets, *, external_release=False):
     present = {PurePosixPath(label, path.relative_to(root))
                for label, root in destinations.items() for path in root.rglob("*") if path.is_file()}
     directories = {parent for path in present for parent in path.parents}
+    # Stage while validating the stream. Failed archives leave the verified
+    # destination and any other split producer untouched.
     with tempfile.TemporaryDirectory(prefix="rui-compiled-", dir=destinations["binaries"].parent) as scratch:
         staged = []
         with tarfile.open(archive, "r:gz") as source:
@@ -375,6 +378,7 @@ def fetch(artifact_id, targets, *, external_release=False):
 
 
 def restore_compiled_executable(artifact_id, name, attempt, member, destination):
+    """Restore one named executable on the same platform without the other build inputs."""
     with compiled_archive(artifact_id, name=name) as (archive, receipt):
         verify_compiled_origin(receipt, (attempt,))
         verify_compiled_identity(receipt, dict(tree=git("rev-parse", "HEAD^{tree}"), system=platform.system(),

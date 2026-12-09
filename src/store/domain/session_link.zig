@@ -2,6 +2,9 @@ const std = @import("std");
 const gone = @import("../gone.zig");
 const schema = @import("../schema.zig");
 
+// A link with a gone endpoint obligates nothing (gone.zig's link_absent), so the
+// pick and pending reads of a forward require both ends present. An owed stop
+// needs only its child: a gone cause already reads as stopped through the row.
 pub fn present(comptime column: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session link_end WHERE link_end.session_ref=" ++ column ++ ")";
 }

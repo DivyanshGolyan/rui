@@ -27,9 +27,14 @@ pub const Field = struct {
     right: ?[]const u8 = null,
     selectable: bool = true,
     visible: bool = true,
+    /// Value columns the panel keeps for this row however short its value is, so a field that is typed into is as wide
+    /// from its first frame as it will ever be.
     reserve: u16 = 0,
+    /// A row kept in place for a setting that does not apply now: its label takes quiet ink.
     quiet: bool = false,
 };
+/// Which rows hold the value in force: one value for a single-choice picker (null when none does), or a flag per row for
+/// a checklist, where several rows can be on.
 pub const Current = union(enum) {
     one: ?usize,
     each: []const bool,
@@ -41,7 +46,9 @@ pub const Current = union(enum) {
         };
     }
 };
+/// What an open value list shows, as the panel's parent passed it down.
 pub const List = struct { labels: []const []const u8, current: Current };
+/// Which row the person is on and the value list they opened (panel_cursor core).
 pub const Cursor = panel_cursor.State(List);
 pub const CustomChoice = struct {
     field: usize,
@@ -60,6 +67,7 @@ pub const Style = struct {
     quiet: vaxis.Style = .{},
     rule: ?vaxis.Cell = null,
 
+    /// Panel never keeps a cursor while the keyboard is elsewhere, so a kept row reads as plain.
     fn of(self: Style, which: lit.Look) vaxis.Style {
         return switch (which) {
             .plain, .kept => self.ground,
@@ -76,14 +84,21 @@ pub const Props = struct {
     show_title: bool = true,
     centered_heading: bool = false,
     top_rule: bool = true,
+    /// A blank row under the last row, for a panel drawn without a box; a dialog's box already leaves one.
     bottom_gap: bool = false,
     unicode: bool = true,
     action_gap: u16 = 0,
     stacked_actions: bool = false,
+    /// Actions that show, dimmed, but do nothing now: one bit per action. A page shows every action it can ever offer,
+    /// so its width and its actions' places never change with what is selected.
     idle_actions: u8 = 0,
+    /// The last action sits at the row's right end, apart from the others, as a destructive one does.
     apart_last_action: bool = false,
+    /// An opened value list floats over the rows below its field, in a box of its own, instead of pushing them down.
     overlay_choices: bool = false,
+    /// Rows the panel keeps however few it draws, so a list that floats over them later fits without the panel growing.
     reserve_rows: u16 = 0,
+    /// A quiet line between the fields and the actions, kept even when empty, so the actions never move.
     status: ?[]const u8 = null,
     fields: []const Field = &.{},
     actions: []const []const u8 = &.{},
@@ -113,6 +128,7 @@ pub fn select(self: *Self, index: usize) void {
     self.cursor.select(self.cursorRows(), index);
 }
 
+/// Puts the cursor on `index` before the rows are presented.
 pub fn place(self: *Self, index: usize) void {
     self.cursor.place(index);
 }
@@ -121,15 +137,18 @@ pub fn selectedIndex(self: *const Self) usize {
     return self.cursor.selected;
 }
 
+/// Whether a value list is open under a field.
 pub fn choosing(self: *const Self) bool {
     return self.cursor.choice != null;
 }
 
+/// The open value list's cursor, when the list is open under `field`.
 pub fn listCursor(self: *const Self, field: usize) ?usize {
     const choice = self.cursor.choice orelse return null;
     return if (choice.field == field) choice.selected else null;
 }
 
+/// The row the cursor is on: inside the open value list when there is one.
 pub fn cursorRow(self: *const Self) usize {
     return self.cursor.current();
 }
@@ -147,6 +166,7 @@ pub fn openChoice(self: *Self, labels: []const []const u8, current: ?usize) void
     self.openWith(labels, .{ .one = checked }, checked orelse 0);
 }
 
+/// A checklist: `checked[at]` marks row `at`, and several rows can be on.
 pub fn openChecklist(self: *Self, labels: []const []const u8, checked: []const bool) void {
     self.openWith(labels, .{ .each = checked }, 0);
 }
@@ -173,6 +193,7 @@ fn actionIdle(self: *const Self, at: usize) bool {
     return at < 8 and self.props.idle_actions & (@as(u8, 1) << @intCast(at)) != 0;
 }
 
+/// The panel's rows as the cursor core reads them.
 const Rows = struct {
     panel: *const Self,
 
@@ -267,6 +288,7 @@ fn eventFor(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, only: ?usiz
                         ctx.consumeAndRedraw();
                         return;
                     }
+                    // A click beside a floating list closes it, as Escape does, and picks nothing.
                     if (self.props.overlay_choices and self.choosing()) {
                         self.cursor.close();
                         ctx.consumeAndRedraw();
@@ -305,6 +327,9 @@ fn activeRow(self: *const Self) usize {
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const room = ctx.max.size();
+    // A panel is as large as its rows, never the room it is given, so a box drawn around it ends where the rows end. A
+    // caller that wants the room passes it as the minimum. An open custom choice takes the whole width, since its
+    // widget sizes to what it is given.
     const available: vxfw.Size = .{ .width = @intCast(@min(room.width, @max(ctx.min.width, try self.naturalWidth(ctx)))), .height = room.height };
     if (self.props.custom_choice) |choice| if (choice.reset_draw) |reset| reset(choice.widget.userdata);
     self.targets = &.{};
@@ -422,6 +447,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             col = @intCast(@min(@as(u32, col) + 5, size.width));
         }
     }
+    // The status is copied into the panel's own cells, not kept as a child surface, since children paint over those cells
+    // and a floating list drawn next must cover it.
     if (status_surface) |status| if (self.visible(self.rowOf(self.props.fields.len) - self.props.action_gap - self.status_height)) |top| {
         for (0..status.size.height) |line_at| {
             const row = top + line_at;
@@ -430,6 +457,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     };
     if (self.props.overlay_choices) if (self.cursor.choice) |choice| {
+        // Only the floating list answers the pointer while it is open: the rows under it are covered.
         targets.clearRetainingCapacity();
         try self.drawFloatingList(ctx, surface, choice, &targets);
     };
@@ -438,6 +466,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
+/// An opened value list in its own box, hung under its field's value over the rows below: a quiet rule on each side and
+/// along the bottom, the ✓ mark on the value in force, and the cursor row lit like any row.
 fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, choice: Cursor.Open, targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
     const left = floating_left;
     const right: u16 = @intCast(@min(@as(usize, value_column) + try self.widestLabel(ctx, choice.list.labels) + 1, surface.size.width -| 1));
@@ -464,6 +494,7 @@ fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, c
     }
 }
 
+/// A floating list's left rule: two cells before its mark, which sits two cells before the values.
 const floating_left: u16 = value_column - 4;
 
 fn widestLabel(self: *const Self, ctx: vxfw.DrawContext, labels: []const []const u8) std.mem.Allocator.Error!usize {
@@ -472,6 +503,8 @@ fn widestLabel(self: *const Self, ctx: vxfw.DrawContext, labels: []const []const
     return widest;
 }
 
+/// The width every row fits in whole: the heading, each visible field's label column, value, tail and a caret cell, an open value list,
+/// and the actions, each with the right inset the rows keep.
 fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!usize {
     if (self.props.custom_choice != null or self.props.title_widget != null) return std.math.maxInt(u16);
     const unicode = self.props.unicode;
@@ -486,6 +519,7 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     for (self.props.fields) |field| {
         if (!field.visible) continue;
         const value = @max(field.reserve, try text(ctx, field.value, unicode) + try text(ctx, field.tail orelse "", unicode));
+        // One cell past the value stays in the row, so a caret after an edited value sits inside it.
         widest = @max(widest, if (value == 0) 3 + try text(ctx, field.label, unicode) + RowInset.right else value_column + value + 1 + RowInset.right);
     }
     if (self.cursor.choice) |choice| {
@@ -593,6 +627,8 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
     return surface;
 }
 
+/// Quiet ink over the row's own background, reverse and underline, so a tail or a picker's mark is never tinted apart
+/// from its row. Every picker's mark column paints in it.
 pub fn quietOn(quiet: vaxis.Style, row: vaxis.Style) vaxis.Style {
     var drawn = quiet;
     drawn.bg = row.bg;
@@ -601,15 +637,18 @@ pub fn quietOn(quiet: vaxis.Style, row: vaxis.Style) vaxis.Style {
     return drawn;
 }
 
+/// The mark column of a picker row: ✓ on the value in force, a space elsewhere (lit.mark), in quiet ink on the row.
 fn drawMark(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, current: bool, col: u16, row: u16, cell_style: vaxis.Style, end: u16) void {
     _ = paintTo(ctx, surface, lit.mark(.{ .live = .{ .current = current } }, self.props.unicode), col, row, quietOn(self.props.style.quiet, cell_style), end);
 }
 
+/// The style of a row: `selected` says whether it is the row Enter acts on, and null marks a row nothing can choose.
 fn look(self: *const Self, selected: ?bool, rect: Hover.Rect) vaxis.Style {
     const facts: lit.Row = if (selected) |cursor| .{ .live = .{ .cursor = if (cursor) .enter else .none, .hovered = self.hover.contains(rect) } } else .inert;
     return self.props.style.of(lit.row(facts));
 }
 
+/// An action is a control, so its keyboard cursor is an underline and never the selection; only the pointer tints it (lit.control SUI-247).
 fn controlLook(self: *const Self, cursor: bool, rect: Hover.Rect) vaxis.Style {
     const control = lit.control(.{ .cursor = cursor, .hovered = self.hover.contains(rect) });
     var drawn = if (control.tint == .hover) self.props.style.hover else self.props.style.ground;
@@ -1030,6 +1069,7 @@ test "Panel natural custom choice measures once shrinks and keeps cursor and mou
     };
 }
 
+/// Hover targets are indexed by block, so a block scrolled out of view keeps its slot with zero height.
 fn blockRect(block: Block, offset: usize, width: u16, height: usize) Hover.Rect {
     const top = @max(block.first, offset);
     const bottom = @min(block.end, offset + height);
@@ -1037,6 +1077,7 @@ fn blockRect(block: Block, offset: usize, width: u16, height: usize) Hover.Rect 
     return .{ .row = @intCast(top - offset), .width = width, .height = @intCast(bottom - top) };
 }
 
+/// Keeps the text's own reverse and underline: a highlight adds to them and never removes them.
 fn tinted(base: vaxis.Style, tint: ?vaxis.Style) vaxis.Style {
     const colour = tint orelse return base;
     var out = base;
@@ -1049,6 +1090,7 @@ fn tinted(base: vaxis.Style, tint: ?vaxis.Style) vaxis.Style {
     return out;
 }
 
+/// A list with blocks always draws one column, so each block is a run of whole rows.
 pub const Block = key_list_step.Block;
 
 pub const KeyList = struct {
@@ -1056,32 +1098,46 @@ pub const KeyList = struct {
     style: Style = .{},
     strong: vaxis.Style = .{ .bold = true },
     single_column: bool = false,
+    /// A block taller than the viewport scrolls within itself before the selection moves on. The policy is in key_list_step.zig.
     blocks: []const Block = &.{},
+    /// The block the person is on, owned by the parent's core and passed down at `present`.
     picked: Picked = .{},
+    /// How far the list is scrolled: measured against the viewport, so it stays here.
     row_offset: usize = 0,
     hover: Hover = .{},
     total_rows: usize = 0,
     viewport_height: usize = 0,
+    /// Buttons the list draws over rows its parent keeps empty: a selected entry's actions, or a page's own.
     buttons: ?Buttons = null,
+    /// Where each button was last drawn, so a click names the button it hit.
     button_rects: []const Placed = &.{},
+    /// When the rows overflow, the last one stays on the bottom line while the rest scroll: a page's notice is read
+    /// wherever the list is scrolled.
     pin_last: bool = false,
 
     pub const Control = struct {
         label: []const u8,
+        /// The parent's name for the button, passed back when it is pressed.
         id: usize,
+        /// Drawn in quiet ink and never pressed: it does nothing now.
         idle: bool = false,
+        /// Sits at the row's right end, apart from the others, as a destructive action does.
         apart: bool = false,
     };
 
     pub const ButtonRow = struct {
+        /// The field the buttons sit on; its label and value stay empty.
         row: usize,
+        /// The column the first button starts at: a name's edge, or a name's own lines' edge one step in.
         col: u16,
         controls: []const Control,
+        /// The last row kept in view with a focused button on this row, such as the lines it reports into.
         through: ?usize = null,
     };
 
     pub const Buttons = struct {
         rows: []const ButtonRow,
+        /// The id of the button Tab moved the keyboard onto, underlined as every control's keyboard cursor is.
         focused: ?usize = null,
         userdata: *anyopaque,
         pressed: *const fn (*anyopaque, usize) void,
@@ -1089,11 +1145,14 @@ pub const KeyList = struct {
 
     pub const Placed = struct { rect: Hover.Rect, id: usize, idle: bool };
 
+    /// Cells between two buttons on one row.
     const button_gap = 3;
 
     pub const Picked = struct {
         selected: usize = 0,
+        /// Where a move goes back up to; without it the selection stays where the parent put it.
         on_pick: ?Pick = null,
+        /// A click on a block opens it, after selecting it.
         on_open: ?Pick = null,
     };
 
@@ -1106,6 +1165,7 @@ pub const KeyList = struct {
         return .{ .userdata = self, .eventHandler = KeyList.event, .drawFn = drawReference };
     }
 
+    /// The scroll stays here, so rebuilding the content never resets it.
     pub fn present(self: *KeyList, next: KeyList, picked: Picked) void {
         self.fields = next.fields;
         self.style = next.style;
@@ -1168,10 +1228,12 @@ pub const KeyList = struct {
         const at = key_list_step.next(self.shape(), self.position(), step);
         self.row_offset = at.row_offset;
         if (at.selected == self.picked.selected) return;
+        // Keep the reported pick until the parent presents again, so a second move before the next draw builds on it.
         self.picked.selected = at.selected;
         if (self.picked.on_pick) |pick| pick.picked(pick.userdata, at.selected);
     }
 
+    /// `shown` is the selection as `drawReference` settled it against the blocks it has.
     fn tintAt(self: *const KeyList, shown: usize, index: usize, targets: []const Hover.Rect) ?vaxis.Style {
         for (self.blocks, 0..) |block, at| {
             if (index < block.first or index >= block.end) continue;
@@ -1202,6 +1264,7 @@ pub const KeyList = struct {
         if (columns == 1) key_widths[0] = @max(key_widths[0], key_widths[1]);
         if (self.single_column) key_widths = .{ 0, 0 };
         self.total_rows = (self.fields.len + columns - 1) / columns;
+        // The list is as large as its rows, so a box around it ends where the rows end; it scrolls only when they overflow.
         var natural: usize = if (columns == 2) left_width + column_gap + right_width else 0;
         if (columns == 1) for (self.fields) |field| {
             const key = if (self.single_column) ctx.stringWidth(field.label) else key_widths[0];
@@ -1211,12 +1274,14 @@ pub const KeyList = struct {
         };
         if (self.buttons) |buttons| for (buttons.rows) |button_row| {
             var row_width: usize = button_row.col;
+            // A button apart keeps at least twice the usual gap, so it reads as separate even in the narrowest box.
             for (button_row.controls, 0..) |control, at| row_width += ctx.stringWidth(control.label) + if (at == 0) @as(usize, 0) else if (control.apart) @as(usize, 2 * button_gap) else @as(usize, button_gap);
             natural = @max(natural, row_width);
         };
         const size: vxfw.Size = .{ .width = @intCast(@min(available.width, @max(natural, ctx.min.width))), .height = @intCast(@min(available.height, @max(self.total_rows, ctx.min.height))) };
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
         @memset(surface.buffer, .{ .style = self.style.ground });
+        // A pinned last row leaves the scrolling rows one line, and one row, fewer.
         const pinned = self.pin_last and columns == 1 and size.height >= 2 and self.total_rows > size.height;
         const scroll_height: u16 = if (pinned) size.height - 1 else size.height;
         if (pinned) self.total_rows -= 1;
@@ -1241,6 +1306,7 @@ pub const KeyList = struct {
             const column_width = if (column == 0) left_width else right_width;
             const limit: u16 = if (columns == 1) size.width else @intCast(start + column_width);
             const label: u16 = @intCast(@min(start + margin, limit));
+            // The name keeps its whole width; the quiet label takes what the name leaves and is cut at the edge.
             const name_end = paintTo(ctx, surface, field.label, label, row, tinted(self.strong, tint), limit);
             var value_limit = limit;
             if (field.right) |right| {
@@ -1260,6 +1326,7 @@ pub const KeyList = struct {
         return surface;
     }
 
+    /// The rows of the button the keyboard is on, through the rows it reports into.
     fn focusedRows(self: *const KeyList) ?Block {
         const buttons = self.buttons orelse return null;
         const focused = buttons.focused orelse return null;
@@ -1269,6 +1336,9 @@ pub const KeyList = struct {
         return null;
     }
 
+    /// The buttons start at the row's own column and keep `button_gap` cells apart; one marked apart sits at the row's
+    /// right end, where a name's right label ends. A button that acts takes the pointer's tint and the keyboard's
+    /// underline (lit.control).
     fn drawButtons(self: *KeyList, ctx: vxfw.DrawContext, surface: vxfw.Surface, buttons: Buttons, button_row: ButtonRow, row: u16, base: vaxis.Style, placed: *std.array_list.Managed(Placed)) std.mem.Allocator.Error!void {
         var col: u16 = @min(button_row.col, surface.size.width);
         for (button_row.controls) |control| {
@@ -1303,6 +1373,7 @@ fn testBlockFields(fields: []Field, blocks: []Block, count: usize) usize {
     return rows;
 }
 
+/// Test support: a parent that keeps each pick, as a core would, and passes it straight back down.
 fn pickBack(raw: *anyopaque, entry: usize) void {
     const list: *KeyList = @ptrCast(@alignCast(raw));
     list.picked.selected = entry;
@@ -1485,6 +1556,7 @@ test "Panel marks the value in force in quiet ink on its own row, and a current 
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} };
     panel.openChoice(&.{ "low", "high", "xhigh" }, 1);
 
+    // The cursor on the value in force: its mark takes the cursor row's tint and reverse, in quiet ink.
     var surface = try panel.widget().draw(ctx);
     const on_cursor = findGrapheme(surface, "✓") orelse return error.TestUnexpectedResult;
     const cursor_mark = surface.readCell(on_cursor[0], on_cursor[1]).style;
@@ -1495,6 +1567,7 @@ test "Panel marks the value in force in quiet ink on its own row, and a current 
     try std.testing.expectEqual(cursor_label.bg, cursor_mark.bg);
     try std.testing.expectEqual(cursor_label.reverse, cursor_mark.reverse);
 
+    // The cursor elsewhere: the value in force is marked in the plain row style, not tinted by the cursor row above it.
     panel.selectChoice(0);
     surface = try panel.widget().draw(ctx);
     const plain_at = findGrapheme(surface, "✓") orelse return error.TestUnexpectedResult;
@@ -1505,10 +1578,12 @@ test "Panel marks the value in force in quiet ink on its own row, and a current 
     try std.testing.expect(!plain_mark.reverse);
     try std.testing.expectEqual(panel.style().ground.bg, plain_label.bg);
     try std.testing.expect(!plain_label.reverse);
+    // The cursor row keeps its tint, and its blank mark takes that tint too.
     const cursor_row = plain_at[1] - 1;
     try std.testing.expectEqualStrings(" ", surface.readCell(5, cursor_row).char.grapheme);
     try std.testing.expectEqual(panel.style().selection.bg, surface.readCell(5, cursor_row).style.bg);
 
+    // The choice-only page draws its mark column the same way, at its own column.
     const drawn = try panel.drawChoice(ctx, 0);
     try std.testing.expectEqualStrings("✓", drawn.readCell(3, 2).char.grapheme);
     try std.testing.expectEqual(panel.style().quiet.fg, drawn.readCell(3, 2).style.fg);
@@ -1547,6 +1622,7 @@ test "SUI-247 a Panel action is underlined under the keyboard, never reversed, a
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} };
     panel.cursor.selected = panel.props.fields.len;
     var surface = try panel.widget().draw(ctx);
+    // "R" is the first letter of Rename and appears nowhere else in this panel.
     var at: ?[2]u16 = null;
     for (0..surface.size.height) |row| for (0..surface.size.width) |col| {
         if (at == null and std.mem.eql(u8, surface.readCell(@intCast(col), @intCast(row)).char.grapheme, "R")) at = .{ @intCast(col), @intCast(row) };
@@ -1867,8 +1943,11 @@ test "a naturally sized panel is as wide as its widest row and as tall as its ro
     defer arena.deinit();
     const Case = struct { fields: []const Field, actions: []const []const u8 = &.{}, stacked: bool = false, want: u16 };
     const cases = [_]Case{
+        // The widest row is the field whose value ends furthest right: the value column, the value, a caret cell, then the inset.
         .{ .fields = &.{ .{ .label = "Model", .value = "gpt" }, .{ .label = "Folder", .value = "/home/someone" } }, .want = value_column + 13 + 1 + RowInset.right },
+        // A hidden row takes no width, and a value's tail counts with it.
         .{ .fields = &.{ .{ .label = "Model", .value = "gpt", .tail = " · high" }, .{ .label = "Hidden", .value = "a very long hidden value", .visible = false } }, .want = value_column + 10 + 1 + RowInset.right },
+        // Actions on one row are as wide as all of them with their gaps; stacked, as wide as the widest.
         .{ .fields = &.{}, .actions = &.{ "Rename chat", "Archive" }, .want = 3 + 11 + 5 + 7 + RowInset.right },
         .{ .fields = &.{}, .actions = &.{ "Rename chat", "Archive" }, .stacked = true, .want = 3 + 11 + RowInset.right },
     };
@@ -1878,6 +1957,7 @@ test "a naturally sized panel is as wide as its widest row and as tall as its ro
         const surface = try panel.widget().draw(ctx);
         try std.testing.expectEqual(@min(room, case.want), surface.size.width);
         try std.testing.expect(surface.size.height < 30);
+        // Without the bottom gap the panel ends on its last row: the heading row, a gap row, then the rows themselves.
         panel.props.bottom_gap = false;
         const tight = try panel.widget().draw(ctx);
         try std.testing.expectEqual(surface.size.height - 1, tight.size.height);
@@ -1899,6 +1979,7 @@ test "Panel idle actions keep their columns, take quiet ink, and never take the 
         var panel: Self = .{ .props = .{ .title = "Title", .fields = &.{.{ .label = "One", .value = "1" }}, .actions = actions, .stacked_actions = stacked, .idle_actions = mask, .userdata = &fixture, .on_activate = Fixture.activateRow } };
         const before = try plain.widget().draw(draw_ctx);
         const drawn = try panel.widget().draw(draw_ctx);
+        // Every action keeps the column (and row) it has with nothing idle.
         for (before.buffer, drawn.buffer) |want, got| try std.testing.expectEqualStrings(want.char.grapheme, got.char.grapheme);
         for (actions, 0..) |label, at| {
             const idle = mask & (@as(u8, 1) << @intCast(at)) != 0;
@@ -1914,6 +1995,7 @@ test "Panel idle actions keep their columns, take quiet ink, and never take the 
             try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(where.row), .col = @intCast(where.col) } });
             try std.testing.expectEqual(@as(?usize, if (idle) null else 1 + at), fixture.activated);
         }
+        // Up and Down from either end visit every live row and no idle one.
         for ([_]u21{ vaxis.Key.down, vaxis.Key.up }) |key| for (0..6) |_| {
             try pressKey(&panel, &ctx, key);
             try std.testing.expect(panel.selectable(panel.cursor.selected));
@@ -1931,17 +2013,20 @@ test "Panel floating list covers the rows below without moving them, keeps the p
     const labels: []const []const u8 = &.{ "A", "B", "C" };
     var panel: Self = .{ .props = .{ .show_title = false, .top_rule = false, .overlay_choices = true, .reserve_rows = 5, .status = "Status", .action_gap = 1, .fields = fields, .actions = &.{"Save"}, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow } };
     const closed = try panel.widget().draw(draw_ctx);
+    // Three fields, a gap, the status line, a gap and the actions.
     try std.testing.expectEqual(@as(u16, 7), closed.size.height);
     try std.testing.expectEqual(quietOn(panel.style().quiet, panel.style().ground), closed.readCell(3, 1).style);
     panel.openChoice(labels, 1);
     const open = try panel.widget().draw(draw_ctx);
     try std.testing.expectEqual(closed.size, open.size);
+    // The field rows keep their places; the list hangs under the value, edged on both sides and along the bottom.
     try std.testing.expectEqualStrings("P", open.readCell(3, 0).char.grapheme);
     try std.testing.expectEqualStrings("L", open.readCell(3, 1).char.grapheme);
     try std.testing.expectEqualStrings("│", open.readCell(floating_left, 1).char.grapheme);
     try std.testing.expectEqualStrings("A", open.readCell(value_column, 1).char.grapheme);
     try std.testing.expectEqualStrings("✓", open.readCell(value_column - 2, 2).char.grapheme);
     try std.testing.expectEqualStrings("│", open.readCell(value_column + 2, 3).char.grapheme);
+    // The status line shares row 4 with the list's bottom rule: the list covers it, and the status keeps its start.
     try std.testing.expectEqualStrings("S", open.readCell(3, 4).char.grapheme);
     try std.testing.expectEqualStrings("╰", open.readCell(floating_left, 4).char.grapheme);
     try std.testing.expectEqualStrings("╯", open.readCell(value_column + 2, 4).char.grapheme);
@@ -1949,6 +2034,7 @@ test "Panel floating list covers the rows below without moving them, keeps the p
     for (panel.targets) |target| try std.testing.expect(target.choice);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 3, .col = value_column } });
     try std.testing.expectEqual(@as(?usize, 2), fixture.picked);
+    // A click beside an open list closes it and picks nothing.
     panel.openChoice(labels, 1);
     _ = try panel.widget().draw(draw_ctx);
     fixture.picked = null;
@@ -1969,6 +2055,7 @@ test "KeyList buttons sit on their rows, apart at the right end, a click presses
     var fields: [48]Field = undefined;
     var blocks: [16]Block = undefined;
     var rows = testBlockFields(&fields, &blocks, 2);
+    // The first block's status row holds its buttons; a page button sits on a row of its own after the blocks.
     fields[1] = .{ .label = "", .value = "" };
     fields[rows] = .{ .label = "", .value = "" };
     rows += 1;
@@ -1982,6 +2069,7 @@ test "KeyList buttons sit on their rows, apart at the right end, a click presses
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         const surface = try list.widget().draw(testContext(&arena, 20));
         try std.testing.expectEqual(controls.len + page.len, list.button_rects.len);
+        // Edit starts at its row's column; Remove ends at the right edge; Add starts at the names' edge.
         try std.testing.expectEqual(@as(i17, 3), list.button_rects[0].rect.col);
         try std.testing.expectEqual(@as(i17, surface.size.width - 6), list.button_rects[2].rect.col);
         try std.testing.expectEqual(@as(i17, 1), list.button_rects[3].rect.col);
@@ -1998,6 +2086,7 @@ test "KeyList buttons sit on their rows, apart at the right end, a click presses
             presses.last = null;
             try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(row), .col = @intCast(col) } });
             try std.testing.expectEqual(if (placed.idle) null else @as(?usize, placed.id), presses.last);
+            // A click on a button never moves the selection.
             try std.testing.expectEqual(@as(usize, 0), list.picked.selected);
         }
     };
@@ -2032,6 +2121,7 @@ test "a list taller than its box keeps the focused button and the rows it report
             for (0..surface.size.width) |col| try text.appendSlice(surface.readCell(@intCast(col), @intCast(row)).char.grapheme);
             try text.append('\n');
         }
+        // The selection stays where it was put, on screen unless a focused button below needs the room.
         try std.testing.expectEqual(selected, list.picked.selected);
         if (focused) |id| {
             const placed = for (list.button_rects) |placed| {

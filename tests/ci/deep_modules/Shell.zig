@@ -1,3 +1,10 @@
+//! Shell checks for client files listed as `shells` in src/logic_tests.zig.
+//!
+//! A shell decodes input, runs effects, draws a view and keeps the clock and terminal. It decides
+//! nothing, so it keeps no state of its own (`shell-state`) and never looks inside the state a
+//! core works on (`core-read`). Files join `shells` once they pass; neither lint takes allow
+//! entries.
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -13,8 +20,10 @@ const syntax = @import("ItemSyntax.zig");
 const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 
+/// Primitive types that name no state: a field of these holds a handle or nothing.
 const handles = [_][]const u8{ "void", "anyopaque", "noreturn", "type" };
 
+/// Primitive values, which a generic type may take as an argument without naming a type.
 const values = [_][]const u8{ "true", "false", "null", "undefined" };
 
 const Set = std.AutoHashMapUnmanaged(ItemId, void);
@@ -28,8 +37,11 @@ fn inScope(sources: *const Sources, scope: ?NodeId, node: NodeId) bool {
     return sources.isWithin(node, within);
 }
 
+/// What one shell field or container-level `var` keeps that a shell may not.
 const Kept = struct { field: ItemId, what: []const u8 };
 
+/// What the shells keep in production: the fields and container-level `var`s that keep state,
+/// every core type kept at any depth, and the units production code reaches.
 const Holdings = struct { state: []const Kept, cores: Set, reached: Set };
 
 fn holdings(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles) Allocator.Error!Holdings {
@@ -58,6 +70,11 @@ fn isVar(sources: *const Sources, item: Items.Item) bool {
     return ast.tokenTag(decl.ast.mut_token) == .keyword_var;
 }
 
+/// The units production code reaches. A unit is a named type, a file's own struct (with its
+/// fields and methods), or a free function or constant declared at file level. Every file and every `pub`
+/// file-level function or constant is reached, and so is every unit that code in a reached unit names. A
+/// unit's mentions of itself do not reach it, so a test fixture whose own methods and fakes name
+/// it stays out, and so does whatever only it names.
 fn reachedUnits(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error!Set {
     var reached: Set = .empty;
     for (items.files) |file| {
@@ -90,6 +107,8 @@ fn isPublicUnit(sources: *const Sources, item: *const Items.Item) bool {
     };
 }
 
+/// The unit that holds the item: its nearest named type, or the file-level constant or free
+/// function it sits in, or its file (whose methods belong to it). A field's own struct type is part of the type that declares the field.
 fn unit(items: *const Items.Items, id: ItemId) ItemId {
     var current = id;
     while (true) {
@@ -101,14 +120,21 @@ fn unit(items: *const Items.Items, id: ItemId) ItemId {
     }
 }
 
+/// Follows a shell field's type through every struct it holds. A core's or a per-client store's
+/// type keeps what it likes; a shell's own types are checked where they are declared; anything
+/// else is checked field by field. A type outside the loaded sources (std's, for one) is a handle,
+/// but the arguments of a generic type and the target of an alias are checked like a field's type.
 const Walk = struct {
     arena: Allocator,
     sources: *const Sources,
     items: *const Items.Items,
     roles: *const Roles.Roles,
+    /// The containers entered for the current field, so a type that holds itself ends.
     entered: Set = .empty,
+    /// Every core type kept at any depth: its fields are closed to shells.
     cores: Set = .empty,
 
+    /// What the field keeps that a shell may not, or null.
     fn field(self: *Walk, id: ItemId) Allocator.Error!?[]const u8 {
         const item = self.items.get(id);
         return self.typeAt(item.file, item.parent orelse return null, item.type_expr orelse return null);
@@ -141,6 +167,8 @@ const Walk = struct {
         };
     }
 
+    /// A generic type keeps what its own container keeps and what each type argument keeps; an
+    /// argument of `u8` is a run of bytes.
     fn generic(self: *Walk, file: Sources.FileId, scope: ItemId, node: Ast.Node.Index) Allocator.Error!?[]const u8 {
         const ast = &self.sources.files[@backingInt(file)].ast;
         var buffer: [1]Ast.Node.Index = undefined;
@@ -168,6 +196,8 @@ const Walk = struct {
         return try std.fmt.allocPrint(self.arena, "`{s}`, which holds {s}", .{ try Circle.itemName(self.arena, self.items, found.field), found.what });
     }
 
+    /// Walks every field of the container, so every core type inside is recorded, and returns the
+    /// first that keeps state.
     fn fields(self: *Walk, id: ItemId) Allocator.Error!?Kept {
         var first: ?Kept = null;
         for (self.items.children[@backingInt(id)]) |child| {
@@ -188,6 +218,10 @@ fn isEnumOrUnionItem(sources: *const Sources, items: *const Items.Items, id: Ite
     return syntax.isEnumOrUnion(ast, decl.ast.init_node.unwrap() orelse return false);
 }
 
+/// `shell-state`: a field or container-level `var` declared in a shell that keeps, at any depth, a primitive other than a
+/// run of bytes, or an enum, union or error set, unless a core's or a per-client store's type
+/// holds it. Such a field is a flag, a counter, a mode or an id the shell remembers, and a later
+/// branch on it is a decision.
 pub fn state(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
     const held = try holdings(arena, sources, items, refs, roles);
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
@@ -198,6 +232,8 @@ pub fn state(arena: Allocator, sources: *const Sources, items: *const Items.Item
     return found.items;
 }
 
+/// Whether the type is a run of bytes: an array, slice or many-pointer of `u8`, optionally
+/// behind optionals or single pointers.
 fn holdsBytes(ast: *const Ast, node: Ast.Node.Index) bool {
     var current = node;
     var run = false;
@@ -233,6 +269,9 @@ fn stateDiagnostic(arena: Allocator, sources: *const Sources, items: *const Item
     };
 }
 
+/// `core-read`: a shell's production code reads or writes a field of a core type that a shell
+/// keeps, at any depth. The shell then decides from the core's insides instead of asking the core.
+/// Values a shell only receives or passes on, such as Events, Effects, facts and views, are open.
 pub fn read(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
     const held = try holdings(arena, sources, items, refs, roles);
     var by_field: std.AutoArrayHashMapUnmanaged(ItemId, std.ArrayList(u32)) = .empty;
@@ -256,6 +295,7 @@ pub fn read(arena: Allocator, sources: *const Sources, items: *const Items.Items
     return found.items;
 }
 
+/// A field's own struct type is part of the named type that declares the field.
 fn rootType(items: *const Items.Items, container: ItemId) ItemId {
     var current = container;
     while (items.get(current).unnamed) current = items.get(current).parent.?;

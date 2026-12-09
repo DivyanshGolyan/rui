@@ -57,6 +57,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     conn.limitBatch(facts.max_allowed_packet);
     if (refusal(&facts)) |failure| return failure;
 
+    // The format arrives as text: a row decode reads integers as counts, and a negative format must still name itself.
     try conn.query("SELECT CAST(format AS CHAR),store_id,store_selector FROM store WHERE slot=1;" ++ comptime schema.catalogSql("DATABASE()"));
     const StoreRow = struct { format: Bounded(20), store_id: Bounded(store_path.max_bytes), store_selector: Bounded(store_path.max_bytes) };
     var store_columns = columns(StoreRow, conn) catch |err| return if (err == error.StoreSchemaMissing) olderFormat(conn, options) else err;
@@ -105,6 +106,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     return .{ .epoch = owner.epoch, .commit_seq = owner.commit_seq, .connection_id = facts.connection_id, .doublewrite = facts.doublewrite, .store_id = store_id };
 }
 
+/// A Store from before the store row keeps its format in store_meta: read it so the refusal names the format to migrate from.
 fn olderFormat(conn: *wire.Connection, options: Options) anyerror {
     try conn.query("SELECT meta_value FROM store_meta WHERE meta_key='format'");
     const row = one(struct { value: Bounded(32) }, conn) catch |err| return if (err == error.CorruptStore) error.StoreSchemaMissing else err;

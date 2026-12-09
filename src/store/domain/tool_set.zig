@@ -164,6 +164,7 @@ pub const SaveHostToolSet = struct {
         offered: *const tool_record.HostToolSet,
         digest: *const [32]u8,
         start: ?usize,
+        /// Whether the saved set becomes the Host's own; an imported Operation's set is saved without it.
         point: bool = true,
     };
     pub const Result = ?u64;
@@ -253,6 +254,7 @@ const tool_set_by_digest = rsql.Read(.{
     .cardinality = .optional,
 });
 
+/// The Host's current tool set, or the set with a digest (any set a model call offered); null when there is none.
 pub const ToolSetKey = union(enum) { host, digest: [32]u8 };
 
 pub fn savedToolSetOf(a: anytype, key: ToolSetKey) !SavedHostToolSet {

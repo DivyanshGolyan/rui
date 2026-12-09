@@ -169,6 +169,7 @@ def run(plan_file, part):
             continue
         argv = [arg.replace(FIXTURES, f"{binaries}/").replace(ZIG, zig) for arg in step["argv"]]
         if step["test_protocol"]:
+            # Only a worker executing Zig tests needs the fixture libraries.
             import store_shards
 
             result = store_shards.execute(argv[0], argv[1:], os.environ.copy(), 2100,
@@ -179,6 +180,8 @@ def run(plan_file, part):
             status = subprocess.run(argv, check=False).returncode
         if status:
             failed += 1
+            # Match the build runner's command and leaf-failure records consumed by
+            # quarantine.listed and report_issue.failure_causes.
             how = f"exited with code {status}" if status > 0 else f"terminated with signal {signal.Signals(-status).name}"
             print(f"error: process {how}\nfailed command: {shlex.join(argv)}", file=sys.stderr, flush=True)
         statuses[step["id"]] = status

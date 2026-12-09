@@ -204,6 +204,7 @@ def interrupted(state, signum):
 
 @contextlib.contextmanager
 def held_line(host):
+    """Holds one interactive live line, so a one-line pool refuses `rui wait` its line."""
     path = host.rui_ready_fields["socket"]
     held = os_semantics.unix_stream()
     try:
@@ -222,6 +223,8 @@ def held_line(host):
 
 
 def tier_two(state):
+    # With the only line held, the wait falls back to host_link's polling, whose re-reads
+    # carry the since token; a sibling commit then answers not_modified.
     model_release = threading.Event()
     reply_release = threading.Event()
     first_reply = threading.Event()
@@ -262,6 +265,10 @@ def tier_two(state):
 
 
 def line_wake(state):
+    # Once the wait follows its Session on the line, an unchanged command costs no reads. A
+    # three-second wait still polling directly would read at 0, 250, 750 and 1750 ms; one on the
+    # line reads only while it names the Session and settles the line, well inside the first
+    # second. A second wait then ends on the line's change.
     release = threading.Event()
     try:
         with running(state, "line-wake", [(answer("line wake answer"), release)]) as (home, store, endpoint, host, diagnostics):

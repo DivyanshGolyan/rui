@@ -63,6 +63,7 @@ def copy_maker(source, destination, *, isolated=False):
         if target.is_file():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
+        # Preserve existing Zig cache entries, and publish a complete file at once.
         with tempfile.NamedTemporaryFile(dir=target.parent) as staged:
             shutil.copy2(source / relative, staged.name)
             os.link(staged.name, target)

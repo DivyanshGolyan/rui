@@ -27,6 +27,7 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = "src/caller_error.zig"
 CALLER = {"src/cli.zig", "src/cli_args.zig", "src/cli_grammar.zig"}
+# Host serving outcomes can forward errors across the caller exit boundary.
 INVENTORY = CALLER | {"src/client.zig", "src/preferences.zig", "src/host_start.zig", "src/host_serve_runtime.zig"}
 TOKEN = re.compile(
     r'//[^\n]*|\\\\[^\n]*|@"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"|'

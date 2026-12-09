@@ -22,11 +22,13 @@ import os_semantics
 
 
 def budget(name):
+    """A number from src/memory_budget.zig, the promise's one owner."""
     match = re.search(rf"^pub const {name} = ([0-9_]+);$", (ROOT / "src/memory_budget.zig").read_text(), re.M)
     return int(match[1].replace("_", ""))
 
 RUNS = 7
 RAMP_RUNS = 5
+# The README headline promises this many agents in this many bytes; test_host_memory keeps the two in step.
 HEADLINE_AGENTS = budget("headline_agents")
 HEADLINE_BUDGET = budget("headline")
 PER_AGENT_BUDGET = budget("per_agent")
@@ -194,6 +196,8 @@ def ramp(binary, root, store) -> Iterator[Ramp]:
 
 
 class Work:
+    """Answers each agent's turn with one Bash call and then a final answer; holds the last message open."""
+
     def __init__(self):
         self.lock = threading.Lock()
         self.answered = 0

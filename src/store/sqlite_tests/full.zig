@@ -298,6 +298,8 @@ test "Full calls and results of one Operation take a seek per chunk, within twic
     const full = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 256 * 1024 * 1024, .full);
     defer std.testing.allocator.free(full);
     const steps = testingSteps(&storage, report_domain.full_calls) + testingSteps(&storage, report_domain.full_results);
+    // Twice main's 249,888, plus the `private` column each call field reads so a private row fences (#2371),
+    // plus calls read from model_output_item, where non-call items share the index (#3429): 514,286.
     std.testing.expect(steps <= 2 * 249888 + 15_000) catch |err| {
         std.debug.print("full calls and results {d} steps\n", .{steps});
         return err;

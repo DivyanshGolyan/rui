@@ -22,6 +22,7 @@ pub const Source = union(enum) {
     }
 };
 
+/// The Action a Message's input came from: its own source Action, else the Action that admitted its value.
 pub fn actionId(comptime m: []const u8) rules.Expr {
     return rules.of("coalesce({m}.source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id={m}.admission_id))", .{ .m = m });
 }
@@ -52,6 +53,7 @@ test "sourced input rules render the text the source statements were built from"
     try std.testing.expectEqualStrings("c.kind=2 AND c.accepted=1 AND c.target=m.session_ref AND c.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(consistent("m", "c")));
 }
 
+/// A retry's admission: an input demand with no Message, which re-runs the failed Turn `retry_turn_id`.
 pub const admit_retry = rsql.Write(.{
     .sql = "INSERT INTO admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) VALUES(?1,@session(?2),?3,@now,?4)",
     .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, retry_turn_id: u64 },

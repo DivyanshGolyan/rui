@@ -35,6 +35,7 @@ pub fn summary(writer: *Writer, errors: usize, allowed: usize, stale: usize) Wri
     try writer.print(" ({d} allowed, {d} stale)\n", .{ allowed, stale });
 }
 
+/// How far the shell-decision findings sit past the limit, summed: the number the paydown drives to zero.
 pub fn excess(writer: *Writer, diagnostics: []const dg.Diagnostic) Writer.Error!void {
     var functions: usize = 0;
     var past: usize = 0;

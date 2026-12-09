@@ -323,6 +323,8 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
         inventory_env = dict(environ, RUI_UNIT_SHARD="0/1")
         inventory_env.pop("RUI_UNIT_EXCLUSIVE", None)
         selected = metadata.query(binary, timeout=min(30, timeout), environ=inventory_env)
+        # Avoid starting several database fixtures for a narrow witness. A
+        # broad selection can use the same balanced workers as the full root.
         count = min(SHARD_COUNT, max(1, len(selected) // 32))
     if stop is None:
         stop = threading.Event()
@@ -356,6 +358,7 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
         results = []
         with cancellation(stop) as caught, live_engines.mysql_lease(environ, exclusive=mode != "native", timeout=timeout, stop=stop) as lock, ThreadPoolExecutor(max_workers=count) as pool:
             released = threading.Event()
+            # Without the live MySQL server, these tests have no shared state.
             exclusive_count = None
             if mode == "run" and lock is not None:
                 exclusive_count = len(metadata.query(binary, timeout=min(30, timeout),
@@ -408,6 +411,9 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
                 print(f"{seconds:.3f}s {name}")
         if record and mode == "run":
             if scoped_mysql and count > 1:
+                # Some scoped shards may contain only SQLite-only checks.
+                # Their runnable inventory still passed, and at least one
+                # shard must have produced the live-engine proof.
                 records = [path for path in records if Path(path).is_file()]
                 if not records:
                     raise ValueError("no scoped shard recorded a live MySQL check")
@@ -472,6 +478,8 @@ def main(argv=None, *, mysql_only=None, hosted=False):
 
 
 if __name__ == "__main__":
+    # Only this launcher needs the selection. Keep fixture sanitization at
+    # the process boundary and pass the selection directly to its owner.
     mysql_only = os.environ.get(MYSQL_ONLY)
     hosted = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     host_process.enter()

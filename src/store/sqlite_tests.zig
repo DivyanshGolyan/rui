@@ -371,6 +371,8 @@ pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
             for (table.primary_key, 0..) |column, position| text = text ++ (if (position == 0) "" else ",") ++ column;
             break :blk text;
         };
+        // Each Store draws its own id and search generation, its search checkpoint follows its own publications, and
+        // the stamp columns hold the second each write ran.
         const selected = comptime blk: {
             const store = std.mem.eql(u8, table.name, "store");
             var names: []const u8 = "";
@@ -412,6 +414,7 @@ pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
     }
 }
 
+/// Marks each identity at its table's highest row, as a store row the migration writes does.
 pub fn marksAtRows() [:0]const u8 {
     comptime {
         var sql: []const u8 = "UPDATE store SET ";
@@ -429,6 +432,7 @@ pub fn freshStoreWithExpectedRows(path: []const u8, root: []const u8) !void {
         const raw = try openRaw(path);
         defer _ = c.sqlite3_close(raw);
         try sqlite.exec(raw, "PRAGMA foreign_keys=OFF");
+        // The Store takes the expected rows as its own history, each identity marked at their highest row.
         try sqlite.exec(raw, "UPDATE store SET host_tool_set_id=NULL; DELETE FROM tool_set_member; DELETE FROM tool_set; DELETE FROM tool_record; DELETE FROM content");
         try sqlite.exec(raw, store_testing.expected_rows);
         try sqlite.exec(raw, comptime marksAtRows());

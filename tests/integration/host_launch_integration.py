@@ -315,6 +315,8 @@ def startup_limits(root, env):
         minimum = observed
         assert managed_descriptor_rejection(root / "hard-below-minimum-again", env, minimum - 1) == minimum
     print(f"descriptor budget refused below {minimum} descriptors (the reserve plus one running call)", flush=True)
+    # The running-call count for each limit is descriptor_capacity's "running calls are the most
+    # whose descriptors fit beside the reserve"; a soft raise and the hard minimum are the paths.
     for name, hard in (("soft-256", None), ("hard-minimum", minimum)):
         store = root / name
         def limits():
@@ -328,6 +330,7 @@ def startup_limits(root, env):
             assert json.loads(started.stdout) == reported, (started, reported)
             limit = int(reported["descriptor_limit"])
             assert limit >= minimum and (hard is None or limit == hard), reported
+            # Each further running call can be a Bash: two pipes, three capture files and its exit watch.
             calls = 1 + (limit - minimum) // 6
             assert reported["active_capacity"] == str(calls), (calls, reported)
             capacity = int(reported["intake_capacity"])
@@ -404,6 +407,7 @@ def startup_limits(root, env):
     with sqlite3.connect(database) as source, sqlite3.connect(hostile_database) as destination:
         source.backup(destination)
     hostile_database.chmod(0o600)
+    # The schema and format refusals ran above on a plain path; one proves the escaped path reaches them.
     for schema, saved_format in ((21, 21),):
         with sqlite3.connect(hostile_database) as connection:
             connection.execute(f"PRAGMA user_version={schema}")
@@ -489,6 +493,9 @@ def host_ok(env, *arguments):
 
 
 def new_host_provider_policy(root, env):
+    # Each door (serve, start, file, stdin, saved) is a shell path and each credential state and
+    # provider selection is an input to one decision, so every door, state and selection runs once
+    # rather than their product.
     states = (
         ("missing", {"codex": "chatgpt_device", "chatgpt": "unserved", "openai": "unserved"}, (("omitted", "serve"),)),
         ("invalid", {"codex": "chatgpt_device", "chatgpt": "unserved", "openai": "unserved"}, (("omitted", "start"),)),
@@ -791,6 +798,8 @@ def frozen_settings_launches(root, env):
         assert not directory.exists() and not matching_processes(directory), "private refusal fell back to public sources"
 
     checked = 0
+    # Each door is a shell path, and each mutation proves the frozen source is never read again in a
+    # different way; one diagonal covers every door, every mutation and every provider policy once.
     for door_index, door in enumerate(("saved", "file", "assignment-file")):
         mutation_index, mutation = door_index, ("changed", "malformed", "removed")[door_index]
         case_root = private / f"{door}-{mutation}"
@@ -882,6 +891,7 @@ def frozen_settings_launches(root, env):
             assert bytes.fromhex(ready["instance"]) in record
             assert bytes.fromhex(ready["settings_digest"]) in record
             assert json.loads(source.read_bytes())["store"]["sqlite"]["dir"] == str(data_b)
+            # Starting again adopts the ready Host. A changed saved file cannot become its proof.
             write_source(source, {**document, "execution": {"paused": True}})
             adopted = run_start(directory, selected_env)
             assert adopted.returncode == 0 and json.loads(adopted.stdout)["instance"] == ready["instance"]

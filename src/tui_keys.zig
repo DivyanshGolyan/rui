@@ -6,6 +6,7 @@ const app_input = @import("app_input.zig");
 const session_keys = @import("session_keys.zig");
 const image_viewer = @import("image_viewer.zig");
 
+/// The TUI's key tables. Pure cores decide from actions; this file alone says which key means what on each screen.
 pub const overview: keymap.Keymap(overview_view.Action) = .init(.{
     .escape = .clear,
     .ctrl_c = .exit,
@@ -39,6 +40,7 @@ pub const search: keymap.Keymap(overview_search.Action) = blk: {
     break :blk map;
 };
 
+/// Which kind of press search's routing sees in a key.
 pub fn searchPress(press: keymap.Press) overview_search.Press {
     return switch (press) {
         .key => |key| switch (key) {
@@ -56,6 +58,7 @@ pub fn searchPress(press: keymap.Press) overview_search.Press {
     };
 }
 
+/// Focus moves: only tab and shift+tab move focus. app_input decides what a move does.
 pub const focus: keymap.Keymap(app_input.Intent) = .init(.{
     .escape = null,
     .ctrl_c = null,
@@ -83,6 +86,7 @@ pub const focus: keymap.Keymap(app_input.Intent) = .init(.{
     .ctrl_end = null,
 });
 
+/// App keys that work on every screen: quit, escape, and the overview chords.
 pub const root: keymap.Keymap(app_input.Intent) = .init(.{
     .escape = .escape,
     .ctrl_c = .exit,
@@ -110,6 +114,7 @@ pub const root: keymap.Keymap(app_input.Intent) = .init(.{
     .ctrl_end = null,
 });
 
+/// The conversation's key table: which action each key binds on the chat box.
 pub const session: keymap.Keymap(session_keys.Action) = .init(.{
     .escape = .close,
     .ctrl_c = .detach,
@@ -137,6 +142,7 @@ pub const session: keymap.Keymap(session_keys.Action) = .init(.{
     .ctrl_end = .latest,
 });
 
+/// What a named session key means to the chat box's rules; tab and shift-tab are the focus keys.
 fn sessionIntent(name: keymap.Key) session_keys.Intent {
     return switch (name) {
         .up => .up,
@@ -150,10 +156,12 @@ fn sessionIntent(name: keymap.Key) session_keys.Intent {
     };
 }
 
+/// The chat box's input for a pressed named key: its intent, and the action the session table binds it to.
 pub fn sessionInput(name: keymap.Key) session_keys.Input {
     return .{ .key = .{ .intent = sessionIntent(name) }, .action = session.get(name) };
 }
 
+/// The image viewer's key for a press: arrows step, Backspace and Delete remove, Escape closes; null for any other.
 pub fn viewerKey(press: keymap.Press) ?image_viewer.Key {
     return switch (press) {
         .key => |key| switch (key) {
@@ -170,11 +178,13 @@ pub fn viewerKey(press: keymap.Press) ?image_viewer.Key {
     };
 }
 
+/// What a pressed key means to the app's rules; null when no rule gives it a meaning.
 pub fn intentOf(name: ?keymap.Key) ?app_input.Intent {
     const key = name orelse return null;
     return focus.get(key) orelse root.get(key);
 }
 
+/// The Keys page heading for a screen's rows.
 pub fn screenTitle(screen: keymap.Screen) []const u8 {
     return switch (screen) {
         .sign_in => "Sign-in",

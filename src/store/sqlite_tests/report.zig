@@ -126,6 +126,7 @@ test "canonical report and Action read failures damage their Session, and a disp
     try testingStore(&report_store, &report_tmp, std.testing.io);
     defer report_store.close() catch unreachable;
     const allocated_session_0 = try configureTestSession(&report_store, "report-corrupt-config");
+    // A deleted instructions row reads as unavailable (#2371); a private one is corrupt.
     const instructions = try store_testing.sqlite_only.queryU64(&report_store, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{allocated_session_0.slice()});
     try store_testing.sqlite_only.exec(&report_store, "UPDATE content SET private=1 WHERE content_id=?1", .{instructions});
     var report_root: [protocol.max_store_bytes]u8 = undefined;
@@ -153,6 +154,7 @@ test "canonical report and Action read failures damage their Session, and a disp
     const binding = (try action_store.admitNextModelAttempt(.{})).?.permit.binding;
     try settleTwoActionsForTesting(&action_store, &action_tmp, binding, "action-corrupt-metadata");
     const action_id = try store_testing.sqlite_only.queryU64(&action_store, "SELECT min(action_id) FROM action_operation", .{});
+    // A call id a database team deleted is not found (#2371); a private one is corrupt.
     try store_testing.sqlite_only.withoutForeignKeys(&action_store, "DELETE FROM content WHERE content_id=(SELECT call_id_content_id FROM model_output_item ORDER BY operation_id,call_ordinal LIMIT 1)", .{});
     try std.testing.expectError(error.ContentNotFound, action_store.actionCallId(allocated_session_1.slice(), action_id));
     try std.testing.expect(!action_store.isFenced());
@@ -184,6 +186,7 @@ test "canonical report and Action read failures damage their Session, and a disp
                 } else |err| err,
                 .arguments => if (storage.actionArguments(allocated_session_2.slice(), try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{}))) |_| {} else |err| err,
                 .execution => blk: {
+                    // A call whose name names no offered tool is never selected, so nothing reads its damaged rows.
                     const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) orelse {
                         try std.testing.expect(std.mem.indexOf(u8, damage, "SET name_content_id") != null);
                         try std.testing.expect(!storage.isFenced());
@@ -382,6 +385,8 @@ test "canonical observation failure damages its Session and leaves later admissi
 }
 
 test "a Current report's read faults keep the owning error and fence" {
+    // A call now sits on the item that proposes it, and other report reads reach that table through an index, so
+    // failing every read of it fails at prepare: each report read of a call is faulted on its own statement (#2369).
     inline for (.{
         .{ TestingWorkShape.awaiting, null, namedStatementForTesting(report_domain.session_count_failures, null, "SELECT DISTINCT operation.operation_id,"), error.CallReadFailed },
         .{ TestingWorkShape.awaiting, null, namedStatementForTesting(report_domain.session_count_failures, null, "SELECT count(*) AS rejected"), error.CallReadFailed },
@@ -522,6 +527,9 @@ fn costFixtureForTesting(storage: *Store, tmp: *std.testing.TmpDir, cycles: usiz
 test "a Current report and inspection do no more work than main at the cost fixture" {
     var failure: ?anyerror = null;
     inline for (.{
+        // 3159 and 5947: each call field also reads `private`, so a private row fences (#2371); the metadata subquery adds 11 (#1654);
+        // a history floor weighs a tool call through LEFT JOINs, so a deleted field weighs nothing instead of failing (#2371): 16 and 86.
+        // 3175 and 5963: until action_stop folds into command (#2369 P6), an Action's direct stop is a probe of each.
         .{ 1, [4]i64{ 37, 3175, 12, 633 } },
         .{ 8, [4]i64{ 37, 5963, 12, 633 } },
     }) |case| {

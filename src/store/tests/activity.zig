@@ -207,6 +207,7 @@ test "a Turn answer a database team deleted reads as unavailable on its assistan
                 else => {},
             };
             try std.testing.expectEqual(@as(usize, if (kinds == .full) 2 else 1), answers);
+            // The answer's one content row is the Turn's outcome and its assistant entry's content.
             const content_id = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{});
             switch (damage) {
                 .private => {
@@ -243,6 +244,7 @@ test "a Turn answer a database team deleted reads as unavailable on its assistan
 test "content a database team deleted reads as unavailable on its tool_result, instruction, skill and AGENTS.md rows, and a private one reads as a damaged Session" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private };
+        /// `result` is a resolved Action's output on a tool_result row, and `rejection` a refused call's text on one.
         const Target = enum { result, rejection, instruction, skill, agents_md };
         const Kinds = enum { full, own };
 
@@ -294,6 +296,7 @@ test "content a database team deleted reads as unavailable on its tool_result, i
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const create = try completeConfiguration("damaged-kinds-create", "", workspace, "model-a");
             const session = (try storage.configure(&create, .{})).accepted.session;
+            // An instruction row records instructions changed after the Session's first Turn.
             try answerTestTurn(&storage, &tmp, session.slice(), "damaged-kinds-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
             var update = try completeConfiguration("damaged-kinds-update", session.slice(), workspace, "model-a");
             update.configuration.instructions = try testingBytesContent(&tmp, "damaged-kinds-instructions", "Damaged instruction text.");
@@ -369,6 +372,7 @@ test "content a database team deleted reads as unavailable on its tool_result, i
             try std.testing.expectEqualDeep(want, got);
         }
 
+        /// Bounded text keeps no bytes past its length, so rows compare once those bytes are cleared.
         fn clearUnused(value: anytype) void {
             const T = @TypeOf(value.*);
             switch (@typeInfo(T)) {
@@ -395,6 +399,7 @@ test "content a database team deleted reads as unavailable on its tool_result, i
 test "a call field or rejection text a database team deleted reads as unavailable on the activity page and in the Session report, and a private one reads as a damaged Session" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private_page, private_report };
+        /// A refused call's fields and text, and a call still awaiting permission's fields, whose Action the report lists.
         const Target = enum { refused_name, refused_call_id, refused_arguments, refused_rejection, pending_name, pending_call_id, pending_arguments };
 
         fn run(case: *store_testing.Case) !void {
@@ -411,6 +416,7 @@ test "a call field or rejection text a database team deleted reads as unavailabl
             };
         }
 
+        /// The call's field index, or null for the rejection text, which no call row carries.
         fn field(target: Target) ?usize {
             return switch (target) {
                 .refused_name, .pending_name => 0,
@@ -464,9 +470,11 @@ test "a call field or rejection text a database team deleted reads as unavailabl
                         var expected = was;
                         if (expected.value == .call and expected.value.call.call_ordinal == ordinal(target)) if (field(target)) |index| {
                             expected.value.call.fields[index] = null;
+                            // The saved tool is the name's text, so it goes with the name.
                             if (index == 0) expected.value.call.tool = null;
                         };
                         if (expected.value == .tool_result and target == .refused_rejection) expected.value.tool_result.content = .unavailable;
+                        // A deleted name keeps the approval's line, but not the name's text.
                         if (expected.value == .approval_requested and expected.value.approval_requested.call_ordinal == ordinal(target) and field(target) == @as(?usize, 0)) expected.value.approval_requested.tool = null;
                         try std.testing.expectEqualDeep(expected, now.*);
                         const opened = storage.openActivityContent(&.{ .session = request.session, .position = now.position, .ordinal = now.ordinal });
@@ -875,6 +883,7 @@ test "live tool activity survives completed Turns and split result pages" {
             const session = try configureTestSession(&storage, "live-config");
             try submitTestMessage(&storage, &tmp, "live-input", "input", session.slice(), "propose");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            // Four calls more than a page carries, so the oldest fall outside its window.
             const window = protocol.CallActivity.max_entries;
             var identities: [window + 4][24]u8 = undefined;
             var calls: [window + 4]TestingCall = undefined;
@@ -2262,6 +2271,7 @@ test "each readable reasoning part is its own row in operation order, encrypted 
             for (all.items[0..all.count]) |item| reasoning += @intFromBool(item.value == .reasoning);
             try std.testing.expectEqual(@as(usize, 3), reasoning);
 
+            // A Store written before #1656 holds reasoning text private, and private content is never shown.
             try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT text_content_id FROM model_output_part WHERE part_kind=4)", .{});
             try std.testing.expectEqual(@as(usize, 2), (try store_core.activityPageForTesting(&storage, request)).count);
             try store_testing.exec(&storage, "UPDATE content SET private=0 WHERE content_id=(SELECT text_content_id FROM model_output_part WHERE part_kind=4)", .{});

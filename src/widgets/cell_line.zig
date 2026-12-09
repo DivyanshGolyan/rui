@@ -7,6 +7,7 @@ pub const Fit = struct { text: []const u8, width: u16 };
 pub const ClipUnit = enum { codepoint, grapheme };
 pub const Viewport = struct { text: []const u8, caret: u16 };
 
+/// Keep a cell available for the caret and retain the text after it.
 pub fn viewport(ctx: vxfw.DrawContext, text: []const u8, cursor: usize, width: u16, unit: ClipUnit) Viewport {
     if (width == 0) return .{ .text = text[cursor..], .caret = 0 };
     const prefix = text[0..cursor];

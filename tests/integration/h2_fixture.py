@@ -57,6 +57,7 @@ class Endpoint(socketserver.ThreadingTCPServer):
         self.held = threading.Event()
         self.flow_probe = flow_probe
         self.named_answers = named_answers
+        # script(request, stream_id) answers a model request with an SSE payload, or None to hold it open.
         self.script = script
         self.flow_release = threading.Event()
         self.flow_ping_acked = threading.Event()
@@ -424,5 +425,6 @@ def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, 
 
 
 def codex_wait_configuration(workspace) -> dict:
+    """The configuration every waiting-agent h2 load uses."""
     return {"workspace": str(workspace), "connection": "codex", "model": "gpt-6-sol", "tools": ["bash"],
             "permissionMode": "ask", "compactAt": compaction_trigger("codex", "gpt-6-sol"), "effort": "medium"}

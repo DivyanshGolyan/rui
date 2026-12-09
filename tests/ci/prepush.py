@@ -189,6 +189,7 @@ def as_fixture_user(command, euid=None):
 
 
 def policy_unittest(euid=None):
+    """The unittest command for policy tests. Some launch fixtures, which refuse root, so root runs them as the fixture user."""
     euid = os.geteuid() if euid is None else euid
     if euid != 0:
         pythonpath = os.pathsep.join(filter(None, (str(ROOT / "tests/integration"), os.environ.get("PYTHONPATH"))))
@@ -198,6 +199,7 @@ def policy_unittest(euid=None):
 
 
 def red_scope(planned, mode):
+    """Default and quick feedback re-run a red CI check only when it compiles no Zig; PR CI re-runs the rest."""
     for name, command in planned:
         if mode != "full" and not isinstance(command, Skipped) and "zig" in command:
             yield name, Skipped("a Zig build: PR CI re-runs it; `prepush.py --full` runs it here")
@@ -225,6 +227,7 @@ def unit_target(targets, cause, graph, registry=None):
     selected = set(targets)
     candidates = [root for root in registry if selected.intersection(root["owners"])]
     if cause.zig_binary:
+        # Accept failure logs captured before Store received its own source root.
         binary = "unit-store" if cause.zig_binary == "unit-store-tests" else cause.zig_binary
         candidates = [root for root in candidates if binary in
                       (root["name"], root["name"] + "-" + Path(root["source"]).stem)]
@@ -440,6 +443,7 @@ def checks(paths, available, base, mode="default", mysql=False):
     build_paths = [path for path in paths if not path.startswith("clients/ts/")]
     reach = fixture_reach.load() if any(path.startswith("src/") and path.endswith(".zig") for path in build_paths) else None
     if reach is fixture_reach.UNKNOWN:
+        # Every fixture would run here; CI runs them instead, and says so.
         print("prepush: no fixture reach map (gh could not fetch main's); local selection runs no fixture for a "
               "Zig source edit", file=sys.stderr)
         reach = None
@@ -464,6 +468,8 @@ def checks(paths, available, base, mode="default", mysql=False):
     if any(source in paths for source in SCHEMA_SOURCES):
         yield "schema rules", [sys.executable, "-B", "tests/ci/schema_rules.py", "check"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}
+    # Default and quick feedback compile no Zig: PR CI runs the core-boundary test (test-logic) and the generated
+    # wire contract checks, so only --full repeats them here.
     if mode == "full" and any(path.startswith("src/") for path in paths):
         graph = tree_graph()
         generation |= graph.closure(graph.production, ["src/openapi_main.zig"])
@@ -537,6 +543,9 @@ def git(*args):
 
 
 def merge_only_paths(remote_heads, base_ref):
+    """When the push's one new commit merges `base_ref` into the branch's pushed head: the paths that merge wrote
+    itself (its conflict resolutions), which differ from both parents. The branch's own commits passed this hook
+    on their earlier push, and CI judges the combination with main. None for any other push."""
     parents = git("rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
     if len(parents) != 2 or parents[0] not in remote_heads:
         return None
@@ -575,6 +584,8 @@ def receipt_covers(receipt, pushes):
 
 
 def run(planned, mode, base, red=None, reusable=True):
+    """reusable=False (a merge-scoped run) writes a receipt that covers no later push, since it judged only the
+    merge's own paths."""
     before = clean_tree()
     results = []
     for name, command in planned:

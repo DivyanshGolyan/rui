@@ -140,6 +140,7 @@ class LauncherTest(unittest.TestCase):
         scratch = self.directory / "workspace"
         scratch.mkdir()
         wrapper = ROOT / "tests/integration/host_process.py"
+        # The policy suite can run beside real live-engine acceptance.
         isolated = (*shards.live_engines.VARIABLES, shards.MYSQL_ONLY)
         environment = {name: value for name, value in os.environ.items() if name not in isolated}
         environment.update(RUNNER_ENVIRONMENT="github-hosted", RUI_TEST_REQUIRE_ENGINES="sqlite")

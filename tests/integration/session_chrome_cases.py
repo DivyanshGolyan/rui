@@ -29,6 +29,7 @@ def rows(screen):
 
 
 def feed_end(screen):
+    """The row past the feed's last: the composer's top edge."""
     bounds = composer_bounds(screen)
     assert bounds is not None, ("composer rules", screen)
     return bounds[0]
@@ -47,6 +48,7 @@ def transcript_rows(screen):
 
 
 def marker(screen):
+    """The way back to the feed's end, centred on the composer's top edge as "─ ↓ ─" or "─ ↓ N new ─"; None when absent."""
     shown = rows(screen)
     bounds = composer_bounds(screen) if len(shown) == ROWS else None
     found = re.search(r"─ (↓(?: \d+ new)?) ─", shown[bounds[0]]) if bounds is not None else None
@@ -116,6 +118,7 @@ class Chrome:
 
 
 def composing(screen, draft):
+    """The composer box holds one row reading `draft`, or the placeholder when the draft is empty."""
     box = composer_box(screen)
     return box is not None and box.boxed and box.rows in {(draft,), (draft or PLACEHOLDER,)}
 
@@ -155,6 +158,7 @@ def configure_refresh_case():
             click = footer_click(opened, marker=marker)
             def hold_current(response):
                 current = json.loads(response.split(b"\r\n\r\n", 1)[1])
+                # Opening the picker can request Current even when its cached choices are already visible.
                 if current["session"]["revision"] == initial["session"]["revision"]:
                     return response
                 statuses.append(current)
@@ -227,6 +231,7 @@ def configure_receipt_case():
                 assert len(attempts) == 1, attempts
                 a = json.loads(attempts[0])["key"]
                 assert "not confirmed" in failed.lower() and draft_visible(failed), failed
+                # The unconfirmed choice has reopened as an edit by the time the TUI settles.
                 assert ("gpt-6.1-terra · high" in failed and "Effort" in conversation_text(failed)
                         and footer(failed).endswith("enter edit · esc close")), failed
                 closed = chrome.settled(master, ESCAPE)
@@ -248,6 +253,7 @@ def configure_receipt_case():
 
             def sidebar_click(frame, label):
                 for row, line in enumerate(frame.splitlines(), 1):
+                    # A card row with nothing in the chat pane beside it ends at the card's edge and is all sidebar.
                     left = split_pane_row(line)[0] or line
                     if label in left:
                         col = left.index(label) + 1

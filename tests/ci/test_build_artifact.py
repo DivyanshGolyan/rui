@@ -277,6 +277,7 @@ fi
         destination = self.root / 'extracted'
         destination.mkdir()
         actor = build_artifact.fetch_native_release('345', 'linux-x86_64', version, destination)
+        # The ordinary fixture receipt cannot satisfy a separately supplied release.
         build_artifact.restore(['101'], ['test'], release_actor=actor)
         binaries = build_artifact.roots()['binaries']
         self.assertEqual((binaries / build_artifact.RELEASE_EXECUTABLE).read_bytes(), release.read_bytes())

@@ -15,6 +15,7 @@ pub fn production(arena: Allocator, sources: *const Sources, items: *const Items
     return kept.items;
 }
 
+/// Which items are test functions: functions that name `std.testing`.
 pub fn functions(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error![]bool {
     const bodies = try Bodies.collect(arena, sources, items);
     return mark(arena, sources, items, &bodies);

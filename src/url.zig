@@ -40,6 +40,9 @@ pub fn parseUrl(url: []const u8) UrlError!Url {
     return .{ .scheme = scheme, .host = host, .server_name = server_name, .port = port, .authority = authority, .path = path };
 }
 
+/// Hosts that name this machine's loopback interface: the literals 127.0.0.1 and ::1, and
+/// `localhost`. Rui never looks `localhost` up; the transport connects it only to the two loopback
+/// addresses (src/http/Resolver.zig Pinned), so the name cannot send traffic off the machine.
 pub fn isLoopbackHost(host: []const u8) bool {
     return std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1") or
         std.ascii.eqlIgnoreCase(host, "localhost");

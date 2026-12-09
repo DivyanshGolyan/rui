@@ -247,6 +247,7 @@ class SupportedRangeTest(unittest.TestCase):
             self.assertEqual(calls[0][:4], ["zig", "build", "-Doptimize=ReleaseSafe", "--prefix"])
             self.assertEqual(calls[1], [Path("/current-native-rui"), "--publish-install", str(home),
                                        calls[0][4], "intentional-source"])
+            # The stage is mkdtemp("install."), whose random suffix may itself begin "sh", so look for the script by name.
             self.assertFalse(any(Path(str(argument)).name == "install.sh" for call in calls for argument in call))
 
 

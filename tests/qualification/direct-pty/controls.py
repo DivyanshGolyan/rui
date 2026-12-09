@@ -102,6 +102,7 @@ def main():
         elif name == "wrong-page-overshoot":
             vector["chunks"] = [{"hex": b"\x1b[5~".hex()}, {"hex": b"\x1b[5~".hex(), "delay_before": 0.05}]
         else:
+            # Down no longer scrolls the chat, so the wrong step may leave the frame unchanged.
             vector["middle"][0]["chunks"] = [{"hex": b"\x1b[B".hex()}]
             vector["middle"][0]["still"] = True
         navigation.append(vector)

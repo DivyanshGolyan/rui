@@ -27,6 +27,8 @@ const AttemptBinding = store_core.AttemptBinding;
 const OutputItemKind = historical_domain.OutputItemKind;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 
+/// A WITH clause naming `session_change`: one row per setting a revision changed and per effort refusal, as the Store
+/// kept them before #2369 folded them into `session_revision`, for tests that count changes.
 pub const session_changes: []const u8 = blk: {
     const settings = @import("../session_settings.zig");
     break :blk "WITH RECURSIVE " ++ settings.revision_fields_cte ++ ", session_change AS (SELECT r.session_ref,r.revision," ++ settings.revisionFieldNameSql("f.bit") ++ " AS field,r.change_position AS position,NULL AS refused_operation_id FROM session_revision r " ++
@@ -447,6 +449,7 @@ pub const TestingStoreOptions = struct {
     served: protocol.Served = protocol.servedBuiltIns(.endpoint),
 };
 
+/// Open a MySQL test Store on a pooled database claimed for the test directory `tmp`.
 pub fn openMysql(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {
     var path_buffer: [protocol.max_store_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(io, &path_buffer);
@@ -455,10 +458,12 @@ pub fn openMysql(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options:
     return openMysqlDatabase(storage, io, std.mem.sliceTo(&name, 0), options.identity orelse path, options);
 }
 
+/// Open a Store on the pooled MySQL database `name`, which mysql_testing has prepared.
 pub fn openMysqlDatabase(storage: *Store, io: std.Io, name: []const u8, selector: []const u8, options: TestingStoreOptions) !void {
     return openMysqlTarget(storage, io, try mysql_testing.target(name), selector, options);
 }
 
+/// Open a Store on any MySQL `target` with the touch oracle installed, so the Store's enter and release checks run in tests.
 pub fn openMysqlTarget(storage: *Store, io: std.Io, target: store_core.Target, selector: []const u8, options: TestingStoreOptions) !void {
     return opening.openTarget(storage, io, target, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .testing_oracle = mysql_testing.touchOracle() });
 }
@@ -473,6 +478,8 @@ pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.Tm
     }
 }
 
+/// Fork a test-owned Store after its prefix writes commit. The fork uses the
+/// same bindings and selector, but later writes cannot reach the prefix Store.
 pub const StoreFork = struct {
     mysql_name: Bounded(39) = .{},
 
@@ -649,6 +656,9 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
     try exec(storage, sql, args);
 }
 
+/// The SET clause that leaves a kind-3 item proposing a call it never wrote. A call now sits on the item that proposes
+/// it and the Store's CHECK refuses one filed under another item kind, so this is the damage a test reaches for where it
+/// once moved a call away from its item (#2369).
 pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NULL,call_id_content_id=NULL," ++
     "arguments_content_id=NULL,call_label=NULL,call_subject=NULL,field_metadata=NULL,rejection_code=NULL," ++
     "rejection_content_id=NULL,acceptance_position=NULL,action_kind=NULL";
@@ -669,6 +679,7 @@ pub const sqlite_only = struct {
     }
 };
 
+/// Override only this Store's WAL sync, leaving the normal SQLite commit path intact.
 pub const TestingWalSyncFault = struct {
     const c = sqlite.c;
 
@@ -1158,6 +1169,7 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
     for (names, row) |name, field| {
         if (!contains(kept, name)) continue;
         if (is_content and std.mem.eql(u8, name, "payload")) continue;
+        // SQLite alone keeps a search checkpoint.
         if (std.mem.eql(u8, table, "store") and std.mem.startsWith(u8, name, "corpus_")) continue;
         var value: ?[]const u8 = field;
         if (is_content and std.mem.eql(u8, name, "digest")) {
@@ -1225,6 +1237,7 @@ fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {
     if (mask_link_id and std.mem.eql(u8, table, "session_link") and std.mem.eql(u8, name, "link_id")) return true;
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
+    // Each Store has its own identity, and only MySQL fences its owner.
     if (std.mem.eql(u8, table, "store")) for ([_][]const u8{ "store_selector", "store_id", "epoch", "commit_seq", "catalog_fetched_at" }) |column| {
         if (std.mem.eql(u8, name, column)) return true;
     };
@@ -1389,6 +1402,9 @@ pub fn submitTestMessageParts(storage: *Store, tmp: *std.testing.TmpDir, key: []
     return submitTestMessagePartsWithSkills(storage, tmp, key, session, parts, null);
 }
 
+/// The sealed input `parts` are, in an unlinked spool and index of `tmp`: the capture a live
+/// Message or tool result takes. The caller closes `capture` once the Store has read the loan, and
+/// `used` must outlive it, since the capture releases its charge there.
 pub fn captureTestParts(tmp: *std.testing.TmpDir, capture: *@import("../InputCapture.zig"), used: *std.atomic.Value(u64), parts: []const MessagePart) !@import("../InputCapture.zig").Loan {
     const spool = try tmp.dir.createFile(std.testing.io, "test-parts-spool", .{ .read = true });
     errdefer spool.close(std.testing.io);
@@ -1487,6 +1503,7 @@ pub fn settleAnswerTestTurn(
     return settleAnswerForTesting(storage, tmp, binding, name, parts, null);
 }
 
+/// Settles an imported assistant item's Operation with an answer of `parts`; see `Store.settleImportedOperation`.
 pub fn settleImportedAnswerForTesting(
     storage: *Store,
     tmp: *std.testing.TmpDir,

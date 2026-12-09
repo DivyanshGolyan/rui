@@ -168,6 +168,8 @@ test "skills catalog provenance fences readSkills and reload, answers SessionDam
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             switch (corruption) {
+                // The newest announcing entry names the offered catalog (#2369), so a database team deleting it leaves
+                // a Session that offers no catalog, like one that never captured one.
                 .detached => if (consumer == .skills) {
                     try std.testing.expectEqual(@as(usize, 0), (try storage.readSkills(arena.allocator(), session.slice())).catalog.entries.len);
                     try std.testing.expect(!storage.isFenced());
@@ -176,11 +178,13 @@ test "skills catalog provenance fences readSkills and reload, answers SessionDam
                     switch (consumer) {
                         .skills => try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice())),
                         .history => {
+                            // A history read answers for its Session alone: the damage reads as SessionDamaged and the Store stays open.
                             try std.testing.expectError(error.SessionDamaged, scan(&storage, binding));
                             try std.testing.expect(!storage.isFenced());
                         },
                         .full_report => {
                             try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                            // The report answers for its Session alone and leaves the Store open; the catalog read after it is what fences.
                             try std.testing.expect(!storage.isFenced());
                             try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice()));
                         },
@@ -191,6 +195,8 @@ test "skills catalog provenance fences readSkills and reload, answers SessionDam
                         try std.testing.expectError(error.StoreFenced, storage.readSkills(arena.allocator(), session.slice()));
                     }
                 },
+                // A database team may delete either row (#2371): a deleted catalog reads as empty, so a reload offers
+                // every skill again, and a deleted instruction reaches the model as its "" stand-in.
                 .deleted_metadata, .deleted_instruction => {
                     const metadata_gone = corruption == .deleted_metadata;
                     switch (consumer) {
@@ -213,6 +219,7 @@ test "skills catalog provenance fences readSkills and reload, answers SessionDam
             }
         }
 
+        /// Reloads the same catalog the Session was created with.
         fn reload(storage: *Store, arena: *std.heap.ArenaAllocator, session: anytype) !configuration_domain.ConfigureReply {
             var command: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
             try command.key.set("skills-certificate-reload");
@@ -239,6 +246,7 @@ test "skills empty initial snapshot is valid and schema rejects mismatched catal
             defer arena.deinit();
             const state = try storage.readSkills(arena.allocator(), session.slice());
             try std.testing.expectEqual(@as(usize, 0), state.catalog.entries.len);
+            // An empty catalog announces nothing, so it keeps neither a head nor an entry and still reads as empty (#2369).
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND catalog_content_id IS NOT NULL", .{session.slice()}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND catalog_content_id IS NOT NULL", .{session.slice()}));
             var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };

@@ -97,6 +97,8 @@ def shards(targets, platform="linux", limit=LINUX_SHARDS, *, mysql_suites=None, 
 
 
 def pack_promotion_callers(matrix):
+    # Share one worker among the ordinary process groups. Keep every live
+    # engine, long unit/Store run, and dedicated measurement isolated.
     packed, separate = [], []
     for row in matrix["include"]:
         callers = row["part"] == "callers" or len(row["targets"]) > 1

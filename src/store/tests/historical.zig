@@ -85,6 +85,7 @@ test "a missing action row answers SessionDamaged in history without fencing, mi
                     .action => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{}),
                     .call => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation; DELETE FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}),
                     .result_private => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT resolution_content_id FROM action_operation LIMIT 1)", .{}),
+                    // A database team may delete the result (#2371): the Session's report and next request read it as unavailable.
                     .result_deleted => {
                         try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT resolution_content_id FROM action_operation LIMIT 1)", .{});
                         const report = try testingSessionReport(&storage, &tmp, session_ref, 1024 * 1024);
@@ -103,6 +104,7 @@ test "a missing action row answers SessionDamaged in history without fencing, mi
                     var position: u64 = 0;
                     while (true) {
                         const entry = view.nextEntry(position) catch |err| {
+                            // History preparation reads answer SessionDamaged and leave the Store open (#3221).
                             try std.testing.expectEqual(error.SessionDamaged, err);
                             break;
                         } orelse return error.MissingCorruptionFailure;
@@ -110,6 +112,7 @@ test "a missing action row answers SessionDamaged in history without fencing, mi
                     }
                     try std.testing.expect(!storage.isFenced());
                 } else {
+                    // Inspection of one Session answers SessionDamaged and leaves the Store open (#3221).
                     try std.testing.expectError(
                         error.SessionDamaged,
                         testingSessionReport(&storage, &tmp, session_ref, 1024 * 1024),
@@ -156,6 +159,7 @@ test "historical tool-result EOF revalidates complete canonical coverage" {
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal=1", .{});
             try std.testing.expect((try view.nextToolResult()) != null);
+            // The tool-result EOF revalidation is a history read: its damage answers SessionDamaged without fencing (#3221).
             try std.testing.expectError(error.SessionDamaged, view.nextToolResult());
             try std.testing.expect(!storage.isFenced());
         }
@@ -385,10 +389,13 @@ test "the tool-group scan refuses a source with a call past its call items or on
                     defer storage.close() catch unreachable;
                     try std.testing.expectEqual(@as(usize, 3), try walk(&storage, binding));
                     if (past) {
+                        // A call sits on the kind-3 item that proposes it, so an extra call is no longer a row of its
+                        // own: a call past its call items is an ordinal past the last of them (#2369).
                         try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET call_ordinal=?2 WHERE operation_id=?1 AND call_ordinal=0", .{ tampered, size });
                     } else {
                         try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 });
                     }
+                    // The scan's page reads are history reads: damage answers SessionDamaged without fencing (#3221).
                     try std.testing.expectError(error.SessionDamaged, walk(&storage, binding));
                     try std.testing.expect(!storage.isFenced());
                 }
@@ -1106,6 +1113,7 @@ test "historical compound action-final provenance answers SessionDamaged for a M
             var position: u64 = 0;
             while (true) {
                 const entry = view.nextEntry(position) catch |err| {
+                    // A history read's provenance damage answers SessionDamaged and leaves the Store open (#3221).
                     try std.testing.expectEqual(error.SessionDamaged, err);
                     break;
                 } orelse return error.MissingCorruptionFailure;
@@ -1293,6 +1301,7 @@ test "a Turn runs without the output text and bags a database team deleted, and 
                 var rendered: [256]u8 = undefined;
                 try std.testing.expectEqualStrings("question", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
                 if (private) {
+                    // History preparation answers SessionDamaged and leaves the Store open (#3221).
                     try std.testing.expectError(error.SessionDamaged, renderEach(&view, &cursor, &rendered));
                     try std.testing.expect(!storage.isFenced());
                     continue;
@@ -1313,6 +1322,7 @@ test "a Turn runs without the output text and bags a database team deleted, and 
 
 test "a Session whose Message, answer, tool result, background receipt, rejection, call field or instructions a database team deleted admits its next request without them, and a private one answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
+        /// `background` is the receipt a backgrounded Action's call answers with until it resolves.
         const Target = enum { message, answer, result, background, rejection, name, call_id, arguments, instructions };
         const Damage = enum { deleted, private };
 
@@ -1323,6 +1333,7 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
             };
         }
 
+        /// The next request, with the deleted content as its stand-in: "" for text, "{}" for arguments.
         fn expected(target: Target) []const u8 {
             const call = ";question;function_call{\"id\":\"gone-item\"}|";
             const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
@@ -1367,6 +1378,7 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
                     defer std.testing.allocator.free(encoded);
                     try settleCallsForTesting(&storage, &tmp, first, "gone-next-call", &.{.{
                         .item_id = "gone-item",
+                        // A refused call's fields are its own: an offered tool's name would share its row with the tool record.
                         .name = if (target == .result or target == .background) "bash" else "unknown",
                         .encoded_call_id = "gone-id",
                         .decoded_call_id = "gone-id",
@@ -1402,6 +1414,8 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
                 },
                 .private => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    // A private row met by the history preparation's reads answers SessionDamaged without fencing (#3221),
+                    // call fields included now that admission no longer reads them through the content bytes path.
                     try std.testing.expectError(error.SessionDamaged, admitAndRender(&storage, &rendered));
                     try std.testing.expect(!storage.isFenced());
                 },

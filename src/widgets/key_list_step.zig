@@ -1,3 +1,5 @@
+//! Selection and scroll policy of a KeyList as plain values. It lives under widgets/ because widgets may import only std,
+//! vaxis and widgets/ files.
 const std = @import("std");
 
 pub const Block = struct { first: usize, end: usize };
@@ -25,6 +27,8 @@ pub fn settle(shape: Shape, at: Position) Position {
     return moveTo(shape, .{ .selected = selected, .row_offset = clampOffset(shape, at.row_offset) }, selected, false);
 }
 
+/// Brings rows the keyboard is on (a button under or after the selection) into view without moving the selection; rows
+/// taller than the viewport show from their top.
 pub fn keep(shape: Shape, at: Position, rows: Block) Position {
     return .{ .selected = at.selected, .row_offset = clampOffset(shape, reveal(shape, rows, at.row_offset, false)) };
 }
@@ -63,6 +67,7 @@ fn overlaps(shape: Shape, block: Block, offset: usize) bool {
     return offset < block.end and offset + shape.viewport_height > block.first;
 }
 
+/// An oversized block keeps the rows on screen while they overlap it; otherwise it enters at its top, or at its bottom when moving up.
 fn reveal(shape: Shape, block: Block, offset: usize, from_below: bool) usize {
     if (oversized(shape, block)) {
         if (overlaps(shape, block, offset)) return offset;
@@ -73,6 +78,7 @@ fn reveal(shape: Shape, block: Block, offset: usize, from_below: bool) usize {
     return offset;
 }
 
+/// The rows that scroll with a block: the last one also carries any rows after it, so they can be brought into view.
 fn extent(shape: Shape, index: usize) Block {
     const block = shape.blocks[index];
     return if (index + 1 == shape.blocks.len) .{ .first = block.first, .end = @max(block.end, shape.total_rows) } else block;
@@ -83,6 +89,7 @@ fn moveTo(shape: Shape, at: Position, target: usize, from_below: bool) Position 
     return .{ .selected = target, .row_offset = clampOffset(shape, offset) };
 }
 
+/// A block taller than the viewport scrolls within itself before the selection moves on, so each of its rows comes into view.
 fn stepBlock(shape: Shape, at: Position, delta: isize) Position {
     const block = extent(shape, at.selected);
     if (delta > 0 and oversized(shape, block) and block.end > at.row_offset + shape.viewport_height) {
@@ -183,6 +190,7 @@ test "SUI-203 every row of every block comes into view stepping down, and again 
             var seen: [32]bool = @splat(false);
             const bottom = try walk(shape, .{}, 1, &seen);
             try std.testing.expectEqual(count - 1, bottom.selected);
+            // Rows after the last block, such as a Host line, are reachable too.
             for (blocks[0..count]) |block| for (block.first..block.end) |row| try std.testing.expect(seen[row]);
             for (blocks[count - 1].end..rows) |row| try std.testing.expect(seen[row]);
             seen = @splat(false);

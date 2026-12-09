@@ -461,6 +461,7 @@ test "an overflow compacts on a codec that cannot only when the Session has comp
         if (instructed) update.configuration.compaction_instructions = try tests.testingBytesContent(&tmp, "overflow-writer-text", "Keep the ledger.");
         defer update.removeTemporaryContent(std.testing.io) catch unreachable;
         if (instructed) try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+        // The messages codec has no compaction of its own; only the Host can write one.
         try store_testing.sqliteExec(storage.sqliteDatabase(), "UPDATE session_revision SET codec='anthropic-messages/1' WHERE session_ref=?1", .{session.slice()});
         try submitTestMessage(&storage, &tmp, "overflow-writer-first", "overflow-writer-first", session.slice(), "first");
         const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

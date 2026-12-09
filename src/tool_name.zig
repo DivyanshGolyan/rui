@@ -4,8 +4,11 @@ const std = @import("std");
 pub const max_bytes = 64;
 
 pub const max_tools = 128;
+/// The most app tools a lane root declares (app_tools.max_records in tool_record.zig reads it).
 pub const max_app_records = 16;
+/// The names of a lane's app tools, joined by commas.
 pub const max_app_names_bytes = max_app_records * max_bytes + max_app_records - 1;
+/// What a Session offers: its Host tools and the lane's app tools.
 pub const max_offered_tools = max_tools + max_app_records;
 pub const max_list_name_bytes = 4096;
 

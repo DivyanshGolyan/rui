@@ -126,6 +126,8 @@ def command_key_cases(rui):
                                      lambda: forced_crash_cleanup(store) if saved_marker.exists() else None)
         check_store(store)
 
+        # Which failure maps to which error is host_start.zig's command_key tests; each failure and
+        # each door (serve, start) runs once here.
         for case, mode, command, expected in (
             ("failure", "serve", f'cat {shlex.quote(str(source))}; cat {shlex.quote(str(source))} >&2; exit 2', b"CommandKeyFailed"),
             ("oversize", "serve", f'cat {shlex.quote(str(source))}; head -c 3000 /dev/zero | tr "\\0" x', b"InvalidApiKey"),

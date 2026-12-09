@@ -253,7 +253,9 @@ test "SUI-145 transcript projection leaves generated padding unselected and pres
             };
             if (text_column) |column| {
                 saw_text = true;
+                // Hand-computed: the view is 46 columns wide. The sent message's widest line is "AnswerBeta" (10 cells), so its bubble is 14 wide at x 32 and its text starts at x 34 (box(46, 10)).
                 try testing.expectEqual(@as(usize, 34), column);
+                // The column and the bubble's padding left of the text are generated: they hold no text and select nothing.
                 for (row_cells[0..column]) |cell| try testing.expectEqual(@as(?usize, null), document.cellOffset(cell));
                 for (columns[0..column]) |selected| try testing.expect(!selected);
                 try testing.expect(columns[column]);
@@ -354,6 +356,10 @@ test "copying code across wrapped and blank band rows contains only code text" {
 
 test "selection contrasts with sent bands and padding at both widths" {
     const testing = std.testing;
+    // Hand-computed from ConversationViewport.box: the view is the column, so a bubble hugs its text at the view's right
+    // edge. A short bubble "xxxxx" (5 cells) is 9 wide: its band is at 37 and its text at 39 at 46 columns, and at 131
+    // and 133 at 140 columns. A wrapped bubble (75 or 265 cells) has text capped at the width less 4 or at 56 cells: at
+    // 46 columns its text is 42 cells at 2 (band 0..45), and at 140 its text is 56 cells at 82 (band 80..139).
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |colour| for ([_]bool{ false, true }) |wrapped| {
         const base: u16 = if (!wrapped) (if (width == 46) 39 else 133) else (if (width == 46) 2 else 82);
         var document: viewport.Sized(1024, true) = .{};
@@ -378,6 +384,7 @@ test "selection contrasts with sent bands and padding at both widths" {
             const row_cells = cells[row_index * width ..][0..width];
             const row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = row_cells, .line = document.selectionLine(layout, position) };
             row.covered(all, columns[0..width]);
+            // The sent band is reversed without colour; read it at the column base, not at cell 0.
             const old = row_cells[base].style.reverse;
             try testing.expectEqual(!colour, old);
             if (position.row == 0) {
@@ -388,8 +395,10 @@ test "selection contrasts with sent bands and padding at both widths" {
                 try testing.expect(!all.covers(cap_point));
                 try testing.expect(!columns[base] and !columns[base + 4]);
             } else if (position.row == 1) {
+                // The text opens the bubble at base: its first cell is the message's first byte, and it is selectable.
                 try testing.expectEqual(@as(?usize, 0), document.cellOffset(row_cells[base]));
                 try testing.expect(document.selectable(0));
+                // The padding left of the text is generated: it maps to a point at the text's start and selects nothing.
                 const padding_point = row.spot(base - 1);
                 try testing.expectEqual(Spot.point(document.origin), padding_point);
                 try testing.expect(!all.covers(padding_point));
@@ -437,9 +446,12 @@ fn expectSentBubbleCopy(width: u16, body: []const u8, band_x: u16, band_w: u16, 
         const position = positions.next().?;
         const row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[row_index * @as(usize, width) ..][0..width], .line = document.selectionLine(layout, position) };
         if (row_index == 0 or row_index == height - 1) {
+            // A cap row is tinted padding above or below the bubble: its spot is a point that selects no glyph.
             const cap = row.spot(@as(i32, band_x) + 2);
             try testing.expect(cap.start == cap.end);
         } else {
+            // The cell left of the band is generated blank space in the column. It resolves to a point at the first text cell of its
+            // row, so the margin adds no glyph to a selection. A range cannot strictly contain a point at a row's start.
             const margin = row.spot(@as(i32, band_x) - 1);
             const first_text = row.spot(@as(i32, band_x) + 2);
             try testing.expect(margin.start == margin.end);
@@ -456,6 +468,10 @@ fn expectSentBubbleCopy(width: u16, body: []const u8, band_x: u16, band_w: u16, 
 
 test "selecting a sent bubble copies its shown text" {
     const long = @as([72]u8, @splat('x'));
+    // Hand-computed from ConversationViewport.box: the view is the column, so the bubble's right edge is the view's right
+    // edge. A bubble is its widest line plus 4 cells, capped at 56 text cells or the width less 4. The two-line message is
+    // 18 cells wide, the 72-cell message is capped at the width less 4 (36 cells at 40 columns, 56 at 160), and "漢字仮名" is
+    // 8 cells wide.
     const cases = [_]struct { width: u16, lines_x: u16, long_x: u16, long_w: u16, cjk_x: u16 }{
         .{ .width = 40, .lines_x = 18, .long_x = 0, .long_w = 40, .cjk_x = 28 },
         .{ .width = 160, .lines_x = 138, .long_x = 100, .long_w = 60, .cjk_x = 148 },
@@ -488,11 +504,16 @@ fn testBandCopy() !void {
         _ = document.draw(window, .{}, true, true, ground, .{ .user_band = band, .no_depth = depth == 0 });
         const content_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[width..][0..width], .line = 0 };
         const cap_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[2 * @as(usize, width) ..][0..width], .line = document.selectionLine(layout, .{ .row = 2 }) };
+        // Hand-computed from ConversationViewport.box: the short bubble "14:20short" shows "short" (5 cells) and hugs it at
+        // the view's right edge, so its text starts at 39 at 46 columns (band 37..45) and at 133 at 140 (band 131..139).
+        // The time is not drawn, so no cell holds it; the copy below excludes it.
         const base: u16 = if (width == 46) 39 else 133;
         var covered: [140]bool = undefined;
         content_row.covered(.{ .from = 0, .to = document.text().len }, covered[0..width]);
+        // The padding left of the text is generated (no document byte); the text's first cell is selected.
         for (content_row.cells[base - 2 .. base]) |cell| try testing.expectEqual(@as(?usize, null), document.cellOffset(cell));
         try testing.expect(covered[base]);
+        // The cells right of the text are the bubble's padding, with no document byte: the hidden time adds none.
         for (content_row.cells[base + 5 .. width]) |cell| try testing.expectEqual(@as(?usize, null), document.cellOffset(cell));
         const result = try copy(testing.allocator, &document, .of(content_row.spot(base), cap_row.spot(width)));
         try testing.expect(result == .text);

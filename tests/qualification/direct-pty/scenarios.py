@@ -179,6 +179,8 @@ def rejection(fixture, row):
 
 
 def feed_text(screen):
+    """The conversation above the composer box. The box's top rule carries the chat name, which a new chat takes from
+    its first Message, so counting a Message across the whole frame would also count that name."""
     box = composer_box(screen)
     rows = screen.split("\n")
     return conversation_text("\n".join(rows[:box.top] if box is not None else rows))
@@ -235,7 +237,10 @@ def recovery(fixture, row):
 
 
 HISTORY_LINES = 100
+# The navigation chat's feed, row by row: the answer's history lines, its last line, then the blank row under the last
+# answer where a click reveals its time (#2730). A view is a window of feed_rows consecutive rows of it.
 HISTORY_FEED = [f"History line {number:03d}" for number in range(HISTORY_LINES)] + ["TD4 history end", ""]
+# The way back to the end sits centred on the composer's top edge (#2585 follow-up), so it reserves no feed row.
 NAVIGATION_MARKER = re.compile(r"─ ↓( \d+ new)? ─")
 
 
@@ -246,6 +251,7 @@ def navigation_rows(screen):
 
 
 def navigation_top(feed_rows, back):
+    """The feed row at the top of the view, `back` pages and lines above the live view."""
     return len(HISTORY_FEED) - feed_rows - back["pages"] * max(1, feed_rows // 2) - back["lines"]
 
 

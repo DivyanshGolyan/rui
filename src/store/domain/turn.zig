@@ -11,6 +11,8 @@ const failure_class = @import("../../failure_class.zig");
 const failure_report = @import("../../failure_report.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 
+/// How a Turn ended. A completed Turn saved its answer as content; a Turn that ended in a provider failure saved the provider's
+/// words as its Report (see `report_columns`), never as content.
 pub const TurnOutcome = union(enum) {
     completed: i64,
     cancelled,
@@ -42,6 +44,8 @@ pub const TurnOutcome = union(enum) {
         };
     }
 
+    /// What a Turn's ending hands on, from its answer's content columns (`Field.join` on `outcome_content_id`):
+    /// the answer, or `.unavailable` when a completed Turn's answer was deleted by a database team (#2371).
     pub fn answer(outcome: TurnOutcome, byte_length: ?u64, digest: ?[32]u8) error{CorruptStore}!Answer {
         if (outcome != .completed) return .none;
         const length = byte_length orelse return .unavailable;
@@ -92,6 +96,7 @@ pub const TurnOutcome = union(enum) {
         };
     }
 
+    /// The Report a Turn row saved, which is empty exactly when the ending carries no provider words.
     pub fn decodeReport(outcome: TurnOutcome, saved: *const SavedReport) error{CorruptStore}!failure_report.Report {
         const report = failure_report.Report.restore(
             if (saved.code) |*part| part.slice() else null,
@@ -104,6 +109,7 @@ pub const TurnOutcome = union(enum) {
     }
 };
 
+/// The columns a Turn's saved Report is read from, in the order of `SavedReport`'s fields.
 pub const report_columns = "t.outcome_report_code,t.outcome_report_message,t.outcome_report_code_cut,t.outcome_report_message_cut";
 
 pub const SavedReport = struct {
@@ -156,6 +162,7 @@ pub fn queueClose(a: anytype, positions: *store_access.Positions, turn_id: u64, 
     return queueCloseOr(a, positions, turn_id, outcome, &failure_report.Report.empty, error.CorruptStore);
 }
 
+/// Close a Turn with how it ended. `report` is the provider's words: queued statements read it in place, so the caller's frame keeps it.
 pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64, outcome: TurnOutcome, report: *const failure_report.Report, comptime otherwise: anyerror) !void {
     const content_id = outcome.content();
     std.debug.assert(std.meta.activeTag(TurnOutcome.decode(outcome.code(), content_id) catch unreachable) == std.meta.activeTag(outcome));
@@ -179,6 +186,7 @@ pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
         " AND NOT EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=child.session_ref AND owed.settled=0))";
 }
 
+/// One owed stop per child that owes none yet. Each takes the next id in the children's ref order, from `?3` on.
 const unowed_child = "NOT EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=child.session_ref AND owed.settled=0)";
 const owe_child_stops = rsql.Write(.{
     .sql = "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message,cause_position,settled) " ++

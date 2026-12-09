@@ -69,6 +69,8 @@ test "obligation projection recomputes a dirty forest together in either head or
     }.run);
 }
 
+/// The recursive statement the plain reads replaced derives, for each named Session, the time its tree owes work
+/// from. Every Session's row must state exactly that, whatever the walk read to decide it.
 fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []const u8) !void {
     var refs: [obligation_rule.max_chains]obligation_rule.Ref = undefined;
     for (sessions, refs[0..sessions.len]) |text, *ref| {
@@ -108,28 +110,34 @@ test "every Session's saved obligation is what the recursive statement derives, 
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ middle.slice(), leaf.slice() });
             try expectOracleAgrees(&storage, &tree, "with a tree that owes nothing");
 
+            // A queued input at the deepest Session, which every Session above it owes work from.
             try submitTestMessage(&storage, &tmp, "oracle-first-file", "oracle-first", leaf.slice(), "deep work");
             try expectOracleAgrees(&storage, &tree, "with one queued input at the deepest Session");
             try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
 
+            // A second, older input: the tree owes work from the earliest one that no stop covers.
             try submitTestMessage(&storage, &tmp, "oracle-older-file", "oracle-older", leaf.slice(), "older work");
             try store_testing.exec(&storage, "UPDATE admission SET admitted_at=?1 WHERE command_key=?2", .{ @as(u64, 11), "oracle-older" });
             try refreshFrontierForTesting(&storage, leaf.slice());
             try expectOracleAgrees(&storage, &tree, "with an older second input");
 
+            // An open Turn, then its Actions: the tree owes work from the Turn's first input.
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try expectOracleAgrees(&storage, &tree, "with an open Turn");
             try settleTwoActionsForTesting(&storage, &tmp, model, "oracle-actions");
             try expectOracleAgrees(&storage, &tree, "with the open Turn's Actions settled");
 
+            // A stop of the deepest Session, which ends what the tree owed through it.
             var stop = try completeSessionStop("oracle-stop", leaf.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try expectOracleAgrees(&storage, &tree, "with the deepest Session stopped");
 
+            // Work of the Session in the middle, reconciled with its own ancestor and its own child together.
             try submitTestMessage(&storage, &tmp, "oracle-middle-file", "oracle-middle-work", middle.slice(), "middle work");
             try refreshFrontiersForTesting(&storage, &.{ leaf.slice(), middle.slice(), root.slice(), apart.slice() });
             try expectOracleAgrees(&storage, &tree, "with work at the Session in the middle");
 
+            // The Session in the middle leaves the tree, so the Session above it owes nothing through it.
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=NULL WHERE session_ref=?1", .{middle.slice()});
             try refreshFrontiersForTesting(&storage, &.{ leaf.slice(), middle.slice(), root.slice() });
             try expectOracleAgrees(&storage, &tree, "after the Session in the middle left the tree");
@@ -491,6 +499,8 @@ test "obligation frontier spans ending feed and Message transfers in either orde
                     var opened = true;
                     defer if (opened) storage.close() catch unreachable;
                     {
+                        // Both orders start after the same real migration. Give the
+                        // first order a private copy before either order changes it.
                         var fork_tmp = std.testing.tmpDir(.{});
                         defer fork_tmp.cleanup();
                         var fork_store: Store = undefined;

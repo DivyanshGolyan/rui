@@ -318,6 +318,7 @@ def process_state(pid, *, env=None):
 
 
 def thread_waits(pid):
+    """Where each thread of a live process is waiting, for a failure that saw it go silent."""
     if _module.DARWIN:
         command = ["sample", str(pid), "1"]
     else:

@@ -48,6 +48,7 @@ def seed_future_retries(store, sessions):
 
 
 def report_retry_rows(store, endpoint):
+    """Prints the Store's retry rows beside the requests seen, so a missed retry shows whether it was due."""
     print(f"now_ms={int(time.time() * 1000)} monotonic={time.monotonic():.3f} request_times={endpoint.request_times}", file=sys.stderr)
     database = sqlite3.connect(f"file:{store / 'rui.sqlite3'}?mode=ro", uri=True)
     try:
@@ -476,6 +477,7 @@ def compaction_cases(state, processes, endpoints, releases):
         host = start_host(store, url)
         processes.append(host)
         message(state, store, f"{route}-corrupt-input", session, "do not dispatch incomplete history")
+        # Damaged history fails only this Turn and leaves the Host serving (#3344).
         result = wait_for(lambda: (value := observe(store, f"{route}-corrupt-input")).get("result") and value,
                           "missing suffix fails the Turn")
         assert result["result"] == {"status": "failed", "code": "session_damaged"}, result
@@ -551,6 +553,7 @@ def compaction_cases(state, processes, endpoints, releases):
 
 
 def host_compaction_case(state, processes, endpoints):
+    """A Session with compaction instructions asks for a summary, keeps it, and replays it after a model change (#1650)."""
     overflow = encode_sse([{"type": "response.failed", "response": {
         "status": "failed", "error": {"code": "context_length_exceeded"},
     }}], done=False)
@@ -683,6 +686,9 @@ def http_quota_cases(state, processes, endpoints):
     processes.remove(host)
     assert len(endpoint.requests) == 2, endpoint.requests
     stop_endpoint(endpoint, endpoints)
+    # A refused body's words and model_not_found are output_decode's "an HTTP error body keeps its
+    # refusal and the provider's own words"; a codeless status is execution's "transfer decisions
+    # exhaust transport dispositions ...". A policy refusal behind a temporary status is the path kept.
     for status, error, code, words in (
         (503, {"code": "cyber_policy", "message": "Flagged."}, "provider_policy", "cyber_policy: Flagged."),
     ):
@@ -784,6 +790,7 @@ def failure_correlation_cases(state, processes, endpoints, selected="all"):
 
 
 def empty_answer_cases(state, processes, endpoints):
+    # With or without a final phase is output_decode's "completed empty assistant answers ..." test.
     label = "empty-phased"
     texts = ["", [" ", "\t\r\n\u00a0\u2003"], [" \té", "\n "]]
     bodies, items = [], []
@@ -836,6 +843,9 @@ def stream_failure_cases(state, processes, endpoints):
     partial = encode_sse([{"type": "response.output_item.done", "output_index": 0,
                            "item": {"type": "message", "id": "partial", "role": "assistant",
                                     "content": [{"type": "output_text", "text": "not accepted"}]}}], done=False)
+    # Which codes retry and which end the Turn is model_adapter's table ("provider interpretation ..."
+    # tests); framing, null evidence and incomplete output are output_decode's. These cases keep one
+    # of each effect: a temporary failure retries to an answer, a permanent one stops, retries run out.
     overloaded = encode_sse([{"type": "response.failed", "response": {
         "status": "failed", "error": {"code": "server_is_overloaded"}}}])
     quota = encode_sse([{"type": "error", "code": "insufficient_quota", "message": "Words for\ninsufficient_quota."}])
@@ -887,6 +897,8 @@ def stream_failure_cases(state, processes, endpoints):
 
 
 def refusal_cases(state, processes, endpoints):
+    # Refusal text rules are output_decode's "provider refusal preserves text ..." test; the phased
+    # case keeps the refusal between answer parts through storage, restart and replay.
     label = "refusal-phased"
     refusal = "I cannot help with that. é\n\x00End.\n"
     blocks = [{"type": "output_text", "text": "Before. "},
@@ -998,6 +1010,8 @@ def sse_framing_cases(state, processes, endpoints):
     processes.remove(host)
     stop_endpoint(endpoint, endpoints)
 
+    # Which events are rejected and why is output_decode's table; one rejection proves the raw body
+    # and its located diagnostic are kept and never retried.
     for label, event, reason, code in (
         ("known", b'{"type":"response.output_item.done",\ndata: "output_index":0}', "MissingProviderField", "malformed_provider_output"),
     ):
@@ -1049,6 +1063,8 @@ def phased_message_cases(state, processes, endpoints):
              "model": "gpt-6-luna", "status": "completed", "output": items}},
         ]), headers={"OpenAI-Model": "gpt-6-luna"})
 
+    # Which phase is the answer (unphased, partial_answer, commentary) is output_decode's "message
+    # phases select one answer ..." table; one commentary stream proves order, replay and restart.
     label, nonfinal, final = "phased", "commentary", "final_answer"
     store = state / f"{label}-store"
     forbidden = state / f"{label}-must-not-launch"
@@ -1334,6 +1350,8 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
 
     models = ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "openai/gpt-6-luna")
     for provider in ("codex", "openai", "chatgpt"):
+        # Instructions for every model on every route are model_adapter's "CM-66 request preparation
+        # streams shared and built-in instructions across provider routes"; one model per route here.
         selected = models[1:2] if provider == "codex" else models[:1]
         responses = [sse_answer(f"{provider}-{index}", f"r-{index}", f"m-{index}", "mapped")[0]
                      for index, _ in enumerate(selected)]
@@ -1444,6 +1462,8 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
 
 
 def failed_response_retention_cases(state, endpoint, processes):
+    # Inspect the first failure and its persisted retry across a restart.
+    # The production backoff can expire while a loaded runner inspects it.
     diagnostic_retry_waits = ("--test-retry-waits-ms", "60000,60000,60000")
     for path in ("/large-422", "/large-429", "/429", "/503", "/disconnect"):
         case_state = state / (path[1:] + "-records")
@@ -2367,6 +2387,8 @@ def main(mode="all", correlation_case="all"):
         database.close()
         stop_endpoint(retry_endpoint, endpoints)
 
+        # A 429 pauses its connection for every chat on it: a second chat waits out the Retry-After
+        # without sending, so it spends no attempt.
         paced_sse, _, _ = sse_answer("paced-response", "paced-reasoning", "paced-message-item", "paced answer")
         paced_endpoint = SuccessEndpoint([ResponseSpec(b"rate limited", {"Retry-After": "2"}, 429), paced_sse, paced_sse])
         paced_thread = threading.Thread(target=paced_endpoint.serve_forever, daemon=True)
@@ -2680,6 +2702,9 @@ def main(mode="all", correlation_case="all"):
         processes.remove(continued_host)
         stop_endpoint(continued_endpoint, endpoints)
 
+        # Which source each model name is recorded under, absent or disagreeing, is model_adapter's
+        # "provider interpretation preserves independently reported model evidence" table. The case
+        # below sends all three sources with different values, so each header reaches its slot.
         contradictory_sse, contradictory_reasoning, contradictory_item = sse_answer(
             "contradictory-response",
             "contradictory-reasoning",
@@ -2972,6 +2997,11 @@ def main(mode="all", correlation_case="all"):
                 "cmd": "true", "timeout_ms": None,
             })) for index in range(2)
         ])
+        # Which bodies the decoder rejects, and with which code and reason, is output_decode's tables
+        # ("the item grammar ...", "provider reasoning validation ...", "terminal output agrees ...",
+        # "SSE line framing ...", "message phases ...") and model_adapter's "closes failure variants".
+        # One row per path stays: a decode rejection without a request id, a decode rejection that
+        # must not leak private text, and the two Store-settlement rejections no core owns yet.
         rows = [
             (first_sse[:-1], "malformed_provider_output", {}),
             (duplicate_identity, "contradictory_provider_output", {"reason": "InvalidProviderEnvelope"}),
@@ -5265,6 +5295,7 @@ def main(mode="all", correlation_case="all"):
         original_instructions = database.execute(
             "SELECT instructions_content_id FROM session WHERE session_ref=?", (other_session,)
         ).fetchone()[0]
+        # A private copy of the instructions is corruption (a deleted row reads as unavailable, #2371).
         database.execute(
             "INSERT INTO content(content_id,digest,byte_length,private,payload,form) "
             "SELECT (SELECT max(content_id)+1 FROM content),digest,byte_length,1,payload,0 FROM content WHERE content_id=?",
@@ -5290,6 +5321,7 @@ def main(mode="all", correlation_case="all"):
             timeout=10,
         )
         assert canonical_read.returncode != 0 and '"code":"SessionDamaged"' in canonical_read.stdout, canonical_read
+        # The damaged Session answers its own read; the paused handoff of another Session still reaches the provider (#3338).
         race_handoff.release()
         wait_for(lambda: len(endpoint.requests) == 1, "handoff beside a damaged Session")
         assert host.poll() is None, host.returncode

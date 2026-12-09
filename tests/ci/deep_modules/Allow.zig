@@ -8,6 +8,7 @@ const Diagnostic = dg.Diagnostic;
 pub const Entry = struct {
     lint: Lint,
     key: []const u8,
+    /// The most a measured lint's finding may measure; null for other lints.
     measure: ?usize = null,
 };
 
@@ -58,8 +59,10 @@ pub fn covers(entry: Entry, d: Diagnostic) bool {
 }
 
 pub const Verdict = struct {
+    /// Findings no entry allows, including a measured finding grown past its entry.
     new: []const Diagnostic,
     stale: []const Entry,
+    /// Measured entries above what their finding now measures: the allowance must come down to it.
     lower: []const Lowered,
 };
 

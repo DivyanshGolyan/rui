@@ -515,6 +515,7 @@ test "Bash proposals retain exact order permission provenance denial and stop te
                 const p = item.value.tool_result.presentation;
                 try std.testing.expectEqual(item.position, p.publication_position.?);
                 try std.testing.expectEqualStrings(if (item.ordinal == 1) "Run first command" else "Run second command", p.line.?.words.slice());
+                // A result names its call, whose arguments it carries as input and whose position reads them.
                 const result = item.value.tool_result;
                 const call = for (activity.items[0..activity.count]) |other| {
                     if (other.position == result.call and other.value == .call) break other.value.call;
@@ -675,6 +676,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
             const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL", .{model.operation_id});
             const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
             if (private) {
+                // A private arguments row is damage, not a deletion: the call's runner reads it and fences.
                 try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{arguments});
                 if (runner == .core) {
                     try std.testing.expectError(error.CorruptStore, storage.nextCoreWork(capacity));
@@ -697,6 +699,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
             try storage.resolveAction(selected, .spawn_failed, action_domain.unavailable_arguments_text, .{});
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id " ++
                 "WHERE a.action_id=?1 AND a.attempt_ordinal=0 AND a.resolution_code='spawn_failed' AND c.byte_length=?2", .{ action, @as(u64, action_domain.unavailable_arguments_text.len) }));
+            // The Turn goes on: the model is asked again with the refusal as the call's result.
             try std.testing.expect(try storage.nextCoreWork(capacity) == null);
             try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) != null);
             try std.testing.expect(!storage.isFenced());
@@ -758,6 +761,7 @@ test "runner action seam covers selection admission input settlement stop and re
                     try settleCallsForTesting(&storage, &tmp, model, "seam-calls", &.{
                         .{ .item_id = "seam-item", .name = tool, .encoded_call_id = "seam-call", .decoded_call_id = "seam-call", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments },
                     });
+                    // A change after the Operation was admitted reaches later calls, not this one (#1654).
                     var moved: wire_request.ConfigureCommand = .{};
                     try moved.key.set("seam-metadata-moved");
                     try moved.session.set(session.slice());
@@ -837,6 +841,7 @@ test "runner action seam covers selection admission input settlement stop and re
                             try std.testing.expectEqualStrings("docs", input.runner.mcp.server.slice());
                             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &input.runner.mcp.input_schema.?.digest);
                             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"drift/map\":\"1234\"}"), &input.runner.mcp.metadata.?.digest);
+                            // A schema a database team deleted (#2371) still reaches the runner, as no schema.
                             const schema = input.runner.mcp.input_schema.?.digest;
                             if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=(SELECT content_id FROM content WHERE digest=?1)", .{store_testing.Blob{ .bytes = &schema }});
                             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE digest=?1", .{store_testing.Blob{ .bytes = &schema }});
@@ -2349,10 +2354,12 @@ test "an Action Resolution or value a database team deleted reads as unavailable
                     } else |err| err,
                 };
                 if (private) switch (route) {
+                    // Reads of one Session, and a Turn's history preparation, answer SessionDamaged and leave the Store open (#3221).
                     .resolution_read, .resolution_part, .value_page, .resolution_history => {
                         try std.testing.expectError(error.SessionDamaged, outcome);
                         try std.testing.expect(!storage.isFenced());
                     },
+                    // A value write still fences.
                     .value_replay => {
                         try std.testing.expectError(error.CorruptStore, outcome);
                         try std.testing.expect(storage.isFenced());
@@ -2364,6 +2371,7 @@ test "an Action Resolution or value a database team deleted reads as unavailable
             };
         }
 
+        /// The next Turn's history holds the Action's final as a user entry: deleted, it reads as the model's stand-in.
         fn history(storage: *Store, binding: store_core.AttemptBinding, action: u64) !void {
             var page: store_testing.TestingPage = undefined;
             page.open(storage, binding);

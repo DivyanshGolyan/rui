@@ -4,6 +4,7 @@ const store = @import("store.zig");
 pub const Value = store.Store.ActionValue;
 
 pub const Delivery = union(enum) {
+    /// `agents_md` are the AGENTS.md files the call reached; they commit with its result.
     attempt: struct { binding: store.ActionAttemptBinding, agents_md: []const store.AgentsMdCandidate = &.{} },
     core: store.ActionAttemptBinding,
 };

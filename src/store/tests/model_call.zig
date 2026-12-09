@@ -84,6 +84,7 @@ test "model_call derives frozen model and usage from the resolved Operation" {
             try std.testing.expectEqual(@as(?u64, 5), call.first_event_ms);
             try std.testing.expectEqual(@as(u64, 1), call.attempts);
             try std.testing.expectEqualStrings("answer", call.status.slice());
+            // The row names the offered tool set; reading the row's body yields that set's definitions.
             const tools = call.tools.?;
             try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT member_count FROM tool_set WHERE tool_set_id=(SELECT tool_set_id FROM model_call WHERE operation_id=?1)", .{binding.operation_id}), tools.count);
             var content: protocol.ReadActivityContent = .{ .session = session, .position = item.position, .ordinal = item.ordinal };

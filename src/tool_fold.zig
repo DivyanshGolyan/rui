@@ -25,10 +25,12 @@ pub const Marker = enum {
     }
 };
 
+/// The two parts an open tool row shows: what the call asked for and what came back.
 pub const Side = enum {
     input,
     output,
 
+    /// The mark that starts each line of this part, so the band or well behind it knows which part it is.
     pub fn marker(side: Side) []const u8 {
         return switch (side) {
             .input => input_marker,
@@ -37,6 +39,7 @@ pub const Side = enum {
     }
 };
 
+/// Which parts of an open tool row show whole; a closed part shows its first lines.
 pub const Parts = struct {
     input: bool = false,
     output: bool = false,
@@ -58,6 +61,7 @@ pub const Parts = struct {
     }
 };
 
+/// Two or more consecutive steps, as indices into the entries they were derived from.
 pub const Group = struct {
     first: usize,
     last: usize,
@@ -65,12 +69,15 @@ pub const Group = struct {
     seconds: u64,
 };
 
+/// The facts the run rules read from one row. A row's owner adapts its rows through Rows,
+/// so this module never names the window that holds them.
 pub const Row = struct {
     length: usize = 1,
     at: u64 = 0,
     joins_group: bool = false,
 };
 
+/// A read-only sequence of rows. The owner supplies the lookup; of() adapts a slice.
 pub const Rows = struct {
     context: *const anyopaque,
     count: usize,
@@ -90,6 +97,7 @@ pub const Rows = struct {
     }
 };
 
+/// The nearest earlier row that draws text; zero-length rows are provisional placeholders.
 fn shownBefore(entries: Rows, index: usize) ?usize {
     var i = index;
     while (i > 0) {
@@ -99,11 +107,14 @@ fn shownBefore(entries: Rows, index: usize) ?usize {
     return null;
 }
 
+/// Seconds from the previous shown row's stamp to this step's. Stamps are the last acceptance,
+/// so parallel siblings read 0 and model time is included.
 pub fn stepSeconds(entries: Rows, index: usize) u64 {
     const before = shownBefore(entries, index) orelse return 0;
     return entries.row(index).at -| entries.row(before).at;
 }
 
+/// The run of steps containing a shown step row, or null when it is not a step or the run has fewer than two shown steps.
 pub fn groupAround(entries: Rows, index: usize) ?Group {
     if (index >= entries.count) return null;
     const here = entries.row(index);
@@ -136,12 +147,14 @@ pub fn groupAround(entries: Rows, index: usize) ?Group {
     return .{ .first = first, .last = last, .count = count, .seconds = entries.row(last).at -| base };
 }
 
+/// "48s", "4m" or "2h": one unit, truncated. Hours are clamped so the text fits the buffer.
 pub fn span(seconds: u64, buffer: *[8]u8) []const u8 {
     if (seconds < 60) return std.fmt.bufPrint(buffer, "{d}s", .{seconds}) catch unreachable;
     if (seconds < 3600) return std.fmt.bufPrint(buffer, "{d}m", .{seconds / 60}) catch unreachable;
     return std.fmt.bufPrint(buffer, "{d}h", .{@min(seconds / 3600, 9_999_999)}) catch unreachable;
 }
 
+/// A bounded set of open keys. Its update is the only place an open state changes.
 pub fn Folds(comptime Key: type) type {
     return struct {
         const Self = @This();
@@ -160,6 +173,7 @@ pub fn Folds(comptime Key: type) type {
             return self.count == capacity;
         }
 
+        /// Opening past capacity is refused; closing never fails.
         pub fn update(self: Self, msg: Msg) error{Full}!Self {
             var next = self;
             switch (msg) {

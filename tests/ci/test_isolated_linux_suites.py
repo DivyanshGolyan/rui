@@ -1,3 +1,4 @@
+"""Exercise the paired runner's real namespace and per-gate verdicts."""
 from concurrent.futures import Future
 from contextlib import redirect_stdout
 from io import StringIO
@@ -24,6 +25,7 @@ class NamespaceInitTest(unittest.TestCase):
         if shutil.which('sudo'):
             invocations.append(['sudo', '-n', *unshare, 'setpriv', '--reuid', str(os.getuid()),
                                 '--regid', str(os.getgid()), '--init-groups'])
+        # Use the same PID1 and ordinary runner UID as the actual hosted gate.
         for invocation in invocations:
             probe = subprocess.run([*invocation, '/usr/bin/true'], capture_output=True, timeout=5)
             if probe.returncode == 0:
