@@ -127,7 +127,6 @@ shell-decision cli.login
 shell-decision cli.main
 shell-decision cli.message
 shell-decision cli.openExistingOverview
-shell-decision cli.planLogout
 shell-decision cli.prepareOverviewUsing
 shell-decision cli.publishAction
 shell-decision cli.runUpgrade

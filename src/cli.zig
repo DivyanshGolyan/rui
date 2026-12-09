@@ -606,17 +606,52 @@ fn readStdin(buffer: []u8) ?usize {
     return std.posix.read(std.Io.File.stdin().handle, buffer) catch 0;
 }
 
-fn planLogout(init: std.process.Init, provider: []const u8, connection_name: ?[]const u8, fixture_endpoint: ?[]const u8) !void {
-    if (!std.mem.eql(u8, provider, "chatgpt")) {
-        stderr.diagnostic("rui: rui auth logout signs out of chatgpt only; Rui keeps no sign-in to end for another provider.\n", .{});
-        return usage();
+/// What `rui auth logout` signs out of: only chatgpt has sign-ins to end, either one named account or the
+/// default ones.
+const LogoutTarget = union(enum) {
+    other_provider,
+    bad_name,
+    named: []const u8,
+    default,
+
+    fn of(provider: []const u8, connection_name: ?[]const u8) LogoutTarget {
+        if (!std.mem.eql(u8, provider, "chatgpt")) return .other_provider;
+        const given = connection_name orelse return .default;
+        return if (@import("connection.zig").signInName(given)) .{ .named = given } else .bad_name;
     }
-    if (connection_name) |given| {
-        if (!@import("connection.zig").signInName(given)) {
+};
+
+test "logout ends chatgpt sign-ins only, a named account when the name is valid" {
+    const Row = struct { provider: []const u8, name: ?[]const u8, want: LogoutTarget };
+    for ([_]Row{
+        .{ .provider = "chatgpt", .name = null, .want = .default },
+        .{ .provider = "chatgpt", .name = "work", .want = .{ .named = "work" } },
+        .{ .provider = "chatgpt", .name = "Work", .want = .bad_name },
+        .{ .provider = "chatgpt", .name = "", .want = .bad_name },
+        .{ .provider = "chatgpt", .name = "codex", .want = .bad_name },
+        .{ .provider = "chatgpt", .name = "chatgpt", .want = .bad_name },
+        .{ .provider = "openai", .name = null, .want = .other_provider },
+        .{ .provider = "openai", .name = "Bad Name", .want = .other_provider },
+        .{ .provider = "", .name = "work", .want = .other_provider },
+    }) |row| {
+        const got = LogoutTarget.of(row.provider, row.name);
+        try std.testing.expectEqual(std.meta.activeTag(row.want), std.meta.activeTag(got));
+        if (row.want == .named) try std.testing.expectEqualStrings(row.want.named, got.named);
+    }
+}
+
+fn planLogout(init: std.process.Init, provider: []const u8, connection_name: ?[]const u8, fixture_endpoint: ?[]const u8) !void {
+    switch (LogoutTarget.of(provider, connection_name)) {
+        .other_provider => {
+            stderr.diagnostic("rui: rui auth logout signs out of chatgpt only; Rui keeps no sign-in to end for another provider.\n", .{});
+            return usage();
+        },
+        .bad_name => {
             stderr.diagnostic("rui auth logout: --connection names an account: a lowercase letter then lowercase letters, digits and '-', at most {d} bytes, and not codex or chatgpt. Nothing was changed.\n", .{@import("connection.zig").max_name_bytes});
             return usage();
-        }
-        return namedLogout(init, given, fixture_endpoint);
+        },
+        .named => |given| return namedLogout(init, given, fixture_endpoint),
+        .default => {},
     }
     const issuer = try planIssuer(init, .{ .provider = .chatgpt }, fixture_endpoint);
     var browser_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
