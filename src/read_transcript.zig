@@ -9,6 +9,7 @@ const content_value = @import("content_value.zig");
 const part_text = @import("part_text.zig");
 const entry_text = @import("entry_text.zig");
 const transcript_read = @import("transcript_read.zig");
+const transcript_outline = @import("transcript_outline.zig");
 
 const window_bytes = 16 * 1024;
 const HostedReference = content_value.Reference;
@@ -226,7 +227,7 @@ fn readLocation(arena: std.mem.Allocator, location: storage.ContentLocation, off
     return bytes;
 }
 
-const unavailable_name = "(name unavailable)";
+const unavailable_name = transcript_outline.unavailable_name;
 const unavailable_arguments = "(arguments unavailable)";
 
 const CallField = union(enum) {
@@ -252,14 +253,11 @@ const CallField = union(enum) {
     }
 };
 
-fn nameText(store: *storage.Store, arena: std.mem.Allocator, name: protocol.ProposalFieldReference) ![]const u8 {
-    const location = try store.openContent(.{ .length = name.length, .digest = name.digest });
-    const read = try readLocation(arena, location, 0, protocol.max_tool_name_bytes);
-    return utf8_validation.wholePrefix(read) orelse read[0..0];
-}
-
 fn outline(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, item: *const protocol.ActivityItem, out: *std.Io.Writer) !void {
-    const note = try outlineHeader(store, arena, session, item, out);
+    const note = switch (try transcript_outline.writeHead(out, item)) {
+        .done => |note| note,
+        .tool => try transcript_outline.writeTool(out, &try readTool(store, arena, session, item)),
+    };
     try entry_text.writeFacts(out, item);
     if (item.body() == .value) {
         const value = item.body().value;
@@ -273,45 +271,19 @@ fn outline(store: *storage.Store, arena: std.mem.Allocator, session: []const u8,
         }
         if (item.value != .tool_result) {
             var shown = parts orelse try Shown.open(store, arena, session, item, value);
-            const bytes = try shown.read(arena, 0, 100);
-            const line = bytes[0 .. std.mem.indexOfAny(u8, bytes, "\r\n") orelse bytes.len];
+            const line = transcript_outline.preview(try shown.read(arena, 0, 100));
             try out.writeAll(": ");
-            try std.json.Stringify.value(utf8_validation.wholePrefix(line) orelse "", .{}, out);
+            try std.json.Stringify.value(line, .{}, out);
         }
     } else if (item.body() == .unavailable) try out.writeAll(" content unavailable");
-    if (note) |description| try out.print(": {s}", .{description});
-    try out.writeByte('\n');
+    try transcript_outline.writeEnd(out, note);
 }
 
-noinline fn outlineHeader(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, item: *const protocol.ActivityItem, out: *std.Io.Writer) !?[]const u8 {
-    try out.print("{d}.{d} {s}", .{ item.position, item.ordinal, @tagName(item.value) });
-    var note: ?[]const u8 = null;
-    switch (item.value) {
-        .admission, .user, .received => |message| switch (message.origin) {
-            .action => |action| try out.print(" Action {d}", .{action}),
-            .peer => |sender| try out.print(" {s}", .{sender.session.slice()}),
-            .person => try out.writeAll(" person"),
-            .server_event => try out.writeAll(" server"),
-        },
-        .call, .tool_result => {
-            const request = try contentRequest(arena, session, item);
-            const tool = try store.activityTool(request);
-            if (tool.name) |reference| {
-                const name = try nameText(store, arena, reference);
-                try out.print(" {s}", .{name});
-                if (name.len < reference.length) try out.writeAll("…");
-            } else try out.writeAll(" " ++ unavailable_name);
-            if (tool.presentation.line) |line| if (line.description()) |description| {
-                note = try arena.dupe(u8, description.slice());
-            };
-        },
-        .hosted_call => |*hosted| if (hosted.presentation.line) |*line| {
-            note = try arena.dupe(u8, (line.description() orelse return error.CorruptStore).slice());
-        },
-        .reasoning => |reasoning| try out.print(" {s}", .{@tagName(reasoning.part)}),
-        .assistant, .instruction, .skill, .agents_md, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call => {},
-    }
-    return note;
+noinline fn readTool(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, item: *const protocol.ActivityItem) !transcript_outline.Tool {
+    const tool = try store.activityTool(try contentRequest(arena, session, item));
+    const reference = tool.name orelse return .{ .name = null, .presentation = tool.presentation };
+    const location = try store.openContent(.{ .length = reference.length, .digest = reference.digest });
+    return .{ .name = .{ .read = try readLocation(arena, location, 0, protocol.max_tool_name_bytes), .length = reference.length }, .presentation = tool.presentation };
 }
 
 fn joinedText(arena: std.mem.Allocator, window: *transcript_read.Window, pieces: anytype) ![]const u8 {

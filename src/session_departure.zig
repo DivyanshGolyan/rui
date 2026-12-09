@@ -102,6 +102,16 @@ pub const Exit = struct {
     recovery_before_notice: bool,
     failure_notice: bool,
     has_guidance: bool,
+
+    pub fn advice(self: Exit) ?[]const u8 {
+        const failure = self.failure orelse return null;
+        return switch (failure) {
+            error.TerminalTooSmall => "rui: Enlarge the terminal and resume this Session. Required instructions do not fit; nothing was authorized by the clipped view.\n",
+            error.TerminalTooLarge => "rui: Rui supports at most 49,152 terminal cells (for example 256 × 192). Shrink the terminal and resume; saved content is unchanged.\n",
+            error.OutOfMemory, error.UnrepresentableTerminalGrapheme, error.DisplayGraphemeTooLarge => "rui: This frame exceeds Rui's bounded display. Shrink the terminal and resume; saved content is unchanged. One-shot session, request and action commands remain available.\n",
+            else => null,
+        };
+    }
 };
 
 pub fn exit(settled: Settled, ended: anyerror!Outcome, leaving: Leaving) Exit {
@@ -294,4 +304,26 @@ test "an Action's notice prints only on a restored terminal, and any guide, reco
         try std.testing.expectEqual(end, plan.end);
         try std.testing.expectEqual(guidance or unresolved or action_view or plan.failure != null, plan.has_guidance);
     };
+}
+
+test "a departure that failed on the terminal's size or Rui's bounded display tells the person how to resume, and no other departure does" {
+    const too_small = "rui: Enlarge the terminal and resume this Session. Required instructions do not fit; nothing was authorized by the clipped view.\n";
+    const too_large = "rui: Rui supports at most 49,152 terminal cells (for example 256 × 192). Shrink the terminal and resume; saved content is unchanged.\n";
+    const bounded = "rui: This frame exceeds Rui's bounded display. Shrink the terminal and resume; saved content is unchanged. One-shot session, request and action commands remain available.\n";
+    const Case = struct { failure: ?anyerror, want: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .failure = null, .want = null },
+        .{ .failure = error.TerminalTooSmall, .want = too_small },
+        .{ .failure = error.TerminalTooLarge, .want = too_large },
+        .{ .failure = error.OutOfMemory, .want = bounded },
+        .{ .failure = error.UnrepresentableTerminalGrapheme, .want = bounded },
+        .{ .failure = error.DisplayGraphemeTooLarge, .want = bounded },
+        .{ .failure = error.CanonicalStoreFailure, .want = null },
+        .{ .failure = error.InteractiveInterrupted, .want = null },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        const left: Exit = .{ .end = .detached, .action = null, .failure = case.failure, .recovery_before_notice = false, .failure_notice = false, .has_guidance = false };
+        if (case.want) |want| try std.testing.expectEqualStrings(want, left.advice().?) else try std.testing.expectEqual(@as(?[]const u8, null), left.advice());
+    }
 }

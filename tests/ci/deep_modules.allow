@@ -105,8 +105,8 @@ shell-decision SessionFrontend.freeze 13
 shell-decision SessionFrontend.runLine 12
 shell-decision SessionFrontend.settle 13
 shell-decision SessionFrontend.settleReader 66
-shell-decision SessionFrontend.updateReaderPresentation 42
-shell-decision SessionFrontend.writeDeparture 16
+shell-decision SessionFrontend.updateReaderPresentation 40
+shell-decision SessionFrontend.writeDeparture 15
 shell-decision SignIn.activateDrawn 27
 shell-decision SignIn.event 16
 shell-decision SignIn.settle 13
@@ -198,7 +198,6 @@ shell-decision provider.Reactor.nextCompletion 11
 shell-decision provider.Reactor.observe 20
 shell-decision provider.Transfer.start 16
 shell-decision providers.Headers.initDevice 13
-shell-decision read_transcript.outline 17
 shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 27
 shell-decision server.Intake.serviceWorkers 20
@@ -231,12 +230,10 @@ shell-decision server_replies.renderModelRefresh 12
 shell-decision server_reply.Reply.advance 22
 shell-decision server_timer.Calls.admit 13
 shell-decision session_reads.collectImages 11
-shell-decision session_reads.copyAnswer 17
+shell-decision session_reads.copyAnswer 14
 shell-decision session_reads.inspectPage 12
-shell-decision session_reads.recall 15
 shell-decision session_reads.reveal 11
 shell-decision session_reads.scanAt 30
-shell-decision session_reads.scanWorker 20
 shell-decision session_skills.eachReference 25
 shell-decision session_view.renderWith 39
 shell-decision skills.discoverWithScratch 18

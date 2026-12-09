@@ -282,7 +282,7 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
 }
 
 pub const LastCode = struct {
-    pub const Range = struct { start: u64, length: u64 };
+    pub const Range = @import("answer_copy.zig").Range;
 
     line: [prefix_limit]u8 = undefined,
     line_len: usize = 0,
