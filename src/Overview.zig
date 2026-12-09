@@ -1704,7 +1704,7 @@ fn listVisible(raw: *anyopaque) bool {
 }
 
 fn signInIsFirstRun(self: *const Self) bool {
-    return self.root.input.signInOpen() and !self.root.input.settingsOpen() and self.state.defaultChoice() == null;
+    return self.root.input.firstRunSignIn(self.state.defaultChoice() != null);
 }
 
 fn closeSignIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
@@ -7825,7 +7825,11 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     Nav.dir = tmp.dir;
-    for (std.enums.values(Origin)) |from| for ([_]bool{ false, true }) |default| for ([_]bool{ false, true }) |retained| {
+    // Which layer and default make the first run is app_input's firstRunSignIn table. These runs feed it each fact once
+    // (no default over the main screen, a default, the Settings layer) and show where Esc returns.
+    const Case = struct { Origin, bool, bool };
+    for ([_]Case{ .{ .first_run, false, false }, .{ .first_run, true, false }, .{ .first_run, true, true }, .{ .settings, false, false } }) |case| {
+        const from, const default, const retained = case;
         errdefer std.debug.print("sign-in escape: from={s} default={} retained={}\n", .{ @tagName(from), default, retained });
         Nav.files = 0;
         var cancellation: client.Cancellation = .{};
@@ -7881,7 +7885,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
         const back = if (from == .settings) overview.root.settings_page.widget() else overview.root.session orelse overview.widget();
         try std.testing.expect(Nav.focus(&ctx).?.eql(back));
         try std.testing.expectEqual(retained, overview.root.session != null);
-    };
+    }
 }
 
 test "overview ignores printable ASCII Unicode unknown keys x r and bracketed paste at both widths" {
