@@ -2063,4 +2063,11 @@ pub const steps = [_]Step{
             "ALTER TABLE session ADD COLUMN head BLOB AFTER updated_at",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session DROP COLUMN head",
+            "ALTER TABLE session ADD COLUMN head BLOB CHECK(head IS NULL OR length(head) BETWEEN 2 AND 255)",
+        },
+        .mysql = &.{},
+    },
 };

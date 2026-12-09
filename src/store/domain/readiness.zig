@@ -123,12 +123,18 @@ const ApprovalRow = struct {
     said: ?rsql.Positive,
 };
 
-fn queueBatch(reader: anytype, into: *Batch) void {
+fn queueBatch(reader: anytype, into: *Batch, actions: bool) void {
     const args = named(into.sessions);
     for (into.found) |*found| found.* = .{};
     reader.readEach(session_heads, args, batch, into);
+    if (!actions) return;
     reader.readEach(unstarted_calls, args, std.math.maxInt(u64), into);
     reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into);
+}
+
+fn mayHaveActions(known: []const change_ring.Actions) bool {
+    for (known) |actions| if (actions != .none) return true;
+    return false;
 }
 
 const Found = struct {
@@ -277,6 +283,7 @@ pub const Ready = struct {
 
     const Reading = struct {
         sessions: [scope_room]change_ring.Id = undefined,
+        actions: [scope_room]change_ring.Actions = undefined,
         found: [scope_room]Found = undefined,
         batches: [scope_room / batch]Batch = undefined,
         filling: Filling = undefined,
@@ -320,23 +327,28 @@ pub const Ready = struct {
             .forgotten => return null,
             .entries => |entries| entries,
         };
-        var sessions: Collector = .{ .room = &ready.reading.sessions };
-        while (newer.next()) |visit| if (!sessions.add(&visit.session)) return null;
+        var sessions: Collector = .{ .room = &ready.reading.sessions, .actions = &ready.reading.actions };
+        while (newer.next()) |visit| if (!sessions.add(&visit.session, .unknown)) return null;
         if (touched) |commit| {
             if (commit.everything) return null;
-            for (commit.entries[0..commit.count]) |*entry| if (!sessions.add(&entry.session)) return null;
+            for (commit.entries[0..commit.count]) |*entry| if (!sessions.add(&entry.session, entry.actions)) return null;
         }
         return sessions.room[0..sessions.len];
     }
 
     const Collector = struct {
         room: []change_ring.Id,
+        actions: []change_ring.Actions,
         len: usize = 0,
 
-        fn add(self: *Collector, id: *const change_ring.Id) bool {
-            for (self.room[0..self.len]) |*kept| if (std.mem.eql(u8, kept, id)) return true;
+        fn add(self: *Collector, id: *const change_ring.Id, actions: change_ring.Actions) bool {
+            for (self.room[0..self.len], self.actions[0..self.len]) |*kept, *known| if (std.mem.eql(u8, kept, id)) {
+                known.* = actions;
+                return true;
+            };
             if (self.len == self.room.len) return false;
             self.room[self.len] = id.*;
+            self.actions[self.len] = actions;
             self.len += 1;
             return true;
         }
@@ -350,13 +362,14 @@ pub const Ready = struct {
             const end = @min(start + batch, scope_sessions.len);
             const into = &reading.batches[start / batch];
             into.* = .{ .sessions = reading.sessions[start..end], .found = reading.found[start..end] };
-            queueBatch(reader, into);
+            queueBatch(reader, into, mayHaveActions(reading.actions[start..end]));
         }
         return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
 
     pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
         ready.reading.sessions[0] = session;
+        ready.reading.actions[0] = .unknown;
         return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?);
     }
 
@@ -455,7 +468,7 @@ pub const Probe = if (@import("builtin").is_test) struct {
     pub fn queue(probe: *Probe, reader: anytype, sessions: []const change_ring.Id) void {
         @memcpy(probe.ids[0..sessions.len], sessions);
         probe.plain = .{ .sessions = probe.ids[0..sessions.len], .found = probe.found[0..sessions.len] };
-        queueBatch(reader, &probe.plain);
+        queueBatch(reader, &probe.plain, true);
         for (probe.plain.sessions, probe.statement[0..sessions.len]) |*id, *row| {
             row.* = .{ .session = id.* };
             reader.readEach(readiness, .{ .from = id, .every = true, .limit = 1 }, 1, row);
@@ -652,3 +665,31 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         try std.testing.expectEqual(want[1], pick.?.key);
     }
 } else struct {};
+
+test "a batch reads Actions unless every Session's newest head shows none open" {
+    var ring: change_ring.Ring = .{};
+    var earlier: change_ring.Touched = .{};
+    earlier.add(.{ .session = "000001".*, .workspace = 1 });
+    earlier.add(.{ .session = "000002".*, .workspace = 1 });
+    ring.record(1, &earlier);
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = "000001".*, .workspace = 1 });
+    touched.add(.{ .session = "000003".*, .workspace = 1 });
+    touched.know(&"000001".*, false);
+    touched.know(&"000003".*, false);
+    var ready: Ready = .{ .through = 0 };
+    const sessions = ready.scope(&ring, &touched).?;
+    try std.testing.expectEqual(@as(usize, 3), sessions.len);
+    const known = ready.reading.actions[0..sessions.len];
+    const expected = [_]struct { id: change_ring.Id, actions: change_ring.Actions }{
+        .{ .id = "000001".*, .actions = .none },
+        .{ .id = "000002".*, .actions = .unknown },
+        .{ .id = "000003".*, .actions = .none },
+    };
+    for (expected) |session| for (sessions, known) |*id, actions| if (std.mem.eql(u8, id, &session.id)) {
+        try std.testing.expectEqual(session.actions, actions);
+    };
+    try std.testing.expect(mayHaveActions(known));
+    try std.testing.expect(!mayHaveActions(&.{ .none, .none }));
+    try std.testing.expect(!mayHaveActions(&.{}));
+}

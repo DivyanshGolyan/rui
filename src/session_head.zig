@@ -4,6 +4,7 @@ const turn_policy = @import("turn_policy.zig");
 
 pub const Head = struct {
     turn: ?Turn = null,
+    open_actions: u64 = 0,
 
     pub const idle: Head = .{};
 };
@@ -27,6 +28,7 @@ pub const Event = union(enum) {
     call_recorded: struct { operation: u64, rejected: bool },
     call_bound: struct { operation: u64 },
     call_answered: struct { operation: u64, background: bool, count: u64 = 1 },
+    call_backgrounded: struct { operation: u64 },
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
 };
@@ -87,11 +89,18 @@ pub fn transition(head: Head, event: Event) Head {
                 current.unbound -|= 1;
             }
         },
-        .call_bound => |bound| if (currentOf(&next, bound.operation)) |current| {
-            current.unbound -|= 1;
+        .call_bound => |bound| {
+            next.open_actions += 1;
+            if (currentOf(&next, bound.operation)) |current| current.unbound -|= 1;
         },
-        .call_answered => |call| if (!call.background) if (currentOf(&next, call.operation)) |current| {
-            current.unanswered -|= call.count;
+        .call_answered => |call| {
+            next.open_actions -|= call.count;
+            if (!call.background) if (currentOf(&next, call.operation)) |current| {
+                current.unanswered -|= call.count;
+            };
+        },
+        .call_backgrounded => |call| if (currentOf(&next, call.operation)) |current| {
+            current.unanswered -|= 1;
         },
         .continuation_recorded => |recorded| if (next.turn) |*turn| if (turn.id == recorded.turn) {
             if (turn.facts.current) |current| {
@@ -161,6 +170,14 @@ pub const Claim = union(enum) {
         return count;
     }
 
+    pub fn openActions(claim: Claim) ?bool {
+        return switch (claim) {
+            .folded => |folded| folded.state.open_actions != 0,
+            .derived => |head| head.open_actions != 0,
+            .unread, .unread_moved, .underived, .forgotten, .checking => null,
+        };
+    }
+
     pub fn write(claim: Claim) Write {
         return switch (claim) {
             .unread => .keep,
@@ -172,11 +189,17 @@ pub const Claim = union(enum) {
 };
 
 pub const encoding = struct {
-    pub const version: u8 = 1;
-    pub const max_bytes = 3 + 10 * 8;
+    pub const version: u8 = 2;
+    pub const max_bytes = turn_end + 8;
+    pub const room = 255;
     pub const idle_bytes = [2]u8{ version, 0 };
+    const turn_end = 3 + 10 * 8;
 
-    const Flag = enum(u3) { open, continues, selected, retry_start, responded, current, retry_due };
+    comptime {
+        std.debug.assert(max_bytes <= room);
+    }
+
+    const Flag = enum(u3) { open, continues, selected, retry_start, responded, current, retry_due, actions };
 
     pub const Bytes = struct {
         buffer: [max_bytes]u8 = undefined,
@@ -190,11 +213,18 @@ pub const encoding = struct {
     pub fn encode(head: Head) Bytes {
         var out: Bytes = .{};
         out.buffer[0] = version;
-        const turn = head.turn orelse {
-            out.buffer[1] = 0;
-            out.len = 2;
-            return out;
-        };
+        out.buffer[1] = 0;
+        out.len = 2;
+        if (head.turn) |turn| encodeTurn(turn, &out);
+        if (head.open_actions != 0) {
+            out.buffer[1] |= bit(.actions);
+            std.mem.writeInt(u64, out.buffer[out.len..][0..8], head.open_actions, .little);
+            out.len += 8;
+        }
+        return out;
+    }
+
+    fn encodeTurn(turn: Turn, out: *Bytes) void {
         const facts = turn.facts;
         var flags: u8 = bit(.open);
         if (facts.continues) flags |= bit(.continues);
@@ -208,15 +238,27 @@ pub const encoding = struct {
         out.buffer[2] = resolutionByte(current.resolution);
         const numbers = [_]u64{ turn.id, turn.first_admission, turn.input_cutoff, facts.operation, current.retry_due_at_ms orelse 0, current.attempt_ordinal, current.proposals, current.calls, current.unanswered, current.unbound };
         for (numbers, 0..) |number, index| std.mem.writeInt(u64, out.buffer[3 + index * 8 ..][0..8], number, .little);
-        out.len = max_bytes;
-        return out;
+        out.len = turn_end;
     }
 
     pub fn decode(bytes: []const u8) ?Head {
         if (bytes.len < 2 or bytes[0] != version) return null;
         const flags = bytes[1];
-        if (flags & bit(.open) == 0) return if (bytes.len == 2 and flags == 0) Head.idle else null;
-        if (bytes.len != max_bytes) return null;
+        const open = flags & bit(.open) != 0;
+        const actions = flags & bit(.actions) != 0;
+        const end: usize = if (open) turn_end else 2;
+        if (bytes.len != end + @as(usize, if (actions) 8 else 0)) return null;
+        var head: Head = .idle;
+        if (actions) {
+            head.open_actions = std.mem.readInt(u64, bytes[end..][0..8], .little);
+            if (head.open_actions == 0) return null;
+        }
+        if (!open) return if (flags & ~bit(.actions) == 0) head else null;
+        head.turn = decodeTurn(flags, bytes[0..turn_end]) orelse return null;
+        return head;
+    }
+
+    fn decodeTurn(flags: u8, bytes: *const [turn_end]u8) ?Turn {
         const resolution = resolutionOf(bytes[2]) orelse return null;
         var numbers: [10]u64 = undefined;
         for (&numbers, 0..) |*number, index| number.* = std.mem.readInt(u64, bytes[3 + index * 8 ..][0..8], .little);
@@ -225,7 +267,7 @@ pub const encoding = struct {
                 return all & bit(which) != 0;
             }
         }.flag;
-        return .{ .turn = .{
+        return .{
             .id = numbers[0],
             .first_admission = numbers[1],
             .input_cutoff = numbers[2],
@@ -246,7 +288,7 @@ pub const encoding = struct {
                     .unbound = numbers[9],
                 } else null,
             },
-        } };
+        };
     }
 
     fn bit(comptime flag: Flag) u8 {
@@ -295,7 +337,7 @@ test "a Turn opens on its Operation, which starts unresolved at its first attemp
     try std.testing.expectEqual(@as(?Turn, null), transition(head, .turn_closed).turn);
 }
 
-test "events for another Turn or another Operation leave the head as it was" {
+test "Turn and Operation events for another Turn or another Operation leave the head as it was" {
     const head = openHead();
     const others = [_]Event{
         .{ .operation_opened = .{ .turn = 6, .operation = 40, .response = true } },
@@ -304,8 +346,7 @@ test "events for another Turn or another Operation leave the head as it was" {
         .{ .resolved = .{ .operation = 41, .code = .answer } },
         .{ .call_proposed = .{ .operation = 41 } },
         .{ .call_recorded = .{ .operation = 41, .rejected = false } },
-        .{ .call_bound = .{ .operation = 41 } },
-        .{ .call_answered = .{ .operation = 41, .background = false } },
+        .{ .call_backgrounded = .{ .operation = 41 } },
         .{ .continuation_recorded = .{ .turn = 6 } },
         .{ .turn_selected = .{ .turn = 6 } },
     };
@@ -348,6 +389,31 @@ test "proposed calls count until each is rejected, or bound and answered in the 
         try std.testing.expectEqual(step.unanswered, current.unanswered);
         try std.testing.expectEqual(step.unbound, current.unbound);
     }
+}
+
+test "a Session counts its Actions from binding to resolution, through the Turn's end, and a call moved to the background keeps its Action open" {
+    const Step = struct { event: Event, open_actions: u64, unanswered: ?u64 };
+    const steps = [_]Step{
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .open_actions = 0, .unanswered = 1 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .open_actions = 0, .unanswered = 2 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .open_actions = 0, .unanswered = 3 },
+        .{ .event = .{ .call_bound = .{ .operation = 40 } }, .open_actions = 1, .unanswered = 3 },
+        .{ .event = .{ .call_bound = .{ .operation = 40 } }, .open_actions = 2, .unanswered = 3 },
+        .{ .event = .{ .call_bound = .{ .operation = 40 } }, .open_actions = 3, .unanswered = 3 },
+        .{ .event = .{ .call_backgrounded = .{ .operation = 40 } }, .open_actions = 3, .unanswered = 2 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = false } }, .open_actions = 2, .unanswered = 1 },
+        .{ .event = .{ .call_answered = .{ .operation = 41, .background = false } }, .open_actions = 1, .unanswered = 1 },
+        .{ .event = .turn_closed, .open_actions = 1, .unanswered = null },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = true } }, .open_actions = 0, .unanswered = null },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = true, .count = 2 } }, .open_actions = 0, .unanswered = null },
+    };
+    var head = openHead();
+    for (steps) |step| {
+        head = transition(head, step.event);
+        try std.testing.expectEqual(step.open_actions, head.open_actions);
+        try std.testing.expectEqual(step.unanswered, if (head.turn) |turn| turn.facts.current.?.unanswered else null);
+    }
+    try std.testing.expectEqual(Head.idle, head);
 }
 
 test "a continuation is recorded only when the current Operation continues without input, and a new Operation clears it" {
@@ -419,11 +485,33 @@ test "a claim folds what its writes state into the head it read, and derives a h
     }
 }
 
+test "a claim knows its Session's open Actions only once it holds a head" {
+    const busy: Head = .{ .open_actions = 2 };
+    const answered: Claim.Change = .{ .stated = .{ .call_answered = .{ .operation = 1, .background = true, .count = 2 } } };
+    const Case = struct { claim: Claim, changes: []const Claim.Change, open: ?bool };
+    const cases = [_]Case{
+        .{ .claim = .of(false, null), .changes = &.{}, .open = null },
+        .{ .claim = .of(true, null), .changes = &.{}, .open = null },
+        .{ .claim = .of(true, busy), .changes = &.{.forget}, .open = null },
+        .{ .claim = .of(true, busy), .changes = &.{.check}, .open = null },
+        .{ .claim = .of(true, busy), .changes = &.{}, .open = true },
+        .{ .claim = .of(true, busy), .changes = &.{answered}, .open = false },
+        .{ .claim = .of(true, null), .changes = &.{.{ .derived = busy }}, .open = true },
+        .{ .claim = .of(true, busy), .changes = &.{ .check, .{ .derived = .idle } }, .open = false },
+    };
+    for (cases) |case| {
+        var claim = case.claim;
+        for (case.changes) |change| claim = claim.after(change);
+        try std.testing.expectEqual(case.open, claim.openActions());
+    }
+}
+
 test "every head survives its encoding, and bytes of another version or shape are not a head" {
-    var heads = [_]Head{ Head.idle, openHead(), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = .tool_proposals } }), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = null } }) };
+    var heads = [_]Head{ Head.idle, openHead(), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = .tool_proposals } }), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = null } }), .{ .open_actions = 3 }, openHead() };
     heads[1].turn.?.facts.continues = true;
     heads[1].turn.?.facts.selected = true;
     heads[2].turn.?.facts.current = null;
+    heads[5].open_actions = std.math.maxInt(u64);
     for (heads) |head| {
         const bytes = encoding.encode(head);
         try std.testing.expectEqual(@as(?Head, head), encoding.decode(bytes.slice()));
@@ -432,6 +520,12 @@ test "every head survives its encoding, and bytes of another version or shape ar
     try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{}));
     try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ 0, 0 }));
     try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ encoding.version, 1 }));
+    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ encoding.version, 2 }));
+    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ 1, 0 }));
+    var no_actions = encoding.encode(.{ .open_actions = 1 });
+    no_actions.buffer[2] = 0;
+    try std.testing.expectEqual(@as(?Head, null), encoding.decode(no_actions.slice()));
+    try std.testing.expectEqual(@as(?Head, null), encoding.decode(no_actions.slice()[0..9]));
     var bad = encoding.encode(openHead());
     bad.buffer[2] = 200;
     try std.testing.expectEqual(@as(?Head, null), encoding.decode(bad.slice()));

@@ -34,9 +34,23 @@ pub const Touched = struct {
     pub fn rolledBack(self: *Touched) void {
         self.* = .{ .everything = true };
     }
+
+    pub fn know(self: *Touched, id: *const Id, open_actions: ?bool) void {
+        const known = open_actions orelse return;
+        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) {
+            entry.actions = if (known) .some else .none;
+        };
+    }
+
+    pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
+        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return entry.actions;
+        return .unknown;
+    }
 };
 
-pub const Entry = struct { session: Id, workspace: u64 };
+pub const Actions = enum { unknown, none, some };
+
+pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown };
 
 pub const Ring = struct {
     generations: [capacity]u64 = @splat(0),
@@ -276,6 +290,21 @@ test "a rolled-back commit touches everything, whatever it touched before" {
     touched.rolledBack();
     try std.testing.expect(touched.everything);
     try std.testing.expectEqual(@as(u8, 0), touched.count);
+}
+
+test "a touched Session's open Actions are known only once a head states them, and the newest statement wins" {
+    var touched = touchedOf(1, &.{ "000001", "000002" });
+    const first = "000001".*;
+    try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
+    touched.know(&first, null);
+    try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
+    touched.know(&first, true);
+    try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
+    touched.know(&first, false);
+    try std.testing.expectEqual(Actions.none, touched.actionsOf(&first));
+    try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000002".*));
+    touched.know(&"000003".*, false);
+    try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000003".*));
 }
 
 test "touching too many Sessions, or a non-Session, touches everything" {
