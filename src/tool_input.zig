@@ -282,7 +282,6 @@ pub const Count = struct {
     }
 };
 
-
 const Collect = struct {
     buffer: [2048]u8 = undefined,
     length: usize = 0,
