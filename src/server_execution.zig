@@ -3688,31 +3688,14 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
             .writes = run.shared.probes.fails(.response_metadata),
         },
         &retained_metadata,
-    ) catch |err| {
-        if (retained_metadata) |retained| {
-            run.shared.lifecycle.retainDispatchFence("response metadata unlink", err);
-            return .{ .model = .none, .next = retainedScratchNext(retained) };
-        }
-        stderr.print("rui: response metadata acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
-        retainFailedResponse(run, rejected, answered.retention("response_metadata_exhausted", null, http_status));
-        answered.fail("response_metadata_exhausted", .empty, .ordinary);
-        return .{ .model = .none, .next = .cleanup };
-    };
+    ) catch |err| return scratchUnavailable(run, &answered, rejected, http_status, retained_metadata, err, .metadata);
     defer metadata.deinit();
     var data_name_buffer: [96]u8 = undefined;
     const data_name = named_scratch.NumericName.response.format(&data_name_buffer, owner.binding.operation_id, owner.binding.attempt_ordinal) catch unreachable;
     var retained_data: ?named_scratch.Owner = null;
     const event_data = &workspace.event_data;
-    event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err| {
-        if (retained_data) |retained| {
-            run.shared.lifecycle.retainDispatchFence("response data unlink", err);
-            return .{ .model = .none, .next = retainedScratchNext(retained) };
-        }
-        stderr.print("rui: response data acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
-        retainFailedResponse(run, rejected, answered.retention("response_data_exhausted", null, http_status));
-        answered.fail("response_data_exhausted", .empty, .ordinary);
-        return .{ .model = .none, .next = .cleanup };
-    };
+    event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err|
+        return scratchUnavailable(run, &answered, rejected, http_status, retained_data, err, .data);
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
     const operation = owner.decoded;
@@ -3750,18 +3733,56 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .request_id = answered.request_id,
     };
     run.shared.store.settleModelSuccess(owner.binding, &workspace.settlement, run.shared.probes.storeFaults(.{ .model_output = settlement_trace.storeTrace() })) catch |err| {
-        if (err == error.SupersededByControl) {
-            run.shared.probes.traceOperation("model_settlement_superseded", owner.binding);
-        } else if (err == error.InvalidProviderEnvelope) {
-            rejectContradictoryOutput(run, rejected, &answered, err, http_status);
-        } else {
-            run.shared.lifecycle.fenceDispatch("model output import", err);
+        const failure = execution.SettlementFailure.of(err);
+        switch (failure) {
+            .superseded => run.shared.probes.traceOperation("model_settlement_superseded", owner.binding),
+            .contradictory => rejectContradictoryOutput(run, rejected, &answered, err, http_status),
+            .fence => run.shared.lifecycle.fenceDispatch("model output import", err),
         }
-        // A contradictory envelope was decoded but never accepted for settlement, so it proves nothing about the model.
-        return .{ .model = if (err == error.InvalidProviderEnvelope) .none else .served, .next = .cleanup };
+        return .{ .model = if (failure.provesModel()) .served else .none, .next = .cleanup };
     };
     run.shared.probes.traceOperation("model_settlement_committed", owner.binding);
     return .{ .model = .served, .next = .cleanup };
+}
+
+const ResponseScratch = enum {
+    metadata,
+    data,
+
+    fn unlinkFence(self: ResponseScratch) []const u8 {
+        return switch (self) {
+            .metadata => "response metadata unlink",
+            .data => "response data unlink",
+        };
+    }
+
+    fn exhausted(self: ResponseScratch) []const u8 {
+        return switch (self) {
+            .metadata => "response_metadata_exhausted",
+            .data => "response_data_exhausted",
+        };
+    }
+};
+
+/// A successful response whose decode scratch could not be acquired: a file left behind fences
+/// dispatch and keeps its owner; otherwise the attempt fails and keeps the response for inspection.
+fn scratchUnavailable(
+    run: *Run,
+    answered: *const AnsweredAttempt,
+    rejected: failed_responses.Source,
+    http_status: u16,
+    retained: ?named_scratch.Owner,
+    err: anyerror,
+    scratch: ResponseScratch,
+) SuccessfulCompletion {
+    if (retained) |owner| {
+        run.shared.lifecycle.retainDispatchFence(scratch.unlinkFence(), err);
+        return .{ .model = .none, .next = retainedScratchNext(owner) };
+    }
+    stderr.print("rui: response {t} acquisition failed for operation {d}: {s}\n", .{ scratch, answered.owner.binding.operation_id, @errorName(err) });
+    retainFailedResponse(run, rejected, answered.retention(scratch.exhausted(), null, http_status));
+    answered.fail(scratch.exhausted(), .empty, .ordinary);
+    return .{ .model = .none, .next = .cleanup };
 }
 
 noinline fn rejectOutputSchema(
