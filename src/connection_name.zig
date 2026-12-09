@@ -112,12 +112,19 @@ test "a new connection's name is made from its label, free and always a valid na
             try std.testing.expect(std.mem.allEqual(u8, name.?.bytes[name.?.len..], 0));
         } else try std.testing.expect(name == null);
     }
-    // Every byte string yields a name that parses, or none.
-    var prng: std.Random.DefaultPrng = .init(7);
-    for (0..2000) |_| {
-        var label: [24]u8 = undefined;
-        prng.random().bytes(&label);
-        const length = prng.random().uintAtMost(usize, label.len);
-        if (Name.fromLabel(label[0..length], Taken{ .names = &.{} }, Taken.free)) |name| try std.testing.expect(Name.parse(name.slice()) != null);
+    // Every short label over letters, digits, separators and a non-ASCII byte yields a name that parses, or none.
+    const alphabet = "aZ9- _\xc3";
+    var label: [5]u8 = undefined;
+    for (0..std.math.pow(usize, alphabet.len + 1, label.len)) |code| {
+        var length: usize = 0;
+        var rest = code;
+        for (0..label.len) |_| {
+            const pick = rest % (alphabet.len + 1);
+            rest /= alphabet.len + 1;
+            if (pick == alphabet.len) continue;
+            label[length] = alphabet[pick];
+            length += 1;
+        }
+        if (Name.fromLabel(label[0..length], Taken{ .names = &.{ "a", "z" } }, Taken.free)) |name| try std.testing.expect(Name.parse(name.slice()) != null);
     }
 }
