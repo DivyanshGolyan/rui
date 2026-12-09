@@ -139,7 +139,7 @@ fn startupModelOpen(self: *const Self) bool {
 
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
-    if (self.connection_editor != null) return .{ .title = "Connections", .leave = "esc" };
+    if (self.connection_editor) |editor| return .{ .title = editor.title(), .leave = "esc" };
     return if (self.shown.connectionsOpen()) .{ .title = edges.title, .leave = comptime std.fmt.comptimePrint("{u} check · {u}/{u} move · {u} restart · esc", .{ keymap.letter(.check), keymap.letter(.up), keymap.letter(.down), keymap.letter(.restart) }) } else edges;
 }
 

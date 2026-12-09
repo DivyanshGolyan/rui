@@ -231,7 +231,7 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !voi
         self.wipeSource();
         self.form.authentication = mode;
         // Tab can traverse the form before the selected source is painted.
-        self.fields[@backingInt(Field.source)].visible = mode.sourceLabel() != null;
+        self.fields[@backingInt(Field.source)].selectable = mode.sourceLabel() != null;
         self.issue = null;
         self.failure = null;
     }
@@ -337,9 +337,9 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     var buffer: [endpoint_bytes]u8 = undefined;
     const request = connection.previewResponsesUrl(&buffer, self.url.text(), path, keyless) orelse return null;
     const prefix = "Request URL: ";
-    const width = ctx.max.size().width -| 3;
+    const width = Panel.valueEnd(ctx.max.size().width) -| 3;
     if (width <= prefix.len) return null;
-    // Keep room for the form even at the Host's full URL bound.
+    // At most two lines: a long URL keeps its end, where the path Rui adds shows.
     const limit: u16 = @intCast(@min(@as(usize, width) * 2 - prefix.len, std.math.maxInt(u16)));
     const visible = line.fit(ctx, request, limit).text;
     if (visible.len == request.len) return try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, request });
@@ -357,7 +357,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .{ .label = "Name", .value = self.labelValue(), .selectable = !removing },
         .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
         .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = !removing },
-        .{ .label = source_label orelse "", .value = "", .visible = !removing and source_label != null },
+        // The key source keeps its row whatever the sign-in, so choosing one never moves the rows below.
+        .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
         .{ .label = "Request format", .value = if (self.form.format) |format| RequestFormat.labels[@backingInt(format)] else "", .visible = self.form.format != null },
     };
     var caret: ?struct { field: usize, col: u16 } = null;
@@ -372,7 +373,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             if (active == field and width > 0) caret = .{ .field = @backingInt(field), .col = Panel.value_column + shown.caret };
         }
     }
-    const subtitle: ?[]const u8 = if (self.form.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
+    const status: ?[]const u8 = if (self.form.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
         failure.message.slice()
     else if (removing) @as(?[]const u8, "Chats stay readable. The Host restarts to stop serving it.") else switch (self.form.check) {
         .idle => try self.requestPreview(ctx),
@@ -387,13 +388,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     // The action row starts at column 3 and leaves five cells between buttons.
     var action_width: usize = 3 + 5 * (actions.len -| 1);
     for (actions) |action| action_width += ctx.stringWidth(action);
+    const first_choice: usize = if (self.form.screen == .add) 1 else 0;
     self.panel.present(.{
-        .title = switch (self.form.screen) {
-            .add => "Add custom endpoint",
-            .edit => "Edit connection",
-            .remove => "Remove connection?",
-        },
-        .subtitle = subtitle,
+        .title = self.title(),
+        .show_title = false,
+        .status = status orelse "",
+        .overlay_choices = true,
+        // Name, Base URL, Authentication, then its longest list and the list's bottom rule.
+        .reserve_rows = if (removing) 0 else @intCast(3 + Authentication.labels.len - first_choice + 1),
+        .action_gap = 1,
         .top_rule = false,
         .unicode = self.look.unicode,
         .style = self.look.style,
@@ -410,6 +413,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         surface.cursor = .{ .row = row, .col = position.col };
     };
     return surface;
+}
+
+/// The form's name, which the dialog writes on its box edge.
+pub fn title(self: *const Self) []const u8 {
+    return switch (self.form.screen) {
+        .add => "Add custom endpoint",
+        .edit => "Edit connection",
+        .remove => "Remove connection?",
+    };
 }
 
 const TestDriver = struct {
