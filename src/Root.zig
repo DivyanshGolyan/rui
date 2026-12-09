@@ -355,7 +355,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const searching = if (self.search) |search| search.presentation() != null else false;
     if (searching and self.input.onMain() and !self.input.listFocused() and self.session != null and !self.input.inPaste() and routed == .key_press and !self.facts(routed.key_press).frame.isModal() and @import("keypress.zig").named(routed.key_press) == .escape) {
         if (self.overview_keys) |keys| {
-            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.inPaste(), .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
+            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.inPaste(), .list_origin = self.input.listFocused() or self.session == null });
             ctx.consumeEvent();
             return;
         }
