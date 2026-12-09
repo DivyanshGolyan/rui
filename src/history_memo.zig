@@ -18,6 +18,8 @@ pub fn newHasher() Hasher {
 pub const Key = struct {
     session: protocol.Bounded(protocol.max_session_bytes),
     wire: replay_binding.Wire,
+    /// The memo's bytes and carry are this codec's encoding; the wire names only its family.
+    codec: protocol.Codec,
     model: protocol.Bounded(protocol.max_model_bytes),
     anchor: ?u64,
 
@@ -28,6 +30,7 @@ pub const Key = struct {
     pub fn eql(self: *const Key, other: *const Key) bool {
         return self.session.eql(other.session.slice()) and
             self.binding().eql(other.binding()) and
+            self.codec == other.codec and
             self.anchor == other.anchor;
     }
 };
@@ -410,7 +413,7 @@ pub const Table = struct {
 };
 
 fn testMemo(session: []const u8, model: []const u8, anchor: ?u64, admission_position: u64, length: u64) !Memo {
-    var key: Key = .{ .session = .{}, .wire = .{ .connection = @import("connection.zig").Name.parse("openai").?, .dialect = .openai_responses }, .model = .{}, .anchor = anchor };
+    var key: Key = .{ .session = .{}, .wire = .{ .connection = @import("connection.zig").Name.parse("openai").?, .dialect = .openai_responses }, .codec = .@"openai-responses/2", .model = .{}, .anchor = anchor };
     try key.session.set(session);
     try key.model.set(model);
     return .{
@@ -425,7 +428,7 @@ fn testMemo(session: []const u8, model: []const u8, anchor: ?u64, admission_posi
     };
 }
 
-test "a memo serves only the same Session, model and anchor with a containing view" {
+test "a memo serves only the same Session, codec, model and anchor with a containing view" {
     const memo = try testMemo("abc123", "model-a", 7, 20, 1);
     var key = memo.key;
     try std.testing.expect(memo.serves(&key, 20));
@@ -440,6 +443,9 @@ test "a memo serves only the same Session, model and anchor with a containing vi
     try std.testing.expect(!memo.serves(&key, 30));
     key = memo.key;
     key.wire.dialect = .anthropic_messages;
+    try std.testing.expect(!memo.serves(&key, 30));
+    key = memo.key;
+    key.codec = .@"openai-responses/1";
     try std.testing.expect(!memo.serves(&key, 30));
     key = memo.key;
     key.wire.connection = @import("connection.zig").Name.parse("codex").?;
