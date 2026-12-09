@@ -277,7 +277,7 @@ test "a row decodes each field type, its values streamed in pieces" {
         integer_column, integer_column, integer_column, text_column,    bytes_column, text_column, integer_column, integer_column,
         bytes_column,   text_column,    bytes_column,   integer_column, text_column,  text_column, text_column,
     } ++ testValue("9223372036854775807") ++ testValue("0") ++ testValue("1") ++ testValue("closed_for_good") ++ testValue("\x00\xff\x10") ++
-        testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue("\x01\x00") ++ testValue("é!") ++ testValue("") ++
+        testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue(&session_head.encoding.idle_bytes) ++ testValue("é!") ++ testValue("") ++
         [_]mysql.Event{ .{ .value = null }, .{ .value = null } } ++ testValue("ok") ++ testValue("in place");
     var target: Bounded(16) = .{ .len = 0 };
     var row: Row = undefined;
