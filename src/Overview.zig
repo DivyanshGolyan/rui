@@ -321,6 +321,9 @@ search_worker: ?SearchWorker = null,
 /// How the last finished Host restart went; a queued or running one shows as running instead.
 restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
+/// A restart was asked while one ran or the command queue was full: run one more once it can, so the Host that ends up
+/// serving started after every save that asked for it. A restart still only queued absorbs a new ask, since it starts later.
+restart_again: bool = false,
 /// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
 /// What the last finished reorder came to; a queued or running one shows as moving instead.
 last_move: ?struct { name: @import("connection_name.zig").Name, what: @import("connections_panel.zig").Moved } = null,
@@ -1815,8 +1818,13 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            if (overview.state.hasLeft() or overview.commands.full() or overview.queuedOrRunning(.restart) != null) return;
-            overview.queue(.restart);
+            if (overview.state.hasLeft()) return;
+            const running = overview.worker.thread != null and overview.job == .restart;
+            if (running or overview.commands.full()) {
+                overview.restart_again = true;
+                return;
+            }
+            if (overview.queuedOrRunning(.restart) == null) overview.queue(.restart);
         }
         fn restartOf(raw: *anyopaque) AppSettings.Restart {
             const overview = owner(raw);
@@ -1955,6 +1963,10 @@ fn queue(self: *Self, job: Job) void {
 }
 
 fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
+    if (self.restart_again and !self.state.hasLeft() and !self.commands.full() and self.queuedOrRunning(.restart) == null) {
+        self.restart_again = false;
+        self.queue(.restart);
+    }
     const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
     const refresh = self.state.modelRefreshOpportunity(now, !self.commands.empty() or self.worker.thread != null);
     if (self.worker.thread != null) return;
@@ -6594,7 +6606,9 @@ test "Connections keeps staged key cleanup instructions after a failed save on s
 
 test "Settings' restart of the Host runs off the event loop, shows running until it answers, and reports a failure on departure" {
     const Fake = struct {
+        var runs: usize = 0;
         fn restarted(_: *Self, _: client.Requests) anyerror!Restarted {
+            runs += 1;
             var out: Restarted = .{ .category = .restarted };
             out.words.set("restarted") catch unreachable;
             return out;
@@ -6610,11 +6624,25 @@ test "Settings' restart of the Host runs off the event loop, shows running until
     try std.testing.expect(backend.restart_of.?(backend.context).view == .idle);
     backend.restart_host.?(backend.context);
     try std.testing.expect(backend.restart_of.?(backend.context).view == .running);
-    // A second ask while the first runs is not queued.
+    // A second ask while the first is only queued joins it: that restart starts after the ask.
     const queued = overview.commands.queued().len;
     backend.restart_host.?(backend.context);
     try std.testing.expectEqual(queued, overview.commands.queued().len);
+    // An ask while one runs (a second save) is kept and runs once more after it, never dropped.
+    Fake.runs = 0;
+    try overview.dispatch(.all);
+    while (overview.job != .restart or overview.worker.thread == null) {
+        try std.testing.expect(overview.worker.thread != null);
+        try rig.answered();
+        _ = try rig.next(try overview.complete());
+        try overview.dispatch(.all);
+    }
+    backend.restart_host.?(backend.context);
+    backend.restart_host.?(backend.context);
+    try std.testing.expect(overview.restart_again);
     try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 2), Fake.runs);
+    try std.testing.expect(!overview.restart_again);
     const shown = backend.restart_of.?(backend.context);
     try std.testing.expect(shown.view == .done);
     try std.testing.expectEqualStrings("restarted", shown.words);
