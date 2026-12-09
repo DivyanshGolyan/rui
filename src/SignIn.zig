@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 const core = @import("sign_in.zig");
 const sign_in_keys = @import("sign_in_keys.zig");
 const sign_in_freeze = @import("sign_in_freeze.zig");
+const sign_in_landing = @import("sign_in_landing.zig");
 const ClientTask = @import("ClientTask.zig");
 const api_key = @import("api_key.zig");
 const host_start = @import("host_start.zig");
@@ -337,13 +338,13 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
             if (default_error) |err| try writer.print("Default not saved ({s}).\n", .{@errorName(err)});
             const activation = published.activation catch |err| {
                 try writer.print("Host activation failed ({s}).\n", .{@errorName(err)});
-                try writer.print("{s}\n", .{@as(core.Failure, if (default_error != null) .defaults_and_host else .host).words()});
+                try writer.print("{s}\n", .{core.Failure.hostDown(default_error != null).words()});
                 return @as(?anyerror, default_error orelse err);
             };
             if (activation.launch) |*launch| {
                 try host_launch.writeDiagnostics(launch, writer, 0);
                 if (launch.outcome == .failed) {
-                    try writer.print("{s}\n", .{@as(core.Failure, if (default_error != null) .defaults_and_host else .host).words()});
+                    try writer.print("{s}\n", .{core.Failure.hostDown(default_error != null).words()});
                     return @as(?anyerror, default_error orelse launch.outcome.failed.cause.err);
                 }
             }
@@ -381,38 +382,14 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
             _ = self.state.step(.{ .failed = self.failedKind(failure) });
         },
         .published => |published| {
-            if (published.connection) |connection| switch (connection) {
-                .saved => self.run.saved = connection,
-                .uncertain => {
-                    self.run.saved = connection;
-                    self.issue = "Settings publication unconfirmed. Recheck before using this connection.";
-                    _ = self.state.step(.pending);
-                    ctx.redraw = true;
-                    return;
-                },
-                .failed => |failure| {
-                    self.issue = if (failure.cleanup != null) "Connection not saved. Private key cleanup unconfirmed; exiting Rui prints its path." else "Connection not saved. Edit the fields and retry.";
-                    _ = self.state.step(.{ .failed = .settings });
-                    ctx.redraw = true;
-                    return;
-                },
-            };
-            const default_error: ?anyerror = if (published.defaults) |_| null else |err| err;
-            var activation = published.activation catch {
-                _ = self.state.step(if (self.run.saved != null) .pending else .{ .failed = if (default_error != null) .defaults_and_host else .host });
-                ctx.redraw = true;
-                return;
-            };
-            if (activation.launch) |launch| if (launch.outcome == .failed) {
-                _ = self.state.step(if (self.run.saved != null) .pending else .{ .failed = if (default_error != null) .defaults_and_host else .host });
-                ctx.redraw = true;
-                return;
-            };
-            if (activation.pending) {
-                _ = self.state.step(.pending);
-            } else {
-                activation.default_failed = default_error != null;
-                _ = self.state.step(.connected);
+            const facts = published.landed(self.run.saved != null);
+            const landing: sign_in_landing.Landing = .of(facts);
+            if (landing.keep_connection) self.run.saved = published.connection;
+            if (landing.issue) |words| self.issue = words;
+            _ = self.state.step(landing.input);
+            if (landing.input == .connected) {
+                var activation = published.activation catch unreachable;
+                activation.default_failed = facts.default_failed;
                 if (self.on_done) |done| try done(self.userdata.?, ctx, activation);
             }
         },

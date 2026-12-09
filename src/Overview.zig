@@ -633,7 +633,7 @@ fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 fn openSearch(self: *Self) void {
     if (self.search.presentation() != null) return;
     self.search_editor = .initLocked(&self.search_bytes, .line_refusals_release);
-    _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
+    _ = self.search.step(.{ .open = view.Scene.chatInFront(self.root.session != null, self.root.input.listFocused()) });
 }
 
 fn searchPress(input: vxfw.Event) overview_search.Press {
@@ -1494,14 +1494,23 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.attention.readCaps(&self.caps);
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
-    if (self.signInIsFirstRun() or (part == .whole and self.state.hidesOverview())) {
+    const scene: view.Scene = .of(.{
+        .whole = part == .whole,
+        .first_run_sign_in = self.signInIsFirstRun(),
+        .hides_overview = self.state.hidesOverview(),
+        .chat_open = self.root.session != null,
+        .list_focused = self.root.input.listFocused(),
+        .on_settings_row = self.root.input.onSettingsRow(),
+        .settings_chosen = self.state.selection() == .settings,
+        .search_shown = self.search.presentation() != null,
+    });
+    if (scene.ground) {
         const ground = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
         @memset(ground.buffer, .{ .style = normal });
         return ground;
     }
     const host = if (part == .list) null else hostNotice(self);
-    const keys_here = self.root.session == null or self.root.input.listFocused() or self.root.input.onSettingsRow();
-    const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = keys_here } else null;
+    const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = scene.keys_here } else null;
     const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
     _ = try view.step(&self.state, .{ .layout = .{
         .size = .{ .width = inner.width, .height = inner.height },
@@ -1513,8 +1522,8 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     const rows = try ctx.arena.create(SessionRows);
     rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(inner.width), .caps = self.caps, .frame = frame };
     self.app_sessions.present(.{
-        .selected = if (view.Lines.highlighted(&self.state, self.root.input.listFocused() or self.root.session == null)) |line| @intCast(line) else null,
-        .kept = self.root.session != null and !self.root.input.listFocused(),
+        .selected = if (view.Lines.highlighted(&self.state, !scene.chat_in_front)) |line| @intCast(line) else null,
+        .kept = scene.chat_in_front,
         .rows = .{ .userdata = rows, .count = @intCast(view.listLength(&self.state)), .rowFn = SessionRows.row, .countFromFn = SessionRows.count, .findFn = SessionRows.find },
         .edges = .{ .userdata = rows, .lineFn = SessionRows.edge },
         .caps = self.caps,
@@ -1522,7 +1531,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .on_pointer = .{ .userdata = self, .moved = appPointer },
     });
     self.app_settings_line.present(.{
-        .selected = self.root.input.onSettingsRow() or (self.root.input.listFocused() and self.state.selection() == .settings),
+        .selected = scene.settings_selected,
         .memory = self.state.memoryShown(),
         .run = self.state.upgradeRun(),
         .available = self.state.availableUpgrade(),
@@ -1531,7 +1540,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     });
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
-    self.app_new_session.present(self.caps, card, self.search.presentation() != null and (self.root.session == null or self.root.input.listFocused()));
+    self.app_new_session.present(self.caps, card, scene.search_lit);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
     const header_rows = [_]vxfw.Widget{ list_top_space.widget(), self.app_new_session.widget(), self.app_header.widget() };
     header.* = .{
