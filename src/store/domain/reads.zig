@@ -1262,7 +1262,6 @@ const CallRows = struct {
     }
 
     /// Rows arrive newest first, so `visit` keeps the newest calls; the page presents them ascending.
-    /// Call after every read finished: `presentations` point into the entries this reverses.
     fn presentAscending(rows: *CallRows) void {
         const kept = rows.activity.entries[0..rows.activity.count];
         std.mem.reverse(activity_facts.CallActivity.Entry, kept);
