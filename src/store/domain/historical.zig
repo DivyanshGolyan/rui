@@ -109,13 +109,18 @@ pub const HistoricalSettings = struct {
     session_affinity: [16]u8,
     baseline_instructions: HistoricalContent,
     output_schema: ?HistoricalContent,
-    /// Set when the Host writes this Session's compactions (#1650); a compaction Operation then asks for a summary.
+    /// The Session's own compaction instructions (#1650); a compaction Operation then asks for a summary with them.
     compaction_instructions: ?HistoricalContent = null,
     tool_count: u64,
 
     /// What the response to this Operation decodes as.
     pub fn decodedAs(settings: *const HistoricalSettings) ModelOperationKind {
-        return turn_policy.decodedAs(settings.operation, settings.compaction_instructions != null);
+        return turn_policy.decodedAs(settings.operation, settings.hostCompacts());
+    }
+
+    /// Whether the Host writes this Operation's compaction as a summary (compaction_writer.hostCompacts).
+    pub fn hostCompacts(settings: *const HistoricalSettings) bool {
+        return compaction_writer.hostCompacts(settings.codec, settings.compaction_instructions != null);
     }
 };
 
