@@ -59,6 +59,8 @@ pub const Connection = struct {
     writer: std.Io.Writer,
     /// Where the COMMIT ends in the batch, recorded by `writeCommit`.
     commit_mark: usize = 0,
+    /// Where reads riding the batch's writes begin, recorded by `markTail`.
+    tail_mark: usize = 0,
     /// Where the last sent batch ended, recorded by `sendBatch` or `markSentAtCommit`.
     sent_mark: usize = 0,
     stream_left: ?usize,
@@ -207,6 +209,17 @@ pub const Connection = struct {
     /// Drops the batch bytes written after the COMMIT.
     pub fn dropCommitTail(self: *Connection) void {
         self.writer.end = self.commit_mark;
+    }
+
+    /// Records that what the batch holds so far is the message's own, and reads may follow it.
+    pub fn markTail(self: *Connection) void {
+        self.tail_mark = self.writer.end;
+    }
+
+    /// Drops the reads written after `markTail`, keeping the writes and any COMMIT before them.
+    pub fn dropTail(self: *Connection) void {
+        std.debug.assert(self.tail_mark <= self.writer.end);
+        self.writer.end = self.tail_mark;
     }
 
     /// A copy of the sent bytes after the COMMIT, or null when memory is short.
