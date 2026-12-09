@@ -1622,8 +1622,8 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_settings_line = .{ .props = .{ .caps = self.caps }, .userdata = self, .on_click = appClick };
     self.app_sessions.present(.{ .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick }, .on_pointer = .{ .userdata = self, .moved = appPointer } });
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
-    try self.state.init(init.gpa, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
-    errdefer self.state.deinit();
+    self.state.init(try .create(init.gpa), .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
+    errdefer self.state.storage.destroy(init.gpa);
     self.state.search = &self.search;
     if (options.launch) |launch| self.host.apply(.{ .launched = launch });
     return self;
@@ -1831,7 +1831,7 @@ fn destroy(self: *Self) void {
     for (self.commands.queued()) |job| job.deinit(self.init.gpa);
     self.closeLine();
     if (self.scratch) |file| file.close(self.init.io);
-    self.state.deinit();
+    self.state.storage.destroy(self.init.gpa);
     self.models_menu.deinit(self.init.gpa);
     self.answer.deinit(self.init.gpa);
     self.init.gpa.destroy(self);

@@ -1537,8 +1537,7 @@ pub const Row = struct {
 };
 
 pub const State = struct {
-    gpa: Allocator,
-    /// The fixed memory every list below lives in, taken once at `init`.
+    /// The fixed memory every list below lives in, lent by the shell at `init`.
     storage: *Storage,
     home: []const u8,
 
@@ -1648,11 +1647,8 @@ pub const State = struct {
         };
     }
 
-    pub fn init(self: *State, gpa: Allocator, options: Options) error{OutOfMemory}!void {
-        // Taken raw, so its pages stay untouched (and not resident) until a list reaches them.
-        const bytes = gpa.rawAlloc(@sizeOf(Storage), .of(Storage), @returnAddress()) orelse return error.OutOfMemory;
-        const storage: *Storage = @ptrCast(@alignCast(bytes));
-        self.* = .{ .gpa = gpa, .storage = storage, .home = options.home, .login_at = options.login_at, .default = options.default };
+    pub fn init(self: *State, storage: *Storage, options: Options) void {
+        self.* = .{ .storage = storage, .home = options.home, .login_at = options.login_at, .default = options.default };
         inline for (@typeInfo(Storage).@"struct".field_names) |name| {
             const list = if (comptime std.mem.eql(u8, name, "pending")) &self.walk.pending else &@field(self, name);
             list.* = .over(&@field(storage, name));
@@ -1719,10 +1715,6 @@ pub const State = struct {
         if (!pending.released or now < pending.deadline_ms) return null;
         self.cancelParentClick();
         return pending.reference;
-    }
-
-    pub fn deinit(self: *State) void {
-        self.gpa.rawFree(@as([*]u8, @ptrCast(self.storage))[0..@sizeOf(Storage)], .of(Storage), @returnAddress());
     }
 
     pub fn find(self: *const State, ref: Reference) ?*const Row {
@@ -2319,7 +2311,9 @@ const archived_capacity = max_view_rows + 6 * max_screen_rows + 2 * @as(usize, a
 const row_capacity = 2 * max_rows + archived_capacity + 4;
 
 /// The memory of every list the overview holds, sized to their bounds.
-const Storage = struct {
+/// The fixed memory every overview list lives in. The shell takes one and lends it to `State.init`;
+/// taken raw, so its pages stay untouched (and not resident) until a list reaches them.
+pub const Storage = struct {
     rows: [row_capacity]Row,
     pending: [row_capacity]Row,
     by_reference: [row_capacity]Keyed,
@@ -2333,6 +2327,15 @@ const Storage = struct {
     seen: [max_seen + row_capacity]Seen,
     arrivals: [row_capacity]Seen,
     folded: [max_rows]Reference,
+
+    pub fn create(gpa: Allocator) error{OutOfMemory}!*Storage {
+        const bytes = gpa.rawAlloc(@sizeOf(Storage), .of(Storage), @returnAddress()) orelse return error.OutOfMemory;
+        return @ptrCast(@alignCast(bytes));
+    }
+
+    pub fn destroy(self: *Storage, gpa: Allocator) void {
+        gpa.rawFree(@as([*]u8, @ptrCast(self))[0..@sizeOf(Storage)], .of(Storage), @returnAddress());
+    }
 };
 
 /// A list over a fixed slice of the overview's `Storage`: it never grows past it, since every
@@ -5185,12 +5188,21 @@ const Age = union(enum) {
 
 const test_now_s = 1_792_937_000;
 
+/// Test support: lends a fresh view its storage the way the shell does.
+fn testInit(state: *State, options: State.Options) error{OutOfMemory}!void {
+    state.init(try .create(std.testing.allocator), options);
+}
+
+fn testRelease(state: *State) void {
+    state.storage.destroy(std.testing.allocator);
+}
+
 /// A view whose Host is known and whose roster host_link polls, as a Host without a line
 /// makes it: the first walk has started, and each later one is due a poll interval apart.
 fn testState() error{OutOfMemory}!State {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .home = "/home/d" });
-    errdefer state.deinit();
+    try testInit(&state, .{ .home = "/home/d" });
+    errdefer testRelease(&state);
     try testPolling(&state, test_now_s * 1000, .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 });
     return state;
 }
@@ -5326,7 +5338,7 @@ fn ago(seconds: u64) WorkState.Since {
 
 fn opened(rows: []const Listed) !State {
     var state = try testState();
-    errdefer state.deinit();
+    errdefer testRelease(&state);
     _ = try respond(&state, .full, testToken(1), rows);
     return state;
 }
@@ -5447,7 +5459,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
 
 test "SUI-172 an attention notice starts with the sign and the other tones carry none" {
     var state = try opened(&.{session("aaaaaa", .{ .idle = ago(1) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     for (std.enums.values(Colour)) |colour| {
         state.say(colour, "Select {s}.", .{"a chat"});
         var expected: [32]u8 = undefined;
@@ -5613,7 +5625,7 @@ const kind_cases = [_]struct { state: WorkState, unicode: []const u8, ascii: []c
 fn projectionCase4() !void {
     const due: WorkState = .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = test_now_s * 1000 - 2_000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_429"), .attempt = 2 } };
     var state = try opened(&.{session("k7m2qx", due, .{ .label = "Write the notes" })});
-    defer state.deinit();
+    defer testRelease(&state);
     state.cursor.selected = .new_session;
     const text = try screenText(&state, 80, 24, .{ .depth = .none });
     defer std.testing.allocator.free(text);
@@ -5629,7 +5641,7 @@ fn projectionCase4() !void {
 
 fn projectionCase5() !void {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     const text = try screenText(&state, 80, 40, .{});
     defer std.testing.allocator.free(text);
     inline for (.{ " Needs you ·", " Yours ·", " Active ·", " Idle ·", " Finished ·", " Stopped or failed ·", " more" }) |heading| try std.testing.expect(std.mem.indexOf(u8, text, heading) == null);
@@ -5649,7 +5661,7 @@ test "SUI-100 creator tree uses served subtree facts and disjoint nested pins" {
         session("c3d4e5", .{ .approval = ago(10) }, .{ .label = "Nested pin", .creator = "b4n8wd".*, .pin_order = 8, .descendant_count = 1, .descendant_needs_you_count = 1 }),
         session("d4e5f6", .{ .finished = ago(2) }, .{ .label = "Other root" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .clicked = .{ .target = .{ .open = "b4n8wd".* } } });
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     _ = try step(&state, .{ .clicked = .{ .target = .{ .open = "a1b2c3".* } } });
@@ -5673,14 +5685,14 @@ test "SUI-100 creator tree uses served subtree facts and disjoint nested pins" {
 
 test "SUI-21 opening a Session records its outcome as seen from the work state alone" {
     var state = try opened(&.{session("b4n8wd", .{ .idle = ago(20) }, .{ .label = "Pinned" })});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = "b4n8wd".* });
     const work: session_work.Work = .{ .state = .{ .finished = ago(1) }, .turn = 2 };
     _ = try step(&state, .{ .observed = .{ .reference = "b4n8wd".*, .read_version = testToken(3), .work = work, .opening = true } });
     const seen = (try state.record("b4n8wd".*)).acknowledged.?;
     try std.testing.expectEqual(session_work.attention(work).?, seen);
     var quiet = try opened(&.{session("c5d9xe", .{ .idle = ago(20) }, .{ .label = "Quiet" })});
-    defer quiet.deinit();
+    defer testRelease(&quiet);
     _ = try step(&quiet, .{ .conversation = "c5d9xe".* });
     _ = try step(&quiet, .{ .observed = .{ .reference = "c5d9xe".*, .read_version = testToken(3), .work = fixtureWork(.{ .state = .{ .working = ago(1) } }), .opening = true } });
     try std.testing.expectEqual(@as(?attention.Attention, null), (try quiet.record("c5d9xe".*)).acknowledged);
@@ -5691,7 +5703,7 @@ fn creatorSnapshotCase() !void {
         session("a1b2c3", .{ .working = ago(20) }, .{ .label = "Root", .subtree_state_change_at = test_now_s - 1, .descendant_count = 3, .descendant_needs_you_count = 2 }),
         session("b4n8wd", .{ .approval = ago(10) }, .{ .label = "Pinned", .creator = "a1b2c3".*, .pin_order = 7, .descendant_count = 1, .descendant_needs_you_count = 1 }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = "b4n8wd".* });
     _ = try step(&state, .{ .observed = .{ .reference = "b4n8wd".*, .read_version = testToken(3), .work = fixtureWork(.{ .state = .{ .working = ago(1) } }), .opening = false } });
     _ = try step(&state, .{ .clicked = .{ .target = .{ .open = "a1b2c3".* } } });
@@ -5706,7 +5718,7 @@ fn creatorSnapshotCase() !void {
 fn creatorPagesCase() !void {
     var root = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Root", .descendant_count = 1 });
     var state = try opened(&.{root});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .clicked = .{ .target = .{ .open = root.reference } } });
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
@@ -5744,7 +5756,7 @@ test "the person folds at most as many chats as the overview holds, forgetting t
     const root = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Root", .subtree_state_change_at = test_now_s - 1, .descendant_count = 1 });
     const leaf = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = "a1b2c3".* });
     var state = try opened(&.{ root, leaf });
-    defer state.deinit();
+    defer testRelease(&state);
     try state.folded.append(leaf.reference);
     var gone: Reference = undefined;
     for (1..max_rows) |i| {
@@ -5760,7 +5772,7 @@ test "the person folds at most as many chats as the overview holds, forgetting t
 
     // Every fold now of a held chat: a new fold is refused, none is dropped.
     var held = try opened(&.{ root, leaf });
-    defer held.deinit();
+    defer testRelease(&held);
     for (0..max_rows) |_| try held.folded.append(leaf.reference);
     held.cursor.selected = .{ .session = root.reference };
     try foldSelected(&held, true);
@@ -5792,7 +5804,7 @@ fn creatorFilteredCase() !void {
     const middle = session("b4n8wd", .{ .finished = ago(5) }, .{ .label = "Archived middle", .creator = "a1b2c3".*, .archive_state = .archived, .archive_seq = 5 });
     const leaf = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = "b4n8wd".* });
     var state = try opened(&.{ root, middle, leaf });
-    defer state.deinit();
+    defer testRelease(&state);
     var text = try screenText(&state, 140, 24, .{});
     try std.testing.expect(std.mem.indexOf(u8, text, "Leaf").? < std.mem.indexOf(u8, text, "Root").?);
     try std.testing.expect(std.mem.indexOf(u8, text, "Archived middle") == null);
@@ -5812,7 +5824,7 @@ fn creatorEmptyCase() !void {
         session("b4n8wd", .{ .idle = ago(1) }, .{ .first = null, .label = "Agent", .creator = "a1b2c3".* }),
         session("c3d4e5", .{ .idle = ago(5) }, .{ .first = null, .label = "Other empty" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqual(@as(usize, 2), Lines.count(&state));
@@ -5831,7 +5843,7 @@ fn creatorEdgesCase() !void {
         session("c3d4e5", .{ .working = ago(1) }, .{ .label = "A child", .creator = "a1b2c3".* }),
         session("d4e5f6", .{ .finished = ago(10) }, .{ .label = "B child", .creator = "b4n8wd".* }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try expectOrder(&state, &.{ "A", "A child", "B", "B child" });
 }
 
@@ -5840,7 +5852,7 @@ fn creatorFoldCase() !void {
         session("a1b2c3", .{ .working = ago(10) }, .{ .label = "A", .descendant_count = 1, .descendant_needs_you_count = 1 }),
         session("b4n8wd", .{ .approval = ago(1) }, .{ .label = "Child", .creator = "a1b2c3".* }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     selectCursor(&state, .{ .row = "a1b2c3".* });
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     try expectOrder(&state, &.{"A"});
@@ -5879,7 +5891,7 @@ fn creatorClickCase() !void {
             session(&parent, .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 }),
             session(&child, .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent }),
         });
-        defer state.deinit();
+        defer testRelease(&state);
         if (gesture == .childless) {
             try expectEffects(&.{ .{ .open = child }, .list_models }, try step(&state, .{ .clicked = .{ .target = .{ .open = child }, .at_ms = 100 } }));
             continue;
@@ -5952,7 +5964,7 @@ fn creatorHiddenOpenCase() !void {
         session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = "a1b2c3".* }),
         session("c3d4e5", .{ .finished = ago(30) }, .{ .label = "B" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try expectOrder(&state, &.{ "A", "Child", "B" });
     state.cursor.selected = .{ .session = "a1b2c3".* };
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
@@ -5977,7 +5989,7 @@ fn creatorPointerHoldCase() !void {
     const a = session("a1b2c3", .{ .working = ago(20) }, .{ .label = "A" });
     var b = session("b4n8wd", .{ .working = ago(30) }, .{ .label = "B" });
     var state = try opened(&.{ a, b });
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = true } });
     b.state = .{ .approval = ago(1) };
     b.state_change_at = test_now_s - 1;
@@ -5999,7 +6011,7 @@ fn creatorKeyHoldCase() !void {
     const a = session("a1b2c3", .{ .working = ago(20) }, .{ .label = "A" });
     var b = session("b4n8wd", .{ .working = ago(30) }, .{ .label = "B" });
     var state = try opened(&.{ a, b });
-    defer state.deinit();
+    defer testRelease(&state);
     const start = state.now_ms;
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .next }, .at_ms = start } });
     b.state_change_at = test_now_s - 1;
@@ -6017,7 +6029,7 @@ fn creatorKeyOriginCase() !void {
     for ([_]Action{ .previous_session, .next_session, .next_question }) |action| {
         for ([_]bool{ false, true }) |origin| {
             var state = try opened(&.{});
-            defer state.deinit();
+            defer testRelease(&state);
             _ = try step(&state, .{ .input = .{ .key = .{ .action = action }, .list_origin = origin, .at_ms = state.now_ms } });
             try std.testing.expectEqual(origin, holding(&state));
         }
@@ -6028,7 +6040,7 @@ fn creatorClockCase() !void {
     const a = session("a1b2c3", .{ .working = ago(20) }, .{ .label = "A", .state_change_at = test_now_s - 20 });
     var b = session("b4n8wd", .{ .working = ago(30) }, .{ .label = "B", .state_change_at = test_now_s - 30 });
     var state = try opened(&.{ a, b });
-    defer state.deinit();
+    defer testRelease(&state);
     b.state = .{ .bash = .{ .since = test_now_s - 1, .call = 1, .description = null, .running = 1, .approvals = 0 } };
     _ = try refresh(&state, .changed, testToken(2), &.{b});
     try expectOrder(&state, &.{ "A", "B" });
@@ -6039,7 +6051,7 @@ test "SUI-169 a decision waiting on a Session that is not in an approval state c
     waiting.actions.decide = 7;
     const quiet = session("b4n8wd", .{ .finished = ago(5) }, .{ .label = "Done" });
     var state = try opened(&.{ waiting, quiet });
-    defer state.deinit();
+    defer testRelease(&state);
     const row = state.find("a1b2c3".*).?;
     try std.testing.expect(row.list_needs_you);
     try std.testing.expect(!state.find("b4n8wd".*).?.list_needs_you);
@@ -6055,7 +6067,7 @@ fn creatorAttentionCase() !void {
         session("b4n8wd", .{ .approval = ago(1) }, .{ .label = "Question", .creator = "a1b2c3".* }),
         session("c3d4e5", .{ .failed = .{ .since = test_now_s - 2, .code = .{}, .resets_at = null } }, .{ .label = "Failure", .creator = "a1b2c3".* }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     state.cursor.selected = .{ .session = "a1b2c3".* };
     _ = try press(&state, .collapse_tree);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -6080,7 +6092,7 @@ fn creatorPinsCase() !void {
         session("c3d4e5", .{ .working = ago(1) }, .{ .label = "Pin descendant", .creator = "b4n8wd".* }),
         session("d4e5f6", .{ .working = ago(2) }, .{ .label = "Orphan", .creator = "h8q2mz".* }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expectEqual(@as(usize, 2), state.pin_end);
     try expectOrder(&state, &.{ "Pinned child", "Pin descendant", "Orphan", "Parent" });
 }
@@ -6092,7 +6104,7 @@ fn creatorEdgeCase() !void {
         session("c3d4e5", .{ .approval = ago(2) }, .{ .label = "Another question", .creator = "a1b2c3".* }),
         session("d4e5f6", .{ .working = ago(20) }, .{ .label = "Other" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     state.cursor.selected = .{ .session = "a1b2c3".* };
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     try std.testing.expectEqual(@as(usize, 0), edgeAttention(&state, .below, 0, 1));
@@ -6104,7 +6116,7 @@ fn creatorRootOrderCase() !void {
         session("a1b2c3", .{ .approval = ago(60) }, .{ .label = "Older question" }),
         session("b4n8wd", .{ .finished = ago(5) }, .{ .label = "Newer finished" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try expectOrder(&state, &.{ "Newer finished", "Older question" });
 }
 
@@ -6119,7 +6131,7 @@ fn creatorSenderOrderCase() !void {
         session("b4sh02", running_bash, .{ .label = "Theirs, running Bash" }),
         session("f1n1sh", .{ .finished = ago(60) }, .{ .label = "Theirs, finished" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try expectOrder(&state, &.{ "Theirs, asking", "Mine, asking", "Theirs, running Bash", "Mine, thinking", "Theirs, asking beside Bash", "Theirs, finished" });
     try std.testing.expectEqualStrings("a5k1ng", &state.cursor.selected.session);
 }
@@ -6139,7 +6151,7 @@ fn creatorQueuedOrderCase() !void {
         session("y0w050", .{ .working = ago(50) }, .{ .label = "Mine, working 50s", .yours = true }),
         session("y0f005", .{ .finished = ago(5) }, .{ .label = "Mine, finished 5s", .yours = true }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try expectOrder(&state, &.{ "Mine, finished 5s", "Queued 10s", "Queued 25s", "Retry due", "Retrying in 18s", "Queued 40s", "Working 40s", "Stopping 50s", "Mine, working 50s", "Mine, queued 70s" });
 }
 
@@ -6161,7 +6173,7 @@ test "the summary counts row marks: needs you, working, queued and failed" {
         session("f1n1sh", .{ .finished = ago(60) }, .{ .label = "Finished" }),
         session("1d1e00", .{ .idle = ago(600) }, .{ .label = "Idle" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expectEqual(Counts{ .needs_you = 2, .working = 3, .queued = 3, .failed = 1 }, state.summary.counts);
 }
 
@@ -6220,7 +6232,7 @@ test "App header preserves provider recovery without a counts or Host-stopped ba
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var state = try opened(&.{failedRow("aaaaaa", 60, "provider_http_401", null)});
-    defer state.deinit();
+    defer testRelease(&state);
     try testWalkTo(&state, true);
     const segments = try headerSegments(arena.allocator(), &state, 100, .{});
     try std.testing.expectEqual(Background.band, (try styleOf(segments, "Sign-in expired. Run ")).background);
@@ -6242,16 +6254,16 @@ test "the band names the provider of the newest sign-in or key failure" {
         .{ &.{session("cccccc", .{ .failed = .{ .since = test_now_s - 60, .code = bounded(session_work.max_code_bytes, failure_class.api_key_rejected), .resets_at = null } }, .{ .provider = pn(.openai) })}, "OpenAI API key rejected. Run rui auth login openai, then rui host pause." },
     }) |case| {
         var state = try opened(case[0]);
-        defer state.deinit();
+        defer testRelease(&state);
         const text = try segmentText(arena.allocator(), try headerSegments(arena.allocator(), &state, 200, .{}));
         try std.testing.expect(std.mem.indexOf(u8, text, case[1]) != null);
     }
     var state = try opened(&rows);
-    defer state.deinit();
+    defer testRelease(&state);
     const narrow = try segmentText(arena.allocator(), try headerSegments(arena.allocator(), &state, 40, .{}));
     try std.testing.expectEqualStrings("ChatGPT sign-in expired.", std.mem.trim(u8, narrow, " "));
     var device = try opened(rows[0..1]);
-    defer device.deinit();
+    defer testRelease(&device);
     const sixty = try segmentText(arena.allocator(), try headerSegments(arena.allocator(), &device, 60, .{}));
     try std.testing.expectEqualStrings("Sign-in expired. Run rui auth login chatgpt --device-code.", std.mem.trim(u8, sixty, " "));
     const forty = try segmentText(arena.allocator(), try headerSegments(arena.allocator(), &device, 40, .{}));
@@ -6285,7 +6297,7 @@ test "OVM-5 a working row spins while live, and every other active row holds its
     const caps_domain = [_]Caps{ .{}, .{ .depth = .none }, .{ .unicode = false } };
     for (kind_cases) |case| for ([_]bool{ false, true }) |is_yours| for ([_]bool{ false, true }) |stale| for (caps_domain) |caps| {
         var state = try opened(&.{session("aaaaaa", case.state, .{ .label = "Write the notes", .yours = is_yours })});
-        defer state.deinit();
+        defer testRelease(&state);
         try testWalkTo(&state, stale);
         const kind = classOf(&state, &state.rows.items[0]).kind;
         const held_word: ?[]const u8 = switch (kind) {
@@ -6348,7 +6360,7 @@ test "OVM-4 stop gestures follow the work state" {
         var listed = session("k7m2qx", case.state, .{ .label = "Write the notes" });
         listed.actions.stop = served_stop;
         var state = try opened(&.{listed});
-        defer state.deinit();
+        defer testRelease(&state);
         if (!served_stop) {
             try expectEffects(&.{}, try press(&state, .stop));
             var buffer: [64]u8 = undefined;
@@ -6377,7 +6389,7 @@ fn expectSaid(notice: ?[]const u8, stoppable_: bool, said: Said) !void {
 
 test "conversation footer domain carries chat notices but never upgrade status" {
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     const version: upgrade_status.Version = .{ .schema = 60, .patch = 0 };
     const endings = [_]upgrade_status.Ended{
         .{ .up_to_date = version },    .{ .superseded = version }, .cancelled,
@@ -6408,7 +6420,7 @@ test "conversation footer domain carries chat notices but never upgrade status" 
 
 fn stopCase1() !void {
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     const ref = "k7m2qx".*;
     const ctrl_x: Conversed = .{ .reference = ref, .work = .working, .input = .{ .stop = true } };
     try expectSaid(null, true, conversation(&state, ref, true));
@@ -6442,7 +6454,7 @@ test "listing and activity settle one row by source revision in every state and 
             inline else => |*value| value.since = test_now_s - 5,
         }
         var state = try opened(&.{session(&ref, .{ .idle = ago(20) }, .{ .label = "Same Session" })});
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
         _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
         const listed_state = if (activity_newer) older else latest;
@@ -6486,7 +6498,7 @@ test "older and newer activity reads settle by revision in either order before d
             inline else => |*value| value.since = test_now_s - 5,
         }
         var state = try opened(&.{session(&ref, .{ .idle = ago(20) }, .{})});
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
         _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
         for (0..2) |at| {
@@ -6511,7 +6523,7 @@ fn stopCase3() !void {
     for ([_]Delta{ .full, .changed }) |delta| {
         const old = session(&ref, .{ .stopping = ago(10) }, .{ .label = "Same Session", .turn = 7 });
         var state = try opened(&.{old});
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
         _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
         const stopped: session_work.Work = fixtureWork(.{ .state = .{ .stopped = .{ .since = test_now_s, .cause = .stop } }, .turn = 7 });
@@ -6538,7 +6550,7 @@ test "snapshot and listing rows render identical stopped failed and done endings
     for (cases) |case| {
         const initial = session(&ref, .{ .working = ago(10) }, .{ .label = "Same Session", .turn = 7 });
         var state = try opened(&.{initial});
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
         _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
         _ = try step(&state, .{ .observed = .{ .read_version = testToken(2), .reference = ref, .work = fixtureWork(.{ .state = case.state, .turn = 8 }), .opening = false } });
@@ -6546,7 +6558,7 @@ test "snapshot and listing rows render identical stopped failed and done endings
         const snapshot = try screenText(&state, 80, 24, .{});
         defer std.testing.allocator.free(snapshot);
         var from_list = try opened(&.{initial});
-        defer from_list.deinit();
+        defer testRelease(&from_list);
         _ = try step(&from_list, .{ .conversation = ref });
         _ = try step(&from_list, .{ .tick = state.now_ms });
         const listed = session(&ref, case.state, .{ .label = "Same Session", .turn = 8 });
@@ -6562,7 +6574,7 @@ fn projectionCase6() !void {
     for ([_]Delta{ .full, .changed }) |delta| {
         const retry = retryRow(&ref, "provider_temporary_http_429", 5);
         var state = try opened(&.{retry});
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
         _ = try step(&state, .{ .tick = (test_now_s + 5) * 1000 });
         try std.testing.expectEqual(Kind.pending, classOf(&state, state.find(ref).?).kind);
@@ -6577,7 +6589,7 @@ fn projectionCase6() !void {
 test "activity before metadata and an omitted open row use the same bounded row owner" {
     const ref = "aaaaaa".*;
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = ref });
     const settled: Observed = .{ .read_version = testToken(3), .reference = ref, .work = fixtureWork(.{ .state = .{ .stopped = .{ .since = test_now_s, .cause = .stop } } }), .opening = false };
     _ = try step(&state, .{ .observed = settled });
@@ -6606,7 +6618,7 @@ test "full and changed metadata supply every provider without replacing newer ac
             try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .provider = pn(other) })})
         else
             try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
         const latest: Observed = .{
             .reference = ref,
@@ -6638,7 +6650,7 @@ test "full and changed metadata supply every provider without replacing newer ac
 test "only a Host handshake rebases read revisions and rejects old traversals and replies" {
     const ref = "aaaaaa".*;
     var state = try opened(&.{session(&ref, .{ .stopping = ago(10) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = ref });
     const stopped: session_work.Work = fixtureWork(.{ .state = .{ .stopped = .{ .since = test_now_s, .cause = .stop } } });
     _ = try step(&state, .{ .observed = .{ .read_version = testToken(100), .reference = ref, .work = stopped, .opening = false } });
@@ -6672,7 +6684,7 @@ test "SUI-135 Configure ledger retains each unknown through later edits and Sess
     const store = try @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes).from("/store-a");
     for ([_]bool{ false, true }) |second_unknown| {
         var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
-        defer state.deinit();
+        defer testRelease(&state);
         const first = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort medium" } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, first.intent_admission);
         _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = a, .store = store } } } } } } });
@@ -6705,7 +6717,7 @@ test "SUI-135 Configure ledger retains each unknown through later edits and Sess
 test "SUI-135 Configure ledger capacity is released only by the matching observed receipt" {
     const ref = "k7m2qx".*;
     var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     var first: [36]u8 = undefined;
     const store = try @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes).from("/store-a");
     for (0..max_requests) |at| {
@@ -6734,7 +6746,7 @@ test "SUI-135 identical Configure keys in different Stores retire independently"
     const a: Original = .{ .key = key, .store = try .from("/store-a") };
     const b: Original = .{ .key = key, .store = try .from("/store-b") };
     var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     const provider = connection.Name.parse("codex").?;
     for ([_]Original{ a, b }, [_]configure_outcome.EffortEdit{ .{ .set = .medium }, .clear }, 7..) |original, effort, revision| {
         const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: medium", .remember = .{ .connection = provider, .revision = revision } } } } } });
@@ -6763,7 +6775,7 @@ test "SUI-135 identical Configure keys in different Stores retire independently"
 test "SUI-135 maximum Configure departure guidance fits its shared bound" {
     const ref = "k7m2qx".*;
     var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     const store: [@import("store_path.zig").max_bytes]u8 = @splat(0x1b);
     const intent: [max_configure_intent_bytes]u8 = @splat('i');
     const key: [max_handle_bytes]u8 = @splat('a');
@@ -6789,7 +6801,7 @@ test "SUI-135 maximum Configure departure guidance fits its shared bound" {
 test "SUI-135 an unknown Send's key outranks a newer unconfirmed Configure on the status line" {
     const ref = "k7m2qx".*;
     var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     state.requests[0] = .{ .kind = .send, .session = ref, .status = .unknown };
     state.requests[1] = .{ .kind = .configure, .session = ref, .status = .unknown };
     state.request_count = 2;
@@ -6805,7 +6817,7 @@ test "an original Esc left unconfirmed is named at once and recovered on departu
     var rows: [refs.len]Listed = undefined;
     for (&rows, &refs, 0..) |*row, *ref, n| row.* = session(ref, .{ .working = ago(10 * (n + 1)) }, .{});
     var state = try opened(&rows);
-    defer state.deinit();
+    defer testRelease(&state);
     const saved_key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
     const reserved_key: [36]u8 = "fedcba98-7654-4321-8fed-cba987654321".*;
     try std.testing.expectEqual(null, unconfirmedLine(&state, &line));
@@ -6833,7 +6845,7 @@ fn stopCase2() !void {
     var rows: [refs.len]Listed = undefined;
     for (&rows, &refs, 0..) |*row, *ref, n| row.* = session(ref, .{ .working = ago(10 * (n + 1)) }, .{});
     var state = try opened(&rows);
-    defer state.deinit();
+    defer testRelease(&state);
     var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer expected.deinit();
     var stopped: [max_requests]Reference = undefined;
@@ -6887,7 +6899,7 @@ fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
 
 test "session resume opens its Session through the overview, which then keeps it selected" {
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     try expectEffects(&.{ .{ .open = "c3d4e5".* }, .list_models }, try step(&state, .{ .open = "c3d4e5".* }));
     _ = try respond(&state, .full, testToken(1), &mixed);
     try expectSelected(&state, "c3d4e5");
@@ -6901,7 +6913,7 @@ test "a first line read one byte past the kept bound shows it was cut" {
 
 test "a first line arriving titles its unlabelled row" {
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .tick = test_now_s * 1000 });
     var reads: Reads = .{};
     for ([_]struct { *const [6]u8, u64 }{ .{ "f6g7h8", 9 }, .{ "h8q2mz", 4 }, .{ "p3q4r5", 4 } }) |read| {
@@ -6937,7 +6949,7 @@ test "a first line arriving titles its unlabelled row" {
 
 test "a first line with no answer is asked for again by the next listing" {
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .tick = test_now_s * 1000 });
     const rows = [_]Listed{session("h8q2mz", .{ .finished = ago(60) }, .{})};
     var reads: Reads = .{};
@@ -6955,7 +6967,7 @@ test "Host facts change only the counts line, and a row from before a restart st
         session("h8q2mz", .{ .working = ago(5) }, .{ .label = "Admitted after it" }),
         session("d4e5f6", .{ .pending = ago(5) }, .{ .label = "Waiting for a slot" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     const before = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(before);
     try expectScreenLine(&state, 0, tab_row_80);
@@ -6972,7 +6984,7 @@ test "a row from another Workspace keeps its title at every width" {
         session("a1b2c3", .{ .working = ago(5) }, .{ .label = "Profile the queue" }),
         session("d4e5f6", .{ .working = ago(5) }, .{ .label = "Trace the shutdown" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     for (40..120) |width| {
         const text = try screenText(&state, @intCast(width), 24, .{});
         defer std.testing.allocator.free(text);
@@ -6984,7 +6996,7 @@ test "a row from another Workspace keeps its title at every width" {
 
 test "the selection stays on its Session when it moves from active to finished" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try press(&state, .next);
     try expectSelected(&state, "e5f6g7");
     _ = try refresh(&state, .changed, testToken(2), &.{session("e5f6g7", .{ .finished = ago(0) }, .{ .label = "List unused build steps" })});
@@ -7025,7 +7037,7 @@ test "SUI-139 Archived window withdraws its prior program status" {
     const ref = "b4n8wd".*;
     for ([_]bool{ false, true }) |delivered| for ([_]bool{ false, true }) |current_host| {
         var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .label = "Busy", .turn = 1 })});
-        defer state.deinit();
+        defer testRelease(&state);
         if (delivered) {
             var before: [8]StatusRecord = undefined;
             const sent = sentRecords(&state, &before);
@@ -7064,7 +7076,7 @@ test "listings give each Session one program status record that follows its chan
         session("p3c6tz", .{ .idle = ago(0) }, .{ .label = "Resting" }),
     };
     var state = try opened(&listed);
-    defer state.deinit();
+    defer testRelease(&state);
     var records: [8]StatusRecord = undefined;
     try expectRecords(&.{
         .{ .reference = "a1b2c3".*, .name = "Waits", .status = .blocked },
@@ -7106,11 +7118,11 @@ test "statuses are owed while any is unsettled, and after a shown status until i
 
     // Settled and never shown: nothing is owed.
     var quiet = try opened(&.{idle});
-    defer quiet.deinit();
+    defer testRelease(&quiet);
     try std.testing.expect(quiet.statusesSettled() and !quiet.statusesOwed() and !quiet.statusesShown());
 
     var state = try opened(&.{working});
-    defer state.deinit();
+    defer testRelease(&state);
     // Unsettled: owed before anything is shown.
     try std.testing.expect(!state.statusesSettled() and state.statusesOwed() and !state.statusesShown());
     // A delivered status settles the list and stays owed, since a clear may follow.
@@ -7127,7 +7139,7 @@ test "statuses are owed while any is unsettled, and after a shown status until i
 test "a later wait is a blocked record again, though no listing read the Session at work between" {
     const waiting = session("a1b2c3", .{ .approval = ago(0) }, .{ .label = "Waits", .turn = 1, .first_action = 3 });
     var state = try opened(&.{waiting});
-    defer state.deinit();
+    defer testRelease(&state);
     var records: [8]StatusRecord = undefined;
     const blocked: StatusRecord = .{ .reference = "a1b2c3".*, .name = "Waits", .status = .blocked };
     try expectRecords(&.{blocked}, sentRecords(&state, &records));
@@ -7178,7 +7190,7 @@ test "Overview cursor decides every selection change and carries the browse targ
             for (refs[0..count], 0..) |*ref, index| active[index] = session(ref, .{ .idle = ago(index + 1) }, .{ .label = "chat" });
             active[count] = session(&refs[3], .{ .idle = ago(9) }, .{ .label = "extra" });
             var state = try opened(if (archived) &.{} else active[0 .. count + @intFromBool(start == count + 3)]);
-            defer state.deinit();
+            defer testRelease(&state);
             if (archived) {
                 try serveWindow(&state, archived_host[0..count], try step(&state, .{ .clicked = .{ .target = .archived } }));
             }
@@ -7256,7 +7268,7 @@ test "Overview cursor decides every selection change and carries the browse targ
         .{ .rows = &empties, .to = null, .from = null, .expect = .settings },
     }) |leave| {
         var state = try opened(leave.rows);
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = "empty1".* });
         // A key would hold the list's order still, so the row is chosen the way a resume chooses it.
         if (leave.from) |reference| _ = try step(&state, .{ .open = reference }) else _ = try press(&state, .last);
@@ -7267,7 +7279,7 @@ test "Overview cursor decides every selection change and carries the browse targ
 
 test "one click on a row opens it, under Enter's rules" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     try expectEffects(&.{ .{ .open = "b2c3d4".* }, .list_models }, try step(&state, .{ .clicked = .{ .target = .{ .open = "b2c3d4".* } } }));
     try expectSelected(&state, "b2c3d4");
     state.upgrade.run = .checking;
@@ -7277,7 +7289,7 @@ test "one click on a row opens it, under Enter's rules" {
 
 test "a click that names a Session gone from the list since it was drawn changes nothing" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     const selected = state.cursor.selected.session;
     try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .{ .open = "n0n0n0".* } } }));
     try expectSelected(&state, &selected);
@@ -7390,7 +7402,7 @@ fn activeRosterPaging() !void {
     const b = session("bbbbbb", .{ .working = ago(20) }, .{ .label = "B" });
     const c = session("cccccc", .{ .working = ago(30) }, .{ .label = "C" });
     var state = try opened(&.{ a, b, c });
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expectEqual(testToken(1), state.walk.token.?);
 
     _ = try refresh(&state, .changed, testToken(2), &.{ session("bbbbbb", .{ .finished = ago(0) }, .{ .label = "B" }), session("dddddd", .{ .pending = ago(0) }, .{ .label = "D" }) });
@@ -7427,7 +7439,7 @@ fn activeRosterDuplicates() !void {
     const b = session("bbbbbb", .{ .working = ago(20) }, .{ .label = "B" });
     const c = session("cccccc", .{ .working = ago(30) }, .{ .label = "C" });
     var state = try opened(&.{ b, c, a, session("bbbbbb", .{ .finished = ago(0) }, .{ .label = "B", .read_version = testToken(2) }) });
-    defer state.deinit();
+    defer testRelease(&state);
     try expectEachOnce(&state, &.{ "aaaaaa", "bbbbbb", "cccccc" });
     try std.testing.expect(state.find("bbbbbb".*).?.state == .finished);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -7462,14 +7474,14 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     {
         // A link that cannot read yet leaves the chat to poll on its own.
         var idle: State = undefined;
-        try idle.init(std.testing.allocator, .{ .home = "/home/d" });
-        defer idle.deinit();
+        try testInit(&idle, .{ .home = "/home/d" });
+        defer testRelease(&idle);
         _ = try step(&idle, .{ .conversation = ref });
         _ = try step(&idle, .{ .tick = test_now_s * 1000 });
         try std.testing.expectEqual(ChatReads.own, idle.chatReads());
     }
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     const start = state.now_ms;
     // No chat is open: none is owed a read.
     _ = try step(&state, .{ .tick = start });
@@ -7530,7 +7542,7 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
 
 test "the overview says when it next needs a tick" {
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     const start = test_now_s * 1000;
     // The Host's facts are read every second, whatever else is due.
     try std.testing.expectEqual(start + list_interval_ms, state.facts_due_ms);
@@ -7556,7 +7568,7 @@ test "the overview says when it next needs a tick" {
 
 fn activeRosterRetry() !void {
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     const start = test_now_s * 1000;
     // A poll that falls due during a walk owes one more, which starts as soon as the walk answers.
     try expectEffects(&.{}, try tickPast(&state, start + 2 * list_interval_ms));
@@ -7579,7 +7591,7 @@ fn activeRosterRetry() !void {
 
 fn projectionCase7() !void {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expect(state.find("c3d4e5".*).?.state == .retrying);
     _ = try step(&state, .{ .tick = (test_now_s + 12) * 1000 });
     const row = state.find("c3d4e5".*).?;
@@ -7602,7 +7614,7 @@ fn retryRow(ref: *const [6]u8, cause: []const u8, due_in_s: u64) Listed {
 
 fn bandOf(rows: []const Listed, login_at: ?u64) !?Band {
     var state = try opened(rows);
-    defer state.deinit();
+    defer testRelease(&state);
     state.login_at = login_at;
     return band(&state);
 }
@@ -7611,7 +7623,7 @@ test "provider bands derive from the same conversation work as rows" {
     const ref = "aaaaaa".*;
     for ([_]Listed{ retryRow(&ref, "provider_temporary_http_429", 10), failedRow(&ref, 10, "provider_quota", test_now_s + 60) }) |listed| {
         var state = try opened(&.{listed});
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
         _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
         try std.testing.expect(band(&state) != null);
@@ -7640,7 +7652,7 @@ fn projectionCase3() !void {
         if (occupied == 2 and started) continue;
         const retry = retryRow(&ref, "provider_temporary_http_429", 5);
         var state = try opened(&.{ retry, session("bbbbbb", .{ .finished = ago(10) }, .{}) });
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .host = .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = occupied } });
         _ = try step(&state, .{ .conversation = ref });
         _ = try step(&state, .{ .tick = (test_now_s + 5) * 1000 });
@@ -7683,7 +7695,7 @@ test "the band derives provider trouble from rows, in priority order" {
     try std.testing.expectEqual(Band{ .trouble = .rate_limit, .sessions = 2 }, (try bandOf(&.{ retryRow("aaaaaa", "provider_temporary_http_429", 10), retryRow("bbbbbb", "provider_temporary_http_429", 20), retryRow("cccccc", "provider_temporary_error", 20) }, null)).?);
     try std.testing.expectEqual(@as(?Band, null), try bandOf(&.{retryRow("aaaaaa", "provider_temporary_error", 10)}, null));
     var state = try opened(&.{retryRow("aaaaaa", "provider_temporary_http_429", 10)});
-    defer state.deinit();
+    defer testRelease(&state);
     state.now_ms = (test_now_s + 10) * 1000;
     try std.testing.expectEqual(@as(?Band, null), band(&state));
     try std.testing.expectEqual(failure_class.Trouble.sign_in, (try bandOf(&.{ failedRow("aaaaaa", 60, "provider_quota", null), failedRow("bbbbbb", 90, "provider_http_401", null), retryRow("cccccc", "provider_temporary_http_429", 10) }, null)).?.trouble);
@@ -7692,7 +7704,7 @@ test "the band derives provider trouble from rows, in priority order" {
 
 test "a quota reset far in the future still draws its band" {
     var state = try opened(&.{failedRow("q1q1q1", 60, "provider_quota", 100_000_000_000_000_000)});
-    defer state.deinit();
+    defer testRelease(&state);
     try expectScreenLine(&state, 0, " Quota used up. Resets in 999d.");
 }
 
@@ -7715,7 +7727,7 @@ test "a quota band adds where its provider raises the limit only when the line h
         .{ .provider = pn(.openai), .resets_at = test_now_s + 1200, .width = 200, .shown = "Quota used up. Resets in 20m." },
     }) |case| {
         var state = try opened(&.{session("q1q1q1", .{ .failed = .{ .since = test_now_s - 60, .code = bounded(session_work.max_code_bytes, "provider_quota"), .resets_at = case.resets_at } }, .{ .provider = case.provider })});
-        defer state.deinit();
+        defer testRelease(&state);
         const text = try segmentText(arena.allocator(), try headerSegments(arena.allocator(), &state, case.width, .{}));
         try std.testing.expectEqualStrings(case.shown, std.mem.trim(u8, text, " "));
     }
@@ -7724,7 +7736,7 @@ test "a quota band adds where its provider raises the limit only when the line h
 test "the overview's rows draw each band" {
     for ([_][]const u8{ "provider_http_401", "provider_quota", "provider_temporary_http_429" }) |cause| {
         var state = try opened(&.{failedRow("aaaaaa", 60, cause, test_now_s + 600)});
-        defer state.deinit();
+        defer testRelease(&state);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const segments = try headerSegments(arena.allocator(), &state, 80, .{});
@@ -7739,7 +7751,7 @@ test "the overview's rows draw each band" {
 
 test "the overview's rows draw an empty Store" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     for ([_]u16{ 40, 80, 200 }) |width| {
         const text = try screenText(&state, width, 24, .{});
         defer std.testing.allocator.free(text);
@@ -7751,7 +7763,7 @@ test "the overview's rows draw an empty Store" {
 
 test "the overview's rows draw twenty mixed rows" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     for ([_]u16{ 80, 200 }) |width| {
         var shown = try Frame.of(&state, width, 60, .{}, 0);
         defer shown.deinit();
@@ -7768,7 +7780,7 @@ test "the overview's rows draw twenty mixed rows" {
 
 test "the overview's rows stay ASCII and keep semantic roles without colour" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .first_line = .{ .reference = "h8q2mz".*, .admission = 4, .line = "résumé the naïve café ☕ notes" } });
     for ([_]u16{ 80, 200 }) |width| {
         var shown = try Frame.of(&state, width, 60, .{ .unicode = false, .depth = .none }, 0);
@@ -7785,7 +7797,7 @@ test "the overview's rows stay ASCII and keep semantic roles without colour" {
 
 test "the overview's rows fit any screen size" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     for ([_][2]u16{ .{ 0, 0 }, .{ 8, 2 }, .{ 20, 5 }, .{ 40, 10 }, .{ 119, 30 }, .{ 2048, 24 }, .{ 4096, 6 } }) |size| {
         const text = try screenText(&state, size[0], size[1], .{});
         defer std.testing.allocator.free(text);
@@ -7809,7 +7821,7 @@ test "bidi controls in a title cannot reorder a row" {
         session("k7m2qx", .{ .working = ago(5) }, .{ .label = "Pay " ++ bidi ++ "evil" }),
         session("t7v8w9", .{ .stopped = .{ .since = test_now_s - 30, .cause = .stop } }, .{ .label = "Next", .first = .{ .position = 1, .admission = 2, .sender = "k7m2qx".*, .content = test_first } }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     const text = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "Pay ????evil") != null);
@@ -7818,7 +7830,7 @@ test "bidi controls in a title cannot reorder a row" {
 
 test "untrusted text cannot reach the terminal as control bytes" {
     var state = try opened(&.{session("k7m2qx", .{ .working = ago(5) }, .{ .label = "Bell\x07 and \x1b[31mred" })});
-    defer state.deinit();
+    defer testRelease(&state);
     try expectScreenLine(&state, 1, " ◜ Bell? and ?[31mred");
 }
 
@@ -7826,7 +7838,7 @@ test "overview idle rows never fold" {
     var rows: [8]Listed = undefined;
     for (&rows, 0..) |*row, n| row.* = session(&[6]u8{ 'i', 'i', 'i', 'i', 'i', '0' + @as(u8, @intCast(n)) }, .{ .idle = ago(n * 60) }, .{ .label = "Wait for review" });
     var state = try opened(&rows);
-    defer state.deinit();
+    defer testRelease(&state);
     const text = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(text);
     try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, text, "○ Wait for review"));
@@ -7851,7 +7863,7 @@ test "numbers group the Indian way" {
 
 test "the status bar says the Upgrade at work, else the newest notice, else an Upgrade that holds, else an unconfirmed send" {
     var state = try opened(&.{session("k7m2qx", .{ .working = ago(10) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     var buffer: StatusBuffer = undefined;
     try std.testing.expectEqual(null, statusLine(&state, .{}, &buffer));
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
@@ -7880,7 +7892,7 @@ test "the status bar says the Upgrade at work, else the newest notice, else an U
 
 test "SUI-172 the status rows write the sign from the line's tone: an unconfirmed send carries it in no words, the Upgrade that holds draws none" {
     var state = try opened(&.{session("k7m2qx", .{ .working = ago(10) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
     _ = try step(&state, .{ .unconfirmed = .{ .reference = "k7m2qx".*, .recovery = .{ .saved = .{ .original = .{ .kind = .message, .key = key }, .rejected = false } } } });
     var buffer: StatusBuffer = undefined;
@@ -7899,7 +7911,7 @@ test "SUI-172 the status rows write the sign from the line's tone: an unconfirme
 
 test "the status rows above the Footer say the status bar's line" {
     var state = try opened(&.{session("k7m2qx", .{ .working = ago(10) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
@@ -7941,7 +7953,7 @@ test "the keyboard entering the list lands where Down would only when nothing is
         .{ .rows = &rows, .before = .settings, .after = .settings },
     }) |case| {
         var state = try opened(case.rows);
-        defer state.deinit();
+        defer testRelease(&state);
         state.cursor.selected = case.before;
         const revision = state.presentation_revision;
         try expectEffects(&.{}, try step(&state, .list_entered));
@@ -7958,7 +7970,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     };
     for ([_]bool{ false, true }) |wide| for (0..3) |removed_at| for ([_]Action{ .previous, .next }) |direction| {
         var state = try opened(&rows);
-        defer state.deinit();
+        defer testRelease(&state);
         const removed = rows[removed_at];
         _ = try step(&state, .{ .conversation = removed.reference });
         state.cursor.selected = .{ .session = removed.reference };
@@ -7985,7 +7997,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     };
 
     var removals = try opened(&rows);
-    defer removals.deinit();
+    defer testRelease(&removals);
     removals.cursor.selected = .{ .session = rows[1].reference };
     var removed_b = rows[1];
     removed_b.archive_state = .archived;
@@ -8000,7 +8012,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try expectSelected(&removals, &rows[0].reference);
 
     var only = try opened(rows[0..1]);
-    defer only.deinit();
+    defer testRelease(&only);
     only.cursor.selected = .{ .session = rows[0].reference };
     _ = try refresh(&only, .full, testToken(2), &.{});
     try std.testing.expect(only.cursor.selected == .none);
@@ -8010,7 +8022,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expect(only.cursor.selected == .settings);
 
     var preview = try opened(&rows);
-    defer preview.deinit();
+    defer testRelease(&preview);
     _ = try step(&preview, .{ .conversation = "aaaaaa".* });
     preview.cursor.selected = .{ .session = rows[0].reference };
     _ = try step(&preview, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
@@ -8023,7 +8035,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expectEqualStrings("aaaaaa", &preview.conversing.?);
 
     var views = try opened(&rows);
-    defer views.deinit();
+    defer testRelease(&views);
     archived = rows[1];
     archived.archive_state = .archived;
     archived.archive_seq = 10;
@@ -8072,7 +8084,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try expectEffects(&.{}, try press(&views, .open_session));
 
     var above = try opened(&.{});
-    defer above.deinit();
+    defer testRelease(&above);
     var above_effects: Effects = .{};
     try changeArchiveView(&above, .archived, &above_effects);
     const initial_read = above_effects.slice()[0].read_archived;
@@ -8104,7 +8116,7 @@ test "a pressed chat dropped on the other tab archives or restores it, and no ot
     const drops = [_]?Click{ null, .sessions, .archived, .new_session, .settings, .{ .open = a.reference }, .{ .open = b.reference } };
     for ([_]bool{ false, true }) |archived_row| for (drops) |over| {
         var state = try opened(&.{ a, b });
-        defer state.deinit();
+        defer testRelease(&state);
         if (archived_row) state.rows.items[0].archive_state = .archived;
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .held } }));
@@ -8130,7 +8142,7 @@ test "a chat already being archived takes no drop, as the archive action refuses
     archiving.archive_state = .archiving;
     const b = session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" });
     var state = try opened(&.{ archiving, b });
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expectEqual(ArchiveState.archiving, state.find(archiving.reference).?.archive_state);
     _ = try step(&state, .{ .clicked = .{ .target = .{ .open = archiving.reference } } });
     _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
@@ -8151,7 +8163,7 @@ test "a carry ends without a request on a free move, a key, another click or a r
     const Ending = enum { free, key, click, released_in_row, no_press };
     for (std.enums.values(Ending)) |ending| {
         var state = try opened(&.{ a, b });
-        defer state.deinit();
+        defer testRelease(&state);
         if (ending != .no_press) _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
         if (ending != .released_in_row) _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
         try std.testing.expectEqual(ending != .no_press and ending != .released_in_row, state.carry.carrying);
@@ -8173,7 +8185,7 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
     const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
     for ([_]bool{ false, true }) |archived_row| for ([_]bool{ false, true }) |over_target| for ([_]bool{ false, true }) |unicode_caps| {
         var state = try opened(&.{a});
-        defer state.deinit();
+        defer testRelease(&state);
         if (archived_row) state.rows.items[0].archive_state = .archived;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -8202,7 +8214,7 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
     const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
     for ([_]ArchiveFilter{ .active, .archived, .all }) |filter| for ([_]Selection{ .sessions, .archived, .new_session, .settings, .{ .session = "aaaaaa".* } }) |cursor| {
         var state = try opened(&.{a});
-        defer state.deinit();
+        defer testRelease(&state);
         state.archive = filter;
         state.cursor.selected = cursor;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -8228,7 +8240,7 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
 test "archive row marker follows the whole filter and row-state domain" {
     for ([_]ArchiveFilter{ .active, .archived, .all }) |filter| for ([_]ArchiveState{ .active, .archived }) |archive| for ([_]bool{ false, true }) |selected| for ([_]u16{ 40, 46, 140 }) |width| for ([_]bool{ false, true }) |unicode_marks| {
         var state = try opened(&.{session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "Archive audit" })});
-        defer state.deinit();
+        defer testRelease(&state);
         state.archive = filter;
         state.rows.items[0].archive_state = archive;
         state.cursor.selected = if (selected) .{ .session = "aaaaaa".* } else .new_session;
@@ -8253,7 +8265,7 @@ test "archive row marker follows the whole filter and row-state domain" {
 
 test "archive row marker survives a clipped name without overlapping the age" {
     var state = try opened(&.{session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "A long archived Session name that needs clipping" })});
-    defer state.deinit();
+    defer testRelease(&state);
     state.archive = .all;
     state.rows.items[0].archive_state = .archived;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -8378,7 +8390,7 @@ test "archived window matches a fresh read over the whole domain" {
         var host: [40]Listed = host_buffer;
         var count: usize = 20;
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         state.size = .{ .width = 80, .height = 2 };
         var effects: Effects = .{};
         try changeArchiveView(&state, .archived, &effects);
@@ -8462,7 +8474,7 @@ test "archived window reads the line of a window row that has none, once, and dr
     var buffer: [window_test_page]Listed = undefined;
 
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8474,7 +8486,7 @@ test "archived window reads the line of a window row that has none, once, and dr
     try std.testing.expect(lineRead(state.find("w00009".*).?.line));
 
     var moved = try opened(&.{});
-    defer moved.deinit();
+    defer testRelease(&moved);
     moved.size = .{ .width = 80, .height = 2 };
     var moved_effects: Effects = .{};
     try changeArchiveView(&moved, .archived, &moved_effects);
@@ -8495,7 +8507,7 @@ test "archived window names a row by the same line the first-line read gives: co
         const sent = raw[0..@min(raw.len, session_list.max_first_prefix_bytes)];
 
         var window = try opened(&.{});
-        defer window.deinit();
+        defer testRelease(&window);
         window.size = .{ .width = 80, .height = 2 };
         var window_effects: Effects = .{};
         try changeArchiveView(&window, .archived, &window_effects);
@@ -8503,7 +8515,7 @@ test "archived window names a row by the same line the first-line read gives: co
         _ = try step(&window, .{ .archived = .{ .read = window_effects.slice()[0].read_archived, .page = .{ .since = testToken(0), .rows = &window_row, .first = 9, .last = 9, .more_above = false, .more_below = false } } });
 
         var read = try opened(&.{});
-        defer read.deinit();
+        defer testRelease(&read);
         read.size = .{ .width = 80, .height = 2 };
         var read_effects: Effects = .{};
         try changeArchiveView(&read, .archived, &read_effects);
@@ -8528,7 +8540,7 @@ test "an empty Archived page off the head re-reads the head in a new epoch" {
     var buffer: [window_test_page]Listed = undefined;
 
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8559,7 +8571,7 @@ test "an Archived window row has no mark: its name and age show, and no count re
     host[1] = session("w00009", .{ .failed = .{ .since = test_now_s - 9, .code = bounded(session_work.max_code_bytes, "provider_http_500"), .resets_at = null } }, .{ .archive_state = .archived, .archive_seq = 9, .first = .{ .position = 0, .admission = 9, .sender = null, .content = null, .line = "failed line" } });
 
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 24 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8588,7 +8600,7 @@ test "archived window scrolls back up after trimming and reads the rows above wi
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8652,7 +8664,7 @@ fn expectArchivedHead(effects: Effects) !ArchivedRead {
 test "Archived empty copy settles only from its current window read" {
     for ([_]bool{ false, true }) |roster_listed| {
         var state = if (roster_listed) try opened(&.{}) else try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         var page: ArchivedPage = .{ .since = testToken(1), .rows = &.{}, .first = null, .last = null, .more_above = false, .more_below = false };
         const first = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
         try expectArchivedEmpty(&state, "Loading…", "Loading.");
@@ -8695,7 +8707,7 @@ test "archive filter switch keeps the roster and reads the window once per entry
     const row = session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "private active title" });
     const archived = session("bbbbbb", .{ .stopped = .{ .since = test_now_s - 1, .cause = .stop } }, .{ .label = "saved title", .archive_state = .archived, .archive_seq = 7 });
     var state = try opened(&.{row});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8735,7 +8747,7 @@ test "archived window stays bounded when scrolled far down and back up" {
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     const margin: usize = archived_page_rows;
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
@@ -8787,7 +8799,7 @@ test "a full roster walk re-anchors the Archived window at the head and shows a 
         old[index] = session(&old_refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8825,7 +8837,7 @@ test "archive tab flips keep one Archived read in flight and drop its stale answ
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8871,7 +8883,7 @@ test "a failed Archived read keeps its rows and the list interval retries it" {
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8912,7 +8924,7 @@ test "a failed Archived read keeps its rows and the list interval retries it" {
 test "a restored Archived row draws its live mark again" {
     const archived = session("rrrrrr", .{ .stopped = .{ .since = test_now_s - 5, .cause = .stop } }, .{ .label = "restored", .archive_state = .archived, .archive_seq = 5, .first = .{ .position = 0, .admission = 5, .sender = null, .content = null, .line = "restored line" } });
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 24 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8937,7 +8949,7 @@ test "an archived delta refreshes the window from the Host and is never synthesi
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -8977,7 +8989,7 @@ test "a walk stages no archived chat the overview does not hold, and several arc
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -9005,7 +9017,7 @@ fn activeRosterFullFallback() !void {
     const live = session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "kept" });
     const archived = session("bbbbbb", .{ .stopped = .{ .since = test_now_s - 9, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = 9 });
     var state = try opened(&.{live});
-    defer state.deinit();
+    defer testRelease(&state);
     const asked = try tickPast(&state, state.now_ms + list_interval_ms);
     try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, asked);
 
@@ -9026,7 +9038,7 @@ test "a failed re-anchor stays owed until a head answer lands" {
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -9071,7 +9083,7 @@ test "at a short height a page of margin keeps a scroll of one margin from readi
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 10 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -9094,7 +9106,7 @@ test "wheel scrolling through the Archived window reads each page edge, stays bo
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     const page = archived_page_rows;
     const height: usize = 10;
     state.size = .{ .width = 80, .height = height };
@@ -9141,7 +9153,7 @@ test "Down past the end of the held Archived rows reads the next page and keeps 
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     const page = archived_page_rows;
     state.size = .{ .width = 80, .height = 10 };
     var effects: Effects = .{};
@@ -9161,7 +9173,7 @@ fn archivedWheelFixture(refs: *[1200][6]u8, host: *[1200]Listed) !State {
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    errdefer state.deinit();
+    errdefer testRelease(&state);
     state.size = .{ .width = 80, .height = 10 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -9190,7 +9202,7 @@ test "archived window stays bounded on a terminal taller than the rows it reads 
         host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     // Taller than the view the overview pages by, and scrolled with views that fill it.
     const height = 2 * max_view_rows;
     state.size = .{ .width = 80, .height = height };
@@ -9217,7 +9229,7 @@ test "archived window: a long wheel scroll after a selection holds the shown row
     var refs: [1200][6]u8 = undefined;
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
-    defer state.deinit();
+    defer testRelease(&state);
     for (0..4) |_| try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
     var top_ref = state.rows.items[state.order.items[0]].reference;
     var most: usize = 0;
@@ -9233,7 +9245,7 @@ test "archived window: a selection move after a wheel scroll releases the wheel'
     var refs: [1200][6]u8 = undefined;
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
-    defer state.deinit();
+    defer testRelease(&state);
     for (0..4) |_| try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
     var top_ref = state.rows.items[state.order.items[0]].reference;
     for (0..20) |_| _ = try wheelRows(&state, &host, &top_ref, true);
@@ -9248,7 +9260,7 @@ test "archived window: a trim that drops the selected row, then Down, selects fr
     var refs: [1200][6]u8 = undefined;
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
-    defer state.deinit();
+    defer testRelease(&state);
     for (0..4) |_| try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
     var top_ref = state.rows.items[state.order.items[0]].reference;
     for (0..100) |_| _ = try wheelRows(&state, &host, &top_ref, true);
@@ -9263,7 +9275,7 @@ fn sUI132ArchivedTrimCase() !void {
     var refs: [1200][6]u8 = undefined;
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
-    defer state.deinit();
+    defer testRelease(&state);
     for (0..4) |_| try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
     const selected = state.cursor.selected.session;
     const selected_row = state.find(selected) orelse return error.TestExpectedEqual;
@@ -9317,7 +9329,7 @@ test "archived window: a viewport's lines map to rows past a pinned gap" {
     var refs: [1200][6]u8 = undefined;
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
-    defer state.deinit();
+    defer testRelease(&state);
     state.pin_end = 3;
     _ = try step(&state, .{ .viewport = .{ .first = 2, .end = 6 } });
     try std.testing.expectEqual(Focus{ .first = 2, .end = 5 }, archivedFocus(&state));
@@ -9329,7 +9341,7 @@ test "the Archived view lists Sessions flat in the Host's order, with no nesting
     const child = session("c00003", .{ .stopped = .{ .since = test_now_s - 10, .cause = .stop } }, .{ .label = "child", .archive_state = .archived, .archive_seq = 10 });
     const host = [_]Listed{ parent, pinned, child };
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     state.size = .{ .width = 80, .height = 24 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -9345,7 +9357,7 @@ test "the Archived view lists Sessions flat in the Host's order, with no nesting
 test "archive failure and unconfirmed requests stay visible and surface recoverable errors" {
     const row = session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "kept" });
     var state = try opened(&.{row});
-    defer state.deinit();
+    defer testRelease(&state);
     const archive: Event = .{ .conversed = .{ .reference = row.reference, .work = .idle, .input = .{ .archive = .active } } };
     var effects = try step(&state, archive);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
@@ -9368,7 +9380,7 @@ test "archive tab switches keep the roster traversal and its pages" {
     var rows: [max_page_rows + 1]Listed = undefined;
     for (&rows, 0..) |*row, at| row.* = session(&.{ 'a', 'a', 'a', 'a', 'a', '0' + @as(u8, @intCast(at)) }, .{ .idle = ago(1) }, .{ .label = "kept" });
     var state = try opened(&rows);
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
     try std.testing.expectEqual(max_page_rows, state.walk.pending.items.len);
@@ -9385,7 +9397,7 @@ test "archive tab switches keep the roster traversal and its pages" {
 test "archive tab switches keep an unanswered not_modified roster walk" {
     const row = session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "kept" });
     var state = try opened(&.{row});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
@@ -9402,7 +9414,7 @@ test "conversation archive uses exact unlisted Session at once and shares guards
     const ref = "k7m2qx".*;
     for ([_]Kind{ .idle, .working, .approval }) |work| {
         var state = try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         const archive: Event = .{ .conversed = .{ .reference = ref, .work = work, .input = .{ .archive = .active } } };
         try expectEffects(&.{.{ .archive = .{ .reference = ref } }}, try step(&state, archive));
         try expectEffects(&.{}, try step(&state, archive));
@@ -9413,7 +9425,7 @@ test "conversation archive uses exact unlisted Session at once and shares guards
     }
     for ([_]ArchiveState{ .archived, .archiving }) |archive| {
         var state = try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .archive = archive } } }));
         try std.testing.expect(state.notice == null);
         try std.testing.expectEqual(@as(usize, 0), state.request_count);
@@ -9429,7 +9441,7 @@ test "upgrade holds settle accepted archive restore and stop completions without
         for ([_]bool{ false, true }) |archived| {
             for (outcomes) |outcome| {
                 var state = try testState();
-                defer state.deinit();
+                defer testRelease(&state);
                 try std.testing.expect(state.request(if (archived) .archive else .unarchive, ref));
                 state.left = left;
                 state.upgrade.after = if (blocked) .blocked else .reobserving;
@@ -9449,7 +9461,7 @@ test "upgrade holds settle accepted archive restore and stop completions without
         }
         for ([_]StopOutcome{ .stopped, .{ .failed = "stop_failed" }, .{ .unconfirmed = "saved-handle" } }) |outcome| {
             var state = try testState();
-            defer state.deinit();
+            defer testRelease(&state);
             try std.testing.expect(state.request(.stop, ref));
             state.left = left;
             state.upgrade.after = if (blocked) .blocked else .reobserving;
@@ -9478,8 +9490,8 @@ test "a model list Rui cannot read says so; any other failure is no answer" {
 
 test "an Upgrade's end lists again at once, whatever it leaves Host intents" {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .home = "/h" });
-    defer state.deinit();
+    try testInit(&state, .{ .home = "/h" });
+    defer testRelease(&state);
     for ([_]session_upgrade.Outcome{ .unchanged, .incompatible, .unchanged, .compatible }, [_]session_upgrade.After{ .reobserving, .blocked, .blocked, .reobserving }) |outcome, after| {
         _ = try step(&state, .start_upgrade);
         try std.testing.expect(state.link.link == .held);
@@ -9498,7 +9510,7 @@ test "a saved MCP running line fits overview rows without narrowing its saved bo
         .approvals = 0,
     } };
     var state = try opened(&.{session("k7m2qx", running, .{ .label = "Fetch the page" })});
-    defer state.deinit();
+    defer testRelease(&state);
     for (20..241) |width| {
         const text = try screenText(&state, @intCast(width), 24, .{});
         defer std.testing.allocator.free(text);
@@ -9530,7 +9542,7 @@ fn projectionCase0() !void {
     rows[22] = session("oldque", .{ .pending = ago(120) }, .{ .label = "old queue" });
     rows[23] = session("dueque", .{ .retrying = .{ .since = test_now_s - 120, .due_at_ms = (test_now_s - 2) * 1000, .cause = .{}, .attempt = 1 } }, .{ .label = "due queue" });
     var state = try opened(&rows);
-    defer state.deinit();
+    defer testRelease(&state);
     const expected = [_][]const u8{
         "newend", "newwrk",
         "k00000", "k00001",
@@ -9559,7 +9571,7 @@ fn sUI132RefreshCase() !void {
     const b = session("bbbbbb", .{ .working = ago(2) }, .{ .label = "B" });
     const c = session("cccccc", .{ .working = ago(3) }, .{ .label = "C" });
     var state = try opened(&.{ a, b, c });
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try press(&state, .next);
     _ = try refresh(&state, .full, testToken(2), &.{ a, c });
     try std.testing.expect(state.cursor.selected == .none);
@@ -9574,7 +9586,7 @@ fn sUI132RefreshCase() !void {
     _ = try press(&state, .last);
     try std.testing.expectEqual(Selection.settings, state.cursor.selected);
     var empty = try opened(&.{});
-    defer empty.deinit();
+    defer testRelease(&empty);
     try std.testing.expectEqual(Selection.new_session, empty.cursor.selected);
 }
 
@@ -9583,7 +9595,7 @@ fn projectionCase1() !void {
     listed.actions = .{ .stop = false, .decide = null };
     const genuine = session("real00", .{ .approval = ago(100) }, .{ .first_action = 8, .label = "Genuine" });
     var state = try opened(&.{ listed, genuine });
-    defer state.deinit();
+    defer testRelease(&state);
     const text = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "Superseded").? < std.mem.indexOf(u8, text, "Genuine").?);
@@ -9602,7 +9614,7 @@ fn projectionCase2() !void {
     source.read_version = testToken(1);
     source.work = .{ .state = .{ .approval = ago(1) }, .turn = 1, .operation = 2, .actions = .{ .stop = true, .interrupt = .{ .turn = 1, .operation = 2 }, .decide = null } };
     var state = try opened(&.{Listed.of(&source)});
-    defer state.deinit();
+    defer testRelease(&state);
     const row = @constCast(state.find("k7m2qx".*).?);
     try std.testing.expect(std.meta.eql(source.work.core(), row.work()));
     var observed = source.work.core();
@@ -9631,7 +9643,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
         const caps: Caps = .{ .depth = depth };
         const listed = session("k7m2qx", case[0], .{ .label = "Quiet row", .yours = wrote });
         var state = try opened(&.{listed});
-        defer state.deinit();
+        defer testRelease(&state);
         const stoppable_kind = switch (std.meta.activeTag(case[0])) {
             .pending, .working, .retrying, .bash, .approval => true,
             else => false,
@@ -9655,7 +9667,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
         for (first.segments) |segment| try std.testing.expectEqual(quiet, segment.style.dim);
     };
     var empty = try opened(&.{session("newone", .{ .idle = ago(0) }, .{ .first = null })});
-    defer empty.deinit();
+    defer testRelease(&empty);
     _ = try step(&empty, .{ .conversation = "newone".* });
     try std.testing.expect(!classOf(&empty, empty.find("newone".*).?).quiet);
 }
@@ -9664,7 +9676,7 @@ test "overview long name truncates while mark and state age remain visible" {
     const name = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
     const listed = session("k7m2qx", .{ .finished = ago(19) }, .{ .label = name });
     var state = try opened(&.{listed});
-    defer state.deinit();
+    defer testRelease(&state);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const first = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments;
@@ -9676,7 +9688,7 @@ test "overview long name truncates while mark and state age remain visible" {
 
 test "overview Footer reserves the Upgrade cancellation key before clipping progress" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     const found: upgrade_status.Found = .{ .host = .{ .running = 20 } };
     const cases = [_]struct { run: upgrade_status.Run, right: []const u8 }{
         .{ .run = .checking, .right = "esc cancels" },
@@ -9715,7 +9727,7 @@ fn openModelConsumer(state: *State, opening: TestModelOpening) !Effects {
 test "shared model reads are admitted by core openings and deduplicated across failed loading and complete answers" {
     for (std.enums.values(TestModelOpening)) |opening| {
         var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
-        defer state.deinit();
+        defer testRelease(&state);
         const show: Effect = switch (opening) {
             .settings_click, .settings_enter => .open_settings,
             else => .{ .open = "models".* },
@@ -9752,7 +9764,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
     const ReadState = enum { unread, invalid, unanswered, loading, complete };
     for (std.enums.values(Hold)) |hold| for (std.enums.values(ReadState)) |answer| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         switch (answer) {
             .unread => {},
             .invalid => _ = try step(&state, .{ .models = .invalid }),
@@ -9789,7 +9801,7 @@ test "list input has no text domain and ignored printable or slash input preserv
         .ignored => true,
     });
     var state = try opened(&.{session("aaaaaa", .{ .idle = ago(1) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     state.say(.quiet, "retained notice", .{});
     const selected = state.cursor.selected;
     try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .ignored } }));
@@ -9812,7 +9824,7 @@ fn hasEffect(effects: Effects, tag: std.meta.Tag(Effect)) bool {
 test "New chat Enter and click open a composer with a copied default and no request" {
     for ([_]bool{ false, true }) |click| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         state.default = Default.of("openai", "gpt-6-sol");
         const input: Event = if (click) .{ .clicked = .{ .target = .new_session } } else .{ .input = .{ .key = .enter } };
         const effects = try step(&state, input);
@@ -9830,7 +9842,7 @@ test "startup offers its pending Model choice only before a default or named lau
     const provider = connection.Name.parse("loopback").?;
     for (std.enums.values(LaunchIntent)) |intent| for ([_]bool{ false, true }) |conversing| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         if (conversing) _ = try step(&state, .{ .conversation = "b0pen1".* });
         state.default = .{ .provider = provider, .model = .{} };
         const expected: []const Effect = if (!conversing and (intent == .defaults or intent == .named))
@@ -9848,7 +9860,7 @@ test "startup offers its pending Model choice only before a default or named lau
 test "startup model applies only to its pending connection and opens the composer" {
     for ([_]LaunchIntent{ .defaults, .named }) |intent| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         const provider = connection.Name.parse("loopback").?;
         state.default = .{ .provider = provider, .model = .{} };
         try expectEffects(&.{.{ .choose_startup_model = provider }}, try step(&state, .{ .launch_start = intent }));
@@ -9864,7 +9876,7 @@ test "startup model applies only to its pending connection and opens the compose
 
 test "first Message receipt updates Overview interest without another open effect" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     try expectEffects(&.{.{ .compose = null }}, try submit(&state));
     const reference: Reference = "n3w5es".*;
     const effects = try step(&state, .{ .composer_admitted = reference });
@@ -9877,7 +9889,7 @@ test "first Message receipt updates Overview interest without another open effec
 test "New chat obeys Host holds and does not reserve a request ledger slot" {
     for ([_]bool{ false, true }) |full| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         if (full) {
             while (state.request_count < max_requests) {
                 try std.testing.expect(state.request(.stop, "aaaaaa".*));
@@ -9895,7 +9907,7 @@ test "New chat obeys Host holds and does not reserve a request ledger slot" {
 
 test "overview footer slot follows only visible notices and upgrade cancellation" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     for ([_]bool{ false, true }) |notice| for ([_]bool{ false, true }) |upgrading| {
         state.notice = null;
         state.upgrade.run = if (upgrading) .checking else null;
@@ -9917,7 +9929,7 @@ test "SUI-36 overview bottom layout reserves visible rows" {
         for ([_]bool{ false, true }) |notice| {
             for ([_]bool{ false, true }) |host| for ([_]bool{ false, true }) |upgrading| {
                 var state = try opened(&.{});
-                defer state.deinit();
+                defer testRelease(&state);
                 if (notice) state.say(.normal, "Copied 3 lines", .{});
                 if (upgrading) state.upgrade.run = .checking;
                 state.host_line = host;
@@ -9959,7 +9971,7 @@ test "SUI-36 overview bottom layout reserves visible rows" {
 test "a busy Session archives at once, asking nothing, and never hides before settled server state" {
     var row = session("aaaaaa", .{ .working = ago(1) }, .{ .label = "busy" });
     var state = try opened(&.{row});
-    defer state.deinit();
+    defer testRelease(&state);
     const effects = try step(&state, .{ .conversed = .{ .reference = row.reference, .work = .working, .input = .{ .archive = .active } } });
     try expectEffects(&.{.{ .archive = .{ .reference = row.reference } }}, effects);
     const asked = try screenText(&state, 100, 24, .{});
@@ -9988,7 +10000,7 @@ test "a chat's archive input archives its row at once, busy or not, without a co
     for ([_]struct { ref: Reference, work: Kind }{ .{ .ref = a.reference, .work = .working }, .{ .ref = b.reference, .work = .idle } }) |case| {
         const ref = case.ref;
         var state = try opened(&.{ a, b });
-        defer state.deinit();
+        defer testRelease(&state);
         state.cursor.selected = .{ .session = ref };
         try expectEffects(&.{.{ .archive = .{ .reference = ref } }}, try step(&state, .{ .conversed = .{ .reference = ref, .work = case.work, .input = .{ .archive = .active } } }));
         try std.testing.expectEqual(ArchiveState.active, state.find(ref).?.archive_state);
@@ -10006,7 +10018,7 @@ fn stopCase4() !void {
     for ([_]bool{ false, true }) |blocked| {
         for (events) |event| {
             var state = try opened(&.{session(&ref, .{ .working = ago(1) }, .{})});
-            defer state.deinit();
+            defer testRelease(&state);
             state.upgrade.after = if (blocked) .blocked else .reobserving;
             try expectEffects(&.{}, try step(&state, event));
             try std.testing.expectEqual(@as(usize, 0), state.request_count);
@@ -10028,7 +10040,7 @@ test "archive admission reports only a new ledger request across every surface c
         };
         for (cases) |case| {
             var state = try testState();
-            defer state.deinit();
+            defer testRelease(&state);
             state.archive = .all;
             _ = try step(&state, .{ .tick = test_now_s * 1000 });
             if (archive == .archived) {
@@ -10087,7 +10099,7 @@ test "archive admission reports only a new ledger request across every surface c
 
 test "Upgrade runs inline: Esc cancels it before the draft, checking or preparing, and its end sets the Host hold" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     var buffer: [upgrade_status.max_line_bytes]u8 = undefined;
     try expectEffects(&.{}, try step(&state, .start_upgrade));
     try std.testing.expectEqualStrings("Checking for updates…", upgrade_status.line(state.upgrade.run.?, &buffer, .unicode).text);
@@ -10150,7 +10162,7 @@ test "every place an Upgrade run can stand decides the hold, Esc and another Upg
     };
     for (cases) |case| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         state.upgrade.run = case.run;
 
         try std.testing.expectEqual(case.going, state.upgrading());
@@ -10167,7 +10179,7 @@ test "every place an Upgrade run can stand decides the hold, Esc and another Upg
 
 test "another Upgrade while one runs changes nothing: its progress and Esc stay" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     var buffer: [upgrade_status.max_line_bytes]u8 = undefined;
     _ = try step(&state, .start_upgrade);
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none } } } });
@@ -10186,7 +10198,7 @@ test "another Upgrade while one runs changes nothing: its progress and Esc stay"
 
 test "Upgrade is never refused as a Host request: the status bar shows its run at first, while it runs and after a hold" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     try expectEffects(&.{}, try step(&state, .start_upgrade));
     try expectStatus(&state, "Checking for updates…", .normal);
 
@@ -10210,7 +10222,7 @@ test "every line fits the screen as the terminal measures it" {
         session("h8q2mz", .{ .finished = ago(90) }, .{ .label = comptime repeated("👨‍👩‍👧‍👦", 4) }),
         session("m3n8pd", .{ .failed = .{ .since = test_now_s - 120, .code = bounded(session_work.max_code_bytes, "provider_output_invalid"), .resets_at = null } }, .{ .label = comptime repeated("Cafe\u{301} ", 14) }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     for ([_]Caps{ .{ .width = .unicode }, .{ .width = .wcwidth }, .{ .unicode = false } }) |caps| for ([_]u16{ 80, 41, 24 }) |width| {
         var shown: Frame = try .of(&state, width, 24, caps, 0);
         defer shown.deinit();
@@ -10222,7 +10234,7 @@ test "every line fits the screen as the terminal measures it" {
 }
 test "Enter opens the selected Session and Settings rather than creating" {
     var state = try opened(&.{session("aaaaaa", .{ .idle = ago(1) }, .{})});
-    defer state.deinit();
+    defer testRelease(&state);
     try expectEffects(&.{ .{ .open = "aaaaaa".* }, .list_models }, try submit(&state));
     state.cursor.selected = .settings;
     try expectEffects(&.{.open_settings}, try submit(&state));
@@ -10236,7 +10248,7 @@ test "empty overview rows state only the empty archive filter without removed in
     };
     for (cases) |case| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         state.archive = case.filter;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -10252,7 +10264,7 @@ test "empty Session projection retains full and delta metadata until any sender'
     for ([_]?Reference{ null, "sender".* }) |sender| {
         var empty = session("empty1", .{ .idle = ago(10) }, .{ .first = null, .label = "Configured" });
         var state = try opened(&.{empty});
-        defer state.deinit();
+        defer testRelease(&state);
         try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
         try std.testing.expectEqual(@as(usize, 0), state.order.items.len);
         try std.testing.expect(state.cursor.selected == .new_session);
@@ -10282,7 +10294,7 @@ test "empty Session projection shows only the current open empty and reconciles 
         session("empty2", .{ .idle = ago(2) }, .{ .first = null, .label = "Second empty" }),
         session("filled", .{ .idle = ago(3) }, .{ .label = "Admitted" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try expectOrder(&state, &.{"Admitted"});
     _ = try step(&state, .{ .conversation = "empty1".* });
     try expectOrder(&state, &.{ "First empty", "Admitted" });
@@ -10301,7 +10313,7 @@ test "empty Session projection shows only the current open empty and reconciles 
 
 test "empty Session projection keeps archive membership independent of the open exception" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = "empty1".* });
     _ = try refresh(&state, .full, testToken(2), &.{session("empty1", .{ .idle = ago(1) }, .{ .first = null, .label = "Active empty" })});
     try expectOrder(&state, &.{"Active empty"});
@@ -10327,7 +10339,7 @@ test "empty Session projection keeps archive membership independent of the open 
 test "empty Session projection promotes listing metadata without rolling newer observed work back" {
     var empty = session("empty1", .{ .idle = ago(5) }, .{ .first = null, .label = "Promotion" });
     var state = try opened(&.{empty});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = empty.reference });
     const newest: session_work.Work = fixtureWork(.{ .state = .{ .working = ago(1) }, .turn = 7 });
     _ = try step(&state, .{ .observed = .{ .reference = empty.reference, .read_version = testToken(4), .work = newest, .opening = false } });
@@ -10352,7 +10364,7 @@ test "empty Session projection counts and provider bands share visible rows" {
         session("empty4", .{ .approval = ago(4) }, .{ .first = null }),
         session("filled", .{ .working = ago(5) }, .{ .label = "Admitted" }),
     });
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expectEqual(Counts{ .working = 1 }, state.summary.counts);
     try std.testing.expect(band(&state) == null);
     _ = try step(&state, .{ .conversation = "empty1".* });
@@ -10369,7 +10381,7 @@ test "empty chat name and selection agree across listing arrival orders and firs
     for ([_]bool{ false, true }) |listed_first| for ([_]?[]const u8{ null, "Configured name" }) |label| {
         const empty = session("empty1", .{ .idle = ago(1) }, .{ .first = null, .label = label });
         var state = try opened(if (listed_first) &.{empty} else &.{});
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .open = empty.reference });
         _ = try step(&state, .{ .conversation = empty.reference });
         if (!listed_first) {
@@ -10433,7 +10445,7 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
     inputs[inputs.len - 1] = .ignored;
     for ([_]bool{ false, true }) |sidebar| for ([_]bool{ false, true }) |under| for ([_]bool{ false, true }) |pasted| for (phases) |phase| for (inputs) |key| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         state.conversing = if (sidebar) "aaaaaa".* else null;
         state.upgrade = phase.upgrade;
         state.say(.quiet, "Kept notice", .{});
@@ -10519,7 +10531,7 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
 test "Overview list activation resumes same or opens other chat at wide and narrow widths" {
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |same| for ([_]Input{ .enter, .{ .action = .open_session } }) |key| {
         var state = try opened(&mixed);
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .layout = .{ .size = .{ .width = width, .height = 30 } } });
         _ = try step(&state, .{ .conversation = "b2c3d4".* });
         state.cursor.selected = .{ .session = if (same) "b2c3d4".* else "g7h8j9".* };
@@ -10542,7 +10554,7 @@ test "Overview list activation resumes same or opens other chat at wide and narr
 
 test "Overview list Right does not create or open Settings and clicks share resume owner" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     for ([_]Selection{ .new_session, .settings }) |selection| {
         state.cursor.selected = selection;
         const effects = try step(&state, .{ .input = .{ .key = .{ .action = .open_session } } });
@@ -10567,7 +10579,7 @@ test "Overview browse settles only the last wide list move and never activates c
     };
     for ([_]bool{ false, true }) |wide| for (std.enums.values(enum { chat, new_session, settings, rapid })) |landing| {
         var state = try opened(&rows);
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = "aaaaaa".* });
         state.cursor.selected = .{ .session = "aaaaaa".* };
         if (landing == .settings) state.cursor.selected = .{ .session = "dddddd".* };
@@ -10599,7 +10611,7 @@ test "Overview browse settles only the last wide list move and never activates c
 test "Overview browse explicit Enter and Right share activation and focus departure cancels settle" {
     for ([_]bool{ false, true }) |wide| for ([_]Input{ .enter, .{ .action = .open_session } }) |key| for ([_]Selection{ .new_session, .settings, .{ .session = "b2c3d4".* }, .{ .session = "g7h8j9".* } }) |selection| {
         var state = try opened(&mixed);
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = "b2c3d4".* });
         state.cursor.selected = selection;
         const effects = try step(&state, .{ .input = .{ .wide = wide, .key = key } });
@@ -10617,14 +10629,14 @@ test "Overview browse explicit Enter and Right share activation and focus depart
         try std.testing.expectEqual(@as(usize, 1), count);
     };
     var none = try opened(&mixed);
-    defer none.deinit();
+    defer testRelease(&none);
     none.cursor.selected = .none;
     try expectEffects(&.{}, try submit(&none));
     try expectEffects(&.{}, try press(&none, .open_session));
     try std.testing.expect(none.cursor.selected == .none);
 
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
     const cancelled = try step(&state, .{ .list_settled = .{ .wide = true, .focused = false } });
     try std.testing.expectEqual(@as(usize, 0), cancelled.len);
@@ -10637,7 +10649,7 @@ fn sUI132AdjacentBrowseCase() !void {
         session("cccccc", .{ .finished = ago(3) }, .{ .label = "third" }),
     };
     var state = try opened(&rows);
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = rows[0].reference });
     state.cursor.selected = .{ .session = rows[0].reference };
     _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
@@ -10657,7 +10669,7 @@ fn sUI132ExplicitBrowseCase() !void {
     };
     for ([_]Input{ .enter, .{ .action = .open_session } }) |key| {
         var state = try opened(&rows);
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = rows[0].reference });
         state.cursor.selected = .{ .session = rows[0].reference };
         _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
@@ -10680,7 +10692,7 @@ fn sUI132IgnoredPasteBrowseCase() !void {
         .{ .key = .enter, .pasted = true, .wide = true },
     }) |delivery| {
         var state = try opened(&rows);
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = rows[0].reference });
         state.cursor.selected = .{ .session = rows[0].reference };
         _ = try step(&state, .{ .input = .{ .wide = true, .key = .{ .action = .next } } });
@@ -10695,7 +10707,7 @@ fn sUI132IgnoredPasteBrowseCase() !void {
 test "Overview browse New Session never activates until Enter and remains reachable from chat lists" {
     for ([_]bool{ false, true }) |wide| {
         var state = try opened(&mixed);
-        defer state.deinit();
+        defer testRelease(&state);
         state.cursor.selected = .new_session;
         const settled = try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true } });
         try std.testing.expectEqual(@as(usize, 0), settled.len);
@@ -10785,7 +10797,7 @@ test "the shared row fitter handles no description cells without allocating or u
 test "Option session navigation opens adjacent projected chats anchored to conversation" {
     for ([_]u16{ 46, 140 }) |width| for ([_]Action{ .previous_session, .next_session }) |action| {
         var state = try opened(&mixed);
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .layout = .{ .size = .{ .width = width, .height = 30 } } });
         for (0..state.order.items.len) |at| {
             const open = state.rows.items[state.order.items[at]].reference;
@@ -10820,7 +10832,7 @@ test "Option session navigation opens adjacent projected chats anchored to conve
 test "Option session navigation respects a Host upgrade" {
     for ([_]Action{ .previous_session, .next_session }) |action| {
         var state = try opened(&mixed);
-        defer state.deinit();
+        defer testRelease(&state);
         state.upgrade = .{ .after = .blocked };
         const open = state.rows.items[state.order.items[1]].reference;
         _ = try step(&state, .{ .conversation = open });
@@ -10834,7 +10846,7 @@ test "Option session navigation respects a Host upgrade" {
 test "Option session navigation skips paired New Session Archived and Settings controls" {
     for ([_]u16{ 46, 140 }) |width| for ([_]Action{ .previous_session, .next_session }) |action| for ([_]Selection{ .new_session, .sessions, .archived, .settings }) |control| for ([_]bool{ false, true }) |chat_open| {
         var state = try opened(&mixed);
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .layout = .{ .size = .{ .width = width, .height = 30 } } });
         const anchor: usize = state.order.items.len / 2;
         if (chat_open) _ = try step(&state, .{ .conversation = state.rows.items[state.order.items[anchor]].reference });
@@ -10856,7 +10868,7 @@ test "Option session navigation skips paired New Session Archived and Settings c
     };
     for ([_]Action{ .previous_session, .next_session }) |action| for ([_]Selection{ .new_session, .sessions, .archived, .settings }) |control| {
         var empty = try opened(&.{});
-        defer empty.deinit();
+        defer testRelease(&empty);
         empty.cursor.selected = control;
         const effects = try step(&empty, .{ .input = .{ .key = .{ .action = action } } });
         try expectEffects(&.{}, effects);
@@ -10866,12 +10878,12 @@ test "Option session navigation skips paired New Session Archived and Settings c
 
 fn projectionCase8() !void {
     var baseline = try opened(&mixed);
-    defer baseline.deinit();
+    defer testRelease(&baseline);
     var rows = mixed;
     rows[0].pin_order = 7;
     rows[1].pin_order = std.math.maxInt(i64);
     var state = try opened(&rows);
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expectEqual(rows[1].reference, state.rows.items[state.order.items[0]].reference);
     try std.testing.expectEqual(rows[0].reference, state.rows.items[state.order.items[1]].reference);
     var remaining: usize = 2;
@@ -10894,7 +10906,7 @@ test "Session pin empty visibility keeps archive membership and never counts a r
     for (std.enums.values(ArchiveFilter)) |filter| for (std.enums.values(ArchiveState)) |archive| {
         const row = session("k7m2qx", .{ .idle = ago(1) }, .{ .first = null, .pin_order = 1, .archive_state = archive });
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         state.archive = filter;
         state.archived.at_head = true;
         state.archived.reanchor = false;
@@ -10909,7 +10921,7 @@ test "Session pin empty visibility keeps archive membership and never counts a r
 
 test "Session pin captured intent changes no selection or conversation and awaits canonical listing" {
     var state = try opened(&mixed);
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = mixed[1].reference });
     state.cursor.selected = .{ .session = mixed[1].reference };
     const selected = state.cursor.selected;
@@ -10936,7 +10948,7 @@ test "Session pin captured intent changes no selection or conversation and await
 test "session list tabs have explicit destinations active no-op and one selection owner" {
     for ([_]bool{ false, true }) |sidebar| for ([_]bool{ false, true }) |some| {
         var state = try opened(if (some) &mixed else &.{});
-        defer state.deinit();
+        defer testRelease(&state);
         if (sidebar) state.conversing = mixed[0].reference;
         try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .sessions } }));
         try std.testing.expectEqual(Selection.sessions, state.cursor.selected);
@@ -10970,7 +10982,7 @@ test "session list state ages are compact stable against redraw and reset on sta
         }
         if (work == .retrying) work.retrying.due_at_ms = (test_now_s + 60) * 1000;
         var state = try opened(&.{session("aaaaaa", work, .{ .label = "A useful session" })});
-        defer state.deinit();
+        defer testRelease(&state);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const first = try segmentText(arena.allocator(), (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 46, .{}, 0)).?.segments);
@@ -10993,7 +11005,7 @@ test "approval rows require no command reads across waiting Action and conversat
     };
     for (states) |work| for ([_]?Reference{ null, "asking".*, "other1".* }) |open| {
         var state = try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .tick = test_now_s * 1000 });
         state.conversing = open;
         var waiting = session("asking", work, .{ .label = "Waiting", .first_action = 41 });
@@ -11009,7 +11021,7 @@ test "approval rows require no command reads across waiting Action and conversat
 test "OVM-1 overview marks and ages across states and spinner frames" {
     {
         var state = try opened(&spinning);
-        defer state.deinit();
+        defer testRelease(&state);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var changed: usize = 0;
@@ -11033,7 +11045,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         for (kind_cases, std.enums.values(Kind)) |case, kind| {
             try std.testing.expectEqual(kind, std.meta.activeTag(case.state));
             var state = try opened(&.{session("k7m2qx", case.state, .{ .label = "Write the notes" })});
-            defer state.deinit();
+            defer testRelease(&state);
             for ([_]Caps{ .{}, .{ .unicode = false } }, [_][]const u8{ case.unicode, case.ascii }) |caps, expected| {
                 const text = try screenText(&state, 80, 24, caps);
                 defer std.testing.allocator.free(text);
@@ -11062,7 +11074,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
             session("0ther0", .{ .failed = .{ .since = test_now_s - 60, .code = bounded(session_work.max_code_bytes, "provider_output_invalid"), .resets_at = null } }, .{ .label = "Odd failure", .first = started }),
             session("s70pd0", .{ .stopped = .{ .since = test_now_s - 90, .cause = .stop } }, .{ .label = "Stopped by me", .first = started }),
         });
-        defer state.deinit();
+        defer testRelease(&state);
         state.cursor.selected = .new_session;
         const a = arena.allocator();
         try expectRow(try rowOf(a, &state, "Fix flaky store test", 100, .{}), 100, &.{ .{ "●", .attention }, .{ "Fix flaky store test", .normal }, .{ "2m", .quiet } });
@@ -11079,7 +11091,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         var state = try opened(&.{
             session("f4iled", .{ .failed = .{ .since = test_now_s - 20 * 60, .code = bounded(session_work.max_code_bytes, "provider_http_401"), .resets_at = null } }, .{ .label = "Benchmark memory" }),
         });
-        defer state.deinit();
+        defer testRelease(&state);
         state.cursor.selected = .new_session;
         try expectRow(try rowOf(arena.allocator(), &state, "Benchmark memory", 40, .{}), 40, &.{ .{ "×", .failure }, .{ "Benchmark memory", .normal }, .{ "20m", .quiet } });
     }
@@ -11087,7 +11099,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         for (kind_cases, 0..) |case, index| for ([_]u16{ 40, 140 }) |width| {
             var listed = session("k7m2qx", case.state, .{ .label = "A useful Session name", .first_action = 7 });
             var state = try opened(&.{listed});
-            defer state.deinit();
+            defer testRelease(&state);
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const first = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), width, .{}, 0)).?.segments;
@@ -11110,7 +11122,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
     }
     {
         var state = try opened(&spinning);
-        defer state.deinit();
+        defer testRelease(&state);
         state.cursor.selected = .new_session;
         for (0..spinner.len + 1) |frame| {
             const text = try frameText(&state, 80, 24, .{}, frame);
@@ -11170,7 +11182,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         }
         if (work == .retrying) work.retrying.due_at_ms = (test_now_s + 120) * 1000;
         var state = try opened(&.{session("aaaaaa", work, .{ .label = "Domain row", .yours = true })});
-        defer state.deinit();
+        defer testRelease(&state);
         if (sidebar) state.conversing = "aaaaaa".*;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -11218,14 +11230,14 @@ test "OVM-2 overview redraw deadlines follow visible changing content" {
         }
         {
             var state = try opened(&rows);
-            defer state.deinit();
+            defer testRelease(&state);
             try std.testing.expect(anySpins(&state, .{}));
             _ = try refresh(&state, .changed, testToken(2), &.{session("w0rk00", .{ .finished = ago(0) }, .{ .label = "Write the notes", .yours = true })});
             try std.testing.expect(!anySpins(&state, .{}));
         }
         rows[0] = session("w0rk00", .{ .working = ago(0) }, .{ .label = "Write the notes" });
         var state = try opened(&rows);
-        defer state.deinit();
+        defer testRelease(&state);
         try std.testing.expect(anySpins(&state, .{}));
     }
     const Case = struct { remaining: ?u64, text: []const u8, delay: ?u64 };
@@ -11252,7 +11264,7 @@ test "OVM-2 overview redraw deadlines follow visible changing content" {
             session("age000", .{ .idle = ago(50) }, .{ .label = "Age row", .yours = true }),
             session("work00", .{ .working = ago(10) }, .{ .label = "Working row", .yours = screen != .peer }),
         });
-        defer state.deinit();
+        defer testRelease(&state);
         state.now_ms += 250;
         try testWalkTo(&state, screen == .stale);
         const caps: Caps = .{ .unicode = screen != .ascii, .depth = if (screen == .colourless) .none else if (screen == .indexed) .indexed else .direct };
@@ -11308,8 +11320,8 @@ test "sidebar update admission binds drawn availability run and frontend readine
     const failed: upgrade_status.Run = .{ .ended = .{ .how = .{ .failed = .download }, .outcome = .unchanged } };
     for (versions) |drawn| for (versions) |current| for ([_]?upgrade_status.Run{ null, failed, .checking }) |drawn_run| for ([_]?upgrade_status.Run{ null, failed, .checking }) |current_run| for ([_]bool{ false, true }) |admitted| {
         var state: State = undefined;
-        try state.init(std.testing.allocator, .{ .home = "/h" });
-        defer state.deinit();
+        try testInit(&state, .{ .home = "/h" });
+        defer testRelease(&state);
         _ = try step(&state, .{ .available_upgrade = current });
         state.upgrade.run = current_run;
         const expected = admitted and std.meta.eql(drawn, current) and std.meta.eql(drawn_run, current_run) and (current_run == null or !current_run.?.going());
@@ -11322,7 +11334,7 @@ test "initial presentation core releases for live answer deadline failure and Ho
     const Outcome = enum { early, late, failed, empty, host_lost, host_unavailable };
     for ([_]u16{ 46, 140 }) |width| for (std.enums.values(Outcome)) |outcome| {
         var state = try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .launch_start = .defaults });
         _ = try step(&state, .{ .presentation_start = 1000 });
         try std.testing.expect(state.initialPresentation(true) == .held);
@@ -11402,7 +11414,7 @@ test "launch core handles late list after presentation release" {
     const Listing = enum { empty, sessions };
     for ([_]u16{ 46, 140 }) |width| for (std.enums.values(Release)) |release| for (std.enums.values(Listing)) |listing| for ([_]bool{ false, true }) |size_first| {
         var state = try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .launch_start = .defaults });
         _ = try step(&state, .{ .presentation_start = 1000 });
         if (size_first) _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = width, .height = 30 }, .wide = width >= 100 } });
@@ -11434,7 +11446,7 @@ test "launch core handles late list after presentation release" {
 
 test "wide launch opens one prospective composer then reveals the overview" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .launch_start = .defaults });
     try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } }));
     try std.testing.expect(state.hidesOverview());
@@ -11455,7 +11467,7 @@ test "launch core reopens newest active empty Session" {
     archived.created_at = 3;
     populated.created_at = 4;
     var state = try opened(&.{ older, newest, archived, populated });
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .launch_start = .defaults });
     _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
     const held_opened = state.presentation_revision;
@@ -11519,7 +11531,7 @@ test "bare launch reopens the newest empty Session and named launch composes wit
     for (std.enums.values(LaunchKind)) |intent| for (at_starts) |at_start| for (at_polls) |at_poll| for (std.enums.values(LaunchStore)) |store| {
         var buffer: [2]Listed = undefined;
         var state = try opened(launchStoreRows(store, &buffer));
-        defer state.deinit();
+        defer testRelease(&state);
         if (at_start) |start| _ = try step(&state, .{ .defaults_saved = start });
         _ = try step(&state, .{ .launch_start = switch (intent) {
             .defaults => .defaults,
@@ -11661,7 +11673,7 @@ const StartupStart = struct { launch: StartupSpec.Launch, named: bool, held: Sta
 fn startupReached(start: StartupStart) !?State {
     if (start.fell_back and start.held == .held) return null;
     var state = try testState();
-    errdefer state.deinit();
+    errdefer testRelease(&state);
     if (start.held != .done or start.fell_back) _ = try step(&state, .{ .presentation_start = 1000 });
     if (start.launch != .done) _ = try step(&state, .{ .launch_start = if (start.named) .named else .defaults });
     if (start.launch == .waiting) _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
@@ -11804,7 +11816,7 @@ test "A launch hides the overview and a held first frame releases exactly as the
         const start: StartupStart = .{ .launch = launch, .named = named, .held = held, .fell_back = fell_back };
         for (std.enums.values(StartupStimulus)) |stimulus| {
             var state = (try startupReached(start)) orelse break;
-            defer state.deinit();
+            defer testRelease(&state);
             var spec: StartupSpec = .{ .launch = launch, .held = held, .fell_back = fell_back };
             errdefer std.debug.print("from {any} stimulus {s}\n", .{ start, @tagName(stimulus) });
             try startupObserved(&state, start);
@@ -11828,7 +11840,7 @@ fn creatorWidthCase() !void {
             session("c3d4e5", .{ .approval = ago(1) }, .{ .label = "Question", .creator = "b4n8wd".* }),
             session("d4e5f6", .{ .working = ago(2) }, .{ .label = "Other", .creator = "b4n8wd".* }),
         });
-        defer state.deinit();
+        defer testRelease(&state);
         state.cursor.selected = .{ .session = "b4n8wd".* };
         _ = try press(&state, .collapse_tree);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -11898,7 +11910,7 @@ fn creatorActivityWidthCase() !void {
             .deep => 3,
         };
         var state = try opened(rows[0 .. leaf_at + 1]);
-        defer state.deinit();
+        defer testRelease(&state);
         for (changes, 0..) |change, generation| {
             if (generation != 0) _ = try refresh(&state, .changed, testToken(1 + generation), &.{session("d4e5f6", change.work, options)});
             for (widths) |size| {
@@ -11953,7 +11965,7 @@ fn creatorSidebarCase() !void {
     };
     for ([_]bool{ false, true }) |use_unicode| for (cases) |case| {
         var state = try opened(&.{session("a1b2c3", .{ .finished = ago(999 * 86400) }, .{ .label = name, .descendant_count = case.count, .descendant_needs_you_count = case.attention })});
-        defer state.deinit();
+        defer testRelease(&state);
         state.cursor.selected = .{ .session = "a1b2c3".* };
         _ = try press(&state, .collapse_tree);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -11975,7 +11987,7 @@ fn creatorPresentationCase() !void {
     const a = session("a1b2c3", .{ .working = ago(20) }, .{ .label = "A", .descendant_count = 1 });
     var b = session("b4n8wd", .{ .working = ago(30) }, .{ .label = "B" });
     var state = try opened(&.{ a, b });
-    defer state.deinit();
+    defer testRelease(&state);
     const unchanged = state.presentation_revision;
     _ = try refresh(&state, .full, testToken(2), &.{ a, b });
     try std.testing.expectEqual(unchanged, state.presentation_revision);
@@ -12000,7 +12012,7 @@ fn creatorFlashDeadlineCase() !void {
     const a = session("a1b2c3", .{ .working = ago(20) }, .{ .label = "A" });
     var b = session("b4n8wd", .{ .working = ago(30) }, .{ .label = "B" });
     var state = try opened(&.{ a, b });
-    defer state.deinit();
+    defer testRelease(&state);
     const initial = state.presentation_revision;
     _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = true } });
     try std.testing.expectEqual(initial, state.presentation_revision);
@@ -12123,7 +12135,7 @@ const LinesDomainBase = struct {
                 row.pin_order = if (index < pins) 8 - index else null;
             }
             var state = try opened(rows[0..total]);
-            defer state.deinit();
+            defer testRelease(&state);
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const gap = pins > 0 and pins < total;
@@ -12210,7 +12222,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         var input: [12]Listed = undefined;
         for (0..total) |index| input[index] = fixture[total - 1 - index].listed;
         var state = try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         state.size = .{ .width = 80, .height = 24 };
         _ = try step(&state, .{ .tick = test_now_s * 1000 });
         _ = try respond(&state, .full, testToken(1), input[0..total]);
@@ -12345,7 +12357,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
 fn projectionArchivedFullWalkCase() !void {
     const ref = "b4n8wd".*;
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .tick = test_now_s * 1000 });
     const active = session(&ref, .{ .working = ago(10) }, .{ .label = "Archive target", .read_version = testToken(10) });
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{active}, .answer = null } } });
@@ -12365,7 +12377,7 @@ fn projectionArchivedFullWalkCase() !void {
 fn projectionArchivedFoldCase() !void {
     const ref = "b4n8wd".*;
     var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .label = "Archive target", .descendant_count = 2, .descendant_needs_you_count = 1 })});
-    defer state.deinit();
+    defer testRelease(&state);
     try expectEffects(&.{}, try press(&state, .collapse_tree));
     const before = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(before);
@@ -12405,7 +12417,7 @@ fn stopLaterObservationCase() !void {
     };
     for (cases) |case| for ([_]u16{ 46, 80 }) |width| {
         var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .label = "Later work", .turn = 7 })});
-        defer state.deinit();
+        defer testRelease(&state);
         try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
         _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
         var later = session(&ref, case.work, .{ .label = "Later work", .turn = 8, .first_action = case.action });
@@ -12425,7 +12437,7 @@ fn stopObservationFreshnessCase() !void {
     const ref = "k7m2qx".*;
     for ([_]bool{ false, true }) |unconfirmed| {
         var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .label = "Later work", .turn = 7, .read_version = testToken(10) })});
-        defer state.deinit();
+        defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
         try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
         if (unconfirmed) _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
@@ -12475,7 +12487,7 @@ fn stopObservationFreshnessCase() !void {
 fn stopHostReplacementCase() !void {
     const ref = "k7m2qx".*;
     var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .label = "Later work", .turn = 7 })});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = ref });
     try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
     _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
@@ -12515,7 +12527,7 @@ fn stopHostReplacementCase() !void {
 fn stopUnlistedConversationCase() !void {
     const ref = "k7m2qx".*;
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     _ = try step(&state, .{ .conversation = ref });
     _ = try step(&state, .{ .observed = .{
         .reference = ref,
@@ -12548,7 +12560,7 @@ fn stopRestoredRowCase() !void {
     for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |changed| {
         const original = session(&ref, .{ .working = ago(10) }, .{ .label = "Later work", .turn = 7 });
         var state = try opened(&.{original});
-        defer state.deinit();
+        defer testRelease(&state);
         try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
         _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
         if (open) _ = try step(&state, .{ .conversation = ref });
@@ -12590,7 +12602,7 @@ test "a layout event decides the reserved rows and a later one replaces them who
     const default_rule = @import("draft_layout.zig").fixedBottom(30, 0, .overview).rule orelse 30;
     const Case = struct { width: u16, card: bool, host: bool };
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     const revision = state.presentation_revision;
     for ([_]Case{
         .{ .width = 0, .card = false, .host = false },
@@ -12617,7 +12629,7 @@ test "a layout event decides the reserved rows and a later one replaces them who
 
 test "a defaults save keeps how it ended until the next one ends" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expectEqual(null, state.defaultsWritten());
     for ([_]bool{ true, false, true }) |written| {
         try expectEffects(&.{}, try step(&state, .{ .defaults_written = written }));
@@ -12635,7 +12647,7 @@ test "signing in records the login, schedules a walk and says only a failed defa
         .{ .binding = null, .failed = true, .said = "Sign-in saved; couldn't save default" },
     }) |case| for ([_]bool{ false, true }) |had_notice| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         try expectEffects(&.{}, try step(&state, .{ .tick = test_now_s * 1000 }));
         if (had_notice) _ = try step(&state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = .finished, .input = .{ .stop = false } } });
         const before = state.default;
@@ -12652,7 +12664,7 @@ test "signing in records the login, schedules a walk and says only a failed defa
 
 test "a walk not yet due starts at once on a sign-in" {
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     try expectEffects(&.{}, try step(&state, .{ .tick = test_now_s * 1000 + 1 }));
     try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .signed_in = .{ .at_s = test_now_s, .binding = null, .default_failed = false } }));
 }
@@ -12662,7 +12674,7 @@ test "the model query shows the menu once read, and is ready only when nothing i
     const codex = provider_route.nameOf(.codex);
     for (std.enums.values(Reading)) |read| for ([_]bool{ false, true }) |limited| {
         var state = try opened(&.{});
-        defer state.deinit();
+        defer testRelease(&state);
         if (limited) {
             var host: Host = .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 };
             try host.limited.insert(codex);
@@ -12696,7 +12708,7 @@ test "the model menu owner asks once per unanswered need and counts a revision o
     const Next = enum { open, tick, loading_menu, complete_menu, invalid, unanswered, leave };
     for (std.enums.values(Prior)) |prior| for (std.enums.values(Next)) |next| {
         var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
-        defer state.deinit();
+        defer testRelease(&state);
         switch (prior) {
             .unread => {},
             .asking => _ = try step(&state, .{ .clicked = .{ .target = .settings } }),
@@ -12758,7 +12770,7 @@ test "an open asks the model list again whether the menu is unread, held or load
 
 test "a tool stop is sent once per tool while it is out, and its answer settles it, says a refusal and names an unsure one on departure" {
     var state = try testState();
-    defer state.deinit();
+    defer testRelease(&state);
     const ref: Reference = "k7m2qx".*;
     const ask = struct {
         fn of(action: u64) Event {
@@ -12807,7 +12819,7 @@ test "request status is the newest request of the kind made for the Session" {
         .{ .made = &.{.{ .kind = .archive, .session = mine, .outcome = .none }}, .left = false, .expected = .{ .pending, null, null } },
     }) |case| {
         var state = try testState();
-        defer state.deinit();
+        defer testRelease(&state);
         for (case.made) |made| {
             const input: ConversationInput = switch (made.kind) {
                 .archive => .{ .archive = .active },
@@ -12852,7 +12864,7 @@ test "refresh completion retains the last menu for stale host, a newer check, an
     const host: @import("protocol.zig").InstanceId = @splat(1);
     for ([_]enum { host, move, timeout }{ .host, .move, .timeout }) |scenario| {
         var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
-        defer state.deinit();
+        defer testRelease(&state);
         state.read_instance = host;
         _ = try step(&state, .{ .open = "models".* });
         _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .entries = true } } });
@@ -12871,7 +12883,7 @@ test "refresh completion retains the last menu for stale host, a newer check, an
 
 test "an open search hides the provider band, so its box sits directly above its results" {
     var state = try opened(&.{failedRow("aaaaaa", 60, "provider_quota", test_now_s + 600)});
-    defer state.deinit();
+    defer testRelease(&state);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
@@ -12890,7 +12902,7 @@ test "an open search hides the provider band, so its box sits directly above its
 
 test "overview redraw ignores roster animation while search results are visible" {
     var state = try opened(&.{session("aaaaaa", .{ .working = ago(0) }, .{ .label = "Working" })});
-    defer state.deinit();
+    defer testRelease(&state);
     const search_module = @import("overview_search.zig");
     var search: search_module.Search = .{};
     state.search = &search;
@@ -12905,8 +12917,8 @@ test "overview redraw ignores roster animation while search results are visible"
 
 test "overview search renders result lines and search control" {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .home = "/h" });
-    defer state.deinit();
+    try testInit(&state, .{ .home = "/h" });
+    defer testRelease(&state);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -12971,7 +12983,7 @@ test "the overview holds the newest 1,024 chats and never drops one that needs t
     rows[total - 1] = session(&refs[total - 1], .{ .approval = ago(10 + total) }, .{});
     rows[total - 2] = session(&refs[total - 2], .{ .finished = ago(10 + total) }, .{ .pin_order = 1 });
     var state = try opened(rows);
-    defer state.deinit();
+    defer testRelease(&state);
     var active: usize = 0;
     for (state.rows.items) |*row| active += @intFromBool(row.active());
     try std.testing.expectEqual(@as(usize, max_rows), active);
@@ -13000,7 +13012,7 @@ test "the overview remembers at most 4,096 chats it no longer holds, forgetting 
         _ = std.fmt.bufPrint(ref, "{c}{d:0>5}", .{ @as(u8, 'm') + @as(u8, @intCast(b)), i }) catch unreachable;
     };
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     for (0..batches) |b| {
         for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .idle = ago(10 + i) }, .{});
         state.now_ms += 1000;
@@ -13024,7 +13036,7 @@ test "the remembered chats never outgrow their storage, even while the terminal 
         _ = std.fmt.bufPrint(ref, "{c}{d:0>5}", .{ @as(u8, 'm') + @as(u8, @intCast(b)), i }) catch unreachable;
     };
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     for (0..batches) |b| {
         for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .finished = ago(10 + i) }, .{});
         state.now_ms += 1000;
@@ -13051,7 +13063,7 @@ test "a chat whose status is still on the terminal is remembered until the termi
         _ = std.fmt.bufPrint(ref, "{c}{d:0>5}", .{ @as(u8, 'm') + @as(u8, @intCast(b)), i }) catch unreachable;
     };
     var state = try opened(&.{});
-    defer state.deinit();
+    defer testRelease(&state);
     // The terminal shows each status but never takes a clear.
     for (0..batches) |b| {
         for (rows, 0..) |*row, i| row.* = session(&refs[b][i], .{ .finished = ago(10 + i) }, .{});
@@ -13079,7 +13091,7 @@ test "past the cap even chats at work leave, oldest first, but never the open on
     for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .working = ago(10 + i) }, .{});
     rows[0] = session(&refs[0], .{ .finished = ago(5) }, .{});
     var state = try opened(rows[total - 1 ..]);
-    defer state.deinit();
+    defer testRelease(&state);
     state.conversing = refs[total - 1];
     _ = try refresh(&state, .full, testToken(2), rows);
     var active: usize = 0;
@@ -13101,7 +13113,7 @@ test "past the cap of chats at work, the band scrolled to stays held, and the op
     for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "k{d:0>5}", .{i}) catch unreachable;
     for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .working = ago(10 + i) }, .{});
     var state = try opened(rows);
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expect(state.older and !state.newer);
     try std.testing.expect(state.find(refs[total - 1]) == null);
     state.conversing = refs[5];
@@ -13136,7 +13148,7 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "p{d:0>5}", .{i}) catch unreachable;
     for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
     var state = try opened(rows);
-    defer state.deinit();
+    defer testRelease(&state);
     try std.testing.expect(state.older and !state.newer);
     try std.testing.expect(state.find(refs[total - 1]) == null);
 
@@ -13202,7 +13214,7 @@ test "scrolling the mouse to the end of the held chats pages too" {
     for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "m{d:0>5}", .{i}) catch unreachable;
     for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
     var state = try opened(rows);
-    defer state.deinit();
+    defer testRelease(&state);
     state.cursor.selected = .{ .session = refs[0] };
     const lines = Lines.count(&state);
     _ = try step(&state, .{ .viewport = .{ .first = lines - 10, .end = lines } });

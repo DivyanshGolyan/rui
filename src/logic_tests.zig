@@ -446,6 +446,67 @@ test "positional I/O errors retain provenance across the whole domain" {
     }
 }
 
+/// Client cores still holding an allocator in a public type: each one's shell should lend it memory
+/// instead. Shrink-only; the test below fails on an entry that no longer holds one.
+const allocating_client_cores = [_][]const u8{ "connection.zig", "host_settings.zig" };
+
+// A client core is any core a shell imports. None of their public types holds an allocator, so a
+// client on any host embeds them with memory it chose (the overview's storage, say).
+test "client cores hold no allocator" {
+    inline for (cores) |core| {
+        const client = importedByShell(core[0]);
+        const allowed = comptime for (allocating_client_cores) |name| {
+            if (std.mem.eql(u8, name, core[0])) break true;
+        } else false;
+        const held = comptime publicAllocator(core[1]);
+        if (client and !allowed) if (held) |path| {
+            std.debug.print("{s}: {s} holds an allocator; the shell lends the core its memory instead\n", .{ core[0], path });
+            return error.CoreHoldsAllocator;
+        };
+        if (allowed and (!client or held == null)) {
+            std.debug.print("{s} no longer holds an allocator for a shell; remove it from allocating_client_cores\n", .{core[0]});
+            return error.StaleAllowance;
+        }
+    }
+}
+
+fn importedByShell(comptime path: []const u8) bool {
+    inline for (shells) |shell| {
+        if (std.mem.indexOf(u8, @embedFile(shell[0]), "@import(\"" ++ path ++ "\")") != null) return true;
+    }
+    return false;
+}
+
+fn publicAllocator(comptime module: type) ?[]const u8 {
+    @setEvalBranchQuota(1_000_000);
+    var seen: []const type = &.{};
+    for (@typeInfo(module).@"struct".decl_names) |name| {
+        const value = @field(module, name);
+        if (@TypeOf(value) != type) continue;
+        if (allocatorIn(value, &seen)) |path| return name ++ path;
+    }
+    return null;
+}
+
+fn allocatorIn(comptime T: type, comptime seen: *[]const type) ?[]const u8 {
+    if (T == std.mem.Allocator) return "";
+    for (seen.*) |known| if (known == T) return null;
+    seen.* = seen.* ++ .{T};
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| for (info.field_names, info.field_types) |name, field| {
+            if (allocatorIn(field, seen)) |path| break "." ++ name ++ path;
+        } else null,
+        .@"union" => |info| for (info.field_names, info.field_types) |name, field| {
+            if (allocatorIn(field, seen)) |path| break "." ++ name ++ path;
+        } else null,
+        .optional => |info| allocatorIn(info.child, seen),
+        .array => |info| allocatorIn(info.child, seen),
+        .pointer => |info| allocatorIn(info.child, seen),
+        .error_union => |info| allocatorIn(info.payload, seen),
+        else => null,
+    };
+}
+
 test "functional cores stay within the core boundary" {
     var previous: ?[]const u8 = null;
     inline for (cores) |core| {
@@ -588,8 +649,8 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expectEqual(@as(?u64, null), delegated.from_person_at);
 
     var state: overview_view.State = undefined;
-    try state.init(std.testing.allocator, .{ .home = "/home/d" });
-    defer state.deinit();
+    state.init(try .create(std.testing.allocator), .{ .home = "/home/d" });
+    defer state.storage.destroy(std.testing.allocator);
     try overview_view.testPolling(&state, 1_792_925_500_000, .{ .instance = page.since.instance, .started_at = 1_792_925_000, .slots = 2, .slots_in_use = 0 });
     _ = try overview_view.step(&state, .{ .list = .{ .page = read } });
     var full: protocol_reply.SessionListPage = .{ .count = 1, .delta = .full, .since = .{ .instance = @splat(9), .generation = 3 }, .next = null };

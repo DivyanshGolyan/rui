@@ -282,8 +282,8 @@ test "GroupedList quiet rows normalize whole lines before selection and hover in
         const caps: Caps = .{ .depth = depth };
         const token: view.Token = .{ .instance = @splat(0xab), .generation = 1 };
         var state: view.State = undefined;
-        try state.init(std.testing.allocator, .{ .home = "/work" });
-        defer state.deinit();
+        state.init(try .create(std.testing.allocator), .{ .home = "/work" });
+        defer state.storage.destroy(std.testing.allocator);
         try view.testPolling(&state, 100_000, .{ .instance = token.instance, .started_at = 100, .slots = 2, .slots_in_use = 0 });
         const listed: view.Listed = .{
             .reference = "quiet1".*,
