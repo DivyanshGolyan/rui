@@ -53,6 +53,8 @@ pub const Ring = struct {
         for (touched.entries[0..touched.count]) |entry| self.push(generation, entry);
     }
 
+    pub const Walk = union(enum) { forgotten, entries: Newer };
+
     pub const Newer = struct {
         generations: *const [capacity]u64,
         sessions: *const [capacity]Id,
@@ -75,8 +77,13 @@ pub const Ring = struct {
         }
     };
 
-    pub fn newer(self: *const Ring, after: u64) Newer {
-        return .{ .generations = &self.generations, .sessions = &self.sessions, .after = after, .left = self.len, .index = self.next };
+    pub fn walk(self: *const Ring, after: u64) Walk {
+        return walkOf(self, after);
+    }
+
+    fn walkOf(fields: anytype, after: u64) Walk {
+        if (after < fields.forgotten_through) return .forgotten;
+        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .after = after, .left = fields.len, .index = fields.next } };
     }
 
     pub const View = struct {
@@ -96,12 +103,8 @@ pub const Ring = struct {
             self.newest = ring.newest;
         }
 
-        pub fn covers(self: *const View, since: u64) bool {
-            return since >= self.forgotten_through;
-        }
-
-        pub fn newer(self: *const View, after: u64) Newer {
-            return .{ .generations = &self.generations, .sessions = &self.sessions, .after = after, .left = self.len, .index = self.next };
+        pub fn walk(self: *const View, after: u64) Walk {
+            return walkOf(self, after);
         }
     };
 
@@ -120,23 +123,19 @@ pub const Ring = struct {
         self.forgotten_through = @max(self.forgotten_through, generation);
     }
 
-    pub fn covers(self: *const Ring, since: u64) bool {
-        return since >= self.forgotten_through;
-    }
-
     pub fn mayHaveChanged(self: *const Ring, session: *const Id, since: u64, through: u64) bool {
-        if (!self.covers(since)) return true;
-        var index = self.next;
-        for (0..self.len) |_| {
-            index = (index + capacity - 1) % capacity;
-            const generation = self.generations[index];
-            if (generation <= since) break;
-            if (generation <= through and std.mem.eql(u8, &self.sessions[index], session)) return true;
+        var entries = switch (self.walk(since)) {
+            .forgotten => return true,
+            .entries => |entries| entries,
+        };
+        while (entries.next()) |visit| {
+            if (visit.generation <= through and std.mem.eql(u8, &visit.session, session)) return true;
         }
         return false;
     }
 
-    pub fn changed(self: *const Ring, since: u64, through: u64, workspace: ?u64, after: ?*const Id, out: []Id) []Id {
+    pub fn changed(self: *const Ring, since: u64, through: u64, workspace: ?u64, after: ?*const Id, out: []Id) ?[]Id {
+        if (self.walk(since) == .forgotten) return null;
         var count: usize = 0;
         for (self.generations[0..self.len], self.sessions[0..self.len], self.workspaces[0..self.len]) |generation, *id, entry_workspace| {
             if (generation <= since or generation > through) continue;
@@ -228,29 +227,29 @@ test "a ring names each Session changed since a generation once, in ID order" {
     recordAll(&ring, 2, 1, &.{"k7m2qx"});
     recordAll(&ring, 3, 1, &.{"zzzzzz"});
     var out: [8]Id = undefined;
-    const all = ring.changed(0, 3, null, null, &out);
+    const all = ring.changed(0, 3, null, null, &out).?;
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("a00000", &all[0]);
     try std.testing.expectEqualStrings("k7m2qx", &all[1]);
     try std.testing.expectEqualStrings("zzzzzz", &all[2]);
-    const middle = ring.changed(1, 2, null, null, &out);
+    const middle = ring.changed(1, 2, null, null, &out).?;
     try std.testing.expectEqual(@as(usize, 2), middle.len);
     try std.testing.expectEqualStrings("a00000", &middle[0]);
-    try std.testing.expectEqual(@as(usize, 0), ring.changed(3, 3, null, null, &out).len);
-    const scoped = ring.changed(0, 3, 1, null, &out);
+    try std.testing.expectEqual(@as(usize, 0), ring.changed(3, 3, null, null, &out).?.len);
+    const scoped = ring.changed(0, 3, 1, null, &out).?;
     try std.testing.expectEqual(@as(usize, 2), scoped.len);
     try std.testing.expectEqualStrings("k7m2qx", &scoped[0]);
-    try std.testing.expectEqualStrings("a00000", &ring.changed(0, 3, 2, null, &out)[0]);
-    try std.testing.expectEqual(@as(usize, 0), ring.changed(0, 3, 3, null, &out).len);
+    try std.testing.expectEqualStrings("a00000", &ring.changed(0, 3, 2, null, &out).?[0]);
+    try std.testing.expectEqual(@as(usize, 0), ring.changed(0, 3, 3, null, &out).?.len);
     var two: [2]Id = undefined;
-    const first = ring.changed(0, 3, null, null, &two);
+    const first = ring.changed(0, 3, null, null, &two).?;
     try std.testing.expectEqualStrings("k7m2qx", &first[1]);
-    const rest = ring.changed(0, 3, null, &first[1], &two);
+    const rest = ring.changed(0, 3, null, &first[1], &two).?;
     try std.testing.expectEqual(@as(usize, 1), rest.len);
     try std.testing.expectEqualStrings("zzzzzz", &rest[0]);
     var late: Ring = .{};
     recordAll(&late, 1, 1, &.{ "zzzzzz", "yyyyyy", "a00000" });
-    const smallest = late.changed(0, 1, null, null, &two);
+    const smallest = late.changed(0, 1, null, null, &two).?;
     try std.testing.expectEqualStrings("a00000", &smallest[0]);
     try std.testing.expectEqualStrings("yyyyyy", &smallest[1]);
 }
@@ -262,13 +261,14 @@ test "an overwritten change stops the ring covering earlier generations" {
         id[5] = "0123456789"[index % 10];
         recordAll(&ring, index + 1, 1, &.{&id});
     }
-    try std.testing.expect(ring.covers(0));
+    try std.testing.expect(ring.walk(0) != .forgotten);
     recordAll(&ring, capacity + 1, 1, &.{"k7m2qx"});
-    try std.testing.expect(!ring.covers(0));
-    try std.testing.expect(ring.covers(1));
+    try std.testing.expect(ring.walk(0) == .forgotten);
+    try std.testing.expect(ring.walk(1) != .forgotten);
     var out: [16]Id = undefined;
-    const named = ring.changed(capacity - 1, capacity + 1, null, null, &out);
+    const named = ring.changed(capacity - 1, capacity + 1, null, null, &out).?;
     try std.testing.expectEqual(@as(usize, 2), named.len);
+    try std.testing.expect(ring.changed(0, capacity + 1, null, null, &out) == null);
 }
 
 test "a rolled-back commit touches everything, whatever it touched before" {
@@ -287,7 +287,7 @@ test "touching too many Sessions, or a non-Session, touches everything" {
     var ring: Ring = .{};
     recordAll(&ring, 1, 1, &.{"k7m2qx"});
     ring.record(5, &many);
-    try std.testing.expect(!ring.covers(4) and ring.covers(5));
+    try std.testing.expect(ring.walk(4) == .forgotten and ring.walk(5) != .forgotten);
 }
 
 test "a token is a lowercase instance and a canonical generation" {
@@ -378,7 +378,7 @@ test "a newer walk names every entry after a generation and the newest generatio
     recordAll(&ring, 2, 1, &.{"a00000"});
     recordAll(&ring, 3, 1, &.{ "a00000", &first });
     try std.testing.expectEqual(@as(u64, 3), ring.newest);
-    var walk = ring.newer(1);
+    var walk = ring.walk(1).entries;
     var seen: usize = 0;
     var generations: [3]u64 = undefined;
     while (walk.next()) |entry| : (seen += 1) {
@@ -386,9 +386,10 @@ test "a newer walk names every entry after a generation and the newest generatio
         generations[seen] = entry.generation;
     }
     try std.testing.expectEqualSlices(u64, &.{ 3, 3, 2 }, &generations);
-    var none = ring.newer(3);
+    var none = ring.walk(3).entries;
     try std.testing.expect(none.next() == null);
     ring.forget(9);
     try std.testing.expectEqual(@as(u64, 9), ring.newest);
-    try std.testing.expect(!ring.covers(8) and ring.covers(9));
+    try std.testing.expect(ring.walk(8) == .forgotten);
+    try std.testing.expect(ring.walk(9) != .forgotten);
 }
