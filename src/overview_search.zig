@@ -173,12 +173,12 @@ pub const Search = struct {
                 if (!self.opened) return effect;
                 switch (key) {
                     .previous, .next => {
+                        // Moving only moves the highlight; Enter or a click opens the chat at the hit.
                         if (self.count != 0) {
                             const index = self.selected orelse 0;
                             self.selected = if (key == .previous) (if (index == 0) self.count - 1 else index - 1) else (index + 1) % self.count;
-                            self.target = self.rows[self.selected.?].target;
                             if (self.selected.? + 4 >= self.count) self.phase = self.more();
-                        } else self.target = null;
+                        }
                         effect.follow = true;
                     },
                     .enter => {
@@ -520,4 +520,33 @@ test "overview search rejects an obsolete drawn result rather than opening a new
     try std.testing.expect(search.step(.take_target).target == null);
     _ = search.step(.{ .choose = .{ .generation = second.generation, .target = row.target } });
     try std.testing.expectEqual(row.target, search.step(.take_target).target.?);
+}
+
+test "overview search arrows only move the highlight; Enter or a click names the hit to open" {
+    var rows: [3]Row = undefined;
+    for (&rows, 0..) |*row, index| {
+        row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(index), 0, 0 }, .lower), .position = index + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
+    }
+    const Open = enum { none, enter, click };
+    for ([_]Action{ .previous, .next }) |direction| for (1..5) |moves| for (std.enums.values(Open)) |open| {
+        var search: Search = .{};
+        _ = search.step(.{ .open = false });
+        _ = search.step(typedAll("match"));
+        const work = search.step(.take_work).work.?;
+        _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &rows, .next = null, .catching_up = false } } });
+        for (0..moves) |_| _ = search.step(.{ .key = direction });
+        try std.testing.expect(search.step(.take_target).target == null);
+        const at = search.presentation().?.selected.?;
+        switch (open) {
+            .none => try std.testing.expect(search.step(.take_target).target == null),
+            .enter => {
+                _ = search.step(.{ .key = .enter });
+                try std.testing.expectEqual(rows[at].target, search.step(.take_target).target.?);
+            },
+            .click => {
+                _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[0].target } });
+                try std.testing.expectEqual(rows[0].target, search.step(.take_target).target.?);
+            },
+        }
+    };
 }

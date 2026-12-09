@@ -162,7 +162,7 @@ const Ground = struct {
     }
 };
 
-test "App screens compose content input facts status and an overlay without owning the draft" {
+test "App screens hand every event to their owner and draw without owning the draft" {
     var bytes = "kept draft".*;
     var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, 4);
     var input: InputArea = .{ .composer = .{ .editor = &editor } };
@@ -189,43 +189,12 @@ test "App screens compose content input facts status and an overlay without owni
     for ([_]vxfw.Widget{ overview.widget(), session.widget() }) |screen| {
         try screen.handleEvent(&event_context, .tick);
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
-        const drawn = try screen.draw(ctx);
-        try std.testing.expectEqual(@as(usize, 1), drawn.children.len);
-        const column = drawn.children[0].surface;
-        try std.testing.expectEqual(@as(i17, 21), column.children[1].origin.row);
+        const column = (try screen.draw(ctx)).children[0].surface;
         try std.testing.expect(column.children[1].surface.widget.eql(input.widget()));
-        for ([_]vxfw.Size{ .{ .width = 1, .height = 1 }, .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |size| {
-            const tiny = try screen.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
-            try std.testing.expect(tiny.size.width <= size.width and tiny.size.height <= size.height);
-        }
         try std.testing.expectEqualStrings("kept draft", editor.text());
         try std.testing.expectEqual(@as(usize, 4), editor.cursor());
     }
     try std.testing.expectEqual(@as(usize, 2), events);
-    const header: vxfw.Text = .{ .text = "Counts" };
-    const tail: vxfw.Text = .{ .text = "Working\nQueued" };
-    session.header = header.widget();
-    session.tail = tail.widget();
-    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
-    const active = try session.widget().draw(ctx);
-    try std.testing.expectEqual(@as(usize, 1), active.children.len);
-    const column = active.children[0].surface;
-    const upper = column.children[0].surface;
-    const lower = upper.children[1];
-    // No row is reserved above the input: the way back to the end lives on the input box's top edge, so the tail sits right under the content.
-    try std.testing.expectEqual(@as(usize, 2), lower.surface.children.len);
-    try std.testing.expectEqual(@as(i17, 19), lower.origin.row + lower.surface.children[1].origin.row);
-    try std.testing.expectEqual(@as(u16, 18), lower.surface.children[0].surface.size.height);
-    try std.testing.expectEqual(@as(i17, 21), column.children[1].origin.row);
-    session.tail = null;
-    const browsing = try session.widget().draw(ctx);
-    const browsing_lower = browsing.children[0].surface.children[0].surface.children[1];
-    try std.testing.expectEqual(@as(usize, 1), browsing_lower.surface.children.len);
-    try std.testing.expectEqual(@as(u16, 20), browsing_lower.surface.children[0].surface.size.height);
-    for ([_]vxfw.Size{ .{ .width = 1, .height = 1 }, .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |size| {
-        const tiny = try session.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
-        try std.testing.expect(tiny.size.width <= size.width and tiny.size.height <= size.height);
-    }
 }
 
 test "App screens render the original composition with the way back on the input box's top edge" {

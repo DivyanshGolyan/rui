@@ -1877,13 +1877,10 @@ const LineDispatchWait = struct {
             return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
         }
         // The loop asked for its turn's sync without waiting; lines hear the commits once it lands or fails.
-        const store = self.intake.store;
-        var waited_ms: u32 = 0;
-        while (store.settledGeneration() != store.commitGeneration() and !store.isFenced() and waited_ms < 5_000) : (waited_ms += 1) {
-            threaded.io().sleep(.fromMilliseconds(1), .awake) catch {};
-        }
-        // A failed sync wakes the loop, whose next turn fences dispatch.
-        if (store.isFenced()) return;
+        // Wait on the sync's own ticket: it answers only after the helper thread has woken the lines,
+        // where the settled generation moves before that wake is written.
+        // A failed sync fences the Store and wakes the loop, whose next turn fences dispatch.
+        self.intake.store.settle() catch return;
         // Observe the wire before dispatch could block or run another turn.
         self.service_result = passLines(self.intake, 0);
         _ = lifecycle.advance(.ending);

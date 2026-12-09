@@ -20,6 +20,7 @@ const input_media = @import("../../input_media.zig");
 const input_parts = @import("../../input_parts.zig");
 const public_parts = @import("../domain/public_parts.zig");
 const InputCapture = @import("../../InputCapture.zig");
+const compaction_writer = @import("../domain/compaction_writer.zig");
 
 const png = @embedFile("../../codecs/fixtures/image-input/pixel.png");
 
@@ -853,4 +854,63 @@ fn rejectedCallsLeaveNothingToWaitOn(case: *store_testing.Case) !void {
 
 test "an imported item counts once none of its calls waits on a result, rejected calls included" {
     try store_testing.forEachEngine(rejectedCallsLeaveNothingToWaitOn);
+}
+
+const host_wrote_sql = std.fmt.comptimePrint("SELECT {s} FROM model_call o WHERE o.operation_id=?1", .{compaction_writer.hostWroteSql("o")});
+
+/// Whether the compaction writer rule reads the Host as the writer of `operation`'s compaction.
+fn hostWrote(storage: *Store, operation: u64) !bool {
+    return 0 != try store_testing.queryU64(storage, host_wrote_sql, .{operation});
+}
+
+fn importedOperationsNameTheItemThatWroteThem(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+    const session = try configure(&storage, "import-ordinal");
+    const s = session.slice();
+    const import = try begun(try storage.beginHistoryImport(s, source, 1, .{}));
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+    const step = struct {
+        fn at(id: u64, ordinal: u64) history_import.Step {
+            return .{ .import_id = id, .ordinal = ordinal };
+        }
+    }.at;
+
+    var question = try importedMessage(&tmp, "import-ordinal-0", step(import.import_id, 0).key(&key), s, "hello");
+    defer question.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect((try storage.appendImportedMessage(&question, null, step(import.import_id, 0), .{})) == .accepted);
+    const imported = (try storage.openImportedOperation(s, step(import.import_id, 1), tools, .{})).opened;
+
+    // The Operation carries its own item's ordinal, not the one of the item it answers, and the writer rule reads
+    // the Host out of it.
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_ordinal FROM model_call WHERE operation_id=?1", .{imported.operation_id}));
+    try std.testing.expect(try hostWrote(&storage, imported.operation_id));
+
+    // A live Operation carries no ordinal, and its Session's instructions alone say who writes its compaction.
+    const plain = try configure(&storage, "live-ordinal");
+    try store_testing.submitTestMessage(&storage, &tmp, "live-ordinal", "live-ordinal-message", plain.slice(), "hello");
+    const live = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_ordinal IS NULL FROM model_call WHERE operation_id=?1", .{live.operation_id}));
+    try std.testing.expect(!try hostWrote(&storage, live.operation_id));
+
+    const instructed = try configure(&storage, "live-instructed");
+    var update: wire_request.ConfigureCommand = .{};
+    try update.key.set("live-instructed-instructions");
+    try update.session.set(instructed.slice());
+    update.configuration.compaction_instructions = try fixtures.testingBytesContent(&tmp, "live-instructed-text", "Keep the ledger.");
+    defer update.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+    try store_testing.submitTestMessage(&storage, &tmp, "live-instructed", "live-instructed-message", instructed.slice(), "hello");
+    const writing = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_ordinal IS NULL FROM model_call WHERE operation_id=?1", .{writing.operation_id}));
+    try std.testing.expect(try hostWrote(&storage, writing.operation_id));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "an imported Operation names the item that wrote it, a live one names none, and the writer rule reads both" {
+    try store_testing.forEachEngine(importedOperationsNameTheItemThatWroteThem);
 }
