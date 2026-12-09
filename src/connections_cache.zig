@@ -27,13 +27,11 @@ pub const Fetched = struct {
 pub const Button = enum {
     edit,
     check,
-    up,
-    down,
     remove,
     add,
     restart,
 
-    pub const per_connection = [_]Button{ .edit, .check, .up, .down, .remove };
+    pub const per_connection = [_]Button{ .edit, .check, .remove };
 
     pub fn bit(self: Button) u8 {
         return @as(u8, 1) << @backingInt(self);
@@ -46,8 +44,6 @@ pub const Button = enum {
             .edit => "Edit",
             .remove => "Remove",
             .check => "Check",
-            .up => "Move up",
-            .down => "Move down",
         };
     }
 };

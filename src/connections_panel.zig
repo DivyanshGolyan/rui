@@ -21,9 +21,6 @@ const bar_cells = 10;
 const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
 
-/// What a reorder just did to this connection's place in host.json; the running Host serves the old order until it restarts.
-pub const Moved = enum { moving, up, down, first, last, absent, failed, uncertain };
-
 /// What the last "restart now" came to; the Host belongs to no one connection, so its line sits under them all.
 pub const Host = union(enum) { none, running, done: []const u8 };
 
@@ -32,7 +29,7 @@ pub const Host = union(enum) { none, running, done: []const u8 };
 pub const Tail = struct { add: bool = false, restart: bool = false, host: Host = .none, notice: ?[]const u8 = null };
 
 /// What Settings knows about one connection beyond the Host's facts.
-pub const Note = struct { check: Check = .idle, moved: ?Moved = null };
+pub const Note = struct { check: Check = .idle };
 
 pub const Rows = struct {
     fields: [max_lines]Panel.Field = undefined,
@@ -150,7 +147,6 @@ pub const Rows = struct {
             }
         }
         if (checkText(note.check, unicode)) |said| rows.add("", "  {s}", .{said});
-        if (note.moved) |moved| rows.add("", "  {s}", .{movedText(moved)});
         const reading = fact.usage orelse {
             // Only a device-code sign-in reports usage windows; a browser sign-in sends no usage headers, and an API
             // key or a plain endpoint bills per use with no window to show.
@@ -203,19 +199,6 @@ fn checkText(check: Check, unicode: bool) ?[]const u8 {
                 .unreadable => "answered, but no model list",
             },
         },
-    };
-}
-
-fn movedText(moved: Moved) []const u8 {
-    return switch (moved) {
-        .moving => "saving the new order",
-        .up => "moved up; restart to apply",
-        .down => "moved down; restart to apply",
-        .first => "already first",
-        .last => "already last",
-        .absent => "not in host.json; can't move",
-        .failed => "could not save the new order",
-        .uncertain => "saved, unconfirmed; check first",
     };
 }
 
@@ -426,37 +409,6 @@ test "SUI-250 a check row sits under the connection it asked about, says what to
     }
     try std.testing.expectEqual(@as(usize, 5), buildServed(&rows, &facts, &.{}, now, true).len);
     try std.testing.expectEqual(@as(usize, 5), buildServed(&rows, &facts, &.{ .{}, .{} }, now, true).len);
-}
-
-test "SUI-252 a reorder result sits under the connection it moved, says whether a restart applies it, and fits the narrowest dialog" {
-    const now: u64 = 1_800_000_000;
-    const facts = [_]protocol.ConnectionFact{
-        served("work", "API key", .key_file, null),
-        served("home", "ChatGPT", .chatgpt_plan, null),
-    };
-    const Case = struct { moved: Moved, want: []const u8 };
-    const cases = [_]Case{
-        .{ .moved = .moving, .want = "|  saving the new order" },
-        .{ .moved = .up, .want = "|  moved up; restart to apply" },
-        .{ .moved = .down, .want = "|  moved down; restart to apply" },
-        .{ .moved = .first, .want = "|  already first" },
-        .{ .moved = .last, .want = "|  already last" },
-        .{ .moved = .absent, .want = "|  not in host.json; can't move" },
-        .{ .moved = .failed, .want = "|  could not save the new order" },
-        .{ .moved = .uncertain, .want = "|  saved, unconfirmed; check first" },
-    };
-    var rows: Rows = .{};
-    var buffer: [128]u8 = undefined;
-    for (cases) |case| {
-        const shown = buildServed(&rows, &facts, &.{ .{ .moved = case.moved }, .{} }, now, true);
-        try std.testing.expectEqual(@as(usize, 6), shown.len);
-        try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
-        // With a check too, the check reads first and the move second.
-        const both = buildServed(&rows, &facts, &.{ .{ .check = .{ .done = .reachable }, .moved = case.moved }, .{} }, now, true);
-        try std.testing.expectEqualStrings("|  access ok", text(both[1], &buffer));
-        try std.testing.expectEqualStrings(case.want, text(both[2], &buffer));
-        for (both) |field| try std.testing.expect(rowCells(field) <= 40);
-    }
 }
 
 test "SUI-254 the Host's group sits under every connection after a blank row, its restart line one step in, and fits the narrowest dialog for every outcome the restart reports" {

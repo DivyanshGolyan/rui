@@ -158,7 +158,6 @@ const cores = .{
     .{ "connection_limits.zig", @import("connection_limits.zig") },
     .{ "connection_name.zig", @import("connection_name.zig") },
     .{ "connection_names.zig", @import("connection_names.zig") },
-    .{ "connection_order.zig", @import("connection_order.zig") },
     .{ "connection_pause.zig", @import("connection_pause.zig") },
     .{ "connections_refresh.zig", @import("connections_refresh.zig") },
     .{ "content_string.zig", @import("content_string.zig") },
