@@ -31,12 +31,6 @@ GENERATED = (
 )
 TS_SRC = "clients/ts/src/"
 TS_TEST = re.compile(r"clients/ts/test/[^/]+\.test\.ts")
-NOQA = re.compile(r"noqa: [EW]\d+(?:, [EW]\d+)*")
-SHELLCHECK = re.compile(r"shellcheck disable=(SC\d+(?:,SC\d+)*)")
-GO_DIRECTIVE = re.compile(r"go:(?:build|embed|generate)(?: .*)?")
-TS_EXPECT = re.compile(r"@ts-expect-error(?: .*)?")
-YAML_TAG = re.compile(r"v\d+\.\d+\.\d+")
-ZIG_FMT = ("zig fmt: off", "zig fmt: on")
 ENTRY = re.compile(r"(\S+) ([0-9a-f]{12})")
 HEADER = (
     "# Comments that predate the comment rule. One line per comment: <path> <key>.",
@@ -79,27 +73,15 @@ def _path_class(path):
 
 
 def _is_directive(language, path_class, comment):
-    if comment.form != "line" or len(comment.prose) != 1:
+    kind = lex.directive(language, comment)
+    if kind is None:
         return False
-    text = comment.prose[0]
-    if language in ("python", "shell") and "line_one" in comment.facts:
-        return text.startswith("!/")
-    if language == "python":
-        return NOQA.fullmatch(text) is not None
-    if language == "shell":
-        match = SHELLCHECK.fullmatch(text)
-        return match is not None and set(match.group(1).split(",")) <= SHELLCHECK_STYLE
-    if language == "zig":
-        return text in ZIG_FMT
-    if language == "go":
-        return GO_DIRECTIVE.fullmatch(text) is not None
-    if language == "typescript":
-        if text == "prettier-ignore":
-            return True
-        return path_class == "ts_test" and TS_EXPECT.fullmatch(text) is not None
-    if language == "yaml":
-        return "after_uses" in comment.facts and YAML_TAG.fullmatch(text) is not None
-    return False
+    if kind == "ts_expect":
+        return path_class == "ts_test"
+    if kind == "shellcheck":
+        codes = lex.SHELLCHECK.fullmatch(comment.prose[0]).group(1).split(",")
+        return set(codes) <= SHELLCHECK_STYLE
+    return True
 
 
 def _head(comment):

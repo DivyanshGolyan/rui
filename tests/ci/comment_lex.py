@@ -62,6 +62,12 @@ KEY_BLOCK = re.compile(r":\s+[|>][1-9+-]*$")
 DASH_BLOCK = re.compile(r"(?:^|-\s+)[|>][1-9+-]*$")
 PREFIX = re.compile(r"\s*(?:-\s+)*")
 USES = re.compile(r"(?:^|[\s-])uses:\s+\S")
+NOQA = re.compile(r"noqa: [EW]\d+(?:, [EW]\d+)*")
+SHELLCHECK = re.compile(r"shellcheck disable=(SC\d+(?:,SC\d+)*)")
+GO_DIRECTIVE = re.compile(r"go:(?:build|embed|generate)(?: .*)?")
+TS_EXPECT = re.compile(r"@ts-expect-error(?: .*)?")
+YAML_TAG = re.compile(r"v\d+\.\d+\.\d+")
+ZIG_FMT = ("zig fmt: off", "zig fmt: on")
 
 
 def language(path: str, first_line: str) -> str | None:
@@ -81,12 +87,35 @@ def comments(language: str, source: str) -> list[Comment]:
                              span.group))
     merged: list[_Piece] = []
     for piece in pieces:
-        if merged and _joins(merged[-1], piece):
+        if merged and _joins(language, merged[-1], piece):
             head = merged.pop()
             piece = piece._replace(line=head.line, prose=head.prose + piece.prose,
                                    facts=head.facts | piece.facts)
         merged.append(piece)
     return [Comment(p.line, p.end, p.form, p.trailing, p.prose, p.facts) for p in merged]
+
+
+def directive(language, comment):
+    if comment.form != "line" or len(comment.prose) != 1:
+        return None
+    text = comment.prose[0]
+    if language in ("python", "shell") and "line_one" in comment.facts:
+        return "shebang" if text.startswith("!/") else None
+    if language == "python":
+        return "noqa" if NOQA.fullmatch(text) else None
+    if language == "shell":
+        return "shellcheck" if SHELLCHECK.fullmatch(text) else None
+    if language == "zig":
+        return "zig_fmt" if text in ZIG_FMT else None
+    if language == "go":
+        return "go" if GO_DIRECTIVE.fullmatch(text) else None
+    if language == "typescript":
+        if text == "prettier-ignore":
+            return "prettier"
+        return "ts_expect" if TS_EXPECT.fullmatch(text) else None
+    if language == "yaml":
+        return "yaml_tag" if "after_uses" in comment.facts and YAML_TAG.fullmatch(text) else None
+    return None
 
 
 def without_comments(language: str, source: str) -> str:
@@ -203,7 +232,8 @@ def _clike(source, *, raw_strings, regexes, templates):
     spans = []
     stack = []
     last = ""
-    export_line = False
+    exported = body = declared = False
+    nest = 0
     i, n = 0, len(source)
     while i < n:
         c = source[i]
@@ -211,7 +241,8 @@ def _clike(source, *, raw_strings, regexes, templates):
             i += 1
             continue
         if (i == 0 or source[i - 1] == "\n") and not source.startswith(("//", "/*"), i):
-            export_line = _word(source, i) == "export"
+            if _word(source, i) == "export":
+                exported, body, declared, nest = True, False, False, 0
         if source.startswith("//", i):
             end = source.find("\n", i)
             end = n if end < 0 else end
@@ -248,12 +279,24 @@ def _clike(source, *, raw_strings, regexes, templates):
             last = "v"
         elif c.isalnum() or c in "_$":
             last = _word(source, i)
+            if last == "function" and not declared:
+                body = True
             i += len(last)
         else:
-            if c == "{":
-                stack.append(("{", export_line))
+            if c in "([":
+                nest += 1
+            elif c in ")]":
+                nest = max(nest - 1, 0)
+            elif c == "{":
+                top = not stack and not nest
+                stack.append(("{", top and not declared and exported and not body))
+                declared = declared or top
             elif c == "}" and stack:
                 stack.pop()
+            elif c == ";" and not stack and not nest:
+                exported = body = declared = False
+            elif c == "=" and source.startswith("=>", i) and not declared:
+                body = True
             last = c
             i += 1
     return spans
@@ -449,8 +492,8 @@ def _export_facts(source, end, stack):
     k = _next_code(source, end)
     head = source[source.rfind("\n", 0, k) + 1:k]
     starts_export = not head.strip() and _word(source, k) == "export"
-    inside = any(exported for _, exported in stack)
-    return frozenset({"on_export"}) if starts_export or inside else frozenset()
+    member = len(stack) == 1 and stack[0][1]
+    return frozenset({"on_export"}) if starts_export or member else frozenset()
 
 
 def _next_code(source, i):
@@ -494,9 +537,10 @@ def _trim(lines):
     return tuple(lines)
 
 
-def _joins(head, piece):
+def _joins(language, head, piece):
     return (head.group is not None and head.group == piece.group and not head.trailing and not piece.trailing
-            and head.end + 1 == piece.line and "line_one" not in head.facts | piece.facts)
+            and head.end + 1 == piece.line and "line_one" not in head.facts | piece.facts
+            and directive(language, head) is None and directive(language, piece) is None)
 
 
 def _cut(text, start, end):

@@ -163,6 +163,19 @@ class RefusedTable(unittest.TestCase):
         ("clients/ts/src/wire.ts", "typescript", "// untagged\n", []),
         ("config/ci.yml", "yaml", "steps:\n  - uses: actions/cache@v4  # v4.1.2\n", []),
         ("config/ci.yml", "yaml", "# v4.1.2\nsteps: []\n", ["untagged"]),
+        ("tests/ci/x.py", "python", "# noqa: E501\n# Frobnitz: x\nx = 1\n", ["unknown_subject"]),
+        ("tests/ci/x.py", "python", "# noqa: E501\n# noqa: E502\nx = 1\n", []),
+        ("tests/ci/x.py", "python", "# Linux: the kernel orders it.\n# noqa: E501\nx = 1\n", []),
+        ("tools/x.go", "go", "//go:build linux\n// Frobnitz: x\npackage x\n", ["unknown_subject"]),
+        ("tools/x.go", "go", "//go:generate tool\n//go:build linux\npackage x\n", []),
+        ("scripts/run.sh", "shell", "# shellcheck disable=SC2016\n# shellcheck disable=SC2086\necho ok\n", ["untagged"]),
+        ("clients/ts/src/app.ts", "typescript", "// prettier-ignore\n// Frobnitz: x\nconst a = 1;\n", ["unknown_subject"]),
+        ("clients/ts/test/a.test.ts", "typescript", "// @ts-expect-error not a reason\n// prettier-ignore\nconst a = 1;\n", []),
+        ("clients/ts/src/app.ts", "typescript", "// Linux: the kernel orders it.\n// prettier-ignore\nconst a = 1;\n", []),
+        ("clients/ts/src/app.ts", "typescript", "export function f() {\n  /** Inner. */\n  const a = 1;\n}\n", ["doc_not_exported"]),
+        ("clients/ts/src/app.ts", "typescript", "export type T = {\n  a: {\n    /** Inner. */\n    b: 1;\n  };\n};\n", ["doc_not_exported"]),
+        ("clients/ts/src/app.ts", "typescript", "export type T = {\n  /** Outer. */\n  a: { b: 1 };\n};\n", []),
+        ("clients/ts/src/app.ts", "typescript", "export class A\n  extends B {\n  /** Doc. */\n  m() {}\n}\n", []),
     )
 
     def test_refused_reasons(self):

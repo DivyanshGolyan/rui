@@ -82,6 +82,24 @@ class TypeScriptTest(LexTable):
         ("const a = 1;\n/*\n * Line one.\n * Line two.\n */\nconst b = 2;\n",
          [(2, 5, "block", False, ("Line one.", "Line two."), ())]),
         ("// a\n// b\n", [(1, 2, "line", False, ("a", "b"), ())]),
+        ("// prettier-ignore\n// Keep the table aligned.\nconst t = [1];\n", [
+            (1, 1, "line", False, ("prettier-ignore",), ()),
+            (2, 2, "line", False, ("Keep the table aligned.",), ()),
+        ]),
+        ("// @ts-expect-error\n// Must stay until the types land.\nconst x: number = y;\n", [
+            (1, 1, "line", False, ("@ts-expect-error",), ()),
+            (2, 2, "line", False, ("Must stay until the types land.",), ()),
+        ]),
+        ("// @ts-expect-error\n// prettier-ignore\nconst x = 1;\n", [
+            (1, 1, "line", False, ("@ts-expect-error",), ()),
+            (2, 2, "line", False, ("prettier-ignore",), ()),
+        ]),
+        ("export function f() {\n  // inner\n  return 1;\n}\n", [(2, 2, "line", False, ("inner",), ())]),
+        ("export type T = {\n  // outer\n  a: {\n    // nested\n    b: 1;\n  };\n};\n", [
+            (2, 2, "line", False, ("outer",), ("on_export",)),
+            (4, 4, "line", False, ("nested",), ()),
+        ]),
+        ("export class A\n  extends B {\n  // doc\n  m() {}\n}\n", [(3, 3, "line", False, ("doc",), ("on_export",))]),
     )
 
 
@@ -93,6 +111,22 @@ class GoTest(LexTable):
         ("var r = '/' // tail\n", [(1, 1, "line", True, ("tail",), ())]),
         ("//go:build linux\npackage x\n", [(1, 1, "line", False, ("go:build linux",), ())]),
         ('var s = "a /* b";\n// c\n', [(2, 2, "line", False, ("c",), ())]),
+        ("//go:build linux\n// Only on Linux.\npackage x\n", [
+            (1, 1, "line", False, ("go:build linux",), ()),
+            (2, 2, "line", False, ("Only on Linux.",), ()),
+        ]),
+        ("//go:generate tool\n// Must match the schema.\npackage x\n", [
+            (1, 1, "line", False, ("go:generate tool",), ()),
+            (2, 2, "line", False, ("Must match the schema.",), ()),
+        ]),
+        ("// Must match the schema.\n//go:generate tool\npackage x\n", [
+            (1, 1, "line", False, ("Must match the schema.",), ()),
+            (2, 2, "line", False, ("go:generate tool",), ()),
+        ]),
+        ("//go:build linux\n//go:generate tool\npackage x\n", [
+            (1, 1, "line", False, ("go:build linux",), ()),
+            (2, 2, "line", False, ("go:generate tool",), ()),
+        ]),
     )
 
 
