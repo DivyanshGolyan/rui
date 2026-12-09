@@ -8,9 +8,10 @@
 //! `while`s, `switch`es, `orelse`s, `catch`es, `and`s and `or`s. A `switch` counts once, since it
 //! carries out a decision its operand already holds. `try`, `catch unreachable`, `orelse
 //! unreachable` and a `catch |e| return e` that passes the error on unchanged decide nothing. Nor
-//! does a `catch` whose handler is only a literal, such as `read() catch .unreadable`: it names the
-//! failure as a fact for a core to judge, which is the shell's job, since an error cannot reach a
-//! core as a value any other way.
+//! does a `catch` whose handler is only an enum literal, such as `read() catch .unreadable`: it
+//! names the failure as a fact for a core to judge, which is the shell's job, since an error cannot
+//! reach a core as a value any other way. A handler of `null`, `false`, `0` or a string still
+//! counts: it stands in a value the success path can give, so the shell picks the fallback.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -271,15 +272,9 @@ fn isUnreachable(ast: *const Ast, node: Ast.Node.Index) bool {
     return ast.nodeTag(node) == .unreachable_literal;
 }
 
-/// A literal handler, such as `catch .unreadable` or `catch null`: the failure becomes a fact.
+/// An enum literal handler, such as `catch .unreadable`: the failure becomes a fact of its own.
 fn namesFact(ast: *const Ast, handler: Ast.Node.Index) bool {
-    return switch (ast.nodeTag(handler)) {
-        .enum_literal, .number_literal, .string_literal, .char_literal => true,
-        .identifier => for ([_][]const u8{ "null", "true", "false" }) |name| {
-            if (std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(handler)), name)) break true;
-        } else false,
-        else => false,
-    };
+    return ast.nodeTag(handler) == .enum_literal;
 }
 
 /// `catch unreachable`, or `catch |e| return e`: the error is not handled here.

@@ -131,30 +131,26 @@ test "try, unreachable and passing an error on decide nothing; a switch counts o
         "    _ = .{ a, b };\n    return 0;\n}\n");
 }
 
-test "a catch that only names the failure as a fact decides nothing; one that does more still counts" {
+test "a catch that only names the failure as its own fact decides nothing; a fallback value or more still counts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try expectKeys(arena.allocator(), &.{ "shell.calls", "shell.captures" }, "const std = @import(\"std\");\n" ++
+    const head = "const std = @import(\"std\");\n" ++
         "pub fn go() void {}\n" ++
-        "const Read = enum { ok, unreadable };\n" ++
         "fn get(io: std.Io) !u8 {\n    _ = io;\n    return 1;\n}\n" ++
-        "fn fallback() u8 {\n    return 0;\n}\n" ++
-        // Ten ifs, then failures named as facts by literals: stays at the limit.
+        "fn fallback() u8 {\n    return 0;\n}\n";
+    // Ten ifs, then failures named by enum literals: stays at the limit.
+    try expectKeys(arena.allocator(), &.{}, head ++
         "pub fn names(io: std.Io, n: u8) !u8 {\n" ++ ten ++
-        "\n    const a: ?u8 = get(io) catch null;\n" ++
-        "    const b = get(io) catch 0;\n" ++
-        "    const c = get(io) catch 'x';\n" ++
-        "    const d = get(io) catch false;\n" ++
-        "    const e: Read = get(io) catch .unreadable;\n" ++
-        "    const f = get(io) catch \"none\";\n" ++
-        "    _ = .{ a, b, c, d, e, f };\n    return 0;\n}\n" ++
-        // A handler that calls or uses the error decides: past the limit.
-        "pub fn calls(io: std.Io, n: u8) !u8 {\n" ++ ten ++
-        "\n    const a = get(io) catch fallback();\n" ++
-        "    _ = a;\n    return 0;\n}\n" ++
-        "pub fn captures(io: std.Io, n: u8) !u8 {\n" ++ ten ++
-        "\n    const a = get(io) catch |err| @intFromError(err);\n" ++
-        "    _ = a;\n    return 0;\n}\n");
+        "\n    const a = get(io) catch .unreadable;\n" ++
+        "    const b = get(io) catch .failed;\n" ++
+        "    _ = .{ a, b };\n    return 0;\n}\n");
+    // Ten ifs, then one handler of each other shape: each passes the limit.
+    const handlers = [_][]const u8{ "null", "false", "true", "0", "\"none\"", "'x'", "fallback()", "|err| @intFromError(err)", "|err| if (err == error.Overflow) 1 else 2", "(.unreadable)", "undefined" };
+    for (handlers) |handler| {
+        errdefer std.debug.print("handler: {s}\n", .{handler});
+        const source = try std.fmt.allocPrint(arena.allocator(), "{s}pub fn handles(io: std.Io, n: u8) !u8 {{\n{s}\n    const a = get(io) catch {s};\n    _ = a;\n    return 0;\n}}\n", .{ head, ten, handler });
+        try expectKeys(arena.allocator(), &.{"shell.handles"}, source);
+    }
 }
 
 test "a function only test code runs is not flagged" {
