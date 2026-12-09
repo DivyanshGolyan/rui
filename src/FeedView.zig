@@ -1971,7 +1971,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     anchor.anchor = .{ .at = .{ .key = .{ .position = 30 }, .line = 1 } };
     const open = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings(" ", testCell(open, 0, 0));
-    try std.testing.expectEqualStrings("b", testCell(open, 0, 2));
+    try std.testing.expectEqualStrings("b", testCell(open, 0, 6));
     try window.toggleGroup(.{ .position = 20 });
     const closed = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings("✓", testCell(closed, 0, 0));
