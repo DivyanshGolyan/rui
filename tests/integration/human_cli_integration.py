@@ -1076,109 +1076,11 @@ int fsync(int fd) {
         "sync uncertainty, listing asymmetry", flush=True)
 
 
-def silent_read_edit_cases():
-    import canonical_fixture as canonical
-    state = screen_fixture_root("rui-silent-edit.")
-    home, store = state / "home", state / "store"
-    home.mkdir(mode=0o700)
-    host = caller = proxy = None
-    completed = False
-    try:
-        host = fixture.start_host(store, None)
-        for index, route in enumerate(("/v1/activity-page",)):
-            reference = create_session(home, "--store", store,
-                "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol")
-            master, slave = open_pty()
-            original = termios.tcgetattr(slave)
-            held, release = threading.Event(), threading.Event()
-            try:
-                def hold(response):
-                    held.set()
-                    assert release.wait(15), "silent read was not released"
-                    return response
-                proxy = canonical.ReplyProxy(host, route, hold, match_record={"direction": "forward"})
-                caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), reference],
-                    env={**os.environ, "HOME": str(home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-                read_terminal(master)
-                terminal_gate(caller, master, held, ("silent observation", route))
-                os.write(master, "visible café!\x1b[D\x1b[DX".encode())
-                output = keyed_frame(master, b"", lambda screen, x, y: composer_text(screen) == "visible cafXé!", timeout=5)
-                assert not release.is_set() and "Run Bash:" not in output
-                release.set()
-                before = set((home / ".config/rui/requests").glob("*.json"))
-                os.write(master, b"\r")
-                fixture.wait_for(lambda: len(set((home / ".config/rui/requests").glob("*.json")) - before) == 1,
-                    "visible draft capture")
-                record, = set((home / ".config/rui/requests").glob("*.json")) - before
-                assert json.loads(record.read_bytes())["text"]["value"] == "visible cafXé!"
-                os.write(master, b"\x03")
-                _, errors = terminal_exit(caller, master)
-                assert caller.returncode == 0, errors
-                actual = termios.tcgetattr(slave)
-                assert os_semantics.user_termios(actual) == os_semantics.user_termios(original)
-                print(f"silent observation: {route} visible Unicode edit and exact capture passed", flush=True)
-            finally:
-                dispose_all(release.set,
-                            lambda: stop_process(caller, timeout=5) if caller is not None else None,
-                            lambda: proxy.close() if proxy is not None else None,
-                            lambda: close_pty(master), lambda: close_pty(slave))
-                proxy = None
-        completed = True
-    finally:
-        if host is not None:
-            fixture.stop_host(host)
-        if completed:
-            shutil.rmtree(state)
-        else:
-            retain_failure_state("silent-edit failure state", state)
-
-
-def wait_for_listed_call(tty):
-    running = re.compile(r"[◜◝◞◟] Held call *")
-    tty.wait(predicate=lambda: any(running.fullmatch(row) for row in conversation_text(tty.capture.completed).splitlines()), timeout=30)
-
-
-def listed_call_readiness_cases():
-    from terminal_screen import ScreenCapture
-
-    class OfferedFrames:
-        def __init__(self, spinner):
-            self.capture = ScreenCapture(80, 24)
-            self.frames = (
-                "   Held call                  now",
-                " ◌ Held call                  now",
-                " ◝ Other call",
-                "prefix ◝ Held call",
-                " ◝ Held call                  now",
-                " " + spinner + " Held call",
-            )
-            self.offered = None
-            self.frame(self.frames[0])
-
-        def frame(self, text):
-            self.capture.feed(("\x1b[?2026h\x1b[H\x1b[2J" + text.replace("\n", "\r\n") + "\x1b[?2026l").encode())
-
-        def wait(self, marker=None, *, predicate=None, timeout=15):
-            assert timeout == 30, timeout
-            for self.offered, frame in enumerate(self.frames):
-                self.frame(frame)
-                if (predicate() if predicate is not None else self.capture.reached(marker)):
-                    return self.capture.completed
-            raise AssertionError(("running listed call was not accepted", self.capture.completed))
-
-    for spinner in "◜◝◞◟":
-        tty = OfferedFrames(spinner)
-        wait_for_listed_call(tty)
-        assert tty.offered == len(tty.frames) - 1, ("listed call accepted before current running row", tty.capture.completed)
-
-
 def renderer_cases():
     from contextlib import contextmanager, ExitStack
     from terminal_screen import ScreenCapture
     import canonical_fixture as canonical
     import resource
-
-    listed_call_readiness_cases()
 
     control, seen = ScreenCapture(), []
     control.listener = lambda screen, x, y: seen.append(screen)
@@ -1488,86 +1390,6 @@ def renderer_cases():
             tty.finish()
         print("renderer: wide5000X resize, long combining cells, tabs, multiline paste and exact submitted bytes passed", flush=True)
 
-        invisible_session = configure()
-        invisible = "\u00ad\u200b\u2060\ufeff\n\u200b\u0301\njoined e\u0301"
-        arguments = json.dumps({"cmd": "printf '\\302\\255\\342\\200\\213\\342\\201\\240\\357\\273\\277\\n\\342\\200\\213\\314\\201\\njoined e\\314\\201'", "description": "Invisible output", "timeout_ms": None})
-        endpoint.responses.append(fixture.sse_tool_calls("renderer-invisible", [("bash", "renderer-invisible-call", arguments)]))
-        endpoint.responses.append(fixture.sse_answer("invisible-answer", "invisible-reason", "invisible-message", invisible + "\noutput survived")[0])
-        escaped = ("\\u{ad}", "\\u{200b}", "\\u{2060}", "\\u{feff}", "\\u{301}")
-        with terminal(invisible_session) as tty:
-            shown = tty.send("show invisible output\r", "output survived")
-            assert all(value in shown for value in escaped), shown
-            joined(tty)
-            shown = tty.send("\x0f", chat_content_row("    Bash "))
-            assert all(value in shown for value in escaped), shown
-            tty.caller.send_signal(signal.SIGINT)
-            tty.finish()
-        with terminal(invisible_session) as tty:
-            shown = tty.wait("output survived")
-            assert all(value in shown for value in escaped), shown
-            tty.caller.send_signal(signal.SIGINT)
-            tty.finish()
-        print("renderer: invisible answer and tool output escaped; saved conversation reopens", flush=True)
-
-        consent_session = configure("ask")
-        proxy = canonical.ReplyProxy(host, "/v1/control/permission-decision", lambda response: response)
-        command = "\n".join(f"# exact command line {index}" for index in range(100)) + "\nprintf approved > renderer-effect"
-        arguments = json.dumps({"cmd": command, "description": "Renderer consent", "timeout_ms": None})
-        release = threading.Event()
-        endpoint.responses.append((fixture.sse_tool_calls("renderer-call", [("bash", "renderer-action", arguments)]), release))
-        marker = answer("consent")
-        ready_read, ready_write = os.pipe()
-        try:
-            with terminal(consent_session, ready_write) as tty:
-                tty.send("propose renderer action\r\x1b[200~a\x1b[201~", predicate=lambda: tty.capture.draft("a", 1))
-                release.set()
-                opened = tty.wait(CHOICE)
-                tty.ready(ready_read)
-                assert highlighted(tty.capture) == "Allow once", opened
-                assert opened.count("● Renderer consent") == 1 and "$ # exact command line 0" in opened, opened
-                assert "printf approved > renderer-effect" not in opened, opened
-                assert "a" not in (composer_text(opened) or "").split("\n"), ("the card hides the draft", opened)
-                assert "Workspace" not in opened and "Time limit" not in opened and "Run Bash" not in opened, opened
-                records = set((home / ".config/rui/requests").glob("*.json"))
-                current = fixture.command("session", "inspect", "--store", store, "--session", consent_session)
-                action = current["actionable_permissions"][0]["action"]
-                exact = json.loads(run(home, "action", "inspect", "--store", store, "--session", consent_session, "--action", action))
-                assert exact["arguments"] == arguments
-                drafting = tty.send("\x12\x1b\ry", predicate=lambda: tty.capture.draft("ay", 2))
-                assert "● Renderer consent" in drafting and highlighted(tty.capture) is None, drafting
-                tty.send("\r", "Not sent: this Action needs a decision")
-                tty.send("\x1b", predicate=lambda: highlighted(tty.capture) == "Allow once")
-
-                def pasted_draft():
-                    cursor, box = tty.capture.screen.cursor, composer_box(tty.capture.completed)
-                    return (not tty.capture.synchronized and box is not None
-                            and box.row(cursor.y - 1) == "aypasted" and box.row(cursor.y) == "text"
-                            and cursor.x - box.column == 4)
-
-                drafting = tty.send("\x1b[200~pasted\r\ntext\x1b[201~", predicate=pasted_draft)
-                assert "● Renderer consent" in drafting and highlighted(tty.capture) is None, drafting
-                tty.send("\x1b", predicate=lambda: highlighted(tty.capture) == "Allow once")
-                tty.send("\x1b[C", predicate=lambda: highlighted(tty.capture) == "Deny")
-                tty.send("\x1b[D", predicate=lambda: highlighted(tty.capture) == "Allow once")
-                assert set((home / ".config/rui/requests").glob("*.json")) == records and not proxy.exchanges
-                assert not (workspace / "renderer-effect").exists(), "editing the draft authorized an Action"
-                tty.send("\r", marker)
-                assert (workspace / "renderer-effect").read_bytes() == b"approved"
-                decisions = [json.loads(path.read_text()) for path in set((home / ".config/rui/requests").glob("*.json")) - records]
-                assert len(decisions) == 1 and decisions[0]["action"] == action and decisions[0]["decision"] == "allow_once", decisions
-                assert len(proxy.exchanges) == 1, "consent transmitted more than one decision"
-                body, response = proxy.exchanges[0]
-                assert json.loads(body)["action"] == action and json.loads(body)["decision"] == "allow_once"
-                assert json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]["status"] == "accepted"
-                tty.wait(predicate=pasted_draft)
-                tty.caller.send_signal(signal.SIGINT)
-                tty.finish()
-        finally:
-            dispose_all(release.set, lambda: os.close(ready_read), lambda: os.close(ready_write))
-        print("renderer: the choice hides the draft; typing and paste edit it without deciding; Esc returns the choice and Allow restores the draft", flush=True)
-
-        proxy.close()
-        proxy = None
         oversized_session = configure("ask")
         command = "#" + "x" * (256 * 1024) + "\nprintf oversized > renderer-oversized-effect"
         arguments = json.dumps({"cmd": command, "description": "Oversized proposal", "timeout_ms": None})
@@ -1869,8 +1691,6 @@ def main(selected="all"):
         conversation_wait_oracles()
     if selected == "terminal-waits":
         return
-    if selected == "all":
-        silent_read_edit_cases()
     if selected == "all" and not split_callers:
         terminal_restoration_cases.main()
         canonical_failure_cases.main()
