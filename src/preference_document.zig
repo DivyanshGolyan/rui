@@ -196,6 +196,21 @@ fn decodeLayout(bytes: []const u8, number: usize, connection_key: []const u8) !V
 pub const Failure = struct {
     saved: bool = false,
     reason: ?[]const u8 = null,
+
+    pub fn setupReport(self: Failure, changed: bool, code: []const u8) SetupReport {
+        return .{ .failure = self, .changed = changed, .code = code };
+    }
+};
+
+pub const SetupReport = struct {
+    failure: Failure,
+    changed: bool,
+    code: []const u8,
+
+    pub fn format(self: SetupReport, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.failure.reason) |reason| return writer.print("rui: setup: {s}; {s}\n", .{ reason, if (self.failure.saved) "no Session changed." else "no preferences saved." });
+        try writer.print("rui: setup {s}: {s}; inspect HOME/.config/rui/preferences and its private directory before retrying. No alternate Store selected.\n", .{ if (self.changed) "save failed" else "read failed", self.code });
+    }
 };
 
 pub fn failure(err: anyerror) Failure {
@@ -492,4 +507,24 @@ test "an edit is refused before any write when it names a malformed connection, 
     };
     inline for (cases) |case| try std.testing.expectError(case[1], validateEdit(case[0]));
     try validateEdit(.{ .provider = .{ .set = "codex" }, .model = .{ .set = "gpt-6-luna" }, .store = .{ .set = "/store" } });
+}
+
+test "a setup failure names its reason, or says whether the save or the read failed" {
+    const cases = [_]struct { err: anyerror, changed: bool, code: []const u8 = "preferences_unavailable", line: []const u8 }{
+        .{ .err = error.PreferenceDirectorySyncFailed, .changed = true, .line = "rui: setup: durability unconfirmed; inspect HOME/.config/rui/preferences before another update; no Session changed.\n" },
+        .{ .err = error.InvalidPreferenceModel, .changed = true, .line = "rui: setup: a model ID is 1–256 printable non-space ASCII bytes; no preferences saved.\n" },
+        .{ .err = error.UnsupportedPreferenceModel, .changed = false, .line = "rui: setup: a model ID is 1–256 printable non-space ASCII bytes; no preferences saved.\n" },
+        .{ .err = error.PreferenceProviderRequired, .changed = true, .line = "rui: setup: a model needs a provider: " ++ provider_names ++ "; no preferences saved.\n" },
+        .{ .err = error.UnsupportedPreferenceProvider, .changed = true, .line = "rui: setup: the provider must be " ++ provider_names ++ "; no preferences saved.\n" },
+        .{ .err = error.InvalidPreferenceStore, .changed = true, .line = "rui: setup: the Store must be an existing private, canonicalizable absolute directory; no preferences saved.\n" },
+        .{ .err = error.FileNotFound, .changed = false, .line = "rui: setup: the Store must be an existing private, canonicalizable absolute directory; no preferences saved.\n" },
+        .{ .err = error.AccessDenied, .changed = true, .line = "rui: setup save failed: preferences_unavailable; inspect HOME/.config/rui/preferences and its private directory before retrying. No alternate Store selected.\n" },
+        .{ .err = error.InvalidPreferences, .changed = false, .code = "preferences_invalid", .line = "rui: setup read failed: preferences_invalid; inspect HOME/.config/rui/preferences and its private directory before retrying. No alternate Store selected.\n" },
+    };
+    for (cases) |case| {
+        var buffer: [512]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try writer.print("{f}", .{failure(case.err).setupReport(case.changed, case.code)});
+        try std.testing.expectEqualStrings(case.line, writer.buffered());
+    }
 }

@@ -83,6 +83,23 @@ pub fn select(kind: Kind, picked: Picked) ?Selection {
     return picked.queue.batch(oldest.?, if (picked.facts.turn) |turn| turn.id else null);
 }
 
+pub const Preparation = struct { kind: ?Kind, pending: bool, ready: bool };
+
+pub const Gate = union(enum) { yield, drop, wait, admit: Kind };
+
+pub fn heldByPause(kind: ?Kind, turns_paused: bool) bool {
+    return turns_paused and kind == .message;
+}
+
+pub fn gate(requested: Kind, preparation: Preparation, turns_paused: bool) Gate {
+    if (preparation.pending) if (preparation.kind) |kind| {
+        if ((kind == .tool_continuation) != (requested == .tool_continuation)) return .yield;
+        if (heldByPause(kind, turns_paused)) return .drop;
+        if (!preparation.ready) return .wait;
+    };
+    return .{ .admit = preparation.kind orelse requested };
+}
+
 fn queued(admission: u64, skills: u64) Queued {
     return .{ .admission = admission, .retry = false, .skills = skills };
 }
@@ -163,4 +180,43 @@ test "a continuation takes the open Turn's own input range, unless input waits f
     try std.testing.expectEqual(@as(?Selection, continued), select(.tool_continuation, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.message, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.tool_continuation, picking(turn, &.{queued(9, 0)})));
+}
+
+test "a pending model preparation gates admission: another kind yields, a paused Host drops a plain message, an unready one waits, and a ready one admits its own kind" {
+    const Row = struct { requested: Kind, preparation: Preparation, paused: bool, gate: Gate };
+    const idle: Preparation = .{ .kind = null, .pending = false, .ready = false };
+    const rows = [_]Row{
+        .{ .requested = .message, .preparation = idle, .paused = false, .gate = .{ .admit = .message } },
+        .{ .requested = .open_turn_message, .preparation = idle, .paused = true, .gate = .{ .admit = .open_turn_message } },
+        .{ .requested = .tool_continuation, .preparation = idle, .paused = false, .gate = .{ .admit = .tool_continuation } },
+        .{ .requested = .tool_continuation, .preparation = .{ .kind = .message, .pending = false, .ready = false }, .paused = true, .gate = .{ .admit = .message } },
+        .{ .requested = .message, .preparation = .{ .kind = .open_turn_message, .pending = false, .ready = true }, .paused = false, .gate = .{ .admit = .open_turn_message } },
+        .{ .requested = .message, .preparation = .{ .kind = null, .pending = true, .ready = true }, .paused = true, .gate = .{ .admit = .message } },
+        .{ .requested = .tool_continuation, .preparation = .{ .kind = .message, .pending = true, .ready = true }, .paused = false, .gate = .yield },
+        .{ .requested = .tool_continuation, .preparation = .{ .kind = .open_turn_message, .pending = true, .ready = true }, .paused = true, .gate = .yield },
+        .{ .requested = .message, .preparation = .{ .kind = .tool_continuation, .pending = true, .ready = false }, .paused = true, .gate = .yield },
+        .{ .requested = .open_turn_message, .preparation = .{ .kind = .tool_continuation, .pending = true, .ready = true }, .paused = false, .gate = .yield },
+        .{ .requested = .message, .preparation = .{ .kind = .message, .pending = true, .ready = true }, .paused = true, .gate = .drop },
+        .{ .requested = .open_turn_message, .preparation = .{ .kind = .message, .pending = true, .ready = false }, .paused = true, .gate = .drop },
+        .{ .requested = .open_turn_message, .preparation = .{ .kind = .open_turn_message, .pending = true, .ready = false }, .paused = true, .gate = .wait },
+        .{ .requested = .tool_continuation, .preparation = .{ .kind = .tool_continuation, .pending = true, .ready = false }, .paused = true, .gate = .wait },
+        .{ .requested = .message, .preparation = .{ .kind = .message, .pending = true, .ready = false }, .paused = false, .gate = .wait },
+        .{ .requested = .open_turn_message, .preparation = .{ .kind = .message, .pending = true, .ready = true }, .paused = false, .gate = .{ .admit = .message } },
+        .{ .requested = .message, .preparation = .{ .kind = .open_turn_message, .pending = true, .ready = true }, .paused = true, .gate = .{ .admit = .open_turn_message } },
+        .{ .requested = .tool_continuation, .preparation = .{ .kind = .tool_continuation, .pending = true, .ready = true }, .paused = true, .gate = .{ .admit = .tool_continuation } },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.gate, gate(row.requested, row.preparation, row.paused));
+}
+
+test "a paused Host holds only a plain message preparation" {
+    const Row = struct { kind: ?Kind, paused: bool, held: bool };
+    const rows = [_]Row{
+        .{ .kind = .message, .paused = true, .held = true },
+        .{ .kind = .message, .paused = false, .held = false },
+        .{ .kind = .open_turn_message, .paused = true, .held = false },
+        .{ .kind = .tool_continuation, .paused = true, .held = false },
+        .{ .kind = null, .paused = true, .held = false },
+        .{ .kind = null, .paused = false, .held = false },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.held, heldByPause(row.kind, row.paused));
 }

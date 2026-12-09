@@ -94,14 +94,12 @@ fn input(init: std.process.Init, settings: *hs.Settings, path: []const u8, value
         gpa.free(bytes);
     }
     const json = try parse(gpa, bytes, failure);
-    for (hs.leaves) |leaf| {
-        if (std.mem.eql(u8, leaf.kind, "path") and hs.leafMatches(leaf.pattern, path)) {
-            try assign(settings, init.gpa, path, leaf.sample_text, failure);
-            const dot = std.mem.lastIndexOfScalar(u8, path, '.').?;
-            var child: std.json.Value = .{ .object = .{} };
-            try child.object.put(gpa, path[dot + 1 ..], json);
-            return assign(settings, init.gpa, path[0..dot], try encoded(gpa, child), failure);
-        }
+    if (hs.pathLeaf(path)) |leaf| {
+        try assign(settings, init.gpa, path, leaf.sample_text, failure);
+        const dot = std.mem.lastIndexOfScalar(u8, path, '.').?;
+        var child: std.json.Value = .{ .object = .{} };
+        try child.object.put(gpa, path[dot + 1 ..], json);
+        return assign(settings, init.gpa, path[0..dot], try encoded(gpa, child), failure);
     }
     try assign(settings, init.gpa, path, bytes, failure);
 }
@@ -245,36 +243,12 @@ fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, v
         try input(init, settings, path, given, failure);
         const all = try complete(gpa, settings, failure);
         const admitted = lookup(all, path) orelse return invalid(failure, "settings", "assignment did not produce a setting");
-        if (std.mem.startsWith(u8, path, "store.")) {
-            const selected_store = lookup(all, "store").?;
-            if (document.object.getPtr("store")) |old| {
-                if (old.* == .object) {
-                    var keys = old.object.iterator();
-                    while (keys.next()) |entry| if (!selected_store.object.contains(entry.key_ptr.*)) {
-                        _ = old.object.swapRemove(entry.key_ptr.*);
-                        break;
-                    };
-                }
-            }
-        }
+        if (hs.supersededStoreKind(path, document, all)) |kind| _ = document.object.getPtr("store").?.object.swapRemove(kind);
         try editProviders(gpa, &document, path, admitted, automatic_set);
     } else {
         const all = try complete(gpa, settings, failure);
-        if (lookup(all, path)) |existing| {
-            var sample = try encoded(gpa, existing);
-            for (hs.leaves) |leaf| if (std.mem.eql(u8, leaf.kind, "path") and hs.leafMatches(leaf.pattern, path)) {
-                sample = try gpa.dupe(u8, leaf.sample_text);
-                break;
-            };
-            try assign(settings, init.gpa, path, sample, failure);
-        } else {
-            var sample: []const u8 = "null";
-            for (hs.leaves) |leaf| if (hs.leafMatches(leaf.pattern, path)) {
-                sample = leaf.sample_text;
-                break;
-            };
-            try assign(settings, init.gpa, path, sample, failure);
-        }
+        const saved_value = if (lookup(all, path)) |existing| try encoded(gpa, existing) else null;
+        try assign(settings, init.gpa, path, hs.unsetSample(path, saved_value), failure);
         try editProviders(gpa, &document, path, null, automatic_set);
     }
     return try encodeSaved(init, gpa, document, settings, failure);
@@ -509,7 +483,77 @@ const ConnectionIntent = union(enum) {
         action: union(enum) { change: ConnectionChange, confirm: @FieldType(PublicationCheck, "expected") },
     };
     const Guided = struct { endpoint: []const u8, key: ConnectionKey, publish: *const fn () bool };
+
+    const Files = struct { parent: enum { create, open, open_or_conflict }, key_name: ?[]const u8 };
+
+    fn files(self: *const ConnectionIntent) Files {
+        return switch (self.*) {
+            .guided => .{ .parent = .create, .key_name = "openai" },
+            .replace => .{ .parent = .create, .key_name = null },
+            .confirm_guided => .{ .parent = .open, .key_name = null },
+            .named => |*named| switch (named.action) {
+                .confirm => .{ .parent = .open_or_conflict, .key_name = null },
+                .change => |change| .{
+                    .parent = if (change == .add) .create else .open_or_conflict,
+                    .key_name = if (pastesKey(change)) named.name.slice() else null,
+                },
+            },
+        };
+    }
+
+    fn pastesKey(change: ConnectionChange) bool {
+        const credential = switch (change) {
+            .add => |add| add.credential,
+            .edit => |edit| edit.patch.credential orelse return false,
+            .remove => return false,
+        };
+        return credential == .pasted_key;
+    }
 };
+
+test "a connection publication creates the settings directory only for a new entry, names a key file only for a pasted key, and reads a vanished directory as a conflict only for a named entry" {
+    const name = served_connection.Name.parse("gateway").?;
+    const revision: SavedRevision = @splat(7);
+    const add = struct {
+        fn of(credential: CredentialEdit) ConnectionChange {
+            return .{ .add = .{ .label = "Gateway", .base_url = "https://example.test/v1", .credential = credential, .dialect = .@"open-responses/1" } };
+        }
+    }.of;
+    const edit = struct {
+        fn of(credential: ?CredentialEdit) ConnectionChange {
+            return .{ .edit = .{ .expected = @splat(7), .patch = .{ .credential = credential } } };
+        }
+    }.of;
+    const guide: ConnectionIntent.Guided = .{ .endpoint = openai_endpoint, .key = .{ .provided = "sk" }, .publish = struct {
+        fn publish() bool {
+            return true;
+        }
+    }.publish };
+    const connection: Connection = .{};
+    const Row = struct { intent: ConnectionIntent, parent: @FieldType(ConnectionIntent.Files, "parent"), key_name: ?[]const u8 };
+    const rows = [_]Row{
+        .{ .intent = .{ .guided = guide }, .parent = .create, .key_name = "openai" },
+        .{ .intent = .{ .replace = null }, .parent = .create, .key_name = null },
+        .{ .intent = .{ .replace = "[]" }, .parent = .create, .key_name = null },
+        .{ .intent = .{ .confirm_guided = &connection }, .parent = .open, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .confirm = .{ .entry = revision } } } }, .parent = .open_or_conflict, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .confirm = .retired } } }, .parent = .open_or_conflict, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = add(.{ .pasted_key = "sk" }) } } }, .parent = .create, .key_name = "gateway" },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = add(.keyless) } } }, .parent = .create, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = add(.{ .file = "/key" }) } } }, .parent = .create, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = add(.{ .environment = "KEY" }) } } }, .parent = .create, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = add(.{ .command = "pass" }) } } }, .parent = .create, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = edit(.{ .pasted_key = "sk" }) } } }, .parent = .open_or_conflict, .key_name = "gateway" },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = edit(.keyless) } } }, .parent = .open_or_conflict, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = edit(null) } } }, .parent = .open_or_conflict, .key_name = null },
+        .{ .intent = .{ .named = .{ .name = name, .action = .{ .change = .{ .remove = revision } } } }, .parent = .open_or_conflict, .key_name = null },
+    };
+    for (&rows) |*row| {
+        const files = row.intent.files();
+        try std.testing.expectEqual(row.parent, files.parent);
+        if (row.key_name) |want| try std.testing.expectEqualStrings(want, files.key_name.?) else try std.testing.expectEqual(null, files.key_name);
+    }
+}
 
 const ConnectionReceipt = union(enum) {
     named: PublicationCheck,
@@ -886,29 +930,18 @@ fn publishConnectionChange(init: std.process.Init, dir: []const u8, intent: Conn
     const target = try savedPath(init, gpa, dir);
     const parent = std.fs.path.dirname(target).?;
     const open: std.Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
-    const add = intent == .named and intent.named.action == .change and intent.named.action.change == .add;
-    var directory = if (add or intent == .guided or intent == .replace)
-        try std.Io.Dir.cwd().createDirPathOpen(init.io, parent, .{ .permissions = .fromMode(0o700), .open_options = open })
-    else
-        std.Io.Dir.cwd().openDir(init.io, parent, open) catch |err| switch (err) {
-            error.FileNotFound => if (intent == .named) return .{ .conflict = null } else return err,
+    const files = intent.files();
+    var directory = switch (files.parent) {
+        .create => try std.Io.Dir.cwd().createDirPathOpen(init.io, parent, .{ .permissions = .fromMode(0o700), .open_options = open }),
+        .open => try std.Io.Dir.cwd().openDir(init.io, parent, open),
+        .open_or_conflict => std.Io.Dir.cwd().openDir(init.io, parent, open) catch |err| switch (err) {
+            error.FileNotFound => return .{ .conflict = null },
             else => return err,
-        };
+        },
+    };
     defer directory.close(init.io);
     var ctx: ConnectionTransaction = .{ .init = init, .gpa = gpa, .dir = dir, .directory = directory, .intent = intent, .failure = failure, .fault = fault };
-    const key_name: ?[]const u8 = switch (intent) {
-        .guided => "openai",
-        .named => |*named| if (named.action == .change) source: {
-            const credential = switch (named.action.change) {
-                .add => |change| change.credential,
-                .edit => |change| change.patch.credential,
-                .remove => null,
-            };
-            break :source if (credential != null and credential.? == .pasted_key) named.name.slice() else null;
-        } else null,
-        else => null,
-    };
-    if (key_name) |name| try ctx.key_path.set(try newConnectionKeyPath(init, gpa, parent, name));
+    if (files.key_name) |name| try ctx.key_path.set(try newConnectionKeyPath(init, gpa, parent, name));
     const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
     const publication = credentials.editPrivate(target, buffer, &ctx, ConnectionTransaction.apply, fault.document) catch |cause| {
         if (!ctx.staged) return cause;

@@ -28,20 +28,29 @@ pub const Step = union(enum) {
         source: Source,
         must_exist: bool,
     },
-    refused: union(enum) { invalid_address, home_required, preferences: anyerror },
+    refused: Refusal,
 };
 
+pub const Refusal = union(enum) { invalid_address, home_required, preferences: anyerror };
+
 pub fn next(sources: Sources) Step {
-    if (sources.explicit) |path| return .{ .selected = .{ .path = .{ .given = path }, .source = .option, .must_exist = false } };
-    if (sources.env_store) |path| {
-        const address = sources.env_address orelse return .{ .refused = .invalid_address };
-        const handle = sources.env_handle orelse return .{ .refused = .invalid_address };
-        if (path.len == 0 or handle.len == 0 or !session_id.valid(address)) return .{ .refused = .invalid_address };
-        return .{ .selected = .{ .path = .{ .given = path }, .source = .inherited, .must_exist = true } };
+    if (sources.explicit == null) {
+        if (sources.env_store) |path| {
+            const address = sources.env_address orelse return .{ .refused = .invalid_address };
+            const handle = sources.env_handle orelse return .{ .refused = .invalid_address };
+            if (path.len == 0 or handle.len == 0 or !session_id.valid(address)) return .{ .refused = .invalid_address };
+        } else {
+            if (sources.env_address != null or sources.env_handle != null) return .{ .refused = .invalid_address };
+            if (sources.home == null) return .{ .refused = .home_required };
+        }
     }
-    if (sources.env_address != null or sources.env_handle != null) return .{ .refused = .invalid_address };
-    if (sources.home == null) return .{ .refused = .home_required };
-    switch (sources.saved orelse return .load_saved) {
+    return chosen(sources.explicit, sources.env_store, sources.saved);
+}
+
+pub fn chosen(explicit: ?[]const u8, env_store: ?[]const u8, saved: ?SavedStore) Step {
+    if (explicit) |path| return .{ .selected = .{ .path = .{ .given = path }, .source = .option, .must_exist = false } };
+    if (env_store) |path| return .{ .selected = .{ .path = .{ .given = path }, .source = .inherited, .must_exist = true } };
+    switch (saved orelse return .load_saved) {
         .none => return .{ .selected = .{ .path = .home_default, .source = .home, .must_exist = false } },
         .path => |path| return .{ .selected = .{ .path = .{ .given = path }, .source = .saved, .must_exist = true } },
         .failed => |err| return .{ .refused = .{ .preferences = err } },
@@ -79,9 +88,7 @@ fn expectSelected(expected_path: ?[]const u8, expected_source: Source, expected_
     }
 }
 
-const Refusal = std.meta.Tag(@FieldType(Step, "refused"));
-
-fn expectRefusal(expected: Refusal, actual: Step) !void {
+fn expectRefusal(expected: std.meta.Tag(Refusal), actual: Step) !void {
     switch (actual) {
         .refused => |refused| try std.testing.expectEqual(expected, std.meta.activeTag(refused)),
         else => return error.ExpectedRefusal,
@@ -157,4 +164,17 @@ test "CLI-25 an invocation selects one Store by a fixed order" {
     for (paths) |explicit| for (env_stores) |env_store| for (addresses) |address| for (handles) |handle| for (homes) |home| for (saved_states) |saved| {
         try checkRule(explicit, env_store, address, handle, home, saved);
     };
+}
+
+test "an unchecked choice takes the option, then the inherited Store, then the saved Store, then the home default" {
+    try expectSelected("/opt/s", .option, false, chosen("/opt/s", "/inh", SavedStore{ .path = "/saved" }));
+    try expectSelected("/opt/s", .option, false, chosen("/opt/s", null, SavedStore{ .failed = error.AccessDenied }));
+    try expectSelected("", .option, false, chosen("", "/inh", null));
+    try expectSelected("/inh", .inherited, true, chosen(null, "/inh", SavedStore{ .path = "/saved" }));
+    try expectSelected("/inh", .inherited, true, chosen(null, "/inh", SavedStore{ .failed = error.AccessDenied }));
+    try expectSelected("", .inherited, true, chosen(null, "", null));
+    try expectLoadSaved(chosen(null, null, null));
+    try expectSelected("/saved", .saved, true, chosen(null, null, SavedStore{ .path = "/saved" }));
+    try expectSelected(null, .home, false, chosen(null, null, SavedStore.none));
+    try std.testing.expectEqual(error.InvalidPreferences, chosen(null, null, SavedStore{ .failed = error.InvalidPreferences }).refused.preferences);
 }

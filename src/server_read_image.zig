@@ -80,13 +80,9 @@ pub const Calls = struct {
         active.* = .{ .store = parts.store };
         active.attempt = switch (action_attempt.admit(parts, call, 300_000, labels)) {
             .attempt => |attempt| attempt,
-            .busy, .refused => {
+            .declined => |declined| {
                 results.allocator.destroy(active);
-                return .retry_later;
-            },
-            .none, .unattached => {
-                results.allocator.destroy(active);
-                return .admitted;
+                return declined.answer(.hosted_call);
             },
         };
         prepare(results, active) catch |err| {

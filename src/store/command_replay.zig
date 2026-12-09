@@ -1,5 +1,6 @@
 const std = @import("std");
 const cli_value = @import("../cli_value.zig");
+const SkillsReloadStatus = @import("../mutation_answer.zig").SkillsReloadStatus;
 
 pub fn codeOf(kind: cli_value.CommandKind) u8 {
     return switch (kind) {
@@ -44,6 +45,22 @@ pub fn classify(
         !std.mem.eql(u8, &existing.digest, digest)) return .conflict;
     if (existing.accepted) return .accepted;
     return .{ .rejected = rejectionOf(Rejection, existing.code) orelse return error.CorruptStore };
+}
+
+pub fn skillsCode(status: SkillsReloadStatus) []const u8 {
+    return switch (status) {
+        .reloaded => "skills_reloaded",
+        .unchanged => "skills_unchanged",
+    };
+}
+
+pub fn skillsOf(code: []const u8) ?SkillsReloadStatus {
+    for (std.enums.values(SkillsReloadStatus)) |status| if (std.mem.eql(u8, skillsCode(status), code)) return status;
+    return null;
+}
+
+pub fn owesChoice(created: bool, reloads_skills: bool) bool {
+    return !created and !reloads_skills;
 }
 
 const renamed_codes = [_]struct { saved: []const u8, current: []const u8 }{
@@ -143,4 +160,25 @@ test "SH-98 one key answers once" {
     try std.testing.expectEqual(@as(u8, 9), codeOf(.action_stop));
     try std.testing.expectEqual(@as(?cli_value.CommandKind, null), kindOf(0));
     try std.testing.expectEqual(@as(?cli_value.CommandKind, null), kindOf(11));
+}
+
+test "an accepted configure answers with its saved choice only as a revision that reloaded no skills, and a reload saves its status as its code" {
+    const codes = [_]struct { []const u8, ?SkillsReloadStatus }{
+        .{ "skills_reloaded", .reloaded },
+        .{ "skills_unchanged", .unchanged },
+        .{ "", null },
+        .{ "skills", null },
+        .{ "skills_reloaded ", null },
+        .{ "Skills_Reloaded", null },
+        .{ "missing_settings", null },
+    };
+    for (codes) |row| try std.testing.expectEqual(row[1], skillsOf(row[0]));
+    for (std.enums.values(SkillsReloadStatus)) |status| try std.testing.expectEqual(@as(?SkillsReloadStatus, status), skillsOf(skillsCode(status)));
+    const choices = [_]struct { bool, bool, bool }{
+        .{ false, false, true },
+        .{ false, true, false },
+        .{ true, false, false },
+        .{ true, true, false },
+    };
+    for (choices) |row| try std.testing.expectEqual(row[2], owesChoice(row[0], row[1]));
 }

@@ -94,13 +94,9 @@ pub const Calls = struct {
         var installed = false;
         active.attempt = switch (action_attempt.admit(parts, call, timeout_ms, labels)) {
             .attempt => |attempt| attempt,
-            .busy, .refused => {
+            .declined => |declined| {
                 allocator.destroy(active);
-                return .retry_later;
-            },
-            .none, .unattached => {
-                allocator.destroy(active);
-                return .admitted;
+                return declined.answer(.hosted_call);
             },
         };
         defer if (!installed) active.destroy(allocator);
