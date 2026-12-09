@@ -6,6 +6,7 @@ const settings_handoff = @import("host_settings_handoff.zig");
 const checkpoint = @import("host_settings_checkpoint.zig");
 const private_file = @import("private_file.zig");
 const transfer = @import("host_launch_transfer.zig");
+const launch_readiness = @import("launch_readiness.zig");
 const cli_args = @import("cli_args.zig");
 const providers = @import("providers.zig");
 const served_connection = @import("connection.zig");
@@ -3251,112 +3252,185 @@ fn readStartAt(init: std.process.Init, directory: []const u8, request: Spawn, se
 }
 
 pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: ?Progress, result: *HostLaunchResult) void {
-    const selected = typed.dir;
-    const io = init.io;
     const settings = init.gpa.create(hs.Settings) catch |err| return launchFailure(result, .setup, err, null);
     defer init.gpa.destroy(settings);
     settings.* = .{};
     defer settings.deinit();
     var reach_failure: start_report.Failure = .init(.settings_invalid, "settings: could not be read");
-    if (typed.frozen) |bytes| {
-        _ = decodeStart(init, bytes, selected, settings, &reach_failure) catch |err| {
-            launchFailure(result, .child_refused, err, null);
-            setRefusal(init, result, reach_failure, selected);
-            return;
-        };
-    }
-    const selection = platform.resolveClientSelection(selected);
-    var resolved: ?platform.Paths = (if (typed.frozen != null) platform.placementPaths(io, settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, selected)) catch |err| switch (err) {
-        error.FileNotFound, error.SettingsInvalid => null,
-        else => return launchFailure(result, .store_access, error.StoreAccessFailed, null),
-    };
-    if (typed.frozen) |bytes| if (resolved) |*paths| paths.host_directory.set((settings_handoff.inspect(bytes) catch unreachable).directory) catch unreachable;
-    switch (if (resolved) |*paths| ops.observe(ops.context, io, paths, null) else @as(@import("protocol_reply.zig").HostStatus, .unavailable)) {
-        .ready => |ready| return launchReady(result, ready, &resolved.?, true),
-        .incompatible => return launchFailure(result, .incompatible, error.IncompatibleHost, null),
-        .access_failure => return launchFailure(result, .store_access, error.StoreAccessFailed, null),
-        .unavailable, .owned_unavailable => {},
-    }
-    if (selection == .mysql) return launchFailure(result, .mysql_unavailable, error.MysqlHostUnavailable, null);
+    if (!readyToLaunch(init, typed, ops, settings, &reach_failure, result)) return;
     var wiping: secret_value.WipingAllocator = .{ .backing = std.heap.c_allocator };
     var anchoring: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer anchoring.deinit();
-    var cwd: Cwd = .{ .io = io };
+    var cwd: Cwd = .{ .io = init.io };
     var frozen: ?settings_handoff.Owned = null;
     defer if (frozen) |*owned_frame| owned_frame.deinit(init.gpa);
     var pending: ?checkpoint.Pending = null;
     defer if (pending) |*candidate| candidate.deinit(init.gpa);
-    const admitted: anyerror!Spawn = admit: {
-        const anchored = anchorTyped(anchoring.allocator(), &cwd, typed, &reach_failure) catch |err| break :admit err;
-        if (typed.frozen == null) frozen = freezeStartWithCheckpoint(init, anchored, settings, &reach_failure, &pending) catch |err| break :admit err;
-        break :admit anchored;
-    };
-    const request = admitted catch |err| {
+    const request = admitStart(init, anchoring.allocator(), &cwd, typed, settings, &reach_failure, &frozen, &pending) catch |err| {
         var canonical: [protocol.max_store_bytes]u8 = undefined;
-        launchFailure(result, .child_refused, if (err == error.SettingsInvalid) error.HostStartupFailed else err, platform.canonicalStoreDestination(io, selected, &canonical) catch null);
-        setRefusal(init, result, reach_failure, selected);
+        launchFailure(result, .child_refused, if (err == error.SettingsInvalid) error.HostStartupFailed else err, platform.canonicalStoreDestination(init.io, typed.dir, &canonical) catch null);
+        setRefusal(init, result, reach_failure, typed.dir);
         return;
     };
     const frame_bytes = typed.frozen orelse frozen.?.bytes;
-    const admitted_directory = (settings_handoff.inspect(frame_bytes) catch unreachable).directory;
-    var paths = platform.placementPaths(io, settings) catch |err| return launchFailure(result, .store_access, err, null);
-    paths.host_directory.set(admitted_directory) catch unreachable;
-    @import("upgrade_process.zig").waitForTestGate(init.gpa, io, init.environ_map.get("RUI_TEST_HOST_AFTER_FREEZE_GATE"), null, .fromSeconds(300)) catch |err| return launchFailure(result, .interrupted, err, null);
-    var dir = std.Io.Dir.cwd().createDirPathOpen(io, admitted_directory, .{ .permissions = .fromMode(0o700) }) catch |err| return launchFailure(result, .setup, err, null);
-    dir.close(io);
-    const executable = @import("self_executable.zig").path(io) catch |err| return launchFailure(result, .setup, err, paths.selector());
-    const gpa = std.heap.c_allocator;
-    const first: usize = if (request.settings_file == null) 5 else 7;
-    const provenance_argc = first + 2 * request.assignments.len;
-    const argc = provenance_argc + 2;
-    const argv = gpa.allocSentinel(?[*:0]const u8, argc, null) catch |err| return launchFailure(result, .setup, err, paths.selector());
-    defer gpa.free(argv);
-    argv[0] = executable.ptr;
-    argv[1] = "host";
-    argv[2] = "serve";
-    argv[3] = "--store";
-    const directory = gpa.dupeSentinel(u8, admitted_directory, 0) catch |err| return launchFailure(result, .setup, err, paths.selector());
-    defer gpa.free(directory);
-    argv[4] = directory.ptr;
-    const settings_file = if (request.settings_file) |file| gpa.dupeSentinel(u8, file, 0) catch |err| return launchFailure(result, .setup, err, paths.selector()) else null;
-    defer if (settings_file) |file| gpa.free(file);
-    if (settings_file) |file| {
-        argv[5] = "--settings";
-        argv[6] = file.ptr;
+    var paths = platform.placementPaths(init.io, settings) catch |err| return launchFailure(result, .store_access, err, null);
+    paths.host_directory.set((settings_handoff.inspect(frame_bytes) catch unreachable).directory) catch unreachable;
+    launchChild(init, request, ops, progress, result, &paths, frame_bytes, &pending) catch |err| return launchFailure(result, .setup, err, paths.selector());
+}
+
+/// Settles `result` and returns false when a Host already answers for the selected Store, or when
+/// it cannot be started from here; returns true when this launcher should start one.
+fn readyToLaunch(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.Settings, reach_failure: *start_report.Failure, result: *HostLaunchResult) bool {
+    const io = init.io;
+    if (typed.frozen) |bytes| {
+        _ = decodeStart(init, bytes, typed.dir, settings, reach_failure) catch |err| {
+            launchFailure(result, .child_refused, err, null);
+            setRefusal(init, result, reach_failure.*, typed.dir);
+            return false;
+        };
     }
-    var owned: usize = 0;
-    defer for (0..owned) |index| {
-        const value = std.mem.span(argv[first + 1 + index * 2].?);
-        std.crypto.secureZero(u8, @constCast(value));
-        gpa.free(value[0..value.len :0]);
+    const selection = platform.resolveClientSelection(typed.dir);
+    var resolved = selectedPaths(io, typed, settings, selection) catch {
+        launchFailure(result, .store_access, error.StoreAccessFailed, null);
+        return false;
     };
-    for (request.assignments, 0..) |assignment, index| {
-        argv[first + index * 2] = "--set";
-        const value = gpa.dupeSentinel(u8, assignment, 0) catch |err| return launchFailure(result, .setup, err, paths.selector());
-        argv[first + 1 + index * 2] = value.ptr;
-        owned += 1;
+    const status: @import("protocol_reply.zig").HostStatus = if (resolved) |*paths| ops.observe(ops.context, io, paths, null) else .unavailable;
+    switch (status) {
+        .ready => |ready| launchReady(result, ready, &resolved.?, true),
+        .incompatible => launchFailure(result, .incompatible, error.IncompatibleHost, null),
+        .access_failure => launchFailure(result, .store_access, error.StoreAccessFailed, null),
+        .unavailable, .owned_unavailable => return selection != .mysql or mysqlUnavailable(result),
     }
-    argv[provenance_argc] = "--" ++ settings_handoff.input_option;
-    argv[provenance_argc + 1] = "5";
-    var input_pipe = transfer.Pipe.init() catch |err| return launchFailure(result, .setup, err, paths.selector());
+    return false;
+}
+
+/// Where a Host for the selected Store would answer, or null when no Store or settings are there yet.
+fn selectedPaths(io: std.Io, typed: Spawn, settings: *hs.Settings, selection: platform.ClientSelection) !?platform.Paths {
+    var resolved: platform.Paths = (if (typed.frozen != null) platform.placementPaths(io, settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, typed.dir)) catch |err| switch (err) {
+        error.FileNotFound, error.SettingsInvalid => return null,
+        else => return err,
+    };
+    if (typed.frozen) |bytes| resolved.host_directory.set((settings_handoff.inspect(bytes) catch unreachable).directory) catch unreachable;
+    return resolved;
+}
+
+fn mysqlUnavailable(result: *HostLaunchResult) bool {
+    launchFailure(result, .mysql_unavailable, error.MysqlHostUnavailable, null);
+    return false;
+}
+
+/// The anchored request, with its settings frozen (and a checkpoint begun) unless the caller froze them.
+fn admitStart(init: std.process.Init, arena: std.mem.Allocator, cwd: *Cwd, typed: Spawn, settings: *hs.Settings, reach_failure: *start_report.Failure, frozen: *?settings_handoff.Owned, pending: *?checkpoint.Pending) !Spawn {
+    const anchored = try anchorTyped(arena, cwd, typed, reach_failure);
+    if (typed.frozen == null) frozen.* = try freezeStartWithCheckpoint(init, anchored, settings, reach_failure, pending);
+    return anchored;
+}
+
+/// The `host serve` command line for `request`; its `--set` values are wiped and freed by `deinit`.
+const ServeArgv = struct {
+    argv: [:null]?[*:0]const u8,
+    directory: [:0]u8,
+    settings_file: ?[:0]u8 = null,
+    owned: usize = 0,
+    first: usize,
+
+    fn init(gpa: std.mem.Allocator, executable: [:0]const u8, directory: []const u8, request: Spawn) !ServeArgv {
+        const first: usize = if (request.settings_file == null) 5 else 7;
+        const provenance_argc = first + 2 * request.assignments.len;
+        var self: ServeArgv = .{ .argv = try gpa.allocSentinel(?[*:0]const u8, provenance_argc + 2, null), .directory = undefined, .first = first };
+        errdefer gpa.free(self.argv);
+        self.directory = try gpa.dupeSentinel(u8, directory, 0);
+        errdefer self.deinitValues(gpa);
+        self.argv[0] = executable.ptr;
+        self.argv[1] = "host";
+        self.argv[2] = "serve";
+        self.argv[3] = "--store";
+        self.argv[4] = self.directory.ptr;
+        if (request.settings_file) |file| {
+            self.settings_file = try gpa.dupeSentinel(u8, file, 0);
+            self.argv[5] = "--settings";
+            self.argv[6] = self.settings_file.?.ptr;
+        }
+        for (request.assignments, 0..) |assignment, index| {
+            self.argv[first + index * 2] = "--set";
+            self.argv[first + 1 + index * 2] = (try gpa.dupeSentinel(u8, assignment, 0)).ptr;
+            self.owned += 1;
+        }
+        self.argv[provenance_argc] = "--" ++ settings_handoff.input_option;
+        self.argv[provenance_argc + 1] = "5";
+        return self;
+    }
+
+    fn deinitValues(self: *ServeArgv, gpa: std.mem.Allocator) void {
+        for (0..self.owned) |index| {
+            const value = std.mem.span(self.argv[self.first + 1 + index * 2].?);
+            std.crypto.secureZero(u8, @constCast(value));
+            gpa.free(value[0..value.len :0]);
+        }
+        if (self.settings_file) |file| gpa.free(file);
+        gpa.free(self.directory);
+    }
+
+    fn deinit(self: *ServeArgv, gpa: std.mem.Allocator) void {
+        self.deinitValues(gpa);
+        gpa.free(self.argv);
+    }
+};
+
+/// The child's typed start report, read line by line until it names a refusal.
+const StartReport = struct {
+    bytes: [HostLaunchResult.max_startup_bytes]u8 = undefined,
+    len: usize = 0,
+    refusal: ?start_report.Failure = null,
+
+    fn space(self: *StartReport) []u8 {
+        return if (self.refusal == null) self.bytes[self.len..] else &.{};
+    }
+
+    fn take(self: *StartReport, gpa: std.mem.Allocator, count: usize) !void {
+        self.len += count;
+        if (self.refusal != null) return;
+        var lines = std.mem.splitScalar(u8, self.bytes[0..self.len], '\n');
+        var offset: usize = 0;
+        while (lines.next()) |line_bytes| {
+            const end = offset + line_bytes.len + 1;
+            if (end > self.len) return;
+            self.refusal = try start_report.parseLine(gpa, self.bytes[offset..end]);
+            if (self.refusal != null) return;
+            offset = end;
+        }
+    }
+
+    fn refused(self: *const StartReport) launch_readiness.Refusal {
+        const failure = self.refusal orelse return .none;
+        return if (failure.code == .store_locked) .store_locked else .other;
+    }
+
+    /// The start report or the startup output has filled its buffer.
+    fn filled(self: *const StartReport, result: *const HostLaunchResult) bool {
+        return self.len == self.bytes.len or result.startup_len == HostLaunchResult.max_startup_bytes;
+    }
+};
+
+/// Starts `host serve` for the admitted request and waits for it to answer. Errors are setup
+/// failures of the selected Store.
+fn launchChild(init: std.process.Init, request: Spawn, ops: Ops, progress: ?Progress, result: *HostLaunchResult, paths: *platform.Paths, frame_bytes: []const u8, pending: *?checkpoint.Pending) !void {
+    const io = init.io;
+    const gpa = std.heap.c_allocator;
+    @import("upgrade_process.zig").waitForTestGate(init.gpa, io, init.environ_map.get("RUI_TEST_HOST_AFTER_FREEZE_GATE"), null, .fromSeconds(300)) catch |err| return launchFailure(result, .interrupted, err, null);
+    var dir = std.Io.Dir.cwd().createDirPathOpen(io, paths.host_directory.slice(), .{ .permissions = .fromMode(0o700) }) catch |err| return launchFailure(result, .setup, err, null);
+    dir.close(io);
+    const executable = try @import("self_executable.zig").path(io);
+    var args: ServeArgv = try .init(gpa, executable, paths.host_directory.slice(), request);
+    defer args.deinit(gpa);
+    var input_pipe = try transfer.Pipe.init();
     defer input_pipe.close();
     var delivery: transfer.Transfer = .{ .input = input_pipe.writer, .bytes = frame_bytes };
     input_pipe.writer = -1;
     defer delivery.deinit();
-    var startup_read: c_int = -1;
-    var report_read: c_int = -1;
-    var launched_pid: c_int = 0;
-    var launched_started: c_ulonglong = 0;
-    const launched = ops.launch(ops.context, argv[0].?, argv.ptr, argc, input_pipe.reader, &startup_read, &report_read, &launched_pid, &launched_started);
-    defer if (report_read >= 0) {
-        _ = std.c.close(report_read);
-    };
-    var report_bytes: [HostLaunchResult.max_startup_bytes]u8 = undefined;
-    var report_len: usize = 0;
-    var refusal: ?start_report.Failure = null;
-    defer if (startup_read >= 0) {
-        _ = std.c.close(startup_read);
-    };
+    var child: Child = .{ .executable = executable };
+    const launched = ops.launch(ops.context, args.argv[0].?, args.argv.ptr, args.argv.len, input_pipe.reader, &child.startup_read, &child.report_read, &child.pid, &child.started);
+    defer child.close();
     if (launched != 0) {
         launchFailure(result, .os_launch, error.HostLaunchFailed, paths.selector());
         result.outcome.failed.os_error = launched;
@@ -3364,87 +3438,102 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     }
     _ = std.c.close(input_pipe.reader);
     input_pipe.reader = -1;
+    awaitReadiness(init, ops, progress, result, paths, &delivery, &child, frame_bytes, pending);
+}
+
+/// The launched `host serve` process and the read ends of its startup output and start report.
+const Child = struct {
+    executable: [:0]const u8,
+    startup_read: c_int = -1,
+    report_read: c_int = -1,
+    pid: c_int = 0,
+    started: c_ulonglong = 0,
+
+    fn close(self: *Child) void {
+        if (self.report_read >= 0) _ = std.c.close(self.report_read);
+        if (self.startup_read >= 0) _ = std.c.close(self.startup_read);
+    }
+};
+
+/// Reads the child's output and polls its status until launch_readiness.step settles the start.
+fn awaitReadiness(init: std.process.Init, ops: Ops, progress: ?Progress, result: *HostLaunchResult, paths: *platform.Paths, delivery: *transfer.Transfer, child: *Child, frame_bytes: []const u8, pending: *?checkpoint.Pending) void {
+    const io = init.io;
+    var start: StartReport = .{};
     result.wait = .init(ops.now(ops.context, io));
     while (!result.wait.?.expired(ops.now(ops.context, io))) {
         const moved = delivery.step(.{ .context = ops.context, .read = ops.read }, .{
-            .{ .fd = startup_read, .buffer = result.startup_bytes[result.startup_len..] },
-            .{ .fd = report_read, .buffer = if (refusal == null) report_bytes[report_len..] else &.{} },
+            .{ .fd = child.startup_read, .buffer = result.startup_bytes[result.startup_len..] },
+            .{ .fd = child.report_read, .buffer = start.space() },
         }) catch |err| return launchFailure(result, .interrupted, err, paths.selector());
         result.startup_len += moved.counts[0];
-        report_len += moved.counts[1];
-        if (refusal == null and report_len <= report_bytes.len) {
-            var lines = std.mem.splitScalar(u8, report_bytes[0..report_len], '\n');
-            var offset: usize = 0;
-            while (lines.next()) |line_bytes| {
-                const end = offset + line_bytes.len + 1;
-                if (end > report_len) break;
-                if (start_report.parseLine(gpa, report_bytes[offset..end]) catch |err| return launchFailure(result, .setup, err, paths.selector())) |failure| {
-                    refusal = failure;
-                    break;
-                }
-                offset = end;
-            }
-        }
-        const startup_closed = moved.closed[0];
+        start.take(std.heap.c_allocator, moved.counts[1]) catch |err| return launchFailure(result, .setup, err, paths.selector());
         const now = ops.now(ops.context, io);
         result.wait.?.observe(result.startup(), now);
         const until: i128 = result.wait.?.until(now);
         if (progress) |hook| hook.report(hook.context, result.startup());
-        const observed = ops.observe(ops.context, io, &paths, until);
-        const contended = refusal != null and refusal.?.code == .store_locked;
-        const full = result.startup_len == HostLaunchResult.max_startup_bytes or report_len == report_bytes.len;
-        if ((!contended and (refusal != null or startup_closed)) or full) {
-            if (observed != .ready) {
-                if (refusal) |failure| return launchRefusal(init, result, failure, paths.selector());
-                if (result.startup_len == HostLaunchResult.max_startup_bytes or report_len == report_bytes.len) return launchFailure(result, .startup_full, error.HostReadinessUnconfirmed, paths.selector());
-                if (std.mem.endsWith(u8, result.startup(), "[store_identity_mismatch]\n")) return launchFailure(result, .store_identity, error.StoreIdentityMismatch, paths.selector());
-                if (std.mem.endsWith(u8, result.startup(), "[store_format_unsupported]\n")) return launchFailure(result, .store_format, error.HostStartupFailed, paths.selector());
-                return launchFailure(result, if (result.startup_len == 0) .child_closed else .child_refused, error.HostStartupFailed, paths.selector());
-            }
+        const status = ops.observe(ops.context, io, paths, until);
+        switch (launch_readiness.step(.{
+            .refusal = start.refused(),
+            .startup_closed = moved.closed[0],
+            .full = start.filled(result),
+            .observed = observedOf(status),
+            .startup = result.startup(),
+        })) {
+            .ready => return adoptLaunched(init, ops, result, paths, child, status.ready, start.refusal, until, frame_bytes, pending),
+            .refused => return launchRefusal(init, result, start.refusal.?, paths.selector()),
+            .failed => |failed| return launchFailure(result, failed.kind, failed.err, paths.selector()),
+            .wait => |wait| if (wait.lock_gate and !holdForLockGate(init, ops, result, paths, until)) return,
         }
-        switch (observed) {
-            .ready => |ready| {
-                const final_count = ops.read(ops.context, startup_read, result.startup_bytes[result.startup_len..]);
-                if (final_count > 0) result.startup_len += @intCast(final_count);
-                result.wait.?.observe(result.startup(), ops.now(ops.context, io));
-                const lost = refusal != null and refusal.?.code == .store_locked;
-                if (lost) result.startup_len = 0;
-                var facts = ready;
-                const exact = !lost and ops.verify(ops.context, io, &paths, launched_pid, launched_started, executable, until, &facts);
-                if (exact and refusal == null) {
-                    if (pending) |*candidate| {
-                        const proof: CheckpointProof = .{
-                            .ops = ops,
-                            .io = io,
-                            .paths = &paths,
-                            .pid = launched_pid,
-                            .generation = launched_started,
-                            .executable = executable,
-                            .until = until,
-                            .instance = facts.instance,
-                            .store = facts.store.slice(),
-                            .digest = settings_handoff.digest(frame_bytes),
-                        };
-                        saveCheckpoint(init, candidate, proof, facts);
-                    }
-                }
-                return launchReady(result, facts, &paths, !exact);
-            },
-            .incompatible => return launchFailure(result, .incompatible, error.IncompatibleHost, paths.selector()),
-            .access_failure => return launchFailure(result, .store_access, error.StoreAccessFailed, paths.selector()),
-            .unavailable, .owned_unavailable => {
-                if (contended and startup_closed) {
-                    const remaining = @max(0, until - ops.now(ops.context, io));
-                    @import("upgrade_process.zig").waitForTestGate(gpa, io, init.environ_map.get("RUI_TEST_HOST_STORE_LOCKED_GATE"), null, .fromNanoseconds(@intCast(remaining))) catch |err| return launchFailure(result, .interrupted, err, paths.selector());
-                }
-            },
-        }
-        const remaining = until - ops.now(ops.context, io);
-        if (delivery.input >= 0 and moved.progressed) continue;
-        if (remaining > 0) ops.pause(ops.context, io, @intCast(@min(remaining, (if (delivery.input >= 0) @as(i128, 1) else 100) * std.time.ns_per_ms))) catch |err| return launchFailure(result, .interrupted, err, paths.selector());
+        const pause = launch_readiness.pauseNs(delivery.input >= 0, moved.progressed, until - ops.now(ops.context, io)) orelse continue;
+        ops.pause(ops.context, io, pause) catch |err| return launchFailure(result, .interrupted, err, paths.selector());
     }
-    if (refusal) |failure| return launchRefusal(init, result, failure, paths.selector());
+    if (start.refusal) |failure| return launchRefusal(init, result, failure, paths.selector());
     return launchFailure(result, .readiness_timeout, error.HostReadinessUnconfirmed, paths.selector());
+}
+
+fn observedOf(status: @import("protocol_reply.zig").HostStatus) launch_readiness.Observed {
+    return switch (status) {
+        .ready => .ready,
+        .incompatible => .incompatible,
+        .access_failure => .access_failure,
+        .unavailable, .owned_unavailable => .unavailable,
+    };
+}
+
+/// Holds the test gate while another Host owns the Store. False when the gate failed and settled `result`.
+fn holdForLockGate(init: std.process.Init, ops: Ops, result: *HostLaunchResult, paths: *platform.Paths, until: i128) bool {
+    const remaining = @max(0, until - ops.now(ops.context, init.io));
+    @import("upgrade_process.zig").waitForTestGate(std.heap.c_allocator, init.io, init.environ_map.get("RUI_TEST_HOST_STORE_LOCKED_GATE"), null, .fromNanoseconds(@intCast(remaining))) catch |err| {
+        launchFailure(result, .interrupted, err, paths.selector());
+        return false;
+    };
+    return true;
+}
+
+/// The Host answers: read the last startup output, confirm it is the launched child, save the
+/// settings checkpoint when it is, and adopt it.
+fn adoptLaunched(init: std.process.Init, ops: Ops, result: *HostLaunchResult, paths: *platform.Paths, child: *Child, ready: @import("protocol_reply.zig").HostInfoFacts, refusal: ?start_report.Failure, until: i128, frame_bytes: []const u8, pending: *?checkpoint.Pending) void {
+    const io = init.io;
+    const final_count = ops.read(ops.context, child.startup_read, result.startup_bytes[result.startup_len..]);
+    if (final_count > 0) result.startup_len += @intCast(final_count);
+    result.wait.?.observe(result.startup(), ops.now(ops.context, io));
+    const lost = refusal != null and refusal.?.code == .store_locked;
+    if (lost) result.startup_len = 0;
+    var facts = ready;
+    const exact = !lost and ops.verify(ops.context, io, paths, child.pid, child.started, child.executable, until, &facts);
+    if (exact and refusal == null) if (pending.*) |*candidate| saveCheckpoint(init, candidate, .{
+        .ops = ops,
+        .io = io,
+        .paths = paths,
+        .pid = child.pid,
+        .generation = child.started,
+        .executable = child.executable,
+        .until = until,
+        .instance = facts.instance,
+        .store = facts.store.slice(),
+        .digest = settings_handoff.digest(frame_bytes),
+    }, facts);
+    return launchReady(result, facts, paths, !exact);
 }
 
 const CheckpointProof = struct {

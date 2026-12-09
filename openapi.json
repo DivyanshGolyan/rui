@@ -2726,11 +2726,19 @@
                       },
                       "presentation": {
                         "$ref": "#/components/schemas/ToolPresentation"
+                      },
+                      "call": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
+                      "input": {
+                        "$ref": "#/components/schemas/AvailableContent"
                       }
                     },
                     "required": [
                       "content",
-                      "presentation"
+                      "presentation",
+                      "call",
+                      "input"
                     ],
                     "additionalProperties": false
                   }

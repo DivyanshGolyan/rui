@@ -449,121 +449,160 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    if (plan.kinds == .all) {
-        job.result.work = page.facts.work;
-        const line_stale = lineStale(job.request.line_read, &page.facts);
-        if (job.request.open_status or job.request.watch_status or line_stale or job.request.read_tools) {
-            const current = try View.currentWith(reads, job.env.files.scratch);
-            if (line_stale or job.request.open_status) takeLine(&job.result.line, &current, .{ .revision = page.facts.work.revision, .end = page.facts.end });
-            // The rows follow every change to the chat, and every read while the list is open.
-            if (line_stale or job.request.read_tools) job.result.tools = if (current.background_count == 0) .{} else try readTools(task.io, &current, job.env.files.scratch);
-            if (job.env.status_taken) |taken| {
-                if (job.request.open_status or job.request.watch_status) {
-                    job.result.status = try job.env.status(task.io, &current, job.env.files.scratch, taken, if (job.request.open_status) null else job.env.status_shown, job.env.status_actions);
-                } else {
-                    try takeStatus(taken, &current);
-                    job.result.status = true;
-                }
-            }
-        }
-        const aggregates = page.facts.aggregates orelse return error.InvalidActivityPage;
-        job.result.calls = aggregates.call_activity;
-        job.result.queued = aggregates.queued;
-        job.result.queue_cutoff = aggregates.as_of;
-        const queued = aggregates.queued;
-        if (queued.count != 0 and queued.newest_admission != job.request.queued_line) {
-            job.result.queued_line = .{ .admission = queued.newest_admission, .line = switch (queued.newest_content orelse return error.InvalidActivityPage) {
-                .value => |value| (try readFirstLine(reads, job, queued.newest_position, value, .fails)).?,
-                .unavailable => plain(session_line.max_line_bytes, View.unavailable_words),
-            } };
-        }
-    }
+    if (plan.kinds == .all) try readPageFacts(job, task, reads, &page.facts);
     try job.env.files.inspection.setLength(task.io, 0);
-    const toggled: ?@FieldType(Target, "tool") = if (job.request.target) |target| if (target == .tool) target.tool else null else null;
+    const toggled = toggledTool(job.request.target);
     const output: ?*tool_fold.Output = if (job.request.opened.count != 0 or toggled != null) try job.env.init.gpa.create(tool_fold.Output) else null;
     defer if (output) |held| job.env.init.gpa.destroy(held);
+    const holds_queue = page.facts.work.work.state.holdsQueue();
     var offset: u64 = 0;
     for (0..page.facts.count) |index| {
         const item = page.facts.items[if (page.facts.direction == .backward) page.facts.count - index - 1 else index];
         const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
         if (job.result.low == null) job.result.low = key;
         job.result.high = key;
-        switch (item.value) {
-            .admission, .received, .user => |message| if (!View.visibleMessage(message)) continue,
-            else => {},
-        }
-        const pending = item.value == .admission and item.value.admission.state == .queued;
-        var row: RenderedRow = .{
-            .key = key,
-            .offset = offset,
-            .length = 0,
-            .tight = false,
-            .provisional = pending,
-            .at = item.at,
-            .ended_turn = switch (item.value) {
-                .turn_ended => |ended| if (std.mem.eql(u8, ended.session.slice(), job.env.session)) ended.turn else null,
-                else => null,
-            },
-            .queue_terminal = switch (item.value) {
-                .user => |message| message.origin == .person and message.state == .applied,
-                .stop => true,
-                else => false,
-            },
-        };
-        if (toggled != null and toggled.?.key.order(key) != .eq) continue;
-        const open = if (toggled) |one| one.open else job.request.opened.has(key);
-        var capture: RowCapture = .{
-            .task = task,
-            .file = job.env.files.inspection,
-            .start = offset,
-            .row = &row,
-            .watch_key = job.request.local_message_key,
-            .cap_target = switch (item.value) {
-                // An answer, or a sent message opened in place, cut at the row limit ends in the mark that opens it whole.
-                .assistant => |answer| switch (answer.content) {
-                    .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
-                    .unavailable => null,
-                },
-                .user, .received => |message| if (!open) null else switch (message.content) {
-                    .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
-                    .unavailable => null,
-                },
-                else => null,
-            },
-        };
-        const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item, page.facts.work.work.state.holdsQueue(), &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = output.? } else .closed, job.request.tiles);
-        row.provisional = pending;
-        row.tight = rendered.tight;
-        row.joins_group = rendered.joins_group;
-        try capture.finish();
-        row.length = capture.length;
-        row.excluded_key = capture.excluded_key;
-        if (row.length != 0 or pending) switch (item.value) {
-            .admission, .received, .user => |message| {
-                const key_bytes = message.key.slice();
-                if (key_bytes.len == 36) row.message_key = key_bytes[0..36].*;
-            },
-            else => {},
-        };
-        if (row.length == 0 and !row.provisional) continue;
-        if (job.request.tiles) switch (item.value) {
-            .admission, .received, .user => |message| collectImages(job, task, reads, message.content, &row),
-            // An opened tool result draws its images as tiles above its output; a closed one shows none of them.
-            .tool_result => |result| if (open) collectImages(job, task, reads, result.content, &row),
-            else => {},
-        };
+        const row = try scanItem(job, task, reads, holds_queue, &item, offset, toggled, output) orelse continue;
         job.result.rows[job.result.row_count] = row;
         job.result.row_count += 1;
         offset += row.length;
         if (row.length != 0 and FeedPolicy.isNew(plan, key)) job.result.new_rows += 1;
     }
     job.result.output_length = offset;
-    job.result.at_start = plan.direction == .backward and !page.facts.more;
-    job.result.at_end = plan.direction == .backward or !page.facts.more;
-    if (job.result.at_end) job.result.high = if (page.facts.end == 0) null else .{ .position = page.facts.end, .ordinal = std.math.maxInt(u64) };
+    closePage(&job.result, plan, &page);
+}
+
+/// Where the scanned page leaves the feed: whether it reached either end, and where the next read starts.
+fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage) void {
+    result.at_start = plan.direction == .backward and !page.facts.more;
+    result.at_end = plan.direction == .backward or !page.facts.more;
+    if (result.at_end) result.high = if (page.facts.end == 0) null else .{ .position = page.facts.end, .ordinal = std.math.maxInt(u64) };
     if (plan.kinds == .all) {
-        job.result.cursor = if (plan.direction == .backward) .{ .position = page.facts.end } else page.continuation() orelse .{ .position = page.facts.end };
+        result.cursor = if (plan.direction == .backward) .{ .position = page.facts.end } else page.continuation() orelse .{ .position = page.facts.end };
     }
+}
+
+/// The one tool row a toggle read opens or closes, if the read is one.
+fn toggledTool(target: ?Target) ?@FieldType(Target, "tool") {
+    const one = target orelse return null;
+    return if (one == .tool) one.tool else null;
+}
+
+/// Takes a whole-chat page's work, line, tools, status and queue facts into the result.
+fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page) !void {
+    job.result.work = facts.work;
+    const line_stale = lineStale(job.request.line_read, facts);
+    if (job.request.open_status or job.request.watch_status or line_stale or job.request.read_tools) try readCurrentFacts(job, task, reads, facts, line_stale);
+    const aggregates = facts.aggregates orelse return error.InvalidActivityPage;
+    job.result.calls = aggregates.call_activity;
+    job.result.queued = aggregates.queued;
+    job.result.queue_cutoff = aggregates.as_of;
+    const queued = aggregates.queued;
+    if (queued.count != 0 and queued.newest_admission != job.request.queued_line) {
+        job.result.queued_line = .{ .admission = queued.newest_admission, .line = switch (queued.newest_content orelse return error.InvalidActivityPage) {
+            .value => |value| (try readFirstLine(reads, job, queued.newest_position, value, .fails)).?,
+            .unavailable => plain(session_line.max_line_bytes, View.unavailable_words),
+        } };
+    }
+}
+
+fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, line_stale: bool) !void {
+    const current = try View.currentWith(reads, job.env.files.scratch);
+    if (line_stale or job.request.open_status) takeLine(&job.result.line, &current, .{ .revision = facts.work.revision, .end = facts.end });
+    // The rows follow every change to the chat, and every read while the list is open.
+    if (line_stale or job.request.read_tools) job.result.tools = if (current.background_count == 0) .{} else try readTools(task.io, &current, job.env.files.scratch);
+    const taken = job.env.status_taken orelse return;
+    if (job.request.open_status or job.request.watch_status) {
+        job.result.status = try job.env.status(task.io, &current, job.env.files.scratch, taken, if (job.request.open_status) null else job.env.status_shown, job.env.status_actions);
+    } else {
+        try takeStatus(taken, &current);
+        job.result.status = true;
+    }
+}
+
+/// Renders one Activity item into the inspection file at `offset`, or null when it shows nothing.
+fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool"), output: ?*tool_fold.Output) !?RenderedRow {
+    if (!shownItem(item)) return null;
+    const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
+    var row = rowOf(item.*, key, offset, job.env.session);
+    const pending = row.provisional;
+    if (toggled != null and toggled.?.key.order(key) != .eq) return null;
+    const open = if (toggled) |one| one.open else job.request.opened.has(key);
+    var capture: RowCapture = .{
+        .task = task,
+        .file = job.env.files.inspection,
+        .start = offset,
+        .row = &row,
+        .watch_key = job.request.local_message_key,
+        .cap_target = capTarget(item, open),
+    };
+    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = output.? } else .closed, job.request.tiles);
+    row.provisional = pending;
+    row.tight = rendered.tight;
+    row.joins_group = rendered.joins_group;
+    try capture.finish();
+    row.length = capture.length;
+    row.excluded_key = capture.excluded_key;
+    if (row.length != 0 or pending) row.message_key = messageKeyOf(item);
+    if (row.length == 0 and !row.provisional) return null;
+    if (job.request.tiles) collectItemImages(job, task, reads, item, open, &row);
+    return row;
+}
+
+fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *const activity_facts.Item, open: bool, row: *RenderedRow) void {
+    switch (item.value) {
+        .admission, .received, .user => |message| collectImages(job, task, reads, message.content, row),
+        // An opened tool result draws its images as tiles above its output; a closed one shows none of them.
+        .tool_result => |result| if (open) collectImages(job, task, reads, result.content, row),
+        else => {},
+    }
+}
+
+fn shownItem(item: *const activity_facts.Item) bool {
+    return switch (item.value) {
+        .admission, .received, .user => |message| View.visibleMessage(message),
+        else => true,
+    };
+}
+
+/// A row's facts that come from its item alone; rendering fills in its length and layout.
+fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) RenderedRow {
+    return .{
+        .key = key,
+        .offset = offset,
+        .length = 0,
+        .tight = false,
+        .provisional = item.value == .admission and item.value.admission.state == .queued,
+        .at = item.at,
+        .ended_turn = switch (item.value) {
+            .turn_ended => |ended| if (std.mem.eql(u8, ended.session.slice(), session)) ended.turn else null,
+            else => null,
+        },
+        .queue_terminal = switch (item.value) {
+            .user => |message| message.origin == .person and message.state == .applied,
+            .stop => true,
+            else => false,
+        },
+    };
+}
+
+/// Where a row cut at the row limit ends in the mark that opens it whole: an answer, or a sent message opened in place.
+fn capTarget(item: *const activity_facts.Item, open: bool) ?View.Collapsed {
+    const content = switch (item.value) {
+        .assistant => |answer| answer.content,
+        .user, .received => |message| if (open) message.content else return null,
+        else => return null,
+    };
+    return switch (content) {
+        .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
+        .unavailable => null,
+    };
+}
+
+fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
+    return switch (item.value) {
+        .admission, .received, .user => |message| if (message.key.slice().len == 36) message.key.slice()[0..36].* else null,
+        else => null,
+    };
 }
 
 /// Fills `row.images` from a sent message's image parts, and puts the shown images' bytes in the draft store when the
@@ -1986,7 +2025,7 @@ test "session_reads with tiles off reads no image bytes and keeps no row images"
 const ImageToolResult = struct {
     fn tail() ![1]FakeHost.Tail {
         const line = try protocol.ToolLine.plain("Read");
-        return .{.{ .value = .{ .tool_result = .{ .content = .{ .value = value_reads.PartsHost.value }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 1 } } } }};
+        return .{.{ .value = .{ .tool_result = .{ .content = .{ .value = value_reads.PartsHost.value }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 1 }, .call = 1, .input = .unavailable } } }};
     }
 
     fn parts() [3]content_value.Part {
@@ -2201,6 +2240,8 @@ test "SUI-126 closed tool headings defer missing, truncated and corrupt output u
             const item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{ .tool_result = .{
                 .content = .{ .value = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } } },
                 .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 1 },
+                .call = 1,
+                .input = .unavailable,
             } } };
             var buffer: [512]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
@@ -2233,6 +2274,8 @@ test "a tool result a database team deleted keeps its row and opens to content u
     const item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{ .tool_result = .{
         .content = .unavailable,
         .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 1 },
+        .call = 1,
+        .input = .unavailable,
     } } };
     var output: tool_fold.Output = undefined;
     for ([_]View.Fold{ .closed, .{ .open = &output }, .none }) |fold| {
@@ -3271,7 +3314,7 @@ test "peer activity joins settled work through the feed scan" {
     const sent = try protocol.ToolLine.fromParts("Messaged ", peer, "");
     const search = try protocol.ToolLine.plain("Search");
     const tail = [_]FakeHost.Tail{
-        .{ .value = .{ .tool_result = .{ .content = .{ .value = FakeHost.textValue() }, .presentation = .{ .line = sent, .code = .succeeded, .sign = .sent, .publication_position = 1 } } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = FakeHost.textValue() }, .presentation = .{ .line = sent, .code = .succeeded, .sign = .sent, .publication_position = 1 }, .call = 1, .input = .unavailable } } },
         .{ .value = .{ .received = FakeHost.received(2, peer) } },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .failed, .sign = .failed, .publication_position = 3 }, .action = .{ .kind = .search } } } },
     };

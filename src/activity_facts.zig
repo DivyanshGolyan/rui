@@ -187,7 +187,9 @@ pub const Item = struct {
     };
     pub const SessionChanged = struct { revision: u64, field: session_settings.SessionField, report: failure_report.Report = .empty, provider: ?connection.Name = null };
     /// `content` is a tool's result, or `unavailable` once a database team deleted it (#2371).
-    pub const ToolResult = struct { content: content_value.Available, presentation: ToolPresentation };
+    /// `call` is the position of the call this result answers; `input` is that call's arguments, or `unavailable`
+    /// once a database team deleted them (#2371). Activity content at `call`, ordinal 0, streams `input`.
+    pub const ToolResult = struct { content: content_value.Available, presentation: ToolPresentation, call: u64, input: content_value.Available };
     /// `content` is the instructions' text, or `unavailable` once a database team deleted it (#2371).
     pub const Instruction = struct { turn: ?u64, revision: ?u64, content: content_value.Available };
     /// An AGENTS.md file shown to the model in Turn `turn`, as the text the model read, or `unavailable` once a database team deleted it (#2371).

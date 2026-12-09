@@ -35,10 +35,36 @@ pub const Presentation = struct {
     in_flight: bool = false,
 };
 
-pub const rejection_suffix = " · " ++ keyWords(.discard);
+const rejection_suffix = " · " ++ keyWords(.discard);
 pub const too_large: Say = .attention("Environment too large; nothing sent · " ++ keyWords(.status));
 
-pub fn writeUnserved(writer: *std.Io.Writer, provider: ?@import("connection.zig").Name) !void {
+/// Why the Host refused a send: the Session's provider is not served (named when the chat knows it), or the Host's code
+/// for a send of this kind.
+pub const Rejection = union(enum) {
+    unserved: ?@import("connection.zig").Name,
+    code: struct { kind: submission.Kind, code: []const u8 },
+};
+
+/// Writes a refused send's line for the failure bar: the provider and its fix, or what was refused by its kind and the
+/// Host's code as one safe line; then how to discard it.
+pub fn writeRejection(writer: *std.Io.Writer, why: Rejection) !void {
+    switch (why) {
+        .unserved => |provider| try writeUnserved(writer, provider),
+        .code => |refused| {
+            try writer.writeAll(switch (refused.kind) {
+                .decision => "Decision rejected: ",
+                .message => "Input rejected: ",
+                .session_retry => "Retry rejected: ",
+            });
+            var text: Text = .{ .mode = .line };
+            try text.feed(writer, refused.code);
+            try text.finish(writer);
+        },
+    }
+    try writer.writeAll(rejection_suffix);
+}
+
+fn writeUnserved(writer: *std.Io.Writer, provider: ?@import("connection.zig").Name) !void {
     const shown = if (provider) |name| if (@import("provider_route.zig").builtInOf(name)) |built_in| built_in.facts().shown else name.slice() else "This Session's provider";
     try writer.print("{s}{s}", .{ shown, unserved_advice });
 }
@@ -497,4 +523,21 @@ test "SUI-172 a held original's line draws the sign from its tone: a failure or 
     var writer = std.Io.Writer.fixed(&buffer);
     try writeUnserved(&writer, null);
     try std.testing.expect(!std.mem.startsWith(u8, writer.buffered(), "!"));
+}
+
+test "a refused send names what was refused by its kind, or the unserved provider, then how to discard it" {
+    for ([_]struct { Rejection, []const u8 }{
+        .{ .{ .code = .{ .kind = .message, .code = "busy" } }, "Input rejected: busy" },
+        .{ .{ .code = .{ .kind = .decision, .code = "busy" } }, "Decision rejected: busy" },
+        .{ .{ .code = .{ .kind = .session_retry, .code = "busy" } }, "Retry rejected: busy" },
+        .{ .{ .code = .{ .kind = .message, .code = "x\x1b" } }, "Input rejected: x\\x1b" },
+        .{ .{ .unserved = null }, "This Session's provider" ++ unserved_advice },
+    }) |case| {
+        errdefer std.debug.print("expected={s}\n", .{case[1]});
+        var bytes: [max_line_bytes]u8 = undefined;
+        var out = std.Io.Writer.fixed(&bytes);
+        try writeRejection(&out, case[0]);
+        try std.testing.expectEqualStrings(case[1], out.buffered()[0 .. out.buffered().len - rejection_suffix.len]);
+        try std.testing.expect(std.mem.endsWith(u8, out.buffered(), rejection_suffix));
+    }
 }
