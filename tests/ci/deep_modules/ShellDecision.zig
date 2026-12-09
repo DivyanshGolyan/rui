@@ -12,6 +12,12 @@
 //! names the failure as a fact for a core to judge, which is the shell's job, since an error cannot
 //! reach a core as a value any other way. A handler of `null`, `false`, `0` or a string still
 //! counts: it stands in a value the success path can give, so the shell picks the fallback.
+//! A handler, a `catch` or the `else |err|` arm of an `if`, also decides nothing when every outcome
+//! passes the captured error on or names one and the same enum literal (`if (err ==
+//! error.OutOfMemory) return err else .unreadable`); one that picks between two facts still counts,
+//! since that choice is a core's. An `if (comptime ...)` and a `while (true)` decide nothing either:
+//! the build decides the first, and the second only repeats, leaving its exits to the `if`s and
+//! `switch`es that take them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -51,7 +57,7 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     const helpers = try foldedHelpers(arena, sources, items, refs, reasons, test_functions);
     const own = try arena.alloc(usize, items.list.len);
     for (items.list, own, 0..) |item, *slot, index| {
-        slot.* = if (reasons[index] == null) 0 else decisions(&sources.files[@backingInt(item.file)].ast, bodies.nodes[index]);
+        slot.* = if (reasons[index] == null) 0 else try decisions(arena, &sources.files[@backingInt(item.file)].ast, bodies.nodes[index]);
     }
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
     for (items.list, reasons, 0..) |item, reason, index| {
@@ -255,26 +261,124 @@ fn startsWithAny(list: []const []const u8, text: []const u8) bool {
 }
 
 /// The decisions among a function's body nodes.
-pub fn decisions(ast: *const Ast, nodes: []const Ast.Node.Index) usize {
+pub fn decisions(arena: Allocator, ast: *const Ast, nodes: []const Ast.Node.Index) Allocator.Error!usize {
+    // Subtrees that decide nothing: a comptime condition and a handler that only passes on or names a fact.
+    var free: std.ArrayList(Ast.Node.Index) = .empty;
+    for (nodes) |node| if (freeRegion(ast, node)) |region| try free.append(arena, region);
     var count: usize = 0;
     for (nodes) |node| {
+        if (insideAny(ast, node, free.items)) continue;
         count += switch (ast.nodeTag(node)) {
-            .if_simple, .@"if", .while_simple, .while_cont, .@"while", .@"switch", .switch_comma, .bool_and, .bool_or => 1,
+            .if_simple, .@"if" => @intFromBool(freeRegion(ast, node) == null),
+            .while_simple, .while_cont, .@"while" => @intFromBool(!forever(ast, node)),
+            .@"switch", .switch_comma, .bool_and, .bool_or => 1,
             .@"orelse" => @intFromBool(!isUnreachable(ast, ast.nodeData(node).node_and_node[1])),
-            .@"catch" => @intFromBool(!passesOn(ast, node) and !namesFact(ast, ast.nodeData(node).node_and_node[1])),
+            .@"catch" => @intFromBool(!passesOn(ast, node) and freeRegion(ast, node) == null),
             else => 0,
         };
     }
     return count;
 }
 
-fn isUnreachable(ast: *const Ast, node: Ast.Node.Index) bool {
-    return ast.nodeTag(node) == .unreachable_literal;
+/// The subtree under `node` that decides nothing, when `node` is an `if (comptime ...)` (its condition), an
+/// `if` whose `else |err|` arm only passes on or names one fact (that arm), or such a `catch` (its handler).
+fn freeRegion(ast: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
+    switch (ast.nodeTag(node)) {
+        .if_simple, .@"if" => {
+            const full = ast.fullIf(node).?;
+            if (ast.nodeTag(full.ast.cond_expr) == .@"comptime") return full.ast.cond_expr;
+            const err = full.error_token orelse return null;
+            const arm = full.ast.else_expr.unwrap() orelse return null;
+            return if (handlesAsFact(ast, arm, ast.tokenSlice(err))) arm else null;
+        },
+        .@"catch" => {
+            const handler = ast.nodeData(node).node_and_node[1];
+            const pipe = ast.nodeMainToken(node) + 1;
+            const capture = if (ast.tokenTag(pipe) == .pipe) ast.tokenSlice(pipe + 1) else "";
+            return if (handlesAsFact(ast, handler, capture)) handler else null;
+        },
+        else => return null,
+    }
 }
 
-/// An enum literal handler, such as `catch .unreadable`: the failure becomes a fact of its own.
-fn namesFact(ast: *const Ast, handler: Ast.Node.Index) bool {
-    return ast.nodeTag(handler) == .enum_literal;
+/// Whether `node` lies inside one of the `regions`, by the tokens each spans.
+fn insideAny(ast: *const Ast, node: Ast.Node.Index, regions: []const Ast.Node.Index) bool {
+    const first = ast.firstToken(node);
+    const last = ast.lastToken(node);
+    for (regions) |region| {
+        if (first >= ast.firstToken(region) and last <= ast.lastToken(region)) return true;
+    }
+    return false;
+}
+
+/// `while (true)`: the loop picks nothing; whatever ends it counts where it does.
+fn forever(ast: *const Ast, node: Ast.Node.Index) bool {
+    const cond = ast.fullWhile(node).?.ast.cond_expr;
+    return ast.nodeTag(cond) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(cond)), "true");
+}
+
+/// A handler whose every outcome passes the captured error on or names one and the same enum literal, and
+/// names at least one: the failure becomes that fact, and the errors it passes on are not handled here.
+fn handlesAsFact(ast: *const Ast, handler: Ast.Node.Index, capture: []const u8) bool {
+    var fact: ?[]const u8 = null;
+    return outcomes(ast, handler, capture, &fact) and fact != null;
+}
+
+/// Whether each outcome of `node` returns `capture` or is the enum literal `fact` (set by the first one).
+fn outcomes(ast: *const Ast, node: Ast.Node.Index, capture: []const u8, fact: *?[]const u8) bool {
+    switch (ast.nodeTag(node)) {
+        .enum_literal => {
+            const name = ast.tokenSlice(ast.nodeMainToken(node));
+            if (fact.*) |named| return std.mem.eql(u8, named, name);
+            fact.* = name;
+            return true;
+        },
+        .@"return" => {
+            const operand = ast.nodeData(node).opt_node.unwrap() orelse return false;
+            return capture.len != 0 and isCapture(ast, operand, capture);
+        },
+        .if_simple, .@"if" => {
+            const full = ast.fullIf(node).?;
+            if (full.payload_token != null or full.error_token != null or !asksWhich(ast, full.ast.cond_expr, capture)) return false;
+            const otherwise = full.ast.else_expr.unwrap() orelse return false;
+            return outcomes(ast, full.ast.then_expr, capture, fact) and outcomes(ast, otherwise, capture, fact);
+        },
+        .@"switch", .switch_comma => {
+            const full = ast.fullSwitch(node).?;
+            if (!isCapture(ast, full.ast.condition, capture)) return false;
+            for (full.ast.cases) |case| {
+                const prong = ast.fullSwitchCase(case).?;
+                if (prong.payload_token != null) return false;
+                for (prong.ast.values) |value| if (ast.nodeTag(value) != .error_value) return false;
+                if (!outcomes(ast, prong.ast.target_expr, capture, fact)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// A condition that only asks which error was caught: `err == error.X`, joined by `or`.
+fn asksWhich(ast: *const Ast, node: Ast.Node.Index, capture: []const u8) bool {
+    switch (ast.nodeTag(node)) {
+        .bool_or => {
+            const sides = ast.nodeData(node).node_and_node;
+            return asksWhich(ast, sides[0], capture) and asksWhich(ast, sides[1], capture);
+        },
+        .equal_equal => {
+            const sides = ast.nodeData(node).node_and_node;
+            return isCapture(ast, sides[0], capture) and ast.nodeTag(sides[1]) == .error_value;
+        },
+        else => return false,
+    }
+}
+
+fn isCapture(ast: *const Ast, node: Ast.Node.Index, capture: []const u8) bool {
+    return capture.len != 0 and ast.nodeTag(node) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), capture);
+}
+
+fn isUnreachable(ast: *const Ast, node: Ast.Node.Index) bool {
+    return ast.nodeTag(node) == .unreachable_literal;
 }
 
 /// `catch unreachable`, or `catch |e| return e`: the error is not handled here.

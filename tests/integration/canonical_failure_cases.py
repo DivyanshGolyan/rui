@@ -687,9 +687,7 @@ def store_read_cases(state):
         fixture.wait_for(lambda: host.poll() is not None, "canonical read fault fences the Host")
         assert host.returncode == 1, host.returncode
         failure = host.stderr.read()
-        # The result read fences the Store before it fences dispatch, so the dispatch loop may report
-        # that fence first, as StoreFenced from whichever read it was in.
-        assert re.search(rb"dispatch fenced after (result observation failure: ResultReadFailed|[a-z ]+ failure: StoreFenced)\n", failure), failure
+        assert b"dispatch fenced after result observation failure: ResultReadFailed" in failure, failure
     finally:
         fixture.stop_host(host)
     print("canonical Store read: step fault fences the Host instead of reporting result_not_found", flush=True)
