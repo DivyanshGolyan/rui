@@ -1067,7 +1067,10 @@ pub const KeyList = struct {
     fn apply(self: *KeyList, step: key_list_step.Event) void {
         const at = key_list_step.next(self.shape(), self.position(), step);
         self.row_offset = at.row_offset;
-        if (at.selected != self.picked.selected) if (self.picked.on_pick) |pick| pick.picked(pick.userdata, at.selected);
+        if (at.selected == self.picked.selected) return;
+        // Keep the reported pick until the parent presents again, so a second move before the next draw builds on it.
+        self.picked.selected = at.selected;
+        if (self.picked.on_pick) |pick| pick.picked(pick.userdata, at.selected);
     }
 
     /// `shown` is the selection as `drawReference` settled it against the blocks it has.
@@ -1222,6 +1225,31 @@ test "SUI-210 a left press selects the block under the pointer through zero, one
             }
         }
     }
+}
+
+test "consecutive moves before the next draw build on each other while the parent only records them" {
+    const Record = struct {
+        last: usize = 0,
+        fn back(raw: *anyopaque, entry: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last = entry;
+        }
+    };
+    var fields: [48]Field = undefined;
+    var blocks: [16]Block = undefined;
+    const rows = testBlockFields(&fields, &blocks, 4);
+    var record: Record = .{};
+    var list: KeyList = .{ .fields = fields[0..rows], .blocks = blocks[0..4] };
+    list.picked.on_pick = .{ .userdata = &record, .picked = Record.back };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    _ = try list.widget().draw(testContext(&arena, 60));
+    try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
+    try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
+    try std.testing.expectEqual(@as(usize, 2), record.last);
+    try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.up } });
+    try std.testing.expectEqual(@as(usize, 1), record.last);
 }
 
 test "SUI-207 Down scrolls a block taller than the viewport until its last row shows" {
