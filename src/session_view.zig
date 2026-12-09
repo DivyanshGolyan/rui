@@ -1698,6 +1698,8 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     };
     var text: PartText = .{ .heading = headingWords(&item) };
     try text.read(reads, &display, side);
+    // Arguments that were all left out (defaults, the description the heading shows) leave no Input part.
+    if (text.shape == .arguments and text.length == 0) return;
     const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .row = false, .part = side };
     try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);

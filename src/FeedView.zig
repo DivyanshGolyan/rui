@@ -942,10 +942,12 @@ pub fn selectedSpot(self: *const Self) ?Window.Spot {
     return .{ .key = at.key, .part = at.part };
 }
 
-/// Puts the keys on `at` and scrolls the least that shows its item whole.
+/// Puts the keys on `at` and scrolls the least that shows its item whole, or its part's line when the item is taller
+/// than the view.
 pub fn select(self: *Self, at: Window.Spot) void {
     self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
-    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, at.key, self.window.edges());
+    const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
+    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, at.key, line, self.window.edges());
 }
 
 pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
@@ -1096,7 +1098,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     };
     const selected: ?Reveal.Spot = if (self.props.keys) self.reveal.spot() else null;
     // The line the keys light: a tool part's `┄` mark line when they are on a part.
-    const part_line: ?usize = if (selected) |at| if (at.part) |side| self.window.partLine(at.key, side) else null else null;
+    const part_line: ?usize = if (selected) |at| if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.offset else null else null else null;
     for (lines.items) |line| {
         const rect = targets.items[line.target];
         // A tool or step heading lights across the feed; a message shows its time and copy mark instead, since a tint

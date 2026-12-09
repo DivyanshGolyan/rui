@@ -1,7 +1,8 @@
 //! A Bash result as people read it: what the command printed, without the report around it. The stored result starts
 //! with a status line (`Bash succeeded. Exit code: 0.`) and any notes, then labels each stream (`stdout:`, `stderr:`).
 //! A plain success's status line goes; any other status and its notes move to the end; the first stream's label goes,
-//! and `stderr:` stays only where it follows stdout. Text that does not start as a Bash result passes as it is.
+//! and `stderr:` stays only where it follows stdout. Text whose first line is not a Bash status line (`Bash <code>.
+//! Exit code: N.`, `Signal: N.` or `Unknown process status: N.`) passes as it is.
 const std = @import("std");
 
 const success = "Bash succeeded. Exit code: 0.";
@@ -74,8 +75,8 @@ pub fn Lines(comptime Sink: type) type {
                         if (self.first and self.line_length <= "Bash ".len and !std.mem.startsWith(u8, "Bash ", self.line[0..self.line_length])) return self.giveUp(null);
                         return .report;
                     }
-                    if (self.first and self.line_length < "Bash ".len) return self.giveUp('\n');
                     const line = self.line[0..self.line_length];
+                    if (self.first and !status(line)) return self.giveUp('\n');
                     self.first = false;
                     // A stream's label ends the report.
                     const label = std.mem.eql(u8, line, stdout_label) or std.mem.eql(u8, line, stderr_label);
@@ -113,6 +114,10 @@ pub fn Lines(comptime Sink: type) type {
 
         fn reportLine(self: *Self) !void {
             const line = self.line[0..self.line_length];
+            if (self.first and !status(line)) {
+                _ = try self.giveUp(null);
+                return;
+            }
             self.line_length = 0;
             if (line.len != 0 and !try self.keep(line)) try self.out(line);
         }
@@ -144,6 +149,25 @@ pub fn Lines(comptime Sink: type) type {
     };
 }
 
+/// Whether `line` is the status line Bash writes first: `Bash <code>. ` and how the process ended.
+fn status(line: []const u8) bool {
+    if (!std.mem.startsWith(u8, line, "Bash ")) return false;
+    var rest = line["Bash ".len..];
+    const code = std.mem.indexOf(u8, rest, ". ") orelse return false;
+    if (code == 0) return false;
+    for (rest[0..code]) |c| if (!std.ascii.isLower(c) and c != '_') return false;
+    rest = rest[code + ". ".len ..];
+    const ends = [_][]const u8{ "Exit code: ", "Signal: ", "Unknown process status: " };
+    const end = for (ends) |end| {
+        if (std.mem.startsWith(u8, rest, end)) break end;
+    } else return false;
+    rest = rest[end.len..];
+    if (rest.len != 0 and rest[0] == '-') rest = rest[1..];
+    if (rest.len < 2 or rest[rest.len - 1] != '.') return false;
+    for (rest[0 .. rest.len - 1]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
 const Collect = struct {
     buffer: [512]u8 = undefined,
     length: usize = 0,
@@ -162,7 +186,7 @@ test "a Bash result shows what the command printed, its status at the end unless
         .{ .stored = "Bash failed. Exit code: 3.\nstderr:\nerr", .shown = "err\nBash failed. Exit code: 3." },
         .{ .stored = "Bash succeeded. Exit code: 0.\nstdout:\no\nstderr:\ne", .shown = "o\nstderr:\ne" },
         .{ .stored = "Bash succeeded. Exit code: 0.\nstdout:\nz\n[2 bytes left out]\ny\nFull output was not retained.\n", .shown = "z\n[2 bytes left out]\ny\nFull output was not retained.\n" },
-        .{ .stored = "Bash timed out. Signal: 9.\nExecution timed out after a 10 ms total budget.\nstdout:\npartial", .shown = "partial\nBash timed out. Signal: 9.\nExecution timed out after a 10 ms total budget." },
+        .{ .stored = "Bash timed_out. Signal: 9.\nExecution timed out after a 10 ms total budget.\nstdout:\npartial", .shown = "partial\nBash timed_out. Signal: 9.\nExecution timed out after a 10 ms total budget." },
         .{ .stored = "Bash succeeded. Exit code: 0.\nCapture may be incomplete.\n", .shown = "Capture may be incomplete." },
         .{ .stored = "Bash succeeded. Exit code: 0.\nstdout:\nstdout:\nstde\nstderr:x\n", .shown = "stdout:\nstde\nstderr:x\n" },
         .{ .stored = "Bash failed. Exit code: 1.\nstderr:\nstderr:\n", .shown = "stderr:\nBash failed. Exit code: 1." },
@@ -170,6 +194,12 @@ test "a Bash result shows what the command printed, its status at the end unless
         .{ .stored = "Bas", .shown = "Bas" },
         .{ .stored = "Bash says hi\nno labels", .shown = "Bash says hi\nno labels" },
         .{ .stored = "Ba\nsh", .shown = "Ba\nsh" },
+        .{ .stored = "Bash succeeded. Exit code: 0.", .shown = "" },
+        .{ .stored = "Bash succeeded. Exit code: 0", .shown = "Bash succeeded. Exit code: 0" },
+        .{ .stored = "Bash result quoted. See below.\nstdout:\nx", .shown = "Bash result quoted. See below.\nstdout:\nx" },
+        .{ .stored = "Bash Failed. Exit code: 1.\nstdout:\nx", .shown = "Bash Failed. Exit code: 1.\nstdout:\nx" },
+        .{ .stored = "Bash failed. Exit code: x.\nstderr:\ne", .shown = "Bash failed. Exit code: x.\nstderr:\ne" },
+        .{ .stored = "Bash failed. Unknown process status: -2.\nstderr:\ne", .shown = "e\nBash failed. Unknown process status: -2." },
     };
     for (cases) |case| for (0..case.stored.len + 1) |split| {
         var collect: Collect = .{};

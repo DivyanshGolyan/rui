@@ -80,15 +80,25 @@ pub fn Feed(comptime Key: type) type {
         }
 
         /// Scrolls the least that shows entry `key`: its top at the view's top when it lies above or is taller than
-        /// the view, otherwise its bottom at the view's bottom. An entry already in full view stays put.
-        pub fn show(self: *Self, entries: []const Entry, height: u32, key: Key, edges: Edges) void {
+        /// the view, otherwise its bottom at the view's bottom. An entry already in full view stays put. With `line`,
+        /// an entry taller than the view shows that line of it instead.
+        pub fn show(self: *Self, entries: []const Entry, height: u32, key: Key, line: ?u32, edges: Edges) void {
             if (height == 0) return;
             const layout = self.measure(entries, height);
             var start: u64 = 0;
-            const rows = for (entries) |entry| {
+            var rows = for (entries) |entry| {
                 if (order(entry.key, key) == .eq) break entryRows(entry);
                 start += entryRows(entry);
             } else return;
+            if (line) |index| if (rows > height) {
+                const entry = for (entries) |entry| {
+                    if (order(entry.key, key) == .eq) break entry;
+                } else unreachable;
+                if (index < entry.lines.len) {
+                    for (entry.lines[0..index]) |above| start += above;
+                    rows = entry.lines[index];
+                }
+            };
             if (start >= layout.top and start + rows <= layout.top + height) return;
             const top = if (start < layout.top or rows > height) start else start + rows - height;
             self.banked_rows = 0;
@@ -504,7 +514,7 @@ test "Feed show scrolls the least that brings an entry into full view" {
         .{ .key = 6, .lines = &.{2} }, .{ .key = 7, .lines = &.{2} }, .{ .key = 8, .lines = &.{2} }, .{ .key = 9, .lines = &.{ 3, 3 } }, .{ .key = 10, .lines = &.{2} },
     };
     const all: F.Edges = .{ .start = true, .end = true };
-    const Case = struct { name: []const u8, anchor: F.Anchor, key: i32, first: usize, line: u32 = 0, row: u32 = 0, follows: bool = false };
+    const Case = struct { name: []const u8, anchor: F.Anchor, key: i32, at_line: ?u32 = null, first: usize, line: u32 = 0, row: u32 = 0, follows: bool = false };
     for ([_]Case{
         .{ .name = "an entry in full view stays put", .anchor = .{ .at = .{ .key = 3 } }, .key = 4, .first = 2 },
         .{ .name = "an entry above comes in at the top", .anchor = .{ .at = .{ .key = 5 } }, .key = 2, .first = 1 },
@@ -513,9 +523,12 @@ test "Feed show scrolls the least that brings an entry into full view" {
         .{ .name = "an entry taller than the view shows from its top", .anchor = .{ .at = .{ .key = 1 } }, .key = 9, .first = 8 },
         .{ .name = "the newest entry below follows the end again", .anchor = .{ .at = .{ .key = 1 } }, .key = 10, .first = 8, .line = 1, .row = 1, .follows = true },
         .{ .name = "a key no longer held leaves the view alone", .anchor = .{ .at = .{ .key = 3 } }, .key = 42, .first = 2 },
+        .{ .name = "a line of an entry taller than the view comes in, not the entry's top", .anchor = .{ .at = .{ .key = 1 } }, .key = 9, .at_line = 1, .first = 8, .row = 2 },
+        .{ .name = "a line in view of an entry taller than the view stays put", .anchor = .{ .at = .{ .key = 9, .row = 2 } }, .key = 9, .at_line = 1, .first = 8, .row = 2 },
+        .{ .name = "a line of an entry that fits shows the whole entry", .anchor = .{ .at = .{ .key = 1 } }, .key = 5, .at_line = 0, .first = 3 },
     }) |case| {
         var feed: F = .{ .anchor = case.anchor };
-        feed.show(entries, 4, case.key, all);
+        feed.show(entries, 4, case.key, case.at_line, all);
         const visible = feed.visible(entries, 4);
         std.testing.expectEqual(case.first, visible.first) catch |err| {
             std.debug.print("case: {s}\n", .{case.name});

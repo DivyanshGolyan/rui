@@ -978,7 +978,7 @@ pub const Window = struct {
 
     /// Where the line of the mark that opens or closes part `side` of row `key` starts in the document (`┄ N more lines`
     /// or `┄ show less`), if that part is long enough to open.
-    pub fn partLine(self: *const Window, key: Key, side: tool_fold.Side) ?usize {
+    pub fn partLine(self: *const Window, key: Key, side: tool_fold.Side) ?PartLine {
         const entry = self.entries[self.indexOf(key) orelse return null];
         var first: ?usize = null;
         for (self.targets[0..self.target_count]) |target| {
@@ -987,8 +987,11 @@ pub const Window = struct {
         }
         var line = entry.offset + (first orelse return null);
         while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
-        return line;
+        return .{ .offset = line, .index = @intCast(std.mem.count(u8, self.document.bytes[entry.offset..line], "\n")) };
     }
+
+    /// Where a part's lit line starts: its byte offset in the document, and which of its entry's lines it is.
+    pub const PartLine = struct { offset: usize, index: u32 };
 
     fn isItem(self: *const Window, index: usize) bool {
         return self.entries[index].length != 0 and self.roleOf(index) != .hidden;
@@ -2550,7 +2553,7 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
         .{ .from = .{ .key = at(50), .part = .input }, .step = .previous, .to = .{ .key = at(50) } },
         .{ .from = .{ .key = at(50) }, .step = .previous, .to = .{ .key = at(40) } },
     }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
-    try testing.expectEqual(@as(?usize, window.entries[window.indexOf(at(50)).?].offset + output_at), window.partLine(at(50), .output));
+    try testing.expectEqual(window.entries[window.indexOf(at(50)).?].offset + output_at, window.partLine(at(50), .output).?.offset);
     // Only the output is long: the keys skip the input, and come back up from the next item onto the output.
     _ = try window.showTool(at(50), true, .{}, Text.fromDocument(&parted), .{}, both[1..]);
     try window.append(&.{.{ .key = at(60), .text = .{ .bytes = "after\n" }, .at = 190 }});

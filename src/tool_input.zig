@@ -1,17 +1,22 @@
 //! A tool call's arguments as people read them: a flat JSON object becomes one `key: value` line per member, with
 //! string values unescaped (so a command's newlines are real lines) and any other value left as its JSON text. A member
-//! set to null is left out, since it says the tool took its default, and so is a string member that only repeats the
-//! tool's line (a call's description), which the row's heading already shows.
+//! set to null is left out, since it says the tool took its default. A call's description is left out too, since the
+//! row's heading already shows it: the member Rui adds to every app and MCP call, always, and a Bash `description`
+//! when its words are the heading's.
 //! Anything that is not a JSON object is refused, so the caller shows the arguments as they were sent.
 const std = @import("std");
+const call_classification = @import("call_classification.zig");
 const saved_label = @import("saved_label.zig");
+const tool_schema = @import("tool_schema.zig");
 
 pub const Error = error{NotObject};
 
 /// Longer keys are not arguments a person wrote: the input shows as sent.
 const max_key = 128;
-/// A description longer than this is not the heading's words, which a description's first 200 bytes make.
+/// A description is held this far to compare with the heading, whose words come from its first 100 bytes.
 const max_held = 1024;
+/// The key of the description a Bash call's heading shows.
+const bash_description = "description";
 
 /// Streams `key: value` lines into `Sink` (anything with `feed([]const u8)`), a piece of JSON at a time.
 pub fn Lines(comptime Sink: type) type {
@@ -19,7 +24,7 @@ pub fn Lines(comptime Sink: type) type {
         const Self = @This();
 
         sink: Sink,
-        /// The words the row's heading shows; a string member saying the same is left out.
+        /// The words the row's heading shows; a Bash description saying the same is left out.
         heading: []const u8 = "",
         state: State = .start,
         /// Inside a string: the escape being read, if any.
@@ -54,9 +59,10 @@ pub fn Lines(comptime Sink: type) type {
             for (bytes) |c| try self.step(c);
         }
 
-        /// Ends the arguments: refused unless they closed one object with at least one member.
+        /// Ends the arguments: refused unless they closed one object. An object whose members were all left out shows
+        /// no lines.
         pub fn finish(self: *Self) !void {
-            if (self.state != .done or self.members == 0) return Error.NotObject;
+            if (self.state != .done) return Error.NotObject;
         }
 
         fn step(self: *Self, c: u8) !void {
@@ -83,8 +89,9 @@ pub fn Lines(comptime Sink: type) type {
                 },
                 .value => if (!space(c)) {
                     if (c == ',' or c == '}' or c == ']' or c == ':') return Error.NotObject;
-                    self.skip = c == 'n';
-                    if (c == '"' and self.heading.len != 0) {
+                    const key = self.key[0..self.key_length];
+                    self.skip = c == 'n' or (c == '"' and std.mem.eql(u8, key, tool_schema.description_property));
+                    if (c == '"' and !self.skip and self.heading.len != 0 and std.mem.eql(u8, key, bash_description)) {
                         self.held_length = 0;
                         self.released = false;
                         self.state = .held;
@@ -99,7 +106,7 @@ pub fn Lines(comptime Sink: type) type {
                     }
                 },
                 .held => if (try self.stringByte(c)) {
-                    if (!self.released and !self.repeatsHeading()) try self.release();
+                    if (!self.released and !self.skip and !self.repeatsHeading()) try self.release();
                     self.state = .after;
                 },
                 .string => if (try self.stringByte(c)) {
@@ -237,12 +244,20 @@ pub fn Lines(comptime Sink: type) type {
                     self.key_length += bytes.len;
                 },
                 .held => {
-                    if (!self.released and bytes.len > max_held - self.held_length) try self.release();
+                    if (self.skip) return;
+                    // Past what is held, the heading's words are settled: a description that says them goes whole.
+                    if (!self.released and bytes.len > max_held - self.held_length) {
+                        if (self.repeatsHeading()) {
+                            self.skip = true;
+                            return;
+                        }
+                        try self.release();
+                    }
                     if (self.released) return self.sink.feed(bytes);
                     @memcpy(self.held[self.held_length..][0..bytes.len], bytes);
                     self.held_length += bytes.len;
                 },
-                else => try self.sink.feed(bytes),
+                else => if (!self.skip) try self.sink.feed(bytes),
             }
         }
 
@@ -261,9 +276,9 @@ pub fn Lines(comptime Sink: type) type {
             self.released = true;
         }
 
-        /// Whether the held value says what the heading says, as the heading reads a description.
+        /// Whether the held value says what the heading says, as a Bash call's heading reads its description.
         fn repeatsHeading(self: *const Self) bool {
-            const words = saved_label.readWords(saved_label.max_bytes, self.held[0..self.held_length]) orelse return false;
+            const words = saved_label.readWords(call_classification.max_bash_description_bytes, self.held[0..self.held_length]) orelse return false;
             return std.mem.eql(u8, words.slice(), self.heading);
         }
     };
@@ -298,11 +313,11 @@ test "tool input shows a flat object as key: value lines, at every split, and re
         .{ .json = " { \"path\" : \"src/a.zig\" , \"limit\" : 40 , \"all\": true } ", .lines = "path: src/a.zig\nlimit: 40\nall: true" },
         .{ .json = "{\"cmd\":\"zig build \\\\\\n  --summary all\",\"stdin\":null}", .lines = "cmd: zig build \\\n  --summary all" },
         .{ .json = "{\"stdin\":null,\"cmd\":\"ls\",\"timeout_ms\":null, \"all\":[null]}", .lines = "cmd: ls\nall: [null]" },
-        .{ .json = "{\"stdin\":null}", .lines = null },
+        .{ .json = "{\"stdin\":null}", .lines = "" },
         .{ .json = "{\"edits\":[{\"old\":\"a,}\",\"new\":\"b\"}],\"n\":-1.5e3}", .lines = "edits: [{\"old\":\"a,}\",\"new\":\"b\"}]\nn: -1.5e3" },
         .{ .json = "{\"q\":\"\\u00e9\\ud83d\\ude00 \\t\\\"x\\\"\\r\"}", .lines = "q: é😀 \t\"x\"" },
         .{ .json = "{\"lone\":\"\\ud83dz\"}", .lines = "lone: \u{fffd}z" },
-        .{ .json = "{}", .lines = null },
+        .{ .json = "{}", .lines = "" },
         .{ .json = "[1,2]", .lines = null },
         .{ .json = "\"text\"", .lines = null },
         .{ .json = "{\"a\":1", .lines = null },
@@ -335,17 +350,24 @@ test "tool input shows a flat object as key: value lines, at every split, and re
     };
 }
 
-test "tool input leaves out a string member that repeats the heading, as the heading reads it" {
-    const cases = [_]struct { json: []const u8, lines: ?[]const u8 }{
+test "tool input leaves out a call's description by its key, a Bash one only when the heading shows it" {
+    const long = "List the files" ++ @as([150]u8, @splat('a'));
+    const cases = [_]struct { json: []const u8, lines: ?[]const u8, heading: []const u8 = "List the files" }{
         .{ .json = "{\"cmd\":\"ls\",\"description\":\"List  the\\nfiles \"}", .lines = "cmd: ls" },
         .{ .json = "{\"rui_call_description\":\"List the files\",\"q\":\"x\"}", .lines = "q: x" },
-        .{ .json = "{\"cmd\":\"List the files\"}", .lines = null },
+        .{ .json = "{\"rui_call_description\":\"Anything \\\"else\\\"\",\"q\":null}", .lines = "" },
+        .{ .json = "{\"description\":\"List the files\"}", .lines = "" },
+        .{ .json = "{\"cmd\":\"List the files\",\"description\":\"List the files\",\"timeout_ms\":5000}", .lines = "cmd: List the files\ntimeout_ms: 5000" },
+        .{ .json = "{\"cmd\":\"List the files\"}", .lines = "cmd: List the files" },
         .{ .json = "{\"description\":\"List other files\"}", .lines = "description: List other files" },
+        .{ .json = "{\"description\":\"" ++ long ++ "\",\"cmd\":\"ls\"}", .lines = "cmd: ls", .heading = long[0..100] },
+        .{ .json = "{\"description\":\"" ++ @as([1500]u8, @splat('b')) ++ "\",\"cmd\":\"ls\"}", .lines = "cmd: ls", .heading = &@as([100]u8, @splat('b')) },
+        .{ .json = "{\"description\":\"" ++ @as([1500]u8, @splat('b')) ++ "\"}", .lines = "description: " ++ @as([1500]u8, @splat('b')) },
         .{ .json = "{\"cmd\":\"ls\",\"note\":\"" ++ @as([1500]u8, @splat('a')) ++ "\"}", .lines = "cmd: ls\nnote: " ++ @as([1500]u8, @splat('a')) },
     };
     for (cases) |case| for (0..case.json.len + 1) |split| {
         var collect: Collect = .{};
-        var out: Lines(*Collect) = .{ .sink = &collect, .heading = "List the files" };
+        var out: Lines(*Collect) = .{ .sink = &collect, .heading = case.heading };
         const shown: ?[]const u8 = shown: {
             out.feed(case.json[0..split]) catch break :shown null;
             out.feed(case.json[split..]) catch break :shown null;
