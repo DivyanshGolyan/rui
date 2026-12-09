@@ -15,6 +15,10 @@ pub const Decision = union(enum) {
     exhausted,
 };
 
+pub fn isFinal(attempt_ordinal: u64) bool {
+    return attempt_ordinal >= maximum_attempts;
+}
+
 pub fn validateWaits(waits_ms: Waits, now_ms: i64) error{InvalidRetryWait}!void {
     for (waits_ms) |wait_ms| {
         if (wait_ms == 0 or wait_ms > std.math.maxInt(i64)) return error.InvalidRetryWait;
@@ -32,7 +36,7 @@ pub fn decide(attempt_ordinal: u64, input: Input, now_ms: i64, random: u64) !Dec
     if (input.retry_after_ms) |retry_after_ms| {
         if (retry_after_ms > std.math.maxInt(i64)) return error.InvalidRetryWait;
     }
-    if (attempt_ordinal == maximum_attempts) return .exhausted;
+    if (isFinal(attempt_ordinal)) return .exhausted;
     const index: usize = @intCast(attempt_ordinal - 1);
     var due_at_ms = try std.math.add(i64, now_ms, @intCast(input.waits_ms[index]));
     if (input.retry_after_ms) |delay_ms| {
@@ -156,4 +160,16 @@ test "retry jitter is positive and bounded after every backoff and provider floo
         const expected = [_]i64{ 2, 5, 10 };
         try std.testing.expectEqual(expected[ordinal - 1], decision.schedule_at_ms);
     }
+}
+
+test "an attempt is final from the maximum on, and no attempt before it is" {
+    const Row = struct { attempt: u64, final: bool };
+    for ([_]Row{
+        .{ .attempt = 0, .final = false },
+        .{ .attempt = 1, .final = false },
+        .{ .attempt = maximum_attempts - 1, .final = false },
+        .{ .attempt = maximum_attempts, .final = true },
+        .{ .attempt = maximum_attempts + 1, .final = true },
+        .{ .attempt = std.math.maxInt(u64), .final = true },
+    }) |row| try std.testing.expectEqual(row.final, isFinal(row.attempt));
 }

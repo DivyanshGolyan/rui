@@ -17,7 +17,9 @@ const mcp_arguments = @import("../../mcp/arguments.zig");
 const mcp_document = @import("../../codecs/json_document.zig");
 const tool_set = @import("tool_set.zig");
 const output_format = @import("../../output_format.zig");
+const output_item = @import("../../output_item.zig");
 const retry_policy = @import("../../retry_policy.zig");
+const failure_settlement = @import("../../failure_settlement.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const settlement_rule = @import("../../settlement_rule.zig");
 const store_core = @import("../Store.zig");
@@ -54,13 +56,7 @@ const context_changed = model_admission_domain.context_changed;
 
 pub const ModelTimings = @import("../../model_timing.zig").Values;
 
-pub const ModelFailureClass = union(enum) {
-    ordinary,
-    effort_change_refused,
-    context_overflow,
-    retryable: retry_policy.Input,
-    refreshed,
-};
+pub const ModelFailureClass = failure_settlement.Class;
 
 pub const ModelFailure = union(enum) {
     uncorrelated: []const u8,
@@ -135,6 +131,20 @@ pub const ValidatedOutput = struct {
     response_id: Bounded(256),
     model_evidence: Bounded(775),
     request_id: Bounded(256),
+
+    const Answer = enum { empty, text };
+
+    fn answerAt(output: *const ValidatedOutput, item_ordinal: u64, text_length: u64, text_digest: *const [32]u8) error{OutputSourceChanged}!?Answer {
+        if (output.answer_item_ordinal != item_ordinal) return null;
+        const empty = &content_domain.empty_content;
+        const answer: Answer = if (output.answer_length == 0) .empty else .text;
+        const length, const digest = switch (answer) {
+            .empty => .{ empty.length, &empty.digest },
+            .text => .{ text_length, text_digest },
+        };
+        if (length != output.answer_length or !std.mem.eql(u8, digest, &output.answer_digest)) return error.OutputSourceChanged;
+        return answer;
+    }
 };
 
 pub fn checkAttempt(self: *Store, binding: AttemptBinding) !ModelOperationKind {
@@ -291,7 +301,7 @@ pub const ClaimAuthRefresh = struct {
             return .{ .round = .facts };
         }
         const row = try currentAttempt(&t.facts, binding);
-        if (row.retry_waiting or row.refresh_claimed or binding.attempt_ordinal >= retry_policy.maximum_attempts) return .{ .done = false };
+        if (row.retry_waiting or row.refresh_claimed or retry_policy.isFinal(binding.attempt_ordinal)) return .{ .done = false };
         r.write(claim_auth_refresh, .{ .operation_id = binding.operation_id, .attempt_ordinal = binding.attempt_ordinal, .session = row.session });
         return .commit;
     }
@@ -407,20 +417,17 @@ pub const SettleFailure = struct {
     pub const Declined = error{};
 
     input: Input,
-    exhausted_refusal: ?u64 = null,
+    refused_revision: ?u64 = null,
     retry_random: u64 = 0,
     facts: attempt_facts.Result = undefined,
     content: FailureContent = .{ .diagnostic = null },
     reads: union { source: refused_effort_source.Result, floor: *history_floor_domain.FloorSearch, context: context_changed.Result } = undefined,
-    fn disposition(t: *const SettleFailure) ModelFailureClass {
-        if (t.input.disposition.* != .effort_change_refused) return t.input.disposition.*;
-        if (t.exhausted_refusal != null) return .{ .retryable = .{ .waits_ms = retry_policy.default_waits_ms } };
-        return .ordinary;
+    fn settling(t: *const SettleFailure) failure_settlement.Settling {
+        return .of(t.input.disposition.*, t.refused_revision, t.input.binding.attempt_ordinal);
     }
 
     pub fn step(t: *SettleFailure, r: *transition.Round(SettleFailure), ran: ?rounds.At) !transition.Next(SettleFailure) {
         const binding = t.input.binding;
-        const failure = t.input.failure;
         const at = ran orelse {
             if (t.input.disposition.* != .effort_change_refused) return t.queueFacts(r);
             t.reads = .{ .source = undefined };
@@ -430,26 +437,13 @@ pub const SettleFailure = struct {
         };
         switch (at) {
             .refusal => {
-                const row = try currentAttempt(&t.facts, binding);
-                const revision = (t.reads.source orelse return t.queueFacts(r)).revision.get();
-                if (binding.attempt_ordinal >= retry_policy.maximum_attempts) {
-                    t.exhausted_refusal = revision;
-                    return t.queueFacts(r);
-                }
-                try queueEffortRefusal(r, row.session, revision, binding.operation_id, t.input.failure.report());
-                try schedule_retry.queue(r, .{
-                    .operation_id = binding.operation_id,
-                    .due_at_ms = @intCast(@max(1, try store_core.readUnixMilliseconds(t.input.io))),
-                    .code = failure.code(),
-                    .attempt_ordinal = binding.attempt_ordinal,
-                    .session = row.session,
-                });
-                if (r.faults().before_commit) return error.InjectedCommitFailure;
-                return .commit;
+                t.refused_revision = if (t.reads.source) |source| source.revision.get() else null;
+                if (t.settling() == .effort_refused) return t.settle(r, false);
+                return t.queueFacts(r);
             },
             .facts => {
                 const row = try currentAttempt(&t.facts, binding);
-                if (t.disposition() != .context_overflow) return t.settle(r, false);
+                if (t.settling() != .context_overflow) return t.settle(r, false);
                 if (row.compaction) {
                     t.input.floor.* = .{ .operation = binding.operation_id, .entry = t.input.entry, .prepared = t.input.prepared };
                     t.reads = .{ .floor = t.input.floor };
@@ -470,17 +464,10 @@ pub const SettleFailure = struct {
 
     fn queueFacts(t: *SettleFailure, r: *transition.Round(SettleFailure)) transition.Next(SettleFailure) {
         const binding = t.input.binding;
-        const settles_as = t.disposition();
-        if (settles_as == .retryable) t.input.io.random(std.mem.asBytes(&t.retry_random));
-        const resolves = switch (settles_as) {
-            .ordinary, .context_overflow => true,
-            .refreshed => false,
-            .effort_change_refused => unreachable,
-            .retryable => binding.attempt_ordinal == retry_policy.maximum_attempts,
-        };
-        if (resolves) t.content = .of(t.input.failure);
-        const context_full = settles_as == .context_overflow or failure_class.of(t.input.failure.code()) == .overflow;
-        r.read(attempt_facts, .{ .operation_id = binding.operation_id, .closes = resolves, .context_full = resolves and context_full }, &t.facts);
+        const reading = t.settling().reading(binding.attempt_ordinal, t.input.failure.code());
+        if (reading.draws_random) t.input.io.random(std.mem.asBytes(&t.retry_random));
+        if (reading.closes) t.content = .of(t.input.failure);
+        r.read(attempt_facts, .{ .operation_id = binding.operation_id, .closes = reading.closes, .context_full = reading.counts_children }, &t.facts);
         t.content.lookup(r);
         return .{ .round = .facts };
     }
@@ -492,68 +479,47 @@ pub const SettleFailure = struct {
         const code = failure.code();
         const row = try currentAttempt(&t.facts, binding);
         const session = row.session;
-        switch (t.disposition()) {
-            .effort_change_refused => unreachable,
-            .ordinary, .context_overflow => {
-                const overflow = t.disposition() == .context_overflow;
+        switch (try t.settling().settle(code, .{
+            .attempt_ordinal = binding.attempt_ordinal,
+            .compact = compact,
+            .turn_open = row.turn_open,
+            .refresh_claimed = row.refresh_claimed,
+            .now_ms = try store_core.readUnixMilliseconds(t.input.io),
+            .random = t.retry_random,
+        })) {
+            .retries_at => |due_at_ms| try schedule_retry.queue(r, .{
+                .operation_id = binding.operation_id,
+                .due_at_ms = due_at_ms,
+                .code = code,
+                .attempt_ordinal = binding.attempt_ordinal,
+                .session = session,
+            }),
+            .resolves => |resolved| {
                 if (t.content.diagnostic != null and faults.content_import) return error.InjectedContentImportFailure;
                 const diagnostic_id = try t.content.importDiagnostic(r, failure);
                 try resolve_failure.queue(r, .{
                     .operation_id = binding.operation_id,
-                    .resolution = if (overflow) @tagName(turn_policy.Resolution.context_overflow) else code,
+                    .resolution = resolved.resolution,
                     .content_id = diagnostic_id,
                     .request_id = optionalText(failure.requestId()),
-                    .last_failure_code = if (overflow) code else null,
-
+                    .last_failure_code = resolved.last_failure_code,
                     .attempt_ordinal = binding.attempt_ordinal,
                     .session = session,
                 });
-                if (compact) {
-                    try turn_domain.queueContinuation(r, binding.turn_id, session);
-                } else {
-                    if (!row.turn_open) return error.StaleAttemptBinding;
-                    const outcome: TurnOutcome = if (overflow) .resource_exceeded else .{ .failed = code };
-                    const positions = try r.positions(session);
-                    try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                    if (outcome.ending(false) == .context_full) try turn_domain.queueOwedStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
+                switch (resolved.after) {
+                    .continues => try turn_domain.queueContinuation(r, binding.turn_id, session),
+                    .closes => |close| {
+                        const outcome: TurnOutcome = switch (close) {
+                            inline else => |value, tag| @unionInit(TurnOutcome, @tagName(tag), value),
+                        };
+                        const positions = try r.positions(session);
+                        try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
+                        if (outcome.ending(false) == .context_full) try turn_domain.queueOwedStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
+                    },
                 }
             },
-            .refreshed => {
-                if (!row.refresh_claimed or binding.attempt_ordinal >= retry_policy.maximum_attempts) return error.StaleAttemptBinding;
-                try schedule_retry.queue(r, .{
-                    .operation_id = binding.operation_id,
-                    .due_at_ms = @intCast(@max(1, try store_core.readUnixMilliseconds(t.input.io))),
-                    .code = code,
-                    .attempt_ordinal = binding.attempt_ordinal,
-                    .session = session,
-                });
-            },
-            .retryable => |policy| switch (try retry_policy.decide(binding.attempt_ordinal, policy, try store_core.readUnixMilliseconds(t.input.io), t.retry_random)) {
-                .schedule_at_ms => |due_at_ms| try schedule_retry.queue(r, .{
-                    .operation_id = binding.operation_id,
-                    .due_at_ms = std.math.cast(u64, due_at_ms) orelse return error.IntegerOutOfRange,
-                    .code = code,
-                    .attempt_ordinal = binding.attempt_ordinal,
-                    .session = session,
-                }),
-                .exhausted => {
-                    if (t.content.diagnostic != null and faults.content_import) return error.InjectedContentImportFailure;
-                    const diagnostic_id = try t.content.importDiagnostic(r, failure);
-                    try resolve_failure.queue(r, .{
-                        .operation_id = binding.operation_id,
-                        .resolution = "retry_exhausted",
-                        .content_id = diagnostic_id,
-                        .request_id = optionalText(failure.requestId()),
-                        .last_failure_code = code,
-                        .attempt_ordinal = binding.attempt_ordinal,
-                        .session = session,
-                    });
-                    if (!row.turn_open) return error.StaleAttemptBinding;
-                    try turn_domain.queueCloseOr(r, try r.positions(session), binding.turn_id, .retry_exhausted, failure.report(), error.StaleAttemptBinding);
-                },
-            },
         }
-        if (t.exhausted_refusal) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, t.input.failure.report());
+        if (t.refused_revision) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, failure.report());
         if (faults.before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1586,19 +1552,16 @@ const Settlement = struct {
             .call_failed = neutral.call_failed,
         });
         s.positions.event(session_head.proposed(s.binding.operation_id, record.kind == .function_call));
-        if (record.kind == .function_call or neutral.hosted_action != null)
-            try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .call);
+        const publication = output_item.Publication.of(s.purpose, record.kind, neutral.hosted_action != null);
+        if (publication.call) try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .call);
         if (neutral.hosted_action != null) try s.recordTargets(a, batch, record.ordinal, neutral.target_count, region.start, region.end);
         s.imported_items += 1;
-        if (s.purpose != .assistant_response or record.kind != .message) return;
+        if (!publication.entry) return;
         const text = neutral.text.?;
-        if (s.output.answer_item_ordinal == record.ordinal) {
-            const empty = &content_domain.empty_content;
-            const answer: ContentRow = if (s.output.answer_length == 0) try content(a, batch, empty.*) else .{ .id = text, .fresh = false };
-            const length, const digest = if (s.output.answer_length == 0) .{ empty.length, &empty.digest } else .{ neutral.text_length, &neutral.text_digest };
-            if (length != s.output.answer_length or !std.mem.eql(u8, digest, &s.output.answer_digest)) return error.OutputSourceChanged;
-            s.answer_id = answer.id;
-        }
+        if (try s.output.answerAt(record.ordinal, neutral.text_length, &neutral.text_digest)) |answer| s.answer_id = switch (answer) {
+            .empty => (try content(a, batch, content_domain.empty_content)).id,
+            .text => text,
+        };
         s.entries += 1;
         a.write(insert_entry, .{
             .session = s.session,
@@ -2239,7 +2202,7 @@ noinline fn streamBag(io: std.Io, output: *const ValidatedOutput, trailer: Outpu
     var written: u64 = 0;
     var first = true;
     while (try members.next()) |member| {
-        if (member.tag != .member or member.scope != trailer.scope) continue;
+        if (!member.memberOf(&trailer)) continue;
         if (!first) try writeChecked(sink, &copy.hash, ",", &written, trailer.decoded_length);
         first = false;
         const member_end = try member.end();
@@ -2254,7 +2217,7 @@ noinline fn streamBag(io: std.Io, output: *const ValidatedOutput, trailer: Outpu
             offset += count;
         }
     }
-    if (written != trailer.decoded_length or !std.mem.eql(u8, &copy.hash.finalResult(), &trailer.content_digest)) return error.OutputSourceChanged;
+    if (!trailer.holds(written, &copy.hash.finalResult())) return error.OutputSourceChanged;
 }
 
 noinline fn streamMessageText(io: std.Io, output: *const ValidatedOutput, text: OutputMetadataRecord, start: u64, end: u64, sink: store_access.ContentSink, faults: Faults) !void {
@@ -2268,7 +2231,7 @@ noinline fn streamMessageText(io: std.Io, output: *const ValidatedOutput, text: 
         try writeDecoded(io, output, sink, &decoded, part, &written, text.decoded_length);
         if (faults.output_import) return error.InjectedOutputImportFailure;
     }
-    if (written != text.decoded_length or !std.mem.eql(u8, &decoded.hash.finalResult(), &text.content_digest)) return error.OutputSourceChanged;
+    if (!text.holds(written, &decoded.hash.finalResult())) return error.OutputSourceChanged;
 }
 
 noinline fn streamDecoded(io: std.Io, output: *const ValidatedOutput, part: OutputMetadataRecord, sink: store_access.ContentSink, faults: Faults) !void {
@@ -2276,7 +2239,7 @@ noinline fn streamDecoded(io: std.Io, output: *const ValidatedOutput, part: Outp
     var written: u64 = 0;
     try writeDecoded(io, output, sink, &decoded, part, &written, part.decoded_length);
     if (faults.output_import) return error.InjectedOutputImportFailure;
-    if (written != part.decoded_length or !std.mem.eql(u8, &decoded.hash.finalResult(), &part.content_digest)) return error.OutputSourceChanged;
+    if (!part.holds(written, &decoded.hash.finalResult())) return error.OutputSourceChanged;
 }
 
 fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.ContentSink, decoded: *content_domain.HashedWindow(import_window_bytes), part: OutputMetadataRecord, written: *u64, length: u64) !void {
@@ -2360,5 +2323,38 @@ pub noinline fn validateJsonFile(io: std.Io, file: std.Io.File) !bool {
         };
         if (json_reader.stackHeight() > @import("../../json_limits.zig").max_depth) return false;
         if (token == .end_of_document) return true;
+    }
+}
+
+test "only the answer item carries the answer, as the empty content or its own text, and its length and digest must be the validated answer's" {
+    const empty = &content_domain.empty_content;
+    const text_digest: [32]u8 = @splat(6);
+    const other_digest: [32]u8 = @splat(7);
+    const Case = struct { answer_item: ?u64, answer_length: u64, answer_digest: [32]u8, item: u64, text_length: u64, digest: *const [32]u8, want: error{OutputSourceChanged}!?ValidatedOutput.Answer };
+    for ([_]Case{
+        .{ .answer_item = 2, .answer_length = 5, .answer_digest = text_digest, .item = 2, .text_length = 5, .digest = &text_digest, .want = .text },
+        .{ .answer_item = 2, .answer_length = 5, .answer_digest = text_digest, .item = 1, .text_length = 5, .digest = &text_digest, .want = null },
+        .{ .answer_item = null, .answer_length = 5, .answer_digest = text_digest, .item = 0, .text_length = 9, .digest = &other_digest, .want = null },
+        .{ .answer_item = 2, .answer_length = 5, .answer_digest = text_digest, .item = 2, .text_length = 4, .digest = &text_digest, .want = error.OutputSourceChanged },
+        .{ .answer_item = 2, .answer_length = 5, .answer_digest = text_digest, .item = 2, .text_length = 5, .digest = &other_digest, .want = error.OutputSourceChanged },
+        .{ .answer_item = 3, .answer_length = 0, .answer_digest = empty.digest, .item = 3, .text_length = 5, .digest = &text_digest, .want = .empty },
+        .{ .answer_item = 3, .answer_length = 0, .answer_digest = text_digest, .item = 3, .text_length = 0, .digest = &text_digest, .want = error.OutputSourceChanged },
+        .{ .answer_item = 3, .answer_length = 0, .answer_digest = empty.digest, .item = 4, .text_length = 0, .digest = &empty.digest, .want = null },
+    }) |case| {
+        const output: ValidatedOutput = .{
+            .source = undefined,
+            .source_length = 0,
+            .metadata = undefined,
+            .item_count = 1,
+            .call_count = 0,
+            .answer_item_ordinal = case.answer_item,
+            .answer_length = case.answer_length,
+            .answer_digest = case.answer_digest,
+            .response_id = .{},
+            .model_evidence = .{},
+            .request_id = .{},
+        };
+        const got = output.answerAt(case.item, case.text_length, case.digest);
+        if (case.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
     }
 }

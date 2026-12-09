@@ -10,7 +10,19 @@ pub const max_terms = 8;
 
 pub const Kind = enum { user, assistant, call, label };
 pub const Kinds = std.enums.EnumSet(Kind);
-pub const Archive = enum { all, active, archived };
+pub const Archive = enum {
+    all,
+    active,
+    archived,
+
+    pub fn includes(archive: Archive, archived: bool) bool {
+        return switch (archive) {
+            .all => true,
+            .active => !archived,
+            .archived => archived,
+        };
+    }
+};
 pub const Query = Bounded(max_query_bytes);
 pub const Cursor = Bounded(max_cursor_bytes);
 
@@ -24,6 +36,10 @@ pub const Start = struct {
     kinds: Kinds = .full,
     archive: Archive = .all,
     limit: u8 = max_hits,
+
+    pub fn admits(start: *const Start, kind: Kind, archived: bool) bool {
+        return start.kinds.contains(kind) and start.archive.includes(archived);
+    }
 };
 
 pub const Arguments = struct {
@@ -83,3 +99,23 @@ pub const Page = struct {
         self.catching_up = false;
     }
 };
+
+test "a search admits a hit only of a kind it asked for, in the archive state it asked for" {
+    const Row = struct { kinds: Kinds, archive: Archive, kind: Kind, archived: bool, admits: bool };
+    const calls = Kinds.initOne(.call);
+    for ([_]Row{
+        .{ .kinds = .full, .archive = .all, .kind = .user, .archived = false, .admits = true },
+        .{ .kinds = .full, .archive = .all, .kind = .assistant, .archived = true, .admits = true },
+        .{ .kinds = .full, .archive = .active, .kind = .call, .archived = false, .admits = true },
+        .{ .kinds = .full, .archive = .active, .kind = .call, .archived = true, .admits = false },
+        .{ .kinds = .full, .archive = .archived, .kind = .label, .archived = true, .admits = true },
+        .{ .kinds = .full, .archive = .archived, .kind = .label, .archived = false, .admits = false },
+        .{ .kinds = calls, .archive = .all, .kind = .call, .archived = true, .admits = true },
+        .{ .kinds = calls, .archive = .all, .kind = .user, .archived = false, .admits = false },
+        .{ .kinds = calls, .archive = .active, .kind = .assistant, .archived = false, .admits = false },
+        .{ .kinds = .empty, .archive = .all, .kind = .label, .archived = false, .admits = false },
+    }) |row| {
+        const start: Start = .{ .query = .{}, .kinds = row.kinds, .archive = row.archive };
+        try std.testing.expectEqual(row.admits, start.admits(row.kind, row.archived));
+    }
+}

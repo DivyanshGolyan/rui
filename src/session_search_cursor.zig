@@ -77,6 +77,10 @@ pub const Indexed = struct {
     latest: i64,
 };
 
+pub fn soundCounts(indexed: i64, initial: i64, latest: i64) bool {
+    return indexed >= 0 and initial >= 0 and latest >= initial and latest >= indexed and latest < std.math.maxInt(i64) / stride;
+}
+
 pub const Opening = union(enum) {
     restart,
     building,
@@ -228,4 +232,21 @@ test "a cursor reads back as it was written, and any field out of range or missi
         try std.testing.expectError(error.InvalidCursor, Cursor.decode(bad.slice()));
     }
     try std.testing.expectError(error.InvalidCursor, Cursor.decode("@@@"));
+}
+
+test "a corpus checkpoint is sound only with no negative count and its latest key at or past both others and within the row stride" {
+    const Row = struct { indexed: i64, initial: i64, latest: i64, sound: bool };
+    const top = std.math.maxInt(i64) / stride;
+    for ([_]Row{
+        .{ .indexed = 0, .initial = 0, .latest = 0, .sound = true },
+        .{ .indexed = 3, .initial = 5, .latest = 9, .sound = true },
+        .{ .indexed = 9, .initial = 2, .latest = 9, .sound = true },
+        .{ .indexed = top - 1, .initial = top - 1, .latest = top - 1, .sound = true },
+        .{ .indexed = 0, .initial = 0, .latest = top, .sound = false },
+        .{ .indexed = -1, .initial = 0, .latest = 4, .sound = false },
+        .{ .indexed = 0, .initial = -1, .latest = 4, .sound = false },
+        .{ .indexed = 2, .initial = 5, .latest = 4, .sound = false },
+        .{ .indexed = 5, .initial = 2, .latest = 4, .sound = false },
+        .{ .indexed = 0, .initial = 0, .latest = -1, .sound = false },
+    }) |row| try std.testing.expectEqual(row.sound, soundCounts(row.indexed, row.initial, row.latest));
 }
