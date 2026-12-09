@@ -2525,11 +2525,9 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     try testing.expect(window.itemAct(at(50)).?.open);
     // An open tool row's long parts are spots between its heading and the next item; a short part is not.
     var parted: viewport.Sized(256, true) = .{};
-    try parted.append(fold.heading_marker ++ "Edit b.zig\n");
-    const input_at = parted.bytes.len;
-    try parted.append("▸ Input\n");
-    const output_at = parted.bytes.len;
-    try parted.append("▸ Output\n");
+    const input_at = (fold.heading_marker ++ "Edit b.zig\n").len;
+    const output_at = input_at + "▸ Input\n".len;
+    try parted.append(fold.heading_marker ++ "Edit b.zig\n" ++ "▸ Input\n" ++ "▸ Output\n");
     try parted.prepare();
     const part = struct {
         fn of(side: tool_fold.Side) View.Collapsed {
