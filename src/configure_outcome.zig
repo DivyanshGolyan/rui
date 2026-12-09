@@ -65,6 +65,35 @@ pub fn failed(original: Original, may_have_reached_host: bool) Outcome {
     return if (may_have_reached_host) .{ .unconfirmed = original } else .not_sent;
 }
 
+const mutation_answer = @import("mutation_answer.zig");
+pub const Answer = mutation_answer.Error!mutation_answer.Answer;
+
+pub fn of(original: Original, answer: Answer) Outcome {
+    const settled = answer catch return .{ .unconfirmed = original };
+    return switch (settled.result) {
+        .accepted => |admission| .{ .accepted = if (admission.configure.choice) |choice| .{ .store = original.store, .choice = choice } else null },
+        .rejected => .rejected,
+        .conflict => .{ .unconfirmed = original },
+    };
+}
+
+pub fn verdict(admission: ?bool) []const u8 {
+    const accepted = admission orelse return "not confirmed; do not replace uncertain work";
+    return if (accepted) "accepted; do not resubmit it" else "rejected";
+}
+
+pub const FailureReport = struct {
+    admitted: ?bool,
+    code: []const u8,
+    key: []const u8,
+
+    pub fn format(self: FailureReport, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("rui: Configuration {s} ({s}). ", .{ verdict(self.admitted), self.code });
+        if (self.admitted == null) return writer.print("Inspect with rui request inspect {s}; if still unconfirmed, rui request recover {s} retransmits the same saved request.\n", .{ self.key, self.key });
+        try writer.print("Use rui request inspect {s} to inspect the same saved request.\n", .{self.key});
+    }
+};
+
 test "SUI-135 configure failure retains the original key exactly when the outcome is uncertain" {
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
     const original: Original = .{ .key = key, .store = try .from("/store-a") };
@@ -89,5 +118,63 @@ test "a configure saves when accepted, fails when refused or never sent, and sta
         const completion: Completion = .{ .outcome = case.outcome };
         try std.testing.expectEqual(case.settled, completion.settled());
         try std.testing.expectEqual(case.settled == .saved, completion.accepted());
+    }
+}
+
+test "a configure reply settles its outcome" {
+    const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
+    const original: Original = .{ .key = key, .store = try .from("/store-a") };
+    const choice: Choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high };
+    const configured = struct {
+        fn answer(result: @FieldType(mutation_answer.Answer, "result")) Answer {
+            return .{ .result = result, .replayed = false };
+        }
+        fn accepted(with: ?Choice) Answer {
+            return answer(.{ .accepted = .{ .configure = .{ .revision = 4, .created = false, .choice = with } } });
+        }
+    };
+    const Expected = union(enum) { accepted_choice, accepted_plain, rejected, unconfirmed };
+    const cases = [_]struct { answer: Answer, outcome: Expected }{
+        .{ .answer = configured.accepted(choice), .outcome = .accepted_choice },
+        .{ .answer = configured.accepted(null), .outcome = .accepted_plain },
+        .{ .answer = configured.answer(.{ .rejected = try .from("model_unavailable") }), .outcome = .rejected },
+        .{ .answer = configured.answer(.conflict), .outcome = .unconfirmed },
+        .{ .answer = error.CanonicalStoreFailure, .outcome = .unconfirmed },
+        .{ .answer = error.HostInvocationFailed, .outcome = .unconfirmed },
+        .{ .answer = error.InvalidResponse, .outcome = .unconfirmed },
+        .{ .answer = error.RequestBindingMismatch, .outcome = .unconfirmed },
+    };
+    for (cases) |case| {
+        const outcome = of(original, case.answer);
+        switch (case.outcome) {
+            .accepted_choice => {
+                try std.testing.expect(outcome.accepted.?.store.eql("/store-a"));
+                try std.testing.expect(outcome.accepted.?.choice.connection.eql(choice.connection));
+                try std.testing.expectEqualStrings("gpt-5.5", outcome.accepted.?.choice.model.slice());
+                try std.testing.expectEqual(choice.effort, outcome.accepted.?.choice.effort);
+            },
+            .accepted_plain => try std.testing.expectEqual(null, outcome.accepted),
+            .rejected => try std.testing.expect(outcome == .rejected),
+            .unconfirmed => {
+                try std.testing.expectEqual(key, outcome.unconfirmed.key);
+                try std.testing.expect(outcome.unconfirmed.store.eql("/store-a"));
+            },
+        }
+    }
+}
+
+test "a configure failure report says what the Host admitted and how to inspect or recover it" {
+    const key = "01234567-89ab-4cde-8012-0123456789ab";
+    const cases = [_]struct { admitted: ?bool, verdict: []const u8, line: []const u8 }{
+        .{ .admitted = true, .verdict = "accepted; do not resubmit it", .line = "rui: Configuration accepted; do not resubmit it (reply_unconfirmed). Use rui request inspect " ++ key ++ " to inspect the same saved request.\n" },
+        .{ .admitted = false, .verdict = "rejected", .line = "rui: Configuration rejected (reply_unconfirmed). Use rui request inspect " ++ key ++ " to inspect the same saved request.\n" },
+        .{ .admitted = null, .verdict = "not confirmed; do not replace uncertain work", .line = "rui: Configuration not confirmed; do not replace uncertain work (reply_unconfirmed). Inspect with rui request inspect " ++ key ++ "; if still unconfirmed, rui request recover " ++ key ++ " retransmits the same saved request.\n" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.verdict, verdict(case.admitted));
+        var buffer: [512]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try writer.print("{f}", .{FailureReport{ .admitted = case.admitted, .code = "reply_unconfirmed", .key = key }});
+        try std.testing.expectEqualStrings(case.line, writer.buffered());
     }
 }

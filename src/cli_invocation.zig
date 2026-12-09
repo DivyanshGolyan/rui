@@ -158,7 +158,7 @@ pub const Route = union(enum) {
     host_check_connection,
     publish_install: []const []const u8,
     installation: enum { path, state, facts },
-    upgrade: []const []const u8,
+    upgrade: Upgrade,
     root_help,
     version,
     resource_help: cli_args.Resource,
@@ -168,6 +168,64 @@ pub const Route = union(enum) {
     new_session: []const []const u8,
     dispatch: struct { command: cli_args.Command, parsed: cli_args.Parsed },
 };
+
+pub const Upgrade = union(enum) {
+    help,
+    invalid,
+    run: struct { checking: bool, store: ?[]const u8 },
+};
+
+pub fn upgrade(args: []const []const u8) Upgrade {
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) return .help;
+    var checking = false;
+    var store: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        if (std.mem.eql(u8, args[index], "--check") and !checking) {
+            checking = true;
+        } else if (std.mem.eql(u8, args[index], "--store") and store == null and index + 1 < args.len) {
+            index += 1;
+            store = args[index];
+        } else return .invalid;
+    }
+    return .{ .run = .{ .checking = checking, .store = store } };
+}
+
+test "rui upgrade reads --check and one --store, and help only alone" {
+    const Case = struct { args: []const []const u8, expected: Upgrade };
+    const cases = [_]Case{
+        .{ .args = &.{}, .expected = .{ .run = .{ .checking = false, .store = null } } },
+        .{ .args = &.{"--help"}, .expected = .help },
+        .{ .args = &.{"-h"}, .expected = .help },
+        .{ .args = &.{"--check"}, .expected = .{ .run = .{ .checking = true, .store = null } } },
+        .{ .args = &.{ "--store", "/s" }, .expected = .{ .run = .{ .checking = false, .store = "/s" } } },
+        .{ .args = &.{ "--check", "--store", "/s" }, .expected = .{ .run = .{ .checking = true, .store = "/s" } } },
+        .{ .args = &.{ "--store", "/s", "--check" }, .expected = .{ .run = .{ .checking = true, .store = "/s" } } },
+        .{ .args = &.{ "--store", "--check" }, .expected = .{ .run = .{ .checking = false, .store = "--check" } } },
+        .{ .args = &.{ "--store", "--help" }, .expected = .{ .run = .{ .checking = false, .store = "--help" } } },
+        .{ .args = &.{ "--store", "" }, .expected = .{ .run = .{ .checking = false, .store = "" } } },
+        .{ .args = &.{"--store"}, .expected = .invalid },
+        .{ .args = &.{ "--check", "--store" }, .expected = .invalid },
+        .{ .args = &.{ "--check", "--check" }, .expected = .invalid },
+        .{ .args = &.{ "--store", "/a", "--store", "/b" }, .expected = .invalid },
+        .{ .args = &.{ "--check", "--help" }, .expected = .invalid },
+        .{ .args = &.{ "--help", "--check" }, .expected = .invalid },
+        .{ .args = &.{ "-h", "-h" }, .expected = .invalid },
+        .{ .args = &.{"--version"}, .expected = .invalid },
+        .{ .args = &.{"check"}, .expected = .invalid },
+        .{ .args = &.{"--CHECK"}, .expected = .invalid },
+    };
+    for (cases) |case| {
+        const actual = upgrade(case.args);
+        try std.testing.expectEqual(std.meta.activeTag(case.expected), std.meta.activeTag(actual));
+        if (case.expected == .run) {
+            try std.testing.expectEqual(case.expected.run.checking, actual.run.checking);
+            if (case.expected.run.store) |store| try std.testing.expectEqualStrings(store, actual.run.store.?) else try std.testing.expectEqual(null, actual.run.store);
+        }
+    }
+    const routed = next(.{ .args = &.{ "rui", "upgrade", "--check" } }, std.testing.allocator);
+    try std.testing.expect(routed.upgrade.run.checking);
+}
 
 pub fn touchesNothing(route: Route) bool {
     return switch (route) {
@@ -182,7 +240,7 @@ pub fn next(facts: Facts, allocator: std.mem.Allocator) Route {
     if (args.len == 2 and std.mem.eql(u8, args[1], host_check_connection_argument)) return .host_check_connection;
     if (args.len == 2 and (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h"))) return .root_help;
     if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) return .version;
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "upgrade")) return .{ .upgrade = args[2..] };
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "upgrade")) return .{ .upgrade = upgrade(args[2..]) };
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--publish-install")) return .{ .publish_install = args[2..] };
     if (args.len == 2 and std.mem.eql(u8, args[1], "--installation-path")) return .{ .installation = .path };
     if (args.len == 2 and std.mem.eql(u8, args[1], "--installation-path-state")) return .{ .installation = .state };

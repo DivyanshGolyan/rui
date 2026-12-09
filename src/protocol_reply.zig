@@ -2117,8 +2117,7 @@ pub const MutationReply = struct {
     }
 
     pub fn isAccepted(self: MutationReply) bool {
-        const answer = self.answer catch return false;
-        return answer.result == .accepted;
+        return mutation_answer.admitted(self.answer) orelse false;
     }
 };
 
