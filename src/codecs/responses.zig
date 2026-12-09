@@ -27,13 +27,25 @@ pub const Version = enum {
     one,
     two,
     three,
+    /// The Open Responses shape: /1 without OpenAI's own input items, so the provider never compacts.
+    open,
 
     pub fn declaresTools(self: Version) bool {
-        return self != .one;
+        return self == .two or self == .three;
     }
 
     pub fn carriesEffort(self: Version) bool {
         return self == .two;
+    }
+
+    /// The first instruction is the top-level `instructions` field rather than a developer message.
+    pub fn instructsAtTop(self: Version) bool {
+        return self == .one or self == .open;
+    }
+
+    /// The provider compacts on request; otherwise Rui writes the summary itself.
+    pub fn compacts(self: Version) bool {
+        return self != .open;
     }
 };
 
@@ -99,7 +111,7 @@ pub const Carry = struct {
 
 pub fn initial(version: Version, starting_effort: ?codec_abi.Effort) Carry {
     return switch (version) {
-        .one, .three => .{ .version = version },
+        .one, .three, .open => .{ .version = version },
         .two => .{ .version = .two, .effort = starting_effort },
     };
 }
@@ -122,7 +134,7 @@ pub const Encoder = struct {
                 out.content(0, .json_string_v1);
                 out.literal(envelope);
                 const top = switch (self.carry.version) {
-                    .one, .three => settings.effort,
+                    .one, .three, .open => settings.effort,
                     .two => settings.starting_effort,
                 };
                 if (top) |effort| out.literal(switch (effort) {
@@ -130,7 +142,7 @@ pub const Encoder = struct {
                 });
             },
             .message => |author| {
-                if (author == .instruction and self.carry.version == .one and self.carry.input == .unopened) {
+                if (author == .instruction and self.carry.version.instructsAtTop() and self.carry.input == .unopened) {
                     out.literal(",\"instructions\":\"");
                     out.content(0, .json_string_v1);
                     out.literal("\"");
@@ -278,6 +290,7 @@ pub const Encoder = struct {
                     out.literal("{\"type\":\"compaction_trigger\"}");
                 },
                 .three => self.compact = true,
+                .open => return error.Declined,
             },
             .summary_request => {
                 try self.moveInput(out, .item);
@@ -2036,8 +2049,9 @@ test "every item at its longest fits max_pieces and names only handles it has" {
             var pieces: Pieces = .{ .len = 0 };
             const declined = switch (case.item) {
                 .operation => |value| value == null and version == .two,
-                .tool => version != .one,
-                .declare_open, .declared_tool, .declare_close => version == .one,
+                .tool => version.declaresTools(),
+                .declare_open, .declared_tool, .declare_close => !version.declaresTools(),
+                .compaction_trigger => !version.compacts(),
                 .tools_start => input == .owed,
                 else => false,
             };
@@ -2464,7 +2478,7 @@ test "CM-80 each item that moves the input array leaves the state its table name
         var pieces: Pieces = .{ .len = 0 };
         const header: ItemHeader = .{ .item = item, .handles = 0b11 };
         const want: Want = switch (item) {
-            .message => |author| if (version == .one and state == .unopened and author == .instruction)
+            .message => |author| if (version.instructsAtTop() and state == .unopened and author == .instruction)
                 .{ .sep = ",\"instructions\":\"", .next = .first }
             else
                 .{ .sep = switch (state) {
@@ -2504,7 +2518,7 @@ test "CM-80 each item that moves the input array leaves the state its table name
             try std.testing.expect(!std.mem.startsWith(u8, pieces.items[0].literal, ","));
         }
         switch (item) {
-            .message => |author| if (!(version == .one and state == .unopened and author == .instruction)) {
+            .message => |author| if (!(version.instructsAtTop() and state == .unopened and author == .instruction)) {
                 const role_index: usize = if (want.sep != null) 1 else 0;
                 try std.testing.expect(std.mem.indexOf(u8, pieces.items[role_index].literal, if (author == .instruction) "\"developer\"" else "\"user\"") != null);
             },
