@@ -911,15 +911,21 @@ const RowCapture = struct {
         return true;
     }
 
+    /// A summary the row has no room or mark left for starts the row's pieces, which keep every mark; a row that
+    /// cannot go to pieces drops it and says so.
     pub fn collapsedSummary(self: *@This(), value: View.Collapsed, bytes: []const u8) !void {
         try self.feed("");
-        if (self.writer) |*writer| {
-            writer.mark(value);
-            return writer.feed(bytes);
+        if (self.writer == null) {
+            if (self.cut) return;
+            if (try self.retainSummary(value, bytes, feed_window.row_capacity - notice_capacity)) return;
+            const pieced = self.pieces orelse {
+                if (self.row.collapsed_count == self.row.collapsed_targets.len) self.omitted_summaries += 1 else self.cut = true;
+                return;
+            };
+            try self.beginPieces(pieced);
         }
-        if (self.cut) return;
-        if (try self.retainSummary(value, bytes, feed_window.row_capacity - notice_capacity)) return;
-        if (self.row.collapsed_count == self.row.collapsed_targets.len) self.omitted_summaries += 1 else self.cut = true;
+        self.writer.?.mark(value);
+        try self.writer.?.feed(bytes);
     }
 
     fn finish(self: *@This()) !void {
@@ -3683,4 +3689,46 @@ test "a repair page names the original's key, then its held failure or what its 
     var out = std.Io.Writer.fixed(&buffer);
     try writeSubmission(null, "ignored", &out);
     try std.testing.expectEqualStrings("", out.buffered());
+}
+
+test "session_reads a row that can go to pieces keeps every summary: past its marks or its room, it goes to pieces" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "row", .{ .read = true });
+    defer file.close(io);
+    const pieces_file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer pieces_file.close(io);
+    var task: Task = .{ .io = io };
+    const large = try std.testing.allocator.alloc(u8, feed_window.row_capacity);
+    defer std.testing.allocator.free(large);
+    const summary = View.Mark.summary ++ "┄ prior" ++ View.Mark.reset ++ "\n";
+    // Past the row's marks (20 summaries), or past its room (a summary that no longer fits).
+    for ([_]usize{ 20, 1 }) |summaries| {
+        const cache = try std.testing.allocator.create(Env.Pieces);
+        defer std.testing.allocator.destroy(cache);
+        cache.* = .{};
+        const drawn: Env.Drawn = .{ .key = .{ .position = 1 }, .fold = .closed, .colour = true, .width_method = .wcwidth, .tiles = false };
+        var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
+        var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row, .pieces = .{ .room = .{ .file = pieces_file, .cache = cache }, .drawn = drawn } };
+        try capture.feed("head\n");
+        @memset(large, 'x');
+        if (summaries == 1) try capture.feed(large[0 .. feed_window.row_capacity - RowCapture.notice_capacity - 5]);
+        for (0..summaries) |index| try capture.collapsedSummary(.{ .position = index + 1, .ordinal = 0, .row = false, .content = FakeHost.textValue() }, summary);
+        for (0..3) |_| {
+            try capture.feed(large[0 .. 16 * 1024 - 1]);
+            try capture.feed("\n");
+        }
+        try capture.finish();
+        try std.testing.expect(row.pieces > 1);
+        try std.testing.expectEqual(summaries, cache.mark_count);
+        for (cache.marks[0..cache.mark_count], 1..) |held, position| try std.testing.expectEqual(@as(u64, position), held.target.position);
+        var shown: [feed_window.row_capacity]u8 = undefined;
+        for (0..row.pieces) |piece| {
+            const part = cache.span(@intCast(piece));
+            const text = shown[0..try pieces_file.readPositionalAll(io, shown[0..@intCast(part.length)], part.start)];
+            try std.testing.expect(std.mem.indexOf(u8, text, "more summar") == null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "omitted") == null);
+        }
+    }
 }
