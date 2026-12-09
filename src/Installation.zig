@@ -6,6 +6,8 @@ const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
 const TerminalText = @import("TerminalText.zig");
 const stderr = @import("stderr.zig");
+const release_archive = @import("release_archive.zig");
+const installation_admission = @import("installation_admission.zig");
 
 pub const Released = struct { build: []const u8, version: releases.Version };
 pub const Selection = union(enum) {
@@ -23,9 +25,23 @@ pub const Selection = union(enum) {
         }
         self.* = undefined;
     }
+
+    pub fn fact(self: Selection) installation_admission.Selection {
+        return switch (self) {
+            .absent => .absent,
+            .ineligible => .ineligible,
+            .source => .source,
+            .unknown_managed => .unknown_managed,
+            .released => |value| .{ .released = versionFact(value.version) },
+        };
+    }
 };
 
-pub const Intent = enum { released_upgrade, released_install, intentional_source };
+pub fn versionFact(version: releases.Version) installation_admission.Version {
+    return .{ .schema = version.schema, .patch = version.patch };
+}
+
+pub const Intent = installation_admission.Intent;
 pub const Receipt = struct {
     operation_build: []const u8,
     selected_after: []const u8,
@@ -350,19 +366,6 @@ fn verifyArchive(allocator: Allocator, io: std.Io, prepared: *PreparedBuild, can
     if (version.order(candidate.version) != .eq) return error.ReleaseExecutableVersionMismatch;
 }
 
-fn relativeEntry(name: []const u8, root: []const u8) ![]const u8 {
-    const trimmed = std.mem.trimEnd(u8, name, "/");
-    if (std.mem.eql(u8, trimmed, root)) return "";
-    if (!std.mem.startsWith(u8, trimmed, root) or trimmed.len <= root.len or trimmed[root.len] != '/') return error.UnsafeReleaseArchive;
-    const relative = trimmed[root.len + 1 ..];
-    var parts = std.mem.splitScalar(u8, relative, '/');
-    while (parts.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.UnsafeReleaseArchive;
-        for (part) |byte| if (byte < 0x20 or byte == 0x7f or byte == '\\') return error.UnsafeReleaseArchive;
-    }
-    return relative;
-}
-
 fn extract(allocator: Allocator, io: std.Io, destination: []const u8, root: []const u8, reader: *std.Io.Reader, cancellation: ?*const client.Cancellation) !void {
     const names = try allocator.alloc(u8, 2 * Dir.max_path_bytes);
     defer allocator.free(names);
@@ -371,26 +374,20 @@ fn extract(allocator: Allocator, io: std.Io, destination: []const u8, root: []co
     var iterator: std.tar.Iterator = .init(reader, .{ .file_name_buffer = names[0..Dir.max_path_bytes], .link_name_buffer = names[Dir.max_path_bytes..] });
     var directory = try Dir.cwd().openDir(io, destination, .{});
     defer directory.close(io);
-    var total: u64 = 0;
-    var entries: usize = 0;
+    var budget: release_archive.Budget = .{};
     while (try iterator.next()) |entry| {
         try process.check(cancellation);
-        entries += 1;
-        total = std.math.add(u64, total, entry.size) catch return error.ReleaseArchiveTooLarge;
-        if (total > 1024 * 1024 * 1024 or entries > 4096) return error.ReleaseArchiveTooLarge;
-        if (entry.kind == .file and entry.name.len == root.len + 2 and std.mem.startsWith(u8, entry.name, "._") and std.mem.eql(u8, entry.name[2..], root)) continue;
-        const relative = try relativeEntry(entry.name, root);
-        if (entry.kind == .sym_link) return error.UnsafeReleaseArchive;
-        if (relative.len == 0) {
-            if (entry.kind != .directory) return error.UnsafeReleaseArchive;
-            continue;
-        }
-        if (entry.kind == .directory) {
-            try directory.createDirPath(io, relative);
-            continue;
-        }
-        if (std.fs.path.dirname(relative)) |parent| try directory.createDirPath(io, parent);
-        const extracted = try directory.createFile(io, relative, .{ .exclusive = true, .permissions = .fromMode(if (entry.mode & 0o111 != 0) 0o700 else 0o600) });
+        budget = try budget.after(entry.size);
+        const file = switch (try release_archive.place(root, entry.name, std.meta.stringToEnum(release_archive.Kind, @tagName(entry.kind)).?, entry.mode)) {
+            .skip => continue,
+            .directory => |relative| {
+                try directory.createDirPath(io, relative);
+                continue;
+            },
+            .file => |placed| placed,
+        };
+        if (file.parent) |parent| try directory.createDirPath(io, parent);
+        const extracted = try directory.createFile(io, file.path, .{ .exclusive = true, .permissions = .fromMode(file.permissions) });
         defer extracted.close(io);
         var writer = extracted.writer(io, buffer);
         var remaining = entry.size;
@@ -463,26 +460,16 @@ fn publishWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, prepar
     defer candidate.deinit(allocator);
     const complete = try managedPath(candidate);
     if (!try noticesPresent(allocator, io, complete)) return error.InvalidManagedBuild;
-    if (intent != .intentional_source) {
-        if (candidate != .released) return error.InvalidReleaseExecutable;
-        const expected = prepared.version orelse return error.InvalidReleaseExecutable;
-        if (candidate.released.version.order(expected) != .eq) return error.ReleaseExecutableVersionMismatch;
-    }
+    const expected: ?installation_admission.Version = if (prepared.version) |version| versionFact(version) else null;
+    try installation_admission.admitCandidate(intent, candidate.fact(), expected);
     var selection = try inspectCancellable(allocator, io, home, cancellation);
     defer selection.deinit(allocator);
-    if (intent != .intentional_source) {
-        const version = prepared.version orelse return error.InvalidReleaseExecutable;
-        switch (selection) {
-            .ineligible => return error.IneligibleInstallation,
-            .source, .unknown_managed => if (intent == .released_upgrade) return error.IneligibleInstallation,
-            .absent => if (intent == .released_upgrade) return error.IneligibleInstallation,
-            .released => |selected| if (version.order(selected.version) != .gt) {
-                if (std.mem.eql(u8, complete, selected.build)) prepared.published = true;
-                const operation = try allocator.dupe(u8, complete);
-                errdefer allocator.free(operation);
-                return .{ .unchanged = .{ .operation_build = operation, .selected_after = try allocator.dupe(u8, selected.build), .selected_version = selected.version } };
-            },
-        }
+    if (try installation_admission.publication(intent, selection.fact(), expected) == .keep_selected) {
+        const selected = selection.released;
+        if (std.mem.eql(u8, complete, selected.build)) prepared.published = true;
+        const operation = try allocator.dupe(u8, complete);
+        errdefer allocator.free(operation);
+        return .{ .unchanged = .{ .operation_build = operation, .selected_after = try allocator.dupe(u8, selected.build), .selected_version = selected.version } };
     }
     try prefix.createDirPath(io, "bin");
     const binary = try std.fmt.allocPrint(allocator, "{s}/bin/rui", .{complete});
@@ -507,11 +494,6 @@ fn publishWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, prepar
     };
     prepared.published = true;
     return .{ .installed = .{ .operation_build = operation, .selected_after = selected, .selected_version = if (candidate == .released) candidate.released.version else null } };
-}
-
-test "release archive entries cannot leave their single root" {
-    try std.testing.expectEqualStrings("bin/rui", try relativeEntry("rui-0.56.0/bin/rui", "rui-0.56.0"));
-    for ([_][]const u8{ "/rui-0.56.0/bin/rui", "rui-0.56.0/../escape", "rui-0.56.0/bin/./rui", "rui-0.56.0x/bin/rui", "rui-0.56.0/bin//rui", "rui-0.56.0/bin/ru\x1bi" }) |bad| try std.testing.expectError(error.UnsafeReleaseArchive, relativeEntry(bad, "rui-0.56.0"));
 }
 
 fn testBuild(allocator: Allocator, io: std.Io, home: []const u8, name: []const u8, label: []const u8) ![]u8 {
@@ -550,10 +532,6 @@ test "installation native owner serializes release no-downgrade and intentional 
     try std.testing.expectEqualStrings(older, second.receipt().operation_build);
     try std.testing.expectEqualStrings(newer, second.receipt().selected_after);
     try std.testing.expectEqualDeep(first.receipt().selected_version, second.receipt().selected_version);
-    var equal = try publishExisting(allocator, io, home, newer, .released_upgrade, null);
-    defer equal.deinit(allocator);
-    try std.testing.expect(equal == .unchanged);
-    try std.testing.expectEqualDeep(first.receipt().selected_version, equal.receipt().selected_version);
     const source = try testBuild(allocator, io, home, "source", "unreleased");
     defer allocator.free(source);
     var explicit = try publishExisting(allocator, io, home, source, .intentional_source, null);

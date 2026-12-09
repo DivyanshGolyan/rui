@@ -25,6 +25,7 @@ const cli_value = @import("cli_value.zig");
 const cli_args = @import("cli_args.zig");
 const cli_invocation = @import("cli_invocation.zig");
 const store_target = @import("store_target.zig");
+const configure_outcome = @import("configure_outcome.zig");
 const configure_input = @import("configure_input.zig");
 const json_ascii = @import("json_ascii.zig");
 const client = @import("client.zig");
@@ -131,7 +132,7 @@ fn run(init: std.process.Init) !void {
         .host_check_connection => return @import("host_start.zig").runDraftConnectionCheck(init),
         .root_help => return std.Io.File.stdout().writeStreamingAll(init.io, usage_text),
         .version => return std.Io.File.stdout().writeStreamingAll(init.io, @import("build_identity.zig").versionLine()),
-        .upgrade => |tail| return runUpgrade(init, tail),
+        .upgrade => |request| return runUpgrade(init, request),
         .publish_install => |tail| return publishInstall(init, tail),
         .installation => |kind| switch (kind) {
             .path => {
@@ -411,10 +412,7 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     const readiness = overlay.readiness;
     const values = (if (changed) preferences.update(home, edit, &readiness) else preferences.load(home)) catch |err| {
         if (err == error.InvalidPreferenceStore and edit.store == .set) holdStore(edit.store.set);
-        const said = preferences.failure(err);
-        if (said.reason) |reason| {
-            stderr.diagnostic("rui: setup: {s}; {s}\n", .{ reason, if (said.saved) "no Session changed." else "no preferences saved." });
-        } else stderr.diagnostic("rui: setup {s}: {s}; inspect HOME/.config/rui/preferences and its private directory before retrying. No alternate Store selected.\n", .{ if (changed) "save failed" else "read failed", @tagName(caller_error.of(preferenceFailure(err))) });
+        stderr.diagnostic("{f}", .{preferences.failure(err).setupReport(changed, @tagName(caller_error.of(preferenceFailure(err))))});
         return preferenceFailure(err);
     };
     if (parsed.get("model")) |model| try admitModel(model);
@@ -864,33 +862,28 @@ fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
 
 const upgrade_usage = "Usage: rui upgrade [--check] [--store PATH]\nInstall the latest published stable release in the managed user installation.\nRestart every running same-user Host with a supported launch; affects ALL Sessions across their Stores.\n--store selects the client context, not the restart scope.\n--check only observes, without installation, Host startup, restart or Store migration.\n";
 
-noinline fn runUpgrade(init: std.process.Init, args: []const []const u8) !void {
+noinline fn runUpgrade(init: std.process.Init, request: cli_invocation.Upgrade) !void {
     failure_held.resource = "upgrade";
     failure_held.operation = "install";
-    var checking = false;
-    var explicit: ?[]const u8 = null;
-    var index: usize = 0;
-    while (index < args.len) : (index += 1) {
-        if (args.len == 1 and (std.mem.eql(u8, args[index], "--help") or std.mem.eql(u8, args[index], "-h"))) return std.Io.File.stdout().writeStreamingAll(init.io, upgrade_usage);
-        if (std.mem.eql(u8, args[index], "--check") and !checking) {
-            checking = true;
-        } else if (std.mem.eql(u8, args[index], "--store") and explicit == null and index + 1 < args.len) {
-            index += 1;
-            explicit = args[index];
-        } else {
+    const asked = switch (request) {
+        .help => return std.Io.File.stdout().writeStreamingAll(init.io, upgrade_usage),
+        .invalid => {
             stderr.diagnostic("rui: invalid upgrade arguments. Nothing installed or sent. {s}", .{upgrade_usage});
             return error.InvalidInvocation;
-        }
-    }
+        },
+        .run => |run_request| run_request,
+    };
+    const checking = asked.checking;
     const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
     var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const store = explicit orelse if (init.environ_map.get("RUI_STORE")) |inherited| inherited else selected: {
-        const defaults = preferences.load(home) catch |err| return preferenceFailure(err);
-        if (defaults.store.len != 0) {
-            @memcpy(fallback[0..defaults.store.len], defaults.store.slice());
-            break :selected fallback[0..defaults.store.len];
-        }
-        break :selected try preferences.defaultStore(home, &fallback);
+    var saved: ?store_target.SavedStore = null;
+    const store = while (true) switch (store_target.chosen(asked.store, init.environ_map.get("RUI_STORE"), saved)) {
+        .load_saved => saved = savedStore(home, &fallback),
+        .selected => |selected| break switch (selected.path) {
+            .given => |given| given,
+            .home_default => try preferences.defaultStore(home, &fallback),
+        },
+        .refused => |refused| return preferenceFailure(refused.preferences),
     };
     try validateStoreSpelling(store);
     holdStore(store);
@@ -2584,7 +2577,7 @@ test "configure reads every content setting's file from its option" {
     }
 }
 
-fn configure(init: std.process.Init, requester: client.Requests, parsed: *const cli_args.Parsed, live: ?LiveAddress, start: bool, observed: ?*@import("configure_outcome.zig").Outcome) !bool {
+fn configure(init: std.process.Init, requester: client.Requests, parsed: *const cli_args.Parsed, live: ?LiveAddress, start: bool, observed: ?*configure_outcome.Outcome) !bool {
     const io = init.io;
     const named = if (live) |address| address.session else parsed.get("session");
     var input = try configure_input.fromArguments(parsed, named);
@@ -2634,7 +2627,7 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
     };
 }
 
-fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed: *const cli_args.Parsed, live: ?LiveAddress, configuration: configure_input.ConfigureInput, step: *?client.Step, observed: ?*@import("configure_outcome.zig").Outcome) !bool {
+fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed: *const cli_args.Parsed, live: ?LiveAddress, configuration: configure_input.ConfigureInput, step: *?client.Step, observed: ?*configure_outcome.Outcome) !bool {
     const io = init.io;
     const interactive = live != null;
     var input = configuration;
@@ -2648,7 +2641,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     var captured = try takeCapture(step, client.captureConfigure(io, input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;
-    const human = replay == .generated;
+    const tells_person = replay == .generated and interactive;
     var admitted: ?bool = null;
     var reply_buffer: client.ReplyBuffer = .{};
     const reply = blk: {
@@ -2656,40 +2649,25 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
         if (!interactive) try announceCapture(io, &captured);
         break :blk takeReply(step, sender.sendCaptured(&captured, .{ .map = init.environ_map }, &reply_buffer), &captured);
     } catch |err| {
-        if (observed) |outcome| {
-            const key: [36]u8 = saved.key.slice()[0..36].*;
-            outcome.* = @import("configure_outcome.zig").failed(.{ .key = key, .store = saved.store }, if (step.*) |where| where.mayHaveReachedHost() else false);
-        }
-        if (human and interactive and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
+        if (observed) |outcome| outcome.* = configure_outcome.failed(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, if (step.*) |where| where.mayHaveReachedHost() else false);
+        if (tells_person and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
         return err;
     };
-    if (observed) |outcome| {
-        const key: [36]u8 = saved.key.slice()[0..36].*;
-        outcome.* = if (reply.answer) |answer| switch (answer.result) {
-            .accepted => |admission| .{ .accepted = if (admission.configure.choice) |choice| .{ .store = saved.store, .choice = choice } else null },
-            .rejected => .rejected,
-            .conflict => .{ .unconfirmed = .{ .key = key, .store = saved.store } },
-        } else |_| .{ .unconfirmed = .{ .key = key, .store = saved.store } };
-    }
-    if (human and interactive) admitted = if (reply.answer) |_| reply.isAccepted() else |_| null;
-    writeMutationReply(io, reply, if (human and interactive) .interactive_configuration else .json, replay) catch |err| {
-        if (human and interactive and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
+    if (observed) |outcome| outcome.* = configure_outcome.of(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, reply.answer);
+    if (tells_person) admitted = configure_outcome.admitted(reply.answer);
+    writeMutationReply(io, reply, if (tells_person) .interactive_configuration else .json, replay) catch |err| {
+        if (tells_person and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
         return err;
     };
-    if (human and interactive) if (requester.cancellation) |token| if (token.stopped.load(.acquire)) {
-        stderr.diagnostic("rui: Configuration {s}; use rui request inspect {s} to inspect the same saved admission.\n", .{ if (admitted.?) "accepted; do not resubmit it" else "rejected", saved.key.slice() });
+    if (tells_person) if (requester.cancellation) |token| if (token.stopped.load(.acquire)) {
+        stderr.diagnostic("rui: Configuration {s}; use rui request inspect {s} to inspect the same saved admission.\n", .{ configure_outcome.verdict(admitted.?), saved.key.slice() });
     };
     return reply.isAccepted();
 }
 
 fn reportConfigurationFailure(err: anyerror, admitted: ?bool, key: []const u8) void {
-    const status = if (admitted) |accepted| if (accepted) "accepted; do not resubmit it" else "rejected" else "not confirmed; do not replace uncertain work";
-    if (admitted == null) {
-        recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
-        stderr.diagnostic("rui: Configuration {s} ({s}). Inspect with rui request inspect {s}; if still unconfirmed, rui request recover {s} retransmits the same saved request.\n", .{ status, @tagName(caller_error.of(err)), key, key });
-        return;
-    }
-    stderr.diagnostic("rui: Configuration {s} ({s}). Use rui request inspect {s} to inspect the same saved request.\n", .{ status, @tagName(caller_error.of(err)), key });
+    if (admitted == null) recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
+    stderr.diagnostic("{f}", .{configure_outcome.FailureReport{ .admitted = admitted, .code = @tagName(caller_error.of(err)), .key = key }});
 }
 
 const StartMessage = struct {
@@ -2997,8 +2975,8 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     });
 }
 
-pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
-    var completion: @import("configure_outcome.zig").Completion = .{};
+pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
+    var completion: configure_outcome.Completion = .{};
     switch (attempt) {
         .edit => |edit| {
             var tools_buffer: InfoTools = undefined;
@@ -3059,7 +3037,7 @@ fn sessionCommand(init: std.process.Init, read: client.ReadContext, destination:
     return sessionCommandWithOutcome(init, read, destination, reference, input_buffer, null);
 }
 
-fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8, observed: ?*@import("configure_outcome.zig").Completion) !void {
+fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8, observed: ?*configure_outcome.Completion) !void {
     const requests_context = read.requests();
     const command = switch (slash_commands.parse(input_buffer)) {
         .command => |command| command,
@@ -3223,7 +3201,7 @@ test "the CLI refuses a line the table does not admit, which the frontend never 
 
 const live_stdin_notice = "Rui: Terminal stdin belongs to this Session. Set instructions separately with rui session configure --instructions -; redirect schema input from a file.\n";
 
-fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*@import("configure_outcome.zig").Completion) !bool {
+fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*configure_outcome.Completion) !bool {
     var nothing = std.heap.FixedBufferAllocator.init(&.{});
     var problem: cli_args.Refusal = undefined;
     const parsed = cli_args.live_configure.parse(arguments, nothing.allocator(), &problem) catch {

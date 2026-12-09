@@ -697,7 +697,8 @@ class SelectionTest(unittest.TestCase):
 
     def test_upgrade_owners_select_standalone_fixture_in_both_phases(self):
         others = {"src/installation_path.zig": True, "src/TerminalEditor.zig": False, "src/Installation.zig": True,
-                  "src/release_candidate.zig": True, "src/HostLifecycle.zig": True, "src/host_activation.zig": True,
+                  "src/release_candidate.zig": True, "src/installation_admission.zig": True, "src/release_archive.zig": True,
+                  "src/HostLifecycle.zig": True, "src/host_activation.zig": True,
                   "src/host_identity.zig": True,
                   "src/host_identity.c": True, "src/stderr.zig": False, "src/host_launch.c": True,
                   "src/cli.zig": False, "src/cli_args.zig": False, "src/client.zig": False, "src/slash_commands.zig": False,
@@ -728,7 +729,8 @@ class SelectionTest(unittest.TestCase):
         paths = ("tests/integration/installer_integration.py", "tests/ci/fake_rui.py",
                  "tests/ci/test_install.py", "tests/ci/test_installer_boundary.py", "tests/ci/test_release.py", "tests/ci/release.py", "tests/ci/git_command.py",
                  "tests/ci/release_numbers.py", "tests/ci/qualification.py", "src/Installation.zig", "src/installation_path.zig",
-                 "src/release_candidate.zig", "src/cli.zig", "src/cli_args.zig", "src/store/schema.zig",
+                 "src/release_candidate.zig", "src/installation_admission.zig", "src/release_archive.zig",
+                 "src/cli.zig", "src/cli_args.zig", "src/store/schema.zig",
                  "src/fetch_dependencies.sh", "release/publish.sh", "release/install.sh",
                  "install.sh", "build.zig", "build.zig.zon")
         for path in paths:

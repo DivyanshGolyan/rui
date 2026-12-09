@@ -87,8 +87,8 @@ shell-decision HostLifecycle.observe 17
 shell-decision InputCapture.Cursor.next 20
 shell-decision InputCapture.finishPart 14
 shell-decision Installation.inspectBuild 12
-shell-decision Installation.prepareWithReporter 27
-shell-decision Installation.publishWithReporter 21
+shell-decision Installation.prepareWithReporter 16
+shell-decision Installation.publishWithReporter 13
 shell-decision ModelLists.publishGeneration 12
 shell-decision Overview.appEvent 77
 shell-decision Overview.appNext 18
@@ -117,7 +117,7 @@ shell-decision chatgpt_plan_login.login 23
 shell-decision cli.LaunchFixture.observe 17
 shell-decision cli.LaunchFixture.read 30
 shell-decision cli.configure 19
-shell-decision cli.configureCaptured 29
+shell-decision cli.configureCaptured 18
 shell-decision cli.host 19
 shell-decision cli.hostSettings 18
 shell-decision cli.inspect 14
@@ -126,14 +126,14 @@ shell-decision cli.main 72
 shell-decision cli.message 16
 shell-decision cli.openExistingOverview 12
 shell-decision cli.prepareOverviewUsing 19
-shell-decision cli.runUpgrade 24
+shell-decision cli.runUpgrade 14
 shell-decision cli.saveApiKey 15
 shell-decision cli.searchSessions 16
-shell-decision cli.selectedStore 16
+shell-decision cli.selectedStore 14
 shell-decision cli.sessionCommandWithOutcome 32
 shell-decision cli.sessionRequests 20
 shell-decision cli.sessions 16
-shell-decision cli.setup 25
+shell-decision cli.setup 22
 shell-decision client.Capture.writeConfiguration 12
 shell-decision client.Capture.writeInputFile 28
 shell-decision client.connectRequest 19
