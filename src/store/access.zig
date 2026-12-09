@@ -43,9 +43,10 @@ pub const Positions = struct {
     fn sessionWrite(self: *Positions) ?advance.Args {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
+        std.debug.assert(write != .derive);
         if (self.taken == 0 and write == .keep) return null;
         const expected = self.head.next_position.get();
-        var args: advance.Args = .{ .session = self.head, .expected = expected, .next = expected + self.taken, .head = null, .writes_head = write != .keep };
+        var args: advance.Args = .{ .session = self.head, .expected = expected, .next = expected + self.taken, .head = null, .writes_head = write == .set };
         if (write == .set) {
             self.encoded = session_head.encoding.encode(write.set);
             args.head = .{ .bytes = self.encoded.slice() };
@@ -518,6 +519,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             if (a.failure) |err| return err;
+            try a.deriveHeads();
             for (a.claims[0..a.claimed]) |*claim| if (claim.sessionWrite()) |args| {
                 _ = a.queueStatement(advance, &args, runWrite(advance), .{ .none = {} });
             };
@@ -621,6 +623,26 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             comptime std.debug.assert(!reads_only and mode != .single);
             a.pass();
             if (a.failure) |err| return err;
+        }
+
+        noinline fn deriveHeads(a: *Self) Error!void {
+            if (comptime reads_only or mode == .single) return;
+            var ids: [max_claims]change_ring.Id = undefined;
+            var places: [max_claims]*Positions = undefined;
+            var count: usize = 0;
+            for (a.claims[0..a.claimed]) |*claim| if (claim.claim.write() == .derive) {
+                ids[count] = claim.head.ref;
+                places[count] = claim;
+                count += 1;
+            };
+            var start: usize = 0;
+            while (start < count) : (start += session_facts.batch) {
+                const end = @min(count, start + session_facts.batch);
+                var derived: session_facts.Derived = undefined;
+                derived.queue(a, ids[start..end]);
+                try a.stepQueued();
+                for (places[start..end], derived.heads[0 .. end - start]) |claim, head| claim.change(.{ .derived = head orelse return error.CorruptStore });
+            }
         }
 
         noinline fn reconcileObligations(a: *Self) Error!void {

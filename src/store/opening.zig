@@ -6,6 +6,7 @@ const store_core = @import("Store.zig");
 const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
 const transition = @import("transition.zig");
+const head_derivation = @import("domain/head_derivation.zig");
 
 const Store = store_core.Store;
 const Target = store_core.Target;
@@ -22,9 +23,18 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     try self.openEngine(io, target, selector, options);
     errdefer self.close() catch {};
     self.queue().opened();
+    try deriveHeads(self);
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
         self.adoptHostTools(.{ .host_tool_set = &tool_record.built_in_tool_set, .set_id = 0 });
     }
+}
+
+pub fn deriveHeads(self: *Store) !void {
+    while (try self.queue().write(deriveHeadsHeld, .{self})) {}
+}
+
+fn deriveHeadsHeld(self: *Store) !bool {
+    return transition.apply(self, head_derivation.DeriveHeads, .{}, .{});
 }
 
 /// Saves `offered` as the store's host tool set, in batches, and adopts the saved set id.

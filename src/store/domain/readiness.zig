@@ -20,8 +20,8 @@ const Ref = plain.Ref;
 const Named = plain.Named;
 const named = plain.named;
 const in_batch = plain.in_batch;
-const session_facts = plain.session_facts;
-const SessionRow = plain.SessionRow;
+const session_heads = plain.session_heads;
+const HeadRow = plain.HeadRow;
 
 fn columnsSql(comptime session: []const u8) []const u8 {
     return "s.session_ref,s.provider," ++
@@ -126,7 +126,7 @@ const ApprovalRow = struct {
 fn queueBatch(reader: anytype, into: *Batch) void {
     const args = named(into.sessions);
     for (into.found) |*found| found.* = .{};
-    reader.readEach(session_facts, args, batch, into);
+    reader.readEach(session_heads, args, batch, into);
     reader.readEach(unstarted_calls, args, std.math.maxInt(u64), into);
     reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into);
 }
@@ -135,8 +135,10 @@ const Found = struct {
     provider: connection.Name = undefined,
     session: ?readiness_rule.Session = null,
     work: readiness_rule.Work = .{},
+    damaged: bool = false,
 
     fn consistent(found: *const Found) bool {
+        if (found.damaged) return false;
         const session = found.session orelse return true;
         return readiness_rule.consistent(session.turn orelse return true);
     }
@@ -157,9 +159,13 @@ const Batch = struct {
             if (std.mem.eql(u8, session, row.session_ref.slice())) break place;
         } else return true;
         switch (@TypeOf(row.*)) {
-            SessionRow => {
+            HeadRow => {
                 found.provider = row.provider;
-                found.session = plain.sessionOf(row);
+                const head = row.stored() orelse {
+                    found.damaged = true;
+                    return true;
+                };
+                found.session = row.session(head);
             },
             CallRow => found.work.addCall(.{
                 .action = row.action_id.get(),
