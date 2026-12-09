@@ -258,7 +258,6 @@ shell-decision store/engine/Sqlite.Corpus.Indexer.content
 shell-decision store/engine/Sqlite.Corpus.checkpoint
 shell-decision store/engine/Sqlite.Corpus.search
 shell-decision store/engine/Sqlite.open
-shell-decision store/engine/mysql_content.readRaw
 shell-decision store/engine/mysql_open.open
 shell-decision store/queue.Queue.drain
 shell-decision store/schema.copyMigrationBackup
