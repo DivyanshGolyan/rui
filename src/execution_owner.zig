@@ -93,7 +93,7 @@ pub const Execution = struct {
 
 test "EXR-98 facts count held custody, not an in-flight admission reservation, beside the fence and scratch in force" {
     var records: [2]execution.CustodyRecord = @splat(.{});
-    var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null);
+    var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, null);
     var scratch_used: std.atomic.Value(u64) = .init(0);
     var owner: Execution = undefined;
     owner.init(&records, null, &lifecycle, &scratch_used, null);
@@ -134,7 +134,7 @@ test "EXR-99 an MCP list ask wakes dispatch only when it asked a server" {
         .{ .relist = true, .only = "docs", .asked = 1 },
         .{ .relist = true, .only = null, .asked = 2 },
     }) |row| {
-        var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null);
+        var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, null);
         var owner: Execution = undefined;
         owner.init(&.{}, if (row.relist) &relist else null, &lifecycle, &scratch_used, null);
         try std.testing.expectEqual(row.asked, owner.askMcpLists(row.only, &asked));

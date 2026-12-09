@@ -609,7 +609,7 @@ pub const Store = struct {
     }
 
     fn settleForObservation(self: *Store) Queue.Settlement {
-        rewindLost(self);
+        self.rewindLost();
         // The loop's own writes since its last COMMIT may be gone; it builds nothing more on them.
         if (self.redoPending() and self.queue().defers()) return .failed;
         // A MySQL survey shares the COMMIT message, but its failure cannot undo an acknowledged COMMIT.
@@ -652,7 +652,7 @@ pub const Store = struct {
     }
 
     fn finishRedoHeld(self: *Store) error{StoreFenced}!void {
-        rewindLost(self);
+        self.rewindLost();
         if (self.isFenced()) return error.StoreFenced;
         self.loss().redo.store(false, .release);
     }
@@ -673,12 +673,12 @@ pub const Store = struct {
 
     fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
-        rewindLost(self);
+        self.rewindLost();
         if (!self.group_outlived) return;
         if (finishBatch(self, false)) return;
         // A group lost with its connection is given up here, so the caller's own work goes on
         // over the new connection; only a Store that could not reconnect stays fenced.
-        rewindLost(self);
+        self.rewindLost();
         return error.StoreFenced;
     }
 
@@ -726,6 +726,50 @@ pub const Store = struct {
     fn syncFailed(self: *Store, err: anyerror) void {
         stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
         _ = @errorName(fence(self, err));
+    }
+
+    /// Gives up the transaction a lost connection took with it, when one was lost, and forgets
+    /// everything the Store derived from its writes. Runs only where no Access is open: before a
+    /// drain, after one, at a settle and at the loop's pass end. A Store that cannot reconnect, or
+    /// finds the owner row moved, fences.
+    fn rewindLost(self: *Store) void {
+        if (!self.loss().rewind_pending) return;
+        std.debug.assert(self.queue().owned());
+        self.loss().rewind_pending = false;
+        if (!self.engine.mysql.rewind()) {
+            stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
+            self.loss().redo.store(false, .release);
+            self.fenced.store(true, .release);
+            return;
+        }
+        stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
+        self.batch = .none;
+        self.savepoint = false;
+        self.group_outlived = false;
+        // No commit of the lost group was announced: a group holds none (`write_batch.groups`).
+        const values = self.identities();
+        values.taken = .empty;
+        values.second = 0;
+        values.admitted_len = 0;
+        values.survey.kept = .none;
+        values.ready.distrust();
+        loadIdentities(self, .full) catch |err| {
+            stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
+            self.loss().redo.store(false, .release);
+            self.fenced.store(true, .release);
+            return;
+        };
+        self.syncer().giveUpAsked();
+        // Every reader keyed on the generation reads again, because rows it saw are gone.
+        const generation = self.commit_generation.fetchAdd(1, .release) + 1;
+        self.recordCommit(generation, &.{ .everything = true });
+    }
+
+    /// A group's COMMIT landed: every ticket its loop's launches parked on is durable, and the
+    /// loop hears it from the dispatch wake.
+    fn landGroupTickets(self: *Store) void {
+        self.syncer().landAsked();
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
     fn loss(self: *Store) *Loss {
@@ -2986,7 +3030,7 @@ const BatchExecutor = struct {
         // The dispatch survey rides the batch's COMMIT, as it rides an Access's, so the loop's
         // next dispatch read finds it kept instead of sending its own.
         try store.engine.mysql.queueCommit();
-        var closing: GroupCommit = .{ .store = store };
+        var closing: GroupCommit = .{ .engine = &store.engine };
         commitWithSurvey(store, &closing, null);
         if (closing.failure) |err| return err;
         if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
@@ -3006,11 +3050,11 @@ const BatchExecutor = struct {
 /// Sends a batch's queued COMMIT and the survey reads behind it as one message: the writer
 /// `commitWithSurvey` drives when no Access carries the COMMIT.
 const GroupCommit = struct {
-    store: *Store,
+    engine: *Engine,
     failure: ?anyerror = null,
 
     pub fn passCommit(closing: *GroupCommit, tail: ?store_access.Tail) void {
-        const engine = &closing.store.engine;
+        const engine = closing.engine;
         engine.startPass() catch |err| {
             closing.failure = err;
         };
@@ -3111,7 +3155,7 @@ fn batchClosed(context: *anyopaque) bool {
 
 fn startBatch(context: *anyopaque) void {
     const self: *Store = @ptrCast(@alignCast(context));
-    rewindLost(self);
+    self.rewindLost();
     var executor: BatchExecutor = .{ .store = self };
     switch (write_batch.startDecision(batchState(self), self.group_outlived)) {
         // The group's transaction is open, so this drain writes into it under its own savepoints.
@@ -3141,13 +3185,8 @@ fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     var executor: BatchExecutor = .{ .store = self };
     const ok = write_batch.executeFinish(&executor, plan);
     // A group's COMMIT makes every ticket its Accesses' launches parked on durable.
-    if (ok and plan.result == .commit and self.engine.batches()) landGroupTickets(self);
+    if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
     return ok;
-}
-
-fn landGroupTickets(self: *Store) void {
-    self.syncer().landAsked();
-    if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
 }
 
 pub fn admitted(self: *Store, callback: Store.MessageCommitted, admission: Store.MessageAdmission) void {
@@ -3209,7 +3248,7 @@ fn recoverRerun(context: *anyopaque) bool {
     if (mysql.state.failure) |err| if (pass_plan.fences(err)) {
         _ = @errorName(fence(self, err));
     };
-    rewindLost(self);
+    self.rewindLost();
     return false;
 }
 
@@ -3260,43 +3299,6 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     }
     self.fenced.store(true, .release);
     return err;
-}
-
-/// Gives up the transaction a lost connection took with it, when one was lost, and forgets
-/// everything the Store derived from its writes. Runs only where no Access is open: before a
-/// drain, after one, at a settle and at the loop's pass end. A Store that cannot reconnect, or
-/// finds the owner row moved, fences.
-fn rewindLost(self: *Store) void {
-    if (!self.loss().rewind_pending) return;
-    std.debug.assert(self.queue().owned());
-    self.loss().rewind_pending = false;
-    if (!self.engine.mysql.rewind()) {
-        stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
-        self.loss().redo.store(false, .release);
-        self.fenced.store(true, .release);
-        return;
-    }
-    stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
-    self.batch = .none;
-    self.savepoint = false;
-    self.group_outlived = false;
-    // No commit of the lost group was announced: a group holds none (`write_batch.groups`).
-    const values = self.identities();
-    values.taken = .empty;
-    values.second = 0;
-    values.admitted_len = 0;
-    values.survey.kept = .none;
-    values.ready.distrust();
-    loadIdentities(self, .full) catch |err| {
-        stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
-        self.loss().redo.store(false, .release);
-        self.fenced.store(true, .release);
-        return;
-    };
-    self.syncer().giveUpAsked();
-    // Every reader keyed on the generation reads again, because rows it saw are gone.
-    const generation = self.commit_generation.fetchAdd(1, .release) + 1;
-    self.recordCommit(generation, &.{ .everything = true });
 }
 
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {

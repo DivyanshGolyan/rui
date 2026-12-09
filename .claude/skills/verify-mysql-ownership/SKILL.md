@@ -1,6 +1,6 @@
 ---
 name: verify-mysql-ownership
-description: Model-check who may write a MySQL Store and what a Host concludes after losing its connection around a COMMIT (fence, reconnect, lock reclaim, rerun). Use when a change touches mysql_open.zig open/reclaim, Mysql.zig's fence, lost/settleLostCommit/recover/reconnect, Store.zig's recoverRerun/fence/closeGroup, write_batch.zig's commitsWithWrites/holds, the Store queue's drain, or the store row's epoch and commit_seq rules in docs/contracts/host.md.
+description: Model-check who may write a MySQL Store and what a Host concludes after losing its connection around a COMMIT (fence, reconnect, lock reclaim, rerun, rewind and redo). Use when a change touches mysql_open.zig open/reclaim, Mysql.zig's fence, lost/settleLostCommit/recover/rewind/reconnect, mysql_commit.zig, Store.zig's recoverRerun/fence/rewindLost/closeGroup, write_batch.zig's commitsWithWrites/holds, the Store queue's drain, or the store row's epoch and commit_seq rules in docs/contracts/host.md.
 ---
 
 # Verify MySQL Store ownership
@@ -28,7 +28,7 @@ python3 tests/formal/check.py --trace
 
 It needs Java 11 or later and fetches TLC 1.7.4 once (SHA-256 pinned, cached in `~/.cache/rui`; set `TLA2TOOLS` to a local jar offline). CI runs it on changes under `tests/formal/` (see `tests/ci/test_formal_models.py`).
 
-It checks two configs. `ExactLock.cfg` assumes `GET_LOCK` excludes every other live session, as on one MySQL server; all six rules must hold. `AdvisoryLock.cfg` lets the lock stop excluding a live session (a proxy or cluster route), because the contract says `GET_LOCK` "only refuses early" and the epoch fence owns the Store; there `SavedOnce`, `SavedMeansSaved`, `NoGapInSavedWork` and `OnlyLatestOwnerWrites` must still hold, and `RerunOnlyUnsaved` is a known finding (below). The mutation switches `BreakFenceEpoch`, `BreakLockWait`, `BreakSettleEpoch` and `BreakGroupArm` each remove one guard; `MUTATIONS` in `tests/formal/check.py` lists which rule each must break.
+It checks two configs. `ExactLock.cfg` assumes `GET_LOCK` excludes every other live session, as on one MySQL server; all six rules must hold. `AdvisoryLock.cfg` lets the lock stop excluding a live session (a proxy or cluster route), because the contract says `GET_LOCK` "only refuses early" and the epoch fence owns the Store; there `SavedOnce`, `SavedMeansSaved`, `NoGapInSavedWork` and `OnlyLatestOwnerWrites` must still hold, and `RerunOnlyUnsaved` is a known finding (below). The mutation switches `BreakFenceEpoch`, `BreakLockWait`, `BreakSettleEpoch`, `BreakGroupArm` and `BreakRedoCheck` each remove one guard; `MUTATIONS` in `tests/formal/check.py` lists which rule each must break.
 
 Read every result, passing or failing, with the pstack `/statechart` skill: give it the spec, one of the configs and `tests/formal/mysql_ownership/view.mjs` as the view.
 
@@ -42,19 +42,20 @@ The model describes these, at the sync commit below:
 | `HostSendsBatch`, `ServerRuns` | `src/store/engine/Mysql.zig` `appendControls` (fence `UPDATE ... WHERE epoch=? AND commit_seq=?` plus guard) and `appendCommit`; whether an Access rides its own COMMIT is `write_batch.commitsWithWrites` |
 | `HostWritesAccess`, `HostWrote`, `HostWriteFenced` | An Access whose COMMIT does not ride its writes: `access.zig` `finishWrites` sending the pass, under `SAVEPOINT rui_write` from the second Access on (`write_batch.beginDecision`) |
 | `HostHolds` | `write_batch.holds` with `Store.groupFacts`, and `Store.finishBatch` setting `group_outlived` |
-| `HostCommitsGroup` | `Store.closeGroup`, reached from `requestDurable` (a durability ticket or an outside thread's settle), `Store.close`, and the pass boundary after `execution_turn.run` in `src/server_execution.zig` |
+| `HostCommitsGroup` | `Store.closeGroup`, reached from `requestDurable` (an outside thread's settle, or a handoff without a ticket), `Store.close`, and the pass boundary (`closePass` in `src/server_execution.zig`); a loop durability ticket waits for it (`durableTicketHeld`, `Syncer.askUncommitted`/`landAsked`) |
 | `HostResends` | `Store.recoverRerun` and the replay in `queue.zig` `drain`, whose second `finish` is never offered the hold |
 | `HostCommitted`, `HostFenceFailed` | `Mysql.zig` `committed`, the `fence and changed != 1` check in `sendPass` |
-| `HostLosesConnection` | `Mysql.zig` `lost`, which takes its failure and rerunnable from `mysql_commit.lost` (`committing` picks CommitOutcomeUnknown, `armed` picks rerunnable); `Mysql.zig` `defersFence` (`mysql_commit.defers`); `Store.zig` `armRerun`, `recoverRerun`, `fence` |
+| `HostLosesConnection` | `Mysql.zig` `lost`, which takes its failure and rerunnable from `mysql_commit.lost` (`committing` picks CommitOutcomeUnknown, `armed` picks rerunnable); `Mysql.zig` `defersFence` (`mysql_commit.defers`) and `rewinds` (`mysql_commit.rewinds`); `Store.zig` `armRerun`, `recoverRerun`, `fence` (mode "recover" when armed, "rewind" otherwise) |
+| `Redo` (in `Decide`) | `Store.rewindLost` with `Mysql.zig` `rewind` (reconnect unless `replaced`, then `rerunAfter`), and the loop's `redoLostPass` and `Store.finishRedo` in `src/server_execution.zig`: the group's Accesses are written again from the Store |
 | `HostReclaimReads`, `HostReclaimsLock`, `HostLockTimesOut`, `HostLosesReclaim` | `Mysql.zig` `reconnect`; `settleLostCommit`, which decides saved, not saved or ownership lost with `mysql_commit.settle`; `recover`, which decides with `mysql_commit.recover` and `rerunAfter`; `mysql_open.zig` `reclaim` (IS_USED_LOCK and epoch, KILL, `GET_LOCK(db,10)`, epoch and commit_seq) |
 | `ServerEndsSession`, `ServerForgetsLock` | The MySQL server: a session outlives its client until KILL or a timeout; user locks free when the session ends |
 | `HostCloses` | `Mysql.zig` close via `mysql_open.releaseLock` |
 
 Sync commit: `bc45dd3` (main, 2026-11-16). The group rows above describe group commit per pass
-(#3550), which is not in main at that commit: a diff from it shows that change, and the table
-covers it.
+and the rewind and redo of a lost group (#3550), which are not in main at that commit: a diff
+from it shows that change, and the table covers it.
 
-Run `git diff bc45dd3 -- src/store/engine/Mysql.zig src/store/engine/mysql_open.zig src/store/Store.zig src/store/write_batch.zig src/store/queue.zig` and look for changes to the functions above. A change that leaves what each action does and what it treats as one step unchanged needs no model edit. Otherwise change the model first, run the check, then the code.
+Run `git diff bc45dd3 -- src/store/engine/Mysql.zig src/store/engine/mysql_commit.zig src/store/engine/mysql_open.zig src/store/Store.zig src/store/write_batch.zig src/store/queue.zig` and look for changes to the functions above. A change that leaves what each action does and what it treats as one step unchanged needs no model edit. Otherwise change the model first, run the check, then the code.
 
 Modelling choices: an armed lone Access is one message (fence, writes, COMMIT), and a group is several (writes, more writes under savepoints, then the COMMIT alone), so a loss before the COMMIT message has no server effect; a message the server holds runs whole or stops at the fence's guard; a session's open transaction holds the `store` row, so another session's fence and another Host's epoch raise wait for it; reconnect retries are folded into `MaxLosses`; the byte cap, the announcement cap, reads after COMMIT, ids and the dispatch survey are left out. Bounds: two Hosts, three Accesses, groups of at most as many Accesses as a Host has work, at most two connection losses and six server sessions.
 

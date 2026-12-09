@@ -1163,20 +1163,11 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         // group, so each Access commits with its writes and a launch need not wait for the pass.
         run.shared.store.passAlone(run.slots.occupied <= 1);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
-        // On MySQL the pass's Accesses share one transaction. It commits here at the latest, with
-        // the dispatch survey riding its COMMIT, and lands the tickets this pass's launches parked
-        // on, so they start at the next pass.
-        const closed = run.shared.store.closeGroup();
-        // A connection lost during the pass took its unsaved writes with it, and the Store has
-        // reconnected: drop what the pass built on them, and the next pass redoes their work.
-        if (run.shared.store.redoPending()) {
-            if (redoLostPass(run, workspace)) continue;
-            break;
+        switch (closePass(run, workspace)) {
+            .served => {},
+            .redone => continue,
+            .stop => break,
         }
-        closed catch |err| {
-            run.shared.lifecycle.fenceDispatch("pass group commit", err);
-            break;
-        };
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
             catchUpCorpus(run.shared.store, &corpus_through);
@@ -1195,6 +1186,37 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         if (native.fenced) break;
     }
     traceStop(run, &measurement);
+}
+
+const PassEnd = enum { served, redone, stop };
+
+/// What the loop does once a pass's group is closed: go on; redo, because a connection lost
+/// during the pass took writes the pass built on; or stop, because the Store fenced.
+fn passEndStep(redo_pending: bool, committed: bool) enum { serve, redo, fence } {
+    if (redo_pending) return .redo;
+    return if (committed) .serve else .fence;
+}
+
+test "a pass whose writes a lost connection took is redone, never fenced, and a fenced Store stops the loop" {
+    try std.testing.expectEqual(.serve, passEndStep(false, true));
+    try std.testing.expectEqual(.fence, passEndStep(false, false));
+    try std.testing.expectEqual(.redo, passEndStep(true, true));
+    try std.testing.expectEqual(.redo, passEndStep(true, false));
+}
+
+/// On MySQL the pass's Accesses share one transaction. It commits here at the latest, with the
+/// dispatch survey riding its COMMIT, and lands the tickets this pass's launches parked on, so
+/// they start at the next pass.
+fn closePass(run: *Run, workspace: *Workspace) PassEnd {
+    const closed = run.shared.store.closeGroup();
+    switch (passEndStep(run.shared.store.redoPending(), if (closed) |_| true else |_| false)) {
+        .serve => return .served,
+        .redo => return if (redoLostPass(run, workspace)) .redone else .stop,
+        .fence => {
+            run.shared.lifecycle.fenceDispatch("pass group commit", error.StoreFenced);
+            return .stop;
+        },
+    }
 }
 
 /// Drops everything the loop holds that has not launched, because it may rest on writes a lost

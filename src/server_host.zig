@@ -288,8 +288,8 @@ pub const Lifecycle = struct {
     /// them. Nothing launches then, and a Store failure the loop meets is the redo's, not a fence.
     store_redo: ?*const std.atomic.Value(bool) = null,
 
-    pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t) Lifecycle {
-        return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake };
+    pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
+        return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake, .store_redo = store_redo };
     }
 
     pub fn launchAllowed(self: *const Lifecycle) bool {
@@ -1488,7 +1488,7 @@ test "SH-124 Host phases only move forward and the phase readers follow them" {
     for (std.enums.values(Phase)) |start| {
         for (std.enums.values(Phase)) |target| {
             errdefer std.debug.print("phases: {t} then {t}\n", .{ start, target });
-            var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null);
+            var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, null);
             try std.testing.expectEqual(Phase.open, lifecycle.advance(start));
             try std.testing.expectEqual(start, lifecycle.advance(target));
             const later = if (@backingInt(target) > @backingInt(start)) target else start;
@@ -1518,7 +1518,7 @@ test "SH-125 an effect launch runs only while open, is refused in every other ph
     };
     for (rows) |row| {
         errdefer std.debug.print("phase: {t}\n", .{row.phase});
-        var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null);
+        var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, null);
         _ = lifecycle.advance(row.phase);
         try std.testing.expectEqual(row.runs, lifecycle.launchAllowed());
         var calls: usize = 0;
@@ -1529,7 +1529,7 @@ test "SH-125 an effect launch runs only while open, is refused in every other ph
         }
         try std.testing.expectEqual(@as(usize, if (row.runs) 1 else 0), calls);
     }
-    var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null);
+    var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, null);
     var calls: usize = 0;
     try std.testing.expectError(error.TestLaunchFailure, lifecycle.withEffectLaunch(&calls, Launch.fail));
     try lifecycle.withEffectLaunch(&calls, Launch.run);
@@ -1548,7 +1548,7 @@ test "SH-126 an asked stop leaves the stop record only when it is what stops the
         defer lease.release();
         try lease.prepareForServing(false);
         try std.testing.expectEqual(platform.StoreLease.LastStop.unasked, platform.StoreLease.lastStop(io, path));
-        var lifecycle = Lifecycle.init(io, &lease, false, null);
+        var lifecycle = Lifecycle.init(io, &lease, false, null, null);
         _ = lifecycle.advance(before);
         try std.testing.expectEqual(platform.StoreLease.LastStop.unasked, platform.StoreLease.lastStop(io, path));
         const stopped = before != .stopping;
@@ -1584,7 +1584,7 @@ test "SH-127 a draining stop holds new Turns, only tightens, outlives an operato
         var lease = try platform.StoreLease.acquire(io, path);
         defer lease.release();
         try lease.prepareForServing(false);
-        var lifecycle = Lifecycle.init(clock_io, &lease, false, null);
+        var lifecycle = Lifecycle.init(clock_io, &lease, false, null, null);
         try std.testing.expect(!lifecycle.turnsHeld());
         const first = lifecycle.askStop(try .seconds(60));
         try std.testing.expectEqual(host_drain.Ask{ .drain = .{ .until_ns = Clock.at_ns + 60 * std.time.ns_per_s, .changed = true } }, first);

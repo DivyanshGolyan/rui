@@ -206,7 +206,7 @@ const TestFixture = struct {
         errdefer self.tmp.cleanup();
         try testing.testingSqliteStore(&self.storage, &self.tmp, io);
         errdefer self.storage.close() catch unreachable;
-        self.lifecycle = .init(io, undefined, false, null);
+        self.lifecycle = .init(io, undefined, false, null, null);
         self.probes = .{};
         self.records = @splat(.{});
         self.custody = .initialize(&self.records);
