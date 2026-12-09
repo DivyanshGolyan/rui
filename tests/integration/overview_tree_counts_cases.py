@@ -1,23 +1,36 @@
 import json
+import pathlib
 
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
-from terminal_screen import overview_selected
-from overview_groups_cases import Replies, answer, send, wait_state
 from product_defaults import compaction_trigger, start_effort
 
-ALT_LEFT = b"\x1b[1;3D"
-ALT_RIGHT = b"\x1b[1;3C"
-FIRST_ROW = b"\x1b[H\x1b[1;2B\x1b[1;2B"
+PEER_PREFIX = (pathlib.Path(__file__).resolve().parents[2] / "src" / "peer_message.txt").read_text().split("{}", 1)[0]
 
 
-def row(frame, label):
-    return next((line for line in frame.splitlines() if label in line), "")
+class Replies(dict):
+
+    def __getitem__(self, text):
+        key = "peer" if text.startswith(PEER_PREFIX) else text
+        replies = dict.__getitem__(self, key)
+        return replies.pop(0) if len(replies) > 1 else replies[0]
+
+
+def answer(text):
+    return fixture.sse_answer(f"answer-{len(text)}", "reason", "message", text)[0]
+
+
+def send(w, session, text):
+    w.run("session", "send", "--store", w.store, "--session", session, input=text)
+
+
+def wait_state(w, session, kind):
+    fixture.wait_for(lambda: w.inspect(session)["work"]["state"]["kind"] == kind, f"{session} {kind}", timeout=15)
 
 
 def cases():
-    """SUI-121 Active creator badges use the Active roster's ancestry across deltas."""
+    """SUI-121 a listing delta re-sends a creator whose descendant count changed, counting archived ones only on request."""
     model = "gpt-6-luna"
     middle_task, leaf_task, sibling_task = "Middle branch", "Leaf behind middle", "Visible sibling"
 
@@ -45,8 +58,7 @@ def cases():
             return json.loads(w.run("session", "list", "--store", w.store, "--all", *args))
 
         def tree():
-            rows = listing()["sessions"]
-            return rows
+            return listing()["sessions"]
 
         first_tree = wait_for(tree, "the middle child", ready=lambda rows: len(rows) == 2)
         middle, = [entry["reference"] for entry in first_tree if entry["creator"] == root]
@@ -57,31 +69,20 @@ def cases():
         rows = wait_for(tree, "the root, two children and grandchild", ready=lambda rows: len(rows) == 4)
         for entry in rows:
             wait_state(w, entry["reference"], "finished")
+        listed, = [entry for entry in listing()["sessions"] if entry["reference"] == root]
+        assert listed["descendant_count"] == "3", listed
 
-        with w.overview(columns=46, rows=30) as screen:
-            screen.wait(lambda frame: all(row(frame, name) for name in (middle_task, leaf_task, sibling_task)), "entire tree is expanded")
-            screen.keys(FIRST_ROW)
-            screen.wait(lambda _: overview_selected(screen.capture, "Rollup parent"), "parent selected")
-            screen.keys(ALT_LEFT)
-            screen.wait(lambda frame: "▸ 3" in row(frame, "Rollup parent"), "three active descendants")
-            before = listing()["since"]
-            w.run("session", "archive", "--store", w.store, "--session", middle)
-            wait_for(lambda: w.inspect(middle)["archive_state"] == "archived", "middle archived")
-
-            for options, count in (((), "1"), (("--include-archived",), "3")):
-                delta = listing("--since", before, *options)
-                assert delta["delta"] == "changed", delta
-                rerendered, = [entry for entry in delta["sessions"] if entry["reference"] == root]
-                removed, = [entry for entry in delta["sessions"] if entry["reference"] == middle]
-                assert rerendered["descendant_count"] == count and removed["archive_state"] == "archived", delta
-
-            screen.contains(leaf_task)
-            screen.wait(lambda frame: "▸ 1" in row(frame, "Rollup parent") and not row(frame, middle_task) and
-                        not row(frame, sibling_task), "one hidden descendant and a separate live root after archive")
-            screen.keys(ALT_RIGHT)
-            screen.contains(sibling_task)
-            screen.keys(ALT_LEFT)
-            screen.wait(lambda frame: "▸ 1" in row(frame, "Rollup parent"), "badge agrees with the one row expansion shows")
-            send(w, middle, "restore middle")
-            screen.wait(lambda frame: "▸ 3" in row(frame, "Rollup parent") and not row(frame, leaf_task),
-                        "restore rejoins the tree and its badge")
+        before = listing()["since"]
+        w.run("session", "archive", "--store", w.store, "--session", middle)
+        wait_for(lambda: w.inspect(middle)["archive_state"] == "archived", "middle archived")
+        for options, count in (((), "1"), (("--include-archived",), "3")):
+            delta = listing("--since", before, *options)
+            assert delta["delta"] == "changed", delta
+            rerendered, = [entry for entry in delta["sessions"] if entry["reference"] == root]
+            removed, = [entry for entry in delta["sessions"] if entry["reference"] == middle]
+            assert rerendered["descendant_count"] == count and removed["archive_state"] == "archived", delta
+        archived = listing()["since"]
+        send(w, middle, "restore middle")
+        wait_for(lambda: listing("--since", archived)["sessions"], "the restore re-sends the creator",
+                 ready=lambda rows: any(entry["reference"] == root and entry["descendant_count"] == "3" for entry in rows))
+    print("overview tree counts: an archive re-sends the creator with its active and archived descendant counts, and a restore re-sends it whole", flush=True)

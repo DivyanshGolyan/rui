@@ -529,7 +529,6 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             if (self.signInIsFirstRun()) return;
             if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
-                .wide = self.root.size.width >= Root.split_at,
                 .focused = self.root.input.listFocused() and self.root.input.onMain(),
                 .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
             } }));
@@ -612,7 +611,6 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         .key = semantic,
         .under = delivery.under == .settings,
         .pasted = delivery.pasted,
-        .wide = delivery.wide,
         .list_origin = delivery.list_origin,
         .at_ms = self.realMs(),
     } }));
@@ -921,7 +919,6 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             } else {
                 try self.openOrReturn(ctx, reference);
             }
-            if (opening.browse) _ = try self.root.focusList(ctx);
         },
     }
 }
@@ -1885,7 +1882,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, open_search, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
+const Next = union(enum) { leave, open: struct { reference: view.Reference }, open_settings, open_search, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
@@ -1952,7 +1949,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         .archive => |request| self.queue(.{ .archive = request }),
         .pin => |request| self.queue(.{ .pin = request }),
         .list_models => self.queue(.{ .models = .list }),
-        .open => |reference| next = .{ .open = .{ .reference = reference, .browse = effects.browse_open } },
+        .open => |reference| next = .{ .open = .{ .reference = reference } },
         .exit => return .{ .next = .leave, .intent_admission = effects.intent_admission },
     };
     self.sendStatuses();
@@ -5715,7 +5712,7 @@ fn keyboardSelectionCase() !void {
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.app_sessions.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 1, .row = @intCast(span.row), .button = .none, .type = .motion, .mods = .{} } });
         try std.testing.expect(overview.app_sessions.anchor != null);
-        for (0..4) |_| try appKey(overview, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down, .mods = .{ .shift = shift } } }, .{ .under = .main, .pasted = false, .wide = sidebar });
+        for (0..4) |_| try appKey(overview, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down, .mods = .{ .shift = shift } } }, .{ .under = .main, .pasted = false });
         var after = try rig.shown(if (sidebar) 140 else 46, 7);
         defer after.deinit();
         const selected = overview.app_sessions.props.selected orelse return error.TestExpectedEqual;
@@ -8896,7 +8893,7 @@ fn sui4Tab() !void {
     }
 }
 
-test "App overview browse coalesces a rapid batch to one feed-open boundary and keeps wide list focus" {
+test "App overview list arrows open nothing on a wide screen; Enter opens the highlighted chat" {
     const Read = struct {
         const chat: vxfw.Text = .{ .text = "Selected chat feed" };
         fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
@@ -8917,15 +8914,14 @@ test "App overview browse coalesces a rapid batch to one feed-open boundary and 
         Seen.now.conversations = 0;
         try std.testing.expect(try rig.press("\x1b[B\x1b[B\x1b[B") == null);
         const last = overview.state.cursor.selected.session;
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = shown.arena.allocator(), .cmds = .empty };
         try overview.root.widget().handleEvent(&events, .tick);
+        try overview.root.widget().handleEvent(&events, .tick);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
+        try std.testing.expect(overview.root.session == null);
+        try std.testing.expect(try rig.press("\r") == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
         try std.testing.expectEqualStrings(&last, &Seen.now.conversed);
-        try std.testing.expect(overview.root.input.listFocused());
-        try std.testing.expect(overview.root.session.?.eql(Read.chat.widget()));
-        try overview.root.widget().handleEvent(&events, .tick);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
     }
 }
 
@@ -9631,7 +9627,7 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ first, second }, .next = try overview_search.Cursor.from("more"), .catching_up = false }));
     try std.testing.expect(overview.takeSearchWork() == null);
     try std.testing.expect(try rig.press("\x1b[B") == null);
-    try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
+    try std.testing.expect(overview.takeSearchTarget() == null);
     try std.testing.expectEqualStrings("more", overview.takeSearchWork().?.request.next.slice());
     try std.testing.expect(try rig.press("\r") == null);
     try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);

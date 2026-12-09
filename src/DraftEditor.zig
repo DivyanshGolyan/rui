@@ -1306,3 +1306,25 @@ test "DraftEditor restore puts back the draft and its refusal, and counts edits 
     try std.testing.expectEqual(KeyOutcome{ .refused = .overflow }, stream.send(&editor, "\r"));
     try std.testing.expectEqualStrings("abc", editor.text());
 }
+
+test "End moves the caret to its line's end in a draft and is the screen's key in an empty one, and Ctrl-End is always the screen's" {
+    var storage: [64]u8 = undefined;
+    for ([_][]const u8{ "\x1b[F", "\x1bOF", "\x1b[4~" }) |end| {
+        errdefer std.debug.print("end={any}\n", .{end});
+        var editor: Editor = .init(&storage);
+        var stream: Typing = .{};
+        try std.testing.expectEqual(KeyOutcome{ .action = .end }, stream.send(&editor, end));
+        _ = stream.send(&editor, "\x1b[200~first line\nsecond line\x1b[201~\x1b[H");
+        try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, end));
+        try std.testing.expectEqual("first line\nsecond line".len, editor.cursor());
+    }
+    for ([_][]const u8{ "\x1b[1;5F", "\x1b[4;5~" }) |ctrl_end| {
+        errdefer std.debug.print("ctrl_end={any}\n", .{ctrl_end});
+        var editor: Editor = .init(&storage);
+        var stream: Typing = .{};
+        _ = stream.send(&editor, "single line\x1b[H");
+        try std.testing.expectEqual(KeyOutcome{ .action = .ctrl_end }, stream.send(&editor, ctrl_end));
+        try std.testing.expectEqual(@as(usize, 0), editor.cursor());
+        try std.testing.expectEqualStrings("single line", editor.text());
+    }
+}
