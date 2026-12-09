@@ -2332,8 +2332,10 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
         // An open step's output sits under the step's words, its ground carried to the view's edge.
         if (step_open and width >= 20) {
             try testing.expectEqualStrings("        edited", line.row(step + 1, &storage));
-            const ground = screen.readCell(marker_cells, step + 1).?.style.bg;
+            const ground = screen.readCell(width - 1, step + 1).?.style.bg;
             for (0..marker_cells) |col| try testing.expectEqual(ground, screen.readCell(@intCast(col), step + 1).?.style.bg);
+            // The tool's spine is the output's own first cell, under the step's words.
+            try testing.expectEqual(if (colour) colours.selection else ground, screen.readCell(marker_cells, step + 1).?.style.bg);
         }
     };
 }
