@@ -139,8 +139,18 @@ fn startupModelOpen(self: *const Self) bool {
 
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
-    if (self.connection_editor != null) return .{ .title = "Connections", .leave = "esc" };
+    if (self.connection_editor) |editor| return .{ .title = editor.title(), .leave = "esc" };
     return if (self.shown.connectionsOpen()) .{ .title = edges.title, .leave = comptime std.fmt.comptimePrint("{u} check · {u}/{u} move · {u} restart · esc", .{ keymap.letter(.check), keymap.letter(.up), keymap.letter(.down), keymap.letter(.restart) }) } else edges;
+}
+
+/// What the Settings dialog shows; the dialog keeps its box while this stays the same.
+pub const Page = enum { rows, choosing, keys, connections, editor };
+
+pub fn shownPage(self: *const Self) Page {
+    if (self.connection_editor != null) return .editor;
+    if (self.shown.connectionsOpen()) return .connections;
+    if (self.shown.referenceOpen()) return .keys;
+    return if (self.hasChoice()) .choosing else .rows;
 }
 
 /// Whether a reference shows over the rows with no connection editor over it.
@@ -195,9 +205,9 @@ fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (key.matches(keymap.letter(.up), .{})) return .up;
     if (key.matches(keymap.letter(.down), .{})) return .down;
     if (key.matches(keymap.letter(.restart), .{})) return .restart;
-    for (self.connection_toolbar.targets) |target| {
-        if (target.index >= self.drawn.actions.len) continue;
-        const action = self.drawn.actions[target.index];
+    // A dimmed action's letter is still the page's: it does nothing now rather than leaving Settings to type into the
+    // chat, and editorAction reads the live selection, so a letter pressed before the next frame acts on what is selected.
+    for (self.drawn.actions) |action| {
         if (key.matches(action.shortcut(), .{})) return actionKey(action);
     }
     return null;
@@ -343,9 +353,6 @@ fn bind(self: *Self) void {
     self.panel.present(.{
         .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
         .top_rule = false,
-        .natural_height = true,
-        .natural_width = true,
-        .bottom_gap = false,
         .unicode = caps.unicode,
         .fields = &self.fields,
         .custom_choice = custom_choice,
@@ -922,22 +929,24 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     }
     const size = ctx.max.size();
     const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
-    const toolbar_height: u16 = @min(size.height, 1 + @as(u16, @intFromBool(notice != null)));
+    // The notice row stays when it is empty and every action shows, dimmed when it does nothing now, so the page is as
+    // large from its first frame as it ever gets and a selected row or a passing notice never reshapes the dialog.
+    const toolbar_height: u16 = @min(size.height, 2);
     const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
-    self.drawn.actions = if (self.requests.detail != null or self.requests.connection_edit)
-        &.{}
+    self.drawn.actions = &.{ .add, .edit, .remove };
+    const idle: u8 = if (self.requests.detail != null or self.requests.connection_edit)
+        0b111
     else if (self.shown.pickedEntry() < list.len and list[self.shown.pickedEntry()].saved != null and list[self.shown.pickedEntry()].saved.?.credential != .sign_in)
-        &.{ .add, .edit, .remove }
+        0
     else
-        &.{.add};
+        0b110;
     const actions = try ctx.arena.alloc([]const u8, self.drawn.actions.len);
     for (self.drawn.actions, actions) |action, *label| label.* = action.label();
     self.connection_toolbar.present(.{
         .title = notice orelse "",
-        .show_title = notice != null,
         .top_rule = false,
-        .natural_width = true,
         .actions = actions,
+        .idle_actions = idle,
         .on_activate = clickEditorAction,
         .userdata = self,
         .style = keys.style,
@@ -2160,6 +2169,13 @@ test "Connection draft Test words name the listing, then what the provider said 
         const words = draftCheckWords(case.result, &out);
         if (case.words) |expected| try std.testing.expectEqualStrings(expected, words.?) else try std.testing.expectEqual(@as(?[]const u8, null), words);
     }
+}
+
+test "a dimmed Connections action's letter stays with the page instead of closing Settings" {
+    var page: Self = .{ .shown = .{ .open = .connections } };
+    page.drawn.actions = &.{ .add, .edit, .remove };
+    // With no saved row selected Edit and Remove are dimmed, yet their letters are the page's, as Add's is.
+    for ([_]EditorAction{ .add, .edit, .remove }) |action| try std.testing.expect(page.takesKey(.{ .codepoint = action.shortcut(), .text = &.{} }));
 }
 
 test "a saved connection change restarts the Host so it is usable right away; anything else leaves the Host alone" {

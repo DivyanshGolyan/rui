@@ -24,7 +24,6 @@ RULE = ("name keys through keypress.named, keypress.classify or a keymap.Keymap 
 
 KEY_MATCHERS = {
     "src/ConnectionEditor.zig": 6,
-    "src/SignIn.zig": 14,
     "src/chat_info.zig": 6,
     "src/model_choice.zig": 7,
     "src/widgets/Layer.zig": 1,

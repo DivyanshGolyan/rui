@@ -384,88 +384,89 @@ const Intake = struct {
             if (result == 0) return error.UnexpectedEndOfBody;
             const bytes = buffer[0..@intCast(result)];
             var consumed: usize = 0;
-            if (self.state == .header) {
-                for (bytes) |byte| {
-                    if (self.header_bytes.items.len == protocol.max_header_bytes) return error.HeaderTooLarge;
-                    try self.header_bytes.append(self.owner.facts.allocator, byte);
-                    consumed += 1;
-                    const header = self.header_bytes.items;
-                    if (self.route == null and std.mem.endsWith(u8, header, "\r\n")) {
-                        self.route = try HeaderReader.parseRoute(header[0 .. header.len - 2]);
-                        if (self.owner.facts.intake_capacity < product_defaults.intake_capacity) {
-                            var ordinary: usize = 0;
-                            var control: usize = 0;
-                            var discovery: usize = 0;
-                            for (self.owner.exchanges.items) |peer| {
-                                if (peer.route) |route| {
-                                    if (peer.state == .closed or
-                                        (peer.state == .retired and peer.canCleanupOnIntake())) continue;
-                                    if (route.isControl()) {
-                                        control += 1;
-                                    } else if (route == .host_info) {
-                                        discovery += 1;
-                                    } else if (route != .line) ordinary += 1;
-                                }
-                            }
-                            if (self.route == .line) {} else if (self.route.?.isControl()) {
-                                if (control > 2) return error.ControlCapacity;
-                            } else if (self.route == .host_info) {
-                                if (discovery > 1) return error.DiscoveryCapacity;
-                            } else if (ordinary > self.owner.facts.intake_capacity) return error.ClientCapacity;
-                        }
-                        if (!self.route.?.isControl() and self.route != .host_info)
-                            self.owner.probes.traceSubject("ordinary_classification_released", "route", @tagName(self.route.?));
-                    }
-                    if (!std.mem.endsWith(u8, header, "\r\n\r\n")) continue;
-                    self.header = try HeaderReader.parseFields(header, self.route.?);
-                    if (self.route == .unsupported_control) return error.UnsupportedControl;
-                    if (self.route == .line) return self.owner.upgradeLine(self, bytes[consumed..]);
-                    self.number = try nextRequestNumber(&self.owner.requests);
-                    switch (self.route.?) {
-                        inline else => |route| self.owner.probes.traceRequest("connection_request_" ++ @tagName(route), self.number.?, null),
-                    }
-                    const limit: u64 = switch (self.route.?) {
-                        .host_info => protocol.max_host_info_request_bytes,
-                        .host_stop => protocol.max_host_stop_request_bytes,
-                        .host_pause => protocol.max_host_pause_request_bytes,
-                        .tools_reload => protocol.max_tools_reload_request_bytes,
-                        .session_search => protocol.max_session_search_request_bytes,
-                        .action_publish => protocol.shapeBytes(protocol.action_publish_request),
-                        .app_call_claim => protocol.app_call_claim_request_bytes,
-                        .app_call_result => protocol.shapeBytes(protocol.app_call_result_request),
-                        .history_import_begin => protocol.shapeBytes(protocol.history_import_begin_request),
-                        .history_import_item => protocol.shapeBytes(protocol.history_import_item_request),
-                        .history_import_seal => protocol.shapeBytes(protocol.history_import_seal_request),
-                        inline else => |route| if (comptime route.commandKind()) |kind|
-                            if (command_spec.spec(kind).is_control) command_spec.spec(kind).Request.maxBytes(protocol).? else std.math.maxInt(u64)
-                        else
-                            std.math.maxInt(u64),
-                    };
-                    if (self.header.content_length > limit) return error.RequestTooLarge;
-                    const request_length = try self.reserveEnvironment();
-                    const ingress = try createUnfilled(self.owner.facts.allocator, wire_request.Ingress);
-                    ingress.init(self.owner.facts.allocator, .{
-                        .io = self.owner.facts.io,
-                        .content_length = request_length,
-                        .scratch_path = self.owner.facts.lease.paths.scratch.slice(),
-                        .request_number = self.number.?,
-                        .content_faults = self.owner.probes.contentFaults(),
-                        .retained_scratch = &self.retained_scratch,
-                        .scratch_budget = self.owner.facts.retention.sharedBudget(),
-                        .expected_kind = self.route.?.kind(),
-                    });
-                    self.ingress = ingress;
-                    self.apply(.header_parsed);
-                    self.header_bytes.deinit(self.owner.facts.allocator);
-                    self.header_bytes = .empty;
-                    break;
-                }
+            if (self.state == .header) consumed = try self.readHeader(bytes) orelse return;
+            if (self.state == .body) try self.readBody(bytes[consumed..]);
+        }
+
+        /// Takes header bytes until the header ends, then starts the body. Returns how many bytes the header
+        /// took, or null when the exchange became a line, which takes the rest itself.
+        fn readHeader(self: *Exchange, bytes: []const u8) !?usize {
+            var consumed: usize = 0;
+            for (bytes) |byte| {
+                if (self.header_bytes.items.len == protocol.max_header_bytes) return error.HeaderTooLarge;
+                try self.header_bytes.append(self.owner.facts.allocator, byte);
+                consumed += 1;
+                const header = self.header_bytes.items;
+                if (self.route == null and std.mem.endsWith(u8, header, "\r\n")) try self.classify(header[0 .. header.len - 2]);
+                if (!std.mem.endsWith(u8, header, "\r\n\r\n")) continue;
+                if (!try self.headerComplete(bytes[consumed..])) return null;
+                break;
             }
-            if (self.state != .body) return;
+            return consumed;
+        }
+
+        /// The request line names the route; intake refuses it when its class is full.
+        fn classify(self: *Exchange, request_line: []const u8) !void {
+            self.route = try HeaderReader.parseRoute(request_line);
+            if (self.owner.facts.intake_capacity < product_defaults.intake_capacity) try self.admit();
+            if (!self.route.?.isControl() and self.route != .host_info)
+                self.owner.probes.traceSubject("ordinary_classification_released", "route", @tagName(self.route.?));
+        }
+
+        /// Counts the open exchanges by class (this one included) and asks intake_transitions.Admission whether this route fits.
+        fn admit(self: *Exchange) !void {
+            var load: intake_transitions.Admission = .{};
+            for (self.owner.exchanges.items) |peer| {
+                const route = peer.route orelse continue;
+                if (peer.state == .closed or (peer.state == .retired and peer.canCleanupOnIntake())) continue;
+                load.count(route.admission());
+            }
+            const refusal = load.refusal(self.route.?.admission(), self.owner.facts.intake_capacity) orelse return;
+            return switch (refusal) {
+                .control => error.ControlCapacity,
+                .discovery => error.DiscoveryCapacity,
+                .client => error.ClientCapacity,
+            };
+        }
+
+        /// The header is whole: parse it and open the body. Returns false when the exchange became a line instead.
+        fn headerComplete(self: *Exchange, rest: []const u8) !bool {
+            self.header = try HeaderReader.parseFields(self.header_bytes.items, self.route.?);
+            if (self.route == .unsupported_control) return error.UnsupportedControl;
+            if (self.route == .line) {
+                try self.owner.upgradeLine(self, rest);
+                return false;
+            }
+            self.number = try nextRequestNumber(&self.owner.requests);
+            switch (self.route.?) {
+                inline else => |route| self.owner.probes.traceRequest("connection_request_" ++ @tagName(route), self.number.?, null),
+            }
+            if (self.header.content_length > requestLimit(self.route.?)) return error.RequestTooLarge;
+            const request_length = try self.reserveEnvironment();
+            const ingress = try createUnfilled(self.owner.facts.allocator, wire_request.Ingress);
+            ingress.init(self.owner.facts.allocator, .{
+                .io = self.owner.facts.io,
+                .content_length = request_length,
+                .scratch_path = self.owner.facts.lease.paths.scratch.slice(),
+                .request_number = self.number.?,
+                .content_faults = self.owner.probes.contentFaults(),
+                .retained_scratch = &self.retained_scratch,
+                .scratch_budget = self.owner.facts.retention.sharedBudget(),
+                .expected_kind = self.route.?.kind(),
+            });
+            self.ingress = ingress;
+            self.apply(.header_parsed);
+            self.header_bytes.deinit(self.owner.facts.allocator);
+            self.header_bytes = .empty;
+            return true;
+        }
+
+        fn readBody(self: *Exchange, bytes: []const u8) !void {
             if (self.route != .host_info)
                 self.deadline = @as(i128, nowNs(self.owner.facts.io)) + 60 * std.time.ns_per_s;
+            var consumed: usize = 0;
             if (self.route == .message) {
-                consumed += try self.receiveEnvironment(bytes[consumed..]);
+                consumed = try self.receiveEnvironment(bytes);
                 if (consumed == bytes.len) return;
             }
             if (self.route == .configure or self.route == .message) {
@@ -1612,6 +1613,13 @@ const Route = enum {
         };
     }
 
+    /// Which share of intake capacity a request on this route takes.
+    fn admission(self: Route) intake_transitions.Admission.Class {
+        if (self == .line) return .line;
+        if (self.isControl()) return .control;
+        return if (self == .host_info) .discovery else .ordinary;
+    }
+
     fn atomicOnly(self: Route) bool {
         return self == .host_info or self == .host_stop or self == .host_pause or self == .tools_reload;
     }
@@ -1625,6 +1633,27 @@ const Route = enum {
         };
     }
 };
+/// The largest request body a route accepts.
+fn requestLimit(target: Route) u64 {
+    return switch (target) {
+        .host_info => protocol.max_host_info_request_bytes,
+        .host_stop => protocol.max_host_stop_request_bytes,
+        .host_pause => protocol.max_host_pause_request_bytes,
+        .tools_reload => protocol.max_tools_reload_request_bytes,
+        .session_search => protocol.max_session_search_request_bytes,
+        .action_publish => protocol.shapeBytes(protocol.action_publish_request),
+        .app_call_claim => protocol.app_call_claim_request_bytes,
+        .app_call_result => protocol.shapeBytes(protocol.app_call_result_request),
+        .history_import_begin => protocol.shapeBytes(protocol.history_import_begin_request),
+        .history_import_item => protocol.shapeBytes(protocol.history_import_item_request),
+        .history_import_seal => protocol.shapeBytes(protocol.history_import_seal_request),
+        inline else => |route| if (comptime route.commandKind()) |kind|
+            if (command_spec.spec(kind).is_control) command_spec.spec(kind).Request.maxBytes(protocol).? else std.math.maxInt(u64)
+        else
+            std.math.maxInt(u64),
+    };
+}
+
 test "command route projection preserves control classification" {
     inline for (comptime std.enums.values(Route)) |route| {
         const expected: ?protocol.CommandKind = switch (route) {

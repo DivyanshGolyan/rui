@@ -22,9 +22,14 @@ pub const Props = struct {
 };
 
 props: Props = .{ .image = null, .at = 0, .count = 1, .caps = .{} },
+/// The box the viewer keeps while one image stays shown.
+hold: Dialog.Hold = .{},
 
 pub fn present(self: *Self, props: Props) void {
     std.debug.assert(props.at < props.count);
+    // Another image is another page: its box is measured afresh.
+    const same = props.at == self.props.at and (if (props.image) |shown| if (self.props.image) |had| shown.id == had.id else false else self.props.image == null);
+    if (!same) self.hold = .{};
     self.props = props;
 }
 
@@ -66,7 +71,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = @import("Chip.zig").print(content, .unicode, col, 0, label, look.quiet, content.size.width);
         }
     }
-    return Dialog.lay(ctx, self.widget(), look, content, size, .{ .title = title, .leave = leave });
+    return self.hold.lay(ctx, self.widget(), look, content, size, .{ .title = title, .leave = leave }, @intCast(self.props.at));
 }
 
 test "the viewer clears the screen and fits the shown image by its shape in the middle of the lit box" {

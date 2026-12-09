@@ -318,7 +318,12 @@ pub fn images(self: *const Self) []const Image {
 }
 
 pub fn draftEmpty(self: *const Self) bool {
-    return self.images().len == 0 and self.composition().bytes.len == 0;
+    return self.images().len == 0 and !self.textTyped();
+}
+
+/// The draft holds text; an image alone is not typing.
+pub fn textTyped(self: *const Self) bool {
+    return self.composition().bytes.len != 0;
 }
 
 /// Every image this composer holds: the draft being typed and a submitted Message not yet released.

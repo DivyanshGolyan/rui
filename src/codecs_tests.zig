@@ -508,13 +508,15 @@ test "a summary request asks for the summary after the history and forbids calls
             .{ .item = .request_end },
         }, &out);
         const bytes = out.buffered();
-        const summary = switch (codecs.dialect(codec)) {
+        const summary = if (codec == .@"open-responses/1")
+            "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"},{\"type\":\"input_text\",\"text\":\"Write the summary as text. Do not call any tool.\"}]}]"
+        else switch (codecs.dialect(codec)) {
             .openai_responses => "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
             .anthropic_messages => "\"done\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
         };
         try std.testing.expect(std.mem.indexOf(u8, bytes, summary) != null);
         if (codec == .@"open-responses/1") {
-            // Its servers may accept only tool_choice "auto", so it forbids calls by listing no tools.
+            // Its servers may accept only tool_choice "auto", so it asks in words and keeps the tool list.
             try std.testing.expectStringEndsWith(bytes, "],\"tools\":[],\"text\":{\"verbosity\":\"low\"}}");
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "tool_choice"));
         } else {

@@ -56,15 +56,13 @@ export interface PiSkipped {
 	/** Source: one `EntryRecord.edits` override, which changes what an earlier entry gave the
 	 * model. The hub has no member for one. */
 	contextEdits: number;
-	/** Host: a `pi.reset` or `pi.compaction` context head (`head_unsupported`). */
-	head: number;
 }
 
 /** A fresh count, every reason at zero. */
 export function noneSkipped(): PiSkipped {
 	return {
 		customKind: 0, displayOnly: 0, emptyItem: 0, unmatchedResult: 0, reasoning: 0, call: 0,
-		foreignImage: 0, contextEdits: 0, head: 0,
+		foreignImage: 0, contextEdits: 0,
 	};
 }
 

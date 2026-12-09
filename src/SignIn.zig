@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const core = @import("sign_in.zig");
 const sign_in_keys = @import("sign_in_keys.zig");
+const sign_in_freeze = @import("sign_in_freeze.zig");
 const ClientTask = @import("ClientTask.zig");
 const api_key = @import("api_key.zig");
 const host_start = @import("host_start.zig");
@@ -60,6 +61,8 @@ issue: ?[]const u8 = null,
 paste: Paste = .none,
 /// What the screen last drew and where its panel is scrolled.
 layout: Layout = .{},
+/// The box the dialog keeps while one sign-in page stays open.
+hold: Dialog.Hold = .{},
 task: ClientTask = .{},
 exchange: std.Io.Mutex = .init,
 /// What the worker thread and the screen share while an attempt runs.
@@ -425,56 +428,54 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
 }
 
 fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
-    if (attempt == .recheck or (attempt == .existing and action != .reuse and self.run.savedConnection() != null)) {
-        if (self.run.frozen == null or self.run.frozen.?.provider != .openai or self.run.savedConnection() == null) return false;
-        self.run.frozen.?.key = .{ .provided = "" };
-        return true;
-    }
-    var intent = self.selectors;
-    var provider: core.Provider = switch (attempt) {
-        .browser => .chatgpt,
-        .device => .codex,
-        .key => .openai,
-        else => if (self.run.frozen) |frozen| frozen.provider else .chatgpt,
-    };
-    if (action == .reuse) provider = action.reuse;
-    if (attempt == .key) {
-        const form = try self.ensureForm();
-        if (form.refusedField()) |field| {
-            _ = self.state.step(.{ .invalid = field });
-            return false;
-        }
-        const endpoint_edit = form.endpointEdit();
-        const endpoint = switch (endpoint_edit) {
-            .unchanged => |value| value,
-            .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses", .refused) catch {
-                self.issue = "Use an HTTPS base URL without credentials, query or fragment.";
-                _ = self.state.step(.{ .invalid = .base });
-                return false;
-            },
-        };
-        defer if (endpoint_edit == .base) self.initAllocator().free(endpoint);
-        const key = form.submittedKey() orelse {
-            self.issue = "Enter one API key without spaces. Pasted keys stay masked.";
-            _ = self.state.step(.{ .invalid = .key });
-            return false;
-        };
-        const custom = !std.mem.eql(u8, endpoint, host_start.openai_endpoint);
-        const model = if (form.model.text().len != 0) form.model.text() else if (!custom) @import("product_defaults.zig").recommended_model else "";
-        if (!@import("model_capability.zig").validModelSyntax(model)) {
-            self.issue = "Enter the model ID served by this custom Responses API.";
-            _ = self.state.step(.{ .invalid = .model });
-            return false;
-        }
-        if (self.target.slice().len != 0) intent.store = self.target.slice();
-        intent.provider = "openai";
-        intent.model = model;
-        self.run.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = key, .endpoint = endpoint_edit };
-    } else {
-        intent.provider = intent.provider orelse @tagName(provider);
-        self.run.frozen = .{ .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+    const frozen: sign_in_freeze.Frozen = .{ .provider = if (self.run.frozen) |last| last.provider else null, .saved = self.run.savedConnection() != null };
+    switch (sign_in_freeze.freeze(attempt, action, frozen)) {
+        .nothing => return false,
+        .again => {
+            self.run.frozen.?.key = .{ .provided = "" };
+            return true;
+        },
+        .account => |provider| {
+            var intent = self.selectors;
+            intent.provider = intent.provider orelse @tagName(provider);
+            self.run.frozen = .{ .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+        },
+        .form => if (!try self.freezeForm()) return false,
     }
     self.issue = null;
+    return true;
+}
+
+/// Freezes the API form as the sign-in core reads it, or focuses the field it stops at.
+fn freezeForm(self: *Self) !bool {
+    const form = try self.ensureForm();
+    const endpoint_edit = form.endpointEdit();
+    const endpoint: ?[]const u8 = switch (endpoint_edit) {
+        .unchanged => |value| value,
+        .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses", .refused) catch null,
+    };
+    defer if (endpoint_edit == .base) if (endpoint) |value| self.initAllocator().free(value);
+    const key = form.submittedKey();
+    const model = switch (sign_in_freeze.formModel(.{
+        .refused = form.refusedField(),
+        .endpoint_valid = endpoint != null,
+        .custom = if (endpoint) |value| !std.mem.eql(u8, value, host_start.openai_endpoint) else false,
+        .key = key != null,
+        .model = form.model.text(),
+        .recommended = @import("product_defaults.zig").recommended_model,
+    })) {
+        .invalid => |invalid| {
+            if (invalid.issue) |words| self.issue = words;
+            _ = self.state.step(.{ .invalid = invalid.field });
+            return false;
+        },
+        .model => |model| model,
+    };
+    var intent = self.selectors;
+    if (self.target.slice().len != 0) intent.store = self.target.slice();
+    intent.provider = "openai";
+    intent.model = model;
+    self.run.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -648,7 +649,7 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
         .action = shown.focusedAction(self.state),
         .copy = self.layout.drawn.copy,
     };
-    switch (sign_in_keys.take(pressOf(key), focus)) {
+    switch (sign_in_keys.take(@import("keypress.zig").signInPress(key), focus)) {
         .none => {},
         .quit => ctx.quit = true,
         .activate => |action| try self.activateDrawn(ctx, action),
@@ -674,25 +675,6 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
             ctx.redraw = true;
         },
     }
-}
-
-const presses = [_]struct { u21, vaxis.Key.Modifiers, sign_in_keys.Press.Key }{
-    .{ 'c', .{ .ctrl = true }, .quit },
-    .{ vaxis.Key.escape, .{}, .escape },
-    .{ vaxis.Key.tab, .{}, .tab },
-    .{ vaxis.Key.tab, .{ .shift = true }, .shift_tab },
-    .{ vaxis.Key.enter, .{}, .enter },
-    .{ vaxis.Key.backspace, .{}, .backspace },
-    .{ vaxis.Key.up, .{}, .up },
-    .{ vaxis.Key.down, .{}, .down },
-    .{ vaxis.Key.left, .{}, .left },
-    .{ vaxis.Key.right, .{}, .right },
-    .{ keymap.letter(.copy_code), .{}, .copy_code },
-};
-
-fn pressOf(key: vaxis.Key) sign_in_keys.Press {
-    for (presses) |press| if (key.matchExact(press[0], press[1])) return .{ .key = press[2], .text = key.text };
-    return .{ .key = .other, .text = key.text };
 }
 
 const Button = struct { label: []const u8, control: core.Control, action: ?core.Action };
@@ -928,9 +910,6 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             .actions = labels,
             .action_gap = 1,
             .stacked_actions = button_width > room,
-            .natural_height = true,
-            .natural_width = true,
-            .bottom_gap = false,
             .top_rule = !Dialog.framed(size),
             .centered_heading = true,
             .style = .{
@@ -1005,7 +984,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     }
     self.layout.drawn.hits = hits.items;
     if (!focused_visible) self.layout.drawn.focused = null;
-    return Dialog.lay(ctx, owner, look, child, size, .{});
+    return self.hold.lay(ctx, owner, look, child, size, .{}, @backingInt(std.meta.activeTag(self.state.current())));
 }
 
 fn palette(self: *const Self) Dialog.Look {
@@ -1884,16 +1863,48 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
         .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } }, .saved = .{ .saved = connection } },
     };
-    for ([_]core.Attempt{ .existing, .recheck }) |attempt_| {
-        try std.testing.expect(try page.freeze(attempt_, .retry));
-        try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
-        try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
-        try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
-        try std.testing.expectEqualStrings("", page.run.frozen.?.key.provided);
-        try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
-    }
+    // Which attempts run the frozen connection again is sign_in_freeze's `freeze`; this runs a retry once.
+    try std.testing.expect(try page.freeze(.existing, .retry));
+    try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
+    try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
+    try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
+    try std.testing.expectEqualStrings("", page.run.frozen.?.key.provided);
+    try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
     try std.testing.expect(try page.freeze(.existing, .{ .reuse = .codex }));
     try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.provider);
+}
+
+test "Connect on the API form stops at the field the sign-in core names, with its words" {
+    // The order and the words are sign_in_freeze's `formModel`; this feeds it each fact the form holds once.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    var page: Self = .{};
+    defer page.closeForm();
+    try testingSend(&page, &ctx, "\x1b[B\r", 90, 28);
+    const form = page.form.?.value;
+    const Step = struct { base: []const u8, key: []const u8, field: ?core.Field, words: ?[]const u8 = null };
+    for ([_]Step{
+        .{ .base = "http://plain.invalid/v1", .key = "", .field = .base, .words = "Use an HTTPS base URL without credentials, query or fragment." },
+        .{ .base = "https://custom.invalid/v1", .key = "", .field = .key, .words = "Enter one API key without spaces. Pasted keys stay masked." },
+        .{ .base = "https://custom.invalid/v1", .key = "sk-private-key", .field = .model, .words = "Enter the model ID served by this custom Responses API." },
+        .{ .base = form.initial_base.slice(), .key = "sk-private-key", .field = null },
+    }) |step| {
+        errdefer std.debug.print("step {any}\n", .{step});
+        _ = form.base.set(step.base, step.base.len);
+        _ = form.key.set(step.key, step.key.len);
+        page.issue = null;
+        const frozen = try page.freeze(.key, .connect);
+        try std.testing.expectEqual(step.field == null, frozen);
+        if (step.field) |field| {
+            try std.testing.expectEqual(@as(core.Control, switch (field) {
+                .base => .base,
+                .key => .key,
+                .model => .model,
+            }), page.state.focus);
+            try std.testing.expectEqualStrings(step.words.?, page.issue.?);
+        } else try std.testing.expectEqualStrings(@import("product_defaults.zig").recommended_model, page.run.frozen.?.model);
+    }
 }
 
 test "Sign-in paste goes to the target focused at paste start; focus loss ignores its rest; paste end closes it" {

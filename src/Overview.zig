@@ -200,9 +200,15 @@ const DefaultsEdit = struct {
 
 const MoveRequest = struct { name: @import("connection_name.zig").Name, direction: @import("connection_order.zig").Direction };
 
+/// The new chat's kept creation and draft; whether one is kept is overview_view's (`prospect`).
 const Prospect = struct {
     creation: SessionFrontend.FirstCreation,
     input: @import("session_drafts.zig").Draft,
+
+    /// Nothing typed, pasted or refused.
+    fn empty(self: *const Prospect) bool {
+        return self.input.snapshot.bytes.len == 0 and self.input.images.slice().len == 0 and self.input.snapshot.rejected == null;
+    }
 };
 
 const Job = union(enum) {
@@ -403,7 +409,7 @@ test "a relaunch that had the new-chat composer open reopens it" {
     try rig.overview.prepareLaunch(.restoring);
     try std.testing.expect(rig.overview.prospect != null);
     const next = rig.overview.initial_next;
-    try std.testing.expect(next != null and next.? == .compose);
+    try std.testing.expect(next != null and next.? == .compose and next.?.compose == .kept);
 }
 
 pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
@@ -905,17 +911,16 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             if (self.app_session) |attached| if (attached.frontend) |frontend| {
                 if (frontend.isDraft()) return self.root.focusChat(ctx);
             };
-            if (self.prospect != null) return self.openComposer(ctx, null);
             try self.root.openStartupModel(ctx, provider);
             askModels(self);
         },
         .focus_chat => try self.root.focusChat(ctx),
-        .compose => |binding| {
+        .compose => |composer| {
             try self.root.showMain(ctx);
             if (self.root.session != null) {
                 try self.root.focusChat(ctx);
             } else {
-                try self.openComposer(ctx, binding);
+                try self.openComposer(ctx, composer);
             }
         },
         .new_session => {
@@ -985,8 +990,11 @@ fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.attachSession(ctx, self.opened, null);
 }
 
-fn openComposer(self: *Self, ctx: *vxfw.EventContext, binding: ?view.Default) !void {
-    if (self.prospect) |retained| return self.attachSession(ctx, null, retained.creation);
+fn openComposer(self: *Self, ctx: *vxfw.EventContext, composer: Composer) !void {
+    const binding = switch (composer) {
+        .kept => return self.attachSession(ctx, null, self.prospect.?.creation),
+        .fresh => |chosen| chosen,
+    };
     const served = servedConnections(self);
     const selected = view.Default.orFirstServed(binding, &served) orelse return error.HostModelUnavailable;
     const saved: preferences.Values = if (self.options.home.len == 0) .{} else try preferences.load(self.options.home);
@@ -1039,6 +1047,12 @@ fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation,
     const retained = try @import("session_drafts.zig").Draft.copy(gpa, draft, images);
     if (self.prospect) |old| old.input.deinit(gpa);
     self.prospect = .{ .creation = creation.*, .input = retained };
+    _ = try self.event(.{ .prospect = .kept });
+}
+
+fn dropProspect(self: *Self) void {
+    self.prospect.?.input.deinit(self.init.gpa);
+    self.prospect = null;
 }
 
 fn showThumbnails(raw: *anyopaque, held: []const @import("composer_thumbnails.zig").Held) @import("composer_thumbnails.zig").Shown {
@@ -1151,7 +1165,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         revealSearchMatch(frontend, target.activity());
     };
     count = 0;
-    if (reference) |ref| _ = try self.event(.{ .conversation = ref });
+    if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
     try self.root.openSession(ctx, child, frontend.keyOwner());
     if (self.search.presentation() != null and app_input.sideBySide(self.root.size.width)) try self.root.focusSearch(ctx);
 }
@@ -1161,11 +1175,8 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
     _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
-    if (from == null) if (self.prospect) |retained| {
-        if (retained.input.snapshot.bytes.len == 0 and retained.input.images.slice().len == 0 and retained.input.snapshot.rejected == null) {
-            retained.input.deinit(self.init.gpa);
-            self.prospect = null;
-        }
+    if (from == null) if (self.prospect) |*retained| {
+        _ = try self.event(.{ .prospect = .{ .left = .{ .empty = retained.empty() } } });
     };
     left.ended = outcome;
     if (outcome == .returned or outcome == .new_session) switch (left.frontend.?.back(view.canHoldSend(&self.state))) {
@@ -1893,7 +1904,10 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference }, open_settings, open_search, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
+const Next = union(enum) { leave, open: struct { reference: view.Reference }, open_settings, open_search, choose_startup_model: view.Provider, compose: Composer, focus_chat, new_session };
+
+/// A new-chat composer with the kept prospect, or fresh from the saved defaults or a binding.
+const Composer = union(enum) { kept, fresh: ?view.Default };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
@@ -1941,7 +1955,9 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         .open_settings => next = .open_settings,
         .open_search => next = .open_search,
         .choose_startup_model => |provider| next = .{ .choose_startup_model = provider },
-        .compose => |binding| next = .{ .compose = binding },
+        .compose => |binding| next = .{ .compose = .{ .fresh = binding } },
+        .compose_kept => next = .{ .compose = .kept },
+        .drop_prospect => self.dropProspect(),
         .focus_chat => next = .focus_chat,
         .new_session => next = .new_session,
         .list => |request| {
@@ -9302,6 +9318,8 @@ test "wide launch opens a focused prospective composer and Escape returns to ove
     try overview.root.focusChat(&ctx);
     try std.testing.expectEqual(true, try rig.press("\x1b") == null);
     try std.testing.expectEqual(true, overview.root.session == null);
+    // Nothing was typed, so the composer's prospect is not kept.
+    try std.testing.expect(overview.prospect == null and !overview.state.prospect_kept);
     try std.testing.expect(overview.root.listVisible());
     try overview.appNext(&ctx, try overview.event(.launch_poll));
     try std.testing.expectEqual(true, overview.root.session == null);
@@ -9896,5 +9914,7 @@ test "search opens exact Activity and preserves a prospective composer" {
         try std.testing.expect(fixture.frontend().isDraft());
         try std.testing.expectEqualStrings("unsent draft", fixture.frontend().input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), fixture.frontend().input.composition().cursor);
+        // The reopened composer holds the draft now, so none is kept.
+        try std.testing.expect(overview.prospect == null and !overview.state.prospect_kept);
     }
 }
