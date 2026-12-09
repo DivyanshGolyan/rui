@@ -5636,6 +5636,9 @@
         {
           "wait": "no usage limits to show"
         },
+        {
+          "wait": "Check"
+        },
         {"mouse": {"at": "Check", "do": "click"}},
         {
           "wait": "no model list to check"
@@ -5697,6 +5700,9 @@
         {
           "wait": "no usage limits to show"
         },
+        {
+          "wait": "Move down"
+        },
         {"mouse": {"at": "Move down", "do": "click"}},
         {
           "wait": "not in host.json; can't move"
@@ -5757,6 +5763,9 @@
         },
         {
           "wait": "no usage limits to show"
+        },
+        {
+          "wait": "Restart Host"
         },
         {"mouse": {"at": "Restart Host", "do": "click"}},
         {
