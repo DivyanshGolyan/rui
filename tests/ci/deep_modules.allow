@@ -147,8 +147,8 @@ shell-decision command_wait.wait 29
 shell-decision connection_check.probe 16
 shell-decision connection_check_worker.launch 23
 shell-decision draft_image_store.Store.open 11
-shell-decision failed_responses.exportRecord 38
-shell-decision failed_responses.retain 35
+shell-decision failed_responses.exportRecord 17
+shell-decision failed_responses.retain 28
 shell-decision github_observation_fetch.Fixture.get 13
 shell-decision github_observation_fetch.fetchInternal 72
 shell-decision github_transport.send 13
