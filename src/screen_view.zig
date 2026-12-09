@@ -37,6 +37,14 @@ pub fn surface(facts: Facts) Surface {
     return if (facts.focused and !facts.pasting) .feed else .none;
 }
 
+/// A quote dragged out of the feed lands in the draft while the feed would hold the selection, whichever
+/// pane has the keys.
+pub fn quotes(facts: Facts) bool {
+    var focused = facts;
+    focused.focused = true;
+    return surface(focused) == .feed;
+}
+
 test "SUI-242 the view table covers every view, with and without a held Action, against every event" {
     const feed: Step = .{ .view = .feed };
     const reopen: Step = .reopen_action;
@@ -79,5 +87,14 @@ test "SUI-144 a selection lives on the feed only with focus outside a paste, on 
         else
             .none;
         try std.testing.expectEqual(want, surface(.{ .shown = shown, .view = view, .asking = asking, .preview = preview, .focused = focused, .pasting = pasting }));
+    };
+}
+
+test "a quote lands while the feed shows uncovered with no card asking and no paste running, whatever has focus" {
+    const flags = [_]bool{ false, true };
+    for (flags) |shown| for (std.enums.values(Kind)) |view| for (flags) |asking| for (flags) |preview| for (flags) |focused| for (flags) |pasting| {
+        errdefer std.debug.print("shown={} view={s} asking={} preview={} focused={} pasting={}\n", .{ shown, @tagName(view), asking, preview, focused, pasting });
+        const want = shown and view == .feed and !asking and !pasting;
+        try std.testing.expectEqual(want, quotes(.{ .shown = shown, .view = view, .asking = asking, .preview = preview, .focused = focused, .pasting = pasting }));
     };
 }

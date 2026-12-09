@@ -62,6 +62,7 @@ const session_keys = @import("session_keys.zig");
 const tui_keys = @import("tui_keys.zig");
 const stderr = @import("stderr.zig");
 const TerminalText = @import("TerminalText.zig");
+const session_action = @import("session_action.zig");
 const session_upgrade = @import("session_upgrade.zig");
 const Self = @This();
 const empty_app_text: vxfw.Text = .{ .text = "" };
@@ -914,8 +915,12 @@ fn bodyVisible(self: *const Self) bool {
 
 /// The surface whose pointer selection lives; screen_view decides it from what the chat shows.
 fn liveSurface(self: *const Self) screen_view.Surface {
+    return screen_view.surface(self.surfaceFacts());
+}
+
+fn surfaceFacts(self: *const Self) screen_view.Facts {
     const input = self.app_hooks.root.input();
-    return screen_view.surface(.{ .shown = self.bodyVisible(), .view = self.screen.view, .asking = self.app_consent.asking(), .preview = self.app_input.permission != null, .focused = input.mainFocused(), .pasting = input.inPaste() });
+    return .{ .shown = self.bodyVisible(), .view = self.screen.view, .asking = self.app_consent.asking(), .preview = self.app_input.permission != null, .focused = input.mainFocused(), .pasting = input.inPaste() };
 }
 
 fn selectionContextActive(self: *const Self) bool {
@@ -962,8 +967,9 @@ fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
     ctx.redraw = true;
 }
 
+/// A quote lands in the draft as screen_view's `quotes` says, from the facts the live surface reads.
 fn quoteReady(self: *const Self) bool {
-    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and !self.app_consent.asking() and !self.app_hooks.root.input().inPaste();
+    return screen_view.quotes(self.surfaceFacts());
 }
 
 fn appQuoteBegin(raw: *anyopaque) ?Input.Insertion {
@@ -3415,9 +3421,16 @@ fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts
 }
 
 fn perform(self: *Self, action: ConversationAction) !void {
-    if (self.upgradeHeld() and (action == .recover or action == .expand)) {
-        self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
-        return;
+    switch (session_action.plan(action, self.actionFacts())) {
+        .run => {},
+        .refused => |said| return self.notice.update(.{ .post = said }),
+        .cancel_upgrade => return self.converse(.cancel_upgrade),
+        .close_menu => |close| {
+            if (!self.menu.closeIfDrawn(self.menuSource())) return self.goBack(close.back);
+            if (close.clears) self.input.clear();
+            return;
+        },
+        .back => |going| return self.goBack(going),
     }
     const screen = self.screen;
     switch (action) {
@@ -3429,25 +3442,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         } else try self.scroll(action == .scroll_down, session_chrome.halfScreen(screen.height)),
         .page_up, .page_down => try self.scroll(action == .page_down, session_chrome.halfScreen(screen.height)),
         .new_chat => try self.newChat(),
-        .latest, .close => {
-            if (action == .close and self.lender.upgrade(self.lender.context).takesEscape()) {
-                try self.converse(.cancel_upgrade);
-                return;
-            }
-            if (action == .close and self.menu.closeIfDrawn(self.menuSource())) {
-                switch (slash_commands.draftOf(self.input.composition().bytes)) {
-                    .word, .command => self.input.clear(),
-                    .message => {},
-                }
-                return;
-            }
-            self.dropMessageRequest();
-            screen.moveRow(.selector);
-            if (action == .close and self.settledView()) {
-                if (try self.requestLeave(null, .close, null)) return;
-            }
-            if (action != .latest and screen.view == .message) try screen.leaveMessage() else try self.jumpToEnd();
-        },
+        .latest, .close => unreachable,
         .expand => if (screen.view == .message) try screen.leaveMessage() else {
             _ = self.asks.update(.expand_key);
         },
@@ -3457,6 +3452,26 @@ fn perform(self: *Self, action: ConversationAction) !void {
             self.notice.update(.{ .post = Say.quiet("Session is opening.") });
         } else try self.converse(.{ .stop = self.live.work.stoppable() }),
         .archive => _ = try self.archive(),
+    }
+}
+
+fn actionFacts(self: *Self) session_action.Facts {
+    return .{
+        .upgrade = self.upgradePhase(),
+        .upgrade_takes_escape = self.lender.upgrade(self.lender.context).takesEscape(),
+        .draft = slash_commands.draftOf(self.input.composition().bytes),
+        .settled = self.settledView(),
+        .message_view = self.screen.view == .message,
+    };
+}
+
+fn goBack(self: *Self, going: session_action.Back) !void {
+    self.dropMessageRequest();
+    self.screen.moveRow(.selector);
+    if (going.leave) if (try self.requestLeave(null, .close, null)) return;
+    switch (going.to) {
+        .feed => try self.screen.leaveMessage(),
+        .latest => try self.jumpToEnd(),
     }
 }
 
@@ -3720,10 +3735,10 @@ fn runLine(self: *Self) !void {
     }
     defer if (line.clears) self.input.clear();
     self.slashCommand(text) catch |err| {
-        if (line.configure != null) try self.finishConfigure(.{});
+        if (line.configureEnds(false)) try self.finishConfigure(.{});
         return err;
     };
-    if (line.configure != null and self.pending.admitsCommand()) try self.finishConfigure(.{});
+    if (line.configureEnds(!self.pending.admitsCommand())) try self.finishConfigure(.{});
 }
 
 fn takeRow(self: *Self, shown: *const slash_commands_shared.Shown) !void {
@@ -10779,6 +10794,39 @@ test "SUI-136 a configuring slash line never overwrites a save that awaits Curre
     try std.testing.expectEqual(info_save.Effect.refreshing, self.panel.saveEffect());
     try std.testing.expect(self.pending.command() == null);
     try say_text.expect("! Busy; try again shortly.", self.notice.pending().?);
+}
+
+test "a configuring slash line ends its save at once unless its command waits" {
+    // When the save ends is slash_route's `configureEnds`; this runs the line both ways through the shell.
+    for ([_]bool{ false, true }) |waits| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        try held.keys("/effort high");
+        // An Upgrade hold refuses the command itself, so none waits.
+        if (!waits) held.upgrade = .{ .run = .checking };
+        try self.runLine();
+        try std.testing.expectEqual(waits, self.pending.command() != null);
+        try std.testing.expectEqual(waits, self.panel.saveEffect() == .configure);
+    }
+}
+
+test "an Upgrade hold refuses expand, and close leaves an opened message for the feed" {
+    // What each action does first is session_action's `plan`; this runs the refusal and the message exit once.
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    held.upgrade = .{ .after = .blocked };
+    try self.perform(.expand);
+    try say_text.expect("! " ++ session_upgrade.recovery_words, self.notice.pending().?);
+    try std.testing.expect(self.asks.queued == .none);
+    held.upgrade = .{};
+    try held.screen.staging.append("an opened message");
+    try held.screen.staging.prepare();
+    held.screen.view = .message;
+    try self.perform(.close);
+    try std.testing.expectEqual(.feed, held.screen.view);
+    try std.testing.expectEqualStrings("", held.screen.staging.text());
 }
 
 test "chat info typed configure completion never parses a slash line and retains definite failure" {
