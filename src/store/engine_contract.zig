@@ -2748,11 +2748,12 @@ fn sh2_store_mysql_live_a_write_that_loses() !void {
     };
     if (storage.queue().write(Twice.held, .{ &storage, 9000200 })) |_| return error.TestUnexpectedResult else |_| {}
     // The run again lost its connection too: the write is answered lost and the Store gives the
-    // unsaved transaction up over a new connection instead of fencing, so the work can be redone.
+    // unsaved transaction up instead of fencing, reconnecting when the redo starts.
     try std.testing.expect(!storage.isFenced());
     try std.testing.expect(storage.redoPending());
-    try std.testing.expectEqual(@as(u64, 2), state.testing_shape.reconnects);
+    try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
     try storage.finishRedo();
+    try std.testing.expectEqual(@as(u64, 2), state.testing_shape.reconnects);
     state.testing_drop_armed = false;
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
     try storage.queue().write(mt.insertHeld, .{ &storage, 9000200 });
@@ -3097,8 +3098,10 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
                     // boundary's COMMIT lands its ticket.
                     const ticket = try storage.durableTicket();
                     try std.testing.expectEqual(batches, storage.engine.inTransaction());
-                    try std.testing.expectEqual(if (batches) store_core.TicketState.pending else .durable, storage.ticketState(ticket));
+                    // SQLite's ticket lands when its syncer thread's sync does.
+                    if (batches) try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
                     try storage.closeGroup();
+                    if (!batches) try std.testing.expect(storage.syncerForTesting().wait(ticket));
                     try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
                 },
                 .settle => try storage.settle(),
