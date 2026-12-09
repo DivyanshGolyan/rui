@@ -144,6 +144,7 @@ const cores = .{
     .{ "command_value.zig", @import("command_value.zig") },
     .{ "compaction_floor.zig", @import("compaction_floor.zig") },
     .{ "configuration_admission.zig", @import("configuration_admission.zig") },
+    .{ "configuration_apply.zig", @import("configuration_apply.zig") },
     .{ "configuration_defaults.zig", @import("configuration_defaults.zig") },
     .{ "configure_input.zig", @import("configure_input.zig") },
     .{ "configure_outcome.zig", @import("configure_outcome.zig") },
