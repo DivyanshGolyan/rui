@@ -2525,10 +2525,11 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     try testing.expect(window.itemAct(at(50)).?.open);
     // An open tool row's long parts are spots between its heading and the next item; a short part is not.
     var parted: viewport.Sized(256, true) = .{};
-    const input_at = (fold.heading_marker ++ "Edit b.zig\n").len;
-    const output_at = input_at + "▸ Input\n".len;
     try parted.append(fold.heading_marker ++ "Edit b.zig\n" ++ "▸ Input\n" ++ "▸ Output\n");
     try parted.prepare();
+    // Offsets count in the prepared text, which no longer holds the heading marker.
+    const input_at = std.mem.indexOf(u8, Text.fromDocument(&parted).bytes, "▸ Input").?;
+    const output_at = std.mem.indexOf(u8, Text.fromDocument(&parted).bytes, "▸ Output").?;
     const part = struct {
         fn of(side: tool_fold.Side) View.Collapsed {
             return .{ .position = 50, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = side };
@@ -2559,8 +2560,5 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
         .{ .from = .{ .key = at(60) }, .step = .previous, .to = .{ .key = at(50), .part = .output } },
         // A part no longer drawn counts as its item.
         .{ .from = .{ .key = at(50), .part = .input }, .step = .next, .to = .{ .key = at(50), .part = .output } },
-    }, 0..) |case, n| {
-        errdefer std.debug.print("case {d} count={d} targets={d} line={?d}\n", .{ n, window.count, window.target_count, window.partLine(at(50), .output) });
-        try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
-    }
+    }) |case| try testing.expectEqualDeep(case.to, window.spot(case.from, case.step));
 }
