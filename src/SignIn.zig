@@ -2055,7 +2055,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
 test "Sign-in cleanup failure retains original error resource identity and departure recovery" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var path: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
+    var path: @FieldType(host_start.Connection, "key_file") = .{};
     try path.set("/synthetic path/.openai-owned.key");
     var page: Self = .{ .run = .{ .outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.DirectorySyncFailed, .cleanup = .{ .cause = error.AccessDenied, .key_file = path } } } } } } };
     var report: std.Io.Writer.Allocating = .init(arena.allocator());
@@ -2187,7 +2187,7 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         try page.advance(&rig.ctx);
         try std.testing.expect(page.receipts.kept != null);
         try page.stageReceipt(null);
-        var key_file: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
+        var key_file: @FieldType(host_start.Connection, "key_file") = .{};
         try key_file.set("/synthetic owned/.openai-retained.key");
         page.state = .{ .page = .{ .saving = .key } };
         page.run.outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.InjectedCredentialWriteFailure, .cleanup = .{ .cause = error.AccessDenied, .key_file = key_file } } } } };
@@ -2411,8 +2411,8 @@ test "Sign-in receipt budget admits full escaped cleanup identity and refuses cu
     try rig.open();
     defer rig.close();
     const page = &rig.page;
-    var path: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
-    var native_path: [@import("host_settings.zig").max_path_bytes]u8 = @splat(1);
+    var path: @FieldType(host_start.Connection, "key_file") = .{};
+    var native_path: @FieldType(@FieldType(host_start.Connection, "key_file"), "bytes") = @splat(1);
     native_path[0] = '/';
     try path.set(&native_path);
     const retained: Outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.RetainedSaveCause, .cleanup = .{ .cause = error.RetainedCleanupCause, .key_file = path } } } } };

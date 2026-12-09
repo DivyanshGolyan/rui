@@ -7473,7 +7473,7 @@ test "one settled stop read updates the chat and its list row without a listing"
     const stopping: protocol.WorkState = .{ .stopping = .{ .since = 1 } };
     const stopped: protocol.session_work.Work = .{ .state = .{ .stopped = .{ .since = 2, .cause = .stop } }, .turn = 7 };
     _ = try overview_view.step(&overview.state, .{ .list = .{ .page = .{
-        .rows = &.{.{ .read_version = .{ .instance = @splat(0xab), .generation = 1 }, .reference = ref, .provider = @import("connection.zig").Name.parse("codex").?, .label = "Stop the slow job", .state = stopping, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .turn = 7 }},
+        .rows = &.{.{ .read_version = .{ .instance = @splat(0xab), .generation = 1 }, .reference = ref, .provider = @import("connection_name.zig").Name.parse("codex").?, .label = "Stop the slow job", .state = stopping, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .turn = 7 }},
         .answer = .{ .delta = .full, .since = .{ .instance = @splat(0xab), .generation = 1 } },
     } } });
     _ = try overview_view.step(&overview.state, .{ .conversation = ref });
@@ -8895,7 +8895,7 @@ test "SessionFrontend names the unserved provider when the Host refuses a chat M
     const original = self.input.submitText("original model input");
     self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
-    self.line.provider = @import("connection.zig").Name.parse("openai");
+    self.line.provider = @import("connection_name.zig").Name.parse("openai");
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("model_capability_unavailable");
     try self.presentAdmission(.{ .rejected = .{ .kind = .message, .code = code } });
@@ -11608,7 +11608,7 @@ test "confirmed model edits are remembered before any status frame with the effo
                     break :edit .clear;
                 },
             };
-            return .{ .outcome = .{ .accepted = .{ .store = try .from(store), .choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high } } }, .default_effort = default_effort };
+            return .{ .outcome = .{ .accepted = .{ .store = try .from(store), .choice = .{ .connection = @import("connection_name.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high } } }, .default_effort = default_effort };
         }
         pub fn run(fixture: *@This(), _: *Host, dir: std.Io.Dir, store: []const u8) !void {
             inline for (cases) |case| for ([_]bool{ true, false }) |departing| {
@@ -12659,7 +12659,7 @@ test "clipboard read drops when focus leaves for a drawn model choice and return
         const self = &held.self;
         if (prospective) {
             self.openDraft(.{
-                .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5") },
+                .route = .{ .connection = @import("connection_name.zig").Name.parse("codex").?, .model = try .from("gpt-5.5") },
                 .workspace = try .from("/workspace"),
                 .preferences = .{},
             }, null);
