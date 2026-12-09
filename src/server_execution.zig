@@ -2380,8 +2380,8 @@ noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execu
     return .admitted;
 }
 
-noinline fn runSessionForward(run: *Run, forward_id: u64) execution_turn.Admission {
-    _ = run.shared.store.deliverSessionForward(forward_id, run.shared.probes.storeFaults(.action_result)) catch |err| {
+noinline fn runSessionForward(run: *Run, link_id: u64) execution_turn.Admission {
+    _ = run.shared.store.deliverSessionForward(link_id, run.shared.probes.storeFaults(.action_result)) catch |err| {
         run.shared.lifecycle.fenceDispatch("session forward", err);
         return .retry_later;
     };

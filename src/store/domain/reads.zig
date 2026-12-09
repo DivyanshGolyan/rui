@@ -255,7 +255,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
         "SELECT position,ordinal,kind,id FROM setting_changes" ++
             " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_compaction_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
-            " UNION ALL SELECT position,0,CASE kind WHEN 1 THEN 12 ELSE 6 END,source_id FROM session_forward @index(session_forward_feed) " ++
+            " UNION ALL SELECT position,0,CASE kind WHEN 1 THEN 12 ELSE 6 END,source_id FROM session_link @index(session_link_feed) " ++
             "WHERE target_ref=?1 AND position IS NOT NULL AND (kind=1 AND " ++ on(12) ++ " OR kind=2 AND " ++ on(6) ++ ") AND " ++ range("position", "0") ++
             " UNION ALL SELECT admission_position,0,15,operation_id FROM model_call @index(model_call_admission) " ++
             "WHERE session_ref=?1 AND resolution_code IS NOT NULL AND " ++ on(15) ++ " AND " ++ range("admission_position", "0") ++ order,
@@ -1348,7 +1348,7 @@ const activity_message = rsql.Read(.{
 const approval_request = rsql.Read(.{
     .sql = "SELECT action.session_ref,action.parent_operation_id AS operation,action.call_ordinal,op.resolved_at,c.session_position FROM action_operation action " ++
         "JOIN model_output_item c ON c.operation_id=action.parent_operation_id AND c.call_ordinal=action.call_ordinal " ++
-        "JOIN model_call op ON op.operation_id=action.parent_operation_id AND op.session_ref=action.session_ref WHERE action.action_id=?1 AND action.approval_position IS NOT NULL AND (action.session_ref=?2 OR EXISTS(SELECT 1 FROM session_forward f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=action.action_id AND f.child_ref=action.session_ref AND f.position IS NOT NULL))",
+        "JOIN model_call op ON op.operation_id=action.parent_operation_id AND op.session_ref=action.session_ref WHERE action.action_id=?1 AND action.approval_position IS NOT NULL AND (action.session_ref=?2 OR EXISTS(SELECT 1 FROM session_link f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=action.action_id AND f.child_ref=action.session_ref AND f.position IS NOT NULL))",
     .Args = struct { action: u64, session: []const u8 },
     .Row = struct { session_ref: SessionText, operation: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, session_position: rsql.Positive },
     .cardinality = .optional,
@@ -1507,7 +1507,7 @@ const turn_outcome = rsql.Read(.{
         "AND o.resolution_code IS NOT NULL AS consistent,o.resolution_content_id,t.outcome_at," ++
         "EXISTS(SELECT 1 FROM command stop @index(command_stop_turn) WHERE stop.selected_turn_id=t.turn_id) AS stopped " ++
         "FROM turn t LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
-        "WHERE t.turn_id=?3 AND ((t.session_ref=?1 AND t.outcome_position=?2) OR EXISTS(SELECT 1 FROM session_forward f @index(session_forward_feed) WHERE f.target_ref=?1 AND f.position=?2 AND f.kind=2 AND f.source_id=t.turn_id AND f.child_ref=t.session_ref))",
+        "WHERE t.turn_id=?3 AND ((t.session_ref=?1 AND t.outcome_position=?2) OR EXISTS(SELECT 1 FROM session_link f @index(session_link_feed) WHERE f.target_ref=?1 AND f.position=?2 AND f.kind=2 AND f.source_id=t.turn_id AND f.child_ref=t.session_ref))",
     .Args = struct { session: []const u8, position: u64, turn: u64 },
     .Row = struct {
         session_ref: SessionText,

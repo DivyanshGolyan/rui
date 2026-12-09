@@ -418,7 +418,7 @@ const OuterAction = rule_agreement.Relation("outer_action", &.{ "action_id", "se
 const OuterOperation = rule_agreement.Relation("outer_operation", &.{"turn_id"}, 1);
 /// A command row: a Session stop's selection, and the Action an accepted action_stop request selects.
 const SessionStop = rule_agreement.Relation("command", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff", "action_id", "kind", "accepted", "resolution_position" }, 1);
-const SessionStopOwed = rule_agreement.Relation("session_stop_owed", &.{ "child_ref", "settled" }, 1);
+const SessionStopOwed = rule_agreement.Relation("session_link", &.{ "child_ref", "settled" }, 1);
 const ActionStop = rule_agreement.Relation("action_stop", &.{"target_action_id"}, 1);
 const OuterMessage = rule_agreement.Relation("outer_message", &.{ "admission_id", "session_ref" }, 1);
 const OuterStop = rule_agreement.Relation("outer_stop", &.{ "session_ref", "action_cutoff", "selected_turn_id" }, 1);

@@ -22,16 +22,119 @@ pub const migration_baseline: u32 = migration_steps.baseline;
 pub const Migration = struct {
     from: u32,
     sqlite: []const [:0]const u8,
+    /// `sqlite` for a plain Store: each table it creates or column it adds without its CHECKs and FOREIGN KEYs. Null runs
+    /// `sqlite` as written.
+    sqlite_plain: ?[]const [:0]const u8 = null,
     mysql: []const [:0]const u8,
 };
 
+/// The first step whose tables take the Store's form; older steps ran before a Store had one.
+const first_formed_step = 106;
+
 pub const migrations = numbered: {
     var numbered: [migration_steps.steps.len]Migration = undefined;
-    for (migration_steps.steps, &numbered, migration_baseline..) |step, *migration, from|
-        migration.* = .{ .from = from, .sqlite = step.sqlite, .mysql = step.mysql };
+    for (migration_steps.steps, &numbered, migration_baseline..) |step, *migration, from| {
+        var plain: []const [:0]const u8 = &.{};
+        for (step.sqlite) |statement| plain = plain ++ .{if (from < first_formed_step) statement else plainStatement(statement)};
+        migration.* = .{ .from = from, .sqlite = step.sqlite, .sqlite_plain = plain, .mysql = step.mysql };
+    }
     const result = numbered;
     break :numbered result;
 };
+
+/// A step's statement as a plain Store runs it: CREATE TABLE keeps every clause but its table CHECKs and FOREIGN KEYs and
+/// each column's CHECK and REFERENCES, and ADD COLUMN drops the same column constraints. Steps write the strict form.
+fn plainStatement(comptime statement: [:0]const u8) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(200 * statement.len + 10_000);
+        if (std.mem.startsWith(u8, statement, "ALTER TABLE ") and std.mem.indexOf(u8, statement, " ADD COLUMN ") != null)
+            return std.fmt.comptimePrint("{s}", .{withoutConstraints(statement)});
+        if (!std.mem.startsWith(u8, statement, "CREATE TABLE ")) return statement;
+        const open = std.mem.indexOfScalar(u8, statement, '(').?;
+        const close = matchingParen(statement, open);
+        var body: []const u8 = "";
+        var final_clause: []const u8 = "";
+        var start = open + 1;
+        var at = open + 1;
+        while (at <= close) : (at += 1) {
+            if (at < close and statement[at] == '\'') {
+                at = quoteEnd(statement, at);
+                continue;
+            }
+            if (at < close and statement[at] == '(') {
+                at = matchingParen(statement, at);
+                continue;
+            }
+            if (at < close and statement[at] != ',') continue;
+            const clause = statement[start..at];
+            final_clause = clause;
+            const trimmed = std.mem.trim(u8, clause, &std.ascii.whitespace);
+            start = at + 1;
+            if (std.mem.startsWith(u8, trimmed, "CHECK(") or std.mem.startsWith(u8, trimmed, "FOREIGN KEY(")) continue;
+            body = body ++ (if (body.len == 0) "" else ",") ++ withoutConstraints(clause);
+        }
+        // A dropped last clause takes the line break before ")" with it; put it back.
+        const kept = std.mem.trimEnd(u8, body, &std.ascii.whitespace) ++ final_clause[std.mem.trimEnd(u8, final_clause, &std.ascii.whitespace).len..];
+        return std.fmt.comptimePrint("{s}", .{statement[0 .. open + 1] ++ kept ++ statement[close..]});
+    }
+}
+
+/// `text` without its column CHECK(...) and REFERENCES t(...) constraints.
+fn withoutConstraints(comptime text: []const u8) []const u8 {
+    var result: []const u8 = "";
+    var at: usize = 0;
+    while (at < text.len) {
+        if (text[at] == '\'') {
+            const end = quoteEnd(text, at) + 1;
+            result = result ++ text[at..end];
+            at = end;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[at..], " CHECK(")) {
+            at = matchingParen(text, at + " CHECK".len) + 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[at..], " REFERENCES ")) {
+            at = matchingParen(text, std.mem.indexOfScalarPos(u8, text, at, '(').?) + 1;
+            continue;
+        }
+        result = result ++ text[at .. at + 1];
+        at += 1;
+    }
+    return result;
+}
+
+/// The index of the ')' closing the '(' at `open`, skipping quoted text.
+fn matchingParen(comptime text: []const u8, comptime open: usize) usize {
+    var depth: usize = 0;
+    var at = open;
+    while (at < text.len) : (at += 1) {
+        switch (text[at]) {
+            '\'' => at = quoteEnd(text, at),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return at;
+            },
+            else => {},
+        }
+    }
+    @compileError("schema: unclosed ( in " ++ text);
+}
+
+/// The index of the quote closing the one at `open` ('' inside is an escaped quote).
+fn quoteEnd(comptime text: []const u8, comptime open: usize) usize {
+    var at = open + 1;
+    while (at < text.len) : (at += 1) {
+        if (text[at] != '\'') continue;
+        if (at + 1 < text.len and text[at + 1] == '\'') {
+            at += 1;
+            continue;
+        }
+        return at;
+    }
+    @compileError("schema: unclosed quote in " ++ text);
+}
 
 const mysql_migration_metadata = "UPDATE store SET format=" ++ format_text ++ " WHERE slot=1;\n";
 
@@ -475,7 +578,9 @@ fn renderedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const 
         };
         var result: []const Object = &.{};
         for (onEngine(&tables, .sqlite)) |table| result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = createTable(table, form) }};
-        for (indexes) |index| result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createIndex(index) }};
+        for (indexes) |index| if (onSqlite(index)) {
+            result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createIndex(index) }};
+        };
         return result ++ &[_]Object{
             .{ .kind = .table, .name = "corpus_publication", .sql = corpus.publications },
             .{ .kind = .table, .name = "corpus_fts", .sql = corpus.words },
@@ -845,6 +950,13 @@ fn expression(comptime dialect: rsql.Dialect, comptime table: Table, comptime te
     return rsql.render(dialect, text);
 }
 
+/// An index is on SQLite when its table and each of its columns are.
+fn onSqlite(comptime index: Index) bool {
+    if (!tables[tablePosition(&tables, index.table)].engines.on(.sqlite)) return false;
+    for (index.columns) |column| if (lacks(.sqlite, index.table, indexColumn(column).name)) return false;
+    return true;
+}
+
 fn tablePosition(comptime all: []const Table, comptime name: []const u8) usize {
     for (all, 0..) |table, position| if (std.mem.eql(u8, table.name, name)) return position;
     @compileError("schema: no table named " ++ name);
@@ -893,8 +1005,11 @@ const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, 
 fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (!table.engines.on(.sqlite)) @compileError("schema: " ++ table.name ++ " is not on SQLite");
     var lines: []const []const u8 = &.{};
+    var stamps: []const u8 = "";
     for (table.columns) |column| {
-        if (column.sqlite_added) {
+        if (column.stamp) {
+            stamps = stamps ++ "," ++ columnDefinition(table, column, form);
+        } else if (column.sqlite_added) {
             if (lines.len == 0) @compileError("schema: an added column must follow an existing column");
             lines = lines[0 .. lines.len - 1] ++ .{lines[lines.len - 1] ++ "," ++ columnDefinition(table, column, form)};
         } else lines = lines ++ .{columnDefinition(table, column, form)};
@@ -909,9 +1024,26 @@ fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (form == .strict) {
         for (tableChecks(table)) |check| lines = lines ++ .{" CHECK(" ++ expression(.sqlite, table, check) ++ ")"};
     }
+    // SQLite's ADD COLUMN writes ", <column>" before the table's first constraint, or before its ")" when it has none.
+    var close: []const u8 = "\n)";
+    if (stamps.len != 0) {
+        const columns = columnLines(table);
+        if (lines.len > columns) {
+            lines = lines[0 .. columns - 1] ++ .{lines[columns - 1] ++ stamps} ++ lines[columns..];
+        } else close = "\n" ++ stamps ++ ")";
+    }
     const body = joinLines(lines);
     checkIdentifier(table.name);
-    return "CREATE TABLE " ++ table.name ++ "(\n" ++ body ++ "\n) STRICT" ++ (if (table.without_rowid) ", WITHOUT ROWID" else "");
+    return "CREATE TABLE " ++ table.name ++ "(\n" ++ body ++ close ++ " STRICT" ++ (if (table.without_rowid) ", WITHOUT ROWID" else "");
+}
+
+/// How many of createTable's lines are columns: one per column, less those SQLite's ADD COLUMN wrote onto the line before.
+fn columnLines(comptime table: Table) usize {
+    var count: usize = 0;
+    for (table.columns) |column| {
+        if (!column.stamp and !column.sqlite_added) count += 1;
+    }
+    return count;
 }
 
 fn columnDefinition(comptime table: Table, comptime column: Column, comptime form: Form) []const u8 {
@@ -1080,12 +1212,14 @@ pub noinline fn migrate(io: std.Io, database: *c.sqlite3, selector: []const u8, 
 pub fn applySqliteStep(database: *c.sqlite3, step: Migration) !void {
     // From format 106 tool_set tells a Store's form, and a table a step
     // creates takes that form so the whole catalog validates.
-    if (step.from < 106) {
+    if (step.from < first_formed_step) {
         for (step.sqlite) |statement| try sqlite.exec(database, statement);
         return;
     }
     const strict = try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='tool_set' AND instr(sql,'CHECK(')>0") != 0;
-    for (step.sqlite) |statement| try sqlite.exec(database, if (strict) inForm(statement, .strict) else inForm(statement, .plain));
+    if (strict) {
+        for (step.sqlite) |statement| try sqlite.exec(database, inForm(statement, .strict));
+    } else for (step.sqlite_plain orelse step.sqlite) |statement| try sqlite.exec(database, statement);
 }
 
 fn inForm(statement: [:0]const u8, comptime form: Form) [:0]const u8 {
@@ -1094,8 +1228,9 @@ fn inForm(statement: [:0]const u8, comptime form: Form) [:0]const u8 {
         @setEvalBranchQuota(4 * objects_quota);
         const other: Form = if (form == .strict) .plain else .strict;
         var result: []const Pair = &.{};
-        for (objectsIn(.sqlite, form)) |object| if (object.kind == .table) {
-            for (objectsIn(.sqlite, other)) |found| if (std.mem.eql(u8, found.name, object.name)) {
+        // Every step that creates a table comes before the stamp step, so it matches the catalog without the stamps.
+        for (unstampedObjects(.sqlite, form)) |object| if (object.kind == .table) {
+            for (unstampedObjects(.sqlite, other)) |found| if (std.mem.eql(u8, found.name, object.name)) {
                 result = result ++ .{Pair{ .other = found.sql, .sql = std.fmt.comptimePrint("{s}", .{object.sql}) }};
             };
         };
@@ -1998,10 +2133,10 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
         try std.testing.expectEqual(@as(c_int, @intFromBool(each.parent_caused)), c.sqlite3_column_int(provenance, 0));
     }
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM command WHERE command_key='fixture-stop'"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_endings EXCEPT SELECT source_id,message_delivered FROM session_forward WHERE message_delivered IS NOT NULL)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT source_id,message_delivered FROM session_forward WHERE message_delivered IS NOT NULL EXCEPT SELECT * FROM original_endings)"));
-    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_forward WHERE suppress_message=0"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_forward_message' AND sql='CREATE INDEX session_forward_message ON session_forward(message_delivered,source_id)'"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_endings EXCEPT SELECT source_id,message_delivered FROM session_link WHERE message_delivered IS NOT NULL)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT source_id,message_delivered FROM session_link WHERE message_delivered IS NOT NULL EXCEPT SELECT * FROM original_endings)"));
+    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_link WHERE suppress_message=0"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_link_message' AND sql='CREATE INDEX session_link_message ON session_link(message_delivered,source_id)'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE archive_seq IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE archived IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
@@ -2009,13 +2144,13 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try sqlite.exec(database, "INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
         "VALUES('archive-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,10,1,'rhvzwc',NULL,NULL,0,0,1,0),('restore-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,11,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL)");
     try sqlite.exec(database, "UPDATE session SET archive_seq=10 WHERE session_ref='rhvzwc'");
-    try sqlite.exec(database, "UPDATE session_forward SET suppress_message=1 WHERE source_id=1");
+    try sqlite.exec(database, "UPDATE session_link SET suppress_message=1 WHERE source_id=1");
     try sqlite.exec(database, "UPDATE session SET archive_seq=NULL WHERE session_ref='rhvzwc'");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND archive_seq IS NULL"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='archive-request'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='restore-request'"));
     try openExisting(std.testing.io, database, root, null, null);
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_forward WHERE source_id=1"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_link WHERE source_id=1"));
 }
 
 test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes" {
@@ -2251,8 +2386,8 @@ test "schema 80 creator migration retains all prior session facts and backfills 
             if (!std.mem.eql(u8, table.name, "session")) continue;
             for (table.columns) |column| {
                 // creator_ref (80), archive_seq (85), app_tool_set_id and app_lane (94), the pin, compaction choice and
-                // history import columns (120) are added after format 79.
-                if (std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
+                // history import columns (120) and updated_at (the stamp step) are added after format 79.
+                if (std.mem.eql(u8, column.name, "updated_at") or std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
                     std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane") or
                     std.mem.eql(u8, column.name, "pin_command_key") or std.mem.eql(u8, column.name, "compaction_default_derived") or
                     std.mem.startsWith(u8, column.name, "import_")) continue;
@@ -2401,9 +2536,9 @@ test "open admits a Store of either form and refuses a Store with another object
 
 test "a step from format 106 on creates each catalog table exactly as a fresh Store does" {
     @setEvalBranchQuota(4 * objects_quota);
-    const plain_mysql = comptime objectsIn(.mysql, .plain);
-    const plain_sqlite = comptime objectsIn(.sqlite, .plain);
-    const strict_sqlite = comptime objectsIn(.sqlite, .strict);
+    const plain_mysql = comptime unstampedObjects(.mysql, .plain);
+    const plain_sqlite = comptime unstampedObjects(.sqlite, .plain);
+    const strict_sqlite = comptime unstampedObjects(.sqlite, .strict);
     const steps = migrations[106 - migration_baseline ..];
     for (steps, 0..) |step, index| {
         for (step.mysql) |statement| for (plain_mysql) |object| {
@@ -2434,6 +2569,52 @@ fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name
     return false;
 }
 
+/// The catalog as it stood before the stamp step: what any earlier step's CREATE TABLE must match.
+fn unstampedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
+    comptime {
+        @setEvalBranchQuota(objects_quota);
+        var unstamped = tables;
+        for (&unstamped) |*table| {
+            var columns: []const Column = &.{};
+            for (table.columns) |column| if (!column.stamp) {
+                columns = columns ++ .{column};
+            };
+            table.columns = columns;
+        }
+        var kept: []const Index = &.{};
+        for (indexes) |index| if (!isStampIndex(index)) {
+            kept = kept ++ .{index};
+        };
+        if (dialect == .mysql) return switch (mysqlObjects(&unstamped, kept, form)) {
+            .refused => |message| @compileError(message),
+            .objects => |result| result,
+        };
+        var result: []const Object = &.{};
+        for (onEngine(&unstamped, .sqlite)) |table| result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = createTable(table, form) }};
+        return result;
+    }
+}
+
+fn isStampIndex(comptime index: Index) bool {
+    for (catalog.stamp_columns) |name| {
+        if (index.columns.len == 1 and std.mem.eql(u8, index.columns[0], name) and std.mem.eql(u8, index.name, index.table ++ "_" ++ name)) return true;
+    }
+    return false;
+}
+
+/// Takes the stamp step back out of a fresh SQLite Store, so a test can recreate a format from before it.
+pub const unstamp_for_testing = blk: {
+    @setEvalBranchQuota(objects_quota);
+    var sql: []const u8 = "";
+    for (indexes) |index| if (onSqlite(index) and isStampIndex(index)) {
+        sql = sql ++ "DROP INDEX " ++ index.name ++ ";";
+    };
+    for (onEngine(&tables, .sqlite)) |table| for (table.columns) |column| if (column.stamp) {
+        sql = sql ++ "ALTER TABLE " ++ table.name ++ " DROP COLUMN " ++ column.name ++ ";";
+    };
+    break :blk sql;
+};
+
 /// Turns a current SQLite Store's store row back into the tables that held it before the step that folds them, so a test
 /// can recreate an older format from a fresh Store.
 pub const unfold_store_row_for_testing = blk: {
@@ -2441,9 +2622,11 @@ pub const unfold_store_row_for_testing = blk: {
     var mark_columns: []const u8 = "";
     var mark_values: []const u8 = "";
     for (issued_identities) |issued| {
-        marks = marks ++ ",\n " ++ issued.column ++ " INTEGER NOT NULL";
-        mark_columns = mark_columns ++ "," ++ issued.column;
-        mark_values = mark_values ++ "," ++ issued.mark();
+        // Link ids were forward ids before format 123; unfold_link_for_testing renames the mark back first.
+        const column = if (std.mem.eql(u8, issued.column, "link_id")) "forward_id" else issued.column;
+        marks = marks ++ ",\n " ++ column ++ " INTEGER NOT NULL";
+        mark_columns = mark_columns ++ "," ++ column;
+        mark_values = mark_values ++ "," ++ column ++ "_mark";
     }
     break :blk "CREATE TABLE store_meta(meta_key TEXT PRIMARY KEY NOT NULL, meta_value TEXT NOT NULL) STRICT;" ++
         "INSERT INTO store_meta(meta_key,meta_value) SELECT 'format',CAST(format AS TEXT) FROM store UNION ALL SELECT 'store_id',store_id FROM store UNION ALL SELECT 'store_selector',store_selector FROM store;" ++
@@ -2516,6 +2699,15 @@ pub const unfold_session_for_testing: []const u8 = blk: {
 /// Splits a current Store's model_call, output items, output parts and conversation entries back into the four tables
 /// format 120 held beside them, and gives the call its old name, so a test can recreate an older format from a fresh
 /// Store. It leaves the folded columns in place, because the step from 120 names the columns it reads.
+/// Splits Session links back into the forward and owed-stop tables they were before format 123.
+pub const unfold_link_for_testing: []const u8 =
+    "ALTER TABLE store RENAME COLUMN link_id_mark TO forward_id_mark;" ++
+    "CREATE TABLE session_forward(forward_id INTEGER PRIMARY KEY NOT NULL, target_ref TEXT NOT NULL, child_ref TEXT NOT NULL, kind INTEGER NOT NULL, source_id INTEGER NOT NULL, position INTEGER, ordinal INTEGER NOT NULL, delivered_at INTEGER, message_delivered INTEGER, suppress_message INTEGER NOT NULL DEFAULT 0, UNIQUE(target_ref,kind,source_id)) STRICT;" ++
+    "INSERT INTO session_forward SELECT link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message FROM session_link WHERE kind<3;" ++
+    "CREATE TABLE session_stop_owed(child_ref TEXT NOT NULL, cause_ref TEXT NOT NULL, cause_position INTEGER NOT NULL, settled INTEGER NOT NULL, PRIMARY KEY(child_ref,cause_ref,cause_position)) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO session_stop_owed SELECT child_ref,target_ref,cause_position,settled FROM session_link WHERE kind=3;" ++
+    "DROP TABLE session_link;";
+
 /// Puts an Action's app wait and server task back in the side tables they lived in before format 121.
 pub const unfold_action_for_testing: []const u8 =
     "CREATE TABLE app_call(action_id INTEGER PRIMARY KEY NOT NULL, wait_ms INTEGER NOT NULL, wait_until INTEGER, restarts_left INTEGER) STRICT, WITHOUT ROWID;" ++
@@ -2556,7 +2748,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2579,7 +2771,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2590,7 +2782,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
     }
 }
 
-test "schema migrations rebuild canonical admission, conversation, Session, model call and Action tables" {
+test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
     const rebuilt = [_]struct { name: []const u8, step: u32 }{
         .{ .name = "admission", .step = 118 },
         .{ .name = "context_capture", .step = 118 },
@@ -2603,8 +2795,10 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
         .{ .name = "model_output_item", .step = 120 },
         .{ .name = "model_output_part", .step = 120 },
         .{ .name = "action_operation", .step = 121 },
+        .{ .name = "session_link", .step = 122 },
+        .{ .name = "store", .step = 122 },
     };
-    const canonical = comptime objectsIn(.sqlite, .strict);
+    const canonical = comptime unstampedObjects(.sqlite, .strict);
     for (rebuilt) |table| {
         const object = for (canonical) |object| {
             if (std.mem.eql(u8, object.name, table.name)) break object;

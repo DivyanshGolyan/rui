@@ -183,18 +183,25 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
 
 pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
     return "(SELECT count(*) FROM session child @index(session_parent) WHERE child.parent_ref=" ++ parent ++
-        " AND NOT EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=child.session_ref AND owed.settled=0))";
+        " AND NOT EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=child.session_ref AND owed.settled=0))";
 }
 
+/// One owed stop per child that owes none yet. Each takes the next id in the children's ref order, from `?3` on.
+const unowed_child = "NOT EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=child.session_ref AND owed.settled=0)";
 const owe_child_stops = rsql.Write(.{
-    .sql = "INSERT INTO session_stop_owed(child_ref,cause_ref,cause_position,settled) SELECT child.session_ref,?1,?2,0 FROM session child " ++
-        "WHERE child.parent_ref=?1 AND NOT EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=child.session_ref AND owed.settled=0)",
-    .Args = struct { parent: []const u8, position: u64 },
+    .sql = "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message,cause_position,settled) " ++
+        "SELECT ?3+(SELECT count(*) FROM session earlier WHERE earlier.parent_ref=?1 AND earlier.session_ref<child.session_ref AND " ++
+        "NOT EXISTS(SELECT 1 FROM session_link earlier_owed WHERE earlier_owed.child_ref=earlier.session_ref AND earlier_owed.settled=0))," ++
+        "?1,child.session_ref,3,NULL,NULL,0,NULL,NULL,0,?2,0 FROM session child WHERE child.parent_ref=?1 AND " ++ unowed_child,
+    .Args = struct { parent: []const u8, position: u64, first_id: u64 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-pub fn queueOwedStops(a: anytype, parent: *const [session_id.bytes]u8, position: u64, unowed: u64) void {
-    if (unowed != 0) a.writeCount(owe_child_stops, .{ .parent = parent, .position = position }, unowed);
+pub fn queueOwedStops(a: anytype, parent: *const [session_id.bytes]u8, position: u64, unowed: u64) !void {
+    if (unowed == 0) return;
+    const first_id = try a.identity(.link_id);
+    for (1..unowed) |_| _ = try a.identity(.link_id);
+    a.writeCount(owe_child_stops, .{ .parent = parent, .position = position, .first_id = first_id }, unowed);
 }
 
 pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64) !void {
