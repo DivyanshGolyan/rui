@@ -99,13 +99,10 @@ pub const Request = struct {
         };
     }
 
-    /// The read opened the chat or read its status for the info page.
     pub fn readsStatus(self: *const Request) bool {
         return self.opening or self.open_status or self.watch_status;
     }
 
-    /// The read carries the typed `/reload-skills` command; a chat-info edit's text, or a read with no
-    /// command text, is no command.
     pub fn reloadsSkills(self: *const Request) bool {
         const text = self.command_text[0..self.command_text_length];
         if (self.info != null or text.len == 0 or text[0] != '/') return false;
@@ -193,7 +190,6 @@ test "only a typed /reload-skills command reloads skills; other commands and a c
         .{ .text = "", .info = false, .reloads = false },
         .{ .text = "/reload-skills", .info = true, .reloads = false },
     }) |case| {
-        // A Request is too large for a test thread's stack.
         const request = try std.testing.allocator.create(Request);
         defer std.testing.allocator.destroy(request);
         request.* = .{};

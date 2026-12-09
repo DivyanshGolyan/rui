@@ -16,8 +16,6 @@ pub const Completion = struct {
     work: search.Work,
     outcome: anyerror!host.Answer,
 
-    /// The answer as the search hears it: any failure is `failed`, except a broken canonical Store, which
-    /// stops the overview. A ready page's rows stay in this Completion.
     pub fn answer(self: *const Completion) error{CanonicalStoreFailure}!search.Answer {
         const found = if (self.outcome) |*found| found else |err| return if (err == error.CanonicalStoreFailure) error.CanonicalStoreFailure else .failed;
         return switch (found.*) {

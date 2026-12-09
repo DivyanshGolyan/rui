@@ -1,18 +1,13 @@
-//! Opening one page of a chat search over the Store's search corpus: the words a request matches,
-//! where its page starts, and whether the corpus can answer it yet.
 const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
 const api = @import("session_search.zig");
 
-/// Corpus rows of one publication: a publication key times `stride`, plus the row within it.
 pub const stride: i64 = 1 << 24;
 
-/// A word is a run of ASCII letters and digits, or of any non-ASCII bytes.
 pub fn wordByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte >= 128;
 }
 
-/// The query's words, each a slice of the query they came from.
 pub const Terms = struct {
     words: [api.max_terms][]const u8 = undefined,
     count: usize = 0,
@@ -40,14 +35,10 @@ pub const Terms = struct {
     }
 };
 
-/// Where a search goes on from: what it asked, and the newest publication and label it has not yet listed.
 pub const Cursor = struct {
     start: api.Start,
-    /// Activity matches still to list come from publications older than this key.
     before: i64,
-    /// Label matches still to list come from Sessions created before this `created_seq`; 0 once they are all listed.
     labels_before: i64,
-    /// The corpus build the cursor was issued from.
     generation: Bounded(32),
 
     pub fn decode(token: []const u8) error{InvalidCursor}!Cursor {
@@ -79,28 +70,19 @@ pub const Cursor = struct {
     }
 };
 
-/// How far the corpus is indexed, as the Store's checkpoint holds it.
 pub const Indexed = struct {
     generation: Bounded(32),
-    /// The newest publication indexed.
     indexed: i64,
-    /// The newest publication when the corpus build began; until it is indexed the corpus answers nothing.
     initial: i64,
-    /// The newest publication.
     latest: i64,
 };
 
 pub const Opening = union(enum) {
-    /// The corpus was rebuilt since the cursor was issued, so the search starts over.
     restart,
-    /// The corpus is still indexing the chats that existed when its build began.
     building,
-    /// `terms` are slices of the cursor's query. `catching_up`: publications newer than the index are not searched yet.
     ready: struct { terms: Terms, catching_up: bool },
 };
 
-/// Opens a page of `request` against the corpus `at`, filling `cursor` with where the page starts.
-/// A bad request is the caller's: an invalid query for a new search, an invalid cursor for a continued one.
 pub fn open(request: *const api.Request, at: Indexed, cursor: *Cursor) error{ InvalidQuery, InvalidCursor }!Opening {
     cursor.* = switch (request.*) {
         .start => |*start| .{
@@ -179,7 +161,6 @@ test "a search page opens only on a current, well-formed request over a built co
     var token: api.Cursor = .{};
     token.set("not a cursor") catch unreachable;
     for ([_]Case{
-        // A new search starts past the newest indexed publication, and lists labels first when it asks for them.
         .{ .request = started("deploy", all, 16), .at = built, .expected = .{ .ready = .{ .catching_up = false, .before = 41, .labels_before = std.math.maxInt(i64) } } },
         .{ .request = started("deploy", activity, 16), .at = built, .expected = .{ .ready = .{ .catching_up = false, .before = 41, .labels_before = 0 } } },
         .{ .request = started("deploy", all, 16), .at = behind, .expected = .{ .ready = .{ .catching_up = true, .before = 36, .labels_before = std.math.maxInt(i64) } } },
@@ -188,11 +169,8 @@ test "a search page opens only on a current, well-formed request over a built co
         .{ .request = started("deploy", all, 0), .at = built, .expected = .{ .failed = error.InvalidQuery } },
         .{ .request = started("deploy", all, api.max_hits + 1), .at = built, .expected = .{ .failed = error.InvalidQuery } },
         .{ .request = started("deploy", .empty, 16), .at = built, .expected = .{ .failed = error.InvalidQuery } },
-        // A bad query is still the request's, not the corpus's: it fails while the corpus builds too.
         .{ .request = started(" !? ", all, 16), .at = building, .expected = .{ .failed = error.InvalidQuery } },
-        // A continued search goes on from its cursor, unless the corpus was rebuilt under it.
         .{ .request = continued(current, "deploy", 12, 0, 16), .at = built, .expected = .{ .ready = .{ .catching_up = false, .before = 12, .labels_before = 0 } } },
-        // A cursor can start no further on than one past the newest indexed publication.
         .{ .request = continued(current, "deploy", 37, 7, 16), .at = behind, .expected = .{ .failed = error.InvalidCursor } },
         .{ .request = continued(current, "deploy", 36, 7, 16), .at = behind, .expected = .{ .ready = .{ .catching_up = true, .before = 36, .labels_before = 7 } } },
         .{ .request = continued(rebuilt, "deploy", 12, 0, 16), .at = built, .expected = .restart },

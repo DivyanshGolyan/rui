@@ -45,7 +45,6 @@ pub const Page = struct {
 
 pub const Status = enum { idle, loading, ready, building, failed, unsupported };
 
-/// What the worker answered for one request. `restart`: the index changed under a continued search, so it starts over.
 pub const Answer = union(enum) { ready: Page, building, unsupported, restart, failed };
 pub const Request = union(enum) { start: Query, next: Cursor };
 pub const Work = struct { generation: u64, request: Request };
@@ -70,7 +69,6 @@ pub const Event = union(enum) {
     key: Action,
     choose: Choice,
     viewport: struct { top: usize, height: usize },
-    /// `upgrading`: an upgrade began while the work ran, so its answer is dropped and the search asks again.
     answered: struct { work: Work, answer: Answer, at_ms: u64 = 0, upgrading: bool = false },
     retry,
     take_work,
@@ -198,7 +196,6 @@ pub const Search = struct {
             .answered => |answered| {
                 if (answered.upgrading) return self.step(.interrupted);
                 if (!self.opened or answered.work.generation != self.generation) return effect;
-                // A restart stands whenever its search is current; a page or a failure only while its work is in flight.
                 if (answered.answer != .restart and !self.inFlight()) return effect;
                 switch (answered.answer) {
                     .restart => self.phase = self.begin(),
@@ -452,7 +449,6 @@ test "each worker answer settles a search only while its work is current, and an
         }
         const before = search.presentation();
         const effect = search.step(.{ .answered = .{ .work = work, .answer = answer, .at_ms = 10, .upgrading = arrival == .upgrading } });
-        // A restart stands on a settled search too: the index it read is gone.
         const takes = arrival == .in_flight or (arrival == .settled_already and answer == .restart);
         try std.testing.expectEqual(takes, effect.accepted);
         const now = search.presentation() orelse {
@@ -461,7 +457,6 @@ test "each worker answer settles a search only while its work is current, and an
         };
         const expected: Status = if (takes) status else if (arrival == .upgrading) .loading else before.?.status;
         try std.testing.expectEqual(expected, now.status);
-        // A restart or an upgrade asks again from the start, under a new generation.
         const again = search.step(.take_work).work;
         try std.testing.expectEqual((takes and answer == .restart) or arrival == .upgrading, again != null and again.?.request == .start and again.?.generation != work.generation);
     };
