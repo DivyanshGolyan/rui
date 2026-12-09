@@ -116,7 +116,7 @@ shell-decision chatgpt_plan_login.FakeCaller.display 12
 shell-decision chatgpt_plan_login.login 23
 shell-decision cli.LaunchFixture.observe 17
 shell-decision cli.LaunchFixture.read 30
-shell-decision cli.configure 35
+shell-decision cli.configure 19
 shell-decision cli.configureCaptured 29
 shell-decision cli.host 19
 shell-decision cli.hostSettings 18
@@ -133,13 +133,13 @@ shell-decision cli.selectedStore 17
 shell-decision cli.sessionCommandWithOutcome 32
 shell-decision cli.sessionRequests 20
 shell-decision cli.sessions 16
-shell-decision cli.setup 43
+shell-decision cli.setup 25
 shell-decision client.Capture.writeConfiguration 15
 shell-decision client.Capture.writeInputFile 29
 shell-decision client.connectRequest 20
-shell-decision client.discoverUpgradeHosts 53
+shell-decision client.discoverUpgradeHosts 46
 shell-decision client.runCapture 26
-shell-decision client.writeMessageRequest 42
+shell-decision client.writeMessageRequest 40
 shell-decision codex_credentials.Owner.publishBytesObserved 13
 shell-decision command_wait.Waiter.observe 13
 shell-decision command_wait.Waiter.step 16
@@ -150,7 +150,7 @@ shell-decision draft_image_store.Store.open 11
 shell-decision failed_responses.exportRecord 17
 shell-decision failed_responses.retain 28
 shell-decision github_observation_fetch.Fixture.get 13
-shell-decision github_observation_fetch.fetchInternal 72
+shell-decision github_observation_fetch.fetchInternal 63
 shell-decision github_transport.send 13
 shell-decision history_memo.Table.begin 15
 shell-decision host_coordinator.restart 12
@@ -166,7 +166,7 @@ shell-decision host_start.publishConnectionChange 22
 shell-decision host_start.resolveConnection 14
 shell-decision host_start.resolveProviders 11
 shell-decision host_start.savedEditExpecting 18
-shell-decision host_start.spawn 53
+shell-decision host_start.spawn 41
 shell-decision http/Engine.drive 28
 shell-decision http/Engine.streamsDeliver 12
 shell-decision http/H1Session.send 14
@@ -196,7 +196,7 @@ shell-decision output_format.OutputMetadataWriter.append 25
 shell-decision platform.StoreLease.observe 12
 shell-decision platform.missingStoreDestination 25
 shell-decision preferences.saveWithSync 32
-shell-decision process_capture.helperWithClock 35
+shell-decision process_capture.helperWithClock 30
 shell-decision provider.Reactor.initWithProxy 11
 shell-decision provider.Reactor.nextCompletion 11
 shell-decision provider.Reactor.observe 20

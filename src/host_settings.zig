@@ -523,6 +523,105 @@ pub fn knows(leaf_path: []const u8) bool {
     for (leaves) |leaf| if (patternCovers(leaf.pattern, leaf_path)) return true;
     return false;
 }
+/// Whether `setting` names exactly one leaf of `pattern`, where `*` stands for any one segment.
+pub fn leafMatches(pattern: []const u8, setting: []const u8) bool {
+    var a = std.mem.splitScalar(u8, pattern, '.');
+    var b = std.mem.splitScalar(u8, setting, '.');
+    while (a.next()) |part| {
+        const concrete_part = b.next() orelse return false;
+        if (!std.mem.eql(u8, part, "*") and !std.mem.eql(u8, part, concrete_part)) return false;
+    }
+    return b.next() == null;
+}
+
+/// A file that a `--set PATH=VALUE` assignment names relative to the current directory: the
+/// assignment gives `setting` the value `prefix` then `file`.
+pub const RelativeFile = struct { setting: []const u8, prefix: []const u8, file: []const u8 };
+
+/// The relative file `assignment` names, which a launcher anchors at its own current directory
+/// because the Host it starts reads it from another one: an `@FILE` value, a Path leaf, or a
+/// secret's `file:` source. Null when the assignment names no file or an absolute one.
+pub fn relativeFile(assignment: []const u8) ?RelativeFile {
+    const equals = std.mem.indexOfScalar(u8, assignment, '=') orelse return null;
+    const setting = assignment[0..equals];
+    const value = assignment[equals + 1 ..];
+    if (std.mem.startsWith(u8, value, "@")) return relative(setting, "@", value[1..]);
+    for (leaves) |leaf| if (leafMatches(leaf.pattern, setting)) {
+        if (std.mem.eql(u8, leaf.kind, "path")) return relative(setting, "", value);
+        if (leaf.secret and std.mem.startsWith(u8, value, "file:")) return relative(setting, "file:", value["file:".len..]);
+        return null;
+    };
+    return null;
+}
+
+fn relative(setting: []const u8, prefix: []const u8, file: []const u8) ?RelativeFile {
+    if (file.len == 0 or std.fs.path.isAbsolute(file)) return null;
+    return .{ .setting = setting, .prefix = prefix, .file = file };
+}
+
+/// Whether a settings document named on the command line is a file relative to the current
+/// directory; `-` is standard input.
+pub fn relativeDocument(file: []const u8) bool {
+    return !std.mem.eql(u8, file, "-") and !std.fs.path.isAbsolute(file);
+}
+
+test "a launcher anchors the relative files an assignment or document names, and nothing else" {
+    var path_leaf: ?[]const u8 = null;
+    var secret_leaf: ?[]const u8 = null;
+    var plain_leaf: ?[]const u8 = null;
+    for (leaves) |leaf| {
+        if (std.mem.indexOfScalar(u8, leaf.pattern, '*') != null) continue;
+        if (path_leaf == null and std.mem.eql(u8, leaf.kind, "path")) path_leaf = leaf.pattern;
+        if (secret_leaf == null and leaf.secret) secret_leaf = leaf.pattern;
+        if (plain_leaf == null and !leaf.secret and !std.mem.eql(u8, leaf.kind, "path")) plain_leaf = leaf.pattern;
+    }
+    var buffers: [12][256]u8 = undefined;
+    const Row = struct { assignment: []const u8, want: ?RelativeFile };
+    const p = path_leaf.?;
+    const s = secret_leaf.?;
+    const t = plain_leaf.?;
+    const rows = [_]Row{
+        .{ .assignment = "no-equals", .want = null },
+        .{ .assignment = "tools.bash=@bash.json", .want = .{ .setting = "tools.bash", .prefix = "@", .file = "bash.json" } },
+        .{ .assignment = "tools.bash=@/abs/bash.json", .want = null },
+        .{ .assignment = "tools.bash=@", .want = null },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[0], "{s}=bin/tool", .{p}), .want = .{ .setting = p, .prefix = "", .file = "bin/tool" } },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[1], "{s}=/bin/tool", .{p}), .want = null },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[2], "{s}=", .{p}), .want = null },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[3], "{s}=file:key.txt", .{s}), .want = .{ .setting = s, .prefix = "file:", .file = "key.txt" } },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[4], "{s}=file:/key.txt", .{s}), .want = null },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[5], "{s}=file:", .{s}), .want = null },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[6], "{s}=env:KEY", .{s}), .want = null },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[7], "{s}=file:key.txt", .{t}), .want = null },
+        .{ .assignment = try std.fmt.bufPrint(&buffers[8], "{s}.deeper=bin/tool", .{p}), .want = null },
+        .{ .assignment = "not.a.setting=bin/tool", .want = null },
+    };
+    for (rows) |row| {
+        const got = relativeFile(row.assignment);
+        try std.testing.expectEqual(row.want == null, got == null);
+        const want = row.want orelse continue;
+        try std.testing.expectEqualStrings(want.setting, got.?.setting);
+        try std.testing.expectEqualStrings(want.prefix, got.?.prefix);
+        try std.testing.expectEqualStrings(want.file, got.?.file);
+    }
+    try std.testing.expect(relativeDocument("host.json"));
+    try std.testing.expect(relativeDocument("dir/host.json"));
+    try std.testing.expect(!relativeDocument("/etc/host.json"));
+    try std.testing.expect(!relativeDocument("-"));
+}
+
+test "a leaf pattern matches one path of the same depth, with any segment for a star" {
+    const Row = struct { pattern: []const u8, path: []const u8, want: bool };
+    for ([_]Row{
+        .{ .pattern = "a.b", .path = "a.b", .want = true },
+        .{ .pattern = "a.*.c", .path = "a.x.c", .want = true },
+        .{ .pattern = "a.b", .path = "a.c", .want = false },
+        .{ .pattern = "a.b", .path = "a", .want = false },
+        .{ .pattern = "a.b", .path = "a.b.c", .want = false },
+        .{ .pattern = "a.*", .path = "a", .want = false },
+    }) |row| try std.testing.expectEqual(row.want, leafMatches(row.pattern, row.path));
+}
+
 fn patternCovers(pattern: []const u8, leaf_path: []const u8) bool {
     var wanted = std.mem.splitScalar(u8, pattern, '.');
     var given = std.mem.splitScalar(u8, leaf_path, '.');

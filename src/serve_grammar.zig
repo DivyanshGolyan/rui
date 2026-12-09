@@ -15,10 +15,22 @@ pub const RunningSources = struct {
     settings_file: ?[]const u8,
     assignments: []const []const u8,
     restartable: bool,
+
+    /// The Store a running Host serves, which another process can find only from an absolute path.
+    pub fn store(self: RunningSources) error{ HostServeStoreMissing, HostServeStoreRelative }![]const u8 {
+        const dir = self.dir orelse return error.HostServeStoreMissing;
+        if (!std.fs.path.isAbsolute(dir)) return error.HostServeStoreRelative;
+        return dir;
+    }
 };
 
+/// Whether a process's command line is `host serve`, whatever program name it ran under.
+pub fn serving(argv: []const []const u8) bool {
+    return argv.len >= 3 and std.mem.eql(u8, argv[1], "host") and std.mem.eql(u8, argv[2], "serve");
+}
+
 pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !RunningSources {
-    if (argv.len < 3 or !std.mem.eql(u8, argv[1], "host") or !std.mem.eql(u8, argv[2], "serve")) return error.HostPeerNotServing;
+    if (!serving(argv)) return error.HostPeerNotServing;
     var problem: grammar.Refusal = undefined;
     const parsed = try definition.parseSyntax(argv[3..], arena, &problem);
     var restartable = !parsed.help and parsed.missing() == null and parsed.repeat_count < parsed.repeats.len;
@@ -159,6 +171,30 @@ test "running Host sources have one syntax owner" {
     }
     try std.testing.expect(!(try runningSources(arena.allocator(), &full)).restartable);
     try std.testing.expect((try runningSources(arena.allocator(), full[0 .. full.len - 2])).restartable);
+}
+
+test "a process serves a Host only as host serve, and its Store must be named and absolute" {
+    const Serving = struct { argv: []const []const u8, want: bool };
+    for ([_]Serving{
+        .{ .argv = &.{}, .want = false },
+        .{ .argv = &.{"rui"}, .want = false },
+        .{ .argv = &.{ "rui", "host" }, .want = false },
+        .{ .argv = &.{ "rui", "host", "serve" }, .want = true },
+        .{ .argv = &.{ "/opt/rui-old", "host", "serve", "--store", "/s" }, .want = true },
+        .{ .argv = &.{ "rui", "host", "start" }, .want = false },
+        .{ .argv = &.{ "rui", "session", "serve" }, .want = false },
+        .{ .argv = &.{ "rui", "serve", "host" }, .want = false },
+    }) |row| try std.testing.expectEqual(row.want, serving(row.argv));
+    const Store = struct { dir: ?[]const u8, want: error{ HostServeStoreMissing, HostServeStoreRelative }![]const u8 };
+    for ([_]Store{
+        .{ .dir = null, .want = error.HostServeStoreMissing },
+        .{ .dir = "relative/store", .want = error.HostServeStoreRelative },
+        .{ .dir = "", .want = error.HostServeStoreRelative },
+        .{ .dir = "/abs/store", .want = "/abs/store" },
+    }) |row| {
+        const sources: RunningSources = .{ .dir = row.dir, .settings_file = null, .assignments = &.{}, .restartable = true };
+        if (row.want) |want| try std.testing.expectEqualStrings(want, try sources.store()) else |err| try std.testing.expectError(err, sources.store());
+    }
 }
 
 test "CM-56 allowance observer flag is explicit and defaults off" {

@@ -16,8 +16,6 @@ const secrets = @import("secret_value.zig");
 pub const DiscussionSchedule = discussion.Schedule;
 pub const DiscussionWindow = enum { open_only, include_terminal };
 
-const terminal_discussion_ms = 1300;
-
 pub const Budget = struct { context: *anyopaque, acquire: *const fn (*anyopaque) bool, acquireOptional: *const fn (*anyopaque) bool };
 
 pub const OptionalState = struct {
@@ -170,10 +168,7 @@ const Backend = struct {
             return copy;
         }
         if (response.status == 200 and endpoint != .identity) {
-            const reflected = secret.bytes.len > 0 and (std.mem.indexOf(u8, response.body, secret.bytes) != null or
-                (if (response.etag) |value| std.mem.indexOf(u8, value, secret.bytes) != null else false) or
-                (if (response.link) |value| std.mem.indexOf(u8, value, secret.bytes) != null else false));
-            if (reflected) {
+            if (parse.reflects(secret.bytes, &.{ response.body, response.etag, response.link })) {
                 var uncached = response;
                 uncached.etag = null;
                 try self.cache.put(allocator, self.login, endpoint, scope, &uncached);
@@ -232,7 +227,7 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
                 return null;
             };
             if (exhausted(&response)) self.backoff.limited(&response, now);
-            if (request == .workflow_rollup and self.secret.bytes.len != 0 and std.mem.indexOf(u8, response.body, self.secret.bytes) != null) return null;
+            if (request == .workflow_rollup and parse.reflects(self.secret.bytes, &.{response.body})) return null;
             const parsed = json(self.wiping, &response) catch return null;
             if (parse.graphqlRateLimited(parsed.value)) self.backoff.limited(&response, now);
             return parsed;
@@ -264,7 +259,7 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     try responseStatus(&identity_response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at);
     var identity_json = try json(&wiping, &identity_response);
     defer identity_json.deinit();
-    if (!sameLogin(identity_json.value, login)) return error.IdentityMismatch;
+    if (!parse.sameLogin(identity_json.value, login)) return error.IdentityMismatch;
 
     var first_response = try backend.get(test_mode, allocator, io, secret, .{ .pr = pr }, deadline, cancel, origin, null);
     defer first_response.deinit(allocator);
@@ -279,9 +274,9 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     errdefer allocator.free(review_buffer);
     var checks: parse.Checks = .{ .items = check_buffer };
     var reviews: parse.Reviews = .{ .items = review_buffer };
-    const runs_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .runs, &checks, &reviews);
-    const statuses_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .statuses, &checks, &reviews);
-    const reviews_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .reviews, &checks, &reviews);
+    const runs_coverage = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .runs, &checks, &reviews);
+    const statuses_coverage = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .statuses, &checks, &reviews);
+    const reviews_coverage = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .reviews, &checks, &reviews);
     var last_response = try backend.get(test_mode, allocator, io, secret, .{ .pr = pr }, deadline, cancel, origin, null);
     defer last_response.deinit(allocator);
     try responseStatus(&last_response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at);
@@ -310,7 +305,7 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     };
     if (@TypeOf(backend.*) == Backend) {
         backend.optional.workflow.selectHead(last.head);
-        const plan: OptionalPlan = .of(.{ .open = open, .rest_exhausted = rest_exhausted, .first = backend.optional.first, .has_base = metadata.base != null, .terminal_discussion = backend.discussion_window == .include_terminal });
+        const plan: parse.OptionalPlan = .of(.{ .open = open, .rest_exhausted = rest_exhausted, .first = backend.optional.first, .has_base = metadata.base != null, .terminal_discussion = backend.discussion_window == .include_terminal });
         backend.optional.first = plan.next_first;
         for (plan.slice()) |read| switch (read) {
             .queue => |ms| {
@@ -332,106 +327,15 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
         .head_after = last.head,
         .lifecycle = last.lifecycle,
         .checks = check_buffer[0..checks.len],
-        .runs_coverage = if (runs_complete) .complete else .partial,
-        .statuses_coverage = if (statuses_complete) .complete else .partial,
+        .runs_coverage = runs_coverage,
+        .statuses_coverage = statuses_coverage,
         .reviews = review_buffer[0..reviews.len],
-        .reviews_coverage = if (reviews_complete) .complete else .partial,
+        .reviews_coverage = reviews_coverage,
         .review_requested = last.review_requested,
         .metadata = metadata,
         .attempts = attempts,
         .discussion_samples = if (discussion_poll) |poll| poll.samples() else &.{},
     } };
-}
-
-/// Whether GitHub's identity reply names `login` (GitHub logins compare without case).
-fn sameLogin(identity: std.json.Value, login: []const u8) bool {
-    if (identity != .object) return false;
-    const actual = identity.object.get("login") orelse return false;
-    return actual == .string and std.ascii.eqlIgnoreCase(actual.string, login);
-}
-
-test "the identity reply must name the signed-in login, ignoring case" {
-    const Row = struct { body: []const u8, want: bool };
-    for ([_]Row{
-        .{ .body = "{\"login\":\"Octo\"}", .want = true },
-        .{ .body = "{\"login\":\"octo\"}", .want = true },
-        .{ .body = "{\"login\":\"OCTO\",\"id\":1}", .want = true },
-        .{ .body = "{\"login\":\"octopus\"}", .want = false },
-        .{ .body = "{\"login\":\"\"}", .want = false },
-        .{ .body = "{\"login\":1}", .want = false },
-        .{ .body = "{\"login\":null}", .want = false },
-        .{ .body = "{\"name\":\"octo\"}", .want = false },
-        .{ .body = "[\"octo\"]", .want = false },
-        .{ .body = "\"octo\"", .want = false },
-    }) |row| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, row.body, .{});
-        defer parsed.deinit();
-        try std.testing.expectEqual(row.want, sameLogin(parsed.value, "octo"));
-    }
-}
-
-/// The optional GraphQL sources one poll reads, in order, each with its time budget, and where the next poll's
-/// rotation starts. An open PR rotates which source goes first so a tight deadline starves none of them; a closed
-/// one reads its discussion (when terminal PRs are watched) and then its attempts. Nothing optional is read once
-/// the REST budget is exhausted, and the merge queue needs a base branch.
-const OptionalPlan = struct {
-    const Read = union(enum) { queue: i64, discussion: i64, attempts };
-    const Facts = struct { open: bool, rest_exhausted: bool, first: u8, has_base: bool, terminal_discussion: bool };
-
-    reads: [3]Read = undefined,
-    len: usize = 0,
-    next_first: u8,
-
-    fn of(facts: Facts) OptionalPlan {
-        var plan: OptionalPlan = .{ .next_first = facts.first };
-        if (facts.rest_exhausted) return plan;
-        if (!facts.open) {
-            if (facts.terminal_discussion) plan.add(.{ .discussion = terminal_discussion_ms });
-            plan.add(.attempts);
-            return plan;
-        }
-        plan.next_first = (facts.first + 1) % 3;
-        for (0..3) |index| switch ((facts.first + index) % 3) {
-            0 => if (facts.has_base) plan.add(.{ .queue = 1300 }),
-            1 => plan.add(.{ .discussion = 2500 }),
-            2 => plan.add(.attempts),
-            else => unreachable,
-        };
-        return plan;
-    }
-
-    fn add(plan: *OptionalPlan, read: Read) void {
-        plan.reads[plan.len] = read;
-        plan.len += 1;
-    }
-
-    fn slice(plan: *const OptionalPlan) []const Read {
-        return plan.reads[0..plan.len];
-    }
-};
-
-test "an open PR rotates its optional sources, a closed one reads discussion then attempts, and an exhausted budget reads none" {
-    const Read = OptionalPlan.Read;
-    const q: Read = .{ .queue = 1300 };
-    const d: Read = .{ .discussion = 2500 };
-    const t: Read = .{ .discussion = terminal_discussion_ms };
-    const a: Read = .attempts;
-    const Row = struct { facts: OptionalPlan.Facts, reads: []const Read, next: u8 };
-    for ([_]Row{
-        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 0, .has_base = true, .terminal_discussion = false }, .reads = &.{ q, d, a }, .next = 1 },
-        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 1, .has_base = true, .terminal_discussion = false }, .reads = &.{ d, a, q }, .next = 2 },
-        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 2, .has_base = true, .terminal_discussion = true }, .reads = &.{ a, q, d }, .next = 0 },
-        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 0, .has_base = false, .terminal_discussion = false }, .reads = &.{ d, a }, .next = 1 },
-        .{ .facts = .{ .open = true, .rest_exhausted = false, .first = 2, .has_base = false, .terminal_discussion = false }, .reads = &.{ a, d }, .next = 0 },
-        .{ .facts = .{ .open = true, .rest_exhausted = true, .first = 1, .has_base = true, .terminal_discussion = true }, .reads = &.{}, .next = 1 },
-        .{ .facts = .{ .open = false, .rest_exhausted = false, .first = 2, .has_base = true, .terminal_discussion = true }, .reads = &.{ t, a }, .next = 2 },
-        .{ .facts = .{ .open = false, .rest_exhausted = false, .first = 0, .has_base = true, .terminal_discussion = false }, .reads = &.{a}, .next = 0 },
-        .{ .facts = .{ .open = false, .rest_exhausted = true, .first = 0, .has_base = false, .terminal_discussion = true }, .reads = &.{}, .next = 0 },
-    }) |row| {
-        const plan: OptionalPlan = .of(row.facts);
-        try std.testing.expectEqualDeep(row.reads, plan.slice());
-        try std.testing.expectEqual(row.next, plan.next_first);
-    }
 }
 
 noinline fn collectDiscussion(graphql: anytype, pr: watch.PrKey, head: watch.Digest, login: []const u8, schedule: *DiscussionSchedule) error{Cancelled}!?discussion.Poll {
@@ -511,7 +415,7 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
                 return null;
             };
             if (exhausted(&response)) backoff.limited(&response, now);
-            if (self.secret.bytes.len != 0 and std.mem.indexOf(u8, response.body, self.secret.bytes) != null) return null;
+            if (parse.reflects(self.secret.bytes, &.{response.body})) return null;
             const value = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, response.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 // Malformed Actions JSON cannot confirm an attempt or attribution.
@@ -546,7 +450,7 @@ fn optionalQueue(graphql: anytype, pr: watch.PrKey, head: watch.Digest, base: wa
 }
 
 const Kind = enum { runs, statuses, reviews };
-fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, repository_id: ?u64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64, kind: Kind, checks: *parse.Checks, reviews: *parse.Reviews) !bool {
+fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, repository_id: ?u64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64, kind: Kind, checks: *parse.Checks, reviews: *parse.Reviews) !watch.Coverage {
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
     var page: u8 = 1;
     var paging: parse.Paging = .{ .ends_at_total = kind == .runs };
@@ -562,17 +466,17 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
         defer response.deinit(allocator);
         responseStatus(&response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at) catch |err| switch (err) {
             error.AuthenticationFailed, error.RateLimited => return err,
-            else => return false,
+            else => return .partial,
         };
         const has_next = if (response.link) |link| blk: {
             var buffer: transport.Endpoint.PathBuffer = undefined;
-            const path = endpoint.path(&buffer) catch return false;
+            const path = endpoint.path(&buffer) catch return .partial;
             const continuation: rest_link.Continuation = if (kind == .runs) .{ .sequential = page } else .bounded_probe;
-            break :blk rest_link.validate(link, path, repository_id, continuation) catch return false;
+            break :blk rest_link.validate(link, path, repository_id, continuation) catch return .partial;
         } else false;
         var parsed = json(&wiping, &response) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => return false,
+            else => return .partial,
         };
         defer parsed.deinit();
         const checks_before = checks.len;
@@ -581,15 +485,15 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             .runs => parse.checks(parsed.value, head, checks),
             .statuses => parse.statuses(parsed.value, head, checks),
             .reviews => parse.reviews(parsed.value, head, reviews),
-        } catch return false;
-        if (checks.repeatsFrom(checks_before) or reviews.repeatsFrom(reviews_before)) return false;
+        } catch return .partial;
+        if (checks.repeatsFrom(checks_before) or reviews.repeatsFrom(reviews_before)) return .partial;
         switch (paging.take(result, has_next)) {
             .more => {},
-            .whole => return true,
-            .broken => return false,
+            .whole => return .complete,
+            .broken => return .partial,
         }
     }
-    return false;
+    return .partial;
 }
 
 test "PRW-15 rate limits expose only bounded retry times" {
