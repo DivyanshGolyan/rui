@@ -198,7 +198,6 @@ const DefaultsEdit = struct {
     }
 };
 
-
 /// The new chat's kept creation and draft; whether one is kept is overview_view's (`prospect`).
 const Prospect = struct {
     creation: SessionFrontend.FirstCreation,
