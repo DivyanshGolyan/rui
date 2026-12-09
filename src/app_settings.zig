@@ -900,21 +900,24 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     }
     const size = ctx.max.size();
     const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
-    const toolbar_height: u16 = @min(size.height, 1 + @as(u16, @intFromBool(notice != null)));
+    // The notice row stays when it is empty and every action shows, dimmed when it does nothing now, so the page is as
+    // large from its first frame as it ever gets and a selected row or a passing notice never reshapes the dialog.
+    const toolbar_height: u16 = @min(size.height, 2);
     const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
-    self.drawn.actions = if (self.requests.detail != null or self.requests.connection_edit)
-        &.{}
+    self.drawn.actions = &.{ .add, .edit, .remove };
+    const idle: u8 = if (self.requests.detail != null or self.requests.connection_edit)
+        0b111
     else if (self.shown.pickedEntry() < list.len and list[self.shown.pickedEntry()].saved != null and list[self.shown.pickedEntry()].saved.?.credential != .sign_in)
-        &.{ .add, .edit, .remove }
+        0
     else
-        &.{.add};
+        0b110;
     const actions = try ctx.arena.alloc([]const u8, self.drawn.actions.len);
     for (self.drawn.actions, actions) |action, *label| label.* = action.label();
     self.connection_toolbar.present(.{
         .title = notice orelse "",
-        .show_title = notice != null,
         .top_rule = false,
         .actions = actions,
+        .idle_actions = idle,
         .on_activate = clickEditorAction,
         .userdata = self,
         .style = keys.style,

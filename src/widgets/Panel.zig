@@ -19,7 +19,17 @@ pub fn valueWidth(width: u16) u16 {
     return valueEnd(width) -| value_column;
 }
 
-pub const Field = struct { label: []const u8, value: []const u8, tail: ?[]const u8 = null, right: ?[]const u8 = null, selectable: bool = true, visible: bool = true };
+pub const Field = struct {
+    label: []const u8,
+    value: []const u8,
+    tail: ?[]const u8 = null,
+    right: ?[]const u8 = null,
+    selectable: bool = true,
+    visible: bool = true,
+    /// Value columns the panel keeps for this row however short its value is, so a field that is typed into is as wide
+    /// from its first frame as it will ever be.
+    reserve: u16 = 0,
+};
 /// Which rows hold the value in force: one value for a single-choice picker (null when none does), or a flag per row for
 /// a checklist, where several rows can be on.
 pub const Current = union(enum) {
@@ -76,6 +86,9 @@ pub const Props = struct {
     unicode: bool = true,
     action_gap: u16 = 0,
     stacked_actions: bool = false,
+    /// Actions that show, dimmed, but do nothing now: one bit per action. A page shows every action it can ever offer,
+    /// so its width and its actions' places never change with what is selected.
+    idle_actions: u8 = 0,
     fields: []const Field = &.{},
     actions: []const []const u8 = &.{},
     custom_choice: ?CustomChoice = null,
@@ -159,7 +172,13 @@ pub fn closeChoice(self: *Self) void {
 }
 
 fn selectable(self: *const Self, at: usize) bool {
-    return at < self.props.fields.len + self.props.actions.len and (at >= self.props.fields.len or (self.props.fields[at].selectable and self.props.fields[at].visible));
+    if (at >= self.props.fields.len + self.props.actions.len) return false;
+    if (at >= self.props.fields.len) return !self.actionIdle(at - self.props.fields.len);
+    return self.props.fields[at].selectable and self.props.fields[at].visible;
+}
+
+fn actionIdle(self: *const Self, at: usize) bool {
+    return at < 8 and self.props.idle_actions & (@as(u8, 1) << @intCast(at)) != 0;
 }
 
 /// The panel's rows as the cursor core reads them.
@@ -386,10 +405,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const start = col;
             const selected = self.cursor.choice == null and self.props.custom_choice == null and self.cursor.selected == self.props.fields.len + at;
             const displayed = try displayText(ctx.arena, action, self.props.unicode);
-            const end = paint(ctx, surface, displayed, col, row, self.props.style.ground);
-            const rect: Hover.Rect = .{ .row = row, .col = start, .width = end - start };
-            col = paint(ctx, surface, displayed, start, row, if (self.props.custom_choice == null) self.controlLook(selected, rect) else self.props.style.ground);
-            if (col > start) try targets.append(.{ .row = row, .start = start, .end = col, .index = self.props.fields.len + at });
+            if (self.actionIdle(at)) {
+                col = paint(ctx, surface, displayed, col, row, quietOn(self.props.style.quiet, self.props.style.ground));
+            } else {
+                const end = paint(ctx, surface, displayed, col, row, self.props.style.ground);
+                const rect: Hover.Rect = .{ .row = row, .col = start, .width = end - start };
+                col = paint(ctx, surface, displayed, start, row, if (self.props.custom_choice == null) self.controlLook(selected, rect) else self.props.style.ground);
+                if (col > start) try targets.append(.{ .row = row, .start = start, .end = col, .index = self.props.fields.len + at });
+            }
             col = @intCast(@min(@as(u32, col) + 5, size.width));
         }
     }
@@ -413,7 +436,7 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     if (self.props.subtitle) |subtitle| widest = @max(widest, 4 + try text(ctx, subtitle, unicode));
     for (self.props.fields) |field| {
         if (!field.visible) continue;
-        const value = try text(ctx, field.value, unicode) + try text(ctx, field.tail orelse "", unicode);
+        const value = @max(field.reserve, try text(ctx, field.value, unicode) + try text(ctx, field.tail orelse "", unicode));
         // One cell past the value stays in the row, so a caret after an edited value sits inside it.
         widest = @max(widest, if (value == 0) 3 + try text(ctx, field.label, unicode) + RowInset.right else value_column + value + 1 + RowInset.right);
     }
