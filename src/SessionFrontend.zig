@@ -210,7 +210,7 @@ test "a read freezes its viewport width method for live and historical answers" 
     }
 }
 
-test "an opened chat of any tool profile in ask mode starts no Configure while its settings land and frames tick" {
+test "an opened chat of any tool profile, active or archived, in ask mode starts no Configure and sends no Message while its settings land and frames tick" {
     const Configure = struct {
         var calls: usize = 0;
         fn run(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, _: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
@@ -224,7 +224,7 @@ test "an opened chat of any tool profile in ask mode starts no Configure while i
         .{ .allowed = &.{ "bash", "web_search" }, .loaded = &.{ "bash", "web_search" } },
         .{ .allowed = &.{ "bash", "find_tools" }, .loaded = &.{"find_tools"} },
     };
-    for (profiles) |profile| {
+    for (profiles) |profile| for ([_]@import("session_archive.zig").State{ .active, .archived }) |archive_state| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
@@ -233,6 +233,7 @@ test "an opened chat of any tool profile in ask mode starts no Configure while i
         const session = self.panel.status.taking().page;
         status_page.sample(session);
         session.permission = .ask;
+        session.archive_state = archive_state;
         session.tools = try @import("command_input.zig").ToolsField.of(profile.allowed);
         session.loaded_tools = try @import("command_input.zig").ToolsField.of(profile.loaded);
         self.job.env.status_taken = session;
@@ -243,7 +244,9 @@ test "an opened chat of any tool profile in ask mode starts no Configure while i
         try std.testing.expectEqual(.idle, self.panel.saveEffect());
         try std.testing.expect(self.pending.edit() == null);
         try std.testing.expect(!self.inspection.running());
-    }
+        try std.testing.expectEqual(@as(u64, 0), self.asks.sent);
+        try std.testing.expect(self.submission.facts().view == null);
+    };
 }
 
 fn freeze(self: *Self, phase: ReadPhase) *Job {
@@ -279,6 +282,20 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
+}
+
+test "Ctrl-O on a Session link in view follows it on the next tick, as a click does" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.self.app_hooks.on_open = HeldFrontend.recordPeerOpen;
+    try seedFeed(held.screen, "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\n");
+    _ = try held.draw();
+    try held.keys("\x0f");
+    try std.testing.expectEqual(@as(usize, 0), held.peer_opened);
+    try held.settle();
+    try std.testing.expectEqual(@as(usize, 1), held.peer_opened);
+    try std.testing.expectEqualStrings("m3n4p5", &held.peer_id);
+    try std.testing.expectEqual(Outcome.returned, held.left.?);
 }
 
 test "reader freezes borrowed HOME independently of process initialization" {
@@ -3698,15 +3715,23 @@ fn toggleGroup(self: *Self, key: feed_window.Key) void {
 }
 
 fn toggleTool(self: *Self, key: feed_window.Key) void {
+    self.toggleRow(key, "Opening tool output…");
+}
+
+/// Opens or closes one feed row in place: a tool's output, or a sent message's whole text.
+fn toggleRow(self: *Self, key: feed_window.Key, opening: []const u8) void {
     const open = self.screen.feed.toolToggle(key) catch {
-        self.notice.update(.{ .post = Say.attention("64 tool rows are open; close one to open another.") });
+        self.notice.update(.{ .post = Say.attention("64 rows are open; close one to open another.") });
         return;
     };
     _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
-    if (open) self.notice.update(.{ .post = Say.quiet("Opening tool output…") });
+    if (open) self.notice.update(.{ .post = Say.quiet(opening) });
 }
 
+/// A collapsed sent message opens and closes in place, the way a tool row does; an answer cut at the
+/// feed's row limit still opens whole on its own page.
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
+    if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, "Opening message…");
     _ = self.asks.update(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice.update(.{ .post = Say.quiet("Opening message…") });
 }
@@ -4159,7 +4184,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
         } else |_| {}
         const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (trim.drop_front == 0 and trim.drop_back == 0) {
-            self.notice.update(.{ .show = .{ .say = Say.attention("Tool output does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
+            self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
             break;
         }
         window.trim(trim.drop_front, trim.drop_back);
@@ -10538,16 +10563,21 @@ test "SessionFrontend summary targets keep Ctrl-O and clicks exact on landed pag
             }.complete);
             try frontend.settleReader();
         }
+        /// A sent message's summary opens its row in place; an answer's opens the message page.
+        fn expectAsked(held: *HeldFrontend, value: View.Collapsed) !void {
+            try std.testing.expect(held.self.asks.queued == .ready);
+            const asked = held.self.asks.queued.ready.target;
+            if (value.row) {
+                try std.testing.expectEqualDeep(feed_window.Key{ .position = value.position, .ordinal = value.ordinal }, asked.tool.key);
+            } else try std.testing.expectEqualDeep(value, asked.message);
+        }
         fn ctrlO(held: *HeldFrontend, expected: ?View.Collapsed) !void {
             held.self.dropMessageRequest();
             _ = try held.draw();
             try held.keys("\x0f");
             try held.settle();
             errdefer std.debug.print("boundary Ctrl-O expected {any}, got {s}\n{s}\n", .{ expected, @tagName(held.self.asks.queued), held.shown() catch "frame unavailable" });
-            if (expected) |value| {
-                try std.testing.expect(held.self.asks.queued == .ready);
-                try std.testing.expectEqualDeep(value, held.self.asks.queued.ready.target.message);
-            } else try std.testing.expect(held.self.asks.queued == .none);
+            if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropMessageRequest();
         }
         fn click(held: *HeldFrontend, key: u64, index: usize, expected: ?View.Collapsed) !void {
@@ -10555,10 +10585,7 @@ test "SessionFrontend summary targets keep Ctrl-O and clicks exact on landed pag
             var ctx = held.context();
             try appClick(&held.self, &ctx, .{ .key = .{ .position = key }, .offset = index * line_length });
             errdefer std.debug.print("boundary click key {d} summary {d}, expected {any}, got {s}\n", .{ key, index, expected, @tagName(held.self.asks.queued) });
-            if (expected) |value| {
-                try std.testing.expect(held.self.asks.queued == .ready);
-                try std.testing.expectEqualDeep(value, held.self.asks.queued.ready.target.message);
-            } else try std.testing.expect(held.self.asks.queued == .none);
+            if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropMessageRequest();
         }
     };

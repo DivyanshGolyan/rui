@@ -512,13 +512,25 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         };
         if (toggled != null and toggled.?.key.order(key) != .eq) continue;
         const open = if (toggled) |one| one.open else job.request.opened.has(key);
-        var capture: RowCapture = .{ .task = task, .file = job.env.files.inspection, .start = offset, .row = &row, .watch_key = job.request.local_message_key, .cap_target = switch (item.value) {
-            .assistant => |answer| switch (answer.content) {
-                .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
-                .unavailable => null,
+        var capture: RowCapture = .{
+            .task = task,
+            .file = job.env.files.inspection,
+            .start = offset,
+            .row = &row,
+            .watch_key = job.request.local_message_key,
+            .cap_target = switch (item.value) {
+                // An answer, or a sent message opened in place, cut at the row limit ends in the mark that opens it whole.
+                .assistant => |answer| switch (answer.content) {
+                    .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
+                    .unavailable => null,
+                },
+                .user, .received => |message| if (!open) null else switch (message.content) {
+                    .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
+                    .unavailable => null,
+                },
+                else => null,
             },
-            else => null,
-        } };
+        };
         const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item, page.facts.work.work.state.holdsQueue(), &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = output.? } else .closed, job.request.tiles);
         row.provisional = pending;
         row.tight = rendered.tight;
@@ -2811,17 +2823,19 @@ test "session_reads stopped collapsed Messages retain their exact ordered identi
     }
 }
 
-test "session_reads capped answer target opens the whole authenticated answer" {
+test "session_reads a row cut at the limit (an answer, or a sent message opened in place) ends in the mark that opens it whole" {
     const Domain = struct {
         text: []const u8,
         reference: content_value.Reference,
+        opened: bool,
         pub fn run(self: *@This(), host: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
             const io = std.testing.io;
             const inspection = try dir.createFile(io, "inspection", .{ .read = true });
             defer inspection.close(io);
             const scratch = try dir.createFile(io, "message-stage", .{ .read = true });
             defer scratch.close(io);
-            var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .files = .{ .scratch = scratch, .inspection = inspection, .action = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection } }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+            var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .init = imageInit(io), .files = .{ .scratch = scratch, .inspection = inspection, .action = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection } }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+            if (self.opened) job.request.target = .{ .tool = .{ .key = .{ .position = 1 }, .open = true } };
             var task: Task = .{ .io = io };
             try scan(&job, &task);
             const row = job.result.rows[0];
@@ -2853,10 +2867,14 @@ test "session_reads capped answer target opens the whole authenticated answer" {
     var hash = protocol.contentHasher();
     hash.update(text);
     const reference: content_value.Reference = .{ .length = text.len, .digest = hash.finalResult() };
-    const tail = [_]FakeHost.Tail{.{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = reference } }, .final = true } } }};
-    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .content_texts = &.{text} };
-    var domain: Domain = .{ .text = text, .reference = reference };
-    try host.withHost(&domain);
+    const content: content_value.Available = .{ .value = .{ .text = reference } };
+    const answer = [_]FakeHost.Tail{.{ .value = .{ .assistant = .{ .content = content, .final = true } } }};
+    const sent = [_]FakeHost.Tail{.{ .value = .{ .user = .{ .admission = 1, .key = .{}, .turn = 1, .state = .applied, .content = content, .admitted_at = 1 } } }};
+    for ([_]struct { tail: []const FakeHost.Tail, opened: bool }{ .{ .tail = &answer, .opened = false }, .{ .tail = &sent, .opened = true } }) |case| {
+        var host: FakeHost = .{ .history = 0, .tail = case.tail, .end = 1, .content_texts = &.{text} };
+        var domain: Domain = .{ .text = text, .reference = reference, .opened = case.opened };
+        try host.withHost(&domain);
+    }
 }
 
 test "session_reads cap target follows prior collapsed markers without mispairing" {

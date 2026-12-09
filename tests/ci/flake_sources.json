@@ -270,7 +270,7 @@
     "test_double": 1
   },
   "tests/integration/human_cli_fixture.py": {
-    "screen_wait": 15,
+    "screen_wait": 13,
     "unfenced_keys": 5
   },
   "tests/integration/human_cli_integration.py": {
@@ -295,26 +295,8 @@
       ]
     }
   },
-  "tests/integration/model_picker_failure_integration.py": {
-    "screen_wait": 9,
-    "unfenced_keys": 3
-  },
-  "tests/integration/model_picker_integration.py": {
-    "screen_wait": 12,
-    "unfenced_keys": 3
-  },
-  "tests/integration/model_picker_signin_integration.py": {
-    "screen_wait": 2,
-    "unfenced_keys": 1
-  },
   "tests/integration/os_semantics.py": {
     "test_double": 1
-  },
-  "tests/integration/overview_fixture.py": {
-    "unfenced_keys": 1
-  },
-  "tests/integration/peer_integration.py": {
-    "screen_wait": 22
   },
   "tests/integration/preferences_bridge_cases.py": {
     "screen_wait": 1,

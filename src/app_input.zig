@@ -1157,3 +1157,21 @@ test "app_input keys go to the chat side from its input or buttons, and the list
     try std.testing.expectEqual(@as(usize, 1), frame.count());
     try std.testing.expect(frame.isModal());
 }
+
+test "Escape in Settings closes the Keys page, then a choice, then goes to a cancellable Upgrade, and only then closes Settings" {
+    const Open = struct { reference: bool, choice: bool, upgrade: bool, page: Effects.Page, route: Effects.Route, stays: bool };
+    const app = Effects.Route{ .overview = .{ .under = .settings, .pasted = false } };
+    for ([_]Open{
+        .{ .reference = true, .choice = true, .upgrade = true, .page = .close_reference, .route = .swallow, .stays = true },
+        .{ .reference = false, .choice = true, .upgrade = true, .page = .cancel_choice, .route = .swallow, .stays = true },
+        .{ .reference = false, .choice = false, .upgrade = true, .page = .keep, .route = app, .stays = true },
+        .{ .reference = false, .choice = false, .upgrade = false, .page = .reset, .route = .swallow, .stays = false },
+    }) |open| {
+        var state: State = .{ .layer = .settings };
+        const facts: Facts = .{ .settings = .{ .reference_open = open.reference, .choice_open = open.choice, .upgrade_takes_escape = open.upgrade } };
+        const effects = step(&state, facts, .{ .key = .{ .intent = .escape } });
+        try std.testing.expectEqual(open.page, effects.page);
+        try std.testing.expectEqualDeep(open.route, effects.route);
+        try std.testing.expectEqual(open.stays, state.layer.settingsOpen());
+    }
+}
