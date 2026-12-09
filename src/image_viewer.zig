@@ -52,6 +52,19 @@ pub const Viewer = struct {
     }
 };
 
+/// Which image the viewer shows over the screen: one the draft holds, or one a sent message carries.
+pub const Shown = enum { draft, history };
+
+/// The key a shown image takes: a draft image all four, a sent message's image only close; null leaves the key unused
+/// and the viewer as it is.
+pub fn takes(shown: Shown, key: ?Key) ?Key {
+    const taken = key orelse return null;
+    return switch (shown) {
+        .draft => taken,
+        .history => if (taken == .close) .close else null,
+    };
+}
+
 /// The place the viewer shows while the draft holds `count` images: none once its place is gone.
 fn shownOf(viewing: ?usize, count: usize) ?usize {
     const at = viewing orelse return null;
@@ -90,4 +103,16 @@ test "the viewer opens on a click, steps on keys only while shown, and closes fo
     _ = viewer.update(3, .{ .open = 0 });
     _ = viewer.update(3, .close);
     try std.testing.expectEqual(@as(?usize, null), viewer.shown(3));
+}
+
+test "a draft image takes every viewer key and a sent message's image only close" {
+    const keys = [_]?Key{ null, .previous, .next, .remove, .close };
+    for (std.enums.values(Shown)) |shown| for (keys) |key| {
+        errdefer std.debug.print("shown={s} key={?}\n", .{ @tagName(shown), key });
+        const want: ?Key = switch (shown) {
+            .draft => key,
+            .history => if (key == .close) .close else null,
+        };
+        try std.testing.expectEqual(want, takes(shown, key));
+    };
 }

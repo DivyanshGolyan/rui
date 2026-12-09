@@ -3417,111 +3417,151 @@ fn completeTransfer(
 ) void {
     const active = &slot.provider;
     const owner = active.owner;
-    if (active.transfer.allowance) |observation| {
-        run.shared.usage.record(observation);
-        if (run.shared.probes.hooks.observe_allowance) server_host.writeAllowance(run.shared.allowance_diagnostic, observation);
-    }
-    run.shared.probes.traceCompletionQueue(completion.queued_after, owner.binding);
+    observeCompletion(run, active, completion);
     defer run.shared.probes.traceOperation("provider_completion_serviced", owner.binding);
-    if (run.settings.providers.anySignIn()) run.shared.probes.traceTransfer(&active.transfer, owner.binding);
-    var error_response: execution.ErrorResponse = .ordinary;
     var answered_response: ?provider.SealedResponse = null;
     defer retireAnsweredResponse(&answered_response);
-    var http_status: ?u16 = null;
-    switch (completion.outcome) {
-        .transport_finished => |evidence| {
-            http_status = evidence.http_status;
-            if (evidence.disposition.answered()) {
-                answered_response = active.transfer.takeResponse();
-                const response = &answered_response.?;
-                error_response = model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
-                if (error_response == .unreadable) stderr.print("rui: provider error capture unreadable for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(error_response.unreadable) });
-            }
-        },
-        else => {},
-    }
-    const decision = execution.transferDecision(completion.outcome, error_response);
+    const read = readErrorResponse(run, workspace, active, completion.outcome, &answered_response);
+    const decision = execution.transferDecision(completion.outcome, read.error_response);
     var code_buffer: [96]u8 = undefined;
     var diagnostic_buffer: [512]u8 = undefined;
-    const diagnostic = if (decision == .fail and decision.fail.quota != null)
-        decision.fail.quota.?.format(&diagnostic_buffer)
-    else
-        null;
+    const diagnostic = execution.quotaDetail(decision, &diagnostic_buffer);
     if (answered_response) |*response| {
         retainFailedResponse(run, .{ .file = response.file, .length = response.length, .transfer = .complete }, .{
             .binding = owner.binding,
             .code = transferFailureCode(active.rejection, decision.fail, &code_buffer),
             .diagnostic = diagnostic,
-            .http_status = http_status,
+            .http_status = read.http_status,
             .request_id = active.transfer.requestId(),
         });
     }
     // Capture the routed turn while the transfer is live: completeSuccessfulTransfer retires it.
     const routed = active.transfer.routedTurn();
     switch (decision) {
-        .interpret_output => {
-            var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
-            noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
-            if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
-            switch (completed.next) {
-                .cleanup => finishCustodyNow(run, slot),
-                .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
-                .named_scratch => |scratch| {
-                    moveSlot(run, slot, .named_scratch, .{
-                        .token = owner.token,
-                        .owner = scratch,
-                    });
-                },
-            }
-            return;
-        },
+        .interpret_output => return interpretTransfer(run, workspace, slot, routed, read.http_status.?),
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
-        .fail => |failure| {
-            const code = transferFailureCode(active.rejection, failure, &code_buffer);
-            noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
-            if (routed) |key| pauseRateLimited(run, key, failure);
-            const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
-            if (failure.answered) {
-                const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
-                if (execution.rejectsCredential(failure)) switch (active.rejection) {
-                    .refresh_once => |refresh| if (beginForcedRefresh(run, slot, &answered, refresh, &answered_response)) return,
-                    .settle, .key_rejected => {},
-                };
-                const failure_record: store_module.ModelFailure = if (diagnostic) |detail|
-                    answered.rejection(code, detail, workspace.provider_failure.report)
-                else
-                    .{ .correlated = .{ .code = code, .request_id = answered.request_id, .report = workspace.provider_failure.report } };
-                if (beginOverflowFailure(run, owner, failure_record, disposition, &answered_response.?)) |pending| {
-                    if (pending) {
-                        const response = answered_response.?;
-                        answered_response = null;
-                        active.transfer.deinit();
-                        moveSlot(run, slot, .model_failure_preparing, .{ .owner = owner, .response = response });
-                        return;
-                    }
-                } else if (diagnostic) |detail| {
-                    answered.reject(code, detail, workspace.provider_failure.report, disposition);
-                } else {
-                    answered.fail(code, workspace.provider_failure.report, disposition);
-                }
-            } else {
-                const response = active.transfer.partialResponse();
-                if (response.length != 0) retainFailedResponse(run, .{
-                    .file = response.file,
-                    .length = response.length,
-                    .transfer = if (completion.outcome == .response_capture_failed) .capture_failed else .interrupted,
-                }, .{ .binding = owner.binding, .code = code, .request_id = active.transfer.requestId() });
-                const unanswered: store_module.ModelFailure = if (transport_policy.unansweredWords(completion.outcome)) |words|
-                    .{ .unanswered = .{ .code = code, .report = unansweredReport(if (routed) |key| key.provider.slice() else null, words) } }
-                else
-                    .{ .uncorrelated = code };
-                settleFailure(run, owner.token, owner.binding, unanswered, disposition);
-            }
-        },
+        .fail => |failure| if (failTransfer(run, workspace, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer)) return,
     }
     active.transfer.deinit();
     retireAnsweredResponse(&answered_response);
     finishCustodyNow(run, slot);
+}
+
+/// Records what the transfer observed about the connection's allowance and traces the completion.
+fn observeCompletion(run: *Run, active: *ProviderSlot, completion: provider.Completion) void {
+    if (active.transfer.allowance) |observation| {
+        run.shared.usage.record(observation);
+        if (run.shared.probes.hooks.observe_allowance) server_host.writeAllowance(run.shared.allowance_diagnostic, observation);
+    }
+    run.shared.probes.traceCompletionQueue(completion.queued_after, active.owner.binding);
+    if (run.settings.providers.anySignIn()) run.shared.probes.traceTransfer(&active.transfer, active.owner.binding);
+}
+
+const ErrorRead = struct { error_response: execution.ErrorResponse = .ordinary, http_status: ?u16 = null };
+
+/// Reads what an answered error response says, taking the response into `answered_response`.
+fn readErrorResponse(run: *Run, workspace: *Workspace, active: *ProviderSlot, outcome: transport_policy.TransferOutcome, answered_response: *?provider.SealedResponse) ErrorRead {
+    const evidence = switch (outcome) {
+        .transport_finished => |evidence| evidence,
+        else => return .{},
+    };
+    if (!evidence.disposition.answered()) return .{ .http_status = evidence.http_status };
+    answered_response.* = active.transfer.takeResponse();
+    const response = &answered_response.*.?;
+    const error_response = model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
+    if (error_response == .unreadable) stderr.print("rui: provider error capture unreadable for operation {d}: {s}\n", .{ active.owner.binding.operation_id, @errorName(error_response.unreadable) });
+    return .{ .error_response = error_response, .http_status = evidence.http_status };
+}
+
+fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, http_status: u16) void {
+    const active = &slot.provider;
+    const owner = active.owner;
+    var completed = completeSuccessfulTransfer(run, workspace, active, http_status);
+    noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
+    if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
+    switch (completed.next) {
+        .cleanup => finishCustodyNow(run, slot),
+        .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status),
+        .named_scratch => |scratch| moveSlot(run, slot, .named_scratch, .{ .token = owner.token, .owner = scratch }),
+    }
+}
+
+/// Carries out execution.failurePlan for a failed transfer. True when the slot has moved on, so the
+/// caller must not retire it.
+fn failTransfer(
+    run: *Run,
+    workspace: *Workspace,
+    slot: *ExecutionSlot,
+    outcome: transport_policy.TransferOutcome,
+    failure: execution.TransferFailure,
+    routed: ?provider.TurnStateKey,
+    diagnostic: ?[]const u8,
+    answered_response: *?provider.SealedResponse,
+    code_buffer: *[96]u8,
+) bool {
+    const active = &slot.provider;
+    const owner = active.owner;
+    const code = transferFailureCode(active.rejection, failure, code_buffer);
+    noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
+    const plan = execution.failurePlan(failure, .{
+        .routed = routed != null,
+        .may_refresh = active.rejection == .refresh_once,
+        .words = transport_policy.unansweredWords(outcome),
+    });
+    if (plan.pause_connection) pauseRateLimited(run, routed.?, failure);
+    const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
+    const unanswered = switch (plan.settle) {
+        .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response),
+        .unanswered => |unanswered| unanswered,
+    };
+    const partial = active.transfer.partialResponse();
+    if (execution.partialEnding(partial.length, outcome == .response_capture_failed)) |ending| retainFailedResponse(run, .{
+        .file = partial.file,
+        .length = partial.length,
+        .transfer = switch (ending) {
+            .capture_failed => .capture_failed,
+            .interrupted => .interrupted,
+        },
+    }, .{ .binding = owner.binding, .code = code, .request_id = active.transfer.requestId() });
+    const record: store_module.ModelFailure = if (unanswered.words) |words|
+        .{ .unanswered = .{ .code = code, .report = unansweredReport(if (routed) |key| key.provider.slice() else null, words) } }
+    else
+        .{ .uncorrelated = code };
+    settleFailure(run, owner.token, owner.binding, record, disposition);
+    return false;
+}
+
+/// Settles an answered failure, after a forced credential refresh when the plan asks for one and
+/// the refresh can start, or by preparing the history floor when a compaction overflowed.
+fn settleAnswered(
+    run: *Run,
+    workspace: *Workspace,
+    slot: *ExecutionSlot,
+    plan: execution.FailurePlan.Answered,
+    code: []const u8,
+    diagnostic: ?[]const u8,
+    disposition: store_module.ModelFailureClass,
+    answered_response: *?provider.SealedResponse,
+) bool {
+    const active = &slot.provider;
+    const owner = active.owner;
+    const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
+    if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, active.rejection.refresh_once, answered_response)) return true;
+    const report = workspace.provider_failure.report;
+    const record: store_module.ModelFailure = if (plan.rejected)
+        answered.rejection(code, diagnostic.?, report)
+    else
+        .{ .correlated = .{ .code = code, .request_id = answered.request_id, .report = report } };
+    if (beginOverflowFailure(run, owner, record, disposition, &answered_response.*.?)) |pending| {
+        if (!pending) return false;
+        const response = answered_response.*.?;
+        answered_response.* = null;
+        active.transfer.deinit();
+        moveSlot(run, slot, .model_failure_preparing, .{ .owner = owner, .response = response });
+        return true;
+    }
+    settleFailure(run, owner.token, owner.binding, record, disposition);
+    return false;
 }
 
 /// The turn's report names the connection that failed, so a later change of the chat's connection cannot rename it.
@@ -3536,13 +3576,9 @@ test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
-/// A 429 pauses its connection for every Session on it until the provider's Retry-After, or the
+/// Pauses a 429's connection for every Session on it until the provider's Retry-After, or the
 /// first configured wait when it names none; the connection's next answered success lifts it.
 fn pauseRateLimited(run: *Run, key: provider.TurnStateKey, failure: execution.TransferFailure) void {
-    switch (failure.code) {
-        .temporary_http => |status| if (status != 429) return,
-        else => return,
-    }
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
     const wait_ms = @max(failure.retry_after_ms orelse 0, run.settings.limits.retry_waits_ms[0]);
     const until_ms = @max(now_ms +| @as(i64, @intCast(@min(wait_ms, std.math.maxInt(i64)))), failure.retry_after_deadline_ms orelse 0);
@@ -3652,31 +3688,14 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
             .writes = run.shared.probes.fails(.response_metadata),
         },
         &retained_metadata,
-    ) catch |err| {
-        if (retained_metadata) |retained| {
-            run.shared.lifecycle.retainDispatchFence("response metadata unlink", err);
-            return .{ .model = .none, .next = retainedScratchNext(retained) };
-        }
-        stderr.print("rui: response metadata acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
-        retainFailedResponse(run, rejected, answered.retention("response_metadata_exhausted", null, http_status));
-        answered.fail("response_metadata_exhausted", .empty, .ordinary);
-        return .{ .model = .none, .next = .cleanup };
-    };
+    ) catch |err| return scratchUnavailable(run, &answered, rejected, http_status, retained_metadata, err, .metadata);
     defer metadata.deinit();
     var data_name_buffer: [96]u8 = undefined;
     const data_name = named_scratch.NumericName.response.format(&data_name_buffer, owner.binding.operation_id, owner.binding.attempt_ordinal) catch unreachable;
     var retained_data: ?named_scratch.Owner = null;
     const event_data = &workspace.event_data;
-    event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err| {
-        if (retained_data) |retained| {
-            run.shared.lifecycle.retainDispatchFence("response data unlink", err);
-            return .{ .model = .none, .next = retainedScratchNext(retained) };
-        }
-        stderr.print("rui: response data acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
-        retainFailedResponse(run, rejected, answered.retention("response_data_exhausted", null, http_status));
-        answered.fail("response_data_exhausted", .empty, .ordinary);
-        return .{ .model = .none, .next = .cleanup };
-    };
+    event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err|
+        return scratchUnavailable(run, &answered, rejected, http_status, retained_data, err, .data);
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
     const operation = owner.decoded;
@@ -3714,18 +3733,56 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .request_id = answered.request_id,
     };
     run.shared.store.settleModelSuccess(owner.binding, &workspace.settlement, run.shared.probes.storeFaults(.{ .model_output = settlement_trace.storeTrace() })) catch |err| {
-        if (err == error.SupersededByControl) {
-            run.shared.probes.traceOperation("model_settlement_superseded", owner.binding);
-        } else if (err == error.InvalidProviderEnvelope) {
-            rejectContradictoryOutput(run, rejected, &answered, err, http_status);
-        } else {
-            run.shared.lifecycle.fenceDispatch("model output import", err);
+        const failure = execution.SettlementFailure.of(err);
+        switch (failure) {
+            .superseded => run.shared.probes.traceOperation("model_settlement_superseded", owner.binding),
+            .contradictory => rejectContradictoryOutput(run, rejected, &answered, err, http_status),
+            .fence => run.shared.lifecycle.fenceDispatch("model output import", err),
         }
-        // A contradictory envelope was decoded but never accepted for settlement, so it proves nothing about the model.
-        return .{ .model = if (err == error.InvalidProviderEnvelope) .none else .served, .next = .cleanup };
+        return .{ .model = if (failure.provesModel()) .served else .none, .next = .cleanup };
     };
     run.shared.probes.traceOperation("model_settlement_committed", owner.binding);
     return .{ .model = .served, .next = .cleanup };
+}
+
+const ResponseScratch = enum {
+    metadata,
+    data,
+
+    fn unlinkFence(self: ResponseScratch) []const u8 {
+        return switch (self) {
+            .metadata => "response metadata unlink",
+            .data => "response data unlink",
+        };
+    }
+
+    fn exhausted(self: ResponseScratch) []const u8 {
+        return switch (self) {
+            .metadata => "response_metadata_exhausted",
+            .data => "response_data_exhausted",
+        };
+    }
+};
+
+/// A successful response whose decode scratch could not be acquired: a file left behind fences
+/// dispatch and keeps its owner; otherwise the attempt fails and keeps the response for inspection.
+fn scratchUnavailable(
+    run: *Run,
+    answered: *const AnsweredAttempt,
+    rejected: failed_responses.Source,
+    http_status: u16,
+    retained: ?named_scratch.Owner,
+    err: anyerror,
+    scratch: ResponseScratch,
+) SuccessfulCompletion {
+    if (retained) |owner| {
+        run.shared.lifecycle.retainDispatchFence(scratch.unlinkFence(), err);
+        return .{ .model = .none, .next = retainedScratchNext(owner) };
+    }
+    stderr.print("rui: response {t} acquisition failed for operation {d}: {s}\n", .{ scratch, answered.owner.binding.operation_id, @errorName(err) });
+    retainFailedResponse(run, rejected, answered.retention(scratch.exhausted(), null, http_status));
+    answered.fail(scratch.exhausted(), .empty, .ordinary);
+    return .{ .model = .none, .next = .cleanup };
 }
 
 noinline fn rejectOutputSchema(

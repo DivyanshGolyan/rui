@@ -107,7 +107,7 @@ fn focus(root: *Root, ctx: *vxfw.EventContext, target: app_input.Target) !void {
 
 fn activates(target: app_input.Target) bool {
     return switch (target) {
-        .list, .input, .model, .effort => false,
+        .list, .feed, .input, .model, .effort => false,
         else => true,
     };
 }
@@ -138,7 +138,7 @@ test "Root focus owner domain routes keys and retires callbacks across replaceme
                 try press(&root, &ctx, vaxis.Key.enter, false);
                 try std.testing.expectEqual(@as(usize, @intFromBool(activates(target))), old.controls[@backingInt(target)].activations);
                 try std.testing.expectEqual(@as(usize, @intFromBool(target == .list)), switcher.deliveries);
-                try std.testing.expectEqual(@as(usize, @intFromBool(target == .input or target == .model or target == .effort)), old.deliveries);
+                try std.testing.expectEqual(@as(usize, @intFromBool(target == .feed or target == .input or target == .model or target == .effort)), old.deliveries);
             },
             .alt_up, .alt_down => {
                 try press(&root, &ctx, if (action == .alt_up) vaxis.Key.up else vaxis.Key.down, true);

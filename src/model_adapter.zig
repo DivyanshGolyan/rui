@@ -725,7 +725,8 @@ pub const Preparation = struct {
         history_position: u64 = 0,
         replayed_images: u16 = 0,
         image_capability: model_catalog.ImageCapability = .unknown,
-        input_prefix: enum { none, sender, action_final, action_value } = .none,
+        /// The sender or source Action text owed before a replayed media message's parts.
+        input_prefix: ?Handle = null,
         input_kind: enum { message, tool_result } = .message,
         declaration: ?store.Declaration = null,
         declaration_open: bool = false,
@@ -784,6 +785,7 @@ pub const Preparation = struct {
         history_span,
         history,
         input_open,
+        input_prefix,
         input_parts,
         output_parts,
         tool_results,
@@ -943,22 +945,7 @@ pub const Preparation = struct {
 
     fn nextItem(self: *Preparation, bytes_left: *usize, items_left: *usize) !Next {
         switch (self.state.stage) {
-            .settings => {
-                try self.page.settings(&self.settings);
-                self.state.image_capability = model_catalog.imageCapability(self.settings.model.slice());
-                if (self.page.compound_inputs) {
-                    self.state.memos = null;
-                    self.writer.encoded_limit = max_ordered_request_bytes;
-                }
-                if (self.settings.output_schema != null and !providers.acceptsOutputSchema(self.state.routes.route(self.settings.provider.slice())))
-                    return error.UnsupportedOutputSchemaRoute;
-                const codec = self.settings.codec;
-                self.page.expectTools(if (codecs.declaresTools(codec)) .declared else .all);
-                self.carry = codecs.initialCarry(codec, effortOf(self.settings.starting_effort));
-                self.encoder = codecs.resumeFrom(self.carry);
-                codecs.requestHeaders(codec, self.loadSettingsItem(), &self.request.headers);
-                self.state.stage = .history_validation;
-            },
+            .settings => try self.loadSettings(),
             .history_validation => {
                 if (!try self.page.validateOutputsStep()) return .pending;
                 _ = try self.page.coverage();
@@ -979,224 +966,34 @@ pub const Preparation = struct {
                 self.state.stage = .history;
                 return next;
             },
-            .history => {
-                items_left.* += 1;
-                const entry = switch (try self.page.nextEntryStep(self.state.history_position, bytes_left, items_left)) {
-                    .pending => return .pending,
-                    .ready => |entry| entry orelse {
-                        try self.endSpan();
-                        self.state.stage = .current_operation;
-                        return self.loadItemHeader(.history_end, 0);
-                    },
-                };
-                self.state.history_position = entry.position;
-                const anchor = (try self.page.coverage()).anchor;
-                const covered = if (anchor) |position| entry.position < position else false;
-                switch (entry.kind) {
-                    .user, .instruction, .skill, .agents_md => {
-                        if (entry.input) |input| {
-                            try self.page.openMessage(input);
-                            self.state.input_kind = .message;
-                            self.state.input_prefix = .none;
-                            if (entry.sender) |sender| {
-                                self.sender = sender;
-                                self.state.input_prefix = .sender;
-                            }
-                            if (entry.source_action) |action| {
-                                const text = std.fmt.bufPrint(&self.source_action, "{d}", .{action.id}) catch unreachable;
-                                self.source_action_len = text.len;
-                                self.state.input_prefix = if (action.ordinal()) |ordinal| blk: {
-                                    const value = std.fmt.bufPrint(&self.source_ordinal, "{d}", .{ordinal}) catch unreachable;
-                                    self.source_ordinal_len = value.len;
-                                    break :blk .action_value;
-                                } else .action_final;
-                            }
-                            self.state.stage = .input_open;
-                            return .pending;
-                        }
-                        if (entry.kind == .user and entry.content == null) return error.SessionDamaged;
-                        var handles: u8 = 0;
-                        if (entry.content) |content| {
-                            self.handles[0] = .{ .content = content };
-                            handles |= 0b01;
-                        }
-                        if (entry.sender) |sender| {
-                            self.sender = sender;
-                            self.handles[1] = .sender;
-                            handles |= 0b10;
-                        }
-                        if (entry.source_action) |action| {
-                            const text = std.fmt.bufPrint(&self.source_action, "{d}", .{action.id}) catch unreachable;
-                            self.source_action_len = text.len;
-                            self.handles[1] = if (action.ordinal()) |ordinal| blk: {
-                                const value = std.fmt.bufPrint(&self.source_ordinal, "{d}", .{ordinal}) catch unreachable;
-                                self.source_ordinal_len = value.len;
-                                break :blk .action_value;
-                            } else .action_final;
-                            handles |= 0b10;
-                        }
-                        return self.loadItemHeader(.{ .message = if (entry.kind == .instruction) .instruction else .user }, handles);
-                    },
-                    .tool_results => self.state.stage = if (covered) .covered_tool_results else .tool_results,
-                    .operation => if (!covered) {
-                        if (entry.declares and codecs.declaresTools(self.settings.codec)) self.declare(.{ .tool_set_id = entry.tool_set_id, .position = entry.position }, .history);
-                        const producer = entry.producerBinding() orelse return error.SessionDamaged;
-                        if (producer.eql(store.historicalRequestBinding(&self.settings)))
-                            return self.loadItemHeader(.{ .operation = effortOf(entry.effort) }, 0);
-                    },
-                    .provider_output => {
-                        if (covered) return .pending;
-                        const output = try self.page.replayOutput(entry, store.historicalRequestBinding(&self.settings)) orelse return .pending;
-                        self.output_bag = output.bag;
-                        var handles: u8 = 0;
-                        if (output.call) |call| {
-                            for (call, 0..) |content, index| self.handles[index] = .{ .content = content };
-                            handles = 0b111;
-                        }
-                        self.state.stage = .output_parts;
-                        return self.loadItemHeader(.{ .output_open = .{
-                            .kind = contractValue(codec_abi.OutputKind, output.kind),
-                            .phase = contractValue(codec_abi.Phase, output.phase),
-                            .omit_reasoning_text = output.omit_reasoning_text,
-                        } }, handles);
-                    },
-                }
-            },
-            .output_parts => {
-                if (try self.page.nextOutputPart()) |part| {
-                    var handles: u8 = 0;
-                    if (part.text) |text| {
-                        self.handles[0] = .{ .content = text };
-                        handles |= 0b01;
-                    }
-                    if (part.bag) |bag| {
-                        self.handles[1] = .{ .content = bag };
-                        handles |= 0b10;
-                    }
-                    return self.loadItemHeader(.{ .output_part = .{
-                        .array = contractValue(codec_abi.PartArray, part.array),
-                        .kind = contractValue(codec_abi.PartKind, part.kind),
-                    } }, handles);
-                }
-                self.state.stage = .history;
-                const bag = self.output_bag orelse return self.loadItemHeader(.output_close, 0);
-                self.handles[0] = .{ .content = bag };
-                return self.loadItemHeader(.output_close, 0b1);
-            },
+            .history => return self.historyItem(bytes_left, items_left),
+            .output_parts => return self.outputPartItem(),
             .input_open => {
-                self.state.stage = .input_parts;
+                self.state.stage = if (self.state.input_prefix != null) .input_prefix else .input_parts;
                 return self.loadItemHeader(.{ .image_message_open = .user }, 0);
             },
-            .input_parts => {
-                switch (self.state.input_prefix) {
-                    .none => {},
-                    inline else => |prefix| {
-                        self.state.input_prefix = .none;
-                        self.handles[0] = switch (prefix) {
-                            .sender => .sender,
-                            .action_final => .action_final,
-                            .action_value => .action_value,
-                            .none => unreachable,
-                        };
-                        return self.loadItemHeader(.input_text, 0b1);
-                    },
-                }
-                const part = try self.page.nextMessagePart() orelse {
-                    self.state.stage = if (self.state.input_kind == .message) .history else .tool_results;
-                    return self.loadItemHeader(if (self.state.input_kind == .message) .image_message_close else .image_tool_close, 0);
-                };
-                self.handles[0] = .{ .content = part.content };
-                return switch (part.kind) {
-                    .text => self.loadItemHeader(.input_text, 0b1),
-                    .image => |image| image: {
-                        if (self.state.image_capability == .unsupported) return error.ModelImageUnsupported;
-                        if (model_catalog.imageCostRule(self.settings.provider.slice(), self.settings.model.slice()) == .astra_auto and
-                            @import("input_media.zig").astraAuto(image.media.width, image.media.height) == .impossible)
-                            return error.OrderedInputLimit;
-                        if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
-                        self.state.replayed_images += 1;
-                        break :image self.loadItemHeader(.{ .input_image = contractValue(codec_abi.ImageMime, image.media.format) }, 0b1);
-                    },
-                };
+            .input_prefix => {
+                self.state.stage = .input_parts;
+                self.handles[0] = self.state.input_prefix.?;
+                return self.loadItemHeader(.input_text, 0b1);
             },
-            .tool_results => {
-                const result = try self.page.nextToolResult() orelse {
-                    self.state.stage = .history;
-                    return .pending;
-                };
-                self.handles[0] = .{ .content = result.call_id };
-                if (result.input) |input| {
-                    try self.page.openMessage(input);
-                    self.state.input_kind = .tool_result;
-                    self.state.input_prefix = .none;
-                    self.state.stage = .input_parts;
-                    return self.loadItemHeader(.image_tool_open, 0b1);
-                }
-                self.handles[1] = .{ .content = result.output orelse return error.SessionDamaged };
-                return self.loadItemHeader(.tool_result, 0b11);
+            .input_parts => return self.inputPartItem(),
+            .tool_results => return self.toolResultItem(),
+            .covered_tool_results => if (try self.page.nextToolResult() == null) {
+                self.state.stage = .history;
             },
-            .covered_tool_results => {
-                if (try self.page.nextToolResult() == null) self.state.stage = .history;
-            },
-            .current_operation => {
-                self.state.stage = .compaction_trigger;
-                if (codecs.declaresTools(self.settings.codec)) self.declare(self.page.currentDeclaration(), .compaction_trigger);
-                return self.loadItemHeader(if (self.settings.effort_update)
-                    .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.SessionDamaged }
-                else
-                    .{ .operation = effortOf(self.settings.reasoning_effort) }, 0);
-            },
-            .declarations => {
-                const declaration = &self.state.declaration.?;
-                if (try self.page.nextDeclaredTool(declaration, &self.tool)) {
-                    if (self.state.declaration_open) return self.loadDeclaredTool();
-                    self.state.declaration_open = true;
-                    self.state.stage = .declared_tool;
-                    return self.loadItemHeader(.declare_open, 0);
-                }
-                const opened = self.state.declaration_open;
-                self.state.declaration = null;
-                self.state.declaration_open = false;
-                self.state.stage = self.state.after_declaration;
-                if (opened) return self.loadItemHeader(.declare_close, 0);
-            },
+            .current_operation => return self.currentOperationItem(),
+            .declarations => return self.declarationItem(),
             .declared_tool => {
                 self.state.stage = .declarations;
                 return self.loadDeclaredTool();
             },
-            .compaction_trigger => {
-                self.state.stage = .tools;
-                if (self.settings.operation == .compaction) {
-                    // A Session with compaction instructions asks the model for the summary the Host keeps (#1650).
-                    if (self.settings.compaction_instructions) |instructions| {
-                        self.handles[0] = .{ .content = instructions };
-                        return self.loadItemHeader(.summary_request, 0b1);
-                    }
-                    return self.loadItemHeader(.compaction_trigger, 0);
-                }
-            },
+            .compaction_trigger => return self.compactionItem(),
             .tools => {
                 self.state.stage = .tool;
                 return self.loadItemHeader(.tools_start, 0);
             },
-            .tool => {
-                if (codecs.declaresTools(self.settings.codec)) {
-                    if (try self.page.nextProviderTool(&self.tool)) return self.loadProviderTool();
-                } else if (try self.page.nextTool(&self.tool)) {
-                    switch (self.tool.owner) {
-                        .rui, .mcp, .app => {
-                            self.handles[0] = .{ .text = self.tool.name.slice() };
-                            self.handles[1] = .{ .content = self.tool.description };
-                            self.handles[2] = .{ .content = self.tool.input_schema };
-                            return self.loadItemHeader(.tool, 0b111);
-                        },
-                        .provider => return self.loadProviderTool(),
-                        // The declared-tools read refuses an imported record (Owner.offered).
-                        .imported => unreachable,
-                    }
-                }
-                self.state.stage = .text_format;
-            },
+            .tool => return self.toolItem(),
             .text_format => {
                 self.state.stage = .request_end;
                 const schema = self.settings.output_schema orelse return self.loadItemHeader(.text_format, 0);
@@ -1210,6 +1007,231 @@ pub const Preparation = struct {
             .end => return .end,
             .sealed, .history_store, .complete => unreachable,
         }
+        return .pending;
+    }
+
+    fn loadSettings(self: *Preparation) !void {
+        try self.page.settings(&self.settings);
+        self.state.image_capability = model_catalog.imageCapability(self.settings.model.slice());
+        if (self.page.compound_inputs) {
+            self.state.memos = null;
+            self.writer.encoded_limit = max_ordered_request_bytes;
+        }
+        if (self.settings.output_schema != null and !providers.acceptsOutputSchema(self.state.routes.route(self.settings.provider.slice())))
+            return error.UnsupportedOutputSchemaRoute;
+        const codec = self.settings.codec;
+        self.page.expectTools(if (codecs.declaresTools(codec)) .declared else .all);
+        self.carry = codecs.initialCarry(codec, effortOf(self.settings.starting_effort));
+        self.encoder = codecs.resumeFrom(self.carry);
+        codecs.requestHeaders(codec, self.loadSettingsItem(), &self.request.headers);
+        self.state.stage = .history_validation;
+    }
+
+    fn historyItem(self: *Preparation, bytes_left: *usize, items_left: *usize) !Next {
+        items_left.* += 1;
+        const entry = switch (try self.page.nextEntryStep(self.state.history_position, bytes_left, items_left)) {
+            .pending => return .pending,
+            .ready => |entry| entry orelse {
+                try self.endSpan();
+                self.state.stage = .current_operation;
+                return self.loadItemHeader(.history_end, 0);
+            },
+        };
+        self.state.history_position = entry.position;
+        const anchor = (try self.page.coverage()).anchor;
+        const covered = if (anchor) |position| entry.position < position else false;
+        switch (entry.kind) {
+            .user, .instruction, .skill, .agents_md => if (entry.input) |input| {
+                try self.openMedia(input, .message, self.messagePrefix(entry));
+                self.state.stage = .input_open;
+                return .pending;
+            } else return self.messageItem(entry),
+            .tool_results => self.state.stage = if (covered) .covered_tool_results else .tool_results,
+            .operation => if (!covered) {
+                if (entry.declares and codecs.declaresTools(self.settings.codec)) self.declare(.{ .tool_set_id = entry.tool_set_id, .position = entry.position }, .history);
+                const producer = entry.producerBinding() orelse return error.SessionDamaged;
+                if (producer.eql(store.historicalRequestBinding(&self.settings)))
+                    return self.loadItemHeader(.{ .operation = effortOf(entry.effort) }, 0);
+            },
+            .provider_output => if (!covered) return self.outputOpenItem(entry),
+        }
+        return .pending;
+    }
+
+    /// Opens a replayed message's media parts; `prefix` is the text part owed before them.
+    fn openMedia(self: *Preparation, input: store.HistoricalInput, kind: @FieldType(State, "input_kind"), prefix: ?Handle) !void {
+        try self.page.openMessage(input);
+        self.state.input_kind = kind;
+        self.state.input_prefix = prefix;
+    }
+
+    /// A media message's sender or source Action goes first, as a text part; the source Action wins.
+    fn messagePrefix(self: *Preparation, entry: *const store.HistoricalEntry) ?Handle {
+        if (entry.sender) |sender| self.sender = sender;
+        if (entry.source_action) |action| return self.noteSourceAction(action);
+        return if (entry.sender != null) .sender else null;
+    }
+
+    fn messageItem(self: *Preparation, entry: *const store.HistoricalEntry) !Next {
+        if (entry.kind == .user and entry.content == null) return error.SessionDamaged;
+        var handles: u8 = 0;
+        if (entry.content) |content| {
+            self.handles[0] = .{ .content = content };
+            handles |= 0b01;
+        }
+        if (entry.sender) |sender| {
+            self.sender = sender;
+            self.handles[1] = .sender;
+            handles |= 0b10;
+        }
+        if (entry.source_action) |action| {
+            self.handles[1] = self.noteSourceAction(action);
+            handles |= 0b10;
+        }
+        return self.loadItemHeader(.{ .message = if (entry.kind == .instruction) .instruction else .user }, handles);
+    }
+
+    /// Keeps a source Action's id (and ordinal, if any) for the handle this returns.
+    fn noteSourceAction(self: *Preparation, action: anytype) Handle {
+        const text = std.fmt.bufPrint(&self.source_action, "{d}", .{action.id}) catch unreachable;
+        self.source_action_len = text.len;
+        const ordinal = action.ordinal() orelse return .action_final;
+        const value = std.fmt.bufPrint(&self.source_ordinal, "{d}", .{ordinal}) catch unreachable;
+        self.source_ordinal_len = value.len;
+        return .action_value;
+    }
+
+    fn outputOpenItem(self: *Preparation, entry: *const store.HistoricalEntry) !Next {
+        const output = try self.page.replayOutput(entry, store.historicalRequestBinding(&self.settings)) orelse return .pending;
+        self.output_bag = output.bag;
+        var handles: u8 = 0;
+        if (output.call) |call| {
+            for (call, 0..) |content, index| self.handles[index] = .{ .content = content };
+            handles = 0b111;
+        }
+        self.state.stage = .output_parts;
+        return self.loadItemHeader(.{ .output_open = .{
+            .kind = contractValue(codec_abi.OutputKind, output.kind),
+            .phase = contractValue(codec_abi.Phase, output.phase),
+            .omit_reasoning_text = output.omit_reasoning_text,
+        } }, handles);
+    }
+
+    fn outputPartItem(self: *Preparation) !Next {
+        if (try self.page.nextOutputPart()) |part| {
+            var handles: u8 = 0;
+            if (part.text) |text| {
+                self.handles[0] = .{ .content = text };
+                handles |= 0b01;
+            }
+            if (part.bag) |bag| {
+                self.handles[1] = .{ .content = bag };
+                handles |= 0b10;
+            }
+            return self.loadItemHeader(.{ .output_part = .{
+                .array = contractValue(codec_abi.PartArray, part.array),
+                .kind = contractValue(codec_abi.PartKind, part.kind),
+            } }, handles);
+        }
+        self.state.stage = .history;
+        const bag = self.output_bag orelse return self.loadItemHeader(.output_close, 0);
+        self.handles[0] = .{ .content = bag };
+        return self.loadItemHeader(.output_close, 0b1);
+    }
+
+    fn inputPartItem(self: *Preparation) !Next {
+        const part = try self.page.nextMessagePart() orelse {
+            self.state.stage = if (self.state.input_kind == .message) .history else .tool_results;
+            return self.loadItemHeader(if (self.state.input_kind == .message) .image_message_close else .image_tool_close, 0);
+        };
+        self.handles[0] = .{ .content = part.content };
+        return switch (part.kind) {
+            .text => self.loadItemHeader(.input_text, 0b1),
+            .image => |image| image: {
+                try self.admitImage(image.media);
+                break :image self.loadItemHeader(.{ .input_image = contractValue(codec_abi.ImageMime, image.media.format) }, 0b1);
+            },
+        };
+    }
+
+    /// Counts one replayed image, refusing one the model can't take or one past the request's image limit.
+    fn admitImage(self: *Preparation, media: anytype) !void {
+        if (self.state.image_capability == .unsupported) return error.ModelImageUnsupported;
+        if (model_catalog.imageCostRule(self.settings.provider.slice(), self.settings.model.slice()) == .astra_auto and
+            @import("input_media.zig").astraAuto(media.width, media.height) == .impossible)
+            return error.OrderedInputLimit;
+        if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
+        self.state.replayed_images += 1;
+    }
+
+    fn toolResultItem(self: *Preparation) !Next {
+        const result = try self.page.nextToolResult() orelse {
+            self.state.stage = .history;
+            return .pending;
+        };
+        self.handles[0] = .{ .content = result.call_id };
+        if (result.input) |input| {
+            try self.openMedia(input, .tool_result, null);
+            self.state.stage = .input_parts;
+            return self.loadItemHeader(.image_tool_open, 0b1);
+        }
+        self.handles[1] = .{ .content = result.output orelse return error.SessionDamaged };
+        return self.loadItemHeader(.tool_result, 0b11);
+    }
+
+    fn currentOperationItem(self: *Preparation) !Next {
+        self.state.stage = .compaction_trigger;
+        if (codecs.declaresTools(self.settings.codec)) self.declare(self.page.currentDeclaration(), .compaction_trigger);
+        return self.loadItemHeader(if (self.settings.effort_update)
+            .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.SessionDamaged }
+        else
+            .{ .operation = effortOf(self.settings.reasoning_effort) }, 0);
+    }
+
+    fn declarationItem(self: *Preparation) !Next {
+        const declaration = &self.state.declaration.?;
+        if (try self.page.nextDeclaredTool(declaration, &self.tool)) {
+            if (self.state.declaration_open) return self.loadDeclaredTool();
+            self.state.declaration_open = true;
+            self.state.stage = .declared_tool;
+            return self.loadItemHeader(.declare_open, 0);
+        }
+        const opened = self.state.declaration_open;
+        self.state.declaration = null;
+        self.state.declaration_open = false;
+        self.state.stage = self.state.after_declaration;
+        if (opened) return self.loadItemHeader(.declare_close, 0);
+        return .pending;
+    }
+
+    fn compactionItem(self: *Preparation) Next {
+        self.state.stage = .tools;
+        if (self.settings.operation != .compaction) return .pending;
+        // A Session with compaction instructions asks the model for the summary the Host keeps (#1650).
+        if (self.settings.compaction_instructions) |instructions| {
+            self.handles[0] = .{ .content = instructions };
+            return self.loadItemHeader(.summary_request, 0b1);
+        }
+        return self.loadItemHeader(.compaction_trigger, 0);
+    }
+
+    fn toolItem(self: *Preparation) !Next {
+        if (codecs.declaresTools(self.settings.codec)) {
+            if (try self.page.nextProviderTool(&self.tool)) return self.loadProviderTool();
+        } else if (try self.page.nextTool(&self.tool)) {
+            switch (self.tool.owner) {
+                .rui, .mcp, .app => {
+                    self.handles[0] = .{ .text = self.tool.name.slice() };
+                    self.handles[1] = .{ .content = self.tool.description };
+                    self.handles[2] = .{ .content = self.tool.input_schema };
+                    return self.loadItemHeader(.tool, 0b111);
+                },
+                .provider => return self.loadProviderTool(),
+                // The declared-tools read refuses an imported record (Owner.offered).
+                .imported => unreachable,
+            }
+        }
+        self.state.stage = .text_format;
         return .pending;
     }
 

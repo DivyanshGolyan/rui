@@ -104,6 +104,132 @@ pub fn rejectsCredential(failure: TransferFailure) bool {
     return failure.answered and failure.code == .http and failure.code.http == 401;
 }
 
+/// The quota's own words for a failure the quota caused, written into `buffer`.
+pub fn quotaDetail(decision: TransferDecision, buffer: *[transport_policy.Quota.max_bytes]u8) ?[]const u8 {
+    if (decision != .fail) return null;
+    const quota = decision.fail.quota orelse return null;
+    return quota.format(buffer);
+}
+
+/// What the shell does with a failed transfer: every choice the facts settle before any effect runs.
+pub const FailurePlan = struct {
+    /// A 429 on a routed connection pauses that connection for every Session on it.
+    pause_connection: bool,
+    settle: union(enum) { answered: Answered, unanswered: Unanswered },
+
+    pub const Answered = struct {
+        /// An answered 401 on a credential that may refresh once tries that refresh before settling.
+        refresh_first: bool,
+        /// A quota failure is saved as a rejection carrying the quota's words.
+        rejected: bool,
+    };
+
+    pub const Unanswered = struct {
+        /// The transport's words for the failure, which the turn's report shows.
+        words: ?[]const u8,
+    };
+};
+
+pub const FailureFacts = struct {
+    routed: bool,
+    may_refresh: bool,
+    words: ?[]const u8,
+};
+
+pub const PartialEnding = enum { capture_failed, interrupted };
+
+/// How an unanswered transfer ended, when part of a response arrived and is kept for inspection.
+pub fn partialEnding(partial_bytes: u64, capture_failed: bool) ?PartialEnding {
+    if (partial_bytes == 0) return null;
+    return if (capture_failed) .capture_failed else .interrupted;
+}
+
+pub fn failurePlan(failure: TransferFailure, facts: FailureFacts) FailurePlan {
+    const pause = facts.routed and failure.code == .temporary_http and failure.code.temporary_http == 429;
+    if (failure.answered) return .{ .pause_connection = pause, .settle = .{ .answered = .{
+        .refresh_first = facts.may_refresh and rejectsCredential(failure),
+        .rejected = failure.quota != null,
+    } } };
+    return .{ .pause_connection = pause, .settle = .{ .unanswered = .{ .words = facts.words } } };
+}
+
+test "a failed transfer's plan over its whole domain" {
+    const quota: transport_policy.Quota = .{ .refusal = .quota };
+    const Case = struct { failure: TransferFailure, facts: FailureFacts, want: FailurePlan };
+    const facts: FailureFacts = .{ .routed = true, .may_refresh = true, .words = null };
+    const cases = [_]Case{
+        // Answered: a 401 refreshes first only when the credential may refresh; a quota is a rejection.
+        .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = true, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = .{ .routed = true, .may_refresh = false, .words = null }, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .http = 403 }, .answered = true }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .named = "provider_quota" }, .answered = true, .quota = quota }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = true } } } },
+        // A 429 pauses its connection only when the turn was routed to one.
+        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause_connection = true, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = .{ .routed = false, .may_refresh = true, .words = null }, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .temporary_http = 503 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        // Unanswered: a 401 code without an answer never refreshes; the transport's words reach the report.
+        .{ .failure = .{ .code = .{ .http = 401 } }, .facts = facts, .want = .{ .pause_connection = false, .settle = .{ .unanswered = .{ .words = null } } } },
+        .{ .failure = .{ .code = .{ .named = "provider_transport_failure" }, .kind = .temporary }, .facts = .{ .routed = true, .may_refresh = false, .words = "connection reset" }, .want = .{ .pause_connection = false, .settle = .{ .unanswered = .{ .words = "connection reset" } } } },
+    };
+    for (cases) |case| {
+        const got = failurePlan(case.failure, case.facts);
+        try std.testing.expectEqual(case.want.pause_connection, got.pause_connection);
+        try std.testing.expectEqual(std.meta.activeTag(case.want.settle), std.meta.activeTag(got.settle));
+        switch (case.want.settle) {
+            .answered => |want| try std.testing.expectEqual(want, got.settle.answered),
+            .unanswered => |want| {
+                if (want.words) |words| try std.testing.expectEqualStrings(words, got.settle.unanswered.words.?) else try std.testing.expect(got.settle.unanswered.words == null);
+            },
+        }
+    }
+}
+
+test "a partial response is kept, named by how its transfer ended, only when bytes arrived" {
+    try std.testing.expectEqual(@as(?PartialEnding, null), partialEnding(0, false));
+    try std.testing.expectEqual(@as(?PartialEnding, null), partialEnding(0, true));
+    try std.testing.expectEqual(@as(?PartialEnding, .interrupted), partialEnding(7, false));
+    try std.testing.expectEqual(@as(?PartialEnding, .capture_failed), partialEnding(7, true));
+}
+
+test "only a failure the quota caused carries the quota's words" {
+    var buffer: [transport_policy.Quota.max_bytes]u8 = undefined;
+    try std.testing.expect(quotaDetail(.interpret_output, &buffer) == null);
+    try std.testing.expect(quotaDetail(.{ .fail = .{ .code = .{ .http = 500 } } }, &buffer) == null);
+    try std.testing.expect(quotaDetail(.{ .fail = .{ .code = .{ .named = "provider_quota" }, .quota = .{ .refusal = .quota } } }, &buffer).?.len > 0);
+}
+
+/// Why a validated model output could not be settled, and so what the shell does about it.
+pub const SettlementFailure = enum {
+    /// A control (a stop, an archive) settled the attempt first.
+    superseded,
+    /// The Store refused the decoded envelope as contradictory.
+    contradictory,
+    /// Anything else leaves the Store's state unknown.
+    fence,
+
+    pub fn of(err: anyerror) SettlementFailure {
+        return switch (err) {
+            error.SupersededByControl => .superseded,
+            error.InvalidProviderEnvelope => .contradictory,
+            else => .fence,
+        };
+    }
+
+    /// A contradictory envelope was decoded but never accepted for settlement, so it proves nothing about the model.
+    pub fn provesModel(self: SettlementFailure) bool {
+        return self != .contradictory;
+    }
+};
+
+test "a settlement failure names what the shell does and whether the output proved the model" {
+    try std.testing.expectEqual(SettlementFailure.superseded, SettlementFailure.of(error.SupersededByControl));
+    try std.testing.expectEqual(SettlementFailure.contradictory, SettlementFailure.of(error.InvalidProviderEnvelope));
+    try std.testing.expectEqual(SettlementFailure.fence, SettlementFailure.of(error.OutOfMemory));
+    try std.testing.expect(SettlementFailure.superseded.provesModel());
+    try std.testing.expect(SettlementFailure.fence.provesModel());
+    try std.testing.expect(!SettlementFailure.contradictory.provesModel());
+}
+
 test "only an answered model 401 can claim a forced credential refresh" {
     const finished = struct {
         fn outcome(disposition: transport_policy.Disposition, status: u16) TransferOutcome {

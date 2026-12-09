@@ -686,12 +686,11 @@ def http_quota_cases(state, processes, endpoints):
     processes.remove(host)
     assert len(endpoint.requests) == 2, endpoint.requests
     stop_endpoint(endpoint, endpoints)
+    # A refused body's words and model_not_found are output_decode's "an HTTP error body keeps its
+    # refusal and the provider's own words"; a codeless status is execution's "transfer decisions
+    # exhaust transport dispositions ...". A policy refusal behind a temporary status is the path kept.
     for status, error, code, words in (
-        (404, {"code": "model_not_found", "message": "The model `gpt-x` does not exist."},
-         "provider_model_unavailable", "model_not_found: The model `gpt-x` does not exist."),
         (503, {"code": "cyber_policy", "message": "Flagged."}, "provider_policy", "cyber_policy: Flagged."),
-        (400, {"code": None, "type": "invalid_request_error", "message": "Unsupported parameter."},
-         "provider_http_400", "invalid_request_error: Unsupported parameter."),
     ):
         endpoint = SuccessEndpoint([ResponseSpec(json.dumps({"error": error}).encode(), {}, status) for _ in range(4)])
         thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
@@ -1351,7 +1350,9 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
 
     models = ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "openai/gpt-6-luna")
     for provider in ("codex", "openai", "chatgpt"):
-        selected = models if provider == "codex" else models[:1]
+        # Instructions for every model on every route are model_adapter's "CM-66 request preparation
+        # streams shared and built-in instructions across provider routes"; one model per route here.
+        selected = models[1:2] if provider == "codex" else models[:1]
         responses = [sse_answer(f"{provider}-{index}", f"r-{index}", f"m-{index}", "mapped")[0]
                      for index, _ in enumerate(selected)]
         endpoint, url = endpoint_for(responses)

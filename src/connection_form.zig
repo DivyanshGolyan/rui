@@ -58,7 +58,7 @@ pub const Authentication = enum {
 };
 
 /// The form's fields, top to bottom.
-pub const Field = enum { id, label, url, authentication, source };
+pub const Field = enum { label, url, authentication, source };
 
 /// Where a bracketed paste goes: nowhere yet, into the field it started in, or away because it
 /// started outside a text field or the field lost focus mid-paste.
