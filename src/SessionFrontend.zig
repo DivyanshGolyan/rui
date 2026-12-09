@@ -245,6 +245,20 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     return job;
 }
 
+test "Ctrl-O on a Session link in view follows it on the next tick, as a click does" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.self.app_hooks.on_open = HeldFrontend.recordPeerOpen;
+    try seedFeed(held.screen, "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\n");
+    _ = try held.draw();
+    try held.keys("\x0f");
+    try std.testing.expectEqual(@as(usize, 0), held.peer_opened);
+    try held.settle();
+    try std.testing.expectEqual(@as(usize, 1), held.peer_opened);
+    try std.testing.expectEqualStrings("m3n4p5", &held.peer_id);
+    try std.testing.expectEqual(Outcome.returned, held.left.?);
+}
+
 test "reader freezes borrowed HOME independently of process initialization" {
     const screen = try std.testing.allocator.create(Screen);
     defer std.testing.allocator.destroy(screen);

@@ -317,9 +317,6 @@
   "tests/integration/overview_fixture.py": {
     "unfenced_keys": 1
   },
-  "tests/integration/peer_integration.py": {
-    "screen_wait": 22
-  },
   "tests/integration/preferences_bridge_cases.py": {
     "screen_wait": 1,
     "unfenced_keys": 1
