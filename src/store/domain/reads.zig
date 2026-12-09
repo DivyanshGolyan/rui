@@ -6,6 +6,7 @@ const command_reply = @import("../../command_reply.zig");
 const word_search = @import("../../word_search.zig");
 const pages = @import("../../os/pages.zig");
 const activity_facts = @import("../../activity_facts.zig");
+const activity_window = @import("../../activity_window.zig");
 const SourceKind = @import("../../source_kind.zig").SourceKind;
 const content_value = @import("../../content_value.zig");
 const conversation_read = @import("../../conversation_read.zig");
@@ -971,20 +972,18 @@ pub noinline fn activityPage(a: *ReadAccess, request: *const activity_read.Activ
     if (!found.get()) return error.SessionNotFound;
     try work.advance();
     if (session.compaction_trigger == @as(?u64, 0)) return error.CorruptStore;
-    const next = session.next_position.get();
-    const end = request.end orelse next - 1;
-    if (end >= next or request.position > end) return error.InvalidCursor;
+    const window = try activity_window.Window.of(request, session.next_position.get());
+    const end = window.end;
     if (guard != null) return error.CorruptStore;
     page.end = end;
-    const forward = request.direction == .forward;
-    const whole: u64 = std.math.maxInt(i64);
     const kinds = activityKinds(request.kinds);
     const limit: usize = request.limit;
     var rows: Collected(ActivityPageRow, page.items.len + 1) = .{};
-    if (forward)
-        a.readEach(activity_forward, .{ .session = session_ref, .end = end, .position = request.position, .ordinal = request.ordinal orelse whole, .kinds = kinds }, limit + 1, &rows)
-    else
-        a.readEach(activity_backward, .{ .session = session_ref, .position = if (request.position != 0) request.position else end, .ordinal = if (request.position == 0) whole else request.ordinal orelse 0, .kinds = kinds }, limit + 1, &rows);
+    const start = window.start;
+    switch (window.direction) {
+        .forward => a.readEach(activity_forward, .{ .session = session_ref, .end = end, .position = start.position, .ordinal = start.ordinal, .kinds = kinds }, limit + 1, &rows),
+        .backward => a.readEach(activity_backward, .{ .session = session_ref, .position = start.position, .ordinal = start.ordinal, .kinds = kinds }, limit + 1, &rows),
+    }
     _ = work.queue(a);
     if (request.ordinal) |ordinal| {
         readItems(1, a, session_ref, end, &.{.{ .position = request.position, .ordinal = ordinal }}, page.items[0..1], null, null) catch |err| switch (err) {
@@ -999,18 +998,15 @@ pub noinline fn activityPage(a: *ReadAccess, request: *const activity_read.Activ
     page.more = rows.len > limit;
     var at: [page.items.len]ItemAt = undefined;
     for (rows.slice()[0..page.count], at[0..page.count]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
-    const boundary: ?ItemAt = if (page.more) at[page.count - 1] else null;
-    const lower = if (forward) request.position + 1 else if (boundary) |item| item.position else 0;
-    const upper = if (forward) (if (boundary) |item| item.position else end) else if (request.position == 0) end else @min(end, request.position - @intFromBool((request.ordinal orelse 0) == 0));
-    const last = if (forward) boundary else null;
-    const call_position = activity_facts.Aggregates.position(end, forward, page.more, if (last) |item| item.position else null);
+    const tail = window.tail(if (page.more) .{ .position = at[page.count - 1].position, .ordinal = at[page.count - 1].ordinal } else null);
+    const call_position = tail.aggregates_at;
     var missing: missing_assistant_entry.Result = null;
     // The aggregates fill in place: sixteen call entries are too big for a Host frame.
     page.aggregates = .{ .as_of = call_position };
     const aggregates = &page.aggregates.?;
-    var calls: CallRows = .{ .activity = &aggregates.call_activity, .args = .{ .session = session_ref, .position = call_position, .ordinal = if (last) |item| item.ordinal else null } };
+    var calls: CallRows = .{ .activity = &aggregates.call_activity, .args = .{ .session = session_ref, .position = call_position, .ordinal = tail.aggregates_ordinal } };
     var waiting: QueuedMessages = .{};
-    if (lower <= upper and request.kinds.contains(.assistant)) a.read(missing_assistant_entry, .{ .session = session_ref, .lower = lower, .upper = upper }, &missing);
+    if (tail.assistants) |range| a.read(missing_assistant_entry, .{ .session = session_ref, .lower = range.lower, .upper = range.upper }, &missing);
     if (request.kinds.eql(.full)) {
         a.readEach(call_activity, calls.args, std.math.maxInt(u64), &calls);
         a.readEach(queued, .{ .session = session_ref, .position = call_position }, std.math.maxInt(u64), &waiting);
