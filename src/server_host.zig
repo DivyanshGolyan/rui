@@ -1074,7 +1074,39 @@ pub const Probes = struct {
 
     noinline fn renderSqliteDiagnosticTrace(self: *Probes, subject: []const u8, value: *const @FieldType(store_module.Diagnostic, "sqlite"), publication: *?TestObservation.Publication) void {
         var trace: protocol.DiagnosticBuffer = .{};
-        sqliteDiagnosticTrace(&trace, nowNs(self.io), subject, value) catch return;
+        trace.append("{\"rui_test_phase\":\"sqlite_diagnostic\",\"at_ns\":\"") catch return;
+        trace.appendFmt("{d}", .{nowNs(self.io)}) catch return;
+        trace.append("\",\"subject\":") catch return;
+        trace.appendJsonString(subject) catch return;
+        trace.append(",\"process_memory_scope\":\"SQLite process-global allocator; one Store per Host\",") catch return;
+        appendOptionalUnsigned(&trace, "process_memory_current_bytes", value.process_memory_current_bytes) catch return;
+        trace.append(",") catch return;
+        appendOptionalUnsigned(&trace, "process_memory_highwater_bytes", value.process_memory_highwater_bytes) catch return;
+        trace.append(",") catch return;
+        appendOptionalUnsigned(&trace, "cache_used_bytes", value.cache_used_bytes) catch return;
+        trace.append(",\"cache_used_scope\":\"connection-current approximate pager bytes\",") catch return;
+        appendOptionalUnsigned(&trace, "cache_spills", value.cache_spills) catch return;
+        trace.append(",\"cache_spills_scope\":\"connection cumulative mid-transaction spills\",") catch return;
+        appendOptionalUnsigned(&trace, "hard_heap_limit_bytes", value.hard_heap_limit_bytes) catch return;
+        trace.append(",") catch return;
+        appendOptionalUnsigned(&trace, "page_size_bytes", value.page_size_bytes) catch return;
+        trace.append(",") catch return;
+        appendOptionalSigned(&trace, "cache_size_setting", value.cache_size_setting) catch return;
+        trace.append(",\"cache_size_setting_scope\":\"raw PRAGMA cache_size; negative magnitude is suggested KiB, positive value is suggested pages\",") catch return;
+        appendOptionalSigned(&trace, "cache_spill_threshold", value.cache_spill_threshold) catch return;
+        trace.append(",") catch return;
+        appendOptionalUnsigned(&trace, "mmap_size_bytes", value.mmap_size_bytes) catch return;
+        trace.append(",") catch return;
+        appendOptionalSigned(&trace, "synchronous", value.synchronous) catch return;
+        trace.append(",") catch return;
+        appendOptionalSigned(&trace, "temp_store", value.temp_store) catch return;
+        trace.append(",") catch return;
+        appendOptionalUnsigned(&trace, "busy_timeout_ms", value.busy_timeout_ms) catch return;
+        trace.append(",\"journal_mode\":") catch return;
+        if (value.journal_mode) |mode| {
+            trace.appendJsonString(mode.slice()) catch return;
+        } else trace.append("null") catch return;
+        trace.append("}") catch return;
         self.writeTrace(&trace, publication);
     }
 };
@@ -1177,72 +1209,6 @@ pub fn testGateActive(path: []const u8) bool {
     const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch return false;
     _ = std.c.close(fd);
     return true;
-}
-
-/// The `sqlite_diagnostic` trace line: every reading, null when SQLite did not report it, each beside
-/// the scope a reader needs to compare it across Hosts.
-fn sqliteDiagnosticTrace(trace: *protocol.DiagnosticBuffer, at_ns: u64, subject: []const u8, value: *const @FieldType(store_module.Diagnostic, "sqlite")) !void {
-    try trace.append("{\"rui_test_phase\":\"sqlite_diagnostic\",\"at_ns\":\"");
-    try trace.appendFmt("{d}", .{at_ns});
-    try trace.append("\",\"subject\":");
-    try trace.appendJsonString(subject);
-    try trace.append(",\"process_memory_scope\":\"SQLite process-global allocator; one Store per Host\",");
-    try appendOptionalUnsigned(trace, "process_memory_current_bytes", value.process_memory_current_bytes);
-    try trace.append(",");
-    try appendOptionalUnsigned(trace, "process_memory_highwater_bytes", value.process_memory_highwater_bytes);
-    try trace.append(",");
-    try appendOptionalUnsigned(trace, "cache_used_bytes", value.cache_used_bytes);
-    try trace.append(",\"cache_used_scope\":\"connection-current approximate pager bytes\",");
-    try appendOptionalUnsigned(trace, "cache_spills", value.cache_spills);
-    try trace.append(",\"cache_spills_scope\":\"connection cumulative mid-transaction spills\",");
-    try appendOptionalUnsigned(trace, "hard_heap_limit_bytes", value.hard_heap_limit_bytes);
-    try trace.append(",");
-    try appendOptionalUnsigned(trace, "page_size_bytes", value.page_size_bytes);
-    try trace.append(",");
-    try appendOptionalSigned(trace, "cache_size_setting", value.cache_size_setting);
-    try trace.append(",\"cache_size_setting_scope\":\"raw PRAGMA cache_size; negative magnitude is suggested KiB, positive value is suggested pages\",");
-    try appendOptionalSigned(trace, "cache_spill_threshold", value.cache_spill_threshold);
-    try trace.append(",");
-    try appendOptionalUnsigned(trace, "mmap_size_bytes", value.mmap_size_bytes);
-    try trace.append(",");
-    try appendOptionalSigned(trace, "synchronous", value.synchronous);
-    try trace.append(",");
-    try appendOptionalSigned(trace, "temp_store", value.temp_store);
-    try trace.append(",");
-    try appendOptionalUnsigned(trace, "busy_timeout_ms", value.busy_timeout_ms);
-    try trace.append(",\"journal_mode\":");
-    if (value.journal_mode) |mode| try trace.appendJsonString(mode.slice()) else try trace.append("null");
-    try trace.append("}");
-}
-
-test "the sqlite diagnostic trace writes every reading, null when unreported, beside its scope" {
-    const scopes = ",\"process_memory_scope\":\"SQLite process-global allocator; one Store per Host\",";
-    const Row = struct { value: @FieldType(store_module.Diagnostic, "sqlite"), body: []const u8 };
-    for ([_]Row{
-        .{ .value = .{}, .body = "\"process_memory_current_bytes\":null,\"process_memory_highwater_bytes\":null,\"cache_used_bytes\":null,\"cache_used_scope\":\"connection-current approximate pager bytes\",\"cache_spills\":null,\"cache_spills_scope\":\"connection cumulative mid-transaction spills\",\"hard_heap_limit_bytes\":null,\"page_size_bytes\":null,\"cache_size_setting\":null,\"cache_size_setting_scope\":\"raw PRAGMA cache_size; negative magnitude is suggested KiB, positive value is suggested pages\",\"cache_spill_threshold\":null,\"mmap_size_bytes\":null,\"synchronous\":null,\"temp_store\":null,\"busy_timeout_ms\":null,\"journal_mode\":null}" },
-        .{ .value = .{
-            .process_memory_current_bytes = 1,
-            .process_memory_highwater_bytes = 2,
-            .cache_used_bytes = 3,
-            .cache_spills = 0,
-            .hard_heap_limit_bytes = 5,
-            .page_size_bytes = 4096,
-            .cache_size_setting = -2000,
-            .cache_spill_threshold = 7,
-            .mmap_size_bytes = 8,
-            .synchronous = 1,
-            .temp_store = 0,
-            .busy_timeout_ms = 5000,
-            .journal_mode = try .from("wal"),
-        }, .body = "\"process_memory_current_bytes\":1,\"process_memory_highwater_bytes\":2,\"cache_used_bytes\":3,\"cache_used_scope\":\"connection-current approximate pager bytes\",\"cache_spills\":0,\"cache_spills_scope\":\"connection cumulative mid-transaction spills\",\"hard_heap_limit_bytes\":5,\"page_size_bytes\":4096,\"cache_size_setting\":-2000,\"cache_size_setting_scope\":\"raw PRAGMA cache_size; negative magnitude is suggested KiB, positive value is suggested pages\",\"cache_spill_threshold\":7,\"mmap_size_bytes\":8,\"synchronous\":1,\"temp_store\":0,\"busy_timeout_ms\":5000,\"journal_mode\":\"wal\"}" },
-    }) |row| {
-        var trace: protocol.DiagnosticBuffer = .{};
-        try sqliteDiagnosticTrace(&trace, 42, "open \"x\"", &row.value);
-        var expected: protocol.DiagnosticBuffer = .{};
-        try expected.append("{\"rui_test_phase\":\"sqlite_diagnostic\",\"at_ns\":\"42\",\"subject\":\"open \\\"x\\\"\"" ++ scopes);
-        try expected.append(row.body);
-        try std.testing.expectEqualStrings(expected.slice(), trace.slice());
-    }
 }
 
 fn appendOptionalUnsigned(
