@@ -171,7 +171,6 @@ test "stop_action cancellation races do not fence the Store" {
                     try queueCallsForTesting(&database, &tmp, arena, second, "stop", "stop_action", &.{args});
                     const source_id = try storage.testing.queryU64(&database, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{second.operation_id});
                     const source: storage.ActionAttemptBinding = .{ .action_id = source_id, .parent_operation_id = second.operation_id, .turn_id = second.turn_id };
-                    // The Bash lane is busy, so the older target stays queued while its stop is taken.
                     const bash_busy: @import("execution.zig").DispatchCapacity = .{ .free_credit = .multiple, .mcp_open = true, .bash_open = false };
                     if (phase != .before_selection) {
                         const selected = (try database.nextCoreWork(bash_busy)).?.action;

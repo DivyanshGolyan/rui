@@ -18,8 +18,6 @@ pub const How = union(enum) { enter, pick: Pick };
 
 pub const Accepted = struct { pick: Pick };
 
-/// What Tab beside a drawn row needs to take it: the menu takes the row, the draft holds something, and no consent card
-/// asks. The chat's key step and the app's focus move both ask it, so Tab takes the row or moves focus by one rule.
 pub const Tab = struct {
     row: bool,
     typed: bool,
@@ -30,8 +28,6 @@ pub const Tab = struct {
     }
 };
 
-/// The row Enter or Tab takes from what the menu accepts: none while the draft holds a rejected edit, so the key keeps the
-/// editor's refusal.
 pub fn rowTaken(offered: ?Accepted, rejected: bool) ?Accepted {
     if (rejected) return null;
     return offered;
@@ -51,7 +47,6 @@ pub const Menu = struct {
         content: union(enum) { pick: Pick, waiting: u64 },
     };
 
-    /// The commands the menu lists for the draft, if it is open.
     pub fn listed(self: *const Menu) ?commands.Shown {
         return self.shown;
     }

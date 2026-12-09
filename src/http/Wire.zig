@@ -28,7 +28,6 @@ pub fn writeSome(self: *Wire, bytes: []const u8) Transfer {
     return self.withFaults(.write, bytes, writeSocket);
 }
 
-/// The last TLS step decides whether the socket is polled for write.
 pub fn noteTls(self: *Wire, status: anytype) void {
     self.wants_write = std.meta.activeTag(status) == .want_write;
 }

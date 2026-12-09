@@ -1,17 +1,11 @@
-//! What the person opened in the chat feed: which tool rows show their detail and which finished
-//! runs of steps are unfolded, keyed by feed row. The feed window draws from it; it keeps no rows.
-
 const std = @import("std");
 const tool_fold = @import("tool_fold.zig");
 
-/// The choices for feed rows named by `Key`; the feed window gives its own row key.
 pub fn State(comptime Key: type) type {
     return struct {
         const Self = @This();
-        /// Open tool rows (one owner of the open-set type: tool_fold.Folds).
         pub const Opened = tool_fold.Folds(Key);
 
-        /// One part of one tool row, which opens on its own inside the open row.
         pub const Part = struct { key: Key, side: tool_fold.Side };
         pub const OpenParts = tool_fold.Folds(Part);
 
@@ -23,7 +17,6 @@ pub fn State(comptime Key: type) type {
             return self.opened.has(key);
         }
 
-        /// The open rows a read renders with their detail.
         pub fn openRows(self: *const Self) Opened {
             return self.opened;
         }
@@ -32,20 +25,17 @@ pub fn State(comptime Key: type) type {
             return self.opened.full();
         }
 
-        /// The open state a toggle of this tool row asks for; refuses to open a row past the open-rows cap.
         pub fn toolToggle(self: *const Self, key: Key) error{OpenToolsFull}!bool {
             const has = self.opened.has(key);
             if (!has and self.opened.full()) return error.OpenToolsFull;
             return !has;
         }
 
-        /// Moves the tool row's open state to `open`. toolToggle refuses an opening past capacity before any caller gets here.
         pub fn setOpen(self: *Self, key: Key, open: bool) void {
             if (self.opened.has(key) == open) return;
             self.opened = self.opened.update(.{ .toggle = key }) catch unreachable;
         }
 
-        /// The parts the read draws whole, across every tool row.
         pub fn openParts(self: *const Self) OpenParts {
             return self.parts;
         }
@@ -54,12 +44,10 @@ pub fn State(comptime Key: type) type {
             return partsIn(self.parts, key);
         }
 
-        /// The parts of one row that a set of open parts holds; a read asks this of the set it was given.
         pub fn partsIn(parts: OpenParts, key: Key) tool_fold.Parts {
             return .{ .input = parts.has(.{ .key = key, .side = .input }), .output = parts.has(.{ .key = key, .side = .output }) };
         }
 
-        /// The parts a toggle of one part asks for; refuses to open a part past the open-parts cap.
         pub fn partToggle(self: *const Self, key: Key, side: tool_fold.Side) error{OpenToolsFull}!tool_fold.Parts {
             const parts = self.partsOf(key);
             const open = !parts.of(side);
@@ -67,7 +55,6 @@ pub fn State(comptime Key: type) type {
             return parts.with(side, open);
         }
 
-        /// Moves the row's parts to `parts`. partToggle refuses an opening past capacity before any caller gets here.
         pub fn setParts(self: *Self, key: Key, parts: tool_fold.Parts) void {
             inline for (.{ tool_fold.Side.input, tool_fold.Side.output }) |side| {
                 const part: Part = .{ .key = key, .side = side };

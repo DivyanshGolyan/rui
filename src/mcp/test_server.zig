@@ -146,8 +146,6 @@ fn serve(self: *Script, reply: []const u8) bool {
     }
     _ = self.requests.fetchAdd(1, .acq_rel);
     if (self.hold_reply) {
-        // Bounded: a client that never closes leaves connection_closed unset, so the
-        // test fails at its own assertion instead of hanging in stop().
         var fds = [_]std.posix.pollfd{.{ .fd = fd_, .events = std.posix.POLL.IN, .revents = 0 }};
         if ((std.posix.poll(&fds, 10_000) catch 0) > 0) {
             var byte: [1]u8 = undefined;
@@ -207,7 +205,6 @@ pub fn releaseGated(self: *Script, reply: []const u8) bool {
     return true;
 }
 
-/// The last request the server read.
 pub fn request(self: *const Script) []const u8 {
     return self.seen[0..self.seen_len];
 }
@@ -236,7 +233,6 @@ fn wake(port: u16) void {
     defer _ = std.c.close(fd);
     var address: std.c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
     if (std.posix.errno(std.c.connect(fd, @ptrCast(&address), @sizeOf(std.c.sockaddr.in))) == .INTR) {
-        // The handshake goes on; wait for it before closing.
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
         _ = std.posix.poll(&fds, 1_000) catch {};
     }

@@ -1,4 +1,3 @@
-//! Owns the lifecycle of a serving Host after settings admission.
 const std = @import("std");
 const caller_exit = @import("caller_exit.zig");
 const entry = @import("host_serve_entry.zig");

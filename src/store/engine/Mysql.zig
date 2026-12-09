@@ -350,10 +350,13 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
 const guard_bytes = 112;
 const guard_text = "DO (SELECT 1 FROM (SELECT 1 AS x UNION ALL SELECT 2) g WHERE g.x=1 OR ";
 
-pub fn guard(self: *Mysql, comptime at_most: bool, rows: u64) bool {
+/// Binds a statement that stops the message on the server when the write before it changed the
+/// wrong number of rows, so a COMMIT later in the message never runs. Without one the message
+/// carries no COMMIT (`appendCommit` refuses), and the row count is checked as the result is read.
+pub fn guard(self: *Mysql, comptime at_most: bool, rows: u64, commit_may_ride: bool) bool {
     const s = self.state;
     if (s.long_query or s.begin == .none) return false;
-    if (guard_bytes > s.connection.batchRoom()) {
+    if (!commit_may_ride or guard_bytes > s.connection.batchRoom()) {
         s.unguarded = true;
         return false;
     }
@@ -963,6 +966,8 @@ test "MySQL discarding an unsent replacement savepoint does not rollback an olde
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .begin = .{ .sent = .{ .savepoint = true } }, .replacement = .buffered };
     state.connection.settings = "";
+    state.connection.in_transaction = false;
+    state.connection.head = 5;
     state.connection.writer.end = 20;
     var mysql: Mysql = .{ .state = state };
     try std.testing.expectEqual(@as(usize, 15), state.connection.batchLen());

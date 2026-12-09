@@ -56,9 +56,6 @@ arena_used: usize,
 left_out: usize,
 ttl_ms: ?u64,
 
-/// Over HTTP, `storage.request` must also hold the bearer token: every page
-/// sends it, and the sign-in it was read from may change between pages, so the
-/// listing keeps its own copy at the end of that buffer.
 pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Client, storage: Storage) !void {
     var own = storage;
     const current: @FieldType(Listing, "current") = switch (source) {
@@ -100,7 +97,6 @@ pub fn deinit(self: *Listing, now_ms: u64) void {
     self.page_open = false;
 }
 
-/// The MCP client whose sockets carry the open page, when it goes over HTTP.
 pub fn httpClient(self: *const Listing) ?*Transport {
     return if (self.page_open and self.current == .http) self.current.http.server.transport else null;
 }
@@ -377,7 +373,6 @@ test "every page carries the token the listing started with, whatever its source
     defer transport.deinit();
     var room: TestRoom = .{};
     var listing: Listing = undefined;
-    // The sign-in's buffer: a sign-out wipes it before page 2 is built.
     var source = "access.one".*;
     try listing.init(.{ .http = try transport.testingServer(script.port, &source) }, "test", .{ .name = "rui", .version = "test" }, room.storage());
     defer listing.deinit(0);

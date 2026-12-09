@@ -79,7 +79,6 @@ pub const Rank = struct {
     }
 };
 
-/// The HOME a child sees: the overlay's when the Session has one, else the Host's.
 pub fn childHome(base: ?Value, facts: HostFacts) ?[]const u8 {
     const value = base orelse return facts.home;
     var entries = std.mem.splitScalar(u8, value, 0);
@@ -87,7 +86,6 @@ pub fn childHome(base: ?Value, facts: HostFacts) ?[]const u8 {
     return null;
 }
 
-/// Project the saved Session environment into the executable Bash environment.
 pub fn childBlock(arena: std.mem.Allocator, base: ?Value, facts: HostFacts, identity: Identity) error{OutOfMemory}!Block {
     const inherited = if (base) |value| std.mem.count(u8, value, "\x00") else 0;
     const block = try arena.allocSentinel(?[*:0]const u8, inherited + 5 + @intFromBool(identity.runtime_dir != null), null);

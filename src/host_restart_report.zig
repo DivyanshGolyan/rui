@@ -166,7 +166,6 @@ pub const Batch = struct {
                 if (store) |selected_store| {
                     if (std.mem.eql(u8, path, selected_store)) break :place .own;
                 }
-                // Process discovery fills in the socket only after resolving its Store path.
                 if (entry.state == .failed and entry.state.failed.stage == .discovery and entry.socket == null and entry.store == null) break :place .unverified_store;
                 break :place .other;
             },

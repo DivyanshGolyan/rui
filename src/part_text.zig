@@ -5,8 +5,6 @@ const byte_size = @import("byte_size.zig");
 
 pub const separator = "\n";
 pub const first_image = "[Image 1]";
-/// `.hidden` writes and counts no image part at all (no label, no bytes, no separator);
-/// the reader picks it when the image is drawn outside the text, as a tile.
 pub const Labels = enum { compact, detailed, hidden };
 
 pub const max_placeholder_bytes = "[image ".len + 10 + ": ".len + "JPEG".len + " ".len + 10 + "x".len + 10 + ", ".len + 24 + "]".len;
@@ -15,10 +13,8 @@ pub fn placeholder(number: u32, image: input_parts.Image, bytes: u64, out: *[max
     return displayPlaceholder(.detailed, number, image, bytes, out);
 }
 
-/// The most bytes a compact label takes, for the largest image number a row can count.
 pub const max_compact_label_bytes = "[Image ".len + 10 + "]".len;
 
-/// The compact "[Image N]" label of the image numbered `number` (counted from 1), written into `out`.
 pub fn compactLabel(number: u32, out: []u8) []const u8 {
     if (number == 1) return first_image;
     return std.fmt.bufPrint(out, "[Image {d}]", .{number}) catch unreachable;
@@ -58,7 +54,6 @@ pub fn displayLength(source: anytype, labels: Labels) !u64 {
     return total;
 }
 
-/// True when any part of the list is an image: the reader draws such a message's images as tiles.
 pub fn hasImage(source: anytype) !bool {
     while (try source.next()) |part| {
         if (part.kind == .image) return true;

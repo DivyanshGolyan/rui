@@ -4,10 +4,6 @@ const workflow = @import("github_workflow_attempt.zig");
 const Attempt = workflow.Attempt;
 const Key = Attempt.Key;
 
-/// Owned by the watch for one PR. Complete samples contain at most one current,
-/// attributed attempt per run. Partial samples cannot seed or advance it.
-/// Capacity counts observed attempt keys per head. Overflow leaves the prior
-/// baseline intact so the Watch can report Actions coverage as incomplete.
 pub fn Baseline(comptime capacity: usize) type {
     return struct {
         const Self = @This();
@@ -23,7 +19,6 @@ pub fn Baseline(comptime capacity: usize) type {
             self.selectHead(null);
         }
 
-        /// Binds an empty baseline so the next complete sample can emit changes.
         pub fn seedHead(self: *Self, head: workflow.Digest) void {
             self.selectHead(head);
         }
@@ -36,8 +31,6 @@ pub fn Baseline(comptime capacity: usize) type {
             return self.forHead(head).len;
         }
 
-        /// Returns the due keys in caller-owned storage of at least dueKeyCapacity.
-        /// A request remains due until its terminal answer lands.
         pub fn dueKeys(self: *const Self, head: workflow.Digest, coverage: workflow.Coverage, current: []const Attempt, storage: []Key) Error![]const Key {
             if (coverage == .partial) return storage[0..0];
             const previous = self.forHead(head);
@@ -71,10 +64,6 @@ pub fn Baseline(comptime capacity: usize) type {
             return isStale(previous, entry.key);
         }
 
-        /// Reduces a complete sample and the exact replies the fetch owner has
-        /// validated against the requested key and immutable run identity.
-        /// Exact terminal replies are emitted before the current list changes.
-        /// The caller stages the returned events in the Watch's existing delivery path.
         pub fn observe(self: *Self, head: workflow.Digest, coverage: workflow.Coverage, current: []const Attempt, exact: []const Attempt, events: []Attempt) Error![]const Attempt {
             const same_head = self.hasHead(head);
             if (coverage == .partial) {
@@ -85,7 +74,6 @@ pub fn Baseline(comptime capacity: usize) type {
             std.debug.assert(events.len >= @min(capacity, current.len + exact.len));
             if (!same_head) self.seedHead(head);
             var emitted: usize = 0;
-            // Replies keep their keys, so applying one cannot change which other keys are owed.
             if (exact.len != 0) {
                 const previous = self.entries[0..self.len];
                 for (previous) |*entry| {
@@ -96,8 +84,6 @@ pub fn Baseline(comptime capacity: usize) type {
                     emitted += 1;
                 }
             }
-            // A due key is older than the current key for its run. Therefore
-            // exact and current events together can emit at most once per slot.
             for (current) |row| {
                 const rows = self.entries[0..self.len];
                 if (isStale(rows, row.key)) continue;

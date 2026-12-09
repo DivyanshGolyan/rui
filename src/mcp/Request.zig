@@ -24,7 +24,6 @@ pub const Outcome = union(enum) {
 pub const Failed = struct {
     status: u16,
     body: []const u8,
-    /// A 401 or 403's Bearer challenge, valid while the Request lives.
     challenge: ?Challenge,
 };
 
@@ -167,7 +166,6 @@ fn run(script: *Script, buffer: []u8) !Outcome {
     }.check);
 }
 
-/// Runs one tools/list against `script`; `check` sees the outcome while the Request lives.
 fn runChecking(script: *Script, buffer: []u8, comptime check: fn (Outcome) anyerror!void) !Outcome {
     try script.start();
     defer script.stop();

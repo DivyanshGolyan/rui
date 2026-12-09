@@ -27,14 +27,11 @@ pub fn permissionAt(choice: usize) PermissionMode {
 
 pub const effort_default = "model default";
 
-/// The effort choices offered for one model: "model default" first, then each effort the model
-/// supports, in catalog order, with the one now in effect marked.
 pub const EffortChoices = struct {
     labels: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
     len: usize = 0,
     current: ?usize = null,
 
-    /// The choices for `model` in the shipped catalog.
     pub fn forModel(shown: ?catalog.ReasoningEffort, model: []const u8) EffortChoices {
         var supported: std.EnumSet(catalog.ReasoningEffort) = .empty;
         for (std.enums.values(catalog.ReasoningEffort)) |chosen| {
@@ -60,7 +57,6 @@ pub const EffortChoices = struct {
         return self.labels[0..self.len];
     }
 
-    /// The effort the person picked at `choice`; null for the model default.
     pub fn effortAt(self: *const EffortChoices, choice: usize) ?catalog.ReasoningEffort {
         if (choice == 0) return null;
         return std.meta.stringToEnum(catalog.ReasoningEffort, self.labels[choice]).?;

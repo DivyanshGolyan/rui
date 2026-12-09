@@ -18,7 +18,6 @@ pub fn newHasher() Hasher {
 pub const Key = struct {
     session: protocol.Bounded(protocol.max_session_bytes),
     wire: replay_binding.Wire,
-    /// The memo's bytes and carry are this codec's encoding; the wire names only its family.
     codec: protocol.Codec,
     model: protocol.Bounded(protocol.max_model_bytes),
     anchor: ?u64,
@@ -93,10 +92,6 @@ pub fn appendOffset(held: ?*const Memo, copied: ?*const Memo) u64 {
     return if (current.identical(memo)) memo.length else 0;
 }
 
-/// Every slot is on exactly one list: `free` (no file), `held` (a committed
-/// memo, oldest commit at the head), or `stranded` (a span being written, or
-/// a file whose removal was not confirmed). `index` maps a held Session to
-/// its slot.
 pub const Table = struct {
     pub const Entry = struct {
         memo: ?Memo = null,
@@ -162,8 +157,6 @@ pub const Table = struct {
         return table;
     }
 
-    /// Takes over a longer slice whose prefix is the current entries, such as
-    /// a committed region that grew in place. New slots start free.
     pub fn extend(self: *Table, entries: []Entry) void {
         const old = self.entries.len;
         std.debug.assert(entries.len >= old);
@@ -216,8 +209,6 @@ pub const Table = struct {
         }
         const slot = self.claim(current) orelse return null;
         self.unhold(slot);
-        // A slot being written sits on its own list, which no sweep or claim reads, so another Preparation's
-        // begin cannot take it while this write yields.
         self.park(.writing, slot);
         const old = self.entries[slot].file_bytes;
         const peak = @max(old, next.length);
@@ -303,15 +294,10 @@ pub const Table = struct {
         return if (self.entries[slot].memo.?.identical(memo)) slot else null;
     }
 
-    /// Claims the Session's own slot, then a free slot, then a stranded one,
-    /// then the least recently committed memo's slot.
     fn claim(self: *Table, current: ?u32) ?u32 {
         return current orelse self.free.head orelse self.stranded.head orelse self.lru.head;
     }
 
-    /// Retries every stranded slot once. Each slot's successor is read before
-    /// its drop, which may park it back on the list, so the walk stops at the
-    /// tail seen on entry.
     fn sweepStranded(self: *Table, io: std.Io) void {
         const last = self.stranded.tail orelse return;
         var cursor = self.stranded.head;
@@ -323,8 +309,6 @@ pub const Table = struct {
         }
     }
 
-    /// Removes a held slot from the index and clears its memo. Its place and
-    /// file bytes are unchanged, so the caller parks it.
     fn unhold(self: *Table, slot: u32) void {
         if (self.entries[slot].place == .held) {
             const ctx: SessionContext = .{ .entries = self.entries };
@@ -386,8 +370,6 @@ pub const Table = struct {
         return file;
     }
 
-    /// Frees a slot's memo and file. A file whose removal is not confirmed
-    /// keeps its bytes counted and the slot stays stranded for a later sweep.
     fn drop(self: *Table, io: std.Io, slot: u32) ?std.Io.File {
         self.unhold(slot);
         const entry = &self.entries[slot];
@@ -511,15 +493,12 @@ test "a Session's slot, a free slot, a stranded slot, then the least recently co
     try std.testing.expect(table.held("a") != null);
     try std.testing.expectEqual(@as(u64, 8), table.bytes);
 
-    // Looking up a does not reorder it: c takes the free slot and evicts a,
-    // the oldest commit.
     try testKeep(&table, try testMemo("c", "m", null, 2, 4), request, 8, null);
     try std.testing.expect(table.held("a") == null);
     try std.testing.expect(table.held("b") != null);
     try std.testing.expect(table.held("c") != null);
     try std.testing.expectEqual(@as(u64, 8), table.bytes);
 
-    // An abandoned span evicts b, keeps no memo for d and releases its bytes.
     var pending = table.begin(std.testing.io, try testMemo("d", "m", null, 2, 4), 0, null).?;
     try std.testing.expect(table.held("b") == null);
     try std.testing.expectEqual(@as(u64, 8), table.bytes);
@@ -527,20 +506,17 @@ test "a Session's slot, a free slot, a stranded slot, then the least recently co
     try std.testing.expect(table.held("d") == null);
     try std.testing.expectEqual(@as(u64, 4), table.bytes);
 
-    // Forgetting c releases its file.
     const c = table.held("c").?;
     table.forget(std.testing.io, &c);
     try std.testing.expect(table.held("c") == null);
     try std.testing.expectEqual(@as(u64, 0), table.bytes);
 
-    // A memo's own Session keeps its slot when it is written again.
     try testKeep(&table, try testMemo("e", "m", null, 2, 4), request, 0, null);
     try std.testing.expectEqual(@as(?u32, 1), table.sessionSlot("e"));
     try testKeep(&table, try testMemo("e", "m", null, 3, 4), request, 0, null);
     try std.testing.expectEqual(@as(?u32, 1), table.sessionSlot("e"));
     try std.testing.expectEqual(@as(u64, 4), table.bytes);
 
-    // A memo over the byte limit evicts nothing and drops its own Session's memo.
     try testKeep(&table, try testMemo("e", "m", null, 4, 11), request, 0, null);
     try std.testing.expect(table.held("e") == null);
     try std.testing.expectEqual(@as(u64, 0), table.bytes);
@@ -581,7 +557,6 @@ test "a write in progress keeps its slot while other Preparations begin, sweep a
     var table = Table.of(&entries, root);
     defer table.deinit(std.testing.io);
     var first = table.begin(std.testing.io, try testMemo("a", "m", null, 2, 1), 0, null).?;
-    // "b" takes the other free slot and commits; "c" then has no free or stranded slot, so it takes "b"'s, never "a"'s.
     try testKeep(&table, try testMemo("b", "m", null, 2, 1), request, 1, null);
     var third = table.begin(std.testing.io, try testMemo("c", "m", null, 2, 1), 1, null).?;
     try std.testing.expect(third.slot != first.slot);

@@ -152,8 +152,6 @@ fn receiveEntry(allocator: std.mem.Allocator, entries: *std.ArrayList(host_resta
     try entries.append(allocator, .{ .socket = socket, .directory = directory, .pid = entry.pid, .store = store, .state = entry.state });
 }
 
-// std.json preserves OS-byte slices: valid UTF-8 is text; other bytes are
-// numeric arrays. Keep that existing codec, not a second hex/path protocol.
 fn writeEvent(value: Event, writer: *std.Io.Writer) !void {
     var line: [@import("start_report.zig").max_line_bytes]u8 = undefined;
     var encoded = value;

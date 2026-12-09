@@ -109,7 +109,6 @@ pub const InputWire = struct {
     }
 };
 
-/// A ContentValue, or `{"type":"unavailable"}` for content a database team deleted (#2371).
 pub const AvailableWire = struct {
     fields: Fields,
 
@@ -923,7 +922,6 @@ test "ADM-19 a reply confirms only the captured command" {
     }
 }
 
-/// A read the Host refused: its HTTP status and the diagnostic it sent.
 pub const ReadFailure = struct {
     status: u16,
     diagnostic: InvocationDiagnostic,
@@ -932,12 +930,10 @@ pub const ReadFailure = struct {
         return if (self.diagnostic.code.eql("canonical_store_failure")) error.CanonicalStoreFailure else error.HostInvocationFailed;
     }
 
-    /// Whether the Host fenced this client's dispatch, because another client now owns the Store.
     pub fn fenced(self: ReadFailure) bool {
         return self.status == 503 and self.diagnostic.code.eql("dispatch_fenced");
     }
 
-    /// The status, type and code, with the Host's text escaped onto one line.
     pub fn write(self: ReadFailure, out: *std.Io.Writer) !void {
         try out.print("HTTP {d}; type: ", .{self.status});
         var text: @import("TerminalText.zig") = .{ .mode = .line };

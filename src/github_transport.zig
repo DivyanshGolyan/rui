@@ -136,7 +136,6 @@ pub const Endpoint = union(enum) {
 
     pub const PathBuffer = [256]u8;
 
-    /// Returns a fixed-origin API path borrowing the caller's buffer.
     pub fn path(endpoint: Endpoint, buffer: *PathBuffer) ![]const u8 {
         if (endpoint == .identity) return "/user";
         const pr: watch.PrKey = switch (endpoint) {

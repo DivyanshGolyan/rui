@@ -43,6 +43,48 @@ pub const OpenError = Error || mysql.OptionsError || tls.ContextError || error{
     SystemResources,
 };
 
+const Answer = struct {
+    step: enum { deliver, settings_done, lost },
+    /// What the server now says of its transaction; null when the event does not say.
+    in_transaction: ?bool,
+};
+
+/// What one answer from the server means: the settings' own OK is swallowed, anything else
+/// while it is due means the message went wrong, and an end of results reports whether a
+/// transaction is open. An error leaves that unknown, so it counts as closed.
+fn readAnswer(event: mysql.Event, settings_due: bool) Answer {
+    const in_transaction: ?bool = switch (event) {
+        .ok => |ok| ok.status.in_transaction,
+        .rows_end => |status| status.in_transaction,
+        .err => false,
+        else => null,
+    };
+    const step: @FieldType(Answer, "step") = if (!settings_due) .deliver else if (event == .ok) .settings_done else .lost;
+    return .{ .step = step, .in_transaction = in_transaction };
+}
+
+test "an answer swallows the settings' OK, loses the message on anything else first, and tracks the transaction" {
+    const open: mysql.Status = .{ .in_transaction = true, .autocommit = false, ._unused = false, .more_results = false, ._index_and_cursor = 0, .no_backslash_escapes = false, ._rest = 0 };
+    const ok_open: mysql.Event = .{ .ok = .{ .affected_rows = 0, .status = open } };
+    const err: mysql.Event = .{ .err = .{ .code = 1213, .sql_state = "40001".*, .message = "" } };
+    const Case = struct { event: mysql.Event, due: bool, step: @FieldType(Answer, "step"), in_transaction: ?bool };
+    const cases = [_]Case{
+        .{ .event = ok_open, .due = true, .step = .settings_done, .in_transaction = true },
+        .{ .event = ok_open, .due = false, .step = .deliver, .in_transaction = true },
+        .{ .event = .{ .rows_end = open }, .due = false, .step = .deliver, .in_transaction = true },
+        .{ .event = .{ .rows_end = open }, .due = true, .step = .lost, .in_transaction = true },
+        .{ .event = err, .due = false, .step = .deliver, .in_transaction = false },
+        .{ .event = err, .due = true, .step = .lost, .in_transaction = false },
+        .{ .event = .row, .due = false, .step = .deliver, .in_transaction = null },
+        .{ .event = .row, .due = true, .step = .lost, .in_transaction = null },
+    };
+    for (cases) |case| {
+        const answer = readAnswer(case.event, case.due);
+        try std.testing.expectEqual(case.step, answer.step);
+        try std.testing.expectEqual(case.in_transaction, answer.in_transaction);
+    }
+}
+
 pub const Connection = struct {
     fd: std.c.fd_t,
     deadline_ms: u32,
@@ -63,7 +105,15 @@ pub const Connection = struct {
     sent_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
+    /// The one statement every message outside a transaction opens with, re-sent so no such message
+    /// relies on the one before it.
     settings: []const u8,
+    /// Whether the server said, as it answered the last message, that a transaction is open. A pool in
+    /// front of MySQL keeps the same server connection for a transaction, so the next message skips
+    /// the settings; an error leaves the server's state unknown, so the next message sends them.
+    in_transaction: bool,
+    /// The settings head of the message being written, fixed when it starts.
+    head: usize,
     settings_due: bool,
     context: ?tls.Context,
     session: ?tls.Session,
@@ -100,6 +150,8 @@ pub const Connection = struct {
         self.batch_limit = batch_bytes;
         self.settings = "";
         self.settings_due = false;
+        self.in_transaction = false;
+        self.head = prefix_len;
         self.session = null;
         self.tls_active = false;
         self.cipher_len = 0;
@@ -156,10 +208,15 @@ pub const Connection = struct {
                     self.login_sent = true;
                 },
                 .start_tls => |n| try self.startTls(n),
-                .ok => if (self.settings_due) {
-                    self.settings_due = false;
-                } else return event,
-                else => if (self.settings_due) return error.ConnectionLost else return event,
+                else => {
+                    const answer = readAnswer(event, self.settings_due);
+                    self.in_transaction = answer.in_transaction orelse self.in_transaction;
+                    switch (answer.step) {
+                        .deliver => return event,
+                        .settings_done => self.settings_due = false,
+                        .lost => return error.ConnectionLost,
+                    }
+                },
             } else if (step.consumed == 0) try self.fill();
         }
     }
@@ -173,8 +230,20 @@ pub const Connection = struct {
         self.settings = settings;
     }
 
+    /// The settings the next message opens with: none inside a transaction.
+    fn messageSettings(self: *const Connection) []const u8 {
+        return if (self.in_transaction) "" else self.settings;
+    }
+
     fn headLen(self: *const Connection) usize {
-        return prefix_len + self.settings.len;
+        return if (self.writer.end == 0) prefix_len + self.messageSettings().len else self.head;
+    }
+
+    fn startMessage(self: *Connection) void {
+        const settings = self.messageSettings();
+        @memcpy(self.send_buffer[prefix_len..][0..settings.len], settings);
+        self.head = prefix_len + settings.len;
+        self.writer.end = self.head;
     }
 
     pub fn limitBatch(self: *Connection, max_allowed_packet: u64) void {
@@ -220,10 +289,7 @@ pub const Connection = struct {
 
     pub fn batch(self: *Connection) *std.Io.Writer {
         std.debug.assert(self.isReady() and self.stream_left == null);
-        if (self.writer.end == 0) {
-            @memcpy(self.send_buffer[prefix_len..][0..self.settings.len], self.settings);
-            self.writer.end = self.headLen();
-        }
+        if (self.writer.end == 0) self.startMessage();
         return &self.writer;
     }
 
@@ -236,19 +302,18 @@ pub const Connection = struct {
         self.writer.end = 0;
         self.send_buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
         self.queries += 1;
-        self.settings_due = self.settings.len != 0;
+        self.settings_due = self.head != prefix_len;
         try self.transmit(self.send_buffer[0..end]);
     }
 
     pub fn beginQuery(self: *Connection, text_len: usize) (Error || mysql.QueryError)!*std.Io.Writer {
         if (self.lost) return error.ConnectionLost;
         std.debug.assert(self.isReady() and self.writer.end == 0);
-        const len = self.settings.len + text_len;
+        const len = self.messageSettings().len + text_len;
         self.send_buffer[0..prefix_len].* = try self.client.query(len);
         self.queries += 1;
-        self.settings_due = self.settings.len != 0;
-        @memcpy(self.send_buffer[prefix_len..][0..self.settings.len], self.settings);
-        self.writer.end = self.headLen();
+        self.startMessage();
+        self.settings_due = self.head != prefix_len;
         self.stream_left = prefix_len + len;
         return &self.writer;
     }
@@ -869,6 +934,65 @@ test "a statement longer than the send buffer streams behind its length, and a b
     try peer.join();
     try driven;
     try std.testing.expectEqualStrings("ok 0\nok 0 more\nok 0 more\nok 0", transcript.text.written());
+}
+
+fn statusOk(sequence: u8, status: u8) [11]u8 {
+    return .{ 7, 0, 0, sequence, 0, 0, 0, status, 0, 0, 0 };
+}
+
+test "a message inside a transaction the server reported open skips the settings, and one after an error sends them" {
+    const settings = "SET @s=1;";
+    const in_trans = 0x01;
+    const more = 0x08;
+    const Message = struct { text: []const u8, sent: []const u8, replies: []const u8 };
+    const err_packet = [_]u8{ 9, 0, 0, 1, 0xff, 0x48, 0x04, '#', '4', '2', '0', '0', '0' };
+    const messages = [_]Message{
+        // Outside a transaction the settings lead; the server then reports the transaction open.
+        .{ .text = "START TRANSACTION", .sent = settings ++ "START TRANSACTION", .replies = &(statusOk(1, more) ++ statusOk(2, in_trans)) },
+        .{ .text = "DO 1", .sent = "DO 1", .replies = &statusOk(1, in_trans) },
+        // The COMMIT closes it, so the next message opens with the settings again.
+        .{ .text = "COMMIT", .sent = "COMMIT", .replies = &statusOk(1, 0) },
+        .{ .text = "START TRANSACTION", .sent = settings ++ "START TRANSACTION", .replies = &(statusOk(1, more) ++ statusOk(2, in_trans)) },
+        // An error leaves the server's transaction unknown: the next message sends the settings.
+        .{ .text = "DO 2", .sent = "DO 2", .replies = &err_packet },
+        .{ .text = "ROLLBACK", .sent = settings ++ "ROLLBACK", .replies = &(statusOk(1, more) ++ statusOk(2, 0)) },
+    };
+    var steps: [cached_login.len + 2 * messages.len + 1]Peer.Step = undefined;
+    var packets: [messages.len][64]u8 = undefined;
+    @memcpy(steps[0..cached_login.len], &cached_login);
+    for (messages, 0..) |message, i| {
+        std.mem.writeInt(u24, packets[i][0..3], @intCast(message.sent.len + 1), .little);
+        packets[i][3] = 0;
+        packets[i][4] = 3;
+        @memcpy(packets[i][prefix_len..][0..message.sent.len], message.sent);
+        steps[cached_login.len + 2 * i] = .{ .expect = packets[i][0 .. prefix_len + message.sent.len] };
+        steps[cached_login.len + 2 * i + 1] = .{ .send = message.replies };
+    }
+    steps[steps.len - 1] = .{ .expect = &quit };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try tmpSocket(&tmp, &path_buffer);
+    var peer: Peer = try .unix(path, &steps);
+    try peer.start();
+    const connection = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(connection);
+    var transcript: Transcript = .init();
+    defer transcript.deinit();
+    const driven: anyerror!void = drive: {
+        openCached(connection, path, 10_000) catch |err| break :drive err;
+        defer connection.close();
+        connection.useSettings(settings);
+        for (messages) |message| {
+            connection.batch().writeAll(message.text) catch |err| break :drive err;
+            connection.sendBatch() catch |err| break :drive err;
+            transcript.untilReady(connection) catch |err| break :drive err;
+        }
+        break :drive {};
+    };
+    try peer.join();
+    try driven;
 }
 
 test "no byte within the deadline loses the connection" {

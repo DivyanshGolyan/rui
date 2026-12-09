@@ -1,13 +1,9 @@
-//! The chat-screen work that waits for the chat's reader to stop: a typed slash command and a chat
-//! info save. Each holds its own copy of its text, so the draft and the panel can change meanwhile.
 const std = @import("std");
 const status = @import("status_page.zig");
 const catalog = @import("model_catalog.zig");
 
-/// The longest command text; the composer's draft is sized to match.
 pub const command_capacity = 65_536;
 
-/// One chat info setting the person changed.
 pub const Edit = union(enum) {
     effort: ?catalog.ReasoningEffort,
     permission: @FieldType(status.Session, "permission"),
@@ -33,12 +29,10 @@ pub const Pending = struct {
     edit_bytes: [@max(status.max_label_bytes, status.max_model_bytes)]u8 = undefined,
     held_edit: ?Edit = null,
 
-    /// A new slash command may start only while none waits: one command runs at a time.
     pub fn admitsCommand(self: *const Pending) bool {
         return self.command_length == null;
     }
 
-    /// Holds `text` until the reader stops; call only while admitsCommand.
     pub fn queueCommand(self: *Pending, text: []const u8) void {
         std.debug.assert(self.admitsCommand() and text.len <= command_capacity);
         @memcpy(self.command_bytes[0..text.len], text);
@@ -49,14 +43,12 @@ pub const Pending = struct {
         return self.command_bytes[0 .. self.command_length orelse return null];
     }
 
-    /// The queued command, now no longer queued. The text stays valid until the next queueCommand.
     pub fn takeCommand(self: *Pending) ?[]const u8 {
         const text = self.command();
         self.command_length = null;
         return text;
     }
 
-    /// Holds a copy of `value`, replacing any edit not yet taken.
     pub fn queueEdit(self: *Pending, value: Edit) error{ValueTooLong}!void {
         self.held_edit = try value.copiedInto(&self.edit_bytes);
     }
@@ -65,7 +57,6 @@ pub const Pending = struct {
         return self.held_edit;
     }
 
-    /// The queued edit, now no longer queued. Its text stays valid until the next queueEdit.
     pub fn takeEdit(self: *Pending) ?Edit {
         defer self.held_edit = null;
         return self.held_edit;
