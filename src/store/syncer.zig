@@ -30,8 +30,8 @@ pub const Syncer = struct {
     done: std.atomic.Value(Ticket) = .init(0),
     failed: bool = false,
     stopping: bool = false,
-    /// Tickets in (after, through] were given up (`giveUpAsked`). Written only by the thread
-    /// holding the Store, which alone asks and reads it.
+    /// Tickets in (after, through] were given up (`giveUpAsked`). Written by whichever thread runs
+    /// the rewind and read by the loop, so both hold the mutex.
     given_up: struct { after: Ticket = 0, through: Ticket = 0 } = .{},
     wal: std.posix.fd_t = -1,
     thread: ?std.Thread = null,
@@ -94,7 +94,9 @@ pub const Syncer = struct {
         self.given_up = .{ .after = self.done.raw, .through = self.requested };
     }
 
-    pub fn givenUp(self: *const Syncer, ticket: Ticket) bool {
+    pub fn givenUp(self: *Syncer, ticket: Ticket) bool {
+        self.hold();
+        defer self.mutex.unlock(self.io);
         return ticket > self.given_up.after and ticket <= self.given_up.through;
     }
 

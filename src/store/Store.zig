@@ -629,7 +629,7 @@ pub const Store = struct {
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len,
-            .alone = self.loss().loop_alone,
+            .alone = self.loss().loop_alone.load(.acquire),
         };
     }
 
@@ -660,7 +660,7 @@ pub const Store = struct {
     /// The loop says, before each pass, whether it holds any other Session's work: alone, an
     /// Access's COMMIT rides its own writes, because nothing else in the pass would share it.
     pub fn passAlone(self: *Store, alone: bool) void {
-        self.loss().loop_alone = alone;
+        self.loss().loop_alone.store(alone, .release);
     }
 
     /// Commits a group that outlived its drain, so every Access it holds becomes durable. The
@@ -2744,7 +2744,7 @@ const OutOfLine = struct {
 const Loss = struct {
     /// The execution loop holds no other Session's work, so no later Access of its pass would
     /// share a group: each Access commits with its writes. The loop sets it before each pass.
-    loop_alone: bool = false,
+    loop_alone: std.atomic.Value(bool) = .init(false),
     /// A connection was lost in a way the Store gives up on instead of fencing; the rewind runs
     /// at the next point where no Access is open (`rewindLost`). Only the queue's owner moves it.
     rewind_pending: bool = false,

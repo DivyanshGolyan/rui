@@ -1175,6 +1175,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| switch (waitForWork(run, reactor, mcp_calls, kind, drain_wait_ms, corpus_pending, &heap_release, &measurement)) {
                 .stop => break,
+                .redo => if (redoLostPass(run, workspace)) continue else break,
                 .again => {
                     heap_release.worked = true;
                     continue;
@@ -1274,13 +1275,19 @@ fn traceStop(run: *Run, measurement: *LifecycleMeasurement) void {
     run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
 }
 
-const WaitEnd = enum { waited, again, stop };
+const WaitEnd = enum { waited, again, redo, stop };
 
 /// Waits for the next dispatch wake after a turn that asked to wait; `again`, without waiting, when the search corpus owes another pass.
 fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus_pending: bool, heap_release: *HeapRelease, measurement: *LifecycleMeasurement) WaitEnd {
     run.shared.store.requestSyncForLines() catch |err| {
-        run.shared.lifecycle.fenceDispatch("live line settlement", err);
-        return .stop;
+        // A connection lost after the pass closed refuses the ticket: redone, as at a pass end.
+        switch (passEndStep(run.shared.store.redoPending(), false)) {
+            .redo => return .redo,
+            .serve, .fence => {
+                run.shared.lifecycle.fenceDispatch("live line settlement", err);
+                return .stop;
+            },
+        }
     };
     if (corpus_pending) return .again;
     if (heap_release.due(&run.slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
