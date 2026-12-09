@@ -143,20 +143,26 @@ const Indexed = struct {
     thread: u8,
 };
 
+const dark_selection_index = 238;
+const light_well_index = 230;
+const light_attention_index = 58;
+const dark_selection_quiet_index = 249;
+const light_thread_index = 180;
+
 const indexed = blk: {
     @setEvalBranchQuota(2_000_000);
     var tables = std.enums.EnumArray(Mode, Indexed).initUndefined();
     for (std.enums.values(Mode)) |mode| {
         const table = tables.getPtr(mode);
         for (std.enums.values(Background)) |ground| {
-            table.backgrounds.set(ground, if (mode == .dark and ground == .selection) 238 else if (mode == .light and ground == .well) 230 else nearestIndex(background(mode, .direct, ground).direct));
+            table.backgrounds.set(ground, if (mode == .dark and ground == .selection) dark_selection_index else if (mode == .light and ground == .well) light_well_index else nearestIndex(background(mode, .direct, ground).direct));
             var colours = std.enums.EnumArray(Text, u8).initUndefined();
             for (std.enums.values(Text)) |role| {
-                colours.set(role, if (mode == .light and role == .attention) 58 else if (mode == .dark and ground == .selection and role == .quiet) 249 else nearestIndex(text(mode, .direct, role, ground).direct));
+                colours.set(role, if (mode == .light and role == .attention) light_attention_index else if (mode == .dark and ground == .selection and role == .quiet) dark_selection_quiet_index else nearestIndex(text(mode, .direct, role, ground).direct));
             }
             table.texts.set(ground, colours);
         }
-        table.thread = if (mode == .light) 180 else nearestIndex(palette(mode).thread);
+        table.thread = if (mode == .light) light_thread_index else nearestIndex(palette(mode).thread);
     }
     break :blk tables;
 };
@@ -190,15 +196,15 @@ test "THM-1 palette roles retain their cloth colours" {
 test "THM-2 indexed colours use nearest xterm entries with accessible distinct surfaces" {
     for (std.enums.values(Mode)) |mode| {
         for (std.enums.values(Background)) |bg| {
-            const expected: u8 = if (mode == .dark and bg == .selection) 238 else if (mode == .light and bg == .well) 230 else nearestIndex(background(mode, .direct, bg).direct);
+            const expected: u8 = if (mode == .dark and bg == .selection) dark_selection_index else if (mode == .light and bg == .well) light_well_index else nearestIndex(background(mode, .direct, bg).direct);
             try std.testing.expect(expected != 231 and expected != 16);
             try std.testing.expectEqual(expected, background(mode, .indexed, bg).indexed);
             for (std.enums.values(Text)) |fg| {
-                const ink: u8 = if (mode == .light and fg == .attention) 58 else if (mode == .dark and bg == .selection and fg == .quiet) 249 else nearestIndex(text(mode, .direct, fg, bg).direct);
+                const ink: u8 = if (mode == .light and fg == .attention) light_attention_index else if (mode == .dark and bg == .selection and fg == .quiet) dark_selection_quiet_index else nearestIndex(text(mode, .direct, fg, bg).direct);
                 try std.testing.expectEqual(ink, text(mode, .indexed, fg, bg).indexed);
             }
         }
-        try std.testing.expectEqual(if (mode == .light) 180 else nearestIndex(thread(mode, .direct).direct), thread(mode, .indexed).indexed);
+        try std.testing.expectEqual(if (mode == .light) light_thread_index else nearestIndex(thread(mode, .direct).direct), thread(mode, .indexed).indexed);
     }
     for (16..256) |i| try std.testing.expectEqual(@as(u8, @intCast(i)), nearestIndex(xtermRgb(@intCast(i))));
 }

@@ -15,7 +15,7 @@ import threading
 import time
 import traceback
 
-import driver
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "integration"))
 import host_process
 
 HERE = pathlib.Path(__file__).resolve().parent

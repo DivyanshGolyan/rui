@@ -18,6 +18,7 @@ import sys
 import tokenize
 
 import build_files
+from caller_errors import lex, production
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -253,7 +254,6 @@ TERMINAL_VARIABLES = ("TERM", "LC_ALL", "LC_CTYPE", "LANG", "NO_COLOR", "COLORTE
 
 
 def terminal_environment_violations(root=ROOT):
-    from caller_errors import lex, production
     found = []
     for file in sorted(root.glob("src/**/*.zig")):
         path = file.relative_to(root).as_posix()
