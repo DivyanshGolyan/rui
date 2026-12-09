@@ -1,0 +1,135 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "message-revealed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "message-revealed",
+        "size": "140x40",
+        "files": {
+          "png": "message-revealed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "08631c3b14227af18926c9b90d1e417db2cfb704",
+        "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+        "cells_sha256": "a18442eee8167ffe2dd19a7da551e5787405ae00dafe2e6c30408577384bb0ca"
+      }
+    },
+    {
+      "name": "message-revealed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "message-revealed",
+        "size": "46x30",
+        "files": {
+          "png": "message-revealed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "08631c3b14227af18926c9b90d1e417db2cfb704",
+        "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+        "cells_sha256": "ce688ee756a1c152048a12dfb3c86d40dcfa425bcef944cab11b3e795d3d5ee6"
+      }
+    },
+    {
+      "name": "fold-hover",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-hover",
+        "size": "140x40",
+        "files": {
+          "png": "fold-hover@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "08631c3b14227af18926c9b90d1e417db2cfb704",
+        "note": "Group header clicked open; pointer over Fail with an excerpt; L2 SGR motion, selection unchanged",
+        "cells_sha256": "87a1aebf255112b63b841a3cdb43c8076b3d54109ce67dd9c22ca6e293a524c8"
+      }
+    },
+    {
+      "name": "fold-hover",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-hover",
+        "size": "46x30",
+        "files": {
+          "png": "fold-hover@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "08631c3b14227af18926c9b90d1e417db2cfb704",
+        "note": "Group header clicked open; pointer over Fail with an excerpt; L2 SGR motion, selection unchanged",
+        "cells_sha256": "01d02b5d7e00a8f73b2e9b60a164a73e86b53cb2725d290c87a7fc1827c3e0b1"
+      }
+    },
+    {
+      "name": "click-selects-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "click-selects-tool",
+        "size": "140x40",
+        "files": {
+          "png": "click-selects-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "08631c3b14227af18926c9b90d1e417db2cfb704",
+        "note": "A click on a step's name selects it (time and copy mark show, the keys move to the feed) and leaves it closed; only its caret opens it.",
+        "cells_sha256": "55fd9b0b0bca66e1590e7e20cbdfd14a5a1413eb69e5fa66431ae1b7cecb1cfd"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "08631c3b14227af18926c9b90d1e417db2cfb704",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "9b7ec2329409b666bb9f2fd54639ad32483d157f7ad4b5b7cd885d8ad54f4300"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "08631c3b14227af18926c9b90d1e417db2cfb704",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "f4e6c13a0d5ce402c28580c58fb0bdffe4a1f42e8cb30a63edb8f37bc2ad4190"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
