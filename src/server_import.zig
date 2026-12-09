@@ -8,7 +8,9 @@
 //! at its step: its distinct call names become an imported tool set, that set opens its Operation,
 //! the Host frames the item as the response stream its Session's codec would have received and
 //! settles it through the live decoder, then each call's recorded result resolves that call in
-//! order.
+//! order. A head item is one imported compaction: its Operation opens floored below the item it
+//! keeps from, and its summary is framed and settled the same way, so the next request starts at
+//! that summary as it would after a compaction Rui ran itself.
 //!
 //! Every refusal answers under the name of the rule that refused it: the hub's own reasons
 //! (`import_transcript.Refusal`), the Store's (`history_import`, `import_open`, `import_result`,
@@ -48,8 +50,6 @@ pub const Refusal = enum {
     unsupported_transcript_version,
     /// The source names the Store keys an import by are empty or too long.
     invalid_source,
-    /// Where the model's context starts has no Store door yet.
-    head_unsupported,
     /// A call names something that is no tool name here, so no record can hold it.
     invalid_tool_name,
     /// One item names more distinct tools than a tool set holds.
@@ -67,6 +67,11 @@ pub const Refusal = enum {
 /// What a finished imported call whose source recorded no output resolves with. A result's text is
 /// never empty in the Store, and an imported result says what the source recorded, so it says that.
 pub const no_recorded_output = "The source of this imported history recorded no output for this call.";
+
+/// What a head whose source recorded no summary anchors its compaction with. A compaction's
+/// summary is never empty in the Store, so a source that cleared its context without writing one
+/// says that instead; what it drops it still drops.
+pub const no_recorded_summary = "The source of this imported history cleared the model's context here and recorded no summary of what came before.";
 
 pub const Begun = struct { import_id: u64, next_ordinal: u64, sealed: bool };
 pub const Landed = struct { dropped_reasoning: u64 };
@@ -139,8 +144,17 @@ pub const Importer = struct {
             .user => |parts| self.landUser(arena, session, step, parts),
             .instructions => |text| self.landInstructions(session, step, text),
             .assistant => self.landAssistant(arena, session, step, &item.assistant),
-            .head => .{ .refused = @tagName(Refusal.head_unsupported) },
+            .head => self.landHead(arena, session, step, &item.head),
         };
+    }
+
+    /// The Session's wire format and model, which every item the Host frames is framed for.
+    fn routeOf(self: *Importer, session: []const u8, observation: *store_module.SessionObservation) !Answer(protocol.Codec) {
+        try self.store.inspectSession(session, observation);
+        if (!observation.found) return .{ .refused = @tagName(store_module.HistoryImport.Refusal.session_not_found) };
+        const provider = observation.provider orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
+        const codec = self.served.codecOf(provider.slice()) orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
+        return .{ .answered = codec };
     }
 
     /// A user item is the Session's next Message, keyed by its step: a repeat replays it. An item
@@ -197,10 +211,10 @@ pub const Importer = struct {
     /// its results did; an opening with nothing to answer and no result left is no item at all.
     fn landAssistant(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, assistant: *const import_transcript.Assistant) !Answer(Landed) {
         var observation: store_module.SessionObservation = undefined;
-        try self.store.inspectSession(session, &observation);
-        if (!observation.found) return .{ .refused = @tagName(store_module.HistoryImport.Refusal.session_not_found) };
-        const provider = observation.provider orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
-        const codec = self.served.codecOf(provider.slice()) orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
+        const codec = switch (try self.routeOf(session, &observation)) {
+            .answered => |found| found,
+            .refused => |reason| return .{ .refused = reason },
+        };
 
         const offered = switch (try importedToolSet(arena, assistant.replies)) {
             .set => |set| set,
@@ -227,7 +241,7 @@ pub const Importer = struct {
             // results are what is left to land.
             .refused => |reason| switch (reason) {
                 .nothing_to_answer => {},
-                .not_next, .tools_not_imported => return .{ .refused = @tagName(reason) },
+                .not_next, .tools_not_imported, .head_before_input => return .{ .refused = @tagName(reason) },
             },
         }
 
@@ -241,6 +255,33 @@ pub const Importer = struct {
         }
         if (!settled and !resolved) return .{ .refused = @tagName(store_module.ImportOpen.Refusal.nothing_to_answer) };
         return .{ .answered = landed };
+    }
+
+    /// A head item is one imported compaction. Its Operation opens floored below the first row the
+    /// item it keeps from wrote, and its summary, framed as the one text reply a Host summary is
+    /// and settled through the live decoder, becomes the anchor the next request starts at: an
+    /// imported chat reads from its newest summary on, as one Rui compacted itself does. A head
+    /// offers an empty imported tool set, since it names no call.
+    fn landHead(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, head: *const import_transcript.Head) !Answer(Landed) {
+        var observation: store_module.SessionObservation = undefined;
+        const codec = switch (try self.routeOf(session, &observation)) {
+            .answered => |found| found,
+            .refused => |reason| return .{ .refused = reason },
+        };
+        const offered = (try importedToolSet(arena, &.{})).set;
+        const tool_set_id = store_module.opening.saveImportedToolSet(self.store, &offered) catch |err| switch (err) {
+            error.InvalidHostToolSet => return .{ .refused = @tagName(Refusal.invalid_tool_name) },
+            else => |remaining| return remaining,
+        };
+        const binding = switch (try self.store.openImportedHead(session, step, tool_set_id, head.first_kept, self.faults)) {
+            .opened => |opened| opened,
+            .refused => |reason| return .{ .refused = @tagName(reason) },
+        };
+        const framed = try import_output.frameSummary(arena, codec, observation.model.slice(), head.summary orelse no_recorded_summary);
+        return switch (try self.settleFramed(binding, codec, session, step, framed)) {
+            .answered => .{ .answered = .{ .dropped_reasoning = 0 } },
+            .refused => |reason| .{ .refused = reason },
+        };
     }
 
     /// Resolves one call of an assistant item with what the source recorded for it, answering

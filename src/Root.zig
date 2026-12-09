@@ -14,7 +14,7 @@ const Self = @This();
 const focus_place = @import("focus_place.zig");
 
 pub const list_width = 40;
-pub const split_at = 100;
+pub const split_at = app_input.split_at;
 const list_min_width = 24;
 const chat_min_width = 48;
 
@@ -81,6 +81,8 @@ sidebar: SplitView = .{
 session: ?vxfw.Widget = null,
 session_keys: ?Keys = null,
 settings_page: AppSettings = .{},
+/// The Settings dialog's box, kept while one of its pages stays open.
+settings_hold: Dialog.Hold = .{},
 sign_in: ?vxfw.Widget = null,
 input: app_input.State = .{},
 size: vxfw.Size = .{},
@@ -136,7 +138,7 @@ pub const Link = struct {
     /// Whether the chat pane is the one the root shows as main at its current width.
     pub fn sessionMain(self: Link) bool {
         const shown = self.root();
-        return app_input.mainPane(shown.input, shown.session != null, shown.size.width >= split_at) == .session;
+        return app_input.mainPane(shown.input, shown.session != null, app_input.sideBySide(shown.size.width)) == .session;
     }
 
     pub fn listVisible(self: Link) bool {
@@ -158,15 +160,14 @@ pub const Link = struct {
 };
 
 pub fn listVisible(self: *const Self) bool {
-    const layout = self.chooseLayout();
-    return self.size.width > 0 and self.size.height > 0 and (layout.split or layout.pane == .overview);
+    return self.size.width > 0 and self.size.height > 0 and self.chooseLayout().showsList();
 }
 
 const Layout = app_input.Layout;
 
 fn chooseLayout(self: *const Self) Layout {
     std.debug.assert(!self.input.signInOpen() or self.sign_in != null);
-    return app_input.layout(self.input, self.session != null, self.size.width >= split_at);
+    return app_input.layout(self.input, self.session != null, app_input.sideBySide(self.size.width));
 }
 
 fn closeMainPresentation(self: *Self) void {
@@ -254,7 +255,7 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
     const session_open = self.session != null;
     var frame = self.focus_frame;
     frame.markModal(if (self.focusOwner()) |owner| if (owner.modal) |modal| modal(owner.context) else frame.isModal() else false);
-    if (!self.input.settingsOpen()) return .{ .session_open = session_open, .wide = self.size.width >= split_at, .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
+    if (!self.input.settingsOpen()) return .{ .session_open = session_open, .wide = app_input.sideBySide(self.size.width), .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
     const page = &self.settings_page;
     return .{ .session_open = session_open, .settings = .{
         .reference_open = page.referenceShown(),
@@ -386,18 +387,22 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
 }
 
 fn mouseInput(self: *const Self, mouse: vaxis.Mouse) app_input.Input.Mouse {
-    switch (mouse.button) {
-        .wheel_up, .wheel_down, .wheel_left, .wheel_right => return .wheel,
-        else => {},
-    }
-    if (mouse.type == .motion) return .motion;
-    if (mouse.type != .press or mouse.button != .left or mouse.mods.alt or mouse.row < 0 or mouse.col < 0 or mouse.row >= self.size.height or mouse.col >= self.size.width) return .click;
-    if (self.sidebar.geometry().regionAt(mouse)) |region| return switch (region) {
-        .lhs => .list_click,
-        .divider => .divider_press,
-        .rhs => .chat_click,
+    const pointer: app_input.Pointer = .{
+        .wheel = switch (mouse.button) {
+            .wheel_up, .wheel_down, .wheel_left, .wheel_right => true,
+            else => false,
+        },
+        .motion = mouse.type == .motion,
+        .left_press = mouse.type == .press and mouse.button == .left and !mouse.mods.alt,
+        .inside = mouse.row >= 0 and mouse.col >= 0 and mouse.row < self.size.height and mouse.col < self.size.width,
+        .side = if (self.sidebar.geometry().regionAt(mouse)) |region| switch (region) {
+            .lhs => .list,
+            .divider => .divider,
+            .rhs => .chat,
+        } else null,
+        .list_pane = self.chooseLayout().pane == .overview,
     };
-    return if (self.chooseLayout().pane == .overview) .list_click else .chat_click;
+    return pointer.mouse();
 }
 
 fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !bool {
@@ -464,7 +469,7 @@ fn focusOwner(self: *const Self) ?FocusOwner {
 fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
     self.focus_frame = .{};
     self.focus_rects = @splat(null);
-    if (layout.split or layout.pane == .overview) {
+    if (layout.showsList()) {
         const list = if (layout.split) self.list else self.overview;
         if (focus_place.find(surface, list) != null) self.appendFocus(.{ .target = .list, .widget = list });
         if (self.settings_control) |control| if (focus_place.find(surface, control) != null) self.appendFocus(.{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context });
@@ -473,16 +478,16 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
         var candidates: [std.enums.values(app_input.Target).len]Candidate = undefined;
         const projection = owner.candidates(owner.context, &candidates);
         self.focus_frame.markModal(projection.modal);
-        const Placed = struct { candidate: Candidate, row: i32, col: i32 };
+        const Placed = struct { candidate: Candidate, rect: focus_place.Rect };
         var placed: [std.enums.values(app_input.Target).len]Placed = undefined;
         var count: usize = 0;
         for (candidates[0..projection.len]) |candidate| if (focus_place.find(surface, candidate.widget)) |rect| {
-            placed[count] = .{ .candidate = candidate, .row = rect.row, .col = rect.col };
+            placed[count] = .{ .candidate = candidate, .rect = rect };
             count += 1;
         };
         const Order = struct {
             fn less(_: void, a: Placed, b: Placed) bool {
-                return a.row < b.row or (a.row == b.row and a.col < b.col);
+                return a.rect.before(b.rect);
             }
         };
         std.mem.sort(Placed, placed[0..count], {}, Order.less);
@@ -575,7 +580,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const signing = self.input.signInOpen();
     const covering = !self.input.onMain();
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
-    const wide = size.width >= split_at;
+    const wide = app_input.sideBySide(size.width);
     const layout = app_input.drawnLayout(self.input, self.session != null, wide);
     const pane = switch (layout.pane) {
         .overview => self.overview,
@@ -605,6 +610,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     // The cover takes the keys it answers, so it shows only while the keyboard is in the chat.
     const chat_cover: ?vxfw.Widget = if (covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
+    // Settings measures its box afresh each time it opens.
+    if (!covering or signing) self.settings_hold = .{};
     session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
     // The list has no widget of its own to focus, so Root holds focus for it and shows the caret a list field drew.
@@ -622,7 +629,7 @@ fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.A
     const look: Dialog.Look = .of(self.appCaps());
     const fit = Dialog.bound(size);
     const content = try self.settings_page.widget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = fit.height }));
-    return Dialog.lay(ctx, self.backgroundWidget(), look, content, size, self.settings_page.edgeLabels());
+    return self.settings_hold.lay(ctx, self.backgroundWidget(), look, content, size, self.settings_page.edgeLabels(), @backingInt(self.settings_page.shownPage()));
 }
 
 fn backgroundWidget(self: *Self) vxfw.Widget {
@@ -690,7 +697,7 @@ test "App root keeps the overview whole and places the list beside an open child
             const surface = try root.widget().draw(ctx);
             try std.testing.expectEqual(size, surface.size);
             const layout = surface.children[0].surface;
-            if (active and size.width >= split_at and size.height > 0) {
+            if (active and app_input.sideBySide(size.width) and size.height > 0) {
                 try std.testing.expectEqual(@as(usize, 3), layout.children.len);
                 try std.testing.expect(layout.children[0].surface.widget.eql(list.widget()));
                 try std.testing.expectEqual(vxfw.RelativePoint{ .row = 0, .col = 0 }, layout.children[0].origin);
@@ -700,7 +707,7 @@ test "App root keeps the overview whole and places the list beside an open child
                 try std.testing.expectEqual(vxfw.RelativePoint{ .row = 0, .col = 41 }, layout.children[2].origin);
                 try std.testing.expectEqual(size.width - 41, layout.children[2].surface.size.width);
                 try std.testing.expect(layout.children[2].surface.widget.eql(if (active) opened.widget() else whole.widget()));
-            } else if (!active or size.width < split_at) {
+            } else if (!active or !app_input.sideBySide(size.width)) {
                 try std.testing.expect(layout.widget.eql(if (active) opened.widget() else whole.widget()));
                 try std.testing.expectEqual(size.width, layout.size.width);
             }
@@ -1466,12 +1473,12 @@ test "App root hands list activation unchanged to its one core" {
     }
     try std.testing.expectEqual(@as(usize, 2), selection.calls);
     _ = try root.focusList(&ctx);
+    // Which pointers are plain clicks is app_input's Pointer table; a move and an Alt press show the root reads both facts.
     for ([_]vaxis.Mouse{
         .{ .col = 50, .row = 10, .button = .left, .type = .motion, .mods = .{} },
-        .{ .col = 50, .row = 10, .button = .left, .type = .release, .mods = .{} },
-        .{ .col = 50, .row = 10, .button = .right, .type = .press, .mods = .{} },
         .{ .col = 50, .row = 10, .button = .left, .type = .press, .mods = .{ .alt = true } },
     }) |mouse| {
+        ctx.consume_event = false;
         try root.widget().captureEvent(&ctx, .{ .mouse = mouse });
         try std.testing.expect(root.input.listFocused());
     }
@@ -1521,6 +1528,7 @@ test "Root focus projection excludes nested clipped controls and clips negative 
         .children = &controls,
     } }};
     const surface: vxfw.Surface = .{ .widget = root.widget(), .size = root.size, .buffer = &.{}, .children = &parents };
+    // Clipping and reading order are focus_place's tables; these runs show the root keeps only what find places, from the owner and from the list.
     root.projectFocus(surface, .{ .split = false, .pane = .session });
     try std.testing.expectEqualSlices(app_input.Target, &.{.effort}, root.focus_frame.slice());
     try std.testing.expectEqual(focus_place.Rect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.focus_rects[0].?);

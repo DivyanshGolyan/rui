@@ -352,6 +352,18 @@ pub const StopResult = struct {
 pub const ActionStop = struct { reference: Reference, action: u64 };
 pub const ActionStopResult = struct { request: ActionStop, outcome: StopOutcome };
 
+/// The overview's requests that change a chat on the Host.
+pub const Mutation = enum { stop, stop_action, pin, archive };
+
+/// The refusal a mutation reads as when its Host call ends with no answer, so it never reads as done.
+pub fn unanswered(mutation: Mutation) []const u8 {
+    return switch (mutation) {
+        .stop, .stop_action => "stop_request_failed",
+        .pin => "pin_request_failed",
+        .archive => "archive_request_failed",
+    };
+}
+
 pub const Viewport = struct { first: usize, end: usize };
 const ViewRows = struct { first: Reference, last: Reference };
 const Focus = struct { first: usize, end: usize };
@@ -378,6 +390,10 @@ pub const Event = union(enum) {
 
     layout: Laid,
     launch_start: LaunchIntent,
+    /// A relaunch handed back the new-chat composer's draft; `composer_open` says whether it was open.
+    relaunched: struct { composer_open: bool },
+    /// What became of the new chat's prospect (its creation and draft), which the shell holds.
+    prospect: ProspectChange,
     launch_size: struct { size: Size, wide: bool },
     launch_poll,
     presentation_start: u64,
@@ -1208,6 +1224,11 @@ pub const ArchivedWindow = struct {
 
 pub const ListRequest = struct { since: ?Token, archive: ArchiveFilter };
 
+/// `kept`: its composer departed, or a relaunch handed it back. `taken`: a composer opened and
+/// holds the draft now. `left`: its composer closed; an `empty` draft (nothing typed, pasted or
+/// refused) is not kept.
+pub const ProspectChange = union(enum) { kept, taken, left: struct { empty: bool } };
+
 pub const Effect = union(enum) {
     list: ListRequest,
     /// Read the Host's status and answer with `host`. A read host_link asked for carries its
@@ -1218,7 +1239,12 @@ pub const Effect = union(enum) {
     read_first_lines: Reads,
     read_archived: ArchivedRead,
 
+    /// Open a new-chat composer from the saved defaults, or from this binding.
     compose: ?Default,
+    /// Open the new-chat composer with the prospect it kept, which wins over the saved defaults.
+    compose_kept,
+    /// Let go of the kept prospect's draft: its composer closed with nothing in it.
+    drop_prospect,
     open: Reference,
     focus_chat,
     new_session,
@@ -1314,6 +1340,30 @@ pub const Laid = struct { size: Size, card: bool = false, host_line: bool = fals
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
 pub const IntentAdmission = enum { admitted, refused };
+
+/// What holds the chat's intents back from the lender.
+pub const IntentHolds = struct {
+    /// The chat has no Session yet.
+    prospective: bool = false,
+    host_held: bool = false,
+    upgrade: session_upgrade.Phase = .active,
+};
+
+/// Whether an intent reaches the lender: `refused` says nothing, `said` names the Upgrade that holds it.
+pub const HeldAdmission = union(enum) { forward, refused, said: state_marks.Say };
+
+/// Intents that reach the Host wait while the chat has no Session, the Host is held or an Upgrade holds; the chat's own
+/// intents (configuring, its reads, cancelling an Upgrade) always go through.
+pub fn admitIntent(intent: std.meta.Tag(ConversationInput), holds: IntentHolds) HeldAdmission {
+    const host_intent = switch (intent) {
+        .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
+        .stop, .stop_action, .archive, .unarchive, .pin => true,
+    };
+    if (!host_intent) return .forward;
+    if (holds.prospective or holds.host_held) return .refused;
+    if (holds.upgrade != .active) return .{ .said = session_upgrade.refusal(holds.upgrade) };
+    return .forward;
+}
 
 pub const Effects = struct {
     intent_admission: IntentAdmission = .refused,
@@ -1559,6 +1609,8 @@ pub const State = struct {
     upgrade: session_upgrade.Upgrade = .{},
 
     default: ?Default = null,
+    /// A new chat's prospect is kept outside any composer, so the next composer opens with it.
+    prospect_kept: bool = false,
     /// How the person's last defaults save ended; null before any.
     defaults_written: ?bool = null,
 
@@ -2155,6 +2207,21 @@ pub const State = struct {
         return self.statuses_shown;
     }
 
+    /// Whether the terminal's status records need work now: owed, and the overview not yet left.
+    pub fn statusesDue(self: *const State) bool {
+        return !self.left and self.statusesOwed();
+    }
+
+    /// The work statuses that are due need, given whether the person keeps notifications on: with them off,
+    /// shown records are cleared and the rest forgotten, so turning them on again sends only what is new.
+    pub fn statusWork(self: *const State, notifies: bool) StatusWork {
+        if (!self.statusesDue()) return .none;
+        if (notifies) return .send;
+        return if (self.statuses_shown) .clear else .forget;
+    }
+
+    pub const StatusWork = enum { none, clear, forget, send };
+
     pub fn unsettledStatuses(self: *const State) Unsettled {
         return .{ .state = self, .left = self.unsettled };
     }
@@ -2643,9 +2710,18 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .presentation_tick => |frame| state.started(.{ .presentation_tick = .{ .now_ms = frame.now_ms, .list_visible = frame.list_visible, .host_unavailable = frame.host_unavailable } }),
         .launch_start => |intent| switch (intent) {
             .defaults, .named => if (!state.left and state.conversing == null) {
-                if (!offerModelChoice(state.nextStart(), &effects)) state.started(.{ .start = intent });
+                if (!offerModelChoice(state, state.nextStart(), &effects)) state.started(.{ .start = intent });
             },
             .explicit_session, .restoring => {},
+        },
+        .relaunched => |restored| if (restored.composer_open) compose(state, null, &effects),
+        .prospect => |change| switch (change) {
+            .kept => state.prospect_kept = true,
+            .taken => state.prospect_kept = false,
+            .left => |left| if (state.prospect_kept and left.empty) {
+                state.prospect_kept = false;
+                effects.add(.drop_prospect);
+            },
         },
         .launch_size => |frame| {
             state.size = frame.size;
@@ -2724,7 +2800,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .startup_model_picked => |picked| {
             if (state.default) |binding| if (binding.needsModel() and binding.provider.eql(picked.provider) and !picked.needsModel()) {
                 state.started(.engaged);
-                if (admitHostRequest(state)) effects.add(.{ .compose = picked });
+                if (admitHostRequest(state)) compose(state, picked, &effects);
             };
         },
         .remember_chat_failed => |failure| {
@@ -4083,16 +4159,22 @@ fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutO
 
 fn startNewSession(state: *State, effects: *Effects) void {
     const binding = state.nextStart();
-    if (offerModelChoice(binding, effects)) return;
+    if (offerModelChoice(state, binding, effects)) return;
     state.started(.engaged);
-    effects.add(.{ .compose = binding });
+    compose(state, binding, effects);
 }
 
-fn offerModelChoice(binding: ?Default, effects: *Effects) bool {
+/// A binding that still needs a model asks for one, unless a kept prospect already holds its choice.
+fn offerModelChoice(state: *const State, binding: ?Default, effects: *Effects) bool {
     const selected = binding orelse return false;
     if (!selected.needsModel()) return false;
-    effects.add(.{ .choose_startup_model = selected.provider });
+    if (state.prospect_kept) effects.add(.compose_kept) else effects.add(.{ .choose_startup_model = selected.provider });
     return true;
+}
+
+/// A kept prospect wins over a fresh composer from the saved defaults or `binding`.
+fn compose(state: *const State, binding: ?Default, effects: *Effects) void {
+    effects.add(if (state.prospect_kept) .compose_kept else .{ .compose = binding });
 }
 
 const ArchiveIntent = union(enum) {
@@ -5410,7 +5492,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             // Tickets are host_link's to issue; an expectation says only whether host_link asked.
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
-            .list_models, .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link => {},
+            .list_models, .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link, .compose_kept, .drop_prospect => {},
             .compose => |binding| {
                 const actual_binding = got.compose;
                 try std.testing.expectEqual(binding == null, actual_binding == null);
@@ -13232,4 +13314,115 @@ test "SUI-138 Archived membership follows whichever Host read is newer, the wind
         try std.testing.expectEqual(@as(?u64, 41), state.find(other).?.archive_seq);
         try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
     }
+}
+
+test "holds refuse every intent that reaches the Host, an Upgrade saying why, and let the chat's own intents through" {
+    const Tag = std.meta.Tag(ConversationInput);
+    for (std.enums.values(Tag)) |intent| for (std.enums.values(session_upgrade.Phase)) |upgrade| for (0..4) |bits| {
+        const holds: IntentHolds = .{ .prospective = bits & 1 != 0, .host_held = bits & 2 != 0, .upgrade = upgrade };
+        errdefer std.debug.print("intent={s} holds={any}\n", .{ @tagName(intent), holds });
+        const host_intent = switch (intent) {
+            .stop, .stop_action, .archive, .unarchive, .pin => true,
+            else => false,
+        };
+        const want: HeldAdmission = if (!host_intent)
+            .forward
+        else if (bits != 0)
+            .refused
+        else if (upgrade != .active)
+            .{ .said = session_upgrade.refusal(upgrade) }
+        else
+            .forward;
+        try std.testing.expectEqualDeep(want, admitIntent(intent, holds));
+    };
+}
+
+test "a chat change whose Host call ends with no answer reads as refused with its own code" {
+    for ([_]struct { Mutation, []const u8 }{
+        .{ .stop, "stop_request_failed" },
+        .{ .stop_action, "stop_request_failed" },
+        .{ .pin, "pin_request_failed" },
+        .{ .archive, "archive_request_failed" },
+    }) |case| try std.testing.expectEqualStrings(case[1], unanswered(case[0]));
+}
+
+test "with notifications off, shown records are cleared and unsent ones forgotten; with them on, unsettled ones are sent" {
+    const ref = "b4n8wd".*;
+    const working = session(&ref, .{ .working = ago(0) }, .{ .label = "Busy", .turn = 1 });
+    const idle = session(&ref, .{ .idle = ago(0) }, .{ .label = "Busy" });
+    var records: [8]StatusRecord = undefined;
+    const Case = struct { work: bool, shown: bool, left: bool, notifies: bool, expected: State.StatusWork };
+    for ([_]Case{
+        .{ .work = false, .shown = false, .left = false, .notifies = true, .expected = .none },
+        .{ .work = false, .shown = false, .left = false, .notifies = false, .expected = .none },
+        .{ .work = true, .shown = false, .left = false, .notifies = true, .expected = .send },
+        .{ .work = true, .shown = false, .left = false, .notifies = false, .expected = .forget },
+        .{ .work = true, .shown = true, .left = false, .notifies = true, .expected = .send },
+        .{ .work = true, .shown = true, .left = false, .notifies = false, .expected = .clear },
+        .{ .work = true, .shown = true, .left = true, .notifies = false, .expected = .none },
+        .{ .work = true, .shown = false, .left = true, .notifies = true, .expected = .none },
+    }) |case| {
+        errdefer std.debug.print("case {any}\n", .{case});
+        var state = try opened(&.{if (case.work) working else idle});
+        defer testRelease(&state);
+        if (case.shown) _ = sentRecords(&state, &records);
+        if (case.left) _ = try step(&state, .leave);
+        try std.testing.expectEqual(case.expected, state.statusWork(case.notifies));
+    }
+}
+
+test "a relaunch reopens the new-chat composer only when it was open" {
+    for ([_]bool{ false, true }) |open| {
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        const effects = try step(&state, .{ .relaunched = .{ .composer_open = open } });
+        try expectEffects(if (open) &.{.{ .compose = null }} else &.{}, effects);
+    }
+}
+
+test "a kept new-chat prospect wins over the saved defaults until a composer takes it or its empty draft leaves" {
+    const provider = connection.Name.parse("loopback").?;
+    const unpicked: Default = .{ .provider = provider, .model = .{} };
+    const picked: Default = .{ .provider = provider, .model = try Bounded(model_capability.max_model_bytes).from("loopback-model") };
+    const chosen = Default.of("openai", "gpt-6-sol");
+    const Way = enum { new_chat, model_pending, model_picked, relaunched };
+    const left_empty: ProspectChange = .{ .left = .{ .empty = true } };
+    const left_typed: ProspectChange = .{ .left = .{ .empty = false } };
+    const Case = struct { changes: []const ProspectChange, kept: bool, dropped: bool = false };
+    for ([_]Case{
+        .{ .changes = &.{}, .kept = false },
+        .{ .changes = &.{.kept}, .kept = true },
+        .{ .changes = &.{ .kept, .taken }, .kept = false },
+        .{ .changes = &.{ .kept, left_typed }, .kept = true },
+        .{ .changes = &.{ .kept, left_empty }, .kept = false, .dropped = true },
+        .{ .changes = &.{left_empty}, .kept = false },
+        .{ .changes = &.{ .kept, .taken, left_empty }, .kept = false },
+        .{ .changes = &.{ .kept, .taken, .kept }, .kept = true },
+    }) |case| for (std.enums.values(Way)) |way| {
+        errdefer std.debug.print("changes {any}, way {t}\n", .{ case.changes, way });
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        var dropped = false;
+        for (case.changes) |change| for ((try step(&state, .{ .prospect = change })).slice()) |effect| {
+            try std.testing.expect(effect == .drop_prospect);
+            dropped = true;
+        };
+        try std.testing.expectEqual(case.dropped, dropped);
+        const fresh: Effect, const effects = switch (way) {
+            .new_chat => fresh: {
+                state.default = chosen;
+                break :fresh .{ .{ .compose = chosen }, try submit(&state) };
+            },
+            .model_pending => fresh: {
+                state.default = unpicked;
+                break :fresh .{ .{ .choose_startup_model = provider }, try step(&state, .{ .launch_start = .defaults }) };
+            },
+            .model_picked => fresh: {
+                state.default = unpicked;
+                break :fresh .{ .{ .compose = picked }, try step(&state, .{ .startup_model_picked = picked }) };
+            },
+            .relaunched => .{ .{ .compose = null }, try step(&state, .{ .relaunched = .{ .composer_open = true } }) },
+        };
+        try expectEffects(if (case.kept) &.{.compose_kept} else &.{fresh}, effects);
+    };
 }

@@ -4,6 +4,7 @@ const overview_view = @import("overview_view.zig");
 const overview_search = @import("overview_search.zig");
 const app_input = @import("app_input.zig");
 const session_keys = @import("session_keys.zig");
+const image_viewer = @import("image_viewer.zig");
 
 /// The TUI's key tables. Pure cores decide from actions; this file alone says which key means what on each screen.
 pub const overview: keymap.Keymap(overview_view.Action) = .init(.{
@@ -39,6 +40,24 @@ pub const search: keymap.Keymap(overview_search.Action) = blk: {
     for ([_]struct { keymap.Key, overview_search.Action }{ .{ .up, .previous }, .{ .down, .next }, .{ .alt_up, .previous }, .{ .alt_down, .next }, .{ .ctrl_r, .refresh } }) |pair| map.meanings.set(pair[0], pair[1]);
     break :blk map;
 };
+
+/// Which kind of press search's routing sees in a key.
+pub fn searchPress(press: keymap.Press) overview_search.Press {
+    return switch (press) {
+        .key => |key| switch (key) {
+            .escape => .close,
+            .alt_up, .alt_down => .step,
+            .ctrl_c, .ctrl_s => .app,
+            else => .key,
+        },
+        .edit => |edit| switch (edit) {
+            .tab, .newline => .focus,
+            else => .key,
+        },
+        .text => .text,
+        .enter, .chord, .control, .none => .key,
+    };
+}
 
 /// Focus moves: only tab and shift+tab move focus. app_input decides what a move does.
 pub const focus: keymap.Keymap(app_input.Intent) = .init(.{
@@ -144,6 +163,23 @@ fn sessionIntent(name: keymap.Key) session_keys.Intent {
 /// The chat box's input for a pressed named key: its intent, and the action the session table binds it to.
 pub fn sessionInput(name: keymap.Key) session_keys.Input {
     return .{ .key = .{ .intent = sessionIntent(name) }, .action = session.get(name) };
+}
+
+/// The image viewer's key for a press: arrows step, Backspace and Delete remove, Escape closes; null for any other.
+pub fn viewerKey(press: keymap.Press) ?image_viewer.Key {
+    return switch (press) {
+        .key => |key| switch (key) {
+            .left => .previous,
+            .right => .next,
+            .escape => .close,
+            else => null,
+        },
+        .edit => |edit| switch (edit) {
+            .delete_previous, .delete_next => .remove,
+            else => null,
+        },
+        .enter, .chord, .control, .text, .none => null,
+    };
 }
 
 /// What a pressed key means to the app's rules; null when no rule gives it a meaning.
@@ -303,4 +339,41 @@ test "every keys reference row names its input including non-table input" {
     } else return error.MissingReferenceRow;
     try std.testing.expectEqualStrings("fold / expand tree", option.meaning);
     try std.testing.expectEqualSlices(keymap.ReferenceInput, &.{ .{ .key = .alt_left }, .{ .key = .alt_right } }, option.keys);
+}
+
+test "the image viewer reads arrows as steps, Backspace and Delete as remove, Escape as close, and nothing else" {
+    for ([_]struct { keymap.Press, ?image_viewer.Key }{
+        .{ .{ .key = .left }, .previous },
+        .{ .{ .key = .right }, .next },
+        .{ .{ .key = .escape }, .close },
+        .{ .{ .edit = .delete_previous }, .remove },
+        .{ .{ .edit = .delete_next }, .remove },
+        .{ .{ .key = .up }, null },
+        .{ .{ .key = .alt_left }, null },
+        .{ .{ .edit = .left }, null },
+        .{ .{ .edit = .tab }, null },
+        .{ .{ .text = "x" }, null },
+        .{ .enter, null },
+        .{ .chord, null },
+        .{ .control, null },
+        .{ .none, null },
+    }) |case| try std.testing.expectEqual(case[1], viewerKey(case[0]));
+}
+
+test "search reads Esc as close, Option-arrows as steps, Ctrl-C and Ctrl-S as the app's, Tab and newline as focus moves" {
+    for ([_]struct { keymap.Press, overview_search.Press }{
+        .{ .{ .key = .escape }, .close },
+        .{ .{ .key = .alt_up }, .step },
+        .{ .{ .key = .alt_down }, .step },
+        .{ .{ .key = .ctrl_c }, .app },
+        .{ .{ .key = .ctrl_s }, .app },
+        .{ .{ .key = .ctrl_x }, .key },
+        .{ .{ .key = .up }, .key },
+        .{ .{ .edit = .tab }, .focus },
+        .{ .{ .edit = .newline }, .focus },
+        .{ .{ .edit = .delete_word }, .key },
+        .{ .{ .text = "a" }, .text },
+        .{ .enter, .key },
+        .{ .chord, .key },
+    }) |case| try std.testing.expectEqual(case[1], searchPress(case[0]));
 }

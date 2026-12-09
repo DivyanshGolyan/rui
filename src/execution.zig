@@ -198,6 +198,43 @@ test "only a failure the quota caused carries the quota's words" {
     try std.testing.expect(quotaDetail(.{ .fail = .{ .code = .{ .named = "provider_quota" }, .quota = .{ .refusal = .quota } } }, &buffer).?.len > 0);
 }
 
+/// Why a validated model output could not be settled, and so what the shell does about it.
+pub const SettlementFailure = enum {
+    /// A control (a stop, an archive) settled the attempt first.
+    superseded,
+    /// The Store refused the decoded envelope as contradictory.
+    contradictory,
+    /// A Host summary called a tool, which its request asked it not to; the Operation asks again.
+    ask_again,
+    /// Anything else leaves the Store's state unknown.
+    fence,
+
+    pub fn of(err: anyerror) SettlementFailure {
+        return switch (err) {
+            error.SupersededByControl => .superseded,
+            error.InvalidProviderEnvelope => .contradictory,
+            error.SummaryCalledTool => .ask_again,
+            else => .fence,
+        };
+    }
+
+    /// A contradictory envelope was decoded but never accepted for settlement, so it proves nothing about the model.
+    pub fn provesModel(self: SettlementFailure) bool {
+        return self != .contradictory;
+    }
+};
+
+test "a settlement failure names what the shell does and whether the output proved the model" {
+    try std.testing.expectEqual(SettlementFailure.superseded, SettlementFailure.of(error.SupersededByControl));
+    try std.testing.expectEqual(SettlementFailure.contradictory, SettlementFailure.of(error.InvalidProviderEnvelope));
+    try std.testing.expectEqual(SettlementFailure.ask_again, SettlementFailure.of(error.SummaryCalledTool));
+    try std.testing.expectEqual(SettlementFailure.fence, SettlementFailure.of(error.OutOfMemory));
+    try std.testing.expect(SettlementFailure.superseded.provesModel());
+    try std.testing.expect(SettlementFailure.ask_again.provesModel());
+    try std.testing.expect(SettlementFailure.fence.provesModel());
+    try std.testing.expect(!SettlementFailure.contradictory.provesModel());
+}
+
 test "only an answered model 401 can claim a forced credential refresh" {
     const finished = struct {
         fn outcome(disposition: transport_policy.Disposition, status: u16) TransferOutcome {

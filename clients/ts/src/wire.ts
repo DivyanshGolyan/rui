@@ -822,6 +822,8 @@ export interface components {
                 tool_result: {
                     content: components["schemas"]["AvailableContent"];
                     presentation: components["schemas"]["ToolPresentation"];
+                    call: components["schemas"]["Decimal"];
+                    input: components["schemas"]["AvailableContent"];
                 };
             };
         } | {
@@ -1366,6 +1368,99 @@ export interface components {
             require_model?: true;
             preset?: string;
         };
+        Connection: {
+            name: string;
+            label: string;
+            base_url: string;
+            credential: {
+                /** @constant */
+                kind: "oauth";
+                authorize_url: string;
+                token_url: string;
+                client_id: string | {
+                    issued_at_sign_in: string;
+                };
+                scopes: string;
+                required_scope: string;
+                audience: string;
+                link: {
+                    name: string;
+                    from: {
+                        /** @constant */
+                        kind: "literal";
+                        value: string;
+                    } | {
+                        /** @constant */
+                        kind: "host_id";
+                    };
+                }[];
+            } | {
+                /** @constant */
+                kind: "openai-device";
+                client_id: string;
+                audience: string;
+            } | {
+                /** @constant */
+                kind: "key";
+                source: {
+                    /** @constant */
+                    kind: "saved";
+                } | {
+                    /** @constant */
+                    kind: "file";
+                    path: string;
+                } | {
+                    /** @constant */
+                    kind: "env";
+                    name: string;
+                } | {
+                    /** @constant */
+                    kind: "command";
+                    command: string;
+                };
+                /** @enum {string} */
+                placement: "bearer" | "x-api-key";
+            } | {
+                /** @constant */
+                kind: "none";
+            };
+            headers: {
+                name: string;
+                from: {
+                    /** @constant */
+                    kind: "claim";
+                    name: string;
+                } | {
+                    /** @constant */
+                    kind: "literal";
+                    value: string;
+                };
+            }[];
+            refusals: {
+                status: number;
+                body_contains: string;
+                /** @enum {string} */
+                means: "sign_in_required" | "key_rejected" | "refused_for_access";
+            }[];
+            formats: {
+                /** @enum {string} */
+                family: "responses" | "messages";
+                /** @enum {string} */
+                dialect: "openai-responses/1" | "openai-responses/2" | "openai-responses/3" | "anthropic-messages/1" | "open-responses/1";
+                path?: string;
+                web_search: boolean;
+            }[];
+            assign: {
+                models: ("all" | "native") | string[];
+                /** @enum {string} */
+                family: "responses" | "messages";
+            }[];
+            models: {
+                /** @enum {string} */
+                list: "catalog" | "openai" | "chatgpt_plan" | "anthropic";
+                allow?: string[];
+            };
+        };
         ConnectionEntry: {
             name: string;
             label: string;
@@ -1675,7 +1770,7 @@ export interface components {
              * Format: connection-list
              * @description Key connections this Host serves, each by its name.
              */
-            connections?: Record<string, never>[];
+            connections?: components["schemas"]["Connection"][];
             /** @description Removed connection names reserved from reuse. */
             retiredConnections?: string[];
         };

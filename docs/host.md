@@ -237,6 +237,8 @@ A connection may instead be a ChatGPT sign-in: an `oauth` credential speaking `o
 
 A Responses format's `dialect` names the exact request shape. `open-responses/1` is the [Open Responses](https://www.openresponses.org/specification) shape any Responses-compatible server accepts: top-level `instructions` and `tools`, and no provider compaction. Like `anthropic-messages/1`, its Sessions compact only when they have compaction instructions (`rui session configure --compaction-instructions`), and Rui then writes the summary itself. The `openai-responses/N` dialects add OpenAI's own input items (`compaction_trigger`, and from `/2` `additional_tools`), which other servers refuse; use them only with OpenAI's API and the ChatGPT sign-ins. A Session keeps the dialect it started with.
 
+The connection form's Request format chooses between the two: Open Responses (`open-responses/1`, where a new endpoint starts) and OpenAI Responses (`openai-responses/2`). Editing shows any `openai-responses/N` as OpenAI Responses and keeps the saved version unless you pick again. The choice is offered only for a connection with one Responses format.
+
 Test in the connection form lists the endpoint's models, then sends one real request in the connection's dialect (one instruction, one user message, one tool, low effort) to the first allowed listed model, or to the first allowed model named without `*` when there is no usable list. It reports whether the provider accepted that request, or its HTTP status and the provider's own error code and message. The request is billed like any other. Saving does not wait for Test, and a refused Test does not block it.
 
 A `base_url` is an absolute `https://` URL with no query, user name or fragment. A connection that sends a credential must use `https://`; only a `"kind": "none"` connection may use plain `http://`, and only to this machine (`localhost`, `127.0.0.1` or `[::1]`). A refused entry names its field and says what to write instead, for example `connections[0].base_url: needs https:// because a credential is sent there; http:// to this machine is only for "kind": "none"`. Every field is required: `name`, `label`, `base_url`, `credential`, `headers`, `refusals`, `formats`, `assign` and `models`, with `[]` for a list that is empty. A gateway on this machine that adds its own credentials looks like this:
@@ -249,6 +251,8 @@ A `base_url` is an absolute `https://` URL with no query, user name or fragment.
   "assign": [], "models": {"list": "openai"}
 }]}
 ```
+
+`openapi.json` describes this entry as the `Connection` schema, including every `dialect` this Rui version knows, so the TypeScript client's `HostSettings` type checks a program's connections as it is written. The Host still checks what a schema cannot, such as URLs, a dialect's family and an audience matching `base_url`.
 
 A document with no `connections` list adds no connection: OpenAI is served, or not, by the `providers` selection above.
 

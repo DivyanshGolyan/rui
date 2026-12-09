@@ -20,8 +20,9 @@ pub const Layer = union(enum) {
     }
 };
 
-pub const Target = enum { list, settings_row, input, back, connection, model, effort, info, latest, details, needs, tools, stop };
-pub const Field = enum { input, model, effort };
+pub const Target = enum { list, settings_row, feed, input, back, connection, model, effort, info, latest, details, needs, tools, stop };
+/// Where the chat's keys go: the feed's items, the chat box, or a footer choice.
+pub const Field = enum { feed, input, model, effort };
 pub const FooterField = enum { connection, model, effort };
 pub const FooterFocus = Field;
 pub const FooterInput = union(enum) { enter, escape, text, click: ?FooterField, other };
@@ -35,7 +36,7 @@ pub fn footerInput(focus: FooterFocus, has_effort: bool, input: FooterInput) Foo
     return switch (input) {
         .click => |field| .{ .focus = .input, .open_choice = field, .forward = field == null },
         .enter => switch (focus) {
-            .input => .{ .focus = .input, .forward = true },
+            .feed, .input => .{ .focus = focus, .forward = true },
             .model => .{ .focus = .input, .open_choice = .model },
             .effort => .{ .focus = .input, .open_choice = if (has_effort) .effort else null },
         },
@@ -126,6 +127,12 @@ pub const State = struct {
 
     pub fn signInOpen(self: State) bool {
         return self.layer.signInOpen();
+    }
+
+    /// The first-run sign-in: it covers the main screen while no default chat setting exists yet, so Esc cannot
+    /// leave it and the overview waits behind it.
+    pub fn firstRunSignIn(self: State, has_default: bool) bool {
+        return self.signInOpen() and !self.settingsOpen() and !has_default;
     }
 
     /// No dialog covers the panes.
@@ -230,6 +237,37 @@ pub const Input = union(enum) {
     pub const Mouse = enum { click, list_click, chat_click, divider_press, wheel, motion };
 };
 
+/// A mouse event as the root read it: what the terminal reported, and where on the drawn screen it fell.
+pub const Pointer = struct {
+    /// A wheel or trackpad scroll.
+    wheel: bool,
+    motion: bool,
+    /// A press of the left button without Alt.
+    left_press: bool,
+    /// Inside the drawn screen.
+    inside: bool,
+    /// The side of the side-by-side panes under it; null when no split is drawn there.
+    side: ?Side,
+    /// The one pane in front shows the list.
+    list_pane: bool,
+
+    pub const Side = enum { list, divider, chat };
+
+    /// What the event means to the app: a scroll or a move whatever else it was; a press on the list, the divider or
+    /// the chat; or else a plain click, which only a drawn target under it turns into an activation.
+    pub fn mouse(self: Pointer) Input.Mouse {
+        if (self.wheel) return .wheel;
+        if (self.motion) return .motion;
+        if (!self.left_press or !self.inside) return .click;
+        const side = self.side orelse return if (self.list_pane) .list_click else .chat_click;
+        return switch (side) {
+            .list => .list_click,
+            .divider => .divider_press,
+            .chat => .chat_click,
+        };
+    }
+};
+
 pub const Effects = struct {
     page: Page = .keep,
     focus: ?Focus = null,
@@ -272,6 +310,11 @@ pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
 pub const Layout = struct {
     split: bool,
     pane: Pane,
+
+    /// Whether the list is on screen: beside the pane in front, or as that pane.
+    pub fn showsList(self: Layout) bool {
+        return self.split or self.pane == .overview;
+    }
 };
 
 /// The layout the root's focus and clicks follow: a dialog's own pane when one is open.
@@ -297,6 +340,14 @@ pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
         else => true,
     });
     return if (chat_shown) .session else .overview;
+}
+
+/// The narrowest screen, in columns, that shows the list beside an open chat; a narrower one shows them in turn.
+pub const split_at = 100;
+
+/// Whether a screen this many columns wide shows the list beside an open chat.
+pub fn sideBySide(width: u16) bool {
+    return width >= split_at;
 }
 
 pub fn sidebarResizeAllowed(state: State, facts: Facts) bool {
@@ -335,8 +386,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             return .{ .footer = decision };
         },
         .footer_tab => |interaction| {
-            const order = [_]Target{ .input, .model, .effort };
-            const target = tabNext(order[0..if (interaction.has_effort) @as(usize, 3) else 2], currentFocus(state.*), interaction.reverse).?;
+            const order = [_]Target{ .feed, .input, .model, .effort };
+            const target = tabNext(order[0..if (interaction.has_effort) @as(usize, 4) else 3], currentFocus(state.*), interaction.reverse).?;
             const focus = focusFor(target, .{});
             state.area = focus.area;
             return focus.effects;
@@ -467,7 +518,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
 
     if (state.layer == .main and input == .mouse and !facts.frame.modal and facts.mouse_target != null and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click)) {
         const target = facts.mouse_target.?;
-        const focus = focusFor(if (target == .connection or target == .model or target == .effort) .input else target, .{ .redraw = true });
+        // A click in the feed acts on what it hits and leaves the keys in the chat box; only Shift+Tab gives the feed the keys.
+        const focus = focusFor(if (target == .connection or target == .model or target == .effort or target == .feed) .input else target, .{ .redraw = true });
         state.area = focus.area;
         return focus.effects;
     }
@@ -499,6 +551,7 @@ pub fn currentFocus(state: State) Target {
         .settings_row => .settings_row,
         .button => |target| target,
         .main => switch (state.field) {
+            .feed => .feed,
             .input => .input,
             .model => .model,
             .effort => .effort,
@@ -520,8 +573,9 @@ fn focusFor(target: Target, base: Effects) Focused {
             effects.focus = .list;
             return .{ .area = .settings_row, .effects = effects };
         },
-        .input, .model, .effort => {
+        .feed, .input, .model, .effort => {
             effects.field = switch (target) {
+                .feed => .feed,
                 .input => .input,
                 .model => .model,
                 .effort => .effort,
@@ -1174,4 +1228,56 @@ test "Escape in Settings closes the Keys page, then a choice, then goes to a can
         try std.testing.expectEqualDeep(open.route, effects.route);
         try std.testing.expectEqual(open.stays, state.layer.settingsOpen());
     }
+}
+
+test "a screen shows the list beside an open chat from the split width up" {
+    for ([_]struct { width: u16, wide: bool }{
+        .{ .width = 0, .wide = false },
+        .{ .width = 46, .wide = false },
+        .{ .width = split_at - 1, .wide = false },
+        .{ .width = split_at, .wide = true },
+        .{ .width = 140, .wide = true },
+    }) |case| try std.testing.expectEqual(case.wide, sideBySide(case.width));
+}
+
+test "only a sign-in over the main screen with no default chat setting is the first run" {
+    const layers = [_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } }, .{ .sign_in = .{ .over = .settings } } };
+    for (layers, 0..) |layer, at| for ([_]bool{ false, true }) |has_default| {
+        const state: State = .{ .layer = layer };
+        try std.testing.expectEqual(at == 2 and !has_default, state.firstRunSignIn(has_default));
+    };
+}
+
+test "a pointer is a scroll or a move first, then a left press inside lands on the list, divider or chat, and anything else is a plain click" {
+    const press: Pointer = .{ .wheel = false, .motion = false, .left_press = true, .inside = true, .side = null, .list_pane = false };
+    const Row = struct { Pointer, Input.Mouse };
+    var rows = [_]Row{
+        .{ press, .chat_click },
+        .{ press, .list_click },
+        .{ press, .list_click },
+        .{ press, .divider_press },
+        .{ press, .chat_click },
+        .{ press, .click },
+        .{ press, .click },
+        .{ press, .motion },
+        .{ press, .wheel },
+        .{ press, .wheel },
+    };
+    rows[1][0].list_pane = true;
+    rows[2][0].side = .list;
+    rows[3][0].side = .divider;
+    rows[4][0] = .{ .wheel = false, .motion = false, .left_press = true, .inside = true, .side = .chat, .list_pane = true };
+    rows[5][0].left_press = false;
+    rows[6][0].inside = false;
+    rows[7][0].motion = true;
+    rows[8][0].wheel = true;
+    rows[9][0] = .{ .wheel = true, .motion = true, .left_press = false, .inside = false, .side = .divider, .list_pane = true };
+    for (rows) |row| try std.testing.expectEqual(row[1], row[0].mouse());
+}
+
+test "the list is on screen beside a split pane or as the overview pane" {
+    for (std.enums.values(Pane)) |pane| for ([_]bool{ false, true }) |split| {
+        const layout_: Layout = .{ .split = split, .pane = pane };
+        try std.testing.expectEqual(split or pane == .overview, layout_.showsList());
+    };
 }

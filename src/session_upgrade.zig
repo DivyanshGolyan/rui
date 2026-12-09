@@ -57,6 +57,28 @@ pub fn relaunch(outcome: Outcome, has_guidance: bool) bool {
     };
 }
 
+/// What the open chat is doing when an Upgrade asks: typed work not yet run, and workers not yet joined.
+pub const Busy = struct {
+    /// A typed chat edit waits to be saved, or a typed command waits to run.
+    queued: bool = false,
+    /// A typed command's inspection runs.
+    inspecting: bool = false,
+    /// A worker runs, or ended and is not yet joined: the chat's read, its send and its skills read.
+    reading: bool = false,
+    sending: bool = false,
+    loading_skills: bool = false,
+
+    /// An Upgrade may start only with no typed work waiting or running, so it never drops an edit or a command.
+    pub fn admits(self: Busy) bool {
+        return !self.queued and !self.inspecting;
+    }
+
+    /// The chat is at rest for an Upgrade only with every worker joined.
+    pub fn atRest(self: Busy) bool {
+        return !self.reading and !self.sending and !self.loading_skills;
+    }
+};
+
 pub const Upgrade = struct {
     available: ?upgrade_status.Version = null,
     run: ?upgrade_status.Run = null,
@@ -238,4 +260,19 @@ test "after an update an addressed chat reads itself once, settling a finished r
         try std.testing.expectEqual(upgrade.phase(false), chat.phase(upgrade));
         if (reader == .idle) try std.testing.expectEqual(Chat.Reread.none, chat.reread(upgrade, reader));
     };
+}
+
+test "an Upgrade starts only with no typed work, and waits for every worker to be joined" {
+    for (0..32) |bits| {
+        const busy: Busy = .{
+            .queued = bits & 1 != 0,
+            .inspecting = bits & 2 != 0,
+            .reading = bits & 4 != 0,
+            .sending = bits & 8 != 0,
+            .loading_skills = bits & 16 != 0,
+        };
+        errdefer std.debug.print("busy={any}\n", .{busy});
+        try std.testing.expectEqual(bits & 3 == 0, busy.admits());
+        try std.testing.expectEqual(bits & 28 == 0, busy.atRest());
+    }
 }

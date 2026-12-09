@@ -57,11 +57,38 @@ pub const Edges = struct {
     leave: []const u8 = "",
 };
 
-/// Lays `content` centred on a cleared screen of page ground: while a dialog is open it is the only thing shown. When the
-/// screen is large enough the content sits in the composer's closed box, lit, since the keyboard is in the dialog, with
-/// `edges` on its top and bottom edges.
-pub fn lay(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size, edges: Edges) std.mem.Allocator.Error!vxfw.Surface {
-    const at = origin(size, content.size);
+/// What a dialog keeps while one page of it stays open on one screen size: the box it last drew and the row its top edge
+/// sits on. The box only grows while the page stays, and its top edge stays put, so a row selected, a line typed or a
+/// status that comes and goes never shrinks or moves the box under the person; only the bottom edge moves when the content
+/// grows. A new page, or a resized screen, measures afresh and centres again.
+pub const Hold = struct {
+    page: ?u32 = null,
+    screen: vxfw.Size = .{},
+    box: vxfw.Size = .{},
+    top: u16 = 0,
+
+    /// Lays `content` on a cleared screen of page ground: while a dialog is open it is the only thing shown. When the
+    /// screen is large enough the content sits in the composer's closed box, lit, since the keyboard is in the dialog, with
+    /// `edges` on its top and bottom edges. `page` names what the content shows; a different value starts a new hold.
+    pub fn lay(self: *Hold, ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size, edges: Edges, page: u32) std.mem.Allocator.Error!vxfw.Surface {
+        if (self.page != page or !std.meta.eql(self.screen, size)) self.* = .{ .page = page, .screen = size, .top = @intCast(origin(size, content.size).row) };
+        self.box = .{ .width = @max(self.box.width, content.size.width), .height = @max(self.box.height, content.size.height) };
+        // A box grown past the bottom of the room moves up just enough to fit.
+        const room_bottom = size.height - if (framed(size)) inset.height else 0;
+        self.top = @min(self.top, room_bottom -| self.box.height);
+        const at: vxfw.RelativePoint = .{ .row = self.top, .col = origin(size, self.box).col };
+        if (std.meta.eql(content.size, self.box)) return layAt(ctx, owner, look, content, size, edges, at);
+        var held = try vxfw.Surface.init(ctx.cell_arena, owner, self.box);
+        @memset(held.buffer, .{ .style = look.ground });
+        const inside = try ctx.arena.alloc(vxfw.SubSurface, 1);
+        inside[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = content };
+        held.children = inside;
+        held.cursor = content.cursor;
+        return layAt(ctx, owner, look, held, size, edges, at);
+    }
+};
+
+fn layAt(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size, edges: Edges, at: vxfw.RelativePoint) std.mem.Allocator.Error!vxfw.Surface {
     var cover = try vxfw.Surface.init(ctx.cell_arena, owner, size);
     @memset(cover.buffer, .{ .style = look.ground });
     const children = try ctx.arena.alloc(vxfw.SubSurface, if (framed(size)) 2 else 1);
@@ -69,6 +96,11 @@ pub fn lay(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.
     if (framed(size)) children[1] = .{ .origin = .{ .row = at.row - inset.height, .col = at.col - inset.width }, .surface = try card(ctx, owner, look, content.size, edges) };
     cover.children = children;
     return cover;
+}
+
+/// Lays `content` centred, with nothing held between frames (tests of the box itself).
+fn lay(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size, edges: Edges) std.mem.Allocator.Error!vxfw.Surface {
+    return layAt(ctx, owner, look, content, size, edges, origin(size, content.size));
 }
 
 fn card(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Size, edges: Edges) std.mem.Allocator.Error!vxfw.Surface {
@@ -175,6 +207,43 @@ test "A dialog's box carries its title on the top edge and its leave key on the 
             try std.testing.expect(box.readCell(end - 1, box.size.height - 1).style.eql(look.quiet));
             try std.testing.expectEqualStrings(" ", box.readCell(end, box.size.height - 1).char.grapheme);
         }
+    }
+}
+
+test "a held dialog box only grows while its page stays open, keeps its top edge, and measures afresh on a new page or screen" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const blank: vxfw.Text = .{ .text = "" };
+    const look: Look = .of(.{ .unicode = true });
+    const ctx: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 100, .height = 40 }, .cell_size = .{} };
+    var hold: Hold = .{};
+    const Step = struct { content: vxfw.Size, page: u32 = 1, screen: vxfw.Size = .{ .width = 100, .height = 40 }, box: vxfw.Size, top: u16 };
+    for ([_]Step{
+        // Opens centred on its content.
+        .{ .content = .{ .width = 30, .height = 10 }, .box = .{ .width = 30, .height = 10 }, .top = 15 },
+        // A wider row (an action that appears) widens the box; the top edge stays.
+        .{ .content = .{ .width = 40, .height = 10 }, .box = .{ .width = 40, .height = 10 }, .top = 15 },
+        // Content that shrinks (a status line that goes away) leaves the box as it was.
+        .{ .content = .{ .width = 30, .height = 8 }, .box = .{ .width = 40, .height = 10 }, .top = 15 },
+        // Taller content grows the box downward only.
+        .{ .content = .{ .width = 30, .height = 20 }, .box = .{ .width = 40, .height = 20 }, .top = 15 },
+        // Past the room's bottom, the box moves up just enough to fit inside the frame.
+        .{ .content = .{ .width = 30, .height = 30 }, .box = .{ .width = 40, .height = 30 }, .top = 8 },
+        // Another page measures afresh and centres.
+        .{ .content = .{ .width = 20, .height = 6 }, .page = 2, .box = .{ .width = 20, .height = 6 }, .top = 17 },
+        // So does a resized screen.
+        .{ .content = .{ .width = 20, .height = 6 }, .page = 2, .screen = .{ .width = 80, .height = 24 }, .box = .{ .width = 20, .height = 6 }, .top = 9 },
+    }) |step| {
+        const content = try vxfw.Surface.init(a, blank.widget(), step.content);
+        const layer = try hold.lay(ctx, blank.widget(), look, content, step.screen, .{}, step.page);
+        const held = layer.children[0];
+        try std.testing.expectEqual(step.box, held.surface.size);
+        try std.testing.expectEqual(@as(i17, step.top), held.origin.row);
+        try std.testing.expectEqual(@as(i17, @intCast((step.screen.width - step.box.width) / 2)), held.origin.col);
+        // The box and its frame stay on the screen.
+        try std.testing.expect(held.origin.row >= inset.height and held.origin.row + step.box.height + inset.height <= step.screen.height);
+        if (!std.meta.eql(content.size, step.box)) try std.testing.expectEqual(content.size, held.surface.children[0].surface.size);
     }
 }
 

@@ -445,3 +445,14 @@ test "CLI-23 an edit changes only what it names" {
     try std.testing.expectError(error.InvalidPreferenceModel, apply(saved, .{ .model = .{ .set = "two words" } }, null, &readiness));
     try std.testing.expectError(error.UnsupportedPreferenceProvider, apply(saved, .{ .provider = .{ .set = "retired" } }, null, &readiness));
 }
+
+test "an edit is refused before any write when it names a malformed connection, model or Store" {
+    const cases = .{
+        .{ Edit{ .provider = .{ .set = "bad!connection" } }, error.UnsupportedPreferenceProvider },
+        .{ Edit{ .model = .{ .set = "two words" } }, error.InvalidPreferenceModel },
+        .{ Edit{ .store = .{ .set = "relative-store" } }, error.InvalidPreferenceStore },
+        .{ Edit{ .store = .{ .set = "/store\x1bname" } }, error.InvalidPreferenceStore },
+    };
+    inline for (cases) |case| try std.testing.expectError(case[1], validateEdit(case[0]));
+    try validateEdit(.{ .provider = .{ .set = "codex" }, .model = .{ .set = "gpt-6-luna" }, .store = .{ .set = "/store" } });
+}

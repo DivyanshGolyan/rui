@@ -42,6 +42,17 @@ pub fn frame(arena: std.mem.Allocator, codec: Codec, session_model: []const u8, 
     return .{ .bytes = dropped.written(), .dropped_reasoning = reasoning };
 }
 
+/// Frames an imported head's `summary` for a Session that sends `session_model` through `codec`:
+/// the one text reply a Host's compaction summary is, which the live decoder reads back as the
+/// plain message a Host summary settles as. A head carries no reasoning, so nothing is dropped.
+pub fn frameSummary(arena: std.mem.Allocator, codec: Codec, session_model: []const u8, summary: []const u8) error{OutOfMemory}!Framed {
+    return frame(arena, codec, session_model, &.{
+        .dialect = @tagName(codecs.dialect(codec)),
+        .model = session_model,
+        .replies = &.{.{ .text = summary }},
+    });
+}
+
 /// Reasoning replays only to the provider and model that wrote it.
 fn keepsReasoning(codec: Codec, session_model: []const u8, assistant: *const import_transcript.Assistant) bool {
     return std.mem.eql(u8, assistant.dialect, @tagName(codecs.dialect(codec))) and std.mem.eql(u8, assistant.model, session_model);

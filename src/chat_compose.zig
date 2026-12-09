@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Kind = @import("submission_state.zig").Kind;
+const MessageRejection = @import("protocol.zig").MessageRejection;
 
 /// How a send ended, as far as the chat's answer depends on it.
 pub const Ended = union(enum) {
@@ -12,6 +13,17 @@ pub const Ended = union(enum) {
     rejected: struct { kind: Kind, first: bool, retry_gone: bool, unserved: bool },
     failed: struct { first_not_sent: bool, too_large: bool },
 };
+
+/// How a refused send ended, from the Host's code: `retry_unavailable` says the retry is gone, and the model capability
+/// code says the connection's provider cannot serve the message.
+pub fn refusedWith(kind: Kind, first: bool, code: []const u8) Ended {
+    return .{ .rejected = .{
+        .kind = kind,
+        .first = first,
+        .retry_gone = std.mem.eql(u8, code, "retry_unavailable"),
+        .unserved = std.mem.eql(u8, code, @tagName(MessageRejection.model_capability_unavailable)),
+    } };
+}
 
 pub const Show = union(enum) {
     /// No send ended; any held failure stays.
@@ -69,4 +81,20 @@ test "every way a send ends shows one answer" {
         const want: Show = if (first_not_sent) .first_failure else if (too_large) .too_large else .cleared;
         try std.testing.expectEqual(want, ended(.{ .failed = .{ .first_not_sent = first_not_sent, .too_large = too_large } }));
     };
+}
+
+test "a refused message names the unserved provider and a refused retry is dropped only for their own codes" {
+    const Case = struct { code: []const u8, retry_gone: bool, unserved: bool };
+    for ([_]Case{
+        .{ .code = "retry_unavailable", .retry_gone = true, .unserved = false },
+        .{ .code = "model_capability_unavailable", .retry_gone = false, .unserved = true },
+        .{ .code = "invalid_request", .retry_gone = false, .unserved = false },
+        .{ .code = "", .retry_gone = false, .unserved = false },
+    }) |case| for (std.enums.values(Kind)) |kind| for ([_]bool{ false, true }) |first| {
+        errdefer std.debug.print("code={s} kind={s} first={}\n", .{ case.code, @tagName(kind), first });
+        const end = refusedWith(kind, first, case.code);
+        try std.testing.expectEqual(Ended{ .rejected = .{ .kind = kind, .first = first, .retry_gone = case.retry_gone, .unserved = case.unserved } }, end);
+    };
+    try std.testing.expectEqual(Show{ .rejection = .unserved }, ended(refusedWith(.message, false, "model_capability_unavailable")));
+    try std.testing.expectEqual(Show{ .rejection = .code }, ended(refusedWith(.decision, false, "model_capability_unavailable")));
 }

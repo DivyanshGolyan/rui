@@ -18,6 +18,25 @@ pub const How = union(enum) { enter, pick: Pick };
 
 pub const Accepted = struct { pick: Pick };
 
+/// What Tab beside a drawn row needs to take it: the menu takes the row, the draft holds something, and no consent card
+/// asks. The chat's key step and the app's focus move both ask it, so Tab takes the row or moves focus by one rule.
+pub const Tab = struct {
+    row: bool,
+    typed: bool,
+    asking: bool,
+
+    pub fn takes(self: Tab) bool {
+        return self.row and self.typed and !self.asking;
+    }
+};
+
+/// The row Enter or Tab takes from what the menu accepts: none while the draft holds a rejected edit, so the key keeps the
+/// editor's refusal.
+pub fn rowTaken(offered: ?Accepted, rejected: bool) ?Accepted {
+    if (rejected) return null;
+    return offered;
+}
+
 pub const Waiting = struct { revision: u64, rows: u16 };
 pub const Frame = union(enum) { ranked: *commands.Shown, waiting: Waiting };
 
@@ -760,4 +779,24 @@ test "slash_menu runtime baseline sequences preserve exact first rows and drawn 
             }
         }
     }
+}
+
+test "Tab takes a drawn row only when the menu takes it, the draft holds something and no card asks" {
+    const flags = [_]bool{ false, true };
+    for (flags) |row| for (flags) |typed| for (flags) |asking| {
+        errdefer std.debug.print("row={} typed={} asking={}\n", .{ row, typed, asking });
+        try std.testing.expectEqual(row and typed and !asking, (Tab{ .row = row, .typed = typed, .asking = asking }).takes());
+    };
+}
+
+test "a rejected draft takes no drawn row with Enter or a pick, and an accepted one takes what the menu accepts" {
+    var held: MenuTest = undefined;
+    held.init(.drawn);
+    const drawn = held.menu.drawnPick().?;
+    for ([_]How{ .enter, .{ .pick = drawn } }) |how| for ([_]bool{ false, true }) |rejected| {
+        errdefer std.debug.print("how={s} rejected={}\n", .{ @tagName(how), rejected });
+        const want = if (rejected) null else held.menu.accepting(held.source, how);
+        try std.testing.expect(rejected or want != null);
+        try std.testing.expectEqual(want, rowTaken(held.menu.accepting(held.source, how), rejected));
+    };
 }

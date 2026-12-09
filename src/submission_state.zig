@@ -161,3 +161,24 @@ test "every progress event, from every state and publication, moves the original
         try std.testing.expectEqual(want, progress);
     };
 }
+
+test "an exit guide names how to recover what it holds, and an accepted one says not to resend it" {
+    const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
+    const cases = [_]struct { Recovery, []const u8 }{
+        .{ .none, "" },
+        .{ .{ .not_sent = .message }, "rui: Message was not sent: capture did not begin. You may submit it again; no recovery record was published for this attempt.\n" },
+        .{ .{ .not_sent = .session_retry }, "rui: Session retry was not sent: capture did not begin. You may submit it again; no recovery record was published for this attempt.\n" },
+        .{ .{ .uncertain = key }, "rui: Capture not confirmed. Inspect rui request list for reserved key " ++ key ++ "; reservation does not prove publication. Recover only that original, never replacement input.\n" },
+        .{ .{ .saved = .{ .original = .{ .kind = .decision, .key = key }, .rejected = true } }, "rui: Original request rejected. Use rui request inspect " ++ key ++ " to inspect its saved outcome.\n" },
+        .{ .{ .saved = .{ .original = .{ .kind = .decision, .key = key }, .rejected = false } }, "rui: Decision not confirmed. Use rui request recover " ++ key ++ " to retry the exact original; do not resubmit it.\n" },
+        .{ .{ .accepted = .{ .kind = .message, .key = key } }, "rui: Message accepted; do not resubmit it. Use rui request read-result " ++ key ++ " for the same Message's answer.\n" },
+        .{ .{ .accepted = .{ .kind = .session_retry, .key = key } }, "rui: Session retry accepted; do not repeat it. Use rui request inspect " ++ key ++ " to inspect the same saved admission.\n" },
+        .{ .{ .accepted = .{ .kind = .decision, .key = key } }, "rui: Decision accepted; do not repeat it. Use rui request inspect " ++ key ++ " to inspect the same saved admission.\n" },
+    };
+    for (cases) |case| {
+        var bytes: [512]u8 = undefined;
+        var out = std.Io.Writer.fixed(&bytes);
+        try writeGuide(case[0], &out);
+        try std.testing.expectEqualStrings(case[1], out.buffered());
+    }
+}

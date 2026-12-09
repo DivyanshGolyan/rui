@@ -1,6 +1,8 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const keymap = @import("keymap.zig");
+const session_keys = @import("session_keys.zig");
+const tui_keys = @import("tui_keys.zig");
 const Key = keymap.Key;
 const Press = keymap.Press;
 const Selection = keymap.Selection;
@@ -48,8 +50,35 @@ pub fn isEnter(value: vaxis.Key) bool {
     return value.matchExact(vaxis.Key.enter, .{});
 }
 
-pub fn isDelete(value: vaxis.Key) bool {
+fn isDelete(value: vaxis.Key) bool {
     return value.matchExact(vaxis.Key.delete, .{});
+}
+
+/// A screen's own letter, as the Keys page lists it: the plain letter with no modifier held.
+fn isLetter(value: vaxis.Key, comptime action: keymap.Local) bool {
+    return value.matchExact(keymap.letter(action), .{});
+}
+
+/// The image paste key: Ctrl-V everywhere, and Cmd-V where the platform has a command key or Alt-V where it does not, for
+/// terminals that keep Ctrl-V for their own text paste, as Windows Terminal does. macOS's Option-V types a character.
+fn isPasteImage(value: vaxis.Key, command_key: bool) bool {
+    return value.matchExact('v', .{ .ctrl = true }) or value.matchExact(0x16, .{}) or
+        (command_key and value.matchExact('v', .{ .super = true })) or
+        (!command_key and value.matchExact('v', .{ .alt = true }));
+}
+
+/// The chat box's input for an event: what the key means, and the action the session table binds it to. `command_key`
+/// says whether the platform has a command key for the image paste.
+pub fn sessionInput(event: vaxis.vxfw.Event, command_key: bool) session_keys.Input {
+    return switch (event) {
+        .paste_start => .{ .key = .paste_start },
+        .paste_end => .{ .key = .paste_end },
+        .key_press => |key| if (isPasteImage(key, command_key)) .{ .key = .paste_image } else if (named(key)) |name| tui_keys.sessionInput(name) else if (isEnter(key)) .{ .key = .enter } else if (isLetter(key, .start_host)) .{ .key = .host_start } else if (key.matchExact(vaxis.Key.backspace, .{})) .{ .key = .backspace } else if (isDelete(key)) .{ .key = .delete } else switch (selectKey(tui_keys.session, key)) {
+            .text => .{ .key = .text },
+            else => .{ .key = .other },
+        },
+        else => unreachable,
+    };
 }
 
 pub fn classify(value: vaxis.Key) Press {
@@ -125,6 +154,8 @@ test "a choice takes its arrows and Enter, the screen's keys and typing, and ref
         .{ .bytes = "\x1b[6~", .expected = .{ .action = .page_down } },
         .{ .bytes = "\x07", .expected = .refused },
         .{ .bytes = "\x12", .expected = .{ .action = .ctrl_r } },
+        .{ .bytes = "\x1b[114;5u", .expected = .{ .action = .ctrl_r } },
+        .{ .bytes = "\x1b[27;5;114~", .expected = .{ .action = .ctrl_r } },
         .{ .bytes = "a", .expected = .text },
         .{ .bytes = "/", .expected = .text },
         .{ .bytes = "\xc3\xa9", .expected = .text },
@@ -289,5 +320,28 @@ test "every encoding a terminal sends for a chat key reads as that one key, and 
             try std.testing.expect(actual == .text);
             try std.testing.expectEqualStrings(expected.text, actual.text);
         } else try std.testing.expectEqual(expected, actual);
+    }
+}
+
+test "the Host start letter and the image paste key match their own chord alone, on either platform" {
+    try std.testing.expect(isLetter(.{ .codepoint = keymap.letter(.start_host) }, .start_host));
+    try std.testing.expect(!isLetter(.{ .codepoint = keymap.letter(.start_host), .mods = .{ .ctrl = true } }, .start_host));
+    try std.testing.expect(!isLetter(.{ .codepoint = 'R' }, .start_host));
+    try std.testing.expect(!isLetter(.{ .codepoint = keymap.letter(.check) }, .start_host));
+    const Case = struct { key: vaxis.Key, command_key: bool, pastes: bool };
+    for ([_]Case{
+        .{ .key = .{ .codepoint = 'v', .mods = .{ .ctrl = true } }, .command_key = true, .pastes = true },
+        .{ .key = .{ .codepoint = 'v', .mods = .{ .ctrl = true } }, .command_key = false, .pastes = true },
+        .{ .key = .{ .codepoint = 0x16 }, .command_key = true, .pastes = true },
+        .{ .key = .{ .codepoint = 'v', .mods = .{ .super = true } }, .command_key = true, .pastes = true },
+        .{ .key = .{ .codepoint = 'v', .mods = .{ .super = true } }, .command_key = false, .pastes = false },
+        .{ .key = .{ .codepoint = 'v', .mods = .{ .alt = true } }, .command_key = false, .pastes = true },
+        .{ .key = .{ .codepoint = 'v', .mods = .{ .alt = true } }, .command_key = true, .pastes = false },
+        .{ .key = .{ .codepoint = 'v', .mods = .{ .ctrl = true, .shift = true } }, .command_key = false, .pastes = false },
+        .{ .key = .{ .codepoint = 'v', .mods = .{ .alt = true, .shift = true } }, .command_key = false, .pastes = false },
+        .{ .key = .{ .codepoint = 'v', .text = "v" }, .command_key = false, .pastes = false },
+    }) |case| {
+        errdefer std.debug.print("key={any} command_key={}\n", .{ case.key, case.command_key });
+        try std.testing.expectEqual(case.pastes, isPasteImage(case.key, case.command_key));
     }
 }

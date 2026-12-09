@@ -51,6 +51,7 @@ test {
     _ = @import("GroupedList.zig");
     _ = @import("sign_in_handoff.zig");
     _ = @import("sign_in_browser.zig");
+    _ = @import("sign_in_receipts.zig");
     _ = @import("connection_receipts.zig");
     _ = @import("overview_options.zig");
     _ = @import("GroupedList_press_tests.zig");
@@ -71,6 +72,7 @@ test {
     _ = @import("DocumentView.zig");
     _ = @import("FeedView.zig");
     _ = @import("Root.zig");
+    _ = @import("focus_place.zig");
     _ = @import("root_focus_owner_tests.zig");
     _ = @import("root_clipboard_tests.zig");
     _ = @import("Chip.zig");

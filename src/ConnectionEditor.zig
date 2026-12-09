@@ -32,6 +32,7 @@ pub const Look = struct { style: Panel.Style = .{}, unicode: bool = true };
 
 const Field = form_core.Field;
 const Authentication = form_core.Authentication;
+const RequestFormat = form_core.RequestFormat;
 
 /// What the person chose in this form.
 form: form_core.State,
@@ -108,7 +109,7 @@ fn editor(self: *Self, field: Field) ?*Editor {
     return switch (field) {
         .label => &self.label,
         .url => &self.url,
-        .authentication => null,
+        .authentication, .format => null,
         .source => if (self.form.authentication.sourceLabel() != null) &self.source else null,
     };
 }
@@ -202,6 +203,9 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
     if (index == @backingInt(Field.authentication)) {
         const first: usize = if (self.form.screen == .add) 1 else 0;
         self.panel.openChoice(Authentication.labels[first..], @backingInt(self.form.authentication) - first);
+    } else if (index == @backingInt(Field.format)) {
+        const format = self.form.format orelse return;
+        self.panel.openChoice(&RequestFormat.labels, @backingInt(format));
     } else if (index >= self.fields.len) {
         const at = index - self.fields.len;
         const cancel_index: usize = if (self.form.screen == .remove) 0 else if (self.backend.check != null) 2 else 1;
@@ -209,15 +213,25 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
     }
 }
 
-fn pick(raw: *anyopaque, _: *vxfw.EventContext, _: usize, index: usize) !void {
+fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (field == @backingInt(Field.format)) {
+        const format: RequestFormat = @fromBackingInt(@intCast(index));
+        if (self.form.format == null or self.form.format.? == format) return;
+        // The request shape is what Test checks, so a different shape needs a new test.
+        self.updateCheck(.invalidate);
+        self.form.format = format;
+        self.issue = null;
+        self.failure = null;
+        return;
+    }
     const mode: Authentication = @fromBackingInt(@intCast(index + @as(usize, if (self.form.screen == .add) 1 else 0)));
     if (mode != self.form.authentication) {
         self.updateCheck(.invalidate);
         self.wipeSource();
         self.form.authentication = mode;
         // Tab can traverse the form before the selected source is painted.
-        self.fields[@backingInt(Field.source)].visible = mode.sourceLabel() != null;
+        self.fields[@backingInt(Field.source)].selectable = mode.sourceLabel() != null;
         self.issue = null;
         self.failure = null;
     }
@@ -252,11 +266,12 @@ fn perform(self: *Self, action: Action) !void {
     const label = self.labelValue();
     const url = self.url.text();
     const change: host.ConnectionChange = switch (self.form.screen) {
-        .add => .{ .add = .{ .label = label, .base_url = url, .credential = credential.? } },
+        .add => .{ .add = .{ .label = label, .base_url = url, .credential = credential.?, .dialect = self.form.dialectChange().? } },
         .edit => |saved| .{ .edit = .{ .expected = saved.target.revision, .patch = .{
             .label = if (saved.target.label.eql(label)) null else label,
             .base_url = if (saved.base_url.eql(url)) null else url,
             .credential = credential,
+            .dialect = self.form.dialectChange(),
         } } },
         .remove => |target| .{ .remove = target.revision },
     };
@@ -322,9 +337,9 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     var buffer: [endpoint_bytes]u8 = undefined;
     const request = connection.previewResponsesUrl(&buffer, self.url.text(), path, keyless) orelse return null;
     const prefix = "Request URL: ";
-    const width = ctx.max.size().width -| 3;
+    const width = Panel.valueEnd(ctx.max.size().width) -| 3;
     if (width <= prefix.len) return null;
-    // Keep room for the form even at the Host's full URL bound.
+    // At most two lines: a long URL keeps its end, where the path Rui adds shows.
     const limit: u16 = @intCast(@min(@as(usize, width) * 2 - prefix.len, std.math.maxInt(u16)));
     const visible = line.fit(ctx, request, limit).text;
     if (visible.len == request.len) return try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, request });
@@ -342,21 +357,25 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .{ .label = "Name", .value = self.labelValue(), .selectable = !removing },
         .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
         .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = !removing },
-        .{ .label = source_label orelse "", .value = "", .visible = !removing and source_label != null },
+        // The key source keeps its row whatever the sign-in, so choosing one never moves the rows below.
+        .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
+        .{ .label = "Request format", .value = if (self.form.format) |format| RequestFormat.labels[@backingInt(format)] else "", .visible = self.form.format != null },
     };
     var caret: ?struct { field: usize, col: u16 } = null;
     const active = self.activeEditor();
     for (std.enums.values(Field), &self.fields) |field, *row| {
         if (self.form.submitted) row.selectable = false;
         if (self.editor(field)) |input| {
+            // A field that can be typed into keeps the whole value width from the first frame, so typing never widens the dialog.
+            row.reserve = width;
             const shown = try view(ctx, input, field == .source and self.form.authentication.masked(), active == field, width);
             if (field != .label or !self.label_kept_outside_editor or input.text().len != 0) row.value = shown.text;
             if (active == field and width > 0) caret = .{ .field = @backingInt(field), .col = Panel.value_column + shown.caret };
         }
     }
-    const subtitle: ?[]const u8 = if (self.form.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
+    const status: ?[]const u8 = if (self.form.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
         failure.message.slice()
-    else if (removing) @as(?[]const u8, "Chats stay readable. This route stops serving after the saved change is applied.") else switch (self.form.check) {
+    else if (removing) @as(?[]const u8, "Chats stay readable. The Host restarts to stop serving it.") else switch (self.form.check) {
         .idle => try self.requestPreview(ctx),
         .pending => "Testing connection…",
         .finished => |message| message,
@@ -369,13 +388,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     // The action row starts at column 3 and leaves five cells between buttons.
     var action_width: usize = 3 + 5 * (actions.len -| 1);
     for (actions) |action| action_width += ctx.stringWidth(action);
+    const first_choice: usize = if (self.form.screen == .add) 1 else 0;
     self.panel.present(.{
-        .title = switch (self.form.screen) {
-            .add => "Add custom endpoint",
-            .edit => "Edit connection",
-            .remove => "Remove connection?",
-        },
-        .subtitle = subtitle,
+        .title = self.title(),
+        .show_title = false,
+        .status = status orelse "",
+        .overlay_choices = true,
+        // Name, Base URL, Authentication, then its longest list and the list's bottom rule.
+        .reserve_rows = if (removing) 0 else @intCast(3 + Authentication.labels.len - first_choice + 1),
+        .action_gap = 1,
         .top_rule = false,
         .unicode = self.look.unicode,
         .style = self.look.style,
@@ -392,6 +413,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         surface.cursor = .{ .row = row, .col = position.col };
     };
     return surface;
+}
+
+/// The form's name, which the dialog writes on its box edge.
+pub fn title(self: *const Self) []const u8 {
+    return switch (self.form.screen) {
+        .add => "Add custom endpoint",
+        .edit => "Edit connection",
+        .remove => "Remove connection?",
+    };
 }
 
 const TestDriver = struct {
@@ -435,16 +465,14 @@ const TestDriver = struct {
 
     fn previewDraws(self: *TestDriver, width: u16, request: []const u8) !bool {
         const surface = try self.frame(width, 30);
-        for (surface.children) |child| {
-            var text: std.Io.Writer.Allocating = .init(self.arena.allocator());
-            for (0..child.surface.size.height) |row_index| {
-                for (0..child.surface.size.width) |col| {
-                    try text.writer.writeAll(child.surface.readCell(@intCast(col), @intCast(row_index)).char.grapheme);
-                }
-            }
-            if (std.mem.indexOf(u8, text.written(), request) != null) return true;
+        // The status line may wrap: join the rows, each without its trailing blanks.
+        var text: std.Io.Writer.Allocating = .init(self.arena.allocator());
+        for (0..surface.size.height) |row_index| {
+            var cells: std.Io.Writer.Allocating = .init(self.arena.allocator());
+            for (3..surface.size.width) |col| try cells.writer.writeAll(surface.readCell(@intCast(col), @intCast(row_index)).char.grapheme);
+            try text.writer.writeAll(std.mem.trimEnd(u8, cells.written(), " "));
         }
-        return false;
+        return std.mem.indexOf(u8, text.written(), request) != null;
     }
 
     fn row(self: *TestDriver, label: []const u8) !void {
@@ -520,7 +548,7 @@ test "Connection editor adds each Host credential mode from a visible form" {
     };
     for (cases) |case| {
         const url = if (case.credential == .keyless) "http://localhost:8700/v1" else "https://gateway.example/v1";
-        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = case.credential } } };
+        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = case.credential, .dialect = .@"open-responses/1" } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         _ = try drive.frame(46, 30);
@@ -546,6 +574,52 @@ test "Connection editor adds each Host credential mode from a visible form" {
         try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
         try std.testing.expectEqualSlices(u8, &@as([connection.max_document_bytes]u8, @splat(0)), &drive.editor.source_bank);
     }
+}
+
+test "Connection editor saves the request format it shows: Open Responses for a new endpoint unless the person picks OpenAI" {
+    for ([_]bool{ false, true }) |pick_openai| {
+        const dialect: connection.Codec = if (pick_openai) .@"openai-responses/2" else .@"open-responses/1";
+        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = "http://localhost:8700/v1", .credential = .keyless, .dialect = dialect } } };
+        var drive = try TestDriver.init(.add, &fixture);
+        defer drive.deinit();
+        _ = try drive.frame(46, 30);
+        try drive.paste("Gateway");
+        try drive.key(vaxis.Key.tab);
+        try drive.paste("http://localhost:8700/v1");
+        try std.testing.expectEqual(@as(?RequestFormat, .open_responses), drive.editor.form.format);
+        if (pick_openai) {
+            // A click on the row opens the list; a click on an item picks it.
+            try drive.row("Open Responses");
+            try drive.row("OpenAI Responses");
+            try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.format);
+        }
+        try drive.row("Save connection");
+        try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+    }
+}
+
+test "Connection editor changes a saved connection's request format only when picked, and a new pick needs a new Test" {
+    const target = try testTarget();
+    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .dialect = .@"open-responses/1" } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1"), .dialect = .@"openai-responses/3" } }, &fixture);
+    defer drive.deinit();
+    drive.editor.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    _ = try drive.frame(46, 30);
+    try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.format);
+    try std.testing.expectEqual(@as(?connection.Codec, null), drive.editor.form.dialectChange());
+    try drive.row("OpenAI Responses");
+    try drive.row("Open Responses");
+    try drive.row("Test connection");
+    try std.testing.expectEqual(@as(usize, 1), fixture.checks);
+    try std.testing.expect(drive.editor.form.check == .pending);
+    try drive.row("Open Responses");
+    try drive.row("OpenAI Responses");
+    try std.testing.expectEqual(@as(usize, 1), fixture.cancelled_checks);
+    try std.testing.expect(drive.editor.form.check == .idle);
+    try drive.row("OpenAI Responses");
+    try drive.row("Open Responses");
+    try drive.row("Save changes");
+    try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
 }
 
 test "Connection editor previews the default or preserved request path while the URL changes" {
@@ -713,7 +787,7 @@ test "Connection editor saves a new connection under a free name made from its N
         .{ .label = "OpenAI", .taken = &.{"openai"}, .want = "openai-2" },
         .{ .label = "42", .want = null },
     }) |case| {
-        var fixture: TestBackend = .{ .want_name = case.want orelse "", .taken = case.taken, .want = .{ .add = .{ .label = case.label, .base_url = "http://localhost:8700/v1", .credential = .keyless } } };
+        var fixture: TestBackend = .{ .want_name = case.want orelse "", .taken = case.taken, .want = .{ .add = .{ .label = case.label, .base_url = "http://localhost:8700/v1", .credential = .keyless, .dialect = .@"open-responses/1" } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         const first = try drive.frame(46, 30);

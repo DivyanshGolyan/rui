@@ -5,7 +5,31 @@ pub const Account = enum { chatgpt, api_key };
 pub const Method = enum { browser, device };
 pub const Field = enum { base, key, model };
 pub const Control = enum { chatgpt, api_key, browser, device, reuse, base, key, model, connect, link, callback, copy_code, open_page, copy_url, switch_method, back, retry, recheck, pause_command, start_command, close };
-pub const Attempt = enum { browser, device, key, existing, recheck };
+pub const Attempt = enum {
+    browser,
+    device,
+    key,
+    existing,
+    recheck,
+
+    /// Whether this attempt keeps the connection a previous API attempt saved: only a retry or recheck of what was
+    /// last frozen for OpenAI does. A new key, or any ChatGPT or Codex attempt, starts without it.
+    /// `frozen` is the provider the last attempt was frozen for, null when none was.
+    pub fn keepsSaved(self: Attempt, frozen: ?Provider) bool {
+        const provider = frozen orelse return false;
+        return self != .key and provider == .openai;
+    }
+};
+/// The API form's fields whose pasted text was refused and not yet acknowledged.
+pub const Refused = struct {
+    fields: std.EnumSet(Field) = .empty,
+
+    /// The field Connect stops at, names and moves focus to: the first refused one in the form's order.
+    pub fn first(self: Refused) ?Field {
+        var fields = self.fields.iterator();
+        return fields.next();
+    }
+};
 pub const Failure = enum {
     expired,
     denied,
@@ -26,6 +50,25 @@ pub const Failure = enum {
             else => false,
         };
     }
+
+    /// What the page and the departure report say about this failure.
+    pub fn words(self: Failure) []const u8 {
+        return switch (self) {
+            .expired => "ChatGPT sign-in expired. Retry or choose another method.",
+            .denied => "ChatGPT sign-in denied.",
+            .unreachable_service => "Couldn't reach ChatGPT.",
+            .answer => "Sign-in answer not valid.",
+            .plan => "Plan use not allowed.",
+            .host_id => "Unusable ~/.config/rui/host-id.",
+            .login => "Sign-in failed.",
+            .defaults => "Sign-in saved; couldn't save default.",
+            .host => "Sign-in saved; Host didn't start.",
+            .defaults_and_host => "Sign-in saved; default not saved; Host didn't start.",
+            .settings => "Connection not saved.",
+            .superseded => "Connection settings changed. Retry to reload the API form.",
+            .uncertain => "Settings publication unconfirmed.",
+        };
+    }
 };
 pub const Destination = enum { account, method, close };
 pub const Page = union(enum) {
@@ -42,6 +85,15 @@ pub const Page = union(enum) {
 };
 pub const Code = @import("bounded.zig").Bounded(64);
 pub const Link = []const u8;
+/// What a sign-in screen draws from: the worker's reported code and browser link, and saved-login readiness.
+pub const Seen = struct {
+    code: Code = .{},
+    browser_link: Link = "",
+    browser_typed: usize = 0,
+    browser_checking: bool = false,
+    browser_stray: bool = false,
+    readiness: Readinesses = Readinesses.initFill(.missing),
+};
 pub const Action = union(enum) {
     choose: Account,
     method: Method,
@@ -58,6 +110,38 @@ pub const Action = union(enum) {
     retry,
     recheck,
     close,
+};
+/// What the person saw when a key arrived: the attempt and page last drawn, and the control drawn focused with its
+/// action. Keys act on what was drawn, so a key that arrives before the next draw cannot act on a page or control the
+/// person has not seen. The screen builds it from its layout for each key and keeps none.
+pub const Shown = struct {
+    attempt: u64,
+    page: std.meta.Tag(Page),
+    focused: ?struct { control: Control, action: Action },
+
+    /// Whether this draw is of the attempt and page the person is on now.
+    pub fn current(self: Shown, state: State) bool {
+        return self.attempt == state.attempt and self.page == std.meta.activeTag(state.page);
+    }
+
+    /// The action Enter takes: the drawn focused control's, while the draw is current and focus has not moved since.
+    pub fn focusedAction(self: Shown, state: State) ?Action {
+        if (!self.current(state)) return null;
+        const focused = self.focused orelse return null;
+        return if (focused.control == state.focus) focused.action else null;
+    }
+
+    /// Whether keys may edit the API form: on a current draw of the API page, while no worker reads the frozen form.
+    pub fn formEditable(self: Shown, state: State, worker_running: bool) bool {
+        return self.current(state) and self.page == .api and !worker_running;
+    }
+
+    /// The field typing and pastes go to: the focused field, while the form is editable.
+    pub fn activeField(self: Shown, state: State, worker_running: bool) ?Field {
+        if (!self.formEditable(state, worker_running)) return null;
+        const action = self.focusedAction(state) orelse return null;
+        return if (action == .field) action.field else null;
+    }
 };
 pub const Input = union(enum) {
     activate: struct { attempt: u64, page: std.meta.Tag(Page), action: Action },
@@ -366,5 +450,58 @@ test "Tab moves to the page's next control and Shift-Tab to the one before, wrap
             _ = state.step(.{ .move = false });
             try std.testing.expectEqual(controls[(at + controls.len - 1) % controls.len], state.focus);
         }
+    }
+}
+
+test "keys act on the drawn focused control only while that draw is current, and edit a field only while no worker reads the form" {
+    const Want = struct { action: ?Action, editable: bool, field: ?Field };
+    const Row = struct { page: Page = .api, focus: Control = .key, drawn: Shown, worker: bool = false, want: Want };
+    const key_field: Action = .{ .field = .key };
+    const rows = [_]Row{
+        .{ .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .key, .action = key_field } }, .want = .{ .action = key_field, .editable = true, .field = .key } },
+        .{ .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .key, .action = key_field } }, .worker = true, .want = .{ .action = key_field, .editable = false, .field = null } },
+        .{ .drawn = .{ .attempt = 2, .page = .api, .focused = .{ .control = .key, .action = key_field } }, .want = .{ .action = null, .editable = false, .field = null } },
+        .{ .drawn = .{ .attempt = 3, .page = .account, .focused = .{ .control = .key, .action = key_field } }, .want = .{ .action = null, .editable = false, .field = null } },
+        .{ .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .model, .action = .{ .field = .model } } }, .want = .{ .action = null, .editable = true, .field = null } },
+        .{ .drawn = .{ .attempt = 3, .page = .api, .focused = null }, .want = .{ .action = null, .editable = true, .field = null } },
+        .{ .focus = .connect, .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .connect, .action = .connect } }, .want = .{ .action = .connect, .editable = true, .field = null } },
+        .{ .page = .browser, .focus = .callback, .drawn = .{ .attempt = 3, .page = .browser, .focused = .{ .control = .callback, .action = .callback } }, .want = .{ .action = .callback, .editable = false, .field = null } },
+    };
+    for (rows) |row| {
+        const state: State = .{ .page = row.page, .attempt = 3, .focus = row.focus };
+        try std.testing.expectEqualDeep(row.want.action, row.drawn.focusedAction(state));
+        try std.testing.expectEqual(row.want.editable, row.drawn.formEditable(state, row.worker));
+        try std.testing.expectEqual(row.want.field, row.drawn.activeField(state, row.worker));
+    }
+}
+
+test "only a retry or recheck of a connection frozen for OpenAI keeps the saved connection" {
+    for (std.enums.values(Attempt)) |attempt| for ([_]?Provider{ null, .openai, .chatgpt, .codex }) |frozen| {
+        const keeps = (attempt == .browser or attempt == .device or attempt == .existing or attempt == .recheck) and frozen != null and frozen.? == .openai;
+        try std.testing.expectEqual(keeps, attempt.keepsSaved(frozen));
+    };
+}
+
+test "Connect stops at the first refused field in the form's order" {
+    const Row = struct { refused: []const Field, first: ?Field };
+    const rows = [_]Row{
+        .{ .refused = &.{}, .first = null },
+        .{ .refused = &.{.model}, .first = .model },
+        .{ .refused = &.{ .key, .model }, .first = .key },
+        .{ .refused = &.{ .model, .base }, .first = .base },
+        .{ .refused = &.{ .base, .key, .model }, .first = .base },
+    };
+    for (rows) |row| {
+        var refused: Refused = .{};
+        for (row.refused) |field| refused.fields.insert(field);
+        try std.testing.expectEqual(row.first, refused.first());
+    }
+}
+
+test "every sign-in failure has its own one-line words" {
+    for (std.enums.values(Failure), 0..) |failure, at| {
+        const words = failure.words();
+        try std.testing.expect(words.len != 0 and std.mem.indexOfAny(u8, words, "\r\n\x1b") == null);
+        for (std.enums.values(Failure)[at + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, words, other.words()));
     }
 }

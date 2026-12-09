@@ -25,11 +25,13 @@ pub const Request = struct {
                 .label = try a.dupe(u8, add.label),
                 .base_url = try a.dupe(u8, add.base_url),
                 .credential = try cloneCredential(a, add.credential),
+                .dialect = add.dialect,
             } },
             .edit => |edit| .{ .edit = .{ .expected = edit.expected, .patch = .{
                 .label = if (edit.patch.label) |label| try a.dupe(u8, label) else null,
                 .base_url = if (edit.patch.base_url) |base_url| try a.dupe(u8, base_url) else null,
                 .credential = if (edit.patch.credential) |credential| try cloneCredential(a, credential) else null,
+                .dialect = edit.patch.dialect,
             } } },
             .remove => change,
         };
@@ -96,6 +98,19 @@ fn cloneCredential(a: std.mem.Allocator, credential: host.CredentialEdit) !host.
     };
 }
 
+test "Connection edit job captures an edit's request format with its other fields" {
+    var label = "Gateway 2".*;
+    const request = try Request.capture(std.testing.allocator, connection.Name.parse("gateway").?, .{ .edit = .{
+        .expected = @splat(7),
+        .patch = .{ .label = &label, .dialect = .@"open-responses/1" },
+    } });
+    defer request.destroy(std.testing.allocator);
+    @memset(&label, 0);
+    const patch = request.change.?.edit.patch;
+    try std.testing.expectEqualStrings("Gateway 2", patch.label.?);
+    try std.testing.expectEqual(@as(?connection.Codec, .@"open-responses/1"), patch.dialect);
+}
+
 test "Connection edit job keeps captured text and confirms uncertainty once without replaying the write" {
     const Fake = struct {
         edit_count: usize = 0,
@@ -131,10 +146,13 @@ test "Connection edit job keeps captured text and confirms uncertainty once with
             .label = &label,
             .base_url = "https://gateway.example/v1",
             .credential = .{ .pasted_key = &key },
+            .dialect = .@"openai-responses/2",
         } });
         defer request.destroy(std.testing.allocator);
         @memset(&label, 0);
         @memset(&key, 0);
+        // The captured change keeps the request format the form chose.
+        try std.testing.expectEqual(.@"openai-responses/2", request.change.?.add.dialect);
         var fake: Fake = .{ .behavior = behavior };
         const result = request.executeUsing(undefined, "/chosen", &fake);
         try std.testing.expectEqual(@as(usize, 1), fake.edit_count);

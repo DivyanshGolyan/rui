@@ -69,6 +69,38 @@ pub const Exchange = struct {
     }
 };
 
+/// Intake capacity: a new request is refused when its class is already full. Lines take no intake slot;
+/// control requests keep a small reserve of their own, discovery a smaller one, and every other request
+/// shares the configured capacity.
+pub const Admission = struct {
+    pub const Class = enum { control, discovery, ordinary, line };
+    pub const Refusal = enum { control, discovery, client };
+
+    control: usize = 0,
+    discovery: usize = 0,
+    ordinary: usize = 0,
+
+    /// Counts one open request of `class`.
+    pub fn count(self: *Admission, class: Class) void {
+        switch (class) {
+            .control => self.control += 1,
+            .discovery => self.discovery += 1,
+            .ordinary => self.ordinary += 1,
+            .line => {},
+        }
+    }
+
+    /// Why a request of `class` is refused, counted among the open requests, or null when it fits.
+    pub fn refusal(self: Admission, class: Class, capacity: usize) ?Refusal {
+        return switch (class) {
+            .line => null,
+            .control => if (self.control > 2) .control else null,
+            .discovery => if (self.discovery > 1) .discovery else null,
+            .ordinary => if (self.ordinary > capacity) .client else null,
+        };
+    }
+};
+
 pub const Worker = struct {
     pub const State = enum { idle, requested, running, done };
     pub const Event = enum { hand_off, start, finish, collect };
@@ -188,5 +220,30 @@ test "EXR-110 each intake state table moves only by its listed transitions" {
             }
             try std.testing.expectEqual(want, Worker.next(from, event));
         }
+    }
+}
+
+test "intake admits each class until its own share is full, and never refuses a line" {
+    const Row = struct { open: []const Admission.Class, class: Admission.Class, capacity: usize = 4, want: ?Admission.Refusal };
+    const rows = [_]Row{
+        .{ .open = &.{.control}, .class = .control, .want = null },
+        .{ .open = &.{ .control, .control }, .class = .control, .want = null },
+        .{ .open = &.{ .control, .control, .control }, .class = .control, .want = .control },
+        .{ .open = &.{.discovery}, .class = .discovery, .want = null },
+        .{ .open = &.{ .discovery, .discovery }, .class = .discovery, .want = .discovery },
+        .{ .open = &.{ .ordinary, .ordinary, .ordinary, .ordinary }, .class = .ordinary, .want = null },
+        .{ .open = &.{ .ordinary, .ordinary, .ordinary, .ordinary, .ordinary }, .class = .ordinary, .want = .client },
+        .{ .open = &.{ .ordinary, .ordinary }, .class = .ordinary, .capacity = 1, .want = .client },
+        // Classes do not share: full control and discovery leave room for ordinary requests, and the reverse.
+        .{ .open = &.{ .control, .control, .control, .discovery, .discovery, .ordinary }, .class = .ordinary, .want = null },
+        .{ .open = &.{ .ordinary, .ordinary, .ordinary, .ordinary, .ordinary, .control }, .class = .control, .want = null },
+        // Lines take no slot and are never refused.
+        .{ .open = &.{ .line, .line, .line, .line, .line, .line, .ordinary }, .class = .ordinary, .capacity = 1, .want = null },
+        .{ .open = &.{ .ordinary, .ordinary, .ordinary, .control, .control, .control }, .class = .line, .capacity = 0, .want = null },
+    };
+    for (rows) |row| {
+        var load: Admission = .{};
+        for (row.open) |class| load.count(class);
+        try std.testing.expectEqual(row.want, load.refusal(row.class, row.capacity));
     }
 }

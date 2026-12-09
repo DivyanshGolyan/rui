@@ -65,6 +65,17 @@ pub const Candidate = enum {
             },
         };
     }
+
+    /// What settlement does with an output: keeps it, refuses it as contradictory, or asks again. A Host summary
+    /// that calls a tool is asked again: an Open Responses request can only ask in words not to call one.
+    pub const Verdict = enum { accepted, contradictory, ask_again };
+
+    pub fn judge(candidate: Candidate, shape: OutputShape) Verdict {
+        if (accepts(candidate, shape)) return .accepted;
+        const acted = shape.calls != 0 or shape.web_searches != 0;
+        const compacted = shape.compactions != 0 or shape.empty_compactions != 0;
+        return if (candidate == .host_summary and acted and !compacted) .ask_again else .contradictory;
+    }
 };
 
 /// The counts settlement reads from a candidate output's items and parts.
@@ -81,7 +92,7 @@ pub const OutputShape = struct {
 /// Whether `shape` is an acceptable output for `candidate`. A provider compaction is exactly one non-empty compaction
 /// item and no Actions; a Host summary is exactly one message with text, no refusal, and nothing else that acts or
 /// compacts; an assistant response carries no compaction item.
-pub fn accepts(candidate: Candidate, shape: OutputShape) bool {
+fn accepts(candidate: Candidate, shape: OutputShape) bool {
     if (shape.empty_compactions != 0) return false;
     return switch (candidate) {
         .assistant_response => shape.compactions == 0,
@@ -297,30 +308,36 @@ test "a codec that does not compact is never admitted a compaction, over the tri
     };
 }
 
-test "each candidate accepts exactly its own output shape" {
+test "each candidate accepts exactly its own output shape, and a Host summary that acts is asked again" {
     try std.testing.expectEqual(Candidate.assistant_response, Candidate.of(.assistant_response, .host));
     try std.testing.expectEqual(Candidate.provider_compaction, Candidate.of(.compaction, .provider));
     try std.testing.expectEqual(Candidate.host_summary, Candidate.of(.compaction, .host));
     const summary: OutputShape = .{ .messages = 1, .message_text_bytes = 5 };
     const anchor: OutputShape = .{ .compactions = 1, .messages = 1, .message_text_bytes = 5 };
     const answer_with_call: OutputShape = .{ .calls = 1, .messages = 1, .message_text_bytes = 5 };
-    const cases = [_]struct { shape: OutputShape, accepted: [3]bool }{
-        .{ .shape = summary, .accepted = .{ true, false, true } },
-        .{ .shape = anchor, .accepted = .{ false, true, false } },
-        .{ .shape = answer_with_call, .accepted = .{ true, false, false } },
-        .{ .shape = .{}, .accepted = .{ true, false, false } },
-        .{ .shape = .{ .messages = 1 }, .accepted = .{ true, false, false } },
-        .{ .shape = .{ .messages = 2, .message_text_bytes = 9 }, .accepted = .{ true, false, false } },
-        .{ .shape = .{ .messages = 1, .message_text_bytes = 5, .refusals = 1 }, .accepted = .{ true, false, false } },
-        .{ .shape = .{ .messages = 1, .message_text_bytes = 5, .web_searches = 1 }, .accepted = .{ true, false, false } },
-        .{ .shape = .{ .compactions = 2 }, .accepted = .{ false, false, false } },
-        .{ .shape = .{ .compactions = 1, .calls = 1 }, .accepted = .{ false, false, false } },
-        .{ .shape = .{ .compactions = 1, .web_searches = 1 }, .accepted = .{ false, false, false } },
-        .{ .shape = .{ .compactions = 1, .empty_compactions = 1 }, .accepted = .{ false, false, false } },
-        .{ .shape = .{ .empty_compactions = 1, .messages = 1, .message_text_bytes = 5 }, .accepted = .{ false, false, false } },
+    const a: Candidate.Verdict = .accepted;
+    const c: Candidate.Verdict = .contradictory;
+    const again: Candidate.Verdict = .ask_again;
+    // Columns follow Candidate: assistant_response, provider_compaction, host_summary.
+    const cases = [_]struct { shape: OutputShape, verdicts: [3]Candidate.Verdict }{
+        .{ .shape = summary, .verdicts = .{ a, c, a } },
+        .{ .shape = anchor, .verdicts = .{ c, a, c } },
+        .{ .shape = answer_with_call, .verdicts = .{ a, c, again } },
+        .{ .shape = .{ .calls = 2 }, .verdicts = .{ a, c, again } },
+        .{ .shape = .{}, .verdicts = .{ a, c, c } },
+        .{ .shape = .{ .messages = 1 }, .verdicts = .{ a, c, c } },
+        .{ .shape = .{ .messages = 2, .message_text_bytes = 9 }, .verdicts = .{ a, c, c } },
+        .{ .shape = .{ .messages = 1, .message_text_bytes = 5, .refusals = 1 }, .verdicts = .{ a, c, c } },
+        .{ .shape = .{ .messages = 1, .message_text_bytes = 5, .web_searches = 1 }, .verdicts = .{ a, c, again } },
+        .{ .shape = .{ .compactions = 2 }, .verdicts = .{ c, c, c } },
+        .{ .shape = .{ .compactions = 1, .calls = 1 }, .verdicts = .{ c, c, c } },
+        .{ .shape = .{ .compactions = 1, .web_searches = 1 }, .verdicts = .{ c, c, c } },
+        .{ .shape = .{ .compactions = 1, .empty_compactions = 1 }, .verdicts = .{ c, c, c } },
+        .{ .shape = .{ .empty_compactions = 1, .messages = 1, .message_text_bytes = 5 }, .verdicts = .{ c, c, c } },
+        .{ .shape = .{ .empty_compactions = 1, .calls = 1 }, .verdicts = .{ c, c, c } },
     };
-    for (cases) |case| for (std.enums.values(Candidate), case.accepted) |candidate, expected| {
-        try std.testing.expectEqual(expected, accepts(candidate, case.shape));
+    for (cases) |case| for (std.enums.values(Candidate), case.verdicts) |candidate, expected| {
+        try std.testing.expectEqual(expected, candidate.judge(case.shape));
     };
 }
 

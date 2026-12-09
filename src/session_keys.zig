@@ -6,6 +6,7 @@ const Say = @import("marks.zig").Say;
 const say_text = @import("testing/say_text.zig");
 const background_list = @import("background_list.zig");
 const image_tiles = @import("image_tiles.zig");
+const slash_menu = @import("slash_menu.zig");
 
 pub const Action = enum {
     page_up,
@@ -134,6 +135,8 @@ pub const Facts = struct {
     has_effort: bool = false,
     saving: bool = false,
     draft_empty: bool = true,
+    /// The draft holds text; an image alone is not typing, so Tab beside a drawn row moves focus.
+    text_typed: bool = false,
     /// The draft shows a sent message that no edit has changed yet.
     recalled: bool = false,
     /// The slash menu is open, so Up and Down move it.
@@ -211,6 +214,33 @@ pub const State = struct {
     consent: ?*ActionConsent = null,
 };
 
+/// What a key means while the feed's items have the keys: move between items, or open or close the one the keys are on.
+pub const FeedKey = enum { previous, next, toggle, open, close };
+
+/// The feed's items take ↑↓, Enter, → and ←. Escape hands the keys back to the chat box; typing and pastes go back
+/// with the key, so the text lands in the draft. Every other key keeps its meaning.
+fn feedRoute(focus: *@import("app_input.zig").State, input: Input) ?Take {
+    if (focus.field != .feed) return null;
+    if (!input.pasted) switch (input.key) {
+        .enter => return .{ .feed = .toggle },
+        .intent => |intent| switch (intent) {
+            .up => return .{ .feed = .previous },
+            .down => return .{ .feed = .next },
+            .right => return .{ .feed = .open },
+            .left => return .{ .feed = .close },
+            .escape => {
+                _ = @import("app_input.zig").step(focus, .{}, .focus_input);
+                return .taken;
+            },
+            else => return null,
+        },
+        .text, .backspace, .delete, .paste_start, .paste_image => {},
+        else => return null,
+    };
+    _ = @import("app_input.zig").step(focus, .{}, .focus_input);
+    return null;
+}
+
 /// A key that acts on the draft's image tile at `at`.
 pub const Tile = struct { at: usize, key: image_tiles.Key };
 
@@ -243,6 +273,8 @@ pub const Take = union(enum) {
     tile_enter,
     /// The selected image tile takes the key.
     tile: Tile,
+    /// The feed's items have the keys (Shift+Tab from the chat box).
+    feed: FeedKey,
     edit: struct { send: bool },
 };
 
@@ -295,7 +327,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
     }
-    if (input.key == .intent and input.key.intent == .next and !input.pasted and facts.shown_row and !facts.draft_empty and state.focus.field == .input and state.consent == null) return .take_row;
+    if (input.key == .intent and input.key.intent == .next and !input.pasted and state.focus.field == .input and (slash_menu.Tab{ .row = facts.shown_row, .typed = facts.text_typed, .asking = state.consent != null }).takes()) return .take_row;
     const tab_reverse: ?bool = if (input.key == .intent) switch (input.key.intent) {
         .next => false,
         .previous => true,
@@ -306,6 +338,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         _ = state.footer.update(.drop);
         return .taken;
     };
+    if (feedRoute(state.focus, input)) |take| return take;
     switch (footer(state.footer, state.focus, .{ .has_effort = facts.has_effort, .opens = !facts.info_open and !facts.saving }, footerKey(input))) {
         .open_choice => return .open_choice,
         .taken => return .taken,
@@ -467,6 +500,7 @@ test "Up, Down and Escape are decided once for every route: browse, keep their m
 
         const facts: Facts = .{
             .draft_empty = cell.draft == .empty,
+            .text_typed = cell.draft != .empty,
             .recalled = cell.draft == .recalled,
             .browsing = cell.draft == .recalled or cell.draft == .stashed,
             .menu_open = cell.overlay == .menu,
@@ -585,7 +619,7 @@ test "every key Root hands the Session means one thing in each Session state" {
         .{ .setups = &.{ .opening, .preparing, .command_active, .submitting }, .keys = &.{.host_start}, .take = hold },
 
         .{ .setups = &.{ .plain, .choice_pending, .host_held, .opening, .preparing, .command_active, .submitting, .selector, .draft_row }, .keys = &.{.tab}, .take = .taken, .focus = .model },
-        .{ .setups = &(main ++ [_]Setup{ .selector, .draft_row }), .keys = &.{.shift_tab}, .take = .taken, .focus = .effort },
+        .{ .setups = &(main ++ [_]Setup{ .selector, .draft_row }), .keys = &.{.shift_tab}, .take = .taken, .focus = .feed },
 
         .{ .setups = &.{.footer_focused}, .keys = &.{.tab}, .take = .taken, .focus = .effort },
         .{ .setups = &.{.footer_focused}, .keys = &.{.shift_tab}, .take = .taken, .focus = .input },
@@ -643,6 +677,7 @@ test "every key Root hands the Session means one thing in each Session state" {
                 },
                 .has_effort = true,
                 .draft_empty = setup != .shown_row,
+                .text_typed = setup == .shown_row,
                 .caret_at_start = setup != .shown_row,
                 .host_startable = setup == .host_held,
                 .shown_row = setup == .shown_row,
@@ -782,12 +817,12 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         .{ .empty = true, .expected = .taken, .after = .model },
         .{ .choice = .pending, .expected = .take_row, .after = .input },
         .{ .focus = .model, .expected = .taken, .after = .effort },
-        .{ .focus = .effort, .expected = .taken, .after = .input },
+        .{ .focus = .effort, .expected = .taken, .after = .feed },
         .{ .info = true, .expected = .panel, .after = .input },
         .{ .choice = .shown, .expected = .panel, .after = .input },
         .{ .consent = .selector, .expected = .taken, .after = .model },
         .{ .consent = .draft, .expected = .taken, .after = .model },
-        .{ .key = .{ .intent = .previous }, .expected = .taken, .after = .effort },
+        .{ .key = .{ .intent = .previous }, .expected = .taken, .after = .feed },
         .{ .pasted = true, .expected = .{ .edit = .{ .send = true } }, .after = .input },
     }) |case| {
         var focus_owner: @import("app_input.zig").State = .{ .field = case.focus };
@@ -798,6 +833,7 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         try std.testing.expectEqualDeep(case.expected, step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (case.consent != null) &consent else null }, .{
             .info_open = case.info,
             .draft_empty = case.empty,
+            .text_typed = !case.empty,
             .choice = case.choice,
             .has_effort = true,
             .shown_row = true,
@@ -897,7 +933,7 @@ test "a footer choice waiting to open is dropped by the next key, Escape doing n
         .{ .input = namedKey(.escape, .close), .take = .taken },
         .{ .input = namedKey(.right, null), .take = send },
         .{ .input = namedKey(.next, null), .take = .taken, .focus = .model },
-        .{ .input = namedKey(.previous, null), .take = .taken, .focus = .effort },
+        .{ .input = namedKey(.previous, null), .take = .taken, .focus = .feed },
     };
     for (cases) |case| {
         var focus: @import("app_input.zig").State = .{ .field = .input };
@@ -913,5 +949,42 @@ test "a footer choice waiting to open is dropped by the next key, Escape doing n
         const take = footer(&footer_state, &focus, .{ .has_effort = true, .opens = opens }, .{ .click = .effort });
         try std.testing.expectEqual(if (opens) FooterTake.open_choice else .taken, take);
         try std.testing.expectEqual(if (opens) @as(?session_chrome.FooterField, .effort) else null, footer_state.pending);
+    }
+}
+
+test "while the feed's items have the keys, arrows and Enter act on them, Escape hands the keys back, and typing goes to the draft" {
+    const Want = union(enum) { take: Take, edits };
+    const Case = struct { input: Input, want: Want, after: @import("app_input.zig").Field };
+    for ([_]Case{
+        .{ .input = .{ .key = .{ .intent = .up } }, .want = .{ .take = .{ .feed = .previous } }, .after = .feed },
+        .{ .input = .{ .key = .{ .intent = .down } }, .want = .{ .take = .{ .feed = .next } }, .after = .feed },
+        .{ .input = .{ .key = .enter }, .want = .{ .take = .{ .feed = .toggle } }, .after = .feed },
+        .{ .input = .{ .key = .{ .intent = .right } }, .want = .{ .take = .{ .feed = .open } }, .after = .feed },
+        .{ .input = .{ .key = .{ .intent = .left } }, .want = .{ .take = .{ .feed = .close } }, .after = .feed },
+        .{ .input = .{ .key = .{ .intent = .escape } }, .want = .{ .take = .taken }, .after = .input },
+        .{ .input = .{ .key = .{ .intent = .next } }, .want = .{ .take = .taken }, .after = .input },
+        .{ .input = .{ .key = .text }, .want = .edits, .after = .input },
+        .{ .input = .{ .key = .backspace }, .want = .edits, .after = .input },
+        .{ .input = .{ .key = .enter, .pasted = true }, .want = .edits, .after = .input },
+        .{ .input = .{ .key = .{ .intent = .other }, .action = .page_up }, .want = .edits, .after = .feed },
+    }) |case| {
+        var focus: @import("app_input.zig").State = .{ .field = .feed };
+        var footer_state: session_chrome.Footer = .{};
+        const take = step(.{ .footer = &footer_state, .focus = &focus }, .{ .has_effort = true }, case.input);
+        switch (case.want) {
+            .take => |want| try std.testing.expectEqualDeep(want, take),
+            .edits => try std.testing.expect(take == .edit),
+        }
+        try std.testing.expectEqual(case.after, focus.field);
+    }
+}
+
+test "Tab takes a drawn row only over typed text, and an image alone in the draft leaves Tab to move focus" {
+    for ([_]bool{ false, true }) |text| {
+        var focus_owner: @import("app_input.zig").State = .{ .field = .input };
+        var footer_state: session_chrome.Footer = .{};
+        const facts: Facts = .{ .draft_empty = false, .text_typed = text, .shown_row = true, .has_effort = true };
+        const take = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = null }, facts, namedKey(.next, null));
+        try std.testing.expectEqual(text, take == .take_row);
     }
 }

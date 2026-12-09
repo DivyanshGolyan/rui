@@ -1873,7 +1873,12 @@ pub const ItemRead = struct {
                         read.done = true;
                         return;
                     },
-                    else => try content.presentation.finish(),
+                    else => {
+                        try content.presentation.finish();
+                        const call = &content.presentation.proposal;
+                        item.value.tool_result.call = call.position;
+                        item.value.tool_result.input = if (call.arguments) |arguments| .{ .value = .{ .text = arguments } } else .unavailable;
+                    },
                 }
             },
             4 => {

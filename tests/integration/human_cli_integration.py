@@ -1670,17 +1670,18 @@ def main(selected="all"):
             str(store.resolve()), "codex", "gpt-6-luna", "on", "", "")
         preference_edits(preferences_home, store)
         original_preferences = saved.read_text()
-        for invalid_saved in (
-                original_preferences.replace(f"store={store.resolve()}", "store=relative"),
-                original_preferences.replace("model=gpt-6-luna", "model=two words"),
-                original_preferences.replace("connection=codex", "connection=bad!connection"),
-                original_preferences.replace("connection=codex", "connection=")):
+        # Each invalid field, through load and update, is preferences.zig's "saved invalid preference
+        # fields are environment failures and never get overwritten"; codes are cli.zig's error table.
+        # One invalid file per door here.
+        for invalid_saved, defaults_args in (
+                (original_preferences.replace(f"store={store.resolve()}", "store=relative"), ("inspect",)),
+                (original_preferences.replace("connection=codex", "connection=bad!connection"),
+                 ("configure", "--notifications", "on"))):
             invalid_bytes = invalid_saved.encode()
             saved.write_bytes(invalid_bytes)
-            for defaults_args in (("inspect",), ("configure", "--notifications", "on")):
-                refused_saved = invoke(preferences_home, "defaults", *defaults_args, expect=6)
-                assert not refused_saved.stdout and "[preferences_invalid]" in refused_saved.stderr, refused_saved
-                assert saved.read_bytes() == invalid_bytes, (defaults_args, "malformed saved defaults were rewritten")
+            refused_saved = invoke(preferences_home, "defaults", *defaults_args, expect=6)
+            assert not refused_saved.stdout and "[preferences_invalid]" in refused_saved.stderr, refused_saved
+            assert saved.read_bytes() == invalid_bytes, (defaults_args, "malformed saved defaults were rewritten")
         saved.write_text(original_preferences.replace("model=gpt-6-luna", "model=gpt-5.6-sol"))
         assert saved_fields(saved, "connection", "model") == ("codex", "gpt-5.6-sol")
         assert defaults(preferences_home)["model"] == "gpt-5.6-sol"
@@ -1756,13 +1757,11 @@ def main(selected="all"):
         defaults(preferences_home, "--model", "gpt-6-luna")
         assert saved_fields(saved, "model") == ("gpt-6-luna",)
         original_defaults = saved.read_bytes()
+        # Codes and wording for each refused flag are cli.zig's error table; the refused edit that
+        # leaves the file untouched is the path kept.
         for flag, value, code, accepted in (
-                ("--model", "two words", "preference_model_invalid",
-                 "a supported model ID of 1-256 printable non-space ASCII bytes"),
-                ("--store", "relative-store", "preference_store_invalid",
-                 "an existing private absolute Store directory"),
                 ("--store", str(state / "missing"), "preference_store_invalid",
-                 "an existing private absolute Store directory")):
+                 "an existing private absolute Store directory"),):
             refused_edit = subprocess.run([str(fixture.RUI), "defaults", "configure", flag, value],
                 cwd=state, env={**os.environ, "HOME": str(preferences_home)},
                 capture_output=True, text=True, timeout=5)

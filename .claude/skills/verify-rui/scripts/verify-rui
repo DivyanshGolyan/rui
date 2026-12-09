@@ -31,6 +31,7 @@ import tarfile
 import threading
 import time
 import tempfile
+import types
 import unicodedata
 import zlib
 from urllib.parse import quote
@@ -1368,7 +1369,7 @@ EXIT_KEY = "C-c"
 
 KEYS = {"M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-o": b"\x0f", "C-r": b"\x12", "C-u": b"\x15", "C-s": b"\x13", "C-v": b"\x16", "C-x": b"\x18", "BSpace": b"\x7f",
         "PgUp": b"\x1b[5~", "PgDn": b"\x1b[6~", "Up": b"\x1b[A", "Down": b"\x1b[B", "Right": b"\x1b[C", "Left": b"\x1b[D", "End": b"\x1b[F", "Home": b"\x1b[H",
-        "Tab": b"\t", "S-Up": b"\x1b[1;2A", "S-Down": b"\x1b[1;2B", "S-PgUp": b"\x1b[5;2~",
+        "Tab": b"\t", "BTab": b"\x1b[Z", "S-Up": b"\x1b[1;2A", "S-Down": b"\x1b[1;2B", "S-PgUp": b"\x1b[5;2~",
         "SGRWheelUp": b"\x1b[<64;10;10M", "SGRWheelDown": b"\x1b[<65;10;10M"}
 
 
@@ -2755,41 +2756,53 @@ def seed_cast(run, entries, *, ordered=False):
             run._cast_settled_at = time.monotonic()
 
 
+# Raw Store SQL, which the Store's own statement checks never see; tests prepare each against the current schema.
+DELETED_CONTENT_SQL = types.SimpleNamespace(
+    messages="SELECT admission_id,content_id FROM admission WHERE session_ref=? AND source_kind IS NOT NULL ORDER BY admission_id",
+    answers="SELECT t.outcome_content_id FROM admission m JOIN turn t ON t.first_admission_id=m.admission_id "
+            "WHERE m.session_ref=? AND m.source_kind IS NOT NULL ORDER BY m.admission_id",
+    tool_results="SELECT coalesce(a.background_content_id,a.resolution_content_id) FROM admission m "
+                 "JOIN turn t ON t.first_admission_id=m.admission_id JOIN model_call o ON o.turn_id=t.turn_id "
+                 "JOIN action_operation a ON a.parent_operation_id=o.operation_id "
+                 "WHERE m.session_ref=? AND m.admission_id=? ORDER BY a.action_id",
+    delete="DELETE FROM content WHERE content_id=?")
+
+
 def delete_message_content(run, sid, positions, answers=(), results=()):
     """Delete the content rows of a Session's Messages, and of the answers and tool results of the Turns
     they started, straight from the Store, as a database team would.
 
     The cast settles each Message before the next, so Message n starts its own Turn.
     The Host holds the SQLite file exclusively, so it is paused for the delete and started again."""
-    import sqlite3
     stop_host(run)
+    try:
+        delete_stopped_content(run, sid, positions, answers, results)
+    finally:
+        launch_host(run)
+        run.frame_served = None
+
+
+def delete_stopped_content(run, sid, positions, answers, results):
+    import sqlite3
     with contextlib.closing(sqlite3.connect(run.store / "rui.sqlite3", timeout=10)) as database, database:
         admissions, contents = [], []
-        for admission, content in database.execute(
-                "SELECT admission_id,content_id FROM admission WHERE session_ref=? AND source_kind IS NOT NULL ORDER BY admission_id", (sid,)):
+        for admission, content in database.execute(DELETED_CONTENT_SQL.messages, (sid,)):
             admissions.append(admission)
             contents.append(content)
-        outcomes = [row[0] for row in database.execute(
-            "SELECT t.outcome_content_id FROM admission m JOIN turn t ON t.first_admission_id=m.admission_id "
-            "WHERE m.session_ref=? AND m.source_kind IS NOT NULL ORDER BY m.admission_id", (sid,))]
+        outcomes = [row[0] for row in database.execute(DELETED_CONTENT_SQL.answers, (sid,))]
         if any(n > len(contents) for n in positions):
             raise FrameFailure(f"Session {sid} has {len(contents)} admitted Messages; cannot delete content of {positions}")
         if any(n > len(outcomes) or outcomes[n - 1] is None for n in answers):
             raise FrameFailure(f"Session {sid} has answers {outcomes}; cannot delete the answers of Messages {list(answers)}")
         if any(n > len(admissions) for n in results):
             raise FrameFailure(f"Session {sid} has {len(admissions)} admitted Messages; cannot delete the tool results of {list(results)}")
-        tool_results = {n: [row[0] for row in database.execute(
-            "SELECT coalesce(a.background_content_id,a.resolution_content_id) FROM admission m "
-            "JOIN turn t ON t.first_admission_id=m.admission_id JOIN model_operation o ON o.turn_id=t.turn_id "
-            "JOIN action_operation a ON a.parent_operation_id=o.operation_id "
-            "WHERE m.session_ref=? AND m.admission_id=? ORDER BY a.action_id", (sid, admissions[n - 1]))] for n in results}
+        tool_results = {n: [row[0] for row in database.execute(DELETED_CONTENT_SQL.tool_results, (sid, admissions[n - 1]))]
+                        for n in results}
         if any(not tool_results[n] or None in tool_results[n] for n in results):
             raise FrameFailure(f"Session {sid} has tool results {tool_results}; cannot delete the tool results of Messages {list(results)}")
         for content in ([contents[n - 1] for n in positions] + [outcomes[n - 1] for n in answers]
                         + [content for n in results for content in tool_results[n]]):
-            database.execute("DELETE FROM content WHERE content_id=?", (content,))
-    launch_host(run)
-    run.frame_served = None
+            database.execute(DELETED_CONTENT_SQL.delete, (content,))
     append_jsonl(run.evidence / "frames-deleted-content.jsonl",
                  {"session": sid, "positions": positions, "content_ids": [contents[n - 1] for n in positions],
                   "answers": list(answers), "answer_content_ids": [outcomes[n - 1] for n in answers],

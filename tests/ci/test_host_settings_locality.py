@@ -186,7 +186,7 @@ class HostChildLocalityTest(unittest.TestCase):
             root = Path(temporary)
             (root / "src").mkdir()
             owner = root / "src/host_start.zig"
-            owner.write_text('pub fn spawn() void { argv[1] = "host"; argv[2] = "serve"; }\n')
+            owner.write_text('fn init() void { argv[1] = "host"; argv[2] = "serve"; }\n')
             other = root / "src/HostLifecycle.zig"
             clean = 'fn read() void { _ = eql(argv[1], "host"); _ = eql(argv[2], "serve"); }\n'
             other.write_text(clean)
@@ -198,7 +198,7 @@ class HostChildLocalityTest(unittest.TestCase):
                 other.write_text(clean + mutation)
                 found = host_child_violations(root)
                 self.assertEqual(len(found), 1, found)
-                self.assertIn("Host child argv must be built only by host_start.spawn", found[0])
+                self.assertIn("Host child argv must be built only by host_start.ServeArgv.init", found[0])
             other.write_text(clean)
             owner.write_text(owner.read_text() + 'fn second() void { const args = &.{"host", "serve"}; }\n')
             self.assertEqual(len(host_child_violations(root)), 1)
