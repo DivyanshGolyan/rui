@@ -40,9 +40,9 @@ pub fn State(comptime Key: type) type {
         }
 
         /// Moves the tool row's open state to `open`. toolToggle refuses an opening past capacity before any caller gets here.
-        pub fn setOpen(self: *Self, key: Key, open: bool) void {
+        pub fn setOpen(self: *Self, key: Key, open: bool) error{OpenToolsFull}!void {
             if (self.opened.has(key) == open) return;
-            self.opened = self.opened.update(.{ .toggle = key }) catch unreachable;
+            self.opened = self.opened.update(.{ .toggle = key }) catch return error.OpenToolsFull;
         }
 
         /// The parts the read draws whole, across every tool row.
@@ -68,11 +68,13 @@ pub fn State(comptime Key: type) type {
         }
 
         /// Moves the row's parts to `parts`. partToggle refuses an opening past capacity before any caller gets here.
-        pub fn setParts(self: *Self, key: Key, parts: tool_fold.Parts) void {
+        pub fn setParts(self: *Self, key: Key, parts: tool_fold.Parts) error{OpenToolsFull}!void {
+            var next = self.parts;
             inline for (.{ tool_fold.Side.input, tool_fold.Side.output }) |side| {
                 const part: Part = .{ .key = key, .side = side };
-                if (self.parts.has(part) != parts.of(side)) self.parts = self.parts.update(.{ .toggle = part }) catch unreachable;
+                if (next.has(part) != parts.of(side)) next = next.update(.{ .toggle = part }) catch return error.OpenToolsFull;
             }
+            self.parts = next;
         }
 
         pub fn toggleGroup(self: *Self, key: Key) error{Full}!void {
@@ -111,17 +113,17 @@ test "feed tools open and fold rows independently, and refuse either past its ca
         for (0..filler) |i| {
             const other: TestKey = .{ .position = 100 + i };
             switch (case.set) {
-                .opened => state.setOpen(other, true),
+                .opened => try state.setOpen(other, true),
                 .folds => try state.toggleGroup(other),
             }
         }
         if (case.has) switch (case.set) {
-            .opened => state.setOpen(key, true),
+            .opened => try state.setOpen(key, true),
             .folds => try state.toggleGroup(key),
         };
         if (case.other_has) switch (case.set) {
             .opened => try state.toggleGroup(key),
-            .folds => state.setOpen(key, true),
+            .folds => try state.setOpen(key, true),
         };
         const other_before = switch (case.set) {
             .opened => state.groupOpen(key),
@@ -135,9 +137,9 @@ test "feed tools open and fold rows independently, and refuse either past its ca
                 } else {
                     const open = try asked;
                     try std.testing.expectEqual(case.answer == .opens, open);
-                    state.setOpen(key, open);
+                    try state.setOpen(key, open);
                     try std.testing.expectEqual(open, state.isOpen(key));
-                    state.setOpen(key, open);
+                    try state.setOpen(key, open);
                     try std.testing.expectEqual(open, state.isOpen(key));
                 }
                 try std.testing.expectEqual(case.before == cap and case.answer != .closes, state.openFull());
@@ -168,12 +170,67 @@ test "feed tools open a tool row's input and output on their own, and refuse a p
     try std.testing.expectEqual(tool_fold.Parts{}, state.partsOf(key));
     const input = try state.partToggle(key, .input);
     try std.testing.expectEqual(tool_fold.Parts{ .input = true }, input);
-    state.setParts(key, input);
+    try state.setParts(key, input);
     try std.testing.expect(!state.isOpen(key));
     try std.testing.expectEqual(tool_fold.Parts{ .input = true, .output = true }, try state.partToggle(key, .output));
     try std.testing.expectEqual(tool_fold.Parts{}, try state.partToggle(key, .input));
     try std.testing.expectEqual(tool_fold.Parts{}, state.partsOf(.{ .position = 21 }));
-    for (1..Tools.OpenParts.capacity) |i| state.setParts(.{ .position = 100 + i }, .{ .input = true });
+    for (1..Tools.OpenParts.capacity) |i| try state.setParts(.{ .position = 100 + i }, .{ .input = true });
     try std.testing.expectError(error.OpenToolsFull, state.partToggle(.{ .position = 99 }, .output));
     try std.testing.expectEqual(tool_fold.Parts{}, try state.partToggle(key, .input));
+}
+
+test "feed tools refuse an open committed past the cap after its toggle was allowed, and keep the set unchanged" {
+    const Kind = enum { row, part, both_parts };
+    const cases = [_]struct { name: []const u8, kind: Kind, first_closes: bool, second_fits: bool }{
+        .{ .name = "two rows asked at one free slot", .kind = .row, .first_closes = false, .second_fits = false },
+        .{ .name = "a row close then a row open at one free slot", .kind = .row, .first_closes = true, .second_fits = true },
+        .{ .name = "two parts asked at one free slot", .kind = .part, .first_closes = false, .second_fits = false },
+        .{ .name = "a part close then a part open at one free slot", .kind = .part, .first_closes = true, .second_fits = true },
+        .{ .name = "both parts of one row at one free slot open neither", .kind = .both_parts, .first_closes = false, .second_fits = false },
+    };
+    const a: TestKey = .{ .position = 1 };
+    const b: TestKey = .{ .position = 2 };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var state: Tools = .{};
+        const cap: usize = if (case.kind == .row) Tools.Opened.capacity else Tools.OpenParts.capacity;
+        for (0..cap - 1 - @intFromBool(case.first_closes)) |i| switch (case.kind) {
+            .row => try state.setOpen(.{ .position = 100 + i }, true),
+            .part, .both_parts => try state.setParts(.{ .position = 100 + i }, .{ .input = true }),
+        };
+        if (case.first_closes) switch (case.kind) {
+            .row => try state.setOpen(a, true),
+            .part, .both_parts => try state.setParts(a, .{ .input = true }),
+        };
+        var before: Tools = undefined;
+        const committed: error{OpenToolsFull}!void = switch (case.kind) {
+            .row => blk: {
+                const first = try state.toolToggle(a);
+                const second = try state.toolToggle(b);
+                try state.setOpen(a, first);
+                before = state;
+                break :blk state.setOpen(b, second);
+            },
+            .part => blk: {
+                const first = try state.partToggle(a, .input);
+                const second = try state.partToggle(b, .input);
+                try state.setParts(a, first);
+                before = state;
+                break :blk state.setParts(b, second);
+            },
+            .both_parts => blk: {
+                before = state;
+                break :blk state.setParts(b, .{ .input = true, .output = true });
+            },
+        };
+        if (case.second_fits) {
+            try committed;
+            try std.testing.expect(state.isOpen(b) or state.partsOf(b).input);
+        } else {
+            try std.testing.expectError(error.OpenToolsFull, committed);
+            try std.testing.expectEqual(before.opened, state.opened);
+            try std.testing.expectEqual(before.parts, state.parts);
+        }
+    }
 }

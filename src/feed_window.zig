@@ -400,10 +400,12 @@ pub const Window = struct {
     /// A row whose new text is the first of several `pieces` drops every row after it, so its later pieces load below it
     /// as you scroll; any row shows its item's other pieces no longer. A row whose first piece left the window takes
     /// the place of its first piece the window holds.
-    pub fn showTool(self: *Window, key: Key, open: bool, parts: tool_fold.Parts, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!?usize {
+    pub fn showTool(self: *Window, key: Key, open: bool, parts: tool_fold.Parts, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) (Error || error{OpenToolsFull})!?usize {
+        var tools = self.tools;
+        try tools.setOpen(key, open);
+        try tools.setParts(key, parts);
         const index = self.firstOfItem(key) orelse {
-            self.tools.setOpen(key, open);
-            self.tools.setParts(key, parts);
+            self.tools = tools;
             return null;
         };
         var end = index + 1;
@@ -419,8 +421,7 @@ pub const Window = struct {
             self.high = key;
             self.at_end = false;
         }
-        self.tools.setOpen(key, open);
-        self.tools.setParts(key, parts);
+        self.tools = tools;
         return index;
     }
 
@@ -1713,6 +1714,20 @@ test "feed_window open keys survive trimming either edge and reloading" {
     try testing.expect((try window.toggle(.{ .position = position }, null)).open);
 }
 
+test "feed_window refuses showing a tool open once the open rows filled after its toggle, and keeps the row as it was" {
+    var window: Window = .{};
+    try window.append(&.{ testEntry(10, "first"), testEntry(20, "second") });
+    window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 20 }, .at_start = true, .at_end = true });
+    var position: u64 = 100;
+    while (window.tools.openRows().count + 1 < Opened.capacity) : (position += 1) try window.tools.setOpen(.{ .position = position }, true);
+    const first = try window.toggle(.{ .position = 10 }, null);
+    const second = try window.toggle(.{ .position = 20 }, null);
+    try testing.expect((try window.showTool(.{ .position = 10 }, first.open, first.parts, .{ .bytes = "first open" }, .{}, &.{}, 1)) != null);
+    try testing.expectError(error.OpenToolsFull, window.showTool(.{ .position = 20 }, second.open, second.parts, .{ .bytes = "second open" }, .{}, &.{}, 1));
+    try testing.expect(!toolIsOpen(&window, .{ .position = 20 }));
+    try testing.expectEqualStrings("second\n", window.text(.{ .position = 20 }).bytes);
+}
+
 fn toolIsOpen(window: *const Window, key: Key) bool {
     const shown = window.toggle(key, null) catch return false;
     return !shown.open;
@@ -2523,7 +2538,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             var window: Window = .{};
             try window.append(&entries);
             if (group_open) try window.toggleGroup(.{ .position = 20 });
-            if (step_open) window.tools.setOpen(.{ .position = 20 }, true);
+            if (step_open) try window.tools.setOpen(.{ .position = 20 }, true);
             var total: u32 = 0;
             for (window.heightsWith(layout, presentation)) |entry| for (entry.lines) |rows| {
                 total += rows;
@@ -2589,11 +2604,11 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
             .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
-        if (step_open) window.tools.setOpen(edit_key, true);
+        if (step_open) try window.tools.setOpen(edit_key, true);
         // The same heading as an ordinary row, not in a run: the band an open heading draws.
         var plain: Window = .{};
         try plain.append(&.{.{ .key = edit_key, .text = edit, .tight = true }});
-        if (step_open) plain.tools.setOpen(edit_key, true);
+        if (step_open) try plain.tools.setOpen(edit_key, true);
 
         var screen: vaxis.Screen = .{ .width = width, .height = 8, .width_method = .unicode, .buf = cells[0 .. @as(usize, width) * 8] };
         const target: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 8, .screen = &screen };
@@ -2984,7 +2999,7 @@ test "feed_window pins a sent message opened in place by its first line, marked 
     const mark = std.mem.indexOf(u8, prepared.text(), "┄").?;
     const target: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = true };
     try window.append(&.{.{ .key = key, .text = Text.fromDocument(&prepared), .messages = &.{.{ .offset = mark, .target = target }} }});
-    window.tools.setOpen(key, true);
+    try window.tools.setOpen(key, true);
     const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
     _ = window.heights(layout);
     // The first line's text row (below the bubble's top cap) on top: nothing is pinned.
@@ -3023,7 +3038,7 @@ test "feed_window pins the first step of an open run by its own heading row, bel
         .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&edit), .tight = true, .at = 125, .joins_group = true },
     });
     try window.toggleGroup(read_key);
-    window.tools.setOpen(read_key, true);
+    try window.tools.setOpen(read_key, true);
     const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
     _ = window.heights(layout);
     const top: Feed.Visible = .{ .first = 1, .line = 3 };
@@ -3059,7 +3074,7 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         try prepared.prepare();
         var window: Window = .{};
         try window.append(&.{.{ .key = .{ .position = 10, .piece = 1 }, .text = Text.fromDocument(&prepared), .pieces = 3, .head_lines = @intCast(case.pinned.len) }});
-        window.tools.setOpen(item, true);
+        try window.tools.setOpen(item, true);
         const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
         // Only the piece's own four lines take rows.
         try testing.expectEqual(@as(usize, 4), window.heights(layout)[0].lines.len);

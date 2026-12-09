@@ -3647,8 +3647,8 @@ test "an open tool row shows its input and its output as parts, each whole when 
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
         var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
         var tools: feed_window.Tools = .{};
-        tools.setOpen(.{ .position = 2, .ordinal = 1 }, case.open);
-        tools.setParts(.{ .position = 2, .ordinal = 1 }, case.parts);
+        try tools.setOpen(.{ .position = 2, .ordinal = 1 }, case.open);
+        try tools.setParts(.{ .position = 2, .ordinal = 1 }, case.parts);
         job.request.opened = tools.openRows();
         job.request.parts = tools.openParts();
         try host.read(&job);
@@ -3683,8 +3683,8 @@ test "an open tool part cut at the row limit ends in a mark that opens it on its
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     var tools: feed_window.Tools = .{};
-    tools.setOpen(.{ .position = 2, .ordinal = 1 }, true);
-    tools.setParts(.{ .position = 2, .ordinal = 1 }, .{ .output = true });
+    try tools.setOpen(.{ .position = 2, .ordinal = 1 }, true);
+    try tools.setParts(.{ .position = 2, .ordinal = 1 }, .{ .output = true });
     job.request.opened = tools.openRows();
     job.request.parts = tools.openParts();
     try host.read(&job);

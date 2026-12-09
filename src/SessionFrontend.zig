@@ -3681,6 +3681,10 @@ fn toggleGroup(self: *Self, key: feed_window.Key) void {
     };
 }
 
+fn openFullNotice(rows: bool) []const u8 {
+    return if (rows) "64 rows are open; close one to open another." else "64 parts are open; close one to open another.";
+}
+
 fn toggleTool(self: *Self, key: feed_window.Key) void {
     self.toggleRow(key, null, "Opening tool output…");
 }
@@ -3689,7 +3693,7 @@ fn toggleTool(self: *Self, key: feed_window.Key) void {
 /// tool row.
 fn toggleRow(self: *Self, key: feed_window.Key, part: ?tool_fold.Side, opening: []const u8) void {
     const shown = self.screen.feed.toggle(key, part) catch {
-        self.notice.update(.{ .post = Say.attention(if (part == null) "64 rows are open; close one to open another." else "64 parts are open; close one to open another.") });
+        self.notice.update(.{ .post = Say.attention(openFullNotice(part == null)) });
         return;
     };
     _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = shown.open, .parts = shown.parts } }, .asked = self.pageAsked() } });
@@ -4187,7 +4191,10 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
             const index = shown orelse return;
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
-        } else |_| {}
+        } else |err| switch (err) {
+            error.OpenToolsFull => return self.notice.update(.{ .post = Say.attention(openFullNotice(window.tools.openFull())) }),
+            error.WindowFull => {},
+        }
         const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (trim.drop_front == 0 and trim.drop_back == 0) {
             self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
@@ -4296,7 +4303,7 @@ test "a landed reveal selects its row and opens only a closed tool row or a long
             .{ .key = 40, .text = summary, .target = short },
             .{ .key = 50, .text = "plain answer\n" },
         }, true, true);
-        if (case.open_before) held.screen.feed.tools.setOpen(.{ .position = 10 }, true);
+        if (case.open_before) try held.screen.feed.tools.setOpen(.{ .position = 10 }, true);
         const before = held.self.app_content.selectedSpot();
         held.self.landOn(if (case.landed) |at| .{ .position = at } else null);
         if (case.landed) |at| {
@@ -9704,7 +9711,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     _ = try held.draw();
     _ = try held.self.expand();
     try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
-    held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
+    try held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
     try fixture.page(.fill_above, &.{.{ .key = 40, .text = summary, .target = target }}, true, false);
@@ -10133,7 +10140,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expect(!window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     var position: u64 = 100;
-    while (!window.tools.openFull()) : (position += 1) window.tools.setOpen(.{ .position = position }, true);
+    while (!window.tools.openFull()) : (position += 1) try window.tools.setOpen(.{ .position = position }, true);
     try held.keys("\x0f");
     try held.settle();
     try std.testing.expect(self.asks.queued == .none);
