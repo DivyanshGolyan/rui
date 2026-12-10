@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-connections",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6198d3ea846c063174729eecdb407859e038c48d",
+        "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+        "cells_sha256": "333aad92461f05f2c00b177022eaafd0bde57333723a22c082bf4d3ed32cc860"
+      }
+    },
+    {
+      "name": "settings-connections",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6198d3ea846c063174729eecdb407859e038c48d",
+        "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+        "cells_sha256": "5c08562372d4daf9b33c9356143098ae353adecd1e1340d5d33a2715abe25bf3"
+      }
+    },
+    {
+      "name": "settings-connections-check",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-check",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-check@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6198d3ea846c063174729eecdb407859e038c48d",
+        "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+        "cells_sha256": "8cf632e66fd8ddfe40480ee28a8a33a7c9e0fff5312d5abce495910eabd0a3c4"
+      }
+    },
+    {
+      "name": "settings-connections-check",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-check",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-check@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6198d3ea846c063174729eecdb407859e038c48d",
+        "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+        "cells_sha256": "5a527bfc63a174f206fe30d1f4da017bfaed3cf85a11ec6c0042c35eaa2a3d1a"
+      }
+    },
+    {
+      "name": "settings-connections-signed-in",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-in",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-signed-in@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6198d3ea846c063174729eecdb407859e038c48d",
+        "note": "Settings Connections reference for a signed-in device-code connection: its row sums up each usage window's part used, read from the fixture's usage endpoint",
+        "cells_sha256": "5dabb39c70cc8dbdc5961499bcb0246032cbc5e34a160ed1761f5f246a309124"
+      }
+    },
+    {
+      "name": "settings-connections-signed-in",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-in",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-signed-in@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6198d3ea846c063174729eecdb407859e038c48d",
+        "note": "Settings Connections reference for a signed-in device-code connection: its row sums up each usage window's part used, read from the fixture's usage endpoint",
+        "cells_sha256": "1805f5e400bf15ea7b7bc0fb598ca271da4fb3c0da0978afac7ba25cae3a9ff9"
+      }
+    },
+    {
+      "name": "settings-connections-signed-in-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-in-open",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-signed-in-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6198d3ea846c063174729eecdb407859e038c48d",
+        "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+        "cells_sha256": "0b13f6e627208f1a739c45be6edb80e03d07c7641da5b3570b24f7aa7ac0c7af"
+      }
+    },
+    {
+      "name": "settings-connections-signed-in-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-in-open",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-signed-in-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6198d3ea846c063174729eecdb407859e038c48d",
+        "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+        "cells_sha256": "3a07754bc9987fe59f02a0c896a575412d44ce8ed11690f5c49a339092acf45f"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
