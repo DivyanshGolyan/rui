@@ -32,10 +32,6 @@ pub const Positions = struct {
         self.change(.{ .stated = stated orelse return });
     }
 
-    pub fn forget(self: *Positions) void {
-        self.change(.forget);
-    }
-
     pub fn check(self: *Positions) void {
         self.change(.check);
     }

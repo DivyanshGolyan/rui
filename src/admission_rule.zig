@@ -30,6 +30,7 @@ pub const Queued = struct {
 
 pub const Queue = struct {
     oldest: ?Queued = null,
+    second: ?u64 = null,
     count: u64 = 0,
     newest: u64 = 0,
     retry: bool = false,
@@ -37,7 +38,10 @@ pub const Queue = struct {
 
     pub fn add(queue: *Queue, input: Queued) void {
         if (queue.oldest) |held| {
-            if (input.admission < held.admission) queue.oldest = input;
+            if (input.admission < held.admission) {
+                queue.second = held.admission;
+                queue.oldest = input;
+            } else if (queue.second == null or input.admission < queue.second.?) queue.second = input.admission;
         } else queue.oldest = input;
         queue.count += 1;
         queue.newest = @max(queue.newest, input.admission);
@@ -46,14 +50,15 @@ pub const Queue = struct {
     }
 
     fn batch(queue: *const Queue, oldest: Queued, turn: ?u64) Selection {
-        if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .selected = 1, .session_retry = true, .skills = oldest.skills, .turn = turn };
-        return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .selected = queue.count, .session_retry = queue.retry, .skills = queue.skills, .turn = turn };
+        if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .next = queue.second, .selected = 1, .session_retry = true, .skills = oldest.skills, .turn = turn };
+        return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .next = null, .selected = queue.count, .session_retry = queue.retry, .skills = queue.skills, .turn = turn };
     }
 };
 
 pub const Selection = struct {
     first_admission: u64,
     cutoff: u64,
+    next: ?u64,
     selected: u64,
     session_retry: bool,
     skills: u64,
@@ -76,7 +81,7 @@ pub fn select(kind: Kind, picked: Picked) ?Selection {
         .tool_continuation => {
             _ = ready.continuation orelse return null;
             const turn = picked.facts.turn.?;
-            return .{ .first_admission = turn.first_admission, .cutoff = turn.input_cutoff, .selected = 0, .session_retry = false, .skills = 0, .turn = turn.id };
+            return .{ .first_admission = turn.first_admission, .cutoff = turn.input_cutoff, .next = null, .selected = 0, .session_retry = false, .skills = 0, .turn = turn.id };
         },
     };
     _ = taken orelse return null;
@@ -127,17 +132,22 @@ fn openTurn(resolution: readiness_rule.Resolution) Turn {
 
 test "a message admission opens a Turn over every queued input, folded in any order, with each input's skills" {
     const picked = picking(null, &.{ queued(12, 1), queued(10, 0), queued(9, 2) });
-    const expected: Selection = .{ .first_admission = 9, .cutoff = 12, .selected = 3, .session_retry = false, .skills = 3, .turn = null };
+    const expected: Selection = .{ .first_admission = 9, .cutoff = 12, .next = null, .selected = 3, .session_retry = false, .skills = 3, .turn = null };
     try std.testing.expectEqual(@as(?Selection, expected), select(.message, picked));
     try std.testing.expectEqual(@as(?Selection, null), select(.open_turn_message, picked));
     try std.testing.expectEqual(@as(?Selection, null), select(.tool_continuation, picked));
     try std.testing.expectEqual(@as(?Selection, null), select(.message, picking(null, &.{})));
 }
 
-test "an oldest retry admission is taken alone, and a later one joins the inputs before it" {
-    const alone: Selection = .{ .first_admission = 9, .cutoff = 9, .selected = 1, .session_retry = true, .skills = 4, .turn = null };
+test "an oldest retry admission is taken alone and leaves the next input waiting, and a later one joins the inputs before it" {
+    const alone: Selection = .{ .first_admission = 9, .cutoff = 9, .next = 10, .selected = 1, .session_retry = true, .skills = 4, .turn = null };
     try std.testing.expectEqual(@as(?Selection, alone), select(.message, picking(null, &.{ queued(10, 1), retried(9, 4) })));
-    const joined: Selection = .{ .first_admission = 10, .cutoff = 11, .selected = 2, .session_retry = true, .skills = 5, .turn = null };
+    try std.testing.expectEqual(@as(?Selection, alone), select(.message, picking(null, &.{ queued(12, 0), retried(9, 4), queued(10, 1) })));
+    try std.testing.expectEqual(@as(?Selection, alone), select(.message, picking(null, &.{ queued(10, 1), queued(12, 0), retried(9, 4) })));
+    var only = alone;
+    only.next = null;
+    try std.testing.expectEqual(@as(?Selection, only), select(.message, picking(null, &.{retried(9, 4)})));
+    const joined: Selection = .{ .first_admission = 10, .cutoff = 11, .next = null, .selected = 2, .session_retry = true, .skills = 5, .turn = null };
     try std.testing.expectEqual(@as(?Selection, joined), select(.message, picking(null, &.{ retried(11, 4), queued(10, 1) })));
 }
 
@@ -164,7 +174,7 @@ test "a Session whose connection is not admitted, that imports, or that is owed 
 
 test "queued input joins the open Turn once its current Operation continues with input, and not before" {
     const inputs = [_]Queued{ queued(9, 0), queued(10, 0) };
-    const joined: Selection = .{ .first_admission = 9, .cutoff = 10, .selected = 2, .session_retry = false, .skills = 0, .turn = 30 };
+    const joined: Selection = .{ .first_admission = 9, .cutoff = 10, .next = null, .selected = 2, .session_retry = false, .skills = 0, .turn = 30 };
     const answered = picking(openTurn(.{ .resolved = .answer }), &inputs);
     try std.testing.expectEqual(@as(?Selection, joined), select(.message, answered));
     try std.testing.expectEqual(@as(?Selection, joined), select(.open_turn_message, answered));
@@ -176,7 +186,7 @@ test "queued input joins the open Turn once its current Operation continues with
 test "a continuation takes the open Turn's own input range, unless input waits for the Turn" {
     var turn = openTurn(.{ .resolved = .tool_proposals });
     turn.state.continues = true;
-    const continued: Selection = .{ .first_admission = 2, .cutoff = 3, .selected = 0, .session_retry = false, .skills = 0, .turn = 30 };
+    const continued: Selection = .{ .first_admission = 2, .cutoff = 3, .next = null, .selected = 0, .session_retry = false, .skills = 0, .turn = 30 };
     try std.testing.expectEqual(@as(?Selection, continued), select(.tool_continuation, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.message, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.tool_continuation, picking(turn, &.{queued(9, 0)})));

@@ -1629,18 +1629,25 @@ const CancelChunk = struct {
     next: u64 = 0,
 
     const Answered = struct {
-        operation: u64 = 0,
+        newest: u64 = 0,
         counts: [2]u8 = .{ 0, 0 },
-        mixed: bool = false,
+        older: u8 = 0,
 
         fn add(answered: *Answered, operation: u64, background: bool) void {
-            if (answered.counts[0] + answered.counts[1] != 0 and answered.operation != operation) answered.mixed = true;
-            answered.operation = operation;
-            answered.counts[@intFromBool(background)] += 1;
+            if (operation > answered.newest) {
+                answered.older += answered.counts[0] + answered.counts[1];
+                answered.newest = operation;
+                answered.counts = .{ 0, 0 };
+            }
+            if (operation == answered.newest) answered.counts[@intFromBool(background)] += 1 else answered.older += 1;
         }
 
-        fn event(answered: *const Answered, background: bool) session_state.Event {
-            return .{ .call_answered = .{ .operation = answered.operation, .background = background, .count = answered.counts[@intFromBool(background)] } };
+        fn events(answered: *const Answered) [3]session_state.Event {
+            return .{
+                .{ .call_answered = .{ .operation = answered.newest, .background = false, .count = answered.counts[0] } },
+                .{ .call_answered = .{ .operation = answered.newest, .background = true, .count = answered.counts[1] } },
+                .{ .call_answered = .{ .operation = 0, .background = true, .count = answered.older } },
+            };
         }
     };
 
@@ -1787,7 +1794,7 @@ pub const StopSession = struct {
         const stop_position = try positions.take(1);
         const seq = try queueStop(r, key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = found.owed_cause != null, .action_cutoff = found.action_cutoff });
         if (selection.selected_turn_id) |turn| positions.event(.{ .turn_selected = .{ .turn = turn } });
-        positions.event(.{ .inputs_taken = .{ .through = selection.admission_cutoff } });
+        positions.event(.{ .inputs_taken = .{ .through = selection.admission_cutoff, .next = null } });
         if (t.input.archive) {
             r.write(clear_pin, .{ .session = head.* });
             archive_membership.archive(r, head.*, seq);
@@ -1825,11 +1832,7 @@ pub const StopSession = struct {
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
                     const positions = try r.positions(t.target.?.session);
-                    const answered = chunk.answered;
-                    if (answered.mixed) positions.forget() else {
-                        positions.event(answered.event(false));
-                        positions.event(answered.event(true));
-                    }
+                    for (chunk.answered.events()) |answered| positions.event(answered);
                 },
                 else => unreachable,
             }
@@ -3094,4 +3097,23 @@ pub fn projectMessage(row: anytype, excluding_stop: ?[]const u8) !MessageProject
         .outcome_content_id = if (row.outcome_content_id) |id| @intCast(id.get()) else null,
     } };
     return projection;
+}
+
+test "cancelled Actions answer the newest operation's calls by kind and every older one as background" {
+    const Row = struct { operation: u64, background: bool };
+    const Case = struct { rows: []const Row, newest: u64, foreground: u8, background: u8, older: u8 };
+    const cases = [_]Case{
+        .{ .rows = &.{}, .newest = 0, .foreground = 0, .background = 0, .older = 0 },
+        .{ .rows = &.{ .{ .operation = 40, .background = false }, .{ .operation = 40, .background = true } }, .newest = 40, .foreground = 1, .background = 1, .older = 0 },
+        .{ .rows = &.{ .{ .operation = 39, .background = false }, .{ .operation = 41, .background = false }, .{ .operation = 40, .background = true }, .{ .operation = 41, .background = true } }, .newest = 41, .foreground = 1, .background = 1, .older = 2 },
+        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 39, .background = false } }, .newest = 41, .foreground = 1, .background = 0, .older = 1 },
+    };
+    for (cases) |case| {
+        var answered: CancelChunk.Answered = .{};
+        for (case.rows) |row| answered.add(row.operation, row.background);
+        const events = answered.events();
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = false, .count = case.foreground } }, events[0]);
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = true, .count = case.background } }, events[1]);
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = 0, .background = true, .count = case.older } }, events[2]);
+    }
 }
