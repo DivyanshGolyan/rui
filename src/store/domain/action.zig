@@ -12,6 +12,7 @@ const tool_name = @import("../../tool_name.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const change_ring = @import("../../change_ring.zig");
+const link_probe = @import("../../link_probe.zig");
 const ready_set = @import("../../ready_set.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
@@ -476,14 +477,22 @@ pub const CoreSelection = struct {
 };
 
 pub const WorkProbe = struct {
-    stop: owed_stop.Result = undefined,
-    ending: owed_ending.Result = undefined,
-    forward: forward_domain.next.Result = undefined,
+    stop: owed_stop.Result = null,
+    ending: owed_ending.Result = null,
+    forward: forward_domain.next.Result = null,
+    seen: ?u64 = null,
 
     pub fn queue(probe: *WorkProbe, a: anytype) void {
+        probe.* = .{};
+        if (a.store.links().quiet()) return;
+        probe.seen = a.store.links().writes;
         a.read(owed_stop, .{}, &probe.stop);
         a.read(owed_ending, .{}, &probe.ending);
         a.read(forward_domain.next, .{}, &probe.forward);
+    }
+
+    pub fn settle(probe: *const WorkProbe, links: *link_probe.State) void {
+        links.found(probe.seen orelse return, probe.linked());
     }
 
     pub fn linked(probe: *const WorkProbe) bool {
@@ -499,6 +508,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
     var selection: CoreSelection = .{};
     selection.queue(a, capacity, picks);
     try a.run();
+    selection.links.settle(a.store.links());
     if (picks) |chosen| if (!selection.links.linked()) {
         missed.* = chosen.missed(selection.ready, selection.declined);
         if (missed.any()) return null;
