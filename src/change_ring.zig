@@ -34,14 +34,29 @@ pub const Touched = struct {
     pub fn rolledBack(self: *Touched) void {
         self.* = .{ .everything = true };
     }
+
+    pub fn know(self: *Touched, id: *const Id, open_actions: ?bool) void {
+        const known = open_actions orelse return;
+        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) {
+            entry.actions = if (known) .some else .none;
+        };
+    }
+
+    pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
+        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return entry.actions;
+        return .unknown;
+    }
 };
 
-pub const Entry = struct { session: Id, workspace: u64 };
+pub const Actions = enum { unknown, none, some };
+
+pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown };
 
 pub const Ring = struct {
     generations: [capacity]u64 = @splat(0),
     sessions: [capacity]Id = undefined,
     workspaces: [capacity]u64 = undefined,
+    actions: [capacity]Actions = undefined,
     next: usize = 0,
     len: usize = 0,
     forgotten_through: u64 = 0,
@@ -58,11 +73,12 @@ pub const Ring = struct {
     pub const Newer = struct {
         generations: *const [capacity]u64,
         sessions: *const [capacity]Id,
+        actions: ?*const [capacity]Actions,
         after: u64,
         left: usize,
         index: usize,
 
-        pub const Visit = struct { session: Id, generation: u64 };
+        pub const Visit = struct { session: Id, generation: u64, actions: Actions };
 
         pub fn next(self: *Newer) ?Visit {
             if (self.left == 0) return null;
@@ -73,17 +89,18 @@ pub const Ring = struct {
                 self.left = 0;
                 return null;
             }
-            return .{ .session = self.sessions[self.index], .generation = generation };
+            const actions = if (self.actions) |marks| marks[self.index] else .unknown;
+            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions };
         }
     };
 
     pub fn walk(self: *const Ring, after: u64) Walk {
-        return walkOf(self, after);
+        return walkOf(self, &self.actions, after);
     }
 
-    fn walkOf(fields: anytype, after: u64) Walk {
+    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, after: u64) Walk {
         if (after < fields.forgotten_through) return .forgotten;
-        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .after = after, .left = fields.len, .index = fields.next } };
+        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .after = after, .left = fields.len, .index = fields.next } };
     }
 
     pub const View = struct {
@@ -104,7 +121,7 @@ pub const Ring = struct {
         }
 
         pub fn walk(self: *const View, after: u64) Walk {
-            return walkOf(self, after);
+            return walkOf(self, null, after);
         }
     };
 
@@ -115,6 +132,7 @@ pub const Ring = struct {
         self.generations[self.next] = generation;
         self.sessions[self.next] = entry.session;
         self.workspaces[self.next] = entry.workspace;
+        self.actions[self.next] = entry.actions;
         self.next = (self.next + 1) % capacity;
     }
 
@@ -276,6 +294,41 @@ test "a rolled-back commit touches everything, whatever it touched before" {
     touched.rolledBack();
     try std.testing.expect(touched.everything);
     try std.testing.expectEqual(@as(u8, 0), touched.count);
+}
+
+test "a touched Session's open Actions are known only once a head states them, and the newest statement wins" {
+    var touched = touchedOf(1, &.{ "000001", "000002" });
+    const first = "000001".*;
+    try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
+    touched.know(&first, null);
+    try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
+    touched.know(&first, true);
+    try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
+    touched.know(&first, null);
+    try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
+    touched.know(&first, false);
+    try std.testing.expectEqual(Actions.none, touched.actionsOf(&first));
+    try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000002".*));
+    touched.know(&"000003".*, false);
+    try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000003".*));
+}
+
+test "a ring walk carries each entry's open-Action mark, newest first, and a client view carries none" {
+    var ring: Ring = .{};
+    var first = touchedOf(1, &.{"000001"});
+    first.know(&"000001".*, true);
+    ring.record(1, &first);
+    var second = touchedOf(1, &.{"000001"});
+    second.know(&"000001".*, false);
+    ring.record(2, &second);
+    var entries = ring.walk(0).entries;
+    try std.testing.expectEqual(Actions.none, entries.next().?.actions);
+    try std.testing.expectEqual(Actions.some, entries.next().?.actions);
+    try std.testing.expectEqual(@as(?Ring.Newer.Visit, null), entries.next());
+    var view: Ring.View = .{};
+    view.capture(&ring);
+    var seen = view.walk(0).entries;
+    try std.testing.expectEqual(Actions.unknown, seen.next().?.actions);
 }
 
 test "touching too many Sessions, or a non-Session, touches everything" {
