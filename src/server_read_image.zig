@@ -176,7 +176,7 @@ fn settleFailure(active: *Active, fault: result_fault.Failure, unproven: result_
         .uncertain => _ = active.attempt.settle(.{ .fence = .{ .phase = "image snapshot capture", .fault = fault } }),
         .unsettled => {},
         .stopped => settleText(active, .cancelled, "Stopped before this image read completed."),
-        .storage_full => settleText(active, .storage_failed, result_fault.storage_failed_text),
+        .storage_full => _ = active.attempt.settle(.storage_full),
         .failed => |err| {
             var buffer: [256]u8 = undefined;
             settleText(active, .failed, failedText(&buffer, err));
