@@ -15,13 +15,14 @@ const builtin = @import("builtin");
 const c = @import("posix");
 const runtime_directory = @import("runtime_directory.zig");
 const host_settings = @import("host_settings.zig");
+const endpoint_name = @import("endpoint_name.zig");
 
 pub const socket_name = host_settings.socket_name;
 
 const legacy_lock_name = "rui.lock";
 
 /// Bounded so `D/rui.sock` fits Darwin's 104-byte `sun_path`.
-pub const Path = host_settings.OsBytes(host_settings.max_runtime_dir_bytes);
+pub const Path = endpoint_name.Path;
 
 pub const Interface = union(enum) {
     derived: Path,
@@ -36,7 +37,7 @@ pub const Interface = union(enum) {
         var bytes: Path = .{};
         try bytes.set(directory);
         const parent = std.fs.path.dirname(directory) orelse "";
-        return if (std.mem.eql(u8, parent, runtime) and derivedName(std.fs.path.basename(directory)))
+        return if (std.mem.eql(u8, parent, runtime) and endpoint_name.derived(std.fs.path.basename(directory)))
             .{ .derived = bytes }
         else
             .{ .configured = bytes };
@@ -48,12 +49,6 @@ pub const Interface = union(enum) {
         };
     }
 };
-
-fn derivedName(name: []const u8) bool {
-    if (name.len != 32) return false;
-    for (name) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return false;
-    return true;
-}
 
 const Held = struct {
     dir: std.Io.Dir,
@@ -388,11 +383,7 @@ fn censusIn(allocator: std.mem.Allocator, io: std.Io, runtime: []const u8, skip:
     }
     var entries = directory.iterate();
     while (try entries.next(io)) |entry| {
-        if (entry.kind != .directory or !derivedName(entry.name)) continue;
-        var interface: Interface = .{ .derived = .{} };
-        var path_buffer: [Path.max_bytes]u8 = undefined;
-        interface.derived.set(std.fmt.bufPrint(&path_buffer, "{s}/{s}", .{ runtime, entry.name }) catch continue) catch continue;
-        if (skip != null and std.mem.eql(u8, skip.?, interface.path())) continue;
+        const interface: Interface = .{ .derived = endpoint_name.neighbour(runtime, entry.name, entry.kind == .directory, skip) orelse continue };
         switch (inspect(io, &interface)) {
             .reclaimed, .vanished => continue,
             .busy => if (!socketPresent(io, &interface)) continue,

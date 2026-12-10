@@ -136,7 +136,6 @@ shell-decision client.discoverUpgradeHosts 39
 shell-decision client.runCapture 25
 shell-decision client.writeMessageRequest 39
 shell-decision codex_credentials.Owner.publishBytesObserved 13
-shell-decision command_wait.Waiter.observe 13
 shell-decision command_wait.Waiter.step 16
 shell-decision connection_check.probe 16
 shell-decision connection_check_worker.launch 21
@@ -149,7 +148,6 @@ shell-decision github_transport.send 12
 shell-decision history_memo.Table.begin 15
 shell-decision host_coordinator.restart 12
 shell-decision host_endpoint.Held.dissolve 13
-shell-decision host_endpoint.censusIn 13
 shell-decision host_launch_transfer.Transfer.step 15
 shell-decision host_restart_all.restart 14
 shell-decision host_start.ConnectionTransaction.apply 21
@@ -193,8 +191,7 @@ shell-decision provider.Reactor.observe 20
 shell-decision provider.Transfer.start 16
 shell-decision providers.Headers.initDevice 13
 shell-decision read_transcript.run 18
-shell-decision server.Intake.Exchange.read 27
-shell-decision server.Intake.serviceWorkers 20
+shell-decision server.Intake.Exchange.read 23
 shell-root server.serve 78 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12

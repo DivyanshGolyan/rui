@@ -4,6 +4,7 @@ const host_request = @import("host_request.zig");
 
 pub const Exchange = struct {
     pub const State = enum { header, body, ready, working, reply, retired, closed };
+    pub const body_inactivity_ns = 60 * 1_000_000_000;
 
     pub const Refusal = struct {
         status: u16,
