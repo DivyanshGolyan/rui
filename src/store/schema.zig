@@ -2019,7 +2019,7 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
             break :columns try std.mem.replaceOwned(u8, std.testing.allocator, labelled, "\"subject\"", "\"call_subject\"");
         } else try std.testing.allocator.dupe(u8, columns);
         defer std.testing.allocator.free(current_columns);
-        const current_table = if (comptime std.mem.eql(u8, name, "model_tool_call")) "model_output_item WHERE call_ordinal IS NOT NULL" else name;
+        const current_table = if (comptime std.mem.eql(u8, name, "model_tool_call")) "model_output_item WHERE call_ordinal IS NOT NULL" else if (comptime std.mem.eql(u8, name, "conversation_entry")) "conversation_entry WHERE entry_kind<>6" else name;
         const forward = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM original_{s} EXCEPT SELECT {s} FROM {s})", .{ columns, name, current_columns, current_table }, 0);
         defer std.testing.allocator.free(forward);
         const reverse = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM {s} EXCEPT SELECT {s} FROM original_{s})", .{ current_columns, current_table, columns, name }, 0);
@@ -2599,8 +2599,8 @@ test "the session_state step gives every saved Session one row with its position
     try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
-    const step = migrations[migrations.len - 1];
-    for (migrations[0 .. migrations.len - 1]) |earlier| try applySqliteStep(database, earlier);
+    const step = migrations[128 - migration_baseline];
+    for (migrations[0 .. 128 - migration_baseline]) |earlier| try applySqliteStep(database, earlier);
     const sessions = try sqlite.pragmaInt(database, "SELECT count(*) FROM session");
     try std.testing.expect(sessions > 0);
     try sqlite.exec(database, "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,resolved_at=NULL " ++
@@ -2614,6 +2614,31 @@ test "the session_state step gives every saved Session one row with its position
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE open_call_id>0"));
 }
 
+test "the item-entry step gives every saved output item one history row with its item columns" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    const step = migrations[migrations.len - 1];
+    for (migrations[0 .. migrations.len - 1]) |earlier| try applySqliteStep(database, earlier);
+    const items = try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item");
+    const published = try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3");
+    const entries = try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry");
+    try std.testing.expect(items > published);
+    try applySqliteStep(database, step);
+    try std.testing.expectEqual(entries + items - published, try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry"));
+    try std.testing.expectEqual(items, try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item i JOIN conversation_entry e " ++
+        "ON e.session_ref=i.session_ref AND e.session_position=i.session_position AND e.source_operation_id=i.operation_id AND e.source_item_ordinal=i.item_ordinal " ++
+        "WHERE e.item_kind=i.item_kind AND e.item_phase=i.phase AND e.item_omits_reasoning_text=i.replay_omits_reasoning_text AND e.item_attempt_ordinal=i.attempt_ordinal " ++
+        "AND e.item_extras_content_id=i.extras_content_id AND e.item_part_count=i.part_count AND e.call_name_content_id IS i.name_content_id " ++
+        "AND e.call_id_content_id IS i.call_id_content_id AND e.call_arguments_content_id IS i.arguments_content_id " ++
+        "AND (e.entry_kind=3 OR (e.entry_kind=6 AND e.entry_ordinal IS NULL AND e.content_id IS i.message_content_id))"));
+    try std.testing.expectEqual(published, try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3 AND entry_ordinal IS NOT NULL"));
+}
+
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
     const rebuilt = [_]struct { name: []const u8, step: u32 }{
         .{ .name = "admission", .step = 118 },
@@ -2622,7 +2647,7 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
         .{ .name = "turn", .step = 119 },
         .{ .name = "session", .step = 119 },
         .{ .name = "session_revision", .step = 120 },
-        .{ .name = "conversation_entry", .step = 120 },
+        .{ .name = "conversation_entry", .step = 129 },
         .{ .name = "model_call", .step = 120 },
         .{ .name = "model_output_item", .step = 120 },
         .{ .name = "model_output_part", .step = 120 },

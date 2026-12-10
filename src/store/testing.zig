@@ -581,7 +581,45 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) storage.links().forget();
+    if (comptime editsItems(sql)) try syncItemEntries(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
+}
+
+fn editsItems(comptime sql: []const u8) bool {
+    return !std.mem.startsWith(u8, sql, "SELECT") and std.mem.find(u8, sql, "model_output_item") != null;
+}
+
+const item_entry_sync = [_][:0]const u8{
+    "DELETE FROM conversation_entry WHERE entry_kind=6 AND NOT EXISTS(SELECT 1 FROM model_output_item i WHERE i.operation_id=conversation_entry.source_operation_id " ++
+        "AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.session_ref=conversation_entry.session_ref AND i.session_position=conversation_entry.session_position)",
+    "UPDATE conversation_entry SET " ++ item_entry_set ++ " WHERE entry_kind IN (3,6) AND EXISTS(SELECT 1 FROM model_output_item i WHERE " ++ item_entry_match ++ ")",
+    "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
+        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,call_name_content_id,call_id_content_id,call_arguments_content_id) " ++
+        "SELECT i.session_ref,NULL,i.session_position,6,o.turn_id,i.operation_id,i.item_ordinal,i.message_content_id,1,i.item_kind,i.phase,i.replay_omits_reasoning_text," ++
+        "i.attempt_ordinal,i.extras_content_id,i.part_count,i.name_content_id,i.call_id_content_id,i.arguments_content_id " ++
+        "FROM model_output_item i JOIN model_call o ON o.operation_id=i.operation_id WHERE NOT EXISTS(SELECT 1 FROM conversation_entry e " ++
+        "WHERE e.session_ref=i.session_ref AND e.session_position=i.session_position)",
+};
+
+const item_entry_match = "i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal";
+
+const item_entry_set = blk: {
+    const pairs = [_][2][]const u8{
+        .{ "item_kind", "item_kind" },                                   .{ "item_phase", "phase" },
+        .{ "item_omits_reasoning_text", "replay_omits_reasoning_text" }, .{ "item_attempt_ordinal", "attempt_ordinal" },
+        .{ "item_extras_content_id", "extras_content_id" },              .{ "item_part_count", "part_count" },
+        .{ "call_name_content_id", "name_content_id" },                  .{ "call_id_content_id", "call_id_content_id" },
+        .{ "call_arguments_content_id", "arguments_content_id" },
+    };
+    var text: []const u8 = "content_id=CASE WHEN entry_kind=6 THEN (SELECT i.message_content_id FROM model_output_item i WHERE " ++ item_entry_match ++ ") ELSE content_id END";
+    for (pairs) |pair| text = text ++ "," ++ pair[0] ++ "=(SELECT i." ++ pair[1] ++ " FROM model_output_item i WHERE " ++ item_entry_match ++ ")";
+    break :blk text;
+};
+
+fn syncItemEntries(storage: *Store) !void {
+    inline for (item_entry_sync) |sql| {
+        if (storage.engine == .mysql) try mysql_testing.execWithoutForeignKeys(storage, sql, .{}) else try sqliteExec(storage.sqliteDatabase(), sql, .{});
+    }
 }
 
 pub fn writeHeadForTesting(storage: *Store, session: []const u8, bytes: []const u8) !void {
@@ -749,6 +787,7 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
     if (storage.engine == .mysql) {
         _ = fixtureText(sql);
         try mysql_testing.execWithoutForeignKeys(storage, sql, args);
+        if (comptime editsItems(sql)) try syncItemEntries(storage);
         return rederiveHeads(storage);
     }
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
