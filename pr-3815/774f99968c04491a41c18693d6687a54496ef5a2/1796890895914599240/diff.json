@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-connections-editor",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-editor",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-editor@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "774f99968c04491a41c18693d6687a54496ef5a2",
+        "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+        "cells_sha256": "5a81cf50012c2732aabe209de7393fd57bfe2e0cb03b1b9f17b5ccc4da042588"
+      }
+    },
+    {
+      "name": "settings-connections-editor",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-editor",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-editor@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "774f99968c04491a41c18693d6687a54496ef5a2",
+        "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+        "cells_sha256": "cd933675ad930eed3449c0694161570b1662927afc967f6cd856a9f5fc220536"
+      }
+    },
+    {
+      "name": "chat-info-tools",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info-tools",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info-tools@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "774f99968c04491a41c18693d6687a54496ef5a2",
+        "note": "Allowed tools is a checklist: each enabled tool's \u2713 sits in the same mark column as Effort's, in quiet ink, and the cursor row is tinted, not the ticked ones",
+        "cells_sha256": "78755c6c371aa9c1d5fe62b9d8e593cb2b66df96acf74aa978fc8e8384143f71"
+      }
+    },
+    {
+      "name": "chat-info-tools",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info-tools",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info-tools@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "774f99968c04491a41c18693d6687a54496ef5a2",
+        "note": "Allowed tools is a checklist: each enabled tool's \u2713 sits in the same mark column as Effort's, in quiet ink, and the cursor row is tinted, not the ticked ones",
+        "cells_sha256": "79c7c80ed0f5ab5f80ad0b0b0cdb9542f1703abcbfb267e46e00869e96122062"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
