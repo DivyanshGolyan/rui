@@ -122,6 +122,12 @@ class TypeScriptTest(LexTable):
         ("export const tag = html<{ a: 1 }>`x` ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export const v = <{\n  // inner\n  a: 1;\n}>value;\n", [(2, 2, "line", False, ("inner",), ())]),
         ("export const k = a < b && c > (d) ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const c = enabled<{ x: `hello` }>() ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const c = enabled<{ x: \"a\\\"b\" }>() ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const c = enabled<{ x: number }> /* invoke */ () ? {\n  // doc\n  x: 1,\n} : {};\n", [
+            (1, 1, "block", True, ("invoke",), ()),
+            (2, 2, "line", False, ("doc",), ("on_export",)),
+        ]),
     )
 
 

@@ -320,42 +320,57 @@ def _clike(source, *, raw_strings, regexes, templates):
 
 
 def _type_arguments_call(source, i):
+    try:
+        return _closes_into_call(source, i)
+    except LexError:
+        return False
+
+
+def _closes_into_call(source, i):
     closers = {"(": ")", "[": "]", "{": "}", "<": ">"}
     expected = []
     j, end = i, min(len(source), i + 2000)
     while j < end:
-        c = source[j]
-        if source.startswith("//", j):
-            j = source.find("\n", j)
-            j = end if j < 0 else j
-            continue
-        if source.startswith("/*", j):
-            j = source.find("*/", j)
-            j = end if j < 0 else j + 2
-            continue
-        if c in "\"'":
-            close = source.find(c, j + 1)
-            if close < 0 or "\n" in source[j:close]:
-                return False
-            j = close + 1
+        j = _after_trivia(source, j)
+        c = source[j:j + 1]
+        if c in ("\"", "'"):
+            j = _literal_end(source, j)
             continue
         if c == "`":
-            return False
-        if c == "=" and source.startswith("=>", j):
+            j, opened = _template_end(source, j + 1)
+            if opened:
+                return False
+            continue
+        if source.startswith("=>", j):
             j += 2
             continue
         if c in closers:
             expected.append(closers[c])
-        elif c in ")]}>":
+        elif c and c in ")]}>":
             if not expected or expected.pop() != c:
                 return False
             if not expected:
-                rest = source[j + 1:].lstrip()
-                return rest[:1] in ("(", "`")
+                return source[_after_trivia(source, j + 1):][:1] in ("(", "`")
         elif c == ";" and "}" not in expected:
             return False
         j += 1
     return False
+
+
+def _after_trivia(source, j):
+    while True:
+        while j < len(source) and source[j].isspace():
+            j += 1
+        if source.startswith("//", j):
+            j = source.find("\n", j)
+            j = len(source) if j < 0 else j
+        elif source.startswith("/*", j):
+            close = source.find("*/", j + 2)
+            if close < 0:
+                raise LexError("unterminated block comment")
+            j = close + 2
+        else:
+            return j
 
 
 def _yaml(source):
