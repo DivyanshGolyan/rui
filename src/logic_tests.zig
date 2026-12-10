@@ -313,6 +313,7 @@ const cores = .{
     .{ "oauth/challenge.zig", @import("oauth/challenge.zig") },
     .{ "oauth/discovery.zig", @import("oauth/discovery.zig") },
     .{ "oauth/grant.zig", @import("oauth/grant.zig") },
+    .{ "oauth/loopback_poll.zig", @import("oauth/loopback_poll.zig") },
     .{ "oauth/registration.zig", @import("oauth/registration.zig") },
     .{ "obligation_rule.zig", @import("obligation_rule.zig") },
     .{ "outcome_code.zig", @import("outcome_code.zig") },

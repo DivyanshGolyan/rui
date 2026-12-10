@@ -158,7 +158,7 @@ shell-decision mcp/Running.start 11
 shell-decision mcp/sign_in_flow.run 27
 shell-decision mcp/test_server.serveAll 20
 shell-root model_adapter.Preparation.steps 65 resumable request preparation under a byte and item budget
-shell-decision oauth/loopback.wait 23
+shell-decision oauth/loopback.wait 17
 shell-decision os/clipboard_image.readLinuxSources 11
 shell-decision os/system_path.read 17
 shell-decision output_decode.interpret 14

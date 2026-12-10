@@ -1,7 +1,9 @@
 const std = @import("std");
 const authorize = @import("authorize.zig");
+const loopback_poll = @import("loopback_poll.zig");
 
-pub const max_connections = 8;
+pub const max_connections = loopback_poll.max_connections;
+const Sources = loopback_poll.Sources(*std.Io.net.Server, std.posix.fd_t);
 const wake_ms = 250;
 
 pub const Paste = struct {
@@ -42,21 +44,13 @@ pub const Room = struct {
     pub fn close(self: *Room, io: std.Io) void {
         for (&self.connections) |*connection| connection.close(io);
     }
-};
 
-pub fn requestTarget(received: []const u8) error{NotCallbackAddress}!?[]const u8 {
-    const end = std.mem.indexOf(u8, received, "\r\n") orelse {
-        if (received.len >= authorize.max_request_line_bytes) return error.NotCallbackAddress;
-        return null;
-    };
-    var words = std.mem.splitScalar(u8, received[0..end], ' ');
-    const method = words.next().?;
-    const target = words.next() orelse return error.NotCallbackAddress;
-    const version = words.next() orelse return error.NotCallbackAddress;
-    if (!std.mem.eql(u8, method, "GET") or words.next() != null or !std.mem.startsWith(u8, version, "HTTP/1.") or target.len == 0)
-        return error.NotCallbackAddress;
-    return target;
-}
+    fn handles(self: *const Room) [max_connections]?std.posix.fd_t {
+        var listed: [max_connections]?std.posix.fd_t = undefined;
+        for (self.connections, &listed) |connection, *handle| handle.* = if (connection.stream) |stream| stream.socket.handle else null;
+        return listed;
+    }
+};
 
 pub const page_signed_in = page("200 OK", "Signed in. You can close this tab.\n");
 pub const page_failed = page("400 Bad Request", "Sign-in did not finish. Go back to Rui.\n");
@@ -84,65 +78,49 @@ pub const Arrived = union(enum) {
 pub fn wait(io: std.Io, room: *Room, listener: ?*std.Io.net.Server, paste: Paste, cancelled: *const fn () bool, wait_ns: i96, judge: anytype) !Arrived {
     var paste_open = true;
     const started = std.Io.Clock.Timestamp.now(io, .boot);
-    const Source = union(enum) { listener, paste, connection: usize };
+    const listening: ?Sources.Listening = if (listener) |server| .{ .listener = server, .handle = server.socket.handle } else null;
     while (true) {
         if (cancelled()) return error.LoginInterrupted;
         if (started.durationTo(std.Io.Clock.Timestamp.now(io, .boot)).raw.nanoseconds >= wait_ns) return .timed_out;
-        var fds: [2 + max_connections]std.posix.pollfd = undefined;
-        var sources: [fds.len]Source = undefined;
-        var count: usize = 0;
-        if (listener) |server| {
-            fds[count] = .{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
-            sources[count] = .listener;
-            count += 1;
-        }
-        const unpolled_paste = paste_open and paste.fd == null;
-        if (paste_open) if (paste.fd) |fd| {
-            fds[count] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-            sources[count] = .paste;
-            count += 1;
+        const poll = switch (Sources.plan(listening, .{ .open = paste_open, .handle = paste.fd }, room.handles())) {
+            .no_answer_source => return .no_answer_source,
+            .poll => |poll| poll,
         };
-        for (&room.connections, 0..) |*connection, index| if (connection.stream) |stream| {
-            fds[count] = .{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
-            sources[count] = .{ .connection = index };
-            count += 1;
-        };
-        if (count == 0 and !unpolled_paste) return .no_answer_source;
-        const ready = try std.posix.poll(fds[0..count], wake_ms);
-        if (unpolled_paste and try readPaste(room, paste, &paste_open, judge)) return .pasted;
+        const polled = poll.polled();
+        var fds: [poll.entries.len]std.posix.pollfd = undefined;
+        for (polled, fds[0..polled.len]) |entry, *fd| fd.* = .{ .fd = entry.handle, .events = std.posix.POLL.IN, .revents = 0 };
+        const ready = try std.posix.poll(fds[0..polled.len], wake_ms);
+        if (poll.read_paste and try readPaste(room, paste, &paste_open, judge)) return .pasted;
         if (ready == 0) continue;
-        for (fds[0..count], sources[0..count]) |fd, source| {
+        for (fds[0..polled.len], polled) |fd, entry| {
             if (fd.revents == 0) continue;
-            switch (source) {
-                .listener => {
-                    const stream = listener.?.accept(io) catch continue;
-                    for (&room.connections) |*connection| {
-                        if (connection.stream == null) {
-                            connection.stream = stream;
-                            connection.len = 0;
-                            break;
-                        }
-                    } else stream.close(io);
+            switch (entry.source) {
+                .listener => |server| {
+                    const stream = server.accept(io) catch continue;
+                    const slot = Sources.freeSlot(room.handles()) orelse {
+                        stream.close(io);
+                        continue;
+                    };
+                    room.connections[slot] = .{ .stream = stream };
                 },
                 .paste => if (try readPaste(room, paste, &paste_open, judge)) return .pasted,
                 .connection => |index| {
                     const connection = &room.connections[index];
                     const read = std.posix.read(fd.fd, connection.bytes[connection.len..]) catch 0;
-                    if (read == 0) {
-                        connection.close(io);
-                        continue;
-                    }
                     connection.len += read;
-                    const target = requestTarget(connection.bytes[0..connection.len]) catch {
-                        connection.answer(io, page_not_found);
-                        continue;
-                    } orelse continue;
-                    const taken = judge.take(target) catch |err| {
-                        connection.answer(io, page_failed);
-                        return err;
-                    };
-                    if (taken) return .{ .browser = connection };
-                    connection.answer(io, page_not_found);
+                    switch (loopback_poll.received(read, connection.bytes[0..connection.len])) {
+                        .hung_up => connection.close(io),
+                        .partial => {},
+                        .not_found => connection.answer(io, page_not_found),
+                        .target => |target| {
+                            const taken = judge.take(target) catch |err| {
+                                connection.answer(io, page_failed);
+                                return err;
+                            };
+                            if (taken) return .{ .browser = connection };
+                            connection.answer(io, page_not_found);
+                        },
+                    }
                 },
             }
         }
@@ -277,24 +255,6 @@ test "a browser request is judged by its target and answered by what the judge s
     var answered: [256]u8 = undefined;
     var reader = browser.reader(io, &answered);
     try std.testing.expect(std.mem.startsWith(u8, try reader.interface.peekGreedy(1), "HTTP/1.1 200"));
-}
-
-test "the listener reads a GET's target once its request line ends" {
-    try std.testing.expectEqualStrings("/auth/callback?code=c", (try requestTarget("GET /auth/callback?code=c HTTP/1.1\r\nHost: 127.0.0.1\r\n")).?);
-    try std.testing.expectEqualStrings("/favicon.ico", (try requestTarget("GET /favicon.ico HTTP/1.0\r\n")).?);
-    for ([_][]const u8{ "", "GET /auth/callback?code=c HTTP/1.1", "GET /auth/callback?code=c HTTP/1.1\r" }) |partial|
-        try std.testing.expectEqual(@as(?[]const u8, null), try requestTarget(partial));
-    for ([_][]const u8{
-        "POST /auth/callback HTTP/1.1\r\n",
-        "GET /auth/callback\r\n",
-        "GET  HTTP/1.1\r\n",
-        "GET /a b HTTP/1.1\r\n",
-        "GET /auth/callback HTTP/2\r\n",
-        "\r\n",
-    }) |refused| try std.testing.expectError(error.NotCallbackAddress, requestTarget(refused));
-    const endless: [authorize.max_request_line_bytes]u8 = @splat('a');
-    try std.testing.expectEqual(@as(?[]const u8, null), try requestTarget(endless[0 .. endless.len - 1]));
-    try std.testing.expectError(error.NotCallbackAddress, requestTarget(&endless));
 }
 
 test "the listener's pages are one plain line each" {
