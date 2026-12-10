@@ -16,7 +16,6 @@ const draft_recall = @import("draft_recall.zig");
 const Submission = @import("SessionSubmission.zig");
 const Task = @import("ClientTask.zig");
 const View = @import("session_view.zig");
-const byte_size = @import("byte_size.zig");
 const DraftEditor = @import("DraftEditor.zig");
 const departure = @import("session_departure.zig");
 const TerminalText = @import("TerminalText.zig");

@@ -556,7 +556,7 @@ test "EXR-66 read_transcript renders parts entries" {
     try storage.testing.submitTestMessageParts(&database, &tmp, "parts-message", other.slice(), &.{
         .{ .bytes = "before" }, .{ .bytes = png, .kind = .{ .image = .{} } }, .{ .bytes = "after text" },
     });
-    const display = "before\n[image 1: PNG 1x1, 0.1 KB]\nafter text";
+    const display = "before\n[image 1: PNG 1x1, 70 B]\nafter text";
     const page = try arena.create(protocol.ActivityFacts);
     try database.activityPage(&.{ .session = other, .direction = .backward }, page);
     const position = page.items[0].position;
@@ -567,7 +567,7 @@ test "EXR-66 read_transcript renders parts entries" {
     });
     try database.activityPage(&.{ .session = other, .direction = .backward }, page);
     const long_position = page.items[0].position;
-    const long_display = try std.fmt.allocPrint(arena, "{s}\n[image 1: PNG 1x1, 0.1 KB]\ntail", .{long_text});
+    const long_display = try std.fmt.allocPrint(arena, "{s}\n[image 1: PNG 1x1, 70 B]\ntail", .{long_text});
     const Case = struct { arguments: []const u8, expected: []const u8, whole: bool = false };
     const cases = [_]Case{
         .{ .arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"limit\":1,\"before\":\"{d}.0\"}}", .{ other.slice(), long_position }), .expected = " 3 parts, 1 images: \"before\"\n" },
