@@ -709,7 +709,7 @@ class CompilerShardTest(unittest.TestCase):
             source = root / f"{stem}.zig"
             source.write_text("\n".join("test " + json.dumps(name, ensure_ascii=False) + " {}" for name in current))
             (root / "partition.zig").write_text((ROOT / "src/unit_test_partition.zig").read_text())
-            (root / "options.zig").write_text(f"pub const root: usize = {root_index};")
+            (root / "options.zig").write_text(f"pub const root: usize = {root_index}; pub const reach_prefix = \"\";")
             generated = unit_test_runner.generate(stock, transformed)
             runner = root / "runner.zig"
             binary = root / "tests"

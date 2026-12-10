@@ -222,8 +222,8 @@ def cover(needs, chosen, reach):
     return picked
 
 
-def fetch(repository, out):
-    """Downloads the newest fixture-reach artifact from main; False when there is none to read."""
+def fetch(repository, out, member="fixture-reach.json"):
+    """Downloads `member` of main's newest fixture-reach artifact; False when there is none to read."""
     found = json.loads(subprocess.run(
         ["gh", "api", f"repos/{repository}/actions/workflows/fixture-reach.yml/runs?branch=main&status=success&per_page=1"],
         capture_output=True, text=True, check=True).stdout)["workflow_runs"]
@@ -238,29 +238,32 @@ def fetch(repository, out):
     archive = subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{named[0]['id']}/zip"],
                              capture_output=True, check=True).stdout
     with zipfile.ZipFile(io.BytesIO(archive)) as unpacked:
-        Path(out).write_bytes(unpacked.read("fixture-reach.json"))
+        if member not in unpacked.namelist():
+            return False
+        Path(out).write_bytes(unpacked.read(member))
     return True
 
 
 UNKNOWN = {"fixtures": None}
-CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "rui" / "fixture-reach.json"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "rui"
 CACHE_SECONDS = 24 * 3600
 
 
-def load(path=None, repository="DivyanshGolyan/rui"):
+def load(path=None, repository="DivyanshGolyan/rui", member="fixture-reach.json"):
     """Main's reach map, for every reader of which fixture runs a source: the file at `path` (CI fetched it),
     else a copy fetched at most a day ago into the user's cache. UNKNOWN when there is none: readers then
-    treat every fixture as running every source."""
+    treat every fixture as running every source. `member` names the unit test map instead (tests/ci/unit_reach.py)."""
     if path is not None:
         return json.loads(Path(path).read_text()) if Path(path).is_file() else UNKNOWN
-    if not CACHE.is_file() or time.time() - CACHE.stat().st_mtime > CACHE_SECONDS:
+    cached = CACHE / member
+    if not cached.is_file() or time.time() - cached.stat().st_mtime > CACHE_SECONDS:
         try:
-            CACHE.parent.mkdir(parents=True, exist_ok=True)
-            if not fetch(repository, CACHE):
+            CACHE.mkdir(parents=True, exist_ok=True)
+            if not fetch(repository, cached, member):
                 return UNKNOWN
         except (OSError, subprocess.CalledProcessError, KeyError, ValueError, zipfile.BadZipFile):
             return UNKNOWN
-    return json.loads(CACHE.read_text())
+    return json.loads(cached.read_text())
 
 
 def main(argv):

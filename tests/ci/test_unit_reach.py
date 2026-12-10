@@ -109,6 +109,75 @@ class CollectTest(unittest.TestCase):
             self.collect([("/n", [("a.test.x", [2])])], {"/n": [0, 1]}, {})
 
 
+A_ZIG = SOURCE + """
+fn lonely() u32 {
+    return 4;
+}
+"""
+B_ZIG = """const a = @import("a.zig");
+
+fn helper() u32 {
+    return a.Box.beta();
+}
+
+test "calls beta" {
+    _ = helper();
+}
+"""
+REACH = {"legs": {
+    "sqlite": {"tests": ["a.test.alpha runs", "b.test.calls beta", "store.s.test.x"],
+               "functions": {"src/a.zig": {"": [0], "alpha": [0], "test alpha runs": [0], "Box.beta": [1, 2]},
+                             "src/b.zig": {"helper": [1], "test calls beta": [1]},
+                             "src/store/s.zig": {"test x": [2]}}},
+    "mysql": {"tests": ["store.s.test.mysql only", "store.s.test.x"],
+              "functions": {"src/a.zig": {"Box.beta": [0, 1]}, "src/store/s.zig": {"test mysql only": [0], "test x": [1]}}},
+}}
+IMPORTERS = {"src/a.zig": {"src/b.zig"}, "src/q.sql": {"src/store/s.zig"}}
+
+
+class SelectTest(unittest.TestCase):
+    def test_cases(self):
+        def edit(old, new):
+            return {"src/a.zig": (A_ZIG, A_ZIG.replace(old, new))}
+
+        cases = {
+            "an edited function runs the tests that ran it": (
+                edit("return 1;", "return 5;"), ["a.test.alpha runs"], [], []),
+            "a function MySQL ran runs its Store tests on both engines": (
+                edit("return 2;", "return 6;"),
+                ["b.test.calls beta", "store.s.test.mysql only", "store.s.test.x"], ["store.s.test.mysql only", "store.s.test.x"], []),
+            "an edit outside every function runs whatever ran the file": (
+                edit("const limit = 3;", "const limit = 4;"),
+                ["a.test.alpha runs", "b.test.calls beta", "store.s.test.mysql only", "store.s.test.x"],
+                ["store.s.test.mysql only", "store.s.test.x"], []),
+            "a new function runs the tests of its file and its importers": (
+                edit("fn lonely", "fn gamma() void {}\n\nfn lonely"), ["a.test.alpha runs", "b.test.calls beta"], [], []),
+            "new test blocks run by name, a Store one on MySQL too": (
+                {"src/a.zig": (A_ZIG, A_ZIG.replace("const Box = struct {", "const Box = struct {\n    test \"z\" {\n        _ = 1;\n    }\n")),
+                 "src/store/s.zig": ("", 'test "y" {\n    _ = 1;\n}\n')},
+                ["a.Box.test.z", "store.s.test.y"], ["store.s.test.y"], []),
+            "an embedded file runs whatever ran its embedder": (
+                {"src/q.sql": ("SELECT 1", "SELECT 2")}, ["store.s.test.mysql only", "store.s.test.x"],
+                ["store.s.test.mysql only", "store.s.test.x"], []),
+            "an edited function no test ran is named": (
+                edit("return 4;", "return 7;"), [], [], [("src/a.zig", "lonely")]),
+            "a comment-only edit runs nothing": (edit("pub fn alpha", "// first\npub fn alpha"), [], [], []),
+            "a Zig file outside src runs nothing": ({"tests/x.zig": ("", "fn x() void {}\n")}, [], [], []),
+            "a deleted file runs the tests that ran it": (
+                {"src/b.zig": (B_ZIG, None)}, ["b.test.calls beta"], [], []),
+        }
+        for name, (changes, sqlite, mysql, untested) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(unit_reach.select(changes, REACH, IMPORTERS),
+                                 {"sqlite": sqlite, "mysql": mysql, "untested": untested})
+
+    def test_names(self):
+        for path, function, expected in (("src/a.zig", "test x y", "a.test.x y"),
+                                          ("src/store/tests/s.zig", "Outer.Inner.test the test", "store.tests.s.Outer.Inner.test.the test")):
+            with self.subTest(function):
+                self.assertEqual(unit_reach.test_name(path, function), expected)
+
+
 class LegEnvironmentTest(unittest.TestCase):
     MYSQL = {"RUI_TEST_MYSQL_SOCKET": "/s", "RUI_TEST_MYSQL_ROOT_PASSWORD": "p", "RUI_TEST_MYSQL_RECORD": "/r"}
 
