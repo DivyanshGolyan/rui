@@ -4280,7 +4280,7 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
     const glyphs = if (caps.unicode) unicode_glyphs else ascii_glyphs;
     const total = measured(caps, glyphs, bytes);
     const cut = total > room;
-    const mark_cells = std.unicode.utf8CountCodepoints(glyphs.ellipsis) catch unreachable;
+    const mark_cells = measured(caps, glyphs, glyphs.ellipsis);
     const cut_mark = if (!cut) "" else if (mark_cells <= room) glyphs.ellipsis else glyphs.ellipsis[0..room];
     const budget = if (cut) room - @min(room, mark_cells) else total;
     var out = try arena.alloc(u8, bytes.len * 3 + cut_mark.len);
