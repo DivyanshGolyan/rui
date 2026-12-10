@@ -51,7 +51,7 @@ class CarryPlanTest(unittest.TestCase):
 
 
 def run(number, repo="o/r"):
-    # GitHub's runs list leaves pull_requests empty even for same-repository PRs.
+    # GitHub: the workflow runs list leaves pull_requests empty, even for same-repository PRs.
     return {"id": number, "head_repository": {"full_name": repo}, "pull_requests": []}
 
 
