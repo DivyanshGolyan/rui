@@ -825,9 +825,14 @@ class TerminalScreen:
             raise AssertionError(frame)
         self.contains("Notifications")
 
+    def escape_alone(self):
+        drawn = self.capture.generation
+        self.send("\x1b")
+        self.until(lambda: self.capture.generation > drawn, "a frame after Esc, so the next escape sequence reads apart")
+
     def cancel_upgrade_outside_settings(self):
         self.close_settings()
-        self.send("\x1b")
+        self.escape_alone()
         self.open_settings()
         self.contains(" · cancelled")
 
@@ -1770,7 +1775,7 @@ def cancel_selected_version_check(root, binary, releases, artifacts):
                 assert releases.requests[start:] == [], "latest discovery ran before selected probe completed"
                 screen.close_settings()
                 assert alive(), "leaving Settings cancelled the check"
-                screen.send("\x1b")
+                screen.escape_alone()
                 screen.open_settings()
                 screen.contains(" · cancelled")
                 screen.save(artifacts, "selected-version-escape")
@@ -1874,7 +1879,7 @@ def first_click_watch_cases(root, binary, releases):
                                 if columns == 140:
                                     screen.contains("checking for updates")
                                 screen.close_settings()
-                                screen.send("\x1b")
+                                screen.escape_alone()
                                 click(screen, "Settings", left_only=True)
                                 screen.contains("cancelled")
                                 assert fixture.sums_path not in fixture.requests[before_requests:], fixture.requests
