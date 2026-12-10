@@ -432,7 +432,7 @@ class AdmissionTest(unittest.TestCase):
     def test_every_policy_check_runs_after_another_fails_and_any_failure_fails_the_suite(self):
         calls = ['python3 -B tests/ci/caller_errors.py', 'python3 -B tests/ci/flake_sources.py',
                  'python3 -B tests/ci/client_locality.py', 'python3 -B tests/ci/deep_modules_allowance.py',
-                 'python3 -B tests/ci/comments.py',
+                 'python3 -B tests/ci/loop_debt.py', 'python3 -B tests/ci/comments.py',
                  'python3 -B tests/ci/policy_suite.py --skips ["test_unchanged"]',
                  'python3 -m ruff check --select F821 tests', 'python3 -B tests/ci/typescript_policy.py',
                  'actionlint -shellcheck= -ignore ^unexpected key "cache-mode" for "workflow" section\\. .github/workflows/check.yml']
@@ -440,6 +440,7 @@ class AdmissionTest(unittest.TestCase):
                  'Check flake sources and shrink-only allowances',
                  'Check client locality and shrink-only exceptions',
                  'Check the deep-modules allowance does not grow past trusted main',
+                 'Check per-call loop debt does not grow past trusted main',
                  'Check comments and the shrink-only allowance',
                  'Run tests/ci, less self-checks whose inputs are unchanged',
                  'Reject undefined fixture names before native builds',
