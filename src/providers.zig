@@ -894,7 +894,7 @@ test "each route says how its model list reads, and a provider's list is live on
     try std.testing.expectEqual(@as(?ListingSlot, null), providers.listingSlot(connection.Name.parse("gamma").?));
 }
 
-test "Draft connection and saved model discovery agree on a Responses sibling" {
+test "Draft connection and saved model discovery agree on a sibling of the format's path" {
     const allocator = std.testing.allocator;
     const name = connection.Name.parse("gateway").?;
     const policy: connection.Connection = .{
@@ -911,7 +911,8 @@ test "Draft connection and saved model discovery agree on a Responses sibling" {
     for ([_]struct { endpoint: []const u8, codec: provider_name.Codec, listing: ?Listing, url: ?[]const u8 }{
         .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"openai-responses/2", .listing = .openai, .url = "https://gateway.example/v1/models" },
         .{ .endpoint = "https://gateway.example/custom", .codec = .@"openai-responses/2", .listing = .openai, .url = null },
-        .{ .endpoint = "https://gateway.example/v1/messages", .codec = .@"anthropic-messages/1", .listing = .openai, .url = null },
+        .{ .endpoint = "https://gateway.example/v1/messages", .codec = .@"anthropic-messages/1", .listing = .openai, .url = "https://gateway.example/v1/models" },
+        .{ .endpoint = "https://gateway.example/v1/messages", .codec = .@"anthropic-messages/1", .listing = .anthropic, .url = "https://gateway.example/v1/models?limit=1000" },
         .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"anthropic-messages/1", .listing = .openai, .url = null },
         .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"openai-responses/2", .listing = null, .url = null },
     }) |row| {
