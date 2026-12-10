@@ -70,8 +70,8 @@ pub const Options = struct {
     proxy: ?Proxy = null,
     protocol_requirement: ProtocolRequirement = .negotiated,
     cleartext: Cleartext = .h2_prior_knowledge,
-    /// False sends each HTTP/1.1 request on its own connection, with `connection: close`:
-    /// a request on a kept-alive connection the peer has just closed may have run or not.
+    /// HTTP/1.1: a request on a kept-alive connection the peer has just closed may have run or not, so
+    /// false sends each request on its own connection, with `connection: close`.
     http1_reuse: bool = true,
 };
 

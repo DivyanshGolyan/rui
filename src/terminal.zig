@@ -71,8 +71,8 @@ const Known = struct {
     variable: []const u8,
     value: Value = .set,
     since: ?u32 = null,
-    /// The variable names the terminal outside a multiplexer, which passes it on unchanged
-    /// (screen 4, tmux before 3.2) without drawing RGB colours itself, so a multiplexer's `TERM` overrides it.
+    /// screen, tmux before 3.2: pass the variable on unchanged without drawing RGB colours themselves,
+    /// so it names the terminal outside the multiplexer, and a multiplexer's `TERM` overrides it.
     outer: bool = false,
     depth: Caps.Depth,
 
@@ -96,9 +96,9 @@ fn leadingNumber(text: []const u8) u32 {
 }
 
 const known = [_]Known{
-    // WSL forwards WT_SESSION from Windows Terminal but drops COLORTERM.
+    // WSL: forwards WT_SESSION from Windows Terminal but drops COLORTERM.
     .{ .name = "Windows Terminal", .variable = "WT_SESSION", .depth = .direct },
-    // terminfo's convention for entries whose colours are RGB, such as xterm-direct.
+    // terminfo: the convention for entries whose colours are RGB, such as xterm-direct.
     .{ .name = "direct-colour terminfo", .variable = "TERM", .value = .{ .ends_with = "-direct" }, .depth = .direct },
     .{ .name = "kitty", .variable = "TERM", .value = .{ .equals = "xterm-kitty" }, .depth = .direct },
     .{ .name = "Ghostty", .variable = "TERM", .value = .{ .equals = "xterm-ghostty" }, .depth = .direct },
@@ -108,7 +108,7 @@ const known = [_]Known{
     .{ .name = "WezTerm", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "WezTerm" }, .depth = .direct },
     .{ .name = "Ghostty", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "ghostty" }, .depth = .direct },
     .{ .name = "VS Code", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "vscode" }, .depth = .direct },
-    // Terminal on macOS 26 (version 470) is the first to draw RGB colours; older ones misread them.
+    // Apple Terminal on macOS 26 (version 470): the first to draw RGB colours; older ones misread them.
     .{ .name = "Terminal", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "Apple_Terminal" }, .since = 470, .depth = .direct },
 };
 

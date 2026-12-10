@@ -15,9 +15,9 @@ pub const TrustError = error{ TrustUnavailable, InvalidCaFile, InvalidSslCertFil
 
 pub const HostKind = enum { dns_name, ip_literal };
 
-/// Linux hashed certificate directories, probed in this order before the
-/// bundles. OpenSSL reads a root from one only when a peer's chain names it,
-/// where a bundle is parsed whole when trust loads.
+/// OpenSSL: reads a root from a Linux hashed certificate directory only when a
+/// peer's chain names it, where a bundle is parsed whole when trust loads.
+/// These directories are probed in this order before the bundles.
 pub const system_directories = [_][:0]const u8{
     "/etc/ssl/certs",
     "/etc/pki/tls/certs",
@@ -31,10 +31,10 @@ pub const system_bundles = [_][:0]const u8{
     "/etc/ssl/cert.pem",
 };
 
-/// TLS 1.2 suites, all AEAD with ephemeral keys (RFC 9113 9.2.2). TLS 1.3
+/// RFC 9113 9.2.2: TLS 1.2 suites must be AEAD with ephemeral keys. TLS 1.3
 /// suites are set apart and already qualify.
 const tls12_ciphers = "ECDHE+AESGCM:ECDHE+CHACHA20";
-// SSL_OP_NO_TICKET and SSL_OP_NO_RENEGOTIATION; their macros do not translate.
+// translate-c: the SSL_OP_NO_TICKET and SSL_OP_NO_RENEGOTIATION macros do not translate.
 const no_ticket: u64 = 1 << 14;
 pub const no_renegotiation: u64 = 1 << 30;
 
@@ -107,9 +107,9 @@ pub noinline fn hashedDirectory(path: [:0]const u8) bool {
     return false;
 }
 
-/// Whether `name` is how OpenSSL's directory lookup names a certificate:
-/// eight lowercase hex digits of the subject hash, a dot, and a decimal
-/// sequence number (`9d04f354.0`). CRLs (`.r0`) and other files do not count.
+/// OpenSSL: its directory lookup names a certificate as eight lowercase hex digits
+/// of the subject hash, a dot, and a decimal sequence number (`9d04f354.0`).
+/// CRLs (`.r0`) and other files do not count.
 pub fn isSubjectHashName(name: []const u8) bool {
     if (name.len < 10 or name[8] != '.') return false;
     for (name[0..8]) |byte| switch (byte) {

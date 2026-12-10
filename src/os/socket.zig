@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Linux raises SIGPIPE on a send to a peer that went away unless the send
+/// Linux: raises SIGPIPE on a send to a peer that went away unless the send
 /// passes MSG_NOSIGNAL; Darwin turns it off per socket instead (`configure`).
 pub const send_flags: c_int = if (builtin.os.tag == .linux) std.c.MSG.NOSIGNAL else 0;
 
@@ -17,8 +17,8 @@ pub fn connectResult(first: ?c_int, peer: std.posix.E, reread: ?c_int) ConnectSt
     };
 }
 
-/// SO_ERROR is consumed by each read. A reset between the first read and
-/// getpeername can produce EINVAL on Darwin (#1106), so read it again.
+/// Darwin (#1106): a reset between the first read and getpeername can produce
+/// EINVAL, and SO_ERROR is consumed by each read, so read it again.
 pub fn connectStatus(fd: std.c.fd_t) ConnectStatus {
     var value: c_int = 0;
     var len: std.c.socklen_t = @sizeOf(c_int);
@@ -65,7 +65,7 @@ pub fn configure(fd: std.c.fd_t, tcp: bool) bool {
     return suppressSigpipe(fd);
 }
 
-/// Darwin reads a backlog of 0 as the system maximum and refuses a connect
+/// Darwin: reads a backlog of 0 as the system maximum and refuses a connect
 /// beyond a full backlog, which Linux queues instead
 /// (`os.full_backlog_blocks_connect`).
 pub fn listen(fd: std.c.fd_t, backlog: u31) bool {
@@ -92,7 +92,7 @@ pub fn unacknowledgedBytes(fd: std.c.fd_t) ?c_int {
 
 pub const Shutdown = enum { done, peer_gone, failed };
 
-/// Darwin's shutdown returns ENOTCONN once the peer has closed, where Linux
+/// Darwin: shutdown returns ENOTCONN once the peer has closed, where Linux
 /// succeeds; either way the connection is down.
 pub fn shutdown(fd: std.c.fd_t, how: c_int) Shutdown {
     if (std.c.shutdown(fd, how) == 0) return .done;

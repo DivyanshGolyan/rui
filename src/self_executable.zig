@@ -1,12 +1,6 @@
-//! Every place that launches "this same build again" (the upgrade's Host
-//! coordinator, a Host child, the macOS malloc re-exec, the Bash PATH entry)
-//! reads it here. `std.process.executablePath` must not be called for that:
-//! on macOS it re-resolves the launch path on every call, and that path is
-//! usually the `~/.local/bin/rui` symlink an upgrade repoints mid-run. A call
-//! made after publication then names the newly installed build, so an older
-//! client would hand its private, same-build pipes to a newer program. Linux
-//! reads `/proc/self/exe`, which already names the running file, so the bug
-//! only ever showed on a Mac.
+//! macOS: `std.process.executablePath` re-resolves the launch path on every call, usually the `~/.local/bin/rui`
+//! symlink an upgrade repoints mid-run, so a later call can name a newly installed build. Every launch of this
+//! same build again reads it here instead; Linux's `/proc/self/exe` already names the running file.
 
 const std = @import("std");
 const builtin = @import("builtin");

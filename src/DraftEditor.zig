@@ -106,7 +106,7 @@ pub fn appEvent(self: *Editor, comptime keys: anytype, event: vaxis.vxfw.Event, 
         .paste_start => self.beginPaste(),
         .paste_end => if (self.pasting()) self.finishPaste(.marker) else .none,
         .key_press => |pressed| if (pasting_now and !self.pasting()) .none else if (pasting_now) self.paste(pressed) else if (pressed.text != null and !std.unicode.utf8ValidateSlice(pressed.text.?)) blk: {
-            // Vaxis decodes whole characters and reports malformed bytes as
+            // libvaxis: decodes whole characters and reports malformed bytes as
             // U+FFFD carrying them; as text they would wait for a character
             // that never comes and swallow every key after.
             self.acknowledgeLock();
@@ -155,7 +155,7 @@ fn acknowledgeLock(self: *Editor) void {
 
 fn paste(self: *Editor, value: vaxis.Key) KeyOutcome {
     if (self.rejected != null) return .none;
-    // Terminals send a pasted line break as CR; a CRLF clipboard sends
+    // Terminals: send a pasted line break as CR; a CRLF clipboard sends
     // both, which TextArea counts as one line break.
     const bytes: []const u8 = if (value.matchExact(vaxis.Key.enter, .{}))
         "\r"

@@ -406,7 +406,7 @@ noinline fn missingStoreDestination(io: std.Io, supplied_path: []const u8, buffe
 }
 
 fn pathsFromOpenStore(store_dir: std.Io.Dir, io: std.Io) !Paths {
-    // A full Linux readlink buffer can mean truncation. One extra byte makes
+    // Linux: a full readlink buffer can mean truncation. One extra byte makes
     // both an exact 493-byte path and any truncated longer path reject.
     var canonical_buffer: [protocol.max_store_bytes + 1]u8 = undefined;
     const canonical_length = store_dir.realPath(io, &canonical_buffer) catch |err| switch (err) {
@@ -1047,9 +1047,9 @@ test "saved and legacy explicit interfaces share private directory admission bef
             settings.interface.dir.anchored = false;
             if (door == .saved_mysql) settings.store = .{ .mysql = .{} } else try settings.store.sqlite.dir.text.set(host.root[0..host.root_len]);
             const paths = if (door == .legacy_mysql) mysqlClientPaths(io, id, directory) else placementPaths(io, settings);
-            // Privacy and path-open authority are independent. The owned
-            // descriptor proves mode 000 is private on every OS, but Darwin's
-            // O_RDONLY directory open (unlike Linux O_PATH) requires read access.
+            // Darwin: an O_RDONLY directory open (unlike Linux O_PATH) requires read access,
+            // so privacy and path-open authority are independent: the owned descriptor
+            // proves mode 000 is private on every OS.
             if (mode == 0) {
                 try validatePrivateDirectory(runtime.dir, io);
                 if (@hasField(std.posix.O, "PATH")) {

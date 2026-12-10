@@ -2842,7 +2842,7 @@ const Capture = struct {
         const final_name = std.fs.path.basename(record_path);
         if (final_name.len == 0 or final_name.len + ".routing.tmp".len + 1 > std.Io.Dir.max_name_bytes) return error.InvalidRecordPath;
         var parent = try std.Io.Dir.cwd().createDirPathOpen(io, parent_path, .{
-            // Linux opens non-iterable directories with O_PATH, which cannot
+            // Linux: opens non-iterable directories with O_PATH, which cannot
             // be fsynced after publishing the record.
             .open_options = .{ .iterate = true },
             .permissions = .fromMode(0o700),
@@ -3593,7 +3593,7 @@ fn connectUntil(requests: Requests, path: []const u8, deadline: ?i128) !std.posi
                 break;
             },
             .AGAIN => {
-                // Linux AF_UNIX backlog AGAIN has not begun a connection.
+                // Linux: AF_UNIX backlog AGAIN has not begun a connection.
                 // Writable/HUP plus SO_ERROR=0 is not a successful connect.
                 const ms = poll_timeout.milliseconds(deadline, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, 100) orelse return error.TransferInactive;
                 var none: [0]std.c.pollfd = .{};
@@ -6632,7 +6632,7 @@ test "transport cancellation quanta neither expire nor renew inactivity and obse
 }
 
 test "transport cancellation saturated Unix backlog is not a connected writable socket" {
-    // Darwin refuses a connect beyond the backlog at once; Linux leaves it
+    // Darwin: refuses a connect beyond the backlog at once; Linux leaves it
     // pending until the deadline or cancellation. Darwin reads a zero backlog
     // as its maximum, so request one and queue peers until one does not
     // connect.

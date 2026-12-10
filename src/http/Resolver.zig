@@ -96,7 +96,7 @@ pub fn run(self: *Resolver) void {
     const status = std.c.getaddrinfo(@ptrCast(&self.host), service, &hints, &list);
     defer if (list) |head| std.c.freeaddrinfo(head);
     if (status != @as(std.c.EAI, @fromBackingInt(@intCast(0)))) return;
-    // getaddrinfo's order (RFC 6724) within each family; the family of its
+    // RFC 6724: getaddrinfo orders answers within each family; the family of its
     // first answer leads.
     var families: [2]Family = .{ .{}, .{} };
     var next = list;

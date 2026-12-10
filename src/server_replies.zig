@@ -1185,10 +1185,9 @@ test "INS-5 activity content stream native delivery reads each byte once and clo
         used: usize = 0,
         failed: bool = false,
 
-        /// Darwin can mark a Unix socket's end without waking a reader
-        /// blocked on it: in #934, recv saw EOF while this peer's read slept
-        /// 1200 s. So the peer never waits for EOF. It waits for bytes or
-        /// for delivery to return, and reads only what is already queued.
+        /// Darwin (#934): can mark a Unix socket's end without waking a reader blocked on
+        /// it; recv saw EOF while this peer's read slept 1200 s. So the peer never waits for
+        /// EOF: it waits for bytes or for delivery to return, and reads only what is queued.
         fn drain(self: *@This()) void {
             while (true) {
                 var ready = [_]std.c.pollfd{

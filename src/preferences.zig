@@ -204,8 +204,8 @@ fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, pub
 }
 
 fn openPreferenceFile(dir: std.Io.Dir, name: []const u8) !std.Io.File {
-    // A private path may be a FIFO. O_NONBLOCK lets privateFile reject it
-    // rather than waiting indefinitely for a writer.
+    // POSIX: opening a FIFO waits for a writer unless O_NONBLOCK is set, and a
+    // private path may be a FIFO, so privateFile can reject it rather than wait.
     return .{ .handle = try std.posix.openat(dir.handle, name, .{
         .ACCMODE = .RDONLY,
         .NONBLOCK = true,

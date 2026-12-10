@@ -383,7 +383,7 @@ fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Darwin delivers loopback segments asynchronously, so a client read
+/// Darwin: delivers loopback segments asynchronously, so a client read
 /// right after `pump` can find only some of them; Linux delivers them
 /// within the send, so there it returns at once.
 pub fn awaitDelivery(self: *Peer) !void {
@@ -429,10 +429,9 @@ fn sendSome(connection: *Connection, bytes: []const u8) Transfer {
 
 fn flush(self: *Peer, connection: *Connection) void {
     if (connection.ssl) |ssl| if (openssl.SSL_is_init_finished(ssl) != 1) return;
-    // nghttp2 hands out one frame at a time. Batched into one send, frames
-    // flushed together reach the client in one read: Darwin delivers
-    // loopback segments asynchronously, so a send per frame lets a read land
-    // between them.
+    // nghttp2: hands out one frame at a time, and Darwin delivers loopback segments
+    // asynchronously, so frames batched into one send reach the client in one read,
+    // where a send per frame lets a read land between them.
     var batch: [16 * 1024]u8 = undefined;
     var batched: usize = 0;
     while (true) {

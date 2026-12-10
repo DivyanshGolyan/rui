@@ -99,8 +99,8 @@ pub const Listening = struct {
 };
 
 pub fn start(self: *Script) !void {
-    // std's backlog is ample: Darwin refuses a connect beyond a full
-    // backlog, where Linux queues it.
+    // Darwin: refuses a connect beyond a full backlog, where Linux queues it,
+    // and std's backlog is ample.
     const server = try (try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0")).listen(std.testing.io, .{});
     self.listener = server.socket.handle;
     self.port = server.socket.address.getPort();
@@ -210,9 +210,9 @@ pub fn request(self: *const Script) []const u8 {
 }
 
 pub fn stop(self: *Script) void {
-    // Also release a scripted future accept when an assertion aborts a test.
-    // A connection wakes it on every kernel; shutdown of the listener wakes
-    // it only on Linux, and Darwin's accept would block forever.
+    // Darwin: shutdown of a listener does not wake a blocked accept, as it does on Linux;
+    // a connection wakes it on every kernel. So also release a scripted future accept
+    // when an assertion aborts a test.
     self.stopping.store(true, .release);
     const gated = self.gated_fd.swap(-1, .acq_rel);
     if (gated >= 0) _ = std.c.close(gated);
@@ -224,9 +224,9 @@ pub fn stop(self: *Script) void {
     _ = std.c.close(self.listener);
 }
 
-/// Connects to the listener once, so a blocked accept returns. Raw, because
-/// std.Io's connect retries after EINTR and Darwin then answers EISCONN, which it
-/// takes for a programmer bug and panics: an interrupted connect is already made.
+/// Darwin: a connect retried after EINTR answers EISCONN, which std.Io's connect takes
+/// for a programmer bug and panics; an interrupted connect is already made. So this
+/// connects raw, once, so a blocked accept returns.
 fn wake(port: u16) void {
     const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     if (fd < 0) return;

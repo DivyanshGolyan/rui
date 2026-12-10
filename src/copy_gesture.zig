@@ -53,7 +53,7 @@ pub fn step(phase: Phase, input: Input) Step {
             .press => .{ .phase = .pressed, .effect = .restart },
             .drag => .{ .phase = .cancelled, .effect = .consume_drag },
             .cancel => .{ .phase = .cancelled, .effect = .none },
-            // Supported mouse protocols emit no-button motion only after the
+            // Terminals: supported mouse protocols emit no-button motion only after the
             // physical button is no longer held; retire stale custody.
             .motion => .{ .phase = .idle, .effect = .retire },
             .release => .{ .phase = .idle, .effect = .consume_release },

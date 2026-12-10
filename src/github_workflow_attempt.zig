@@ -214,7 +214,7 @@ pub const Run = struct {
         for (candidates) |row| {
             if (row.pull.base_repo != watched.key.base_repo or row.source_repo != watched.source_repo or !sameRef(row.source_ref, source_ref)) continue;
             if (@backingInt(row.created_at) > created) continue;
-            // Equal timestamps have only second precision, so a close in that
+            // GitHub: timestamps have only second precision, so a close in that
             // second still competes for attribution.
             if (row.final_closed_at) |closed| if (@backingInt(closed) < created) continue;
             if (!std.meta.eql(row.pull, watched.key)) return .rejected;

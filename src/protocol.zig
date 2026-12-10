@@ -67,7 +67,7 @@ pub const Served = provider_route.Served;
 pub const servedBuiltIns = provider_route.builtIns;
 pub const servedEntry = provider_route.builtIn;
 
-/// The longest account email a connection fact carries (RFC 5321's path limit, as the sign-in records it).
+/// RFC 5321: its path limit bounds the longest account email a connection fact carries, as the sign-in records it.
 pub const max_account_bytes = 320;
 pub const AccountEmail = Bounded(max_account_bytes);
 

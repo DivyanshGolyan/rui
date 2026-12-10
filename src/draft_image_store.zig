@@ -33,8 +33,8 @@ pub const Store = struct {
         return error.StoreBusy;
     }
 
-    /// Keeps the locked directory open across the relaunch's exec, so its lock never lapses: another TUI's sweep of
-    /// dead owners cannot take a directory whose lock is still held.
+    /// flock: a lock belongs to the open descriptor, which survives exec and is inherited by children. So this keeps
+    /// the locked directory open across the relaunch's exec, and another TUI's sweep of dead owners cannot take it.
     /// Call it as the relaunch's last step that can fail: until exec, a child this TUI starts would inherit the lock.
     pub fn handOver(self: Store) !void {
         if (c.fcntl(self.dir.handle, c.F_SETFD, @as(c_int, 0)) != 0) return error.StoreHandOverFailed;
@@ -126,7 +126,7 @@ fn validateDirectory(io: std.Io, dir: std.Io.Dir) !void {
     if (owner_stat.st_uid != c.geteuid()) return error.StoreNotOwned;
 }
 
-/// `flock` rejects the O_PATH descriptor that `openDir` returns unless `.iterate` is set.
+/// flock: rejects the O_PATH descriptor that `openDir` returns unless `.iterate` is set.
 fn tryLock(dir: std.Io.Dir) !bool {
     return @import("platform.zig").lockExclusive(dir.handle);
 }

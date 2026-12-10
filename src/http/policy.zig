@@ -95,7 +95,7 @@ pub const ErrorCode = enum(u32) {
     _,
 };
 
-/// nghttp2 closed one stream (on_stream_close). It reports a stream above a
+/// nghttp2: reports a closed stream through on_stream_close. It reports a stream above a
 /// GOAWAY's last stream id, and request HEADERS it could not send, as
 /// REFUSED_STREAM, so both proofs of non-processing arrive here as one.
 pub fn streamClosed(code: ErrorCode, facts: StreamFacts) Settle {

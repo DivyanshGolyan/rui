@@ -1,6 +1,5 @@
-//! A device-code ChatGPT sign-in's usage read from ChatGPT's usage endpoint, the source the Codex app reads.
-//! Response headers report usage only on a model call, so a reading taken before ChatGPT reset a window would stand
-//! until the next call; this read replaces it on demand.
+//! ChatGPT: response headers report usage only on a model call, so a reading taken before a window reset would
+//! stand until the next call. This reads ChatGPT's usage endpoint, the source the Codex app reads, on demand.
 const std = @import("std");
 const protocol = @import("protocol.zig");
 

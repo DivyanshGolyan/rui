@@ -112,7 +112,7 @@ const ThreadPages = struct {
 };
 
 noinline fn inlineConnection(wave: *Wave, poll: *Poll, value: std.json.Value, owner: []const discussion.Segment, thread: discussion.ThreadId, visibility: u64) bool {
-    // GraphQL errors address wire indices, which can differ from compacted row indices.
+    // GitHub: GraphQL errors address wire indices, which can differ from compacted row indices.
     var path: [root_path.len + 3]discussion.Segment = undefined;
     @memcpy(path[0..owner.len], owner);
     path[owner.len] = .{ .field = "reviewThreads" };

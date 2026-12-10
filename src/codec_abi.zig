@@ -426,8 +426,8 @@ pub const Member = union(enum) {
 pub const Manifest = struct {
     observe: ObservedHeaders,
 
-    /// HTTP/2 field names arrive lowercase (RFC 9113 8.2.1, enforced by
-    /// nghttp2), so a name with an uppercase byte could never match.
+    /// RFC 9113 8.2.1: HTTP/2 field names arrive lowercase, and nghttp2 enforces
+    /// it, so a name with an uppercase byte could never match.
     pub fn valid(self: *const Manifest) bool {
         inline for (@typeInfo(ObservedHeaders).@"struct".field_names) |name| {
             for (@field(self.observe, name)) |byte| if (!lowercaseTokenByte(byte)) return false;
@@ -442,8 +442,8 @@ pub fn lowercaseToken(name: []const u8) bool {
     return true;
 }
 
-/// Stricter than h2, which refuses only NUL, CR and LF: RFC 9113 8.2.1 also
-/// forbids leading and trailing whitespace, and RFC 9110 5.5 excludes other
+/// RFC 9113 8.2.1: field values have no leading or trailing whitespace, which h2
+/// does not check (it refuses only NUL, CR and LF); RFC 9110 5.5 excludes other
 /// controls and keeps values to US-ASCII.
 pub fn headerValue(value: []const u8) bool {
     for (value) |byte| if (byte < 0x20 or byte > 0x7e) return false;
