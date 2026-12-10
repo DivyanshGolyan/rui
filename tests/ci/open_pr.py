@@ -13,7 +13,7 @@ current-candidate admission and the Codex evidence in CODING_STANDARDS.md.
 
 `review` posts the pr-reviewer agent's verdict, labelled with the model that ran it, as the
 interim-review-state:v1 comment that
-merge_review.py and the merge hook read while Codex is out of allowance
+merge_review.py and the merge hook read when Codex answers with a usage-limit error
 (docs/agents/landing.md#review-evidence). A clean verdict (or `--fixed`) also marks the PR ready and, when
 its base is main, arms squash auto-merge, so it lands once admission is green.
 """

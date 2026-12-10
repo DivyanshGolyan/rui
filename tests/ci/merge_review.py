@@ -4,7 +4,7 @@ import sys
 from conflict_alert import github, pages
 from pr_timeline import REPO, review_outcomes
 
-NEXT_STEP = ("Codex is the review. While it is out of allowance, run the pr-reviewer agent once "
+NEXT_STEP = ("Codex is the review. When it answers with a usage-limit error, run the pr-reviewer agent once "
              "(.claude/agents/pr-reviewer.md) and post its verdict with `python3 tests/ci/open_pr.py review`; "
              "after fixing findings, post `open_pr.py review --fixed`. docs/agents/landing.md#review-evidence")
 
