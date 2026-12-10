@@ -1,4 +1,5 @@
 const std = @import("std");
+const poll_timeout = @import("poll_timeout.zig");
 const State = @import("intake_transitions.zig").Exchange.State;
 
 pub const Wait = struct {
@@ -50,7 +51,7 @@ pub const Wait = struct {
     }
 
     pub fn millis(wake_at: i128, now: i128) i32 {
-        return @intCast(@divFloor(@max(wake_at - now, 0) + ns_per_ms - 1, ns_per_ms));
+        return poll_timeout.milliseconds(if (wake_at == never) null else wake_at, now, null) orelse 0;
     }
 
     pub const After = enum { finish, accept, again };
@@ -125,6 +126,7 @@ test "intake waits at most a second, polls its listener unless closed or backing
         .{ .wake_at = now + Wait.ns_per_ms, .want = 1 },
         .{ .wake_at = now + Wait.ns_per_ms + 1, .want = 2 },
         .{ .wake_at = now + second, .want = 1000 },
+        .{ .wake_at = Wait.never, .want = -1 },
     }) |row| try std.testing.expectEqual(row.want, Wait.millis(row.wake_at, now));
 }
 

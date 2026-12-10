@@ -1303,6 +1303,11 @@ fn writeToolsNotice(writer: *std.Io.Writer, outcomes: *const client.ToolsOutcome
     try writer.writeAll("\n");
 }
 
+const pause_refusal_errors: std.enums.EnumArray(host_pause.Refusal, error{ HostInstanceChanged, HostStopUnconfirmed }) = .init(.{
+    .instance_changed = error.HostInstanceChanged,
+    .unavailable = error.HostStopUnconfirmed,
+});
+
 fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.InstanceId, drain_seconds: ?u32) !void {
     const target = explicit_instance orelse switch (client.hostStatus(io, selected)) {
         .ready => |ready| ready.instance,
@@ -1332,8 +1337,8 @@ fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.Inst
     switch (host_pause.land(outcome, std.Io.Clock.real.now(io).toMilliseconds(), drain_seconds != null, product_defaults.host_shutdown_seconds * std.time.ns_per_s)) {
         .retiring => |retiring| try reportPause(io, selected, paths.store_identity.slice(), &hex, retiring.within_ns, retiring.drained),
         .refused => |refusal| {
-            stderr.diagnostic("{s}", .{refusal.words});
-            return refusal.err;
+            stderr.diagnostic("{s}", .{refusal.words()});
+            return pause_refusal_errors.get(refusal);
         },
     }
 }
