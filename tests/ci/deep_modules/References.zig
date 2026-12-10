@@ -66,6 +66,52 @@ pub fn collectWithStats(arena: Allocator, sources: *const Sources, items: *const
     return refs.items;
 }
 
+pub fn fromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error![]Reference {
+    const bodies = try Bodies.collect(arena, sources, items);
+    var refs: std.ArrayList(Reference) = .empty;
+    var stats: Stats = .{};
+    for (sources.files, bodies.tests, 0..) |*file, tests, i| {
+        if (tests.len == 0) continue;
+        const file_id: FileId = @fromBackingInt(@intCast(i));
+        const within = try arena.alloc(u32, file.ast.tokens.len);
+        @memset(within, no_test);
+        for (tests, 0..) |found, k| @memset(within[file.ast.firstToken(found.decl) .. file.ast.lastToken(found.decl) + 1], @intCast(k));
+        const lists = try arena.alloc(std.ArrayList(Ast.Node.Index), tests.len);
+        for (lists) |*list| list.* = .empty;
+        for (0..file.ast.nodes.len) |n| {
+            const k = within[file.ast.firstToken(nodeAt(n))];
+            if (k != no_test and nodeAt(n) != tests[k].decl) try lists[k].append(arena, nodeAt(n));
+        }
+        const test_locals = try arena.alloc(Infer.Locals, tests.len);
+        for (tests, lists, test_locals) |found, list, *slot| {
+            slot.* = .{};
+            try Infer.bindIn(arena, slot, items, sources, scopeOf(items, found.scope), file_id, list.items);
+        }
+        var pass: Pass = .{
+            .arena = arena,
+            .items = items,
+            .sources = sources,
+            .bodies = &bodies,
+            .locals = &.{},
+            .file = file_id,
+            .from = file.node,
+            .ast = &file.ast,
+            .stats = &stats,
+            .in_tests = .{ .within = within, .tests = tests, .locals = test_locals },
+        };
+        try pass.run(&refs);
+    }
+    return refs.items;
+}
+
+const no_test = std.math.maxInt(u32);
+
+fn scopeOf(items: *const Items.Items, holder: ItemId) ItemId {
+    return if (items.get(holder).kind == .function) items.get(holder).parent orelse holder else holder;
+}
+
+const InTests = struct { within: []const u32, tests: []const Bodies.Test, locals: []const Infer.Locals };
+
 pub fn bindLocals(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]Infer.Locals {
     const none = try arena.alloc([]const ?Types.TypeRef, items.list.len);
     @memset(none, &.{});
@@ -284,6 +330,7 @@ const Pass = struct {
     branches: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     expected: std.AutoHashMapUnmanaged(Ast.Node.Index, TypeRef) = .empty,
     member_names: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
+    in_tests: ?InTests = null,
 
     fn run(self: *Pass, refs: *std.ArrayList(Reference)) Allocator.Error!void {
         try self.markMemberNames();
@@ -335,6 +382,12 @@ const Pass = struct {
     }
 
     fn here(self: *const Pass, node: Ast.Node.Index) ?Here {
+        if (self.in_tests) |in_tests| {
+            const k = in_tests.within[self.ast.firstToken(node)];
+            if (k == no_test) return null;
+            const scope = in_tests.tests[k].scope;
+            return .{ .holder = scope, .scope = scopeOf(self.items, scope), .locals = &in_tests.locals[k] };
+        }
         const holder = self.bodies.holder(self.file, self.ast.firstToken(node)) orelse return null;
         return .{
             .holder = holder,

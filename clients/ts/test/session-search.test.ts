@@ -80,6 +80,7 @@ test("collection search rejects malformed Host success pages before exposing evi
 		const highlights = [{ offset, length }];
 		return { ...hit, highlights, witnesses: [{ ...witness, highlights }] };
 	};
+	const withRanges = (highlights: { offset: string; length: string }[]) => ({ ...hit, highlights, witnesses: [{ ...witness, highlights }] });
 	for (const body of [null, {}, { ...ready, version: "old" }, { ...ready, type: "activity_search" },
 		{ ...ready, status: "other" }, { ...ready, status: "building" }, { ...ready, next: 42 },
 		{ ...ready, status: "restart", hits: [], catching_up: true }, { ...ready, status: "unsupported", hits: [], catching_up: true },
@@ -90,6 +91,11 @@ test("collection search rejects malformed Host success pages before exposing evi
 		{ ...ready, hits: Array(17).fill(hit) }, { ...ready, hits: [{ ...hit, witnesses: [] }] },
 		{ ...ready, hits: [{ ...hit, position: "18446744073709551616" }] },
 		{ ...ready, hits: [{ ...hit, highlights: [{ offset: "200", length: "1" }] }] },
+		{ ...ready, hits: [withRanges([])] },
+		{ ...ready, hits: [withRanges([{ offset: "3", length: "4" }, { offset: "0", length: "2" }])] },
+		{ ...ready, hits: [withRanges([{ offset: "0", length: "4" }, { offset: "3", length: "4" }])] },
+		{ ...ready, hits: [withRanges(Array(9).fill({ offset: "0", length: "2" }))] },
+		{ ...ready, hits: [{ ...hit, highlights: [{ offset: "0", length: "2" }, range] }] },
 	]) {
 		const sessions = new Sessions({ exchange: async () => Buffer.from(JSON.stringify(body)) });
 		await assert.rejects(sessions.search({ query: "term" }), (error: unknown) =>
@@ -122,4 +128,16 @@ test("a page built from the largest permitted hits fits the page limit and still
 	assert.equal(result.status, "ready");
 	assert.equal(result.hits.length, maxHitsPerPage);
 	assert.equal(result.hits[0]?.witnesses.length, maxWitnessesPerHit);
+});
+
+test("a snippet marks every query word it shows, in order", async () => {
+	const highlights = [{ offset: "0", length: "2" }, { offset: "3", length: "4" }];
+	const match = { ...hit, highlights, witnesses: [{ ...hit.witnesses[0], highlights }] };
+	const sessions = new Sessions({ exchange: async () => Buffer.from(JSON.stringify({
+		...reply, status: "ready", hits: [match], next: null, catching_up: false,
+	})) });
+	const result = await sessions.search({ query: "π term" });
+	assert.equal(result.status, "ready");
+	assert.deepEqual(result.hits[0]?.highlights, [{ offset: 0, length: 2 }, { offset: 3, length: 4 }]);
+	assert.deepEqual(result.hits[0]?.witnesses[0]?.highlights, [{ offset: 0, length: 2 }, { offset: 3, length: 4 }]);
 });

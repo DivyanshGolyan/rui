@@ -202,7 +202,7 @@ fn openConnection(self: *Self, entry: usize) void {
         connection.Name.parse(facts[entry].name.slice()) orelse return
     else if (entry < self.drawn.saved.len) if (self.drawn.saved[entry]) |saved| saved.name else return else return;
     self.connection_info = .{ .name = name, .entry = entry };
-    self.connection_info.?.panel.place(2);
+    self.connection_info.?.panel.place(ConnectionInfo.field_count);
 }
 
 fn openClicked(raw: *anyopaque, entry: usize) void {
@@ -746,8 +746,11 @@ const ConnectionInfo = struct {
     name: connection.Name,
     entry: usize,
     panel: Panel = .{},
-    fields: [2]Panel.Field = undefined,
+    fields: [field_count]Panel.Field = undefined,
+    lines: [5][connections_panel.max_line]u8 = undefined,
+    names: [2][@import("duration_text.zig").max_two_bytes]u8 = undefined,
 
+    const field_count = 7;
     const actions = [_][]const u8{ "Check", "Close" };
 };
 
@@ -767,10 +770,29 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
         if (std.mem.eql(u8, item.name.slice(), info.name.slice())) break item;
     } else null;
     const check: ConnectionCheck = if (self.backend) |backend| if (backend.check_of) |check_of| check_of(backend.context, info.name) else .idle else .idle;
+    const reading = if (fact) |found| found.usage else null;
     info.fields = .{
         .{ .label = "Kind", .value = if (fact) |found| found.label.slice() else "Unavailable", .selectable = false },
         .{ .label = "Account", .value = if (fact) |found| if (found.account) |*account| account.slice() else "" else "", .visible = fact != null and fact.?.account != null, .selectable = false },
+        .{ .label = "", .value = "", .visible = false, .selectable = false },
+        .{ .label = "", .value = "", .visible = false, .selectable = false },
+        .{ .label = "", .value = "", .visible = false, .selectable = false },
+        .{ .label = "", .value = "", .visible = false, .selectable = false },
+        .{ .label = "Updated", .value = "", .visible = false, .selectable = false },
     };
+    if (reading) |shown| {
+        const now = if (self.fetched.facts) |snapshot| snapshot.now else self.clock();
+        var at: usize = 0;
+        inline for (.{ shown.primary, shown.secondary }) |maybe| if (maybe) |window| {
+            info.fields[2 + 2 * at] = .{ .label = connections_panel.windowName(&info.names[at], window), .value = connections_panel.windowLine(&info.lines[2 * at], window, caps.unicode), .selectable = false };
+            if (connections_panel.resetLine(&info.lines[2 * at + 1], window, now)) |reset| info.fields[3 + 2 * at] = .{ .label = "", .value = reset, .selectable = false };
+            at += 1;
+        };
+        if (at > 0) {
+            info.fields[6].value = connections_panel.updatedLine(&info.lines[4], shown, now);
+            info.fields[6].visible = true;
+        }
+    }
     const can_check = fact != null and self.backend != null and self.backend.?.check_connection != null and check != .checking;
     info.panel.present(.{
         .show_title = false,
@@ -952,6 +974,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         .single_column = true,
         .style = keys.style,
         .strong = keys.strong,
+        .attention = @import("widget_style.zig").of(caps, .{ .colour = .attention }),
         .buttons = if (count > 0) .{ .rows = rows[0..count], .focused = self.shown.button, .userdata = self, .pressed = clickButton } else null,
         .pin_last = shown_notice != null,
     }, self.pickable());
@@ -2040,11 +2063,19 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
         const text = try pageText(&page, arena.allocator(), 40, 20);
         if (read != null) {
             try std.testing.expect(std.mem.indexOf(u8, text, "work") != null);
-            try std.testing.expect(std.mem.indexOf(u8, text, "resets in 1 d 0 h") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "7d 40%") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "no usage") == null);
         } else try std.testing.expect(std.mem.indexOf(u8, text, "the Host cannot be read") != null);
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.shown.referenceOpen());
+        if (read != null) {
+            const opened = try pageText(&page, arena.allocator(), 72, 20);
+            try std.testing.expect(std.mem.indexOf(u8, opened, "40% used") != null);
+            try std.testing.expect(std.mem.indexOf(u8, opened, "resets in 1d") != null);
+            try std.testing.expect(std.mem.indexOf(u8, opened, "2m ago") != null);
+            const narrow = try pageText(&page, arena.allocator(), 46, 30);
+            try std.testing.expect(std.mem.indexOf(u8, narrow, "40% used") != null);
+        }
         try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
     }
 }

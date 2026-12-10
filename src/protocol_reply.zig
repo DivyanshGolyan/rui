@@ -5631,8 +5631,8 @@ pub const SessionSearchReply = union(enum) {
 
     const search = @import("session_search.zig");
     const Highlight = struct { offset: JsonString(20), length: JsonString(20) };
-    const Witness = struct { field: JsonEnum(search.Field), part: ?JsonString(20), byte_offset: JsonString(20), snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1) };
-    const Hit = struct { session: JsonString(protocol.session_id_bytes), position: JsonString(20), ordinal: JsonString(20), kind: JsonEnum(search.Kind), session_label: ?JsonString(protocol.max_label_bytes), archived: bool, snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1), witnesses: JsonArray(Witness, search.max_terms) };
+    const Witness = struct { field: JsonEnum(search.Field), part: ?JsonString(20), byte_offset: JsonString(20), snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, search.max_highlights) };
+    const Hit = struct { session: JsonString(protocol.session_id_bytes), position: JsonString(20), ordinal: JsonString(20), kind: JsonEnum(search.Kind), session_label: ?JsonString(protocol.max_label_bytes), archived: bool, snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, search.max_highlights), witnesses: JsonArray(Witness, search.max_terms) };
     const Wire = struct { version: JsonString(8), type: JsonString(32), status: JsonEnum(@FieldType(search.Page, "status")), hits: JsonArray(Hit, search.max_hits), next: ?JsonString(search.max_cursor_bytes), catching_up: bool };
     pub fn decode(io: std.Io, file: std.Io.File, reply: ReportReply) !SessionSearchReply {
         const wire_reply = @import("session_search_reply.zig");
@@ -5661,7 +5661,7 @@ pub const SessionSearchReply = union(enum) {
         if (page.status != .ready and (wire.hits.count != 0 or page.next != null)) return error.InvalidSessionSearch;
         if ((page.status == .restart or page.status == .unsupported) and page.catching_up) return error.InvalidSessionSearch;
         for (wire.hits.slice(), 0..) |hit, i| {
-            if (hit.witnesses.count == 0 or hit.highlights.count != 1) return error.InvalidSessionSearch;
+            if (hit.witnesses.count == 0) return error.InvalidSessionSearch;
             var target = &page.hits[i];
             target.session = hit.session.value;
             if (!@import("session_id.zig").valid(target.session.slice())) return error.InvalidSessionSearch;
@@ -5672,20 +5672,24 @@ pub const SessionSearchReply = union(enum) {
             target.archived = hit.archived;
             target.witness_count = @intCast(hit.witnesses.count);
             for (hit.witnesses.slice(), 0..) |witness, j| {
-                if (witness.highlights.count != 1) return error.InvalidSessionSearch;
-                const offset = try decimalId(witness.highlights.values[0].offset, true);
-                const length = try decimalId(witness.highlights.values[0].length, false);
-                const snippet = witness.snippet.slice();
-                const end = offset +| length;
-                if (end > snippet.len or snippet[@intCast(offset)] & 0xc0 == 0x80 or
-                    (end < snippet.len and snippet[@intCast(end)] & 0xc0 == 0x80)) return error.InvalidSessionSearch;
-                target.witnesses[j] = .{ .field = witness.field.value, .part = if (witness.part) |part| std.math.cast(u32, try decimalId(part, true)) orelse return error.InvalidSessionSearch else null, .byte_offset = try decimalId(witness.byte_offset, true), .snippet = witness.snippet.value, .highlights = .{.{ .offset = @intCast(offset), .length = @intCast(length) }} };
+                const highlights = try spans(witness.highlights.slice(), witness.snippet.slice());
+                target.witnesses[j] = .{ .field = witness.field.value, .part = if (witness.part) |part| std.math.cast(u32, try decimalId(part, true)) orelse return error.InvalidSessionSearch else null, .byte_offset = try decimalId(witness.byte_offset, true), .snippet = witness.snippet.value, .highlights = highlights };
             }
             const first = &target.witnesses[0];
-            if (!hit.snippet.eql(first.snippet.slice()) or try decimalId(hit.highlights.values[0].offset, true) != first.highlights[0].offset or try decimalId(hit.highlights.values[0].length, false) != first.highlights[0].length) return error.InvalidSessionSearch;
+            const primary = try spans(hit.highlights.slice(), hit.snippet.slice());
+            if (!hit.snippet.eql(first.snippet.slice()) or !primary.eql(&first.highlights)) return error.InvalidSessionSearch;
         }
         page.count = @intCast(wire.hits.count);
         return page;
+    }
+    fn spans(wire: []const Highlight, snippet: []const u8) !search.Highlights {
+        var highlights: search.Highlights = .{ .count = @intCast(wire.len) };
+        for (wire, highlights.spans[0..wire.len]) |range, *span| span.* = .{
+            .offset = std.math.cast(u16, try decimalId(range.offset, true)) orelse return error.InvalidSessionSearch,
+            .length = std.math.cast(u16, try decimalId(range.length, false)) orelse return error.InvalidSessionSearch,
+        };
+        if (!highlights.sound(snippet)) return error.InvalidSessionSearch;
+        return highlights;
     }
 };
 
@@ -5719,8 +5723,28 @@ test "session search page preserves exact Activity addresses and rejects invalid
         const decoded = SessionSearchReply.decode(io, file, .{ .report = .{ .bytes = body.len } });
         if (example.valid) {
             const match = try decoded;
-            try std.testing.expectEqual(@as(u16, 2), match.page.hits[0].witnesses[0].highlights[0].length);
+            try std.testing.expectEqual(@as(u16, 2), match.page.hits[0].witnesses[0].highlights.spans[0].length);
         } else try std.testing.expectError(error.InvalidSessionSearch, decoded);
+    }
+    for ([_]struct { ranges: []const u8, valid: bool }{
+        .{ .ranges = "{\"offset\":\"0\",\"length\":\"6\"},{\"offset\":\"7\",\"length\":\"4\"}", .valid = true },
+        .{ .ranges = "{\"offset\":\"7\",\"length\":\"4\"},{\"offset\":\"0\",\"length\":\"6\"}", .valid = false },
+        .{ .ranges = "{\"offset\":\"0\",\"length\":\"6\"},{\"offset\":\"5\",\"length\":\"4\"}", .valid = false },
+        .{ .ranges = "", .valid = false },
+    }) |example| {
+        const body = try std.mem.replaceOwned(u8, std.testing.allocator, wire, "{\"offset\":\"0\",\"length\":\"6\"}", example.ranges);
+        defer std.testing.allocator.free(body);
+        try file.writePositionalAll(io, body, 0);
+        const decoded = SessionSearchReply.decode(io, file, .{ .report = .{ .bytes = body.len } });
+        if (!example.valid) {
+            try std.testing.expectError(error.InvalidSessionSearch, decoded);
+            continue;
+        }
+        const match = try decoded;
+        try std.testing.expectEqual(@as(u8, 2), match.page.hits[0].witnesses[0].highlights.count);
+        var again = std.Io.Writer.fixed(&encoded);
+        try @import("session_search_reply.zig").writePage(&again, &match.page);
+        try std.testing.expectEqualStrings(body, again.buffered());
     }
     const building = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_search\",\"status\":\"building\",\"hits\":[],\"next\":null,\"catching_up\":true}";
     try file.writePositionalAll(io, building, 0);
