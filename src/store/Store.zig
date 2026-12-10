@@ -1563,7 +1563,7 @@ pub const Store = struct {
     fn advancePartsPressureHeld(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: EdgeReadAccess = .open(&entry);
+        var access: ReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(error{}, read.step(&access));
     }

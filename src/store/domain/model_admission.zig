@@ -708,6 +708,7 @@ const context_compound_bytes = rsql.Read(.{
 pub const context_compound_bytes_sql = context_compound_bytes.sql;
 
 const pressure_pending_bound = rsql.Read(.{
+    .loop_debt = true,
     .sql = report_batch ++ "SELECT coalesce(max(m.admission_id),0) AS cutoff FROM admission m @index(admission_session_pending) WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id<=" ++ report_cutoff,
     .Args = struct { session: []const u8 },
     .Row = struct { cutoff: u64 },
@@ -735,6 +736,7 @@ const PressurePart = struct {
     }
 };
 const pressure_pending = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT m.admission_id AS position," ++ content_domain.Field.columns("c", "m.content_id") ++ ",(" ++ runnable_eligibility_sql ++ ") AS eligible " ++
         "FROM admission m @index(admission_session_pending) " ++ content_domain.Field.join("c", "m.content_id") ++
         "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>?2 AND m.admission_id<=?3 AND m.source_kind IS NOT NULL ORDER BY m.admission_id LIMIT 16",
@@ -743,6 +745,7 @@ const pressure_pending = rsql.Read(.{
     .cardinality = .{ .at_most = 16 },
 });
 const pressure_history = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT e.session_position AS position," ++ content_domain.Field.columns("c", "e.content_id") ++ ",(e.entry_kind=1 AND e.source_admission_id<=?3) AS eligible " ++
         "FROM conversation_entry e @index(conversation_entry_history) " ++ content_domain.Field.join("c", "e.content_id") ++
         "WHERE e.session_ref=?1 AND e.session_position>?2 AND e.session_position<?4 ORDER BY e.session_position LIMIT 16",
@@ -752,6 +755,7 @@ const pressure_history = rsql.Read(.{
 });
 
 const pressure_results = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT a.acceptance_position AS position," ++ content_domain.Field.columns("c", "a.resolution_content_id") ++ ",1 AS eligible " ++
         "FROM action_operation a @index(action_operation_acceptance) " ++ content_domain.Field.join("c", "a.resolution_content_id") ++
         "WHERE a.session_ref=?1 AND a.acceptance_position>?2 AND a.acceptance_position<?3 AND a.background_position IS NULL UNION ALL " ++

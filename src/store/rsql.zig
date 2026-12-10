@@ -1024,6 +1024,7 @@ fn unsimpleOf(comptime statement: Statement, comptime queries: []const Query) ?[
     };
     if (queries.len > own) return "a subquery";
     for (queries) |query| if (query.sources.len > 1) return "a join";
+    for (queries) |query| if (query.sources.len == 1 and query.where == null) return "no WHERE, so it reads every row";
     return null;
 }
 
@@ -4502,6 +4503,8 @@ test "a loop statement reads or writes one table by key or one index range, and 
         .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .holds = "@payload, a subquery on MySQL" },
         .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) SELECT ?1,action_id,?2 FROM action_operation WHERE action_id=?3", .holds = "an INSERT ... SELECT" },
         .{ .sql = "DELETE FROM action_stop WHERE stop_key=?1", .holds = "a DELETE" },
+        .{ .sql = "SELECT turn_id FROM turn", .holds = "no WHERE, so it reads every row" },
+        .{ .sql = "SELECT turn_id FROM turn ORDER BY turn_id DESC LIMIT 1", .holds = "no WHERE, so it reads every row" },
     };
     inline for (cases) |case| {
         const parsed = comptime switch (parse(case.sql)) {
