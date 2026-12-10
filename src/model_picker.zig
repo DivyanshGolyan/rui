@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const connection_names = @import("connection_names.zig");
 const catalog = @import("model_catalog.zig");
 const product_defaults = @import("product_defaults.zig");
@@ -168,7 +169,7 @@ pub fn limitNote(buffer: *[max_limit_note]u8, serving: Providers, provider: conn
     } else null;
     var out: std.Io.Writer = .fixed(buffer);
     out.print("limit reached on {s}", .{provider.slice()}) catch unreachable;
-    if (other) |name| out.print(" {s} try {s}", .{ if (unicode) "·" else "-", name.slice() }) catch unreachable;
+    if (other) |name| out.print(" {s} try {s}", .{ glyphs.of(unicode).dot, name.slice() }) catch unreachable;
     return out.buffered();
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const duration_text = @import("duration_text.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -152,13 +153,13 @@ pub const Summary = struct { text: []const u8, used_up: bool };
 
 pub fn summary(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64, unicode: bool) Summary {
     var out: std.Io.Writer = .fixed(buffer);
-    const dot = if (unicode) " · " else " - ";
+    const dot = glyphs.of(unicode).dot;
     var back: ?u64 = null;
     var used_up = false;
     var count: usize = 0;
     inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
         var name: [duration_text.max_two_bytes]u8 = undefined;
-        if (count > 0) out.writeAll(dot) catch {};
+        if (count > 0) out.print(" {s} ", .{dot}) catch {};
         out.print("{s} {d}%", .{ windowName(&name, window), shownPercent(window) }) catch {};
         count += 1;
         if (window.used_percent >= 100) {
@@ -168,7 +169,7 @@ pub fn summary(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64, 
     };
     if (back) |seconds| {
         var span: [duration_text.max_two_bytes]u8 = undefined;
-        out.print("{s}back in {s}", .{ dot, duration_text.two(&span, seconds) }) catch {};
+        out.print(" {s} back in {s}", .{ dot, duration_text.two(&span, seconds) }) catch {};
     }
     return .{ .text = out.buffered(), .used_up = used_up };
 }

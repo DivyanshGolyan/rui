@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const card_box = @import("card_box.zig");
 const connection_names = @import("connection_names.zig");
@@ -550,7 +551,7 @@ fn folderValue(self: *const Self, ctx: vxfw.DrawContext, room: u16) ![]const u8 
     const shortened = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ path.prefix, path.rest });
     const text = try Panel.displayText(ctx.arena, try safe(ctx.arena, shortened), self.panel.props.unicode);
     if (ctx.stringWidth(text) <= room) return text;
-    const ellipsis = if (self.panel.props.unicode) "…" else "...";
+    const ellipsis = glyphs.of(self.panel.props.unicode).ellipsis;
     const mark_width = ctx.stringWidth(ellipsis);
     if (mark_width > room) return "";
     for (text, 0..) |byte, at| {

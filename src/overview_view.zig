@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyph_set = @import("glyphs.zig");
 const duration_text = @import("duration_text.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const session_archive = @import("session_archive.zig");
@@ -4143,8 +4144,8 @@ pub const Span = struct {
 };
 
 const Glyphs = struct { prompt: []const u8, dot: []const u8, ellipsis: []const u8, arrows: []const u8, sides: []const u8, up: []const u8, down: []const u8, newline: []const u8 };
-const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = work_line.glyphs.get(.unicode).dot, .ellipsis = work_line.glyphs.get(.unicode).ellipsis, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
-const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = work_line.glyphs.get(.ascii).dot, .ellipsis = work_line.glyphs.get(.ascii).ellipsis, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
+const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = glyph_set.get(.unicode).dot, .ellipsis = glyph_set.get(.unicode).ellipsis, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
+const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = glyph_set.get(.ascii).dot, .ellipsis = glyph_set.get(.ascii).ellipsis, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
 
 pub const Layout = struct {
     top: u16 = 0,
@@ -4278,14 +4279,16 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
     if (room == 0) return .{ .piece = .{ .bytes = "", .cells = 0 } };
     const glyphs = if (caps.unicode) unicode_glyphs else ascii_glyphs;
     const total = measured(caps, glyphs, bytes);
-    const ellipsis = glyphs.ellipsis;
-    const budget = if (total <= room) total else room - 1;
-    var out = try arena.alloc(u8, bytes.len * 3 + ellipsis.len);
+    const cut = total > room;
+    const mark_cells = measured(caps, glyphs, glyphs.ellipsis);
+    const cut_mark = if (!cut) "" else if (mark_cells <= room) glyphs.ellipsis else glyphs.ellipsis[0..room];
+    const budget = if (cut) room - @min(room, mark_cells) else total;
+    var out = try arena.alloc(u8, bytes.len * 3 + cut_mark.len);
     var used: usize = 0;
     var cells: usize = 0;
-    if (keep == .tail and total > room) {
-        @memcpy(out[0..ellipsis.len], ellipsis);
-        used = ellipsis.len;
+    if (keep == .tail) {
+        @memcpy(out[0..cut_mark.len], cut_mark);
+        used = cut_mark.len;
     }
     var skip = if (keep == .tail) total - budget else 0;
     var pieces: Pieces = .{ .bytes = bytes, .caps = caps, .glyphs = glyphs };
@@ -4308,11 +4311,11 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
             }
         }
     }
-    if (keep == .head and total > room) {
-        @memcpy(out[used..][0..ellipsis.len], ellipsis);
-        used += ellipsis.len;
+    if (keep == .head) {
+        @memcpy(out[used..][0..cut_mark.len], cut_mark);
+        used += cut_mark.len;
     }
-    return .{ .piece = .{ .bytes = out[0..used], .cells = cells + @intFromBool(total > room) }, .span = displayed };
+    return .{ .piece = .{ .bytes = out[0..used], .cells = cells + @min(room, mark_cells) * @intFromBool(cut) }, .span = displayed };
 }
 
 fn measured(caps: Caps, glyphs: Glyphs, bytes: []const u8) usize {
@@ -4788,9 +4791,9 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const row_width: usize = width;
     const folded = isFolded(state, row.reference) and node.descendants != 0;
     const hidden = if (folded) try std.fmt.allocPrint(arena, " {s} {d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else "";
-    const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ if (caps.unicode) "·" else ".", node.attention }) else "";
+    const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ glyph_set.of(caps.unicode).dot, node.attention }) else "";
     const archived = if (row.archive_state == .archived and state.archive != .archived)
-        if (caps.unicode) " · archived" else " . archived"
+        try std.fmt.allocPrint(arena, " {s} archived", .{glyph_set.of(caps.unicode).dot})
     else
         "";
     const hidden_cells = built.measure(hidden);
@@ -8130,13 +8133,13 @@ test "archive row marker follows the whole filter and row-state domain" {
         const segments = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), width, .{ .unicode = unicode_marks }, 0)).?.segments;
         const text = try segmentText(arena.allocator(), segments);
         const expected = archive == .archived and filter != .archived;
-        const marker = if (unicode_marks) " · archived" else " . archived";
+        const marker = if (unicode_marks) " · archived" else " - archived";
         try std.testing.expectEqual(@as(usize, @intFromBool(expected)), std.mem.count(u8, text, marker));
         try std.testing.expect(std.mem.indexOf(u8, text, "[Archived]") == null);
         try std.testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, text, " "), "Archive audit"));
         try std.testing.expect(!(try styleOf(segments, "Archive audit")).bold);
         if (expected) {
-            try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_marks) "Archive audit · archived" else "Archive audit . archived") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_marks) "Archive audit · archived" else "Archive audit - archived") != null);
             const style = try styleOf(segments, "archived");
             try std.testing.expectEqual(Colour.quiet, style.colour);
             try std.testing.expect(!style.bold);
@@ -8548,14 +8551,14 @@ test "Archived empty copy settles only from its current window read" {
         defer testRelease(&state);
         var page: ArchivedPage = .{ .since = testToken(1), .rows = &.{}, .first = null, .last = null, .more_above = false, .more_below = false };
         const first = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
 
         var foreign = page;
         foreign.since.instance = @splat(0xcd);
         const before_foreign = state.presentation_revision;
         try expectEffects(&.{}, try step(&state, .{ .archived = .{ .read = first, .page = foreign } }));
         try std.testing.expectEqual(before_foreign, state.presentation_revision);
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
 
         const first_retry = try expectArchivedHead(try step(&state, .{ .tick = state.now_ms + list_interval_ms }));
         _ = try step(&state, .{ .archived = .{ .read = first_retry, .page = null } });
@@ -8563,7 +8566,7 @@ test "Archived empty copy settles only from its current window read" {
         const before_retry = state.presentation_revision;
         const second_retry = try expectArchivedHead(try step(&state, .{ .tick = state.now_ms + list_interval_ms }));
         try std.testing.expect(state.presentation_revision != before_retry);
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
         _ = try step(&state, .{ .archived = .{ .read = second_retry, .page = page } });
         try expectArchivedEmpty(&state, "No archived chats.", "No archived chats.");
 
@@ -8573,11 +8576,11 @@ test "Archived empty copy settles only from its current window read" {
 
         var host: Host = .{ .instance = @splat(0x11), .started_at = test_now_s + 1, .slots = 2, .slots_in_use = 0 };
         const replaced = try expectArchivedHead(try step(&state, .{ .host = host }));
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
         host.instance = @splat(0x22);
         try std.testing.expectEqual(@as(usize, 0), countReads(try step(&state, .{ .host = host })));
         const current = try expectArchivedHead(try step(&state, .{ .archived = .{ .read = replaced, .page = null } }));
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
         page.since.instance = host.instance;
         _ = try step(&state, .{ .archived = .{ .read = current, .page = page } });
         try expectArchivedEmpty(&state, "No archived chats.", "No archived chats.");
@@ -8597,7 +8600,7 @@ test "archive filter switch keeps the roster and reads the window once per entry
     const read = effects.slice()[0].read_archived;
     try std.testing.expect(read.from == .head);
     try std.testing.expect(state.archived.inflight != null);
-    try expectArchivedEmpty(&state, "Loading…", "Loading.");
+    try expectArchivedEmpty(&state, "Loading…", "Loading...");
     var stale = read;
     stale.epoch +%= 1;
     const revision = state.presentation_revision;
@@ -8605,7 +8608,7 @@ test "archive filter switch keeps the roster and reads the window once per entry
     try std.testing.expect(state.find(archived.reference) == null);
     try expectEffects(&.{}, ignored);
     try std.testing.expectEqual(revision, state.presentation_revision);
-    try expectArchivedEmpty(&state, "Loading…", "Loading.");
+    try expectArchivedEmpty(&state, "Loading…", "Loading...");
     _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(0), .rows = &.{archived}, .first = 7, .last = 7, .more_above = false, .more_below = false } } });
     try std.testing.expect(state.find(archived.reference) != null);
     try std.testing.expect(state.archived.inflight == null);
@@ -10531,24 +10534,24 @@ test "the shared row fitter translates source marks through normalization and cl
         .{ .text = "Ver\nify", .source = .{ .start = 0, .len = 7 }, .shown = "Ver↵ify", .span = .{ .start = 0, .len = 9 } },
         .{ .text = "Ver\nify", .source = .{ .start = 0, .len = 7 }, .unicode = false, .shown = "Ver|ify", .span = .{ .start = 0, .len = 7 } },
         .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 9, .shown = "界 Verif…", .span = .{ .start = 4, .len = 5 } },
-        .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 9, .unicode = false, .shown = "? Verify.", .span = .{ .start = 2, .len = 6 } },
+        .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 9, .unicode = false, .shown = "? Veri...", .span = .{ .start = 2, .len = 4 } },
         .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 3, .shown = "界…" },
-        .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 3, .unicode = false, .shown = "? ." },
+        .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 3, .unicode = false, .shown = "..." },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 0, .shown = "" },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 1, .shown = "…" },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 1, .unicode = false, .shown = "." },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 1, .keep = .tail, .shown = "…" },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 1, .keep = .tail, .unicode = false, .shown = "." },
         .{ .text = "界 Verify", .source = .{ .start = 4, .len = 6 }, .room = 6, .keep = .tail, .shown = "…erify", .span = .{ .start = 3, .len = 5 } },
-        .{ .text = "界 Verify", .source = .{ .start = 4, .len = 6 }, .room = 6, .keep = .tail, .unicode = false, .shown = ".erify", .span = .{ .start = 1, .len = 5 } },
+        .{ .text = "界 Verify", .source = .{ .start = 4, .len = 6 }, .room = 6, .keep = .tail, .unicode = false, .shown = "...ify", .span = .{ .start = 3, .len = 3 } },
         .{ .text = "界 Verify", .source = .{ .start = 0, .len = 3 }, .room = 6, .keep = .tail, .shown = "…erify" },
-        .{ .text = "界 Verify", .source = .{ .start = 0, .len = 3 }, .room = 6, .keep = .tail, .unicode = false, .shown = ".erify" },
+        .{ .text = "界 Verify", .source = .{ .start = 0, .len = 3 }, .room = 6, .keep = .tail, .unicode = false, .shown = "...ify" },
         .{ .text = "Verify 界", .source = .{ .start = 0, .len = 10 }, .room = 4, .keep = .tail, .shown = "… 界", .span = .{ .start = 3, .len = 4 } },
-        .{ .text = "Verify 界", .source = .{ .start = 0, .len = 10 }, .room = 4, .keep = .tail, .unicode = false, .shown = ".y ?", .span = .{ .start = 1, .len = 3 } },
+        .{ .text = "Verify 界", .source = .{ .start = 0, .len = 10 }, .room = 4, .keep = .tail, .unicode = false, .shown = "...?", .span = .{ .start = 3, .len = 1 } },
         .{ .text = "e\u{301}clair", .source = .{ .start = 0, .len = 1 }, .room = 5, .shown = "e\u{301}cla…", .span = .{ .start = 0, .len = 3 } },
-        .{ .text = "e\u{301}clair", .source = .{ .start = 0, .len = 1 }, .room = 5, .unicode = false, .shown = "e?cl.", .span = .{ .start = 0, .len = 1 } },
+        .{ .text = "e\u{301}clair", .source = .{ .start = 0, .len = 1 }, .room = 5, .unicode = false, .shown = "e?...", .span = .{ .start = 0, .len = 1 } },
         .{ .text = "e\u{301}clair", .source = .{ .start = 1, .len = 2 }, .room = 5, .shown = "e\u{301}cla…", .span = .{ .start = 0, .len = 3 } },
-        .{ .text = "e\u{301}clair", .source = .{ .start = 1, .len = 2 }, .room = 5, .unicode = false, .shown = "e?cl.", .span = .{ .start = 1, .len = 1 } },
+        .{ .text = "e\u{301}clair", .source = .{ .start = 1, .len = 2 }, .room = 5, .unicode = false, .shown = "e?...", .span = .{ .start = 1, .len = 1 } },
         .{ .text = "Verify", .source = null, .shown = "Verify" },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 0 }, .shown = "Verify" },
         .{ .text = "Verify", .source = .{ .start = 99, .len = 1 }, .shown = "Verify" },
@@ -11634,7 +11637,7 @@ fn creatorWidthCase() !void {
         const expected_badges = switch (width) {
             5, 8 => "",
             9 => if (use_unicode) "▸ 2" else "> 2",
-            else => if (use_unicode) "▸ 2 · 1 ?" else "> 2 . 1 ?",
+            else => if (use_unicode) "▸ 2 · 1 ?" else "> 2 - 1 ?",
         };
         const badge_at = std.mem.indexOf(u8, text, if (use_unicode) "▸" else ">");
         if (expected_badges.len == 0) {
@@ -11652,7 +11655,8 @@ fn creatorWidthCase() !void {
             32 => 19,
             else => 23,
         };
-        try std.testing.expect(std.mem.indexOf(u8, text, name[0..minimum_title]) != null);
+        const ascii_mark_cost: usize = if (use_unicode) 0 else 2;
+        try std.testing.expect(std.mem.indexOf(u8, text, name[0..minimum_title -| ascii_mark_cost]) != null);
     };
 }
 
@@ -11755,11 +11759,11 @@ fn creatorSidebarCase() !void {
         const line = (try Lines.at(arena.allocator(), &state, 0, case.width, .{ .unicode = use_unicode }, 0)).?;
         const text = try segmentText(arena.allocator(), line.segments);
         const truncation = try std.fmt.allocPrint(arena.allocator(), "{c}{s} {s} {d}{s}", .{
-            case.last_letter,
-            if (use_unicode) "…" else ".",
+            if (use_unicode) case.last_letter else case.last_letter - 2,
+            if (use_unicode) "…" else "...",
             if (use_unicode) "▸" else ">",
             case.count,
-            if (case.attention == 0) "" else if (use_unicode) " · 1 ?" else " . 1 ?",
+            if (case.attention == 0) "" else if (use_unicode) " · 1 ?" else " - 1 ?",
         });
         try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), truncation));
     };
@@ -12071,7 +12075,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                         try std.testing.expectEqual(if (D.same(conversing, entry.listed.reference)) Colour.strong else Colour.normal, (try styleOf(row.segments, name)).colour);
                         try std.testing.expect(!(try styleOf(row.segments, name)).bold);
                         const text = try segmentText(arena.allocator(), row.segments);
-                        const marker = if (caps.unicode) " · archived" else " . archived";
+                        const marker = if (caps.unicode) " · archived" else " - archived";
                         try std.testing.expectEqual(@as(usize, @intFromBool(archive == .archived and filter != .archived)), std.mem.count(u8, text, marker));
                         try std.testing.expectEqual(@as(usize, @intFromBool(archive == .archiving)), std.mem.count(u8, text, "[Archiving]"));
                         try std.testing.expect(!row.heading);
@@ -12133,7 +12137,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         try std.testing.expect(state.cursor.selected == .new_session);
     };
     try D.checkBoundaries();
-    try std.testing.expectEqual(@as(u64, 0x94f271db42f900a0), bytes_and_styles);
+    try std.testing.expectEqual(@as(u64, 0x3c3f419d57399b56), bytes_and_styles);
 }
 
 fn projectionArchivedFullWalkCase() !void {

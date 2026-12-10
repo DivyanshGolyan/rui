@@ -274,9 +274,9 @@ fn sui45TabsGeometry() !void {
             const chat_end = @min(10, width -| 3);
             const archive_end = @min(20, width -| 3);
             const expected: []const u8 = if (col >= 5 and col < chat_end)
-                (if (chat_end < 10 and col + 1 == chat_end) (if (unicode) "…" else ".") else "Chats"[col - 5 ..][0..1])
+                tabCell("Chats", 5, chat_end, col, unicode)
             else if (col >= 12 and col < archive_end)
-                (if (archive_end < 20 and col + 1 == archive_end) (if (unicode) "…" else ".") else "Archived"[col - 12 ..][0..1])
+                tabCell("Archived", 12, archive_end, col, unicode)
             else if (search_col == col)
                 (if (unicode) "⌕" else "S")
             else if (worded and col >= search_col.? + 2 and col < search_col.? + 8)
@@ -478,6 +478,14 @@ fn sui45TabsTint() !void {
         try std.testing.expectEqual(focus, state.cursor.selected);
         try std.testing.expectEqual(filter, state.archive);
     };
+}
+
+fn tabCell(word: []const u8, start: usize, end: usize, col: usize, unicode: bool) []const u8 {
+    const room = end - start;
+    if (room >= word.len) return word[col - start ..][0..1];
+    const mark_cells = if (unicode) 1 else @min(3, room);
+    if (col >= end - mark_cells) return if (unicode) "…" else ".";
+    return word[col - start ..][0..1];
 }
 
 test "SUI-45 chat tabs paint and accept only their visible cells" {

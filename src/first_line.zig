@@ -1,9 +1,10 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const utf8_validation = @import("utf8_validation.zig");
 
 pub const max_line_bytes = 256;
-pub const ellipsis = "…";
+pub const ellipsis = glyphs.get(.unicode).ellipsis;
 
 pub fn firstLine(bytes: []const u8) []const u8 {
     const end = std.mem.indexOfAny(u8, bytes, "\r\n") orelse bytes.len;

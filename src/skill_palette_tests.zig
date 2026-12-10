@@ -107,13 +107,13 @@ test "the Palette maps description matches through normalization and clipping wi
     };
     const cases = [_]Case{
         .{ .source = "界 Verify the project", .room = 40, .unicode_text = "界 Verify the project", .ascii_text = "? Verify the project", .unicode_start = 3, .ascii_start = 2, .unicode_bold = 6, .ascii_bold = 6 },
-        .{ .source = "界 Verify the project", .room = 12, .unicode_text = "界 Verify t…", .ascii_text = "? Verify th.", .unicode_start = 3, .ascii_start = 2, .unicode_bold = 6, .ascii_bold = 6 },
-        .{ .source = "界 Verify the project", .room = 7, .unicode_text = "界 Ver…", .ascii_text = "? Veri.", .unicode_start = 3, .ascii_start = 2, .unicode_bold = 3, .ascii_bold = 4 },
-        .{ .source = "界 Verify the project", .room = 2, .unicode_text = "…", .ascii_text = "?.", .unicode_start = 0, .ascii_start = 0, .unicode_bold = 0, .ascii_bold = 0 },
+        .{ .source = "界 Verify the project", .room = 12, .unicode_text = "界 Verify t…", .ascii_text = "? Verify ...", .unicode_start = 3, .ascii_start = 2, .unicode_bold = 6, .ascii_bold = 6 },
+        .{ .source = "界 Verify the project", .room = 7, .unicode_text = "界 Ver…", .ascii_text = "? Ve...", .unicode_start = 3, .ascii_start = 2, .unicode_bold = 3, .ascii_bold = 2 },
+        .{ .source = "界 Verify the project", .room = 2, .unicode_text = "…", .ascii_text = "..", .unicode_start = 0, .ascii_start = 0, .unicode_bold = 0, .ascii_bold = 0 },
         .{ .source = "\t\x01\tVerify the project", .room = 40, .unicode_text = " ? Verify the project", .ascii_text = " ? Verify the project", .unicode_start = 3, .ascii_start = 3, .unicode_bold = 6, .ascii_bold = 6 },
-        .{ .source = "\t\x01\tVerify the project", .room = 12, .unicode_text = " ? Verify t…", .ascii_text = " ? Verify t.", .unicode_start = 3, .ascii_start = 3, .unicode_bold = 6, .ascii_bold = 6 },
-        .{ .source = "\t\x01\tVerify the project", .room = 7, .unicode_text = " ? Ver…", .ascii_text = " ? Ver.", .unicode_start = 3, .ascii_start = 3, .unicode_bold = 3, .ascii_bold = 3 },
-        .{ .source = "\t\x01\tVerify the project", .room = 2, .unicode_text = " …", .ascii_text = " .", .unicode_start = 0, .ascii_start = 0, .unicode_bold = 0, .ascii_bold = 0 },
+        .{ .source = "\t\x01\tVerify the project", .room = 12, .unicode_text = " ? Verify t…", .ascii_text = " ? Verify...", .unicode_start = 3, .ascii_start = 3, .unicode_bold = 6, .ascii_bold = 6 },
+        .{ .source = "\t\x01\tVerify the project", .room = 7, .unicode_text = " ? Ver…", .ascii_text = " ? V...", .unicode_start = 3, .ascii_start = 3, .unicode_bold = 3, .ascii_bold = 1 },
+        .{ .source = "\t\x01\tVerify the project", .room = 2, .unicode_text = " …", .ascii_text = "..", .unicode_start = 0, .ascii_start = 0, .unicode_bold = 0, .ascii_bold = 0 },
     };
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| {
         for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
