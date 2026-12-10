@@ -31,7 +31,7 @@ IDLE_SECONDS = 5
 # A later operation's statements, and how many of them make MySQL derive an answer (`derived`), are exact budgets that
 # only fall: the MySQL plan's end state is about 17 plain statements per model call and no derived ones.
 BUDGET = {
-    "statements": 108,
+    "statements": 102,
     "derived_statements": 42,
     "first_commits": 4,
     "first_write_round_trips": 11,
