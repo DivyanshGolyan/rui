@@ -196,7 +196,7 @@ test "SUI-48 work line presents every work state" {
         .{ .state = .{ .bash = .{ .since = test_now_s - 42, .call = 1, .description = bounded(session_work.max_description_bytes, "Run zig build test-store"), .running = 1, .approvals = 0 } }, .conversation = "◝ Run zig build test-store · 42s", .row = "Run zig build test-store", .ascii = "Run zig build test-store" },
         .{ .state = .{ .bash = .{ .since = test_now_s - 72, .call = 0, .description = null, .running = 2, .approvals = 1 } }, .conversation = "◝ Running a command · 1m 12s", .row = "Running a command", .ascii = "Running a command" },
         .{ .state = .{ .approval = .{ .since = test_now_s - 3 * 3600 - 5 * 60 } }, .conversation = "● Needs approval · 3h 5m", .row = "Needs approval", .ascii = "Needs approval", .tone = .attention },
-        .{ .state = .{ .stopping = .{ .since = test_now_s - 9 } }, .conversation = "Stopping…", .row = "Stopping…", .ascii = "Stopping.", .tone = .quiet },
+        .{ .state = .{ .stopping = .{ .since = test_now_s - 9 } }, .conversation = "Stopping…", .row = "Stopping…", .ascii = "Stopping...", .tone = .quiet },
         .{ .state = .{ .finished = .{ .since = 1 } }, .conversation = "", .row = "", .ascii = "" },
         .{ .state = .{ .failed = .{ .since = 1, .code = .{}, .resets_at = null } }, .conversation = "", .row = "", .ascii = "" },
         .{ .state = .{ .stopped = .{ .since = 1, .cause = .stop } }, .conversation = "", .row = "", .ascii = "" },
