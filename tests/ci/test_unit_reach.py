@@ -229,6 +229,14 @@ test "first" {
 test "second" {
     try std.testing.expect(beta(std.testing.random_seed | 8) > 0);
 }
+
+fn gamma(_: void, smith: *std.testing.Smith) !void {
+    try std.testing.expect(alpha(smith.value(u8)) > 0);
+}
+
+test "fuzzed corpus" {
+    try std.testing.fuzz({}, gamma, .{ .corpus = &.{"a"} });
+}
 """)
             (root / "partition.zig").write_text((Path(__file__).resolve().parents[2] / "src/unit_test_partition.zig").read_text())
             (root / "options.zig").write_text(f"pub const root: usize = 0;\npub const reach_prefix = {json.dumps(str(root / 'reach/unit-'))};\n")
@@ -242,9 +250,9 @@ test "second" {
                            check=True, capture_output=True, timeout=600)
             subprocess.run([str(binary)], check=True, capture_output=True, timeout=60, cwd=root)
             reach = unit_reach.collect(root / "reach", root)
-        self.assertEqual(reach["tests"], ["probe.test.first", "probe.test.second"])
+        self.assertEqual(reach["tests"], ["probe.test.first", "probe.test.fuzzed corpus", "probe.test.second"])
         ran = {name: {reach["tests"][index] for index in tests} for name, tests in reach["functions"]["src/probe.zig"].items()}
-        self.assertEqual(ran["alpha"], {"probe.test.first"})
+        self.assertEqual(ran["alpha"], {"probe.test.first", "probe.test.fuzzed corpus"})
         self.assertEqual(ran["beta"], {"probe.test.second"})
 
 

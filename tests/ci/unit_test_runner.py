@@ -119,6 +119,8 @@ fn unitTests() []const std.builtin.TestFn {
 
 REACH_EDITS = (
     ("    if (builtin.fuzz) {\n        const cache_dir", "    if (builtin.fuzz and unit_reach_prefix.len == 0) {\n        const cache_dir"),
+    ("    if (builtin.fuzz) {\n        // Preserve the calling test's allocator state",
+     "    if (builtin.fuzz and unit_reach_prefix.len == 0) {\n        // Preserve the calling test's allocator state"),
     ('    if (builtin.fuzz) @panic("fuzz test requires server");',
      '    if (builtin.fuzz and unit_reach_prefix.len == 0) @panic("fuzz test requires server");'),
     ("        is_fuzz_test = false;\n        if (test_fn.func()) |_| {\n            ok_count += 1;",
