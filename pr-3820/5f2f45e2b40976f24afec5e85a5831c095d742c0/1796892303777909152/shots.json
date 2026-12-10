@@ -1,0 +1,28 @@
+[
+  {
+    "name": "sidebar-tab-click-leave",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-tab-click-leave@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5f2f45e2b40976f24afec5e85a5831c095d742c0",
+    "note": "Click Archived then Chats in the sidebar, then click the chat's input: neither tab keeps the keyboard underline",
+    "cells_sha256": "b7e0bb4fb0bc70b28f4295a39bacf916ef8feea86c8f5d608e27c49f7008cd10"
+  },
+  {
+    "name": "sidebar-new-click-leave",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-new-click-leave@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5f2f45e2b40976f24afec5e85a5831c095d742c0",
+    "note": "Click New in the sidebar, then click the chat's input: New keeps no keyboard underline",
+    "cells_sha256": "b7e0bb4fb0bc70b28f4295a39bacf916ef8feea86c8f5d608e27c49f7008cd10"
+  }
+]
