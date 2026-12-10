@@ -90,7 +90,7 @@ pub fn wait(io: std.Io, room: *Room, listener: ?*std.Io.net.Server, paste: Paste
         var fds: [poll.entries.len]std.posix.pollfd = undefined;
         for (polled, fds[0..polled.len]) |entry, *fd| fd.* = .{ .fd = entry.handle, .events = std.posix.POLL.IN, .revents = 0 };
         const ready = try std.posix.poll(fds[0..polled.len], wake_ms);
-        if (poll.read_paste and try readPaste(room, paste, &paste_open, judge)) return .pasted;
+        if (poll.readsPaste() and try readPaste(room, paste, &paste_open, judge)) return .pasted;
         if (ready == 0) continue;
         for (fds[0..polled.len], polled) |fd, entry| {
             if (fd.revents == 0) continue;

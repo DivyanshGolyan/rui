@@ -76,15 +76,11 @@ pub fn loadTrust(ctx: *c.SSL_CTX, trust: Trust) TrustError!void {
         .system => {
             const order = system_trust.order(.{ .ssl_cert_file = opensslTrustVariable(environment.ssl_cert_file), .ssl_cert_dir = opensslTrustVariable(environment.ssl_cert_dir) }, os.hashed_trust_directories);
             for (order.listed()) |source| {
-                const missing = switch (source.probe) {
-                    .load_file => false,
-                    .readable_file => std.c.access(source.path, std.c.R_OK) != 0,
-                    .hashed_directory => !hashedDirectory(source.path),
-                    .directory_list => !allDirectories(source.path),
-                };
-                const loaded = !missing and switch (source.probe) {
-                    .load_file, .readable_file => c.SSL_CTX_load_verify_file(ctx, source.path) == 1,
-                    .hashed_directory, .directory_list => c.SSL_CTX_load_verify_dir(ctx, source.path) == 1,
+                const loaded = switch (source) {
+                    .ssl_cert_file => |path| c.SSL_CTX_load_verify_file(ctx, path) == 1,
+                    .bundle => |path| std.c.access(path, std.c.R_OK) == 0 and c.SSL_CTX_load_verify_file(ctx, path) == 1,
+                    .hashed_directory => |path| hashedDirectory(path) and c.SSL_CTX_load_verify_dir(ctx, path) == 1,
+                    .ssl_cert_dir => |list| allDirectories(list) and c.SSL_CTX_load_verify_dir(ctx, list) == 1,
                 };
                 switch (source.after(loaded)) {
                     .next => {},
@@ -92,7 +88,7 @@ pub fn loadTrust(ctx: *c.SSL_CTX, trust: Trust) TrustError!void {
                     .refused => |failure| return failure,
                 }
             }
-            if (order.exhausted) |failure| return failure;
+            return order.exhausted();
         },
     }
 }

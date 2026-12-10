@@ -17,13 +17,19 @@ pub fn Sources(comptime Listener: type, comptime Handle: type) type {
 
         pub const Entry = struct { handle: Handle, source: Source };
 
+        pub const PasteMode = enum { closed, polled, read_unpolled };
+
         pub const Poll = struct {
             entries: [2 + max_connections]Entry,
             count: usize,
-            read_paste: bool,
+            paste: PasteMode,
 
             pub fn polled(self: *const Poll) []const Entry {
                 return self.entries[0..self.count];
+            }
+
+            pub fn readsPaste(self: *const Poll) bool {
+                return self.paste == .read_unpolled;
             }
         };
 
@@ -33,15 +39,15 @@ pub fn Sources(comptime Listener: type, comptime Handle: type) type {
         };
 
         pub fn plan(listening: ?Listening, paste: Paste, connections: [max_connections]?Handle) Plan {
-            var poll: Poll = .{ .entries = undefined, .count = 0, .read_paste = paste.open and paste.handle == null };
+            const polled_paste: ?Handle = if (paste.open) paste.handle else null;
+            const mode: PasteMode = if (polled_paste != null) .polled else if (paste.open) .read_unpolled else .closed;
+            var poll: Poll = .{ .entries = undefined, .count = 0, .paste = mode };
             if (listening) |open| poll = with(poll, .{ .handle = open.handle, .source = .{ .listener = open.listener } });
-            if (paste.open) if (paste.handle) |handle| {
-                poll = with(poll, .{ .handle = handle, .source = .paste });
-            };
+            if (polled_paste) |handle| poll = with(poll, .{ .handle = handle, .source = .paste });
             for (connections, 0..) |connection, index| if (connection) |handle| {
                 poll = with(poll, .{ .handle = handle, .source = .{ .connection = index } });
             };
-            if (poll.count == 0 and !poll.read_paste) return .no_answer_source;
+            if (poll.count == 0 and mode == .closed) return .no_answer_source;
             return .{ .poll = poll };
         }
 
@@ -100,15 +106,16 @@ test "the wait polls its listener, a paste it can poll and every open connection
         listening: ?TestSources.Listening,
         paste: TestSources.Paste,
         connections: [max_connections]?i32,
-        want: union(enum) { no_answer_source, poll: struct { entries: []const TestSources.Entry, read_paste: bool } },
+        want: union(enum) { no_answer_source, poll: struct { entries: []const TestSources.Entry, paste: TestSources.PasteMode } },
     };
     const rows = [_]Row{
         .{ .listening = null, .paste = .{ .open = false, .handle = null }, .connections = none, .want = .no_answer_source },
-        .{ .listening = null, .paste = .{ .open = true, .handle = null }, .connections = none, .want = .{ .poll = .{ .entries = &.{}, .read_paste = true } } },
+        .{ .listening = null, .paste = .{ .open = true, .handle = null }, .connections = none, .want = .{ .poll = .{ .entries = &.{}, .paste = .read_unpolled } } },
         .{ .listening = null, .paste = .{ .open = false, .handle = 4 }, .connections = none, .want = .no_answer_source },
-        .{ .listening = null, .paste = .{ .open = true, .handle = 4 }, .connections = none, .want = .{ .poll = .{ .entries = &.{.{ .handle = 4, .source = .paste }}, .read_paste = false } } },
-        .{ .listening = .{ .listener = 7, .handle = 3 }, .paste = .{ .open = false, .handle = null }, .connections = none, .want = .{ .poll = .{ .entries = &.{.{ .handle = 3, .source = .{ .listener = 7 } }}, .read_paste = false } } },
-        .{ .listening = null, .paste = .{ .open = false, .handle = null }, .connections = opened(&.{.{ 5, 9 }}), .want = .{ .poll = .{ .entries = &.{.{ .handle = 9, .source = .{ .connection = 5 } }}, .read_paste = false } } },
+        .{ .listening = null, .paste = .{ .open = true, .handle = 4 }, .connections = none, .want = .{ .poll = .{ .entries = &.{.{ .handle = 4, .source = .paste }}, .paste = .polled } } },
+        .{ .listening = .{ .listener = 7, .handle = 3 }, .paste = .{ .open = false, .handle = null }, .connections = none, .want = .{ .poll = .{ .entries = &.{.{ .handle = 3, .source = .{ .listener = 7 } }}, .paste = .closed } } },
+        .{ .listening = .{ .listener = 7, .handle = 3 }, .paste = .{ .open = false, .handle = 4 }, .connections = none, .want = .{ .poll = .{ .entries = &.{.{ .handle = 3, .source = .{ .listener = 7 } }}, .paste = .closed } } },
+        .{ .listening = null, .paste = .{ .open = false, .handle = null }, .connections = opened(&.{.{ 5, 9 }}), .want = .{ .poll = .{ .entries = &.{.{ .handle = 9, .source = .{ .connection = 5 } }}, .paste = .closed } } },
         .{
             .listening = .{ .listener = 7, .handle = 3 },
             .paste = .{ .open = true, .handle = 4 },
@@ -118,7 +125,7 @@ test "the wait polls its listener, a paste it can poll and every open connection
                 .{ .handle = 4, .source = .paste },
                 .{ .handle = 10, .source = .{ .connection = 0 } },
                 .{ .handle = 17, .source = .{ .connection = 7 } },
-            }, .read_paste = false } },
+            }, .paste = .polled } },
         },
         .{
             .listening = .{ .listener = 7, .handle = 3 },
@@ -134,7 +141,7 @@ test "the wait polls its listener, a paste it can poll and every open connection
                 .{ .handle = 1, .source = .{ .connection = 5 } },
                 .{ .handle = 1, .source = .{ .connection = 6 } },
                 .{ .handle = 1, .source = .{ .connection = 7 } },
-            }, .read_paste = true } },
+            }, .paste = .read_unpolled } },
         },
     };
     for (rows) |row| {
@@ -143,7 +150,8 @@ test "the wait polls its listener, a paste it can poll and every open connection
             .no_answer_source => try std.testing.expectEqual(TestSources.Plan.no_answer_source, got),
             .poll => |want| {
                 try std.testing.expect(got == .poll);
-                try std.testing.expectEqual(want.read_paste, got.poll.read_paste);
+                try std.testing.expectEqual(want.paste, got.poll.paste);
+                try std.testing.expectEqual(want.paste == .read_unpolled, got.poll.readsPaste());
                 try std.testing.expectEqualSlices(TestSources.Entry, want.entries, got.poll.polled());
             },
         }
