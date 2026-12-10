@@ -134,7 +134,7 @@ pub const Action = struct {
 
 pub fn decision(action: Action) Say {
     if (action.preview) return .attention("Action exceeds in-app preview. Approval disabled.");
-    return .attention(if (action.visible) "Action needs a decision; Esc returns to the choice." else "Action needs a decision; Esc returns to it.");
+    return .attention(if (action.visible) "Action needs a decision; esc returns to the choice." else "Action needs a decision; esc returns to it.");
 }
 
 pub const reason_not_ready: Say = .attention("Not ready; nothing denied · " ++ ConsentPolicy.deny_words);
@@ -165,19 +165,19 @@ pub fn busy(facts: Busy) Say {
     };
     if (facts.action) |action| {
         if (!action.reason) return decision(action);
-        return if (facts.letter) .attention("Use ←→ and Enter to choose; a message denies the call.") else reason_not_ready;
+        return if (facts.letter) .attention("Use ←→ and enter to choose; a message denies the call.") else reason_not_ready;
     }
-    if (facts.held) |held| if (held.kind == .decision) return .attention("Decision pending. Keep editing; Ctrl-R retries that decision.");
-    return .attention("Input still pending. Keep editing; Ctrl-R retries the original.");
+    if (facts.held) |held| if (held.kind == .decision) return .attention("Decision pending. Keep editing; ctrl+r retries that decision.");
+    return .attention("Input still pending. Keep editing; ctrl+r retries the original.");
 }
 
 pub const Close = union(enum) { leave, stay: []const u8 };
 
 pub fn close(held: ?submission.State, published: bool, draft_empty: bool) Close {
     if (held) |state| switch (state) {
-        .not_started => return .{ .stay = "Esc returns to the overview once Ctrl-R retries the original." },
+        .not_started => return .{ .stay = "Esc returns to the overview once ctrl+r retries the original." },
         .submitting => return .{ .stay = "Esc returns to the overview once the original is confirmed." },
-        .unconfirmed => if (!published) return .{ .stay = "Esc returns to the overview once Ctrl-R retries the original." },
+        .unconfirmed => if (!published) return .{ .stay = "Esc returns to the overview once ctrl+r retries the original." },
         .rejected => {},
     };
     return if (draft_empty) .leave else .{ .stay = "Esc returns to the overview once the draft is empty." };
@@ -255,10 +255,10 @@ test "Enter in the draft says the most pressing reason it sent nothing" {
         .{ .{ .refusal = .rejected, .held = rejected, .action = reason, .letter = false }, "Original rejected. Keep editing; /discard releases it." },
         .{ .{ .refusal = .preparing, .held = pending, .action = reason, .letter = false }, "Action needs a decision." },
         .{ .{ .refusal = null, .held = pending, .action = reason, .letter = false }, reason_not_ready.words },
-        .{ .{ .refusal = null, .held = null, .action = reason, .letter = true }, "Use ←→ and Enter to choose; a message denies the call." },
-        .{ .{ .refusal = null, .held = null, .action = .{ .preview = false, .visible = false, .reason = false }, .letter = true }, "Action needs a decision; Esc returns to it." },
-        .{ .{ .refusal = null, .held = pending, .action = null, .letter = true }, "Decision pending. Keep editing; Ctrl-R retries that decision." },
-        .{ .{ .refusal = .submitting, .held = .{ .kind = .message, .state = .unconfirmed }, .action = null, .letter = false }, "Input still pending. Keep editing; Ctrl-R retries the original." },
+        .{ .{ .refusal = null, .held = null, .action = reason, .letter = true }, "Use ←→ and enter to choose; a message denies the call." },
+        .{ .{ .refusal = null, .held = null, .action = .{ .preview = false, .visible = false, .reason = false }, .letter = true }, "Action needs a decision; esc returns to it." },
+        .{ .{ .refusal = null, .held = pending, .action = null, .letter = true }, "Decision pending. Keep editing; ctrl+r retries that decision." },
+        .{ .{ .refusal = .submitting, .held = .{ .kind = .message, .state = .unconfirmed }, .action = null, .letter = false }, "Input still pending. Keep editing; ctrl+r retries the original." },
     };
     for (cases) |case| try expectAttention(case[1], busy(case[0]));
     try std.testing.expect(reason_not_ready.tone == .attention);
@@ -294,8 +294,8 @@ test "every way Enter is refused names its own reason, whatever original or Acti
             try expectAttention(words, busy(.{ .refusal = send.refusal(), .held = held, .action = action, .letter = letter }));
         };
         if (send.refusal() == .submitting) {
-            try expectAttention("Input still pending. Keep editing; Ctrl-R retries the original.", busy(.{ .refusal = .submitting, .held = null, .action = null, .letter = false }));
-            try expectAttention("Decision pending. Keep editing; Ctrl-R retries that decision.", busy(.{ .refusal = .submitting, .held = helds[2], .action = null, .letter = false }));
+            try expectAttention("Input still pending. Keep editing; ctrl+r retries the original.", busy(.{ .refusal = .submitting, .held = null, .action = null, .letter = false }));
+            try expectAttention("Decision pending. Keep editing; ctrl+r retries that decision.", busy(.{ .refusal = .submitting, .held = helds[2], .action = null, .letter = false }));
         }
         if (bits == std.math.maxInt(u8)) break;
     }
@@ -306,7 +306,7 @@ test "a waiting Action that is a preview says it is decided in the shell, whethe
     for ([_]bool{ false, true }) |visible| {
         try expectAttention("Action exceeds in-app preview. Approval disabled.", decision(.{ .preview = true, .visible = visible, .reason = false }));
     }
-    try expectAttention("Action needs a decision; Esc returns to the choice.", decision(.{ .preview = false, .visible = true, .reason = false }));
+    try expectAttention("Action needs a decision; esc returns to the choice.", decision(.{ .preview = false, .visible = true, .reason = false }));
 }
 
 test "Esc leaves the settled view with an empty draft unless the held original is not yet saved" {
@@ -314,9 +314,9 @@ test "Esc leaves the settled view with an empty draft unless the held original i
         try std.testing.expectEqual(Close.leave, close(held, true, true));
         try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", close(held, true, false).stay);
     }
-    try std.testing.expectEqualStrings("Esc returns to the overview once Ctrl-R retries the original.", close(.unconfirmed, false, true).stay);
+    try std.testing.expectEqualStrings("Esc returns to the overview once ctrl+r retries the original.", close(.unconfirmed, false, true).stay);
     for ([_]bool{ false, true }) |empty| {
-        try std.testing.expectEqualStrings("Esc returns to the overview once Ctrl-R retries the original.", close(.not_started, false, empty).stay);
+        try std.testing.expectEqualStrings("Esc returns to the overview once ctrl+r retries the original.", close(.not_started, false, empty).stay);
         try std.testing.expectEqualStrings("Esc returns to the overview once the original is confirmed.", close(.submitting, false, empty).stay);
     }
 }

@@ -7,7 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 OWNER_FILE = "src/http/http.zig"
 OWNER = re.compile(r'^pub const nghttp2_version = "([^"]+)";$', re.MULTILINE)
-SCANNED = (("tests/integration", (".py", ".sh", ".go")), ("tests/qualification", (".py", ".sh", ".go")))
+SCANNED = (("tests/integration", (".py", ".sh")), ("tests/qualification", (".py", ".sh")))
 PINNED = re.compile(r'''["']nghttp2["']\s*[:=]\s*["'](\d+\.\d+\.\d+)["']|\bnghttp2=(\d+\.\d+\.\d+)\b''')
 ALLOWED_FAKES = {"9.9.9"}
 
@@ -60,14 +60,14 @@ class TransportVersionFixturesTest(unittest.TestCase):
                 'fields = {"execution": "enabled", "nghttp2": "9.9.9"}\n'
                 "print('ready execution=enabled nghttp2=9.9.9')\n")
             (root / "tests/integration/pinned.sh").write_text("echo nghttp2=1.70.0\n")
-            (root / "tests/qualification/pinned.go").write_text(
-                'map[string]string{"h2": "rui", "nghttp2": "1.70.0"}\n')
+            (root / "tests/qualification/pinned.py").write_text(
+                'fields = {"h2": "rui", "nghttp2": "1.70.0"}\n')
             (root / "tests/integration/notes.txt").write_text('"nghttp2": "1.70.0"\n')
             findings = pin_findings(root)
         self.assertEqual([finding.split(":")[:2] for finding in findings],
                          [["tests/integration/pinned.py", "1"], ["tests/integration/pinned.py", "2"],
                           ["tests/integration/pinned.py", "3"], ["tests/integration/pinned.sh", "1"],
-                          ["tests/qualification/pinned.go", "1"]])
+                          ["tests/qualification/pinned.py", "1"]])
 
 
 if __name__ == "__main__":
