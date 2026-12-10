@@ -2532,7 +2532,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2555,7 +2555,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2589,6 +2589,29 @@ test "the import-ordinal step adds one nullable column and leaves every saved mo
     try std.testing.expectEqual(saved, try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal IS NULL"));
     try sqlite.exec(database, "UPDATE model_call SET import_ordinal=0 WHERE operation_id=(SELECT min(operation_id) FROM model_call)");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal=0"));
+}
+
+test "the session_state step gives every saved Session one row with its position, open Turn and open Actions" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    const step = migrations[migrations.len - 1];
+    for (migrations[0 .. migrations.len - 1]) |earlier| try applySqliteStep(database, earlier);
+    const sessions = try sqlite.pragmaInt(database, "SELECT count(*) FROM session");
+    try std.testing.expect(sessions > 0);
+    try sqlite.exec(database, "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,resolved_at=NULL " ++
+        "WHERE operation_id=(SELECT t.operation_id FROM turn t WHERE t.outcome_code IS NULL ORDER BY t.turn_id LIMIT 1)");
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT changes()"));
+    try applySqliteStep(database, step);
+    try std.testing.expectEqual(sessions, try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state x JOIN session s ON s.session_ref=x.session_ref " ++
+        "WHERE x.state_version=1 AND x.next_position=s.next_position AND x.open_turn_id=COALESCE((SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL),0) " ++
+        "AND x.open_call_id=COALESCE((SELECT m.operation_id FROM turn t JOIN model_call m ON m.operation_id=t.operation_id WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL AND m.resolution_code IS NULL),0) " ++
+        "AND x.open_action_count=(SELECT count(*) FROM action_operation a WHERE a.session_ref=s.session_ref AND a.resolution_code IS NULL)"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE open_call_id>0"));
 }
 
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {

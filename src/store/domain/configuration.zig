@@ -660,7 +660,14 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .app_tool_set_id = next.app_tool_set_id,
         .head = .{ .bytes = &session_head.encoding.idle_bytes },
     });
+    a.write(insert_state, .{ .session = head });
 }
+
+const insert_state = rsql.Write(.{
+    .sql = "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) VALUES(@session(?1),1,1,0,0,0)",
+    .Args = struct { session: rsql.SessionHead },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
 
 const compaction_choice = rsql.Read(.{
     .sql = "SELECT compaction_default_derived AS default_derived FROM session WHERE session_ref=?1",
