@@ -66,6 +66,7 @@
     "transport-h2-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "ts-client": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "typecheck-macos": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
+    "unit-binaries": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "unit-roots": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "upgrade-fixture": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "upgrade-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
