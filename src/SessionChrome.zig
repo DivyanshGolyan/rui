@@ -720,6 +720,7 @@ test "SUI-248 SessionChrome footer right side shows the background count, then s
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
         const shown = text.written();
         const stop_word = if (unicode) "▪ stop" else "# stop";
+        const dot = if (unicode) "·" else "-";
         const stop_shown = stoppable;
         const needed = @as(usize, if (list_visible) 2 else 4) + session_line.cells("model · high", .unicode) + 1 + @as(usize, if (background != 0) session_line.cells("& 3 · ", .unicode) else 0) + " 46% context left ".len;
         const context_shown = !stop_shown and with_context and width >= needed;
@@ -730,13 +731,13 @@ test "SUI-248 SessionChrome footer right side shows the background count, then s
         try std.testing.expect(session_line.cells(shown, .unicode) <= width);
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+x") == null);
         try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, "& 3") != null);
-        if (background != 0 and stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena.allocator(), "& 3 · {s}", .{stop_word})) != null);
-        if (background != 0 and context_shown) try std.testing.expect(std.mem.indexOf(u8, shown, "& 3 · 46% context left") != null);
+        if (background != 0 and stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena.allocator(), "& 3 {s} {s}", .{ dot, stop_word })) != null);
+        if (background != 0 and context_shown) try std.testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena.allocator(), "& 3 {s} 46% context left", .{dot})) != null);
         if (background != 0 and !stop_shown and !context_shown) try std.testing.expect(std.mem.endsWith(u8, shown, "& 3 "));
         if (width >= 40) {
             const rule = self.facts.fill.char.grapheme;
             const prefix = try std.fmt.allocPrint(arena.allocator(), "{s} {s}", .{ rule, if (list_visible) "" else "‹ " });
-            try std.testing.expect(std.mem.startsWith(u8, shown, try std.fmt.allocPrint(arena.allocator(), "{s}model · high", .{prefix})));
+            try std.testing.expect(std.mem.startsWith(u8, shown, try std.fmt.allocPrint(arena.allocator(), "{s}model {s} high", .{ prefix, dot })));
             const edge = widget_style.frame(caps, .horizontal, false);
             const gap = footer.readCell(@as(u16, if (list_visible) 2 else 4) + 13, 0);
             try std.testing.expectEqualStrings(edge.char.grapheme, gap.char.grapheme);
@@ -773,7 +774,7 @@ test "SUI-248 SessionChrome recovery footer drops whole controls to fit beside t
         try std.testing.expect(std.mem.indexOf(u8, shown, "details") != null);
         try std.testing.expectEqual(stop_shown, std.mem.indexOf(u8, shown, stop_word) != null);
         if (!stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, "stop") == null);
-        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, "& 3 · details") != null);
+        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, if (unicode) "& 3 · details" else "& 3 - details") != null);
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+r retries") == null);
         try std.testing.expect(std.mem.startsWith(u8, shown, if (list_visible) "─ " else "─ ‹ ") or !unicode);
         try std.testing.expect(session_line.cells(shown, .unicode) <= width);

@@ -1285,7 +1285,7 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
             if (state == 2) try std.testing.expect(std.mem.indexOf(u8, text, "+ bash") != null);
             if (state >= 3) {
                 try std.testing.expect(std.mem.indexOf(u8, text, "Filter:") == null);
-                if (state == 4) try std.testing.expect(std.mem.indexOf(u8, text, ". no matches") != null);
+                if (state == 4) try std.testing.expect(std.mem.indexOf(u8, text, "- no matches") != null);
             }
         }
     }
