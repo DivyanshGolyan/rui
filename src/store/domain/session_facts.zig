@@ -10,7 +10,6 @@ const readiness_rule = @import("../../readiness_rule.zig");
 const admission_rule = @import("../../admission_rule.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
-const session_head = @import("../../session_head.zig");
 const session_state = @import("../../session_state.zig");
 
 pub const batch = 8;
@@ -118,8 +117,8 @@ test "only writes to what a Session's readiness reads move it" {
 
 pub const session_heads = rsql.Read(.{
     .sql = "WITH owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref) " ++
-        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,s.head " ++
-        "FROM session s LEFT JOIN owed ON owed.child_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
+        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,state.detail " ++
+        "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref LEFT JOIN owed ON owed.child_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
     .Args = Named,
     .Row = HeadRow,
     .cardinality = .each,
@@ -130,11 +129,11 @@ pub const HeadRow = struct {
     provider: connection.Name,
     importing: bool,
     owed: bool,
-    head: ?rsql.Blob(session_head.encoding.max_bytes),
+    detail: ?Bounded(session_state.detail.max_bytes),
 
     pub fn stored(row: *const HeadRow) ?session_state.State {
-        const bytes = if (row.head) |*bytes| bytes else return null;
-        return session_head.encoding.decode(bytes.slice());
+        const text = if (row.detail) |*text| text else return null;
+        return session_state.detail.decode(text.slice());
     }
 
     pub fn session(row: *const HeadRow, head: session_state.State) readiness_rule.Session {
@@ -240,9 +239,9 @@ const oracle_facts = rsql.Read(.{
 });
 
 const stored_heads = rsql.Read(.{
-    .sql = "SELECT touched_oracle.session_ref,touched_oracle.head FROM session touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.detail FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
     .Args = Named,
-    .Row = struct { session_ref: Ref, head: ?rsql.Blob(session_head.encoding.max_bytes) },
+    .Row = struct { session_ref: Ref, detail: ?Bounded(session_state.detail.max_bytes) },
     .cardinality = .each,
 });
 
@@ -301,9 +300,9 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         switch (@TypeOf(row.*)) {
             SessionRow => oracle.derived[at] = headOf(row),
             stored_heads.Row => {
-                if (row.head) |*bytes| {
+                if (row.detail) |*text| {
                     oracle.encoded[at] = true;
-                    oracle.stored[at] = session_head.encoding.decode(bytes.slice());
+                    oracle.stored[at] = session_state.detail.decode(text.slice());
                 }
             },
             state_invariants.Row => oracle.broken = row.*,

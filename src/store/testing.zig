@@ -9,7 +9,6 @@ const Bounded = @import("../bounded.zig").Bounded;
 const session_id = @import("../session_id.zig");
 const action_domain = @import("domain/action.zig");
 const change_ring = @import("../change_ring.zig");
-const session_head = @import("../session_head.zig");
 const session_state = @import("../session_state.zig");
 const wire_request = @import("../wire_request.zig");
 const output_format = @import("../output_format.zig");
@@ -584,17 +583,17 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
 }
 
-pub fn writeHeadForTesting(storage: *Store, session: []const u8, bytes: []const u8) !void {
-    const sql = "UPDATE session SET head=?1 WHERE session_ref=?2";
-    const args = .{ Blob{ .bytes = bytes }, session };
+pub fn writeHeadForTesting(storage: *Store, session: []const u8, text: []const u8) !void {
+    const sql = "UPDATE session_state SET detail=?1 WHERE session_ref=?2";
+    const args = .{ text, session };
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
 }
 
 pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []const u8) !?[]const u8 {
-    const table = try tableRows(storage, arena, "session");
+    const table = try tableRows(storage, arena, "session_state");
     const ref_at = columnIndex(table.names, "session_ref");
-    const head_at = columnIndex(table.names, "head");
-    for (table.rows) |row| if (std.mem.eql(u8, row[ref_at].?, session)) return row[head_at];
+    const detail_at = columnIndex(table.names, "detail");
+    for (table.rows) |row| if (std.mem.eql(u8, row[ref_at].?, session)) return row[detail_at];
     return error.TestUnexpectedResult;
 }
 
@@ -612,29 +611,31 @@ fn rederiveHeads(storage: *Store) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const sessions = try tableRows(storage, arena, "session");
+    try rawExec(storage, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) " ++
+        "SELECT s.session_ref,1,s.next_position,0,0,0,?1 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)", .{session_state.detail.idle_text});
+    const states = try tableRows(storage, arena, "session_state");
     const turns = try tableRows(storage, arena, "turn");
     const admissions = try tableRows(storage, arena, "admission");
     const input_ref_at = columnIndex(admissions.names, "session_ref");
     const bound_at = columnIndex(admissions.names, "turn_id");
-    const ref_at = columnIndex(sessions.names, "session_ref");
-    const head_at = columnIndex(sessions.names, "head");
+    const ref_at = columnIndex(states.names, "session_ref");
+    const detail_at = columnIndex(states.names, "detail");
     const turn_ref_at = columnIndex(turns.names, "session_ref");
     const outcome_at = columnIndex(turns.names, "outcome_code");
     var ids: std.ArrayList(change_ring.Id) = .empty;
     var stored: std.ArrayList(?[]const u8) = .empty;
-    for (sessions.rows) |row| {
+    for (states.rows) |row| {
         const ref = row[ref_at].?;
-        const open_head = if (row[head_at]) |head| !std.mem.eql(u8, head, &session_head.encoding.idle_bytes) else true;
+        const open_state = if (row[detail_at]) |text| !std.mem.eql(u8, text, session_state.detail.idle_text) else true;
         const open_turn = for (turns.rows) |turn| {
             if (turn[outcome_at] == null and std.mem.eql(u8, turn[turn_ref_at].?, ref)) break true;
         } else false;
         const waiting = for (admissions.rows) |input| {
             if (input[bound_at] == null and std.mem.eql(u8, input[input_ref_at].?, ref)) break true;
         } else false;
-        if (!open_head and !open_turn and !waiting) continue;
+        if (!open_state and !open_turn and !waiting) continue;
         try ids.append(arena, ref[0..change_ring.id_bytes].*);
-        try stored.append(arena, row[head_at]);
+        try stored.append(arena, row[detail_at]);
     }
     var start: usize = 0;
     while (start < ids.items.len) : (start += 8) {
@@ -642,9 +643,9 @@ fn rederiveHeads(storage: *Store) !void {
         var heads: [8]?session_state.State = undefined;
         try store_core.deriveHeadsForTesting(storage, ids.items[start..stop], heads[0 .. stop - start]);
         for (ids.items[start..stop], heads[0 .. stop - start], stored.items[start..stop]) |*id, head, was| {
-            const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
-            if (was) |old| if (std.mem.eql(u8, old, bytes.slice())) continue;
-            try writeHeadForTesting(storage, id, bytes.slice());
+            const text = session_state.detail.encode(head orelse return error.CorruptStore);
+            if (was) |old| if (std.mem.eql(u8, old, text.slice())) continue;
+            try writeHeadForTesting(storage, id, text.slice());
         }
     }
     try syncStates(storage, arena);
@@ -654,30 +655,26 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
     const sessions = try tableRows(storage, arena, "session");
     const states = try tableRows(storage, arena, "session_state");
     const ref_at = columnIndex(sessions.names, "session_ref");
-    const head_at = columnIndex(sessions.names, "head");
     const next_at = columnIndex(sessions.names, "next_position");
     const state_ref_at = columnIndex(states.names, "session_ref");
+    const detail_at = columnIndex(states.names, "detail");
     const kept_names = [_][]const u8{ "next_position", "open_turn_id", "open_call_id", "open_action_count" };
     var kept_at: [kept_names.len]usize = undefined;
     for (kept_names, &kept_at) |name, *at| at.* = columnIndex(states.names, name);
-    for (sessions.rows) |row| {
-        const ref = row[ref_at].?;
-        const head = session_head.encoding.decode(row[head_at] orelse continue) orelse continue;
+    for (states.rows) |state| {
+        const ref = state[state_ref_at].?;
+        const head = session_state.detail.decode(state[detail_at] orelse continue) orelse continue;
         const open = session_state.openOf(head);
-        const next = try std.fmt.parseInt(u64, row[next_at].?, 10);
+        const session = for (sessions.rows) |row| {
+            if (std.mem.eql(u8, row[ref_at].?, ref)) break row;
+        } else continue;
+        const next = try std.fmt.parseInt(u64, session[next_at].?, 10);
         const want = [kept_names.len]u64{ next, open.turn_id, open.call_id, open.action_count };
-        const found = for (states.rows) |state| {
-            if (std.mem.eql(u8, state[state_ref_at].?, ref)) break state;
-        } else null;
-        if (found) |state| {
-            const same = for (kept_at, want) |at, value| {
-                if (try std.fmt.parseInt(u64, state[at].?, 10) != value) break false;
-            } else true;
-            if (same) continue;
-            try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,next_position=?1,open_turn_id=?2,open_call_id=?3,open_action_count=?4 WHERE session_ref=?5", .{ want[0], want[1], want[2], want[3], ref });
-        } else {
-            try rawExec(storage, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) VALUES(?5,1,?1,?2,?3,?4)", .{ want[0], want[1], want[2], want[3], ref });
-        }
+        const same = for (kept_at, want) |at, value| {
+            if (try std.fmt.parseInt(u64, state[at].?, 10) != value) break false;
+        } else true;
+        if (same) continue;
+        try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,next_position=?1,open_turn_id=?2,open_call_id=?3,open_action_count=?4 WHERE session_ref=?5", .{ want[0], want[1], want[2], want[3], ref });
     }
 }
 
@@ -715,8 +712,8 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
         "instructions_updated,tool_set_id,permission_mode,effort_source_revision) " ++
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1',s.model,s.instructions_content_id," ++
         "0,s.tool_set_id,s.permission_mode,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
-    try sqlite.exec(database, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) " ++
-        "SELECT s.session_ref,1,s.next_position,0,0,0 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
+    try sqlite.exec(database, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) " ++
+        "SELECT s.session_ref,1,s.next_position,0,0,0,'{\"v\":1}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
 }
 
 pub fn sqliteExec(database: *sqlite.c.sqlite3, sql: [:0]const u8, args: anytype) !void {

@@ -10,7 +10,7 @@ const prefix_seal = @import("../prefix_seal.zig");
 const retry_policy = @import("../retry_policy.zig");
 const turn_policy = @import("../turn_policy.zig");
 const history_import = @import("../history_import_limits.zig");
-const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const r = @import("rules/rule.zig");
 
 pub const Dialect = enum { sqlite, mysql };
@@ -382,7 +382,6 @@ const written_tables = blk: {
                 .{ .name = "import_dropped_reasoning", .type = .int, .nullable = true, .range = .{ .min = 0 } },
                 .{ .name = "import_begun_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "import_sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-                .{ .name = "head", .type = .{ .bytes = .{ .min = 2, .max = session_head.encoding.room } }, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
             .uniques = &.{ &.{"created_seq"}, &.{"import_id"}, &.{ "import_source_system", "import_source_id" } },
@@ -414,6 +413,7 @@ const written_tables = blk: {
                 .{ .name = "open_turn_id", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "open_call_id", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "open_action_count", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "detail", .type = .{ .text = .{ .min = 7, .max = session_state.detail.max_bytes } }, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
         },

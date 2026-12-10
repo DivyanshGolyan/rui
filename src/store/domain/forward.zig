@@ -29,7 +29,7 @@ pub const next = rsql.Read(.{
 });
 
 const pending = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,f.child_ref,f.kind,f.source_id " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",f.child_ref,f.kind,f.source_id " ++
         "FROM session_link f JOIN session s ON s.session_ref=f.target_ref WHERE f.link_id=?1 AND f.position IS NULL AND " ++ session_link.forwardPresent("f"),
     .Args = struct { link_id: u64 },
     .Row = struct { session: rsql.SessionHead, child_ref: Bounded(session_id.bytes), kind: u8, source_id: rsql.Positive },
