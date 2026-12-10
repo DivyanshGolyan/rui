@@ -4,27 +4,25 @@ const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
 const provider = @import("provider.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const Reserved = @import("os").reserved.Reserved;
 
 pub const PerConnection = struct {
     tables: connection_names.NameArray(TurnStates) = .{},
     usage: ?*ConnectionUsage = null,
 
-    pub fn init(self: *PerConnection, names: []const connection.Name, usage: ?*ConnectionUsage) void {
+    pub fn init(self: *PerConnection, names: []const connection.Name, usage: ?*ConnectionUsage, calls: usize) !void {
         std.debug.assert(names.len <= connection.max_served);
         self.tables = .{};
         self.usage = usage;
-        for (names) |name| self.tables.set(name, .{}) catch unreachable;
+        errdefer self.deinit();
+        for (names) |name| {
+            const table = try TurnStates.reserve(calls);
+            self.tables.set(name, table) catch unreachable;
+        }
     }
 
-    pub fn extend(self: *PerConnection, index: usize, entries: []TurnStates.Entry) void {
-        std.debug.assert(index < self.tables.len);
-        self.tables.values[index].extend(entries);
-    }
-
-    pub fn capacity(self: *const PerConnection) usize {
-        var smallest: usize = std.math.maxInt(usize);
-        for (self.tables.values[0..self.tables.len]) |table| smallest = @min(smallest, table.entries().len);
-        return smallest;
+    pub fn grow(self: *PerConnection, count: usize) !void {
+        for (self.tables.values[0..self.tables.len]) |*table| try table.grow(count);
     }
 
     pub fn get(self: *PerConnection, name: connection.Name) *TurnStates {
@@ -61,9 +59,7 @@ pub const PerConnection = struct {
 };
 
 pub const TurnStates = struct {
-    storage: [*]Entry = undefined,
-    length: std.atomic.Value(usize) = .init(0),
-    based: bool = false,
+    region: Reserved(Entry) = .empty,
     index: std.AutoHashMapUnmanaged(u64, u32) = .{},
     held: usize = 0,
     oldest: ?u32 = null,
@@ -87,23 +83,20 @@ pub const TurnStates = struct {
         value: []const u8,
     };
 
-    pub fn extend(self: *TurnStates, grown: []Entry) void {
-        if (self.based) {
-            std.debug.assert(grown.ptr == self.storage);
-        } else {
-            self.storage = grown.ptr;
-            self.based = true;
-        }
-        std.debug.assert(grown.len >= self.length.load(.monotonic));
-        self.length.store(grown.len, .release);
+    pub fn reserve(calls: usize) !TurnStates {
+        return .{ .region = try .reserve(calls) };
     }
 
     pub fn of(given: []Entry) TurnStates {
-        return .{ .storage = given.ptr, .length = .init(given.len), .based = true };
+        return .{ .region = .fixed(given) };
+    }
+
+    pub fn grow(self: *TurnStates, count: usize) !void {
+        try self.region.grow(count);
     }
 
     pub fn entries(self: *const TurnStates) []Entry {
-        return self.storage[0..self.length.load(.acquire)];
+        return self.region.usable();
     }
 
     pub fn replay(self: *TurnStates, turn_id: u64, owner: Owner) Replay {
@@ -141,6 +134,7 @@ pub const TurnStates = struct {
     pub fn deinit(self: *TurnStates) void {
         self.dropAll();
         self.index.deinit(std.heap.c_allocator);
+        self.region.release();
         self.* = undefined;
     }
 
@@ -303,11 +297,10 @@ test "CM-73 owner changes invalidate paused Turns and stale completions" {
 
 test "EXR-103 two connections' Turns keep their values while their different owners launch in turn" {
     const names = [_]connection.Name{ connection.Name.parse("codex").?, connection.Name.parse("openai").?, connection.Name.parse("alpha").? };
-    var storage: [2 * names.len]TurnStates.Entry = @splat(.{});
     var states: PerConnection = undefined;
-    states.init(&names, null);
+    try states.init(&names, null, 2);
     defer states.deinit();
-    for (0..names.len) |index| states.extend(index, storage[2 * index ..][0..2]);
+    try states.grow(2);
     const chatgpt: TurnStates.Owner = @splat(1);
     const key: TurnStates.Owner = @splat(0);
     const sink = states.sink();
@@ -326,12 +319,11 @@ test "EXR-103 two connections' Turns keep their values while their different own
 
 test "CM-74 the routing table's owner epochs drop and refuse a connection's usage reading through the sink, leaving another connection's alone" {
     const names = [_]connection.Name{ connection.Name.parse("work").?, connection.Name.parse("home").? };
-    var storage: [2 * names.len]TurnStates.Entry = @splat(.{});
     var usage: ConnectionUsage = .init(std.testing.io);
     var states: PerConnection = undefined;
-    states.init(&names, &usage);
+    try states.init(&names, &usage, 2);
     defer states.deinit();
-    for (0..names.len) |index| states.extend(index, storage[2 * index ..][0..2]);
+    try states.grow(2);
     const sink = states.sink();
     const week: provider.AllowanceWindow = .{ .used = .{ .value = 40 }, .minutes = .{ .value = 10080 }, .reset_at = .{ .value = 1700000000 } };
     const a: TurnStates.Owner = @splat(1);
@@ -365,12 +357,11 @@ test "CM-74 the routing table's owner epochs drop and refuse a connection's usag
 
 test "USG-5 a usage read binds the owner the way a Turn does: the same owner keeps the epoch and its Turn values, a new owner starts the next epoch and drops the old reading" {
     const names = [_]connection.Name{connection.Name.parse("work").?};
-    var storage: [2]TurnStates.Entry = @splat(.{});
     var usage: ConnectionUsage = .init(std.testing.io);
     var states: PerConnection = undefined;
-    states.init(&names, &usage);
+    try states.init(&names, &usage, 2);
     defer states.deinit();
-    states.extend(0, &storage);
+    try states.grow(2);
     const work = names[0];
     const a: TurnStates.Owner = @splat(1);
     const b: TurnStates.Owner = @splat(2);
@@ -410,15 +401,14 @@ test "turn state LRU domain: capture, replay, bind and eviction hold for every c
     const account: TurnStates.Owner = @splat(1);
     const other: TurnStates.Owner = @splat(2);
     for (capacities) |capacity| {
-        var storage: [130]TurnStates.Entry = @splat(.{});
-        var states: TurnStates = .{};
+        var states: TurnStates = try .reserve(capacity);
         defer states.deinit();
         var buf: [16]u8 = undefined;
 
-        states.extend(storage[0..1]);
+        try states.grow(1);
         const first = states.replay(0, account).epoch;
         states.capture(0, first, "t0");
-        states.extend(storage[0..capacity]);
+        try states.grow(capacity);
 
         for (1..capacity + 3) |n| states.capture(@intCast(n), first, valueOf(&buf, n));
         try expectHeldRange(&states, account, 3, capacity + 2, null, &buf);
