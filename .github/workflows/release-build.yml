@@ -1,5 +1,4 @@
 name: Release packages
-# Pack npm tarballs and record the digests of the already-built release archives.
 on:
   workflow_call:
     inputs:
@@ -20,7 +19,6 @@ cache-mode: read
 
 jobs:
   npm:
-    # The npm tarballs: the compiled client (npm name ruicode) and one package per platform. Release's npm_publish publishes them.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

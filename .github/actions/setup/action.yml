@@ -8,8 +8,6 @@ inputs:
     description: Full-check partition, keeping concurrent cache writers separate
     default: all
   cache-part:
-    # A job that both compiles and executes (check.yml's single PR job) needs
-    # check-part's executor setup (tmux and the rest) but a producer's snapshot.
     description: Build-cache snapshot to restore when it differs from check-part; empty restores check-part's own
     default: ''
   cold:
@@ -34,9 +32,6 @@ inputs:
     description: Materialize screen packages for a filesystem cache profile
     default: 'false'
   publish-caches:
-    # Only main publishes. PR jobs compile about as fast from main's snapshots
-    # as from their own, whose 0.1-0.7 GB saves per job overflowed the shared
-    # quota and evicted main's.
     description: Allow explicit failure-safe cache saves; read-only cache workflows pass 'false' to restore only
     default: ${{ github.ref == 'refs/heads/main' }}
 outputs:
@@ -55,8 +50,6 @@ outputs:
 runs:
   using: composite
   steps:
-    # Each part selects its own checks (select_tests.BUILD_MODULES): an edit
-    # to this file selects the full build gate, an edit to a part only what it can break.
     - uses: ./.github/actions/setup/fixtures
       id: fixtures
       with:
@@ -128,9 +121,6 @@ runs:
         cc -O2 -Wall -Wextra -Werror tests/ci/zig_cache_restat.c -o "$RUNNER_TEMP/zig-cache-restat"
         "$RUNNER_TEMP/zig-cache-restat" .zig-cache/h "$HOME/.cache/zig/h" -- \
           "$PWD" "$RUNNER_TEMP/rui-zig/lib" "$PWD/.zig-cache" "$HOME/.cache/zig"
-    # Main's Linux publisher then saves only the linked outputs its own build
-    # read (tests/ci/cache_snapshot.py), so PRs restore one generation, not all.
-    # Restat reads every manifest, so the mark must follow it.
     - name: Mark restored manifests unread for publication
       if: ${{ inputs.cold != 'true' && inputs.compiled != 'true' && inputs.publish-caches == 'true' && (inputs.check-part == 'compiled' || inputs.check-part == 'compiled-unit') && runner.os == 'Linux' && runner.arch == 'X64' }}
       shell: bash
@@ -168,15 +158,9 @@ runs:
         set -euo pipefail
         mkdir -p "$ZIG_GLOBAL_CACHE_DIR/tmp"
         bash src/fetch_dependencies.sh
-    # Only steps that run the PTY screen observer build its libghostty-vt,
-    # from the test-only package in screen-emulator.
-    # It keeps its own zig-pkg: Zig refuses ghostty's path dependencies from
-    # a package directory outside it.
     - name: Fetch the screen observer's pinned package graph
       if: ${{ inputs.compiled != 'true' }}
       shell: bash
-      # A general build cache saved with a prebuilt observer can contain old
-      # package pins. The fetch owner downloads only the missing packages.
       env:
         PROFILE_SOURCES: ${{ inputs.screen-sources }}
         SCREEN_NEEDED: ${{ steps.fixtures.outputs.screen }}

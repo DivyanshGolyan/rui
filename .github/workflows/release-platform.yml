@@ -48,7 +48,6 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           publish-caches: 'false'
-          # Compile every Rui object from this checkout in empty build caches.
           cold: 'true'
           reuse-release-maker: 'true'
       - uses: ./.github/actions/setup/transport-cache

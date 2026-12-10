@@ -1,13 +1,8 @@
 name: Fixture reach
-# Records which functions each Linux fixture runs (tests/ci/fixture_reach.py) and publishes the map as the
-# fixture-reach artifact, so PR selection can pick a fixture from what the fixture ran instead of a file
-# list kept by hand. A map a day old only misses functions added since; no release waits on it. Promote's
-# daily run starts this as its own run; also runnable by hand.
 on:
   workflow_dispatch:
 permissions:
   contents: read
-# The recording reads main's caches and never publishes them.
 cache-mode: read
 concurrency:
   group: fixture-reach

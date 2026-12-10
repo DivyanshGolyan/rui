@@ -1,23 +1,4 @@
 name: Promote
-# Runs every three hours at :45 UTC (15 past the hour IST) and by hand. GitHub's
-# scheduler drops most slots, so a watcher dispatches `slot: true` for a missed one,
-# which acts exactly as the schedule (docs/verification/release.md). Publish a qualified main commit and
-# advance stable to it. On schedule the commit is main HEAD (inputs are empty,
-# so `inputs.sha` is ''); when stable already holds it, the run does nothing.
-# A HEAD with a red main-qualified record is skipped when scheduled, since the
-# failing run already filed its issues under its own label (main-red or
-# promotion-red); the scheduled run then fails, naming that run, until the red
-# is cleared. By hand, the commit is main HEAD by default;
-# `sha` names an earlier first-parent main commit after stable, or `qualified`
-# the newest one with a green main-qualified record. A commit that a scheduled
-# or earlier promotion qualified green publishes that run's archives at once.
-# Otherwise, only for main HEAD, Promote runs the same qualification tier
-# (qualification-tier.yml) over the batch since stable, the last promoted
-# release, and Release publishes the archives it built and tested. A failing
-# job names its batch's suspects in its log (promotion.py suspects); the run never
-# merges. A manual run with `bisect-step` replays one named step across
-# `bisect-base`..`bisect-head` by binary search and promotes nothing. A red
-# record refuses a manual promotion.
 on:
   workflow_dispatch:
     inputs:
@@ -85,8 +66,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Name whether this run is a scheduled slot
-        # A slot is GitHub's schedule event or a `slot` dispatch, which fills a slot the
-        # scheduler dropped; every scheduled-only rule below reads this one output.
         id: slot
         env:
           EVENT: ${{ github.event_name }}
@@ -145,8 +124,6 @@ jobs:
             exit 1
           fi
       - name: Fail a scheduled run whose main HEAD is red
-        # Last, so the outputs above are set. It is a check failure, not infrastructure
-        # (failure_cause.py), so infra-retry never reruns it.
         if: ${{ steps.batch.outputs.red_run != '' }}
         env:
           RED_RUN: ${{ steps.batch.outputs.red_run }}
@@ -156,12 +133,9 @@ jobs:
           echo "::error title=main HEAD failed qualification::main HEAD $MAIN_SHA failed qualification in run $RUN_URL; to clear it, merge a fix to main, or for a flake or infrastructure red rerun that run's failed jobs with: gh run rerun $RED_RUN --failed"
           exit 1
   qualify:
-    # The shared tier and its verdict (qualification-tier.yml), only when the
-    # chosen commit is main HEAD without a green record to reuse.
     needs: batch
     if: ${{ needs.batch.outputs.size != '0' && needs.batch.outputs.reuse != 'true' }}
     permissions:
-      # Only the release plan's draft lookup holds push access; it never writes.
       contents: write
       actions: read
       pull-requests: read
@@ -172,19 +146,11 @@ jobs:
     with:
       base: ${{ needs.batch.outputs.base }}
       head: ${{ needs.batch.outputs.head }}
-      # Scheduled runs file main-red, which the main-is-red timeline reads; manual promotions file promotion-red.
       red-label: ${{ needs.batch.outputs.scheduled == 'true' && 'main-red' || 'promotion-red' }}
-    # Only the runner-status token, so promotion's Mac routing can see rui-mac.
     secrets:
       MAC_RUNNER_STATUS_TOKEN: ${{ secrets.MAC_RUNNER_STATUS_TOKEN }}
   release:
-    # Publication of the archives the qualifying run built and tested, here or
-    # in the run that qualified the commit, and the stable fast-forward of the
-    # qualified SHA. It rebuilds nothing. The commit is qualified when the
-    # batch reused a green record or this run's tier recorded success.
     needs: [batch, qualify]
-    # The repository variable SCHEDULED_RELEASES=paused holds scheduled publication;
-    # scheduled runs still qualify and record, and a manual promotion publishes.
     if: ${{ !cancelled() && needs.batch.result == 'success' && needs.batch.outputs.size != '0' && (needs.batch.outputs.reuse == 'true' || needs.qualify.result == 'success') && !(needs.batch.outputs.scheduled == 'true' && vars.SCHEDULED_RELEASES == 'paused') }}
     permissions:
       contents: write
@@ -199,8 +165,6 @@ jobs:
     secrets:
       STATEMENT_TABLE_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
   dependency_lag:
-    # Keeps the deps-behind issue current (#1893); a skipped job uses no runner.
-    # Runs when batch chose a weekly check even if batch then failed on a red HEAD.
     needs: batch
     if: ${{ !cancelled() && needs.batch.outputs.weekly == 'true' }}
     permissions:
@@ -208,10 +172,6 @@ jobs:
       issues: write
     uses: ./.github/workflows/dependency-lag.yml
   race_sweep:
-    # Starts the daily race sweep, the statement table regeneration and the fixture reach recording as
-    # their own runs, so their results, issues and duration stay apart from Promote's; a skipped job uses
-    # no runner.
-    # Runs when batch chose a daily sweep even if batch then failed on a red HEAD.
     needs: batch
     if: ${{ !cancelled() && needs.batch.outputs.daily == 'true' }}
     runs-on: ubuntu-24.04
@@ -232,8 +192,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run fixture-reach.yml --repo "$GITHUB_REPOSITORY" --ref main
   bisect:
-    # A manual replay of one failed step across a range of main commits. It qualifies,
-    # records and publishes nothing, and the 90-minute replay cap is promotion.py's.
     if: ${{ inputs.bisect-step != '' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -260,7 +218,6 @@ jobs:
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup
         with:
-          # The step's own targets; the setup action installs what setup_requirements says they need. Restore only.
           targets: ${{ steps.targets.outputs.targets }}
           publish-caches: 'false'
       - name: Bisect the named step across the range
