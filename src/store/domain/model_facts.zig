@@ -77,6 +77,7 @@ const selected = rsql.Read(.{
     .cardinality = .each,
 });
 const selected_model = rsql.Read(.{
+    .loop_debt = true,
     .sql = selectionSql(selection_columns, "?1"),
     .Args = struct { id: []const u8 },
     .Row = SelectionRow,

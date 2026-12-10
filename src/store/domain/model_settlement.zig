@@ -201,6 +201,7 @@ fn attemptStanding(facts: anytype, binding: AttemptBinding) error{ StaleAttemptB
 }
 
 const attempt_facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
@@ -232,6 +233,7 @@ fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) e
 }
 
 const attempt_session = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ standing_columns ++ "," ++ rsql.session_head_columns ++ " " ++
         "FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
@@ -335,6 +337,7 @@ const schedule_retry = model_attempt.Write(.{
 });
 
 const refused_effort_source = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT o.effort_source_revision AS revision FROM model_call o WHERE o.operation_id=?1 AND " ++ operation_effort.refusalEligibleSql("o"),
     .Args = struct { operation: u64 },
     .Row = struct { revision: rsql.Positive },
@@ -535,6 +538,7 @@ fn optionalText(text: []const u8) ?[]const u8 {
 }
 
 const exhausted_attempts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT o.turn_id,o.operation_id," ++ rsql.session_head_columns ++ "," ++
         "EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) AS turn_open " ++
@@ -612,6 +616,7 @@ const max_rui_names_bytes = blk: {
 };
 
 const success_facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT r.revision AS frozen_revision,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .rui) ++ ",'') AS rui_names," ++
         "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .mcp) ++ "," ++ tool_set.ownerNamesSql("o.tool_set_id", .imported) ++ ",'') AS mcp_names," ++
         "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .app) ++ ",'') AS app_names," ++
@@ -631,6 +636,7 @@ const success_facts = rsql.Read(.{
 
 const pending_session = "(SELECT session_ref FROM model_call WHERE operation_id=?1)";
 const pending_messages = rsql.Read(.{
+    .loop_debt = true,
     .sql = command_domain.pendingMessageCountSql(pending_session, "coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of(pending_session, .{}))) ++ ",0)"),
     .Args = struct { operation_id: u64 },
     .Row = struct { pending: u64 },
@@ -691,6 +697,7 @@ fn DuplicateItems(comptime width: usize) type {
 
 fn DuplicateCalls(comptime width: usize) type {
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = "SELECT c.digest FROM model_output_item t " ++ content_domain.Field.join("c", "t.call_id_content_id") ++
             "WHERE t.operation_id=?1 AND c.private=0 AND c.digest IN (" ++ parameters(2, width) ++ ")",
         .Args = DigestArgs(&.{"operation_id"}, width),
@@ -891,6 +898,7 @@ const DuplicateVisitor = struct {
 };
 
 const historical_names = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT DISTINCT tool.name FROM model_call o JOIN tool_set_member member ON " ++
         "(member.tool_set_id IN (SELECT earlier.tool_set_id FROM model_call earlier WHERE earlier.session_ref=o.session_ref AND earlier.admission_position<o.admission_position) " ++
         "OR member.tool_set_id IN (SELECT " ++ tool_set.offeredSetSql("r") ++ " FROM session_revision r WHERE r.session_ref=o.session_ref AND r.revision<o.settings_revision)) " ++

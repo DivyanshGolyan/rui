@@ -53,6 +53,7 @@ const Row = struct {
 };
 
 const readiness = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_code IS NULL UNION " ++
         "SELECT session_ref FROM admission WHERE turn_id IS NULL UNION " ++
@@ -73,6 +74,7 @@ const action_stops_joins = "LEFT JOIN stopped ON stopped.session_ref=action.sess
     "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
 
 const unstarted_calls = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH " ++ action_cutoffs_sql ++ " SELECT action.session_ref,action.action_id,arguments.content_id IS NULL AS arguments_gone," ++
         tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,action.background_position IS NOT NULL AS background,active.outcome_code IS NULL AS turn_open," ++
         action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
@@ -98,6 +100,7 @@ const CallRow = struct {
 };
 
 const undecided_approvals = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH " ++ action_cutoffs_sql ++ ",said AS (SELECT m.session_ref,max(m.admission_position) AS position FROM admission m " ++
         "WHERE m.session_ref" ++ in_batch ++ " AND " ++ rules.render(sourced_input.message("m")) ++ " GROUP BY m.session_ref) " ++
         "SELECT action.session_ref,action.action_id,action.approval_position,action.background_position IS NOT NULL AS background," ++

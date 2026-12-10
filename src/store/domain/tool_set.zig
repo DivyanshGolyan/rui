@@ -63,6 +63,7 @@ pub const max_offered_names_bytes = tool_name.max_offered_names_bytes;
 pub const max_app_names_bytes = tool_name.max_app_names_bytes;
 
 const insert_selected_member = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) SELECT ?1,?2,member.tool_record_id " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id IN (?3,?5) AND tool.name=?4 " ++
         "AND (member.tool_set_id=?3 OR NOT EXISTS(SELECT 1 FROM tool_set_member host_member JOIN tool_record host_tool ON host_tool.tool_record_id=host_member.tool_record_id " ++
@@ -72,6 +73,7 @@ const insert_selected_member = rsql.Write(.{
 });
 
 const insert_tool_set_member = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) SELECT ?1,?2,tool.tool_record_id FROM tool_record tool " ++
         "WHERE tool.name=?3 AND tool.owner=?4 AND tool.server=?5 AND tool.description_content_id IN " ++ content_domain.publicIdsOf("?6", "?7") ++ " " ++
         "AND tool.input_schema_content_id IN " ++ content_domain.publicIdsOf("?8", "?9") ++ " AND tool.remote_name=?10 AND tool.replay=?11 AND tool.restart_limit=?12 AND tool.wait_ms=?13",
@@ -156,6 +158,7 @@ pub const SavingRecords = SavingRecordsOf(records_per_transaction);
 pub const AppSaving = SavingRecordsOf(app_tools.max_records);
 
 pub const SaveHostToolSet = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.branch}, .records = .{.branch} });
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
@@ -215,6 +218,7 @@ pub const SaveHostToolSet = struct {
 };
 
 const lookup_tool_set = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT tool_set_id,EXISTS(SELECT 1 FROM store host WHERE host.host_tool_set_id=tool_set.tool_set_id) AS current FROM tool_set WHERE digest=?1",
     .Args = struct { digest: [32]u8 },
     .Row = struct { tool_set_id: rsql.Positive, current: bool },
@@ -388,6 +392,7 @@ pub const Selection = struct {
 };
 
 const selection_records = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
@@ -465,6 +470,7 @@ pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64,
 }
 
 const lane_app_members = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT lane.app_tool_set_id AS set_id,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
         "description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM session lane JOIN tool_set_member member ON member.tool_set_id=lane.app_tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++

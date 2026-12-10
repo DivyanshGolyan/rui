@@ -60,6 +60,7 @@ const accepted_resolutions = store_schema.accepted_resolutions;
 const content_metadata = content_domain.content_metadata;
 
 pub const ReadAccess = store_access.Access(.read, error{});
+pub const EdgeReadAccess = store_access.EdgeAccess(.read, error{});
 
 const SessionText = Bounded(session_id.max_reference_bytes);
 
@@ -152,7 +153,7 @@ pub const read_failures = .{
     .{ queued, error.ActivityReadFailed },
 } ++ report_domain.work_failures;
 
-fn runRows(a: *ReadAccess) !void {
+fn runRows(a: anytype) !void {
     return store_access.runNamed(a, read_failures, error.CorruptStore);
 }
 
@@ -305,6 +306,7 @@ fn anyActivityPosition(comptime position: []const u8, comptime ordinal: []const 
 const activity_item = blk: {
     const sources = activitySources(anyActivityPosition, all_activity_kinds, "");
     break :blk rsql.Read(.{
+        .loop_debt = true,
         .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}), " ++
             "activity AS (SELECT position,ordinal,kind,id FROM entries UNION ALL SELECT position,ordinal,kind,id FROM completions UNION ALL SELECT position,ordinal,kind,id FROM others " ++
             "UNION ALL SELECT position,ordinal,kind,id FROM changes) " ++
@@ -328,6 +330,7 @@ fn ActivityPage(comptime forward: bool) type {
     const order = if (forward) " ORDER BY 1,2 LIMIT 17" else " ORDER BY 1 DESC,2 DESC LIMIT 17";
     const sources = activitySources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order);
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal FROM entries " ++
             "UNION ALL SELECT position,ordinal FROM completions UNION ALL SELECT position,ordinal FROM others UNION ALL SELECT position,ordinal FROM changes{s}", .{ session_settings.revision_fields_cte, activitySettingChanges(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityToolSources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", false, input_kinds), activityValueInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", true, input_kinds), activityDeliveredEntries(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), sources[0], sources[1], sources[2], sources[3], order }),
         .Args = if (forward) struct { session: []const u8, end: u64, position: u64, ordinal: u64, kinds: u64 } else struct { session: []const u8, position: u64, ordinal: u64, kinds: u64 },
@@ -340,6 +343,7 @@ const activity_forward = ActivityPage(true);
 const activity_backward = ActivityPage(false);
 
 pub const activity_sequence_guard = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT 1 AS found FROM admission @index(admission_unpositioned) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL " ++
         "UNION ALL SELECT 1 FROM command @index(command_stop_unpositioned) WHERE session_ref=?1 AND session_ref IS NOT NULL AND stop_position IS NULL " ++
         "UNION ALL SELECT 1 FROM turn @index(turn_unpositioned) WHERE session_ref=?1 AND ((outcome_code IS NULL)!=(outcome_position IS NULL)) LIMIT 1",
@@ -350,6 +354,7 @@ pub const activity_sequence_guard = rsql.Read(.{
 });
 
 pub const queued = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT m.admission_id,m.admission_position," ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_admission_id=m.admission_id AND e.session_position<=?2) OR " ++
         "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=?1 AND s.admission_cutoff>=m.admission_id AND s.stop_position<=?2) AS taken," ++
@@ -392,7 +397,7 @@ pub const SessionObservation = struct {
     rejected_call_count: u64 = 0,
 };
 
-pub fn inspectSession(a: *ReadAccess, session_ref: []const u8, observation: *SessionObservation) !void {
+pub fn inspectSession(a: *EdgeReadAccess, session_ref: []const u8, observation: *SessionObservation) !void {
     var current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } };
     var found: store_access.Found = undefined;
     configuration_domain.readSaved(a, session_ref, &current, &found);
@@ -441,7 +446,7 @@ pub fn inspectSession(a: *ReadAccess, session_ref: []const u8, observation: *Ses
     observation.rejected_call_count = counted.rejected;
 }
 
-fn runCounts(a: *ReadAccess) !void {
+fn runCounts(a: anytype) !void {
     return store_access.runNamed(a, report_domain.session_count_failures ++ report_domain.work_failures, error.CorruptStore);
 }
 
@@ -451,6 +456,7 @@ const answer_entry = blk: {
     const unphased = std.fmt.comptimePrint("{d}", .{@backingInt(Phase.unphased)});
     const message = std.fmt.comptimePrint("{d}", .{@backingInt(output_format.OutputItemKind.message)});
     break :blk rsql.Read(.{
+        .loop_debt = true,
         .sql = "SELECT 1 AS final FROM conversation_entry e JOIN turn t ON t.turn_id=e.turn_id " ++
             "JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
             "WHERE e.session_ref=?1 AND e.session_position=?2 AND e.entry_kind=3 AND t.session_ref=e.session_ref " ++
@@ -467,6 +473,7 @@ const answer_entry = blk: {
 };
 
 pub const missing_assistant_entry = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT 1 AS missing FROM model_output_item item JOIN model_call op ON op.operation_id=item.operation_id " ++
         "LEFT JOIN conversation_entry e ON e.session_ref=item.session_ref AND e.session_position=item.session_position " ++
         "WHERE item.session_ref=?1 AND item.session_position>=?2 AND item.session_position<=?3 AND item.item_kind=2 " ++
@@ -508,6 +515,7 @@ pub const skill_entry_consistent = "(e.entry_kind=4 AND t.session_ref=e.session_
 
 fn entryRead(comptime hide_values: bool) type {
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = publicEntryRead("e.content_id,e.turn_id,e.source_revision,CASE WHEN e.entry_kind=1 THEN m.admitted_at END AS admitted_at," ++
             "CASE WHEN e.entry_kind=1 THEN m.sender_session_ref END AS sender," ++
             "CASE WHEN e.entry_kind=1 THEN " ++ rules.render(sourced_input.actionId("m")) ++ " END AS source_action," ++
@@ -536,6 +544,7 @@ fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
 }
 
 const public_tool_result = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH last AS (SELECT operation_id FROM model_output_item @index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 " ++
         "UNION ALL SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 AND background_position IS NULL UNION ALL SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position=?2) " ++
         "SELECT " ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ " AS content_id,NOT EXISTS(SELECT 1 FROM model_output_item linked " ++
@@ -580,7 +589,7 @@ const PublicContentRead = struct {
     count: RowCount = .{},
     values: bool = false,
 
-    fn queue(read: *PublicContentRead, a: *ReadAccess, session: []const u8) void {
+    fn queue(read: *PublicContentRead, a: anytype, session: []const u8) void {
         read.missing = null;
         if (read.ordinal == 0) {
             a.read(missing_assistant_entry, .{ .session = session, .lower = read.position, .upper = read.position }, &read.missing);
@@ -611,7 +620,7 @@ const PublicContentRead = struct {
         if (!try read.count.found()) return error.ContentNotFound;
     }
 
-    fn queueMetadata(read: *PublicContentRead, a: *ReadAccess) void {
+    fn queueMetadata(read: *PublicContentRead, a: anytype) void {
         if (read.content.tool_operation) |operation| a.readEach(operation_outcome, .{ .operation = operation }, std.math.maxInt(u64), &read.outcome);
         a.read(content_domain.content_field, .{ .content_id = @intCast(read.content.id) }, &read.metadata);
     }
@@ -622,7 +631,7 @@ const PublicContentRead = struct {
     }
 };
 
-fn publicConversationContent(a: *ReadAccess, session: []const u8, position: u64, ordinal: u64) !PublicContent {
+fn publicConversationContent(a: anytype, session: []const u8, position: u64, ordinal: u64) !PublicContent {
     var read: PublicContentRead = .{ .position = position, .ordinal = ordinal };
     read.queue(a, session);
     try runRows(a);
@@ -634,6 +643,7 @@ fn publicConversationContent(a: *ReadAccess, session: []const u8, position: u64,
 }
 
 const stored_presentation = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ codeSql("tool_call", "a") ++ " AS code,a.authorized,tool_call.session_ref,tool_call.session_position," ++ outcome_columns ++ " " ++
         "FROM model_output_item tool_call " ++ call_line_joins("tool_call", "call_name", "call_subject") ++ " LEFT JOIN action_operation a ON a.parent_operation_id=tool_call.operation_id AND a.call_ordinal=tool_call.call_ordinal " ++
         outcome_join ++ " " ++
@@ -780,7 +790,7 @@ const PresentationRead = struct {
         return .{ .line = null, .code = .unresolved, .sign = .active, .publication_position = publication_position };
     }
 
-    fn queue(read: *PresentationRead, a: *ReadAccess) void {
+    fn queue(read: *PresentationRead, a: anytype) void {
         readRow(a, stored_presentation, .{ .operation = read.operation, .ordinal = read.ordinal }, read);
     }
 
@@ -800,7 +810,7 @@ const PresentationRead = struct {
         if (!try read.count.found()) return error.CorruptStore;
     }
 
-    fn queueProposal(read: *PresentationRead, a: *ReadAccess) void {
+    fn queueProposal(read: *PresentationRead, a: anytype) void {
         readProposal(a, read.session.slice(), &read.proposal);
     }
 
@@ -822,6 +832,7 @@ pub fn presentationOf(
 }
 
 const hosted_call = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT item.hosted_action,item.call_failed,item.hosted_pattern_content_id AS pattern_content_id,op.resolved_at," ++
         "op.session_ref=item.session_ref AND op.attempt_ordinal=item.attempt_ordinal AND op.purpose=0 AND " ++
         store_schema.oneOf("op.resolution_code", &accepted_resolutions) ++
@@ -852,6 +863,7 @@ const hosted_call = rsql.Read(.{
 });
 
 const hosted_targets = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT target.part_ordinal AS ordinal,target.extras_content_id AS content_id,target_content.byte_length AS length,target_content.digest,target_content.content_id IS NULL OR (target_content.private=0 AND target_content.form=0) AS public_or_gone " ++
         "FROM model_output_item item @index(model_output_hosted_history) JOIN model_output_part target ON target.operation_id=item.operation_id AND target.item_ordinal=item.item_ordinal AND target.part_array=3 " ++
         content_domain.Field.join("target_content", "target.extras_content_id") ++
@@ -896,7 +908,7 @@ const HostedRead = struct {
         }
     };
 
-    fn queue(read: *HostedRead, a: *ReadAccess, session: []const u8) void {
+    fn queue(read: *HostedRead, a: anytype, session: []const u8) void {
         readRow(a, hosted_call, .{ .session = session, .position = read.position }, read);
         if (read.action) |action| {
             action.targets = .{};
@@ -1154,7 +1166,7 @@ fn fieldReference(field: activity_read.ProposalFieldReference) ContentReference 
     return .{ .length = field.length, .digest = field.digest };
 }
 
-fn searchFields(a: *ReadAccess, scratch: *SearchScratch, fields: []const ContentReference, budget: *usize) !void {
+fn searchFields(a: anytype, scratch: *SearchScratch, fields: []const ContentReference, budget: *usize) !void {
     for (fields, 0..) |reference, index| {
         if (budget.* == 0) return;
         if (index != 0) scratch.matcher.feed("\n");
@@ -1174,7 +1186,7 @@ fn collectHits(scratch: *SearchScratch, part: ?u32) void {
     }
 }
 
-fn searchParts(a: *ReadAccess, scratch: *SearchScratch, query: []const u8, value: content_domain.Value, budget: *usize) !void {
+fn searchParts(a: anytype, scratch: *SearchScratch, query: []const u8, value: content_domain.Value, budget: *usize) !void {
     scratch.cursor.init(value);
     while (try scratch.cursor.next(a)) |part| {
         if (part.kind != .text) continue;
@@ -1185,7 +1197,7 @@ fn searchParts(a: *ReadAccess, scratch: *SearchScratch, query: []const u8, value
     }
 }
 
-fn searchContent(a: *ReadAccess, scratch: *SearchScratch, location: ContentLocation, budget: *usize) !void {
+fn searchContent(a: anytype, scratch: *SearchScratch, location: ContentLocation, budget: *usize) !void {
     var reader: content_domain.ContentReader = undefined;
     reader.open(location);
     defer reader.close();
@@ -1221,6 +1233,7 @@ const CallArgs = struct { session: []const u8, position: u64, ordinal: ?u64 };
 const CallRow = struct { operation_id: rsql.Positive, call_ordinal: u64, position: ?rsql.Positive };
 
 const call_activity = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH " ++ call_candidates_sql ++ " SELECT operation_id,call_ordinal,position FROM candidates ORDER BY operation_id DESC,call_ordinal DESC",
     .Args = CallArgs,
     .Row = CallRow,
@@ -1265,7 +1278,7 @@ const CallRows = struct {
             presentation.* = .init(entry.operation, entry.ordinal, entry.presentation.publication_position, &entry.presentation);
     }
 
-    fn queue(rows: *CallRows, a: *ReadAccess, round: u8) bool {
+    fn queue(rows: *CallRows, a: anytype, round: u8) bool {
         const kept = rows.presentations[0..rows.activity.count];
         switch (round) {
             1 => {
@@ -1321,6 +1334,7 @@ const peer_label = rsql.Read(.{
 });
 
 const activity_message = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT m.command_key,m.turn_id,m.content_id," ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=m.session_ref AND e.source_admission_id=m.admission_id AND e.session_position<=?2) AS applied," ++
         "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=m.session_ref AND s.admission_cutoff>=m.admission_id AND s.stop_position<=?2) AS excluded," ++
@@ -1347,6 +1361,7 @@ const activity_message = rsql.Read(.{
 });
 
 const approval_request = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT action.session_ref,action.parent_operation_id AS operation,action.call_ordinal,op.resolved_at,c.session_position FROM action_operation action " ++
         "JOIN model_output_item c ON c.operation_id=action.parent_operation_id AND c.call_ordinal=action.call_ordinal " ++
         "JOIN model_call op ON op.operation_id=action.parent_operation_id AND op.session_ref=action.session_ref WHERE action.action_id=?1 AND action.approval_position IS NOT NULL AND (action.session_ref=?2 OR EXISTS(SELECT 1 FROM session_link f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=action.action_id AND f.child_ref=action.session_ref AND f.position IS NOT NULL))",
@@ -1357,6 +1372,7 @@ const approval_request = rsql.Read(.{
 
 /// The revision whose settings change or effort refusal sits at a position: a refusal reads with no changed fields.
 const session_change = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT r.revision,CASE WHEN r.change_position=?2 THEN r.changed_fields END AS changed_fields,CASE WHEN r.change_position=?2 THEN r.changed_at ELSE r.refused_at END AS changed_at," ++
         // A refusal takes its own position, so a row found by its change position never shows the refusal's report, and
         // a call a database team deleted leaves the report absent rather than damage (#2371).
@@ -1391,6 +1407,7 @@ test "a changed-fields mask names its settings lowest tag first, and no mask nam
 }
 
 const compaction_row = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT coalesce(o.history_dropped,0) AS dropped,o.resolved_at," ++
         "CASE WHEN " ++ compaction_writer.hostWroteSql("o") ++ " THEN (SELECT summary.message_content_id FROM model_output_item summary WHERE summary.operation_id=o.operation_id AND summary.item_kind=2) END AS summary_id " ++
         "FROM model_call o WHERE o.operation_id=?1 AND o.session_ref=?2 AND o.purpose=1 AND " ++
@@ -1405,6 +1422,7 @@ const reasoning_public = content_domain.Field.notPrivate("part.text_content_id")
 
 /// A readable reasoning part: summary text (3) or reasoning text (4). Encrypted reasoning lives only in the extras bag and has no row.
 const reasoning_part = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT part.part_kind,part.text_content_id AS content_id,op.resolved_at FROM model_output_item item " ++
         "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
         "JOIN model_call op ON op.operation_id=item.operation_id " ++
@@ -1415,6 +1433,7 @@ const reasoning_part = rsql.Read(.{
 });
 
 const model_call_row = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT revision.model,o.model_evidence,o.usage_uncached_tokens AS uncached,o.usage_cache_read_tokens AS cached," ++
         "o.usage_cache_write_tokens AS cache_write,o.usage_output_tokens AS output,o.latency_ms,o.first_event_ms," ++
         "o.resolution_code AS status,o.attempt_ordinal AS attempts,o.resolved_at,tools.digest AS tools_digest,tools.member_count AS tools_count " ++
@@ -1470,6 +1489,7 @@ const ModelCallRead = struct {
 };
 
 const call_details = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT op.resolved_at," ++ call_line_columns("c", "name", "call_subject", "") ++ "," ++
         action_domain.mcpServerForNameSql("op", "c.name_content_id") ++ " AS server FROM model_call op " ++
         "JOIN model_output_item c ON c.operation_id=op.operation_id " ++ call_line_joins("c", "name", "call_subject") ++ " " ++
@@ -1504,6 +1524,7 @@ fn checkCallDetails(details: *const call_details.Row, metadata: *const activity_
 }
 
 const turn_outcome = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT t.session_ref,t.turn_id,t.operation_id,t.outcome_code,t.outcome_content_id," ++ turn_domain.report_columns ++ ",o.session_ref=t.session_ref AND o.turn_id=t.turn_id " ++
         "AND o.resolution_code IS NOT NULL AS consistent,o.resolution_content_id,t.outcome_at," ++
         "EXISTS(SELECT 1 FROM command stop @index(command_stop_turn) WHERE stop.selected_turn_id=t.turn_id) AS stopped " ++
@@ -1529,6 +1550,7 @@ const turn_outcome = rsql.Read(.{
 });
 
 const session_stop = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT s.command_key,s.selected_turn_id,s.admission_cutoff," ++ rules.render(action_domain.stopCompleted("s", "t", rules.of("?3", .{}))) ++ " AS completed," ++
         "(s.kind=3 OR (s.kind=6 AND s.archived=1)) " ++
         "AND s.accepted=1 AND s.target=s.session_ref AND (s.selected_turn_id IS NULL OR t.session_ref=s.session_ref) AS consistent,s.stopped_at " ++
@@ -1549,7 +1571,7 @@ const LabelRead = struct {
     peer: *activity_facts.NamedPeer,
     count: RowCount = .{},
 
-    fn queue(read: *LabelRead, a: *ReadAccess) void {
+    fn queue(read: *LabelRead, a: anytype) void {
         readRow(a, peer_label, .{ .session = read.peer.session }, read);
     }
 
@@ -1571,7 +1593,7 @@ const MessageRead = struct {
     content_id: u64 = 0,
     count: RowCount = .{},
 
-    fn queue(read: *MessageRead, a: *ReadAccess, session: []const u8, end: u64) void {
+    fn queue(read: *MessageRead, a: anytype, session: []const u8, end: u64) void {
         readRow(a, activity_message, .{ .session = session, .end = end, .admission = read.message.admission }, read);
     }
 
@@ -1607,7 +1629,7 @@ const OutcomeRead = struct {
     /// The Row carries a Report, so it is decoded here and not on the stack.
     decoded: turn_outcome.Row = undefined,
 
-    fn queue(read: *OutcomeRead, a: *ReadAccess, session: []const u8) void {
+    fn queue(read: *OutcomeRead, a: anytype, session: []const u8) void {
         readFirst(a, turn_outcome, .{ .session = session, .position = read.position, .turn = read.turn }, read);
     }
 
@@ -1638,7 +1660,7 @@ const StopRead = struct {
     at: u64 = 0,
     count: RowCount = .{},
 
-    fn queue(read: *StopRead, a: *ReadAccess, session: []const u8) void {
+    fn queue(read: *StopRead, a: anytype, session: []const u8) void {
         readFirst(a, session_stop, .{ .session = session, .position = read.position, .end = read.end }, read);
     }
 
@@ -1728,7 +1750,7 @@ pub const ItemRead = struct {
         reasoning: struct { row: reasoning_part.Result = null, metadata: content_domain.content_field.Result = null },
     } = undefined,
 
-    fn queue(read: *ItemRead, a: *ReadAccess, session: []const u8, end: u64) void {
+    fn queue(read: *ItemRead, a: anytype, session: []const u8, end: u64) void {
         const item = read.item;
         if (read.round == 0) {
             read.state = .{ .first = .{ .missing = null, .row = undefined } };
@@ -2088,7 +2110,7 @@ const ActivityItemReads = struct {
     model_call: model_call_row.Row = undefined,
 };
 
-noinline fn readItems(comptime max: usize, a: *ReadAccess, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows, projection: ?*ItemProjection) !void {
+noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows, projection: ?*ItemProjection) !void {
     std.debug.assert(at.len <= max and max <= activity_read.ActivityPage.items);
     const reads = &a.store.reportScratch(ActivityItemReads).items;
     for (at, items, reads[0..at.len]) |place, *item, *read| read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
@@ -2117,7 +2139,7 @@ pub const ActivityBody = union(enum) {
     tool_set: activity_facts.Item.ToolSet,
 };
 
-pub fn openActivityBody(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ActivityBody {
+pub fn openActivityBody(a: *EdgeReadAccess, request: *const activity_read.ReadActivityContent) !ActivityBody {
     var guard: activity_sequence_guard.Result = undefined;
     a.read(activity_sequence_guard, .{ .session = request.session.slice() }, &guard);
     try a.run();
@@ -2183,6 +2205,7 @@ pub const proposal_joins = "LEFT JOIN model_call op ON op.operation_id=item.oper
     content_domain.Field.join("field0", "item." ++ proposal_fields[0]) ++ content_domain.Field.join("field1", "item." ++ proposal_fields[1]) ++ content_domain.Field.join("field2", "item." ++ proposal_fields[2]);
 
 pub const proposal_row = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ proposal_columns ++ " FROM model_output_item item " ++ proposal_joins ++
         "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.item_kind=3",
     .Args = struct { session: []const u8, position: u64 },
@@ -2262,6 +2285,7 @@ fn certifiedFields(row: *const proposal_row.Row) error{CorruptStore}![3]?activit
 
 pub fn ToolOutcome(comptime with: []const u8, comptime scope: []const u8, comptime Args: type, comptime compound: bool) type {
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = "WITH " ++ with ++ "scope AS (" ++ scope ++ ") " ++
             "SELECT scope.operation_id AS scope_operation,scope.expected,item.call_ordinal AS ordinal,item.item_kind," ++
             "item.acceptance_position AS call_acceptance," ++

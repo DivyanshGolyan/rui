@@ -114,6 +114,7 @@ pub const SavedReport = struct {
 };
 
 pub const stopped_turn = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head FROM turn t JOIN session s ON s.session_ref=t.session_ref " ++
         "WHERE t.turn_id=?1 AND t.outcome_code IS NULL " ++
         "AND EXISTS(SELECT 1 FROM command stop WHERE stop.selected_turn_id=t.turn_id) " ++
@@ -145,6 +146,7 @@ fn CloseTurn(comptime otherwise: anyerror) type {
 }
 
 const record_continuation = rsql.Write(.{
+    .loop_debt = true,
     .sql = "UPDATE turn SET continuation_operation_id=operation_id WHERE turn_id=?1 AND session_ref=@session(?2) AND outcome_code IS NULL " ++
         "AND @distinct(continuation_operation_id,operation_id) AND EXISTS(SELECT 1 FROM model_call current " ++
         "WHERE current.operation_id=turn.operation_id AND current.session_ref=turn.session_ref AND " ++ continues_without_input_sql ++ ")",
@@ -182,6 +184,7 @@ pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
 
 const unowed_child = "NOT EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=child.session_ref AND owed.settled=0)";
 const owe_child_stops = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message,cause_position,settled) " ++
         "SELECT ?3+(SELECT count(*) FROM session earlier WHERE earlier.parent_ref=?1 AND earlier.session_ref<child.session_ref AND " ++
         "NOT EXISTS(SELECT 1 FROM session_link earlier_owed WHERE earlier_owed.child_ref=earlier.session_ref AND earlier_owed.settled=0))," ++

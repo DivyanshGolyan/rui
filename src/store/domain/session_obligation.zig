@@ -7,6 +7,7 @@ const rsql = @import("../rsql.zig");
 const session_link = @import("session_link.zig");
 
 pub const read = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT (SELECT obligation_since FROM session WHERE session_ref=?1) AS owed_since," ++ backgroundSql("?1") ++ " AS background",
     .Args = struct { session: []const u8 },
     .Row = struct { owed_since: ?rsql.Positive, background: bool },
@@ -91,6 +92,7 @@ comptime {
 }
 
 const facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref,s.obligation_since AS saved," ++
         openTurnSql("s.session_ref") ++ " AS open_turn," ++
         queuedInputSql("s.session_ref") ++ " AS queued_input," ++

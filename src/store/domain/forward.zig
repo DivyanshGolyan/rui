@@ -8,6 +8,7 @@ const transition = @import("../transition.zig");
 pub const Kind = enum(u8) { approval = 1, ending = 2 };
 
 const insert = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message) " ++
         "SELECT ?1,s.parent_ref,?2,?3,?4,NULL,0,NULL," ++
         "CASE WHEN ?3=2 AND s.session_ref=?2 AND NOT EXISTS(SELECT 1 FROM session_link WHERE child_ref=?2 AND settled=0) THEN 0 ELSE NULL END," ++
@@ -22,6 +23,7 @@ pub fn queue(a: anytype, from: []const u8, child: []const u8, kind: Kind, source
 }
 
 pub const next = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT link_id FROM session_link f @index(session_link_open) WHERE position IS NULL AND kind<3 AND " ++ session_link.forwardPresent("f") ++ " ORDER BY link_id LIMIT 1",
     .Args = struct {},
     .Row = struct { link_id: rsql.Positive },
@@ -29,6 +31,7 @@ pub const next = rsql.Read(.{
 });
 
 const pending = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,f.child_ref,f.kind,f.source_id " ++
         "FROM session_link f JOIN session s ON s.session_ref=f.target_ref WHERE f.link_id=?1 AND f.position IS NULL AND " ++ session_link.forwardPresent("f"),
     .Args = struct { link_id: u64 },

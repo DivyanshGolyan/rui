@@ -46,6 +46,7 @@ pub const Step = struct {
 };
 
 const next_item = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND import_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL) AS fits",
     .Args = struct { session: []const u8, import_id: u64, ordinal: u64 },
     .Row = struct { fits: bool },
@@ -53,6 +54,7 @@ const next_item = rsql.Read(.{
 });
 
 const advance = rsql.Write(.{
+    .loop_debt = true,
     .sql = "UPDATE session SET import_next_ordinal=?3+CASE WHEN ?6 IS NULL THEN 1 WHEN EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=@session(?2) AND o.parent_operation_id=?6 AND o.resolution_code IS NULL) THEN 0 ELSE 1 END," ++
         "import_dropped_reasoning=import_dropped_reasoning+?4,import_lost_calls=import_lost_calls+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, dropped_reasoning: u64, lost_calls: u64, operation: ?u64 },
@@ -153,6 +155,7 @@ const insert = rsql.Write(.{
 });
 
 pub const Begin = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -216,6 +219,7 @@ const seal = rsql.Write(.{
 });
 
 pub const Seal = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

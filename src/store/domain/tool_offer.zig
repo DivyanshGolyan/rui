@@ -8,6 +8,7 @@ const tool_set = @import("tool_set.zig");
 const tool_offer = @This();
 
 const projected = rsql.Read(.{
+    .loop_debt = true,
     .compound = true,
     .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
         content.Field.textColumns("description", "tool.description_content_id") ++ ",CASE WHEN intended.owner='mcp' THEN host.host_tool_set_id ELSE member.tool_set_id END AS source," ++

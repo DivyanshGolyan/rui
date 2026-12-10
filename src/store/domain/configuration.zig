@@ -379,6 +379,7 @@ pub const creation_hint = rsql.Read(.{
 });
 
 const parent_settings = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT workspace,provider,coalesce(" ++ tool_set.namesSql("session.tool_set_id") ++ ",'') AS tools,permission_mode,session.app_lane," ++
         "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++
         history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1 " ++
@@ -586,6 +587,7 @@ pub fn compacts(current: *const CurrentConfiguration) bool {
 }
 
 const saved_session = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
         "output_schema_content_id AS output_schema_id,revision,next_position,compaction_trigger,output_reservation," ++
         reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
@@ -595,6 +597,7 @@ const saved_session = rsql.Read(.{
 });
 
 const creation_facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT (SELECT workspace_key FROM session WHERE workspace_digest=?1 AND workspace=?2 LIMIT 1) AS workspace_key," ++
         "EXISTS(SELECT 1 FROM session WHERE session_ref=?3) AS taken",
     .Args = struct { digest: [32]u8, workspace: []const u8, session: []const u8 },
@@ -706,6 +709,7 @@ const update_session = rsql.Write(.{
 pub const update_session_sql = update_session.sql;
 
 const insert_revision = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO session_revision(session_ref,revision,command_key,workspace,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,app_tool_set_id," ++
         "permission_mode,output_schema_content_id,provider,codec,codec_options,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision," ++
         "compaction_instructions_content_id,metadata_content_id,changed_fields,change_position,changed_at) " ++
@@ -776,6 +780,7 @@ pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configurat
 }
 
 const selected_names = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT tool.name FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=?1 AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++ " ORDER BY tool.name",
     .Args = struct { set: u64 },
@@ -1216,6 +1221,7 @@ pub fn receiptInvalidOrdinalSql(comptime set: []const u8) []const u8 {
 }
 
 const fresh_selection_read = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT coalesce(" ++ receiptNamesSql("configured.tool_set_id") ++ ",'') AS tools," ++
         "coalesce(" ++ receiptNamesSql("loaded.tool_set_id") ++ ",'') AS loaded_tools," ++
         "configured.member_count AS tools_count,loaded.member_count AS loaded_count," ++

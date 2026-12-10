@@ -621,6 +621,7 @@ DEEP_MODULES = ("src/*", "build.zig", "build.zig.zon", "build/deep_modules.zig",
 DEEP_MODULES_TEST = ("build/deep_modules.zig", "tests/ci/deep_modules/*")
 DEEP_MODULES_ALLOWANCE_INPUTS = ("tests/ci/deep_modules.allow", "tests/ci/deep_modules_allowance.py",
                                  "tests/ci/test_deep_modules_allowance.py")
+LOOP_DEBT_INPUTS = ("src/*.zig", "tests/ci/loop_debt.py", "tests/ci/test_loop_debt.py")
 COMMENT_LINT_INPUTS = ("tests/ci/comments.py", "tests/ci/comment_rule.py", "tests/ci/comment_lex.py",
                        "tests/ci/comments.allow", "tests/ci/test_comments.py", "tests/ci/test_comment_rule.py",
                        "tests/ci/test_comment_lex.py")

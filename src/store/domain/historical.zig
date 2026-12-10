@@ -706,6 +706,7 @@ const ToolRow = struct {
 };
 
 const set_tools = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ tool_columns ++ "FROM " ++ declared_members_from ++ " " ++ tool_texts ++
         "WHERE member.tool_set_id=?1 AND member.ordinal>=?2 ORDER BY member.ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{tool_batch}),
     .Args = struct { set: u64, ordinal: u64 },
@@ -714,6 +715,7 @@ const set_tools = rsql.Read(.{
 });
 
 const declared_tools = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ tool_columns ++ "FROM model_call current JOIN " ++ declared_members_from ++ " " ++ tool_texts ++
         "WHERE current.operation_id=?1 AND member.ordinal>=?3 AND " ++ declared_members_where("?2", "?4", "?5") ++ " ORDER BY member.ordinal " ++
         std.fmt.comptimePrint("LIMIT {d}", .{tool_batch}),
@@ -746,6 +748,7 @@ fn toolsFrom(a: *ReadAccess, view: *RequestPage, walk: Page.ToolWalk, ordinal: u
 }
 
 const historical_provider_tool = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT member.ordinal,tool.name FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=?1 AND member.ordinal>=?2 AND tool.owner='provider' ORDER BY member.ordinal LIMIT 1",
     .Args = struct { set: u64, ordinal: u64 },
@@ -793,6 +796,7 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
 }
 
 const historical_settings = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
         "(SELECT count(*) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=o.tool_set_id AND tool.owner='provider') AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
@@ -1116,6 +1120,7 @@ fn readPrefixSealHeld(self: *Store, binding: AttemptBinding) !?PrefixSeal {
 }
 
 const session_prefix_seal = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT s.prefix_seal,o.admission_position FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct { prefix_seal: ?[prefix_seal.encoded_bytes]u8, admission_position: rsql.Positive },
@@ -1123,6 +1128,7 @@ const session_prefix_seal = rsql.Read(.{
 });
 
 const seal_model = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("sealed_revision"), replay_wire.revisionSide("current_revision")) ++ " AS same_model " ++
         "FROM model_call current JOIN session_revision current_revision ON current_revision.session_ref=current.session_ref AND current_revision.revision=current.settings_revision " ++
         "JOIN model_call sealed ON sealed.session_ref=current.session_ref AND sealed.admission_position=?2 " ++
@@ -1206,6 +1212,7 @@ const first_message_sql = "CASE WHEN coalesce(current.history_floor,base.history
     "FROM conversation_entry first @index(conversation_entry_history) WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) END";
 
 const output_boundary = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT current.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
         "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
         "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchors," ++
@@ -1261,6 +1268,7 @@ const output_source_order = "ORDER BY source.admission_position,source.operation
 const OutputSourceRow = struct { operation_id: rsql.Positive, admission_position: rsql.Positive, output_item_count: u64, purpose: u8, complete: bool };
 
 const output_source = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ outputSourceColumns("?4") ++
         "FROM model_call current JOIN model_call source @index(model_call_context_history) ON source.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND source.admission_position>=?2 AND (source.admission_position>?3 OR (source.admission_position=?3 AND source.operation_id>?5)) " ++
@@ -1271,6 +1279,7 @@ const output_source = rsql.Read(.{
 });
 
 const first_output_sources = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH bounds AS (SELECT current.session_ref,current.admission_position AS boundary," ++
         "coalesce((SELECT base.admission_position FROM model_call base WHERE base.operation_id=" ++ selected_base_sql ++ "),0) AS frontier " ++
         "FROM model_call current WHERE current.operation_id=?1) " ++
@@ -1431,6 +1440,7 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
 }
 
 const historical_entries = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",NULL AS model,NULL AS provider,NULL AS codec,NULL AS item_kind,NULL AS item_id_digest,(e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ")) AS consistent," ++
         "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ " " ++
@@ -1540,6 +1550,7 @@ const EntryBatch = struct {
 };
 
 const historical_catalog_sources = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ skills_domain.sourcesConsistentSql("current.session_ref", "catalog_entry.session_position<current.admission_position") ++
         " AS consistent FROM model_call current WHERE current.operation_id=?1",
     .Args = struct { operation: u64 },
@@ -1649,6 +1660,7 @@ fn servedItemSql(comptime floor: []const u8, comptime base: []const u8) []const 
 }
 
 const page_items = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT item.session_position,item.operation_id,item.item_ordinal,item.item_kind,item.phase,item.replay_omits_reasoning_text,item.part_count," ++
         content_domain.Field.columns("bag", "item.extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ "," ++ content_domain.Field.columns("message", "item.message_content_id") ++ "," ++ pageBytesSql("message", "message_bytes") ++ "," ++
         content_domain.Field.columns("name", "item.name_content_id") ++ "," ++ pageBytesSql("name", "name_bytes") ++ "," ++ content_domain.Field.columns("call_id", "item.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
@@ -1703,6 +1715,7 @@ const page_items = rsql.Read(.{
 });
 
 const page_parts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH batch AS (SELECT item.operation_id,item.item_ordinal,item.session_position " ++
         "FROM model_call current JOIN model_output_item item ON item.session_ref=current.session_ref " ++
         "LEFT JOIN model_call owner ON owner.operation_id=item.operation_id " ++
@@ -2133,6 +2146,7 @@ const group_sources_from = "FROM model_call current JOIN model_call source @inde
     std.fmt.comptimePrint("{d}", .{group_batch});
 
 const group_sources = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ outputSourceColumns("current.admission_position") ++ "," ++ reads_domain.expectedCallsSql("source.operation_id") ++ "," ++
         "(SELECT count(*) FROM model_output_item called WHERE called.operation_id=source.operation_id AND called.call_ordinal IS NOT NULL) AS called " ++ group_sources_from,
     .Args = struct { operation: u64, from: u64, floor: u64 },
@@ -2145,6 +2159,7 @@ fn actionCompleteSql(comptime action: []const u8) []const u8 {
 }
 
 const group_calls = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH sources AS (SELECT source.operation_id " ++ group_sources_from ++ ") " ++
         "SELECT sources.operation_id AS source,item.call_ordinal AS ordinal,item.item_ordinal,item.item_kind," ++
         "" ++ rules.render(tool_fulfillment.position("item", "action")) ++ " AS accepted_position," ++
@@ -2193,6 +2208,7 @@ const GroupCallRow = struct {
 };
 
 const group_bounds = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT current.admission_position AS boundary," ++
         "(SELECT max(last.operation_id) FROM model_call last @index(model_call_session_history) " ++
         "WHERE last.session_ref=current.session_ref AND last.operation_id<current.operation_id) AS last_source " ++
@@ -2514,6 +2530,7 @@ fn readHistoricalToolResultHeld(
 const output_reference = rules.render(tool_fulfillment.content("tool_call", "action"));
 
 const group_results = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT tool_call.call_ordinal," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
         content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ " " ++
         "FROM model_call current " ++

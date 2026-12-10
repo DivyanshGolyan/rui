@@ -8,6 +8,7 @@ const content_parts = @import("content_parts.zig");
 const utf8 = @import("../../utf8_validation.zig");
 
 const metadata = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT action.authorized,action.attempt_ordinal,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
         " FROM action_operation action " ++ content.Field.join("final", "action.resolution_content_id") ++ "WHERE action.session_ref=?1 AND action.action_id=?2",
     .Args = struct { session: []const u8, action_id: u64 },
@@ -26,6 +27,7 @@ const metadata = rsql.Read(.{
 });
 
 const next_value = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT v.ordinal,v.publication_key,v.published_at," ++ content.Field.columns("value", "v.content_id") ++ " FROM action_value v " ++ content.Field.join("value", "v.content_id") ++
         "WHERE v.action_id=?1 AND v.ordinal>?2 ORDER BY v.ordinal" ++ std.fmt.comptimePrint(" LIMIT {d}", .{read.page_items + 1}),
     .Args = struct { action_id: u64, after: u64 },

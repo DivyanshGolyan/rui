@@ -20,6 +20,7 @@ const target = rsql.Read(.{
     .cardinality = .optional,
 });
 const facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,action.parent_operation_id,operation.turn_id," ++
         "action.background_position,action.acceptance_position," ++ action_domain.coreCallSql(2) ++ " AS core_tool," ++
         rules.render(action_domain.actionStopped("action", "operation")) ++ " AS stopped " ++

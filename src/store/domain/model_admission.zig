@@ -110,6 +110,7 @@ fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []cons
 
 fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = "WITH candidate AS (" ++ runnableCandidateSql(eligibility, scope) ++ ") " ++
             "SELECT " ++ rsql.session_head_columns ++ ",min(m.admission_id) AS first_admission,max(m.admission_id) AS cutoff,count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
             "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
@@ -174,6 +175,7 @@ fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []
 }
 
 pub const tool_continuation_selection = rsql.Read(.{
+    .loop_debt = true,
     .sql = toolContinuationSql("turn active @index(turn_tool_continuation)", ""),
     .Args = struct {},
     .Row = Selection,
@@ -475,6 +477,7 @@ const base_columns_sql = "base.admission_position AS base_position," ++
 const base_revision_join_sql = " LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
 
 pub const context_changed = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH context_session AS (SELECT ?1 AS session_ref,?2 AS boundary)," ++ baseCteSql("context.session_ref", "context.boundary") ++ ",since AS (SELECT " ++ changedSinceBaseSql("context.session_ref", "context.boundary") ++ " AS changed FROM context_session context) SELECT since.changed," ++ base_columns_sql ++
         "," ++ replay_wire.operationBindingSql("request_revision") ++ "," ++
         compaction_writer.hostCompactsSql("request_operation.session_ref", "request_operation.settings_revision") ++ " AS host_compacts" ++
@@ -512,6 +515,7 @@ fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
 const Disagrees = struct { disagrees: u64 };
 
 const disagreeing_continuation = rsql.Read(.{
+    .loop_debt = true,
     .sql = disagreeingContinuationSql(""),
     .Args = struct {},
     .Row = Disagrees,
@@ -663,6 +667,7 @@ fn selectedContextSql(comptime with: []const u8, comptime from: []const u8) []co
 
 fn SelectedContext(comptime candidate_sql: []const u8) type {
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = selectedContextSql("admission_selection AS (" ++ candidate_sql ++ "),", "JOIN admission_selection chosen ON chosen.session_ref=s.session_ref"),
         .Args = struct {},
         .Row = SelectedRow,
@@ -675,6 +680,7 @@ const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibi
 const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
 
 const picked_context = rsql.Read(.{
+    .loop_debt = true,
     .sql = selectedContextSql("", "WHERE s.session_ref=?1"),
     .Args = PickedSession,
     .Row = SelectedRow,
@@ -976,6 +982,7 @@ pub const AdmissionPreparation = struct {
 pub const Pressure = turn_policy.Pressure;
 
 const within_pressure = rsql.Write(.{
+    .loop_debt = true,
     .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
         uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, null, "?5") ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64 },
@@ -983,6 +990,7 @@ const within_pressure = rsql.Write(.{
 });
 
 const within_compound_pressure = rsql.Write(.{
+    .loop_debt = true,
     .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
         uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", "(" ++ historyBytesSql("@session(?1)", "?2", "coalesce(sum(c.byte_length),0)") ++ "-?6+?7)", null, null) ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64 },
@@ -1007,6 +1015,7 @@ const continue_turn = rsql.Write(.{
 });
 
 const bind_admissions = rsql.Write(.{
+    .loop_debt = true,
     .sql = "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND admission_id<=?3 AND " ++ rules.render(queuedInput("admission")),
     .Args = struct { turn_id: u64, session: rsql.SessionHead, cutoff: u64 },
     .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
@@ -1020,6 +1029,7 @@ fn selectedBefore(comptime ahead: []const u8) rules.Expr {
 }
 
 const project_messages = rsql.Write(.{
+    .loop_debt = true,
     .sql = entry_columns ++ "SELECT m.session_ref," ++ lastOrdinalSql("@session(?1)") ++ "+row_number() OVER (ORDER BY m.admission_id)+" ++ prior_skills_sql ++ "," ++
         "?3+row_number() OVER (ORDER BY m.admission_id)-1+" ++ prior_skills_sql ++ ",1,?2,m.admission_id,m.source_kind,NULL,NULL,m.content_id,@now " ++
         "FROM admission m WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?4 AND m.source_kind IS NOT NULL ORDER BY m.admission_id",
@@ -1029,6 +1039,7 @@ const project_messages = rsql.Write(.{
 const prior_skills_sql = "(SELECT count(*) FROM admission prior JOIN context_capture k ON k.admission_id=prior.admission_id AND k.session_ref=prior.session_ref WHERE " ++ rules.render(selectedBefore("m")) ++ ")";
 
 const project_skills = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_skill_admission_id,source_skill_position,content_id,recorded_at) " ++
         "SELECT owner.session_ref,owner.entry_ordinal+k.position,owner.session_position+k.position,4,?2,k.admission_id,k.position,k.content_id,@now " ++
         "FROM admission m JOIN conversation_entry owner ON owner.session_ref=m.session_ref AND owner.source_admission_id=m.admission_id JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
@@ -1040,6 +1051,7 @@ const project_skills = rsql.Write(.{
 const project_agents_md = agents_md_domain.project(lastOrdinalSql("@session(?1)"));
 
 const project_instructions = rsql.Write(.{
+    .loop_debt = true,
     .sql = entry_columns ++ "SELECT r.session_ref," ++ lastOrdinalSql("@session(?1)") ++ "+row_number() OVER (ORDER BY r.revision)," ++
         "?3+row_number() OVER (ORDER BY r.revision)-1,2,?2,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
         "FROM session_revision r WHERE " ++ pendingInstructionsSql("@session(?1)", "?4") ++ " ORDER BY r.revision",
@@ -1048,6 +1060,7 @@ const project_instructions = rsql.Write(.{
 });
 
 const insert_operation = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal) " ++
         "SELECT ?1,?2,selected_revision.session_ref,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?17," ++
@@ -1706,6 +1719,7 @@ pub const DispatchSurvey = struct {
 };
 
 const due_retries = rsql.Read(.{
+    .loop_debt = true,
     .sql = retry_admission_select_text,
     .Args = struct { now_ms: u64, after: u64 },
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: u64, session: rsql.SessionHead },
@@ -1713,6 +1727,7 @@ const due_retries = rsql.Read(.{
 });
 
 const next_scheduled_retry = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
         "AND o.retry_due_at_ms>?1 AND " ++ admitsSql("o.session_ref", "s.provider") ++
@@ -1845,6 +1860,7 @@ fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
 const blocked_operations_sql = blockedOperationsSql("");
 
 const blocked_operation = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT operation.operation_id " ++ blocked_operations_sql,
     .Args = struct {},
     .Row = struct { operation_id: rsql.Positive },

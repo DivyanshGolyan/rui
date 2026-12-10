@@ -12,6 +12,7 @@ const rsql = @import("../rsql.zig");
 const rules = @import("../rules/rule.zig");
 
 const target = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,a.parent_operation_id,op.turn_id,a.attempt_ordinal,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
         rules.render(action.directStop("a")) ++ " AS selected " ++
         "FROM action_operation a JOIN model_call op ON op.operation_id=a.parent_operation_id " ++

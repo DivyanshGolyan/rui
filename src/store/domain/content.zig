@@ -326,6 +326,7 @@ pub noinline fn lookup(a: anytype, value: *Import) void {
 }
 
 const lookup_pair = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT (SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3) AS first," ++
         "(SELECT content_id FROM content WHERE digest=?4 AND byte_length=?5 AND private=?6) AS second",
     .Args = struct { first_digest: [32]u8, first_length: u64, first_private: bool, second_digest: [32]u8, second_length: u64, second_private: bool },
