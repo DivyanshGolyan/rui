@@ -1,5 +1,4 @@
 name: Previous installed-release upgrade
-# Internal candidate acceptance, also available for manual diagnosis.
 on:
   workflow_dispatch:
   workflow_call:
@@ -33,14 +32,11 @@ on:
 
 permissions:
   contents: read
-  # Reads this run's release archives when a promotion supplies them.
   actions: read
 
-# Restore shared compilation inputs without competing with the selected suites.
 cache-mode: read
 
 concurrency:
-  # The caller's name keeps Promote's tiers on one SHA from cancelling each other.
   group: previous-release-upgrade-${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}-${{ inputs.platform || 'both' }}
   cancel-in-progress: true
 
@@ -112,7 +108,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/historical_upgrade_artifact.py "$RUNNER_TEMP/historical-restored"
-      # The checkout still supplies the historical source format and notices.
       - name: Check out the previous known installed build
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,13 +123,6 @@ jobs:
             ${{ runner.temp }}/previous-release/.zig-cache
             ${{ runner.temp }}/previous-release/zig-pkg
           key: rui-previous-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.historical.outputs.compiler }}-${{ steps.historical.outputs.source }}
-      # Setup's restat ran before this restore and only over the candidate's
-      # caches. Without it Zig 0.17.1 misses every restored input
-      # (tests/ci/zig_cache_restat.c) and rebuilds the pinned release whole.
-      # A cache miss above would make the previous build fetch its packages
-      # live, and codeberg outages then fail the gate (#1759). Packages are
-      # content-addressed, so the candidate's restored copies of any shared
-      # hash (translate-c, aro, ...) serve the previous release unchanged.
       - name: Seed the previous release's packages from the candidate's
         if: ${{ steps.historical.outputs.rui == '' }}
         run: |
@@ -155,9 +143,6 @@ jobs:
           mkdir -p "$previous/.zig-cache/h"
           "$RUNNER_TEMP/zig-cache-restat" "$previous/.zig-cache/h" -- \
             "$previous" "$RUNNER_TEMP/rui-zig/lib" "$previous/.zig-cache" "$HOME/.cache/zig"
-      # The historical source pin above tests unsupported-format refusal. Keep
-      # a recent, compatible shipped binary too: its Host must stay running
-      # across the candidate installer, not be stopped by the fixture first.
       - name: Download the running-Host baseline release
         timeout-minutes: 6
         run: |
@@ -188,10 +173,8 @@ jobs:
         if: ${{ inputs.batch-base != '' && runner.os == 'Linux' }}
         uses: ./.github/actions/darwin-tmpdir
       - name: Start detached, then install, save real work, reinstall and restart the same Store
-        # Each check's only copy; steps.py records the failed ones for a promotion to replay.
         timeout-minutes: 45
         env:
-          # A promotion tests its own release executable when the source installer need not run.
           RUI_UNDER_TEST: ${{ steps.release.outputs.rui }}
           PREVIOUS_SOURCE_BUILD: ${{ steps.historical.outputs.rui }}
           BATCH_BASE: ${{ inputs.batch-base }}
