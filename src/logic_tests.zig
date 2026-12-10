@@ -295,6 +295,7 @@ const cores = .{
     .{ "model_refresh_state.zig", @import("model_refresh_state.zig") },
     .{ "model_refusals.zig", @import("model_refusals.zig") },
     .{ "models_dev.zig", @import("models_dev.zig") },
+    .{ "more_lines.zig", @import("more_lines.zig") },
     .{ "mutation_answer.zig", @import("mutation_answer.zig") },
     .{ "mysql_limits.zig", @import("mysql_limits") },
     .{ "mysql_url_value.zig", @import("mysql_url_value.zig") },
