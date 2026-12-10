@@ -1,5 +1,10 @@
 pub const Cursor = enum { none, kept, enter };
 
+pub fn cursor(on: bool, keys_here: bool) Cursor {
+    if (!on) return .none;
+    return if (keys_here) .enter else .kept;
+}
+
 pub const Row = union(enum) {
     inert,
     live: struct { cursor: Cursor = .none, hovered: bool = false, current: bool = false },
@@ -27,12 +32,12 @@ pub fn mark(facts: Row, unicode: bool) []const u8 {
     return if (unicode) "✓" else "+";
 }
 
-pub const Control = struct { cursor: bool = false, active: bool = false, hovered: bool = false, drop: enum { none, near, armed } = .none };
+pub const Control = struct { cursor: Cursor = .none, active: bool = false, hovered: bool = false, drop: enum { none, near, armed } = .none };
 pub const ControlLook = struct { underline: bool, emphasis: bool, tint: enum { none, hover, selection } };
 
 pub fn control(facts: Control) ControlLook {
     return .{
-        .underline = facts.cursor,
+        .underline = facts.cursor == .enter,
         .emphasis = facts.active or facts.drop == .armed,
         .tint = switch (facts.drop) {
             .armed => .selection,
@@ -42,7 +47,7 @@ pub fn control(facts: Control) ControlLook {
     };
 }
 
-test "SUI-247 a control shows the keyboard with an underline, the open one in bold, and is never tinted by the cursor" {
+test "SUI-247 a control shows the keyboard with an underline only while keys are there, the open one in bold, and is never tinted by the cursor" {
     const std = @import("std");
     const Case = struct { facts: Control, look: ControlLook };
     const cases = [_]Case{
@@ -58,20 +63,32 @@ test "SUI-247 a control shows the keyboard with an underline, the open one in bo
         .{ .facts = .{ .active = true, .hovered = true }, .look = .{ .underline = false, .emphasis = true, .tint = .hover } },
         .{ .facts = .{ .active = true, .hovered = true, .drop = .near }, .look = .{ .underline = false, .emphasis = true, .tint = .hover } },
         .{ .facts = .{ .active = true, .hovered = true, .drop = .armed }, .look = .{ .underline = false, .emphasis = true, .tint = .selection } },
-        .{ .facts = .{ .cursor = true }, .look = .{ .underline = true, .emphasis = false, .tint = .none } },
-        .{ .facts = .{ .cursor = true, .drop = .near }, .look = .{ .underline = true, .emphasis = false, .tint = .hover } },
-        .{ .facts = .{ .cursor = true, .drop = .armed }, .look = .{ .underline = true, .emphasis = true, .tint = .selection } },
-        .{ .facts = .{ .cursor = true, .hovered = true }, .look = .{ .underline = true, .emphasis = false, .tint = .hover } },
-        .{ .facts = .{ .cursor = true, .hovered = true, .drop = .near }, .look = .{ .underline = true, .emphasis = false, .tint = .hover } },
-        .{ .facts = .{ .cursor = true, .hovered = true, .drop = .armed }, .look = .{ .underline = true, .emphasis = true, .tint = .selection } },
-        .{ .facts = .{ .cursor = true, .active = true }, .look = .{ .underline = true, .emphasis = true, .tint = .none } },
-        .{ .facts = .{ .cursor = true, .active = true, .drop = .near }, .look = .{ .underline = true, .emphasis = true, .tint = .hover } },
-        .{ .facts = .{ .cursor = true, .active = true, .drop = .armed }, .look = .{ .underline = true, .emphasis = true, .tint = .selection } },
-        .{ .facts = .{ .cursor = true, .active = true, .hovered = true }, .look = .{ .underline = true, .emphasis = true, .tint = .hover } },
-        .{ .facts = .{ .cursor = true, .active = true, .hovered = true, .drop = .near }, .look = .{ .underline = true, .emphasis = true, .tint = .hover } },
-        .{ .facts = .{ .cursor = true, .active = true, .hovered = true, .drop = .armed }, .look = .{ .underline = true, .emphasis = true, .tint = .selection } },
+        .{ .facts = .{ .cursor = .enter }, .look = .{ .underline = true, .emphasis = false, .tint = .none } },
+        .{ .facts = .{ .cursor = .enter, .drop = .near }, .look = .{ .underline = true, .emphasis = false, .tint = .hover } },
+        .{ .facts = .{ .cursor = .enter, .drop = .armed }, .look = .{ .underline = true, .emphasis = true, .tint = .selection } },
+        .{ .facts = .{ .cursor = .enter, .hovered = true }, .look = .{ .underline = true, .emphasis = false, .tint = .hover } },
+        .{ .facts = .{ .cursor = .enter, .hovered = true, .drop = .near }, .look = .{ .underline = true, .emphasis = false, .tint = .hover } },
+        .{ .facts = .{ .cursor = .enter, .hovered = true, .drop = .armed }, .look = .{ .underline = true, .emphasis = true, .tint = .selection } },
+        .{ .facts = .{ .cursor = .enter, .active = true }, .look = .{ .underline = true, .emphasis = true, .tint = .none } },
+        .{ .facts = .{ .cursor = .enter, .active = true, .drop = .near }, .look = .{ .underline = true, .emphasis = true, .tint = .hover } },
+        .{ .facts = .{ .cursor = .enter, .active = true, .drop = .armed }, .look = .{ .underline = true, .emphasis = true, .tint = .selection } },
+        .{ .facts = .{ .cursor = .enter, .active = true, .hovered = true }, .look = .{ .underline = true, .emphasis = true, .tint = .hover } },
+        .{ .facts = .{ .cursor = .enter, .active = true, .hovered = true, .drop = .near }, .look = .{ .underline = true, .emphasis = true, .tint = .hover } },
+        .{ .facts = .{ .cursor = .enter, .active = true, .hovered = true, .drop = .armed }, .look = .{ .underline = true, .emphasis = true, .tint = .selection } },
+        .{ .facts = .{ .cursor = .kept }, .look = .{ .underline = false, .emphasis = false, .tint = .none } },
+        .{ .facts = .{ .cursor = .kept, .drop = .near }, .look = .{ .underline = false, .emphasis = false, .tint = .hover } },
+        .{ .facts = .{ .cursor = .kept, .drop = .armed }, .look = .{ .underline = false, .emphasis = true, .tint = .selection } },
+        .{ .facts = .{ .cursor = .kept, .hovered = true }, .look = .{ .underline = false, .emphasis = false, .tint = .hover } },
+        .{ .facts = .{ .cursor = .kept, .hovered = true, .drop = .near }, .look = .{ .underline = false, .emphasis = false, .tint = .hover } },
+        .{ .facts = .{ .cursor = .kept, .hovered = true, .drop = .armed }, .look = .{ .underline = false, .emphasis = true, .tint = .selection } },
+        .{ .facts = .{ .cursor = .kept, .active = true }, .look = .{ .underline = false, .emphasis = true, .tint = .none } },
+        .{ .facts = .{ .cursor = .kept, .active = true, .drop = .near }, .look = .{ .underline = false, .emphasis = true, .tint = .hover } },
+        .{ .facts = .{ .cursor = .kept, .active = true, .drop = .armed }, .look = .{ .underline = false, .emphasis = true, .tint = .selection } },
+        .{ .facts = .{ .cursor = .kept, .active = true, .hovered = true }, .look = .{ .underline = false, .emphasis = true, .tint = .hover } },
+        .{ .facts = .{ .cursor = .kept, .active = true, .hovered = true, .drop = .near }, .look = .{ .underline = false, .emphasis = true, .tint = .hover } },
+        .{ .facts = .{ .cursor = .kept, .active = true, .hovered = true, .drop = .armed }, .look = .{ .underline = false, .emphasis = true, .tint = .selection } },
     };
-    try std.testing.expectEqual(2 * 2 * 2 * std.enums.values(@FieldType(Control, "drop")).len, cases.len);
+    try std.testing.expectEqual(std.enums.values(Cursor).len * 2 * 2 * std.enums.values(@FieldType(Control, "drop")).len, cases.len);
     for (cases) |case| try std.testing.expectEqual(case.look, control(case.facts));
 }
 

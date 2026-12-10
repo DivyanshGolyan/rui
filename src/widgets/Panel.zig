@@ -612,7 +612,7 @@ fn look(self: *const Self, selected: ?bool, rect: Hover.Rect) vaxis.Style {
 }
 
 fn controlLook(self: *const Self, cursor: bool, rect: Hover.Rect) vaxis.Style {
-    const control = lit.control(.{ .cursor = cursor, .hovered = self.hover.contains(rect) });
+    const control = lit.control(.{ .cursor = if (cursor) .enter else .none, .hovered = self.hover.contains(rect) });
     var drawn = if (control.tint == .hover) self.props.style.hover else self.props.style.ground;
     if (control.underline) drawn.ul_style = .single;
     return drawn;
@@ -1279,7 +1279,7 @@ pub const KeyList = struct {
             const start: u16 = if (control.apart) @max(col, surface.size.width - width) else col;
             const rect: Hover.Rect = .{ .row = row, .col = start, .width = @min(width, surface.size.width - start) };
             const drawn = if (control.idle) quietOn(self.style.quiet, base) else drawn: {
-                const look_ = lit.control(.{ .cursor = buttons.focused == control.id, .hovered = self.hover.contains(rect) });
+                const look_ = lit.control(.{ .cursor = if (buttons.focused == control.id) .enter else .none, .hovered = self.hover.contains(rect) });
                 var style_ = if (look_.tint == .hover) tinted(base, self.style.hover) else base;
                 if (look_.underline) style_.ul_style = .single;
                 break :drawn style_;

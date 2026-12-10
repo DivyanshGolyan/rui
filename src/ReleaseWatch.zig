@@ -14,8 +14,12 @@ download: upgrade.Download = .{},
 version: ?release.Version = null,
 schedule: release_schedule.Schedule = .{},
 
-pub fn poll(self: *Self, init: std.process.Init, now_ms: u64) ?upgrade_status.Version {
+pub fn poll(self: *Self, init: std.process.Init, now_ms: u64) upgrade_status.Release {
     return self.pollWith(init, now_ms, work, gapMs);
+}
+
+pub fn ask(self: *Self, now_ms: u64) void {
+    self.schedule = release_schedule.next(self.schedule, .{ .asked = now_ms });
 }
 
 pub fn settle(self: *Self) void {
@@ -34,7 +38,7 @@ pub fn deinit(self: *Self) void {
 
 const Gap = *const fn (std.Io) u64;
 
-fn pollWith(self: *Self, init: std.process.Init, now_ms: u64, worker: ClientTask.Run, gap: Gap) ?upgrade_status.Version {
+fn pollWith(self: *Self, init: std.process.Init, now_ms: u64, worker: ClientTask.Run, gap: Gap) upgrade_status.Release {
     if (self.task.thread != null and self.task.completed()) {
         const found = if (self.task.join()) |_| self.version else |_| null;
         self.releaseRead();
@@ -54,7 +58,7 @@ fn pollWith(self: *Self, init: std.process.Init, now_ms: u64, worker: ClientTask
             self.schedule = release_schedule.next(self.schedule, .{ .start_failed = .{ .now_ms = now_ms, .gap_ms = gap(init.io) } });
         }
     }
-    return self.schedule.offer;
+    return self.schedule.release();
 }
 
 fn running() ?upgrade_status.Version {
@@ -101,16 +105,16 @@ test "SH-151 settle stops a read in flight and the watch reads no more" {
     var watch: Self = .{};
     defer watch.deinit();
     const offer: upgrade_status.Version = .{ .schema = 999, .patch = 2 };
-    watch.schedule.offer = offer;
+    watch.schedule.latest = .{ .newer = offer };
     Blocked.calls.store(0, .release);
 
-    try std.testing.expectEqual(@as(?upgrade_status.Version, offer), watch.pollWith(init, 0, Blocked.run, hour));
+    try std.testing.expectEqual(@as(?upgrade_status.Version, offer), watch.pollWith(init, 0, Blocked.run, hour).offer());
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &Blocked.calls, Blocked.started);
     watch.settle();
     try std.testing.expect(watch.task.thread == null and watch.schedule.settled);
-    try std.testing.expectEqualDeep(@as(?upgrade_status.Version, offer), watch.schedule.offer);
+    try std.testing.expectEqualDeep(@as(?upgrade_status.Version, offer), watch.schedule.release().offer());
     watch.settle();
-    try std.testing.expectEqualDeep(@as(?upgrade_status.Version, offer), watch.pollWith(init, std.math.maxInt(u32), Blocked.run, hour));
+    try std.testing.expectEqualDeep(@as(?upgrade_status.Version, offer), watch.pollWith(init, std.math.maxInt(u32), Blocked.run, hour).offer());
     try std.testing.expectEqual(@as(usize, 1), Blocked.calls.load(.acquire));
     try std.testing.expect(watch.task.thread == null);
 }
