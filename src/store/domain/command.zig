@@ -1573,8 +1573,7 @@ const settle_owed_stop = rsql.Write(.{
 const cancel_chunk = 13;
 
 const cancel_actions = blk: {
-    // Zig: the comptime branch quota counts every backward branch in this block, and each Write tokenizes its
-    // text several times (stamping, @now, the stamp check) even when the statement table serves it.
+    // Zig: the comptime branch quota counts every backward branch in the block, across every call it makes.
     @setEvalBranchQuota(cancel_chunk * 200_000);
     var writes: [cancel_chunk]type = undefined;
     for (&writes, 1..) |*write, n| write.* = rsql.Write(.{
