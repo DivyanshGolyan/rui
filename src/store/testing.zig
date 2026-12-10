@@ -579,6 +579,7 @@ fn fixtureText(comptime text: [:0]const u8) [:0]const u8 {
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) storage.links().forget();
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
 }
 
@@ -711,6 +712,7 @@ pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NU
 
 pub const sqlite_only = struct {
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
+        storage.links().forget();
         return sqliteExec(storage.sqliteDatabase(), sql, args);
     }
 

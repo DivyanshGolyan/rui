@@ -7,12 +7,6 @@ on:
         type: string
         default: main
         required: true
-      suite:
-        description: Existing native gates, resource workloads, or both
-        type: choice
-        options: [native, resources, all, footprint]
-        default: native
-        required: true
 permissions:
   contents: read
   actions: read
@@ -23,5 +17,3 @@ jobs:
     with:
       platform: linux
       ref: ${{ inputs.ref }}
-      # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
-      suite: ${{ inputs.suite }}

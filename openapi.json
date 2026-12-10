@@ -15026,7 +15026,7 @@
               ],
               "additionalProperties": false
             },
-            "maxItems": 1,
+            "maxItems": 8,
             "uniqueItems": false
           },
           "witnesses": {
@@ -15099,7 +15099,7 @@
               ],
               "additionalProperties": false
             },
-            "maxItems": 1,
+            "maxItems": 8,
             "uniqueItems": false
           }
         },
