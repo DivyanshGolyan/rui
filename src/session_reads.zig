@@ -1119,6 +1119,30 @@ test "SUI-137 a retargeted Store cannot reconcile another Store's same key" {
     try fake_host.withHost(&host, &action);
 }
 
+test "SUI-137 a canonical Store failure on a configure observation fails the inspection" {
+    const Action = struct {
+        fn listing(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, out: *std.Io.Writer, _: *SavedRequests) !void {
+            try out.writeAll("Local handles\n");
+        }
+        pub fn run(_: *@This(), host: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
+            const io = std.testing.io;
+            const paths = try client.resolveClientPaths(io, root);
+            const page = try dir.createFile(io, "inspection", .{ .read = true });
+            defer page.close(io);
+            var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .requests = listing, .files = .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page } } };
+            job.request.configure_keys[0] = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = paths.store_identity };
+            job.request.configure_count = 1;
+            var task: Task = .{ .io = io };
+            try std.testing.expectError(error.CanonicalStoreFailure, inspectPage(&job, &task));
+            try std.testing.expectEqual(@as(usize, 1), host.observed);
+            try std.testing.expectEqual(@as(usize, 0), job.result.configure_resolved_count);
+        }
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 0, .canonical_failure = true };
+    var action: Action = .{};
+    try host.withHost(&action);
+}
+
 pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     try job.env.files.inspection.setLength(task.io, 0);
@@ -1291,7 +1315,7 @@ const FakeHost = struct {
     held: bool = false,
     work_state: ?protocol.WorkState = null,
     refuse_content: bool = false,
-    canonical_content: bool = false,
+    canonical_failure: bool = false,
     drop_content: bool = false,
     content_texts: ?[]const []const u8 = null,
     parts: ?*value_reads.PartsHost = null,
@@ -1397,6 +1421,10 @@ const FakeHost = struct {
         return facts;
     }
 
+    fn respondCanonicalFailure(fd: std.posix.fd_t) void {
+        fake_host.respond(fd, "500 Internal Server Error", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}");
+    }
+
     pub fn answer(self: *FakeHost, fd: std.posix.fd_t) !void {
         var buffer: [8192]u8 = undefined;
         const request = try fake_host.readRequest(fd, &buffer) orelse return;
@@ -1407,6 +1435,7 @@ const FakeHost = struct {
         }
         if (request.is("/v1/observe-command")) {
             self.observed += 1;
+            if (self.canonical_failure) return respondCanonicalFailure(fd);
             const body = self.observation orelse return;
             return fake_host.respond(fd, "200 OK", "application/json", "", body);
         }
@@ -1430,7 +1459,7 @@ const FakeHost = struct {
             self.contents += 1;
             if (self.drop_content) return;
             if (self.refuse_content) return fake_host.refuse(fd, .activity_unavailable, "ContentNotFound");
-            if (self.canonical_content) return fake_host.respond(fd, "500 Internal Server Error", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}");
+            if (self.canonical_failure) return respondCanonicalFailure(fd);
             fake_host.respondContent(fd, if (self.content_texts) |texts| texts[@intCast(position - 1)] else text);
         } else self.others += 1;
     }
@@ -1870,7 +1899,7 @@ test "session_reads optional first message hint reads separately and tolerates r
             try std.testing.expectError(error.CanonicalStoreFailure, readTitleHint(&job, &task));
         }
     };
-    var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1, .canonical_content = true };
+    var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1, .canonical_failure = true };
     var action: Canonical = .{};
     try host.withHost(&action);
     const Disconnect = struct {
