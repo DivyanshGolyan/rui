@@ -134,6 +134,7 @@ test {
     _ = @import("openapi.zig");
     _ = @import("mcp/Exchange.zig");
     _ = @import("mcp/stdio_test.zig");
+    _ = @import("mcp/stdio_process.zig");
     _ = @import("mcp/Call.zig");
     _ = @import("mcp/result_text.zig");
     _ = @import("mcp/result_text_golden_test.zig");
