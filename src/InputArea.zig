@@ -243,6 +243,7 @@ test "InputArea approval has one document title above a choice in the composer's
     var consent: @import("ActionConsent.zig") = .{};
     const document: vxfw.Text = .{ .text = "● Record thirty progress steps\n$ set -eu\n│ printf 'step 01'" };
     var card: PermissionCard = .{ .consent = &consent, .body = document.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    card.present(.{}, true);
     var input: Self = .{ .composer = .{ .editor = &editor }, .permission = &card };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
