@@ -86,7 +86,7 @@ pub const Calls = struct {
 
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, allocator: std.mem.Allocator, io: std.Io, call: store.ReadyAction) Admission {
         if (self.entries.len == 0) {
-            self.entries = allocator.alloc(?*Active, parts.custody.records.len) catch return .retry_later;
+            self.entries = allocator.alloc(?*Active, parts.custody.capacity()) catch return .retry_later;
             @memset(self.entries, null);
         }
         const entry = for (self.entries) |*slot| {

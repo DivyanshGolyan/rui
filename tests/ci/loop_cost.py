@@ -329,14 +329,14 @@ def cpu_halves():
     return set(cpus[:len(cpus) // 2]), set(cpus[len(cpus) // 2:])
 
 
-def measure(rui, engine, agents, turns, cpus, mysql=None):
+def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None):
     sys.path.insert(0, str(ROOT / "tests/integration"))
     sys.argv = [sys.argv[0], str(rui)]
     import h2_fixture
     import host_process
 
     with contextlib.ExitStack() as cleanup:
-        root = Path(tempfile.mkdtemp(prefix="rui-loop-cost-"))
+        root = Path(tempfile.mkdtemp(prefix="rui-loop-cost-", dir=scratch))
         cleanup.callback(shutil.rmtree, root, ignore_errors=True)
         store = root / "store"
         store.mkdir(mode=0o700)
