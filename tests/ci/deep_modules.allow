@@ -168,9 +168,8 @@ shell-decision image_intake.Intake.step 15
 shell-decision installation_path.inspect 13
 shell-decision line_intake.Pool.service 16
 shell-decision mcp/Connection.step 25
-shell-decision mcp/Listing.advance 16
+shell-decision mcp/Listing.advance 12
 shell-decision mcp/Running.start 11
-shell-decision mcp/auth_refresh.refresh 16
 shell-decision mcp/sign_in_flow.run 27
 shell-decision mcp/stdio_process.Child.read 12
 shell-decision mcp/test_server.serveAll 20
@@ -178,8 +177,6 @@ shell-root model_adapter.Preparation.steps 65 resumable request preparation unde
 shell-decision oauth/loopback.wait 23
 shell-decision os/clipboard_image.readLinuxSources 11
 shell-decision os/system_path.read 17
-shell-decision output_decode.Grammar.complete 16
-shell-decision output_decode.classify 12
 shell-decision output_decode.interpret 14
 shell-decision platform.StoreLease.observe 12
 shell-decision platform.missingStoreDestination 15
@@ -187,9 +184,8 @@ shell-decision preferences.saveWithSync 25
 shell-decision process_capture.helperWithClock 25
 shell-decision provider.Reactor.initWithProxy 11
 shell-decision provider.Reactor.nextCompletion 11
-shell-decision provider.Reactor.observe 20
+shell-decision provider.Reactor.observe 18
 shell-decision provider.Transfer.start 16
-shell-decision providers.Headers.initDevice 13
 shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 23
 shell-root server.serve 78 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait

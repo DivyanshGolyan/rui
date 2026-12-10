@@ -1,4 +1,5 @@
 const std = @import("std");
+const catalog_etag = @import("catalog_etag.zig");
 const http = @import("http");
 const named_scratch = @import("named_scratch.zig");
 const protocol = @import("protocol.zig");
@@ -202,7 +203,7 @@ pub fn listingFailure(err: anyerror) protocol.ModelRefreshCause {
 pub const ListingFetch = struct {
     stream: http.Stream,
     finished: bool,
-    etag: ?protocol.Bounded(512) = null,
+    etag: ?catalog_etag.Etag = null,
 
     pub fn answer(self: *const ListingFetch, response: []const u8, not_modified: bool) ![]const u8 {
         if (self.stream.end().?.cause != .complete) return error.ListingTransportFailed;
@@ -557,16 +558,10 @@ pub const Reactor = struct {
     pub fn observe(self: *Reactor, stream: *http.Stream, event: http.Event) http.Verdict {
         for (self.listings.values, ListingSlot.all) |listing, kind| {
             if (listing) |fetch| if (stream == &fetch.stream) {
-                if (kind == .catalog and event == .head and event.head.kind == .final) {
-                    for (event.head.fields) |field| {
-                        if (std.mem.eql(u8, field.name, "etag")) {
-                            if (fetch.etag != null) return .refuse;
-                            var etag: protocol.Bounded(512) = .{};
-                            etag.set(field.value) catch return .refuse;
-                            fetch.etag = etag;
-                        }
-                    }
-                }
+                if (kind == .catalog and event == .head and event.head.kind == .final) switch (catalog_etag.read(fetch.etag, event.head.fields)) {
+                    .keep => |etag| fetch.etag = etag,
+                    .refuse => return .refuse,
+                };
                 return .accept;
             };
         }
@@ -1425,13 +1420,6 @@ test "catalog listing captures a bounded ETag and rejects duplicates without obs
     try std.testing.expectEqualStrings("W/\"catalog\"", fetch.etag.?.slice());
     try std.testing.expectEqual(http.Verdict.refuse, reactor.observe(&fetch.stream, head));
     fetch.etag = null;
-    const oversized: [513]u8 = @splat('x');
-    try std.testing.expectEqual(http.Verdict.refuse, reactor.observe(&fetch.stream, .{ .head = .{
-        .kind = .final,
-        .status = 200,
-        .fields = &.{.{ .name = "etag", .value = &oversized }},
-    } }));
-    try std.testing.expect(fetch.etag == null);
     reactor.listings.set(.catalog, null);
     reactor.listings.set(ListingSlot.ofConnection(1), &fetch);
     try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&fetch.stream, head));
