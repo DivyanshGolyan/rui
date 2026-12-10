@@ -86,7 +86,6 @@ shallow-module tool_record
 shell-decision HostLifecycle.activate 41
 shell-decision HostLifecycle.checkDraftConnection 23
 shell-decision HostLifecycle.observe 17
-shell-decision InputCapture.finishPart 14
 shell-decision Installation.inspectBuild 12
 shell-decision Installation.prepareWithReporter 16
 shell-decision Installation.publishWithReporter 13
@@ -151,7 +150,6 @@ shell-decision failed_responses.retain 24
 shell-decision github_observation_fetch.Fixture.get 13
 shell-decision github_observation_fetch.fetchInternal 60
 shell-decision github_transport.send 12
-shell-decision history_memo.Table.begin 15
 shell-decision host_coordinator.restart 12
 shell-decision host_endpoint.Held.dissolve 13
 shell-decision host_endpoint.censusIn 13
@@ -189,7 +187,7 @@ shell-decision output_decode.Grammar.complete 16
 shell-decision output_decode.classify 12
 shell-decision output_decode.interpret 14
 shell-decision platform.StoreLease.observe 12
-shell-decision platform.missingStoreDestination 15
+shell-decision platform.missingStoreDestination 14
 shell-decision preferences.saveWithSync 25
 shell-decision process_capture.helperWithClock 25
 shell-decision provider.Reactor.initWithProxy 11
@@ -247,8 +245,8 @@ shell-decision store/domain/command.SubmitMessage.step 18
 shell-decision store/domain/command.observeCommand 20
 shell-decision store/domain/configuration.applyContent 15
 shell-decision store/domain/configuration.applyStep 15
-shell-decision store/domain/configuration.validateLane 24
-shell-decision store/domain/configuration.validateModel 14
+shell-decision store/domain/configuration.validateLane 20
+shell-decision store/domain/configuration.validateModel 13
 shell-decision store/domain/configuration.validateStep 16
 shell-decision store/domain/content.importRangeSlot 12
 shell-decision store/domain/history_floor.Preparation.step 15
@@ -262,7 +260,6 @@ shell-decision store/domain/model_settlement.SettleSuccess.step 58
 shell-decision store/domain/model_settlement.Settlement.importBag 12
 shell-decision store/domain/model_settlement.Settlement.recordItem 14
 shell-decision store/domain/reads.activityPage 14
-shell-decision store/domain/session_list_read.readSessionList 14
 shell-decision store/domain/skills.read 13
 shell-decision store/engine/Mysql.control 19
 shell-decision store/engine/Mysql.startPass 29
