@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "start-model",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-model",
+        "size": "140x40",
+        "files": {
+          "png": "start-model@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "467bc253364facabaa5e99e9daa145209543b920",
+        "note": "Empty-chat model word opens the shared Model choice alone above the input",
+        "cells_sha256": "c4226c73d8494987072ba50b21c98259bf9c8b9da295a810fa503cc7efc14624"
+      }
+    },
+    {
+      "name": "start-model",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-model",
+        "size": "46x30",
+        "files": {
+          "png": "start-model@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "467bc253364facabaa5e99e9daa145209543b920",
+        "note": "Empty-chat model word opens the shared Model choice alone above the input",
+        "cells_sha256": "9826be6bd8ed8cbf7fea379057c5a85ec42988e3390b6612a2533e0717da319c"
+      }
+    },
+    {
+      "name": "background-list",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "140x40",
+        "files": {
+          "png": "background-list@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "467bc253364facabaa5e99e9daa145209543b920",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "aeca9fe58673d54077b26928116750858da6f00e0744532b883b48bbdd35cc0f"
+      }
+    },
+    {
+      "name": "background-list",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "46x30",
+        "files": {
+          "png": "background-list@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "467bc253364facabaa5e99e9daa145209543b920",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "476db278b9817df42e6c245b1caeaeb7c1b39a833e7cb6730ec9575000c3bf95"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
