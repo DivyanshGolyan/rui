@@ -257,6 +257,19 @@ test "an I/O helper that only one I/O function in its file calls counts toward t
         "pub fn route(io: std.Io, command: Command, n: u8) !void {\n" ++ six ++ "\n    switch (command) {\n        .read => |r| try onRead(io, r),\n        .write => |*w| return onWrite(io, w),\n    }\n}\n");
 }
 
+test "a test-only caller does not stop an I/O helper folding into its one production caller; a second production caller does" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "pub fn go() void {}\nconst std = @import(\"std\");\n" ++
+        "fn part(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ eleven ++ "\n    return 0;\n}\n" ++
+        "pub fn split(io: std.Io, n: u8) u8 {\n    return part(io, n);\n}\n";
+    try expectKeys(arena.allocator(), &.{"shell.split"}, head ++
+        "fn driver(io: std.Io) u8 {\n    return part(io, 0);\n}\n" ++
+        "test \"fixture\" {\n    _ = driver(undefined);\n}\n");
+    try expectKeys(arena.allocator(), &.{"shell.part"}, head ++
+        "pub fn also(io: std.Io) u8 {\n    return part(io, 0);\n}\n");
+}
+
 test "an I/O helper in another file is that module's own and never folds into its caller" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -350,6 +363,7 @@ test "a condition over comptime parameters, type names and literals decides noth
         .{ .shape = "if (n == limit) noop();", .want = 1 },
         .{ .shape = "if (global_flag) noop();", .want = 1 },
         .{ .shape = "if (other.Thing.count == 0) noop();", .want = 1 },
+        .{ .shape = "if (T.count == 0) noop();", .want = 1 },
         .{ .shape = "if (@sizeOf(T) == 4) noop();", .want = 1 },
         .{ .shape = "if (T == Bytes) {\n        if (n == 0) noop();\n    }", .want = 1 },
         .{ .shape = "switch (@typeInfo(T)) {\n        .int => |info| if (info.signedness == .signed) noop(),\n        else => {},\n    }", .want = 1 },

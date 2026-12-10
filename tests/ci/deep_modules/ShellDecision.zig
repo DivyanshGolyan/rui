@@ -1,24 +1,3 @@
-//! `shell-decision`: a function that does I/O and also makes many decisions.
-//!
-//! Functional core, imperative shell: the code that touches the world (files, sockets, the Store,
-//! threads, the clock) should have few paths, so a handful of integration tests cover it, and the
-//! decisions belong in pure functions that take values and return values. A function does I/O
-//! when it names an `io` value, a `std` namespace that reaches the operating system, or a C
-//! function, or when it calls or names a first-party function that does. Its decisions are its `if`s,
-//! `while`s, `switch`es, `orelse`s, `catch`es, `and`s and `or`s. A `switch` counts once, since it
-//! carries out a decision its operand already holds. `try`, `catch unreachable`, `orelse
-//! unreachable` and a `catch |e| return e` that passes the error on unchanged decide nothing. Nor
-//! does a `catch` whose handler is only an enum literal, such as `read() catch .unreadable`: it
-//! names the failure as a fact for a core to judge, which is the shell's job, since an error cannot
-//! reach a core as a value any other way. A handler of `null`, `false`, `0` or a string still
-//! counts: it stands in a value the success path can give, so the shell picks the fallback.
-//! A handler, a `catch` or the `else |err|` arm of an `if`, also decides nothing when every outcome
-//! passes the captured error on or names one and the same enum literal (`if (err ==
-//! error.OutOfMemory) return err else .unreadable`); one that picks between two facts still counts,
-//! since that choice is a core's. An `if (comptime ...)` and a `while (true)` decide nothing either:
-//! the build decides the first, and the second only repeats, leaving its exits to the `if`s and
-//! `switch`es that take them.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -263,7 +242,6 @@ fn startsWithAny(list: []const []const u8, text: []const u8) bool {
 /// The decisions among a function's body nodes.
 pub fn decisions(arena: Allocator, function: Function, nodes: []const Ast.Node.Index) Allocator.Error!usize {
     const ast = function.ast;
-    // Subtrees that decide nothing: a comptime condition and a handler that only passes on or names a fact.
     var free: std.ArrayList(Ast.Node.Index) = .empty;
     for (nodes) |node| if (freeRegion(function, node)) |region| try free.append(arena, region);
     const repeats = try repeatedHandlers(arena, function, nodes, free.items);
@@ -288,10 +266,12 @@ pub const Function = struct {
     sources: *const Sources,
     item: ItemId,
     comptime_params: []const []const u8,
+    type_params: []const []const u8,
 
     pub fn of(arena: Allocator, sources: *const Sources, items: *const Items.Items, item: ItemId) Allocator.Error!Function {
         const ast = &sources.files[@backingInt(items.get(item).file)].ast;
         var names: std.ArrayList([]const u8) = .empty;
+        var types: std.ArrayList([]const u8) = .empty;
         var buffer: [1]Ast.Node.Index = undefined;
         if (ast.fullFnProto(&buffer, ItemSyntax.protoNode(ast, items.get(item).decl))) |proto| {
             var params = proto.iterate(ast);
@@ -300,13 +280,21 @@ pub const Function = struct {
                 const marked = if (param.comptime_noalias) |token| ast.tokenTag(token) == .keyword_comptime else false;
                 const typed = if (param.type_expr) |type_node| isIdentifier(ast, type_node, "type") else false;
                 if (marked or typed) try names.append(arena, ast.tokenSlice(name));
+                if (typed) try types.append(arena, ast.tokenSlice(name));
             }
         }
-        return .{ .ast = ast, .items = items, .sources = sources, .item = item, .comptime_params = names.items };
+        return .{ .ast = ast, .items = items, .sources = sources, .item = item, .comptime_params = names.items, .type_params = types.items };
     }
 
     fn isComptimeParam(self: Function, name: []const u8) bool {
         for (self.comptime_params) |param| if (std.mem.eql(u8, param, name)) return true;
+        return false;
+    }
+
+    fn isTypeParam(self: Function, node: Ast.Node.Index) bool {
+        if (self.ast.nodeTag(node) != .identifier) return false;
+        const name = self.ast.tokenSlice(self.ast.nodeMainToken(node));
+        for (self.type_params) |param| if (std.mem.eql(u8, param, name)) return true;
         return false;
     }
 
@@ -332,7 +320,7 @@ pub const Function = struct {
             .field_access => {
                 if (self.namesContainer(node)) return true;
                 const base = ast.nodeData(node).node_and_token[0];
-                return !self.namesContainer(base) and self.decidedByBuild(base);
+                return !self.namesContainer(base) and !self.isTypeParam(base) and self.decidedByBuild(base);
             },
             .equal_equal, .bang_equal, .bool_and, .bool_or => {
                 const sides = ast.nodeData(node).node_and_node;
@@ -417,8 +405,6 @@ fn classifies(ast: *const Ast, node: Ast.Node.Index) bool {
     return false;
 }
 
-/// The subtree under `node` that decides nothing, when `node` is an `if (comptime ...)` (its condition), an
-/// `if` whose `else |err|` arm only passes on or names one fact (that arm), or such a `catch` (its handler).
 fn freeRegion(function: Function, node: Ast.Node.Index) ?Ast.Node.Index {
     const ast = function.ast;
     switch (ast.nodeTag(node)) {
