@@ -195,6 +195,10 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         const sqlite_optimize: ?std.builtin.OptimizeMode = if (debug_macos_units and !collecting_store) .ReleaseSafe else null;
         product.configureUnitRoot(b, compile, target, pinned_transport, sqlite_optimize);
     }
+    if (test_filters.len == 0) {
+        const binaries = b.step("unit-binaries", "Install the native and Store unit roots without running them (tests/ci/unit_reach.py runs them)");
+        for (tests) |compile| binaries.dependOn(&b.addInstallArtifact(compile, .{}).step);
+    }
     const native = nativeGroup(b, ci, identities, tests, test_filters.len != 0, &runs);
     runs.set(.native_pair, native.final);
     if (test_filters.len != 0) runs.set(native_group.filtered, native.final);

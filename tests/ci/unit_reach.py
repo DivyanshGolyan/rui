@@ -31,6 +31,7 @@ import live_engines
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGS = {"sqlite": ("test-native", "test-store"), "mysql": ("test-store",)}
+ROOTS = {"test-native": ("unit-native", "native"), "test-store": ("unit-store", "run")}
 
 
 def read_recording(data):
@@ -132,15 +133,28 @@ def leg_environment(leg, environ):
     return dict(kept, **{live_engines.REQUIRE: ",".join(engines)}) if engines else kept
 
 
+def install(prefix, root, *extra):
+    subprocess.run(["zig", "build", "unit-binaries", "--prefix", str(prefix), *extra, "--summary", "line"],
+                   cwd=root, check=True)
+    return Path(prefix) / "bin"
+
+
+def run_root(binaries, target, environ, root):
+    binary, mode = ROOTS[target]
+    command = [sys.executable, "-B", str(Path(root) / "tests/ci/store_shards.py"), mode, str(binaries / binary),
+               "--timeout", "1200"]
+    return subprocess.run(command, cwd=root, env=dict(environ, RUI_TEST_EXACT_INACTIVITY="0")).returncode
+
+
 def run(directory, root, legs, environ):
-    recorded = Path(directory) / "reach"
+    recorded = Path(directory).resolve() / "reach"
+    binaries = install(Path(directory) / "binaries", root, "-j1", f"-Dtest-reach={recorded}")
     maps, failed = {}, []
     for leg in legs:
         shutil.rmtree(recorded, ignore_errors=True)
         recorded.mkdir(parents=True)
         print(f"unit-reach: {leg}", file=sys.stderr, flush=True)
-        command = ["zig", "build", "-j1", *LEGS[leg], f"-Dtest-reach={recorded.resolve()}", "--summary", "line"]
-        if subprocess.run(command, cwd=root, env=leg_environment(leg, environ)).returncode != 0:
+        if any([run_root(binaries, target, leg_environment(leg, environ), root) for target in LEGS[leg]]):
             failed.append(leg)
         maps[leg] = collect(recorded, root)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
@@ -225,13 +239,14 @@ def roots(names):
                                           ("test-store", any(name.startswith("store.") for name in names))) if wanted]
 
 
-def run_named(names, environ, root=ROOT):
+def run_named(binaries, names, environ, root):
     with tempfile.NamedTemporaryFile("w", prefix="rui-touched-", suffix=".txt") as listed:
         listed.write("".join(name + "\n" for name in names))
         listed.flush()
-        command = ["zig", "build", *roots(names), "--summary", "line"]
-        print("+ RUI_UNIT_NAMES=<" + str(len(names)) + " tests> " + " ".join(command), flush=True)
-        return subprocess.run(command, cwd=root, env=dict(environ, RUI_UNIT_NAMES=listed.name)).returncode
+        for target in roots(names):
+            if status := run_root(binaries, target, dict(environ, RUI_UNIT_NAMES=listed.name), root):
+                return status
+    return 0
 
 
 def touched(base, environ, root=ROOT):
@@ -247,16 +262,19 @@ def touched(base, environ, root=ROOT):
         print(f"unit-reach: no unit or Store test runs {path} {name or '(top level)'}", file=sys.stderr)
     print(f"unit-reach: map of {reach['commit'][:12]}; {len(chosen['sqlite'])} tests on SQLite, "
           f"{len(chosen['mysql'])} Store tests on MySQL", flush=True)
-    sqlite = leg_environment("sqlite", environ)
-    if chosen["sqlite"] and (status := run_named(chosen["sqlite"], sqlite, root)):
-        return status
-    if not chosen["mysql"]:
+    if not chosen["sqlite"]:
         return 0
-    if not mysql_reachable(environ):
-        print(f"unit-reach: no MySQL answers at {live_engines.MYSQL_SOCKET}, so CI runs the "
-              f"{len(chosen['mysql'])} Store tests that need it", file=sys.stderr)
-        return 0
-    return run_named(chosen["mysql"], leg_environment("mysql", environ), root)
+    with tempfile.TemporaryDirectory(prefix="rui-unit-binaries-") as prefix:
+        binaries = install(prefix, root)
+        if status := run_named(binaries, chosen["sqlite"], leg_environment("sqlite", environ), root):
+            return status
+        if not chosen["mysql"]:
+            return 0
+        if not mysql_reachable(environ):
+            print(f"unit-reach: no MySQL answers at {live_engines.MYSQL_SOCKET}, so CI runs the "
+                  f"{len(chosen['mysql'])} Store tests that need it", file=sys.stderr)
+            return 0
+        return run_named(binaries, chosen["mysql"], leg_environment("mysql", environ), root)
 
 
 def main(argv):
