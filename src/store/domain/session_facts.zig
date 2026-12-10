@@ -132,12 +132,12 @@ pub const HeadRow = struct {
     owed: bool,
     head: ?rsql.Blob(session_head.encoding.max_bytes),
 
-    pub fn stored(row: *const HeadRow) ?session_head.Head {
+    pub fn stored(row: *const HeadRow) ?session_state.State {
         const bytes = if (row.head) |*bytes| bytes else return null;
         return session_head.encoding.decode(bytes.slice());
     }
 
-    pub fn session(row: *const HeadRow, head: session_head.Head) readiness_rule.Session {
+    pub fn session(row: *const HeadRow, head: session_state.State) readiness_rule.Session {
         return .{
             .provider = null,
             .importing = row.importing,
@@ -200,8 +200,8 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
     };
 }
 
-pub fn headOf(row: *const SessionRow) session_head.Head {
-    const queue: ?session_head.Queue = if (row.queued) |first| .{ .first = first.get(), .last = row.queued_last.?.get() } else null;
+pub fn headOf(row: *const SessionRow) session_state.State {
+    const queue: ?session_state.Queue = if (row.queued) |first| .{ .first = first.get(), .last = row.queued_last.?.get() } else null;
     const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions, .queue = queue };
     return .{ .open_actions = row.open_actions, .queue = queue, .turn = .{
         .id = row.turn_id.?.get(),
@@ -213,9 +213,9 @@ pub fn headOf(row: *const SessionRow) session_head.Head {
 
 pub const Derived = struct {
     ids: []const change_ring.Id,
-    heads: [batch]?session_head.Head = @splat(null),
+    heads: [batch]?session_state.State = @splat(null),
 
-    pub fn found(derived: *const Derived, heads: []session_head.Head) error{CorruptStore}!void {
+    pub fn found(derived: *const Derived, heads: []session_state.State) error{CorruptStore}!void {
         for (heads, derived.heads[0..heads.len]) |*head, read| head.* = read orelse return error.CorruptStore;
     }
 
@@ -258,8 +258,8 @@ const StateSeen = struct { next_position: u64, open: session_state.Open };
 
 pub const HeadOracle = if (@import("builtin").is_test) struct {
     ids: []const change_ring.Id = &.{},
-    derived: [batch]?session_head.Head = @splat(null),
-    stored: [batch]?session_head.Head = @splat(null),
+    derived: [batch]?session_state.State = @splat(null),
+    stored: [batch]?session_state.State = @splat(null),
     encoded: [batch]bool = @splat(false),
     next_position: [batch]u64 = @splat(0),
     state: [batch]?StateSeen = @splat(null),

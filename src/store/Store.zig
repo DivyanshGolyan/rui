@@ -3157,7 +3157,7 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     return err;
 }
 
-pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, heads: []?@import("../session_head.zig").Head) !void {
+pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, heads: []?@import("../session_state.zig").State) !void {
     const entry = try enter(self, .none);
     defer entry.release();
     var a: ReadAccess = .open(&entry);

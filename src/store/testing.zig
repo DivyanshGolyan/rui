@@ -639,7 +639,7 @@ fn rederiveHeads(storage: *Store) !void {
     var start: usize = 0;
     while (start < ids.items.len) : (start += 8) {
         const stop = @min(ids.items.len, start + 8);
-        var heads: [8]?session_head.Head = undefined;
+        var heads: [8]?session_state.State = undefined;
         try store_core.deriveHeadsForTesting(storage, ids.items[start..stop], heads[0 .. stop - start]);
         for (ids.items[start..stop], heads[0 .. stop - start], stored.items[start..stop]) |*id, head, was| {
             const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
