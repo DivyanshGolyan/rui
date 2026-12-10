@@ -228,6 +228,7 @@ def _python(source):
     return spans
 
 
+KEYWORD_OPERATORS = frozenset({"as", "satisfies", "in", "instanceof"})
 TYPE_HEADS = frozenset({"type", "interface", "class", "function", "extends", "implements"})
 
 
@@ -366,7 +367,9 @@ def _can_follow_type_arguments(source, j):
         return True
     if follow in "<>+-":
         return False
-    return "\n" in source[j:at] or not (follow.isalnum() or follow in "_$\"'[{")
+    if "\n" in source[j:at] or _word(source, at) in KEYWORD_OPERATORS:
+        return True
+    return not (follow.isalnum() or follow in "_$\"'[{")
 
 
 def _after_trivia(source, j):
