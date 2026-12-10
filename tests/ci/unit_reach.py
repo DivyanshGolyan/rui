@@ -186,7 +186,7 @@ def select(changes, reach, importers):
     def tests_in(leg, path):
         return {name for name in every(leg, path) if TEST_BLOCK.match(name)}
 
-    for path, (before, after) in sorted(changes.items()):
+    for path, (before, after, mapped) in sorted(changes.items()):
         if not path.endswith(".zig"):
             for owner in sorted(importers.get(path, ())):
                 for leg in legs:
@@ -195,17 +195,18 @@ def select(changes, reach, importers):
         if not path.startswith("src/"):
             continue
         names = changed_functions(before, after)
-        old = {name for _, _, name in functions(before or "")}
-        added = {name for _, _, name in functions(after or "")} - old
-        for test in sorted(name for name in added if TEST_BLOCK.match(name)):
+        current = {name for _, _, name in functions(after or "")}
+        added = current - {name for _, _, name in functions(before or "")}
+        fresh = (added | names) & (current - {name for _, _, name in functions(mapped or "")})
+        for test in sorted(name for name in fresh if TEST_BLOCK.match(name)):
             new_tests.add(test_name(path, test))
-        fallback = sorted(name for name in added if not TEST_BLOCK.match(name))
+        fallback = any(not TEST_BLOCK.match(name) for name in fresh)
         for leg in legs:
             chosen[leg] |= ran(leg, path, every(leg, path) if OUTSIDE in names else names)
             if fallback:
                 for owner in [path, *sorted(importers.get(path, ()))]:
                     chosen[leg] |= ran(leg, owner, tests_in(leg, owner))
-        edited |= {(path, name) for name in names if name != OUTSIDE and not TEST_BLOCK.match(name)}
+        edited |= {(path, name) for name in names - fresh if name != OUTSIDE and not TEST_BLOCK.match(name)}
     chosen["sqlite"] |= new_tests | chosen["mysql"]
     chosen["mysql"] |= {name for name in new_tests if name.startswith("store.")}
     untested = sorted((path, name) for path, name in edited if not any(ran(leg, path, [name]) for leg in legs))
@@ -224,13 +225,22 @@ def git(*arguments, root=ROOT):
     return subprocess.run(["git", *arguments], cwd=root, capture_output=True, text=True, check=True).stdout
 
 
-def working_changes(base, root=ROOT):
+def text_at(commit, path, root):
+    shown = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=root, capture_output=True, text=True)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def working_changes(base, mapped, root=ROOT):
+    if subprocess.run(["git", "cat-file", "-e", f"{mapped}^{{commit}}"], cwd=root, capture_output=True).returncode:
+        subprocess.run(["git", "fetch", "-q", "origin", mapped], cwd=root, capture_output=True)
     changes = {}
     for path in git("diff", "--no-renames", "--name-only", base, root=root).splitlines():
-        shown = subprocess.run(["git", "show", f"{base}:{path}"], cwd=root, capture_output=True, text=True)
+        if not path.endswith(".zig"):
+            changes[path] = (None, None, None)
+            continue
         current = Path(root) / path
-        changes[path] = (shown.stdout if shown.returncode == 0 else None,
-                         current.read_text() if current.is_file() else None)
+        changes[path] = (text_at(base, path, root), current.read_text() if current.is_file() else None,
+                         text_at(mapped, path, root))
     return changes
 
 
@@ -257,7 +267,7 @@ def touched(base, environ, root=ROOT):
         print(f"unit-reach: no {MAP} from main's fixture-reach run (gh could not fetch it); run `zig build test`",
               file=sys.stderr)
         return 1
-    chosen = select(working_changes(base, root), reach, importers_of(tree_graph()))
+    chosen = select(working_changes(base, reach["commit"], root), reach, importers_of(tree_graph()))
     for path, name in chosen["untested"]:
         print(f"unit-reach: no unit or Store test runs {path} {name or '(top level)'}", file=sys.stderr)
     print(f"unit-reach: map of {reach['commit'][:12]}; {len(chosen['sqlite'])} tests on SQLite, "

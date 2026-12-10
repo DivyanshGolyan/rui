@@ -131,8 +131,10 @@ IMPORTERS = {"src/a.zig": {"src/b.zig"}, "src/q.sql": {"src/store/s.zig"}}
 
 class SelectTest(unittest.TestCase):
     def test_cases(self):
-        def edit(old, new):
-            return {"src/a.zig": (A_ZIG, A_ZIG.replace(old, new))}
+        def edit(old, new, mapped=A_ZIG):
+            return {"src/a.zig": (A_ZIG, A_ZIG.replace(old, new), mapped)}
+
+        before_lonely = A_ZIG.split("\nfn lonely")[0] + "\n"
 
         cases = {
             "an edited function runs the tests that ran it": (
@@ -147,18 +149,26 @@ class SelectTest(unittest.TestCase):
             "a new function runs the tests of its file and its importers": (
                 edit("fn lonely", "fn gamma() void {}\n\nfn lonely"), ["a.test.alpha runs", "b.test.calls beta"], [], []),
             "new test blocks run by name, a Store one on MySQL too": (
-                {"src/a.zig": (A_ZIG, A_ZIG.replace("const Box = struct {", "const Box = struct {\n    test \"z\" {\n        _ = 1;\n    }\n")),
-                 "src/store/s.zig": ("", 'test "y" {\n    _ = 1;\n}\n')},
+                {"src/a.zig": (A_ZIG, A_ZIG.replace("const Box = struct {", "const Box = struct {\n    test \"z\" {\n        _ = 1;\n    }\n"), A_ZIG),
+                 "src/store/s.zig": ("", 'test "y" {\n    _ = 1;\n}\n', "")},
                 ["a.Box.test.z", "store.s.test.y"], ["store.s.test.y"], []),
             "an embedded file runs whatever ran its embedder": (
-                {"src/q.sql": ("SELECT 1", "SELECT 2")}, ["store.s.test.mysql only", "store.s.test.x"],
+                {"src/q.sql": (None, None, None)}, ["store.s.test.mysql only", "store.s.test.x"],
                 ["store.s.test.mysql only", "store.s.test.x"], []),
             "an edited function no test ran is named": (
                 edit("return 4;", "return 7;"), [], [], [("src/a.zig", "lonely")]),
             "a comment-only edit runs nothing": (edit("pub fn alpha", "// first\npub fn alpha"), [], [], []),
-            "a Zig file outside src runs nothing": ({"tests/x.zig": ("", "fn x() void {}\n")}, [], [], []),
+            "a Zig file outside src runs nothing": ({"tests/x.zig": ("", "fn x() void {}\n", "")}, [], [], []),
+            "a changed file nothing embeds runs nothing": ({"docs/x.png": (None, None, None)}, [], [], []),
+            "a function newer than the map runs the tests of its file and its importers": (
+                edit("return 4;", "return 7;", mapped=before_lonely), ["a.test.alpha runs", "b.test.calls beta"], [], []),
+            "a test block newer than the map runs by name when edited": (
+                edit("    _ = alpha();", "    _ = alpha() + 1;", mapped=A_ZIG.replace('test "alpha runs"', 'test "alpha ran"')),
+                ["a.test.alpha runs"], [], []),
+            "a file newer than the map counts every edited function as new": (
+                edit("return 4;", "return 7;", mapped=None), ["a.test.alpha runs", "b.test.calls beta"], [], []),
             "a deleted file runs the tests that ran it": (
-                {"src/b.zig": (B_ZIG, None)}, ["b.test.calls beta"], [], []),
+                {"src/b.zig": (B_ZIG, None, B_ZIG)}, ["b.test.calls beta"], [], []),
         }
         for name, (changes, sqlite, mysql, untested) in cases.items():
             with self.subTest(name):
@@ -170,6 +180,37 @@ class SelectTest(unittest.TestCase):
                                           ("src/store/tests/s.zig", "Outer.Inner.test the test", "store.tests.s.Outer.Inner.test.the test")):
             with self.subTest(function):
                 self.assertEqual(unit_reach.test_name(path, function), expected)
+
+
+class WorkingChangesTest(unittest.TestCase):
+    def test_reads_text_only_for_zig_and_the_map_commit_beside_the_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*arguments):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *arguments], cwd=root,
+                                      check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q")
+            (root / "src").mkdir()
+            (root / "src/a.zig").write_text("fn a() void {}\n")
+            git("add", ".")
+            git("commit", "-qm", "map")
+            mapped = git("rev-parse", "HEAD")
+            (root / "src/pixel.png").write_bytes(b"\x89PNG\xff\xfe")
+            (root / "src/a.zig").write_text("fn a() void {}\nfn b() void {}\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (root / "src/pixel.png").write_bytes(b"\x89PNG\x00\xff")
+            (root / "src/a.zig").write_text("fn a() void {}\nfn b() u8 {}\n")
+            (root / "notes.md").write_text("new\n")
+            git("add", "notes.md")
+            self.assertEqual(unit_reach.working_changes(base, mapped, root), {
+                "notes.md": (None, None, None),
+                "src/a.zig": ("fn a() void {}\nfn b() void {}\n", "fn a() void {}\nfn b() u8 {}\n", "fn a() void {}\n"),
+                "src/pixel.png": (None, None, None),
+            })
 
 
 class LegEnvironmentTest(unittest.TestCase):
