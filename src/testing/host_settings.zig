@@ -354,9 +354,9 @@ test "HST connections: command key admission preserves the command without execu
 test "HST connections: SH-154 seal refuses each shape this Rui version does not serve, by name" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { from: []const u8, to: []const u8, field: []const u8, why: []const u8 }{
-        .{ .from = "\"placement\":\"bearer\"", .to = "\"placement\":\"x-api-key\"", .field = "credential", .why = "only as a bearer token" },
         .{ .from = "\"credential\":{\"kind\":\"key\",\"source\":{\"kind\":\"saved\"},\"placement\":\"bearer\"}", .to = "\"credential\":{\"kind\":\"openai-device\",\"client_id\":\"app_x\",\"audience\":\"https://alpha.example/v1\"}", .field = "credential", .why = "openai-responses/2 dialect" },
-        .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}]", .field = "formats", .why = "exactly one format" },
+        .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false},{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}]", .field = "formats", .why = "exactly one format" },
+        .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":true}]", .field = "formats", .why = "web search is served only with a responses format" },
         .{ .from = "\"headers\":[]", .to = "\"headers\":[{\"name\":\"x-t0\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t1\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t2\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t3\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t4\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}}]", .field = "headers", .why = "at most 4 extra headers" },
     };
     for (cases) |case| {
@@ -378,5 +378,27 @@ test "HST connections: SH-154 seal refuses each shape this Rui version does not 
             try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "connections.alpha.credential") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), expected) != null);
         try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), case.why) != null);
+    }
+}
+
+test "HST connections: seal serves one Messages format with its key in either header" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "bearer", "x-api-key" }) |placement| {
+        const messages = try replaced(gpa, alpha_connection, "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", "\"formats\":[{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}]");
+        defer gpa.free(messages);
+        const to = try std.fmt.allocPrint(gpa, "\"placement\":\"{s}\"", .{placement});
+        defer gpa.free(to);
+        const entry = try replaced(gpa, messages, "\"placement\":\"bearer\"", to);
+        defer gpa.free(entry);
+        const text = try connectionDocument(gpa, &.{entry});
+        defer gpa.free(text);
+        const settings = try gpa.create(hs.Settings);
+        defer gpa.destroy(settings);
+        settings.* = .{};
+        defer settings.deinit();
+        var failure: start_report.Failure = .init(.settings_invalid, "");
+        try hs.apply(settings, gpa, text, .file, checks, &failure);
+        try hs.anchor(settings, "/tmp/host-settings");
+        _ = try hs.seal(settings, &failure);
     }
 }

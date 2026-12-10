@@ -60,7 +60,7 @@ fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.S
     defer credentials.deinit();
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    try served.requestHeaders(url, ca_file, null, &credentials, &headers);
+    try served.listingHeaders(url, ca_file, null, &credentials, &headers);
 
     var isolated: Isolated = undefined;
     try isolated.start(allocator, io, ca_file, listing_slot_index, url, &credentials);

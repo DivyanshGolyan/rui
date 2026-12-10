@@ -1457,11 +1457,12 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
     const presentation: providers.Connected.Presentation = .{
         .label = served.label,
         .codec = resolved.codec,
-        .web_search = if (served.endpointFor(.responses)) |endpoint| endpoint.web_search else false,
+        .web_search = if (served.endpointFor(resolved.family)) |endpoint| endpoint.web_search else false,
         .list = switch (served.models.list) {
             .openai => .openai,
             .chatgpt_plan => .chatgpt_plan,
-            .catalog, .anthropic => null,
+            .anthropic => .anthropic,
+            .catalog => null,
         },
     };
     switch (access) {

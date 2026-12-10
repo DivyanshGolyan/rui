@@ -1,6 +1,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const http = @import("http");
+const codecs = @import("codecs.zig");
 const api_key = @import("api_key.zig");
 const codex_auth = @import("codex_auth.zig");
 const codex_credentials = @import("codex_credentials.zig");
@@ -53,7 +54,7 @@ pub const Connected = struct {
                         .plan => .{ .chatgpt_plan = .{ .path = entry.record_path[0..entry.record_len] } },
                         .device => .{ .chatgpt_device = .{ .path = entry.record_path[0..entry.record_len], .refresh = if (entry.fixture) .synthetic else .issuer } },
                     },
-                    .key => .{ .key_file = .{ .key = entry.key.slice(), .fixture = entry.fixture } },
+                    .key => .{ .key_file = .{ .key = entry.key.slice(), .placement = if (policy) |connected| connected.keyPlacement() else .bearer, .fixture = entry.fixture } },
                     .none => .none,
                 },
                 .label = entry.label[0..entry.label_len],
@@ -207,7 +208,7 @@ pub const Credential = union(enum) {
     none,
     chatgpt_device: SignIn,
     chatgpt_plan: SignIn,
-    key_file: struct { key: []const u8, fixture: bool = false },
+    key_file: struct { key: []const u8, placement: connection.Key.Placement = .bearer, fixture: bool = false },
 
     pub const Rejection = union(enum) {
         settle,
@@ -243,7 +244,7 @@ pub const Credential = union(enum) {
             .none => {},
             .chatgpt_device => |sign_in| try headers.initDevice(served_endpoint, ca_file, sign_in, lease.?, shared),
             .chatgpt_plan => |sign_in| try headers.initPlan(served_endpoint, ca_file, sign_in, lease.?, shared),
-            .key_file => |key| try headers.initKey(served_endpoint, ca_file, key.key, key.fixture, shared),
+            .key_file => |key| try headers.initKey(served_endpoint, ca_file, key.key, key.placement, key.fixture, shared),
         }
     }
 
@@ -283,11 +284,26 @@ pub const Credential = union(enum) {
 pub const Listing = enum {
     openai,
     chatgpt_plan,
+    anthropic,
 
     pub fn parse(self: Listing, scratch: std.mem.Allocator, body: []const u8, out: *model_list.IdBuffer) !model_list.Ids {
         return switch (self) {
-            .openai => model_list.parseOpenAi(scratch, body, out),
+            .openai, .anthropic => model_list.parseOpenAi(scratch, body, out),
             .chatgpt_plan => chatgpt_plan_wire.parseModels(scratch, body, out),
+        };
+    }
+
+    pub fn query(self: Listing) []const u8 {
+        return switch (self) {
+            .openai, .chatgpt_plan => "",
+            .anthropic => "?limit=1000",
+        };
+    }
+
+    pub fn header(self: Listing) ?http.Field {
+        return switch (self) {
+            .openai, .chatgpt_plan => null,
+            .anthropic => .{ .name = "anthropic-version", .value = codecs.anthropic_version, .borrowed = true },
         };
     }
 };
@@ -319,7 +335,7 @@ pub const Headers = struct {
         self.credentials = shared_credentials;
         self.credential = shared;
         self.entries[0..3].* = .{
-            .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
+            .{ .name = "authorization", .value = shared.headerValue(.bearer), .sensitive = true, .borrowed = true },
             .{ .name = "chatgpt-account-id", .value = shared.accountId(), .sensitive = true, .borrowed = true },
             .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
@@ -337,23 +353,31 @@ pub const Headers = struct {
         self.credentials = shared_credentials;
         self.credential = shared;
         self.entries[0..2].* = .{
-            .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
+            .{ .name = "authorization", .value = shared.headerValue(.bearer), .sensitive = true, .borrowed = true },
             .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
         self.length = 2;
     }
 
-    fn initKey(self: *Headers, target: []const u8, ca_file: ?[]const u8, key: []const u8, fixture: bool, shared_credentials: *provider_transport.Credentials) !void {
+    fn initKey(self: *Headers, target: []const u8, ca_file: ?[]const u8, key: []const u8, placement: connection.Key.Placement, fixture: bool, shared_credentials: *provider_transport.Credentials) !void {
         try validateKeyEndpoint(target, ca_file, fixture);
         if (!api_key.valid(key)) return error.InvalidCredentialHeader;
         const shared = try shared_credentials.share(key, "");
         self.credentials = shared_credentials;
         self.credential = shared;
         self.entries[0..2].* = .{
-            .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
+            switch (placement) {
+                .bearer => .{ .name = "authorization", .value = shared.headerValue(placement), .sensitive = true, .borrowed = true },
+                .@"x-api-key" => .{ .name = "x-api-key", .value = shared.headerValue(placement), .sensitive = true, .borrowed = true },
+            },
             .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
         self.length = 2;
+    }
+
+    fn add(self: *Headers, field: http.Field) void {
+        self.entries[self.length] = field;
+        self.length += 1;
     }
 
     fn addExtra(self: *Headers, extra: []const connection.Header) error{UnservedHeader}!void {
@@ -397,21 +421,25 @@ pub const Served = struct {
         base: []const u8,
 
         pub fn url(self: ModelDiscovery, allocator: std.mem.Allocator) ![]u8 {
-            return std.fmt.allocPrint(allocator, "{s}/models", .{self.base});
+            return std.fmt.allocPrint(allocator, "{s}/models{s}", .{ self.base, self.listing.query() });
         }
     };
 
     pub fn modelDiscovery(self: Served) ?ModelDiscovery {
-        if (connection.codecFamily(self.codec) != .responses) return null;
         return .{
             .listing = self.list orelse return null,
-            .base = responsesBase(self.endpoint) orelse return null,
+            .base = std.mem.cutSuffix(u8, self.endpoint, connection.codecFamily(self.codec).defaultPath()) orelse return null,
         };
     }
 
     pub fn requestHeaders(self: Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
         try self.credential.fields(url, ca_file, lease, shared, headers);
         if (self.policy) |own| try headers.addExtra(own.headers);
+    }
+
+    pub fn listingHeaders(self: Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
+        try self.requestHeaders(url, ca_file, lease, shared, headers);
+        if (self.modelDiscovery()) |discovery| if (discovery.listing.header()) |field| headers.add(field);
     }
 };
 
@@ -507,6 +535,31 @@ fn testRecord(account_id: []const u8, fedramp: bool, access: []const u8, generat
     return record;
 }
 
+test "a key goes in the header its placement names, and an Anthropic listing asks for every model with its version" {
+    var credentials: provider_transport.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    const cases = [_]struct { placement: connection.Key.Placement, name: []const u8, value: []const u8 }{
+        .{ .placement = .bearer, .name = "authorization", .value = "Bearer sk-ant-test" },
+        .{ .placement = .@"x-api-key", .name = "x-api-key", .value = "sk-ant-test" },
+    };
+    for (cases) |case| {
+        const served: Served = .{ .endpoint = "https://api.anthropic.example/v1/messages", .codec = .@"anthropic-messages/1", .list = .anthropic, .credential = .{ .key_file = .{ .key = "sk-ant-test", .placement = case.placement } } };
+        const discovery = served.modelDiscovery().?;
+        const url = try discovery.url(std.testing.allocator);
+        defer std.testing.allocator.free(url);
+        try std.testing.expectEqualStrings("https://api.anthropic.example/v1/models?limit=1000", url);
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try served.listingHeaders(url, null, null, &credentials, &headers);
+        const fields = headers.fields();
+        try std.testing.expectEqual(@as(usize, 3), fields.len);
+        try std.testing.expectEqualStrings(case.name, fields[0].name);
+        try std.testing.expectEqualStrings(case.value, fields[0].value);
+        try std.testing.expect(fields[0].sensitive);
+        try std.testing.expectEqualStrings("anthropic-version", fields[2].name);
+        try std.testing.expectEqualStrings(codecs.anthropic_version, fields[2].value);
+    }
+}
+
 test "a connection's literal headers follow its credential's, claims and overflow are refused, codec headers are host-owned" {
     var credentials: provider_transport.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     const mine = [_]connection.Header{
@@ -553,7 +606,7 @@ test "an API key goes only over https or to a loopback fixture, with no account"
     {
         var headers: Headers = .{};
         defer headers.deinit();
-        try headers.initKey(own, null, "sk-test", false, &credentials);
+        try headers.initKey(own, null, "sk-test", .bearer, false, &credentials);
         const entries = headers.fields();
         try std.testing.expectEqual(@as(usize, 2), entries.len);
         try std.testing.expectEqualStrings("authorization", entries[0].name);
@@ -565,12 +618,12 @@ test "an API key goes only over https or to a loopback fixture, with no account"
     {
         var headers: Headers = .{};
         defer headers.deinit();
-        try headers.initKey("http://127.0.0.1:9/responses", null, "sk-test", true, &credentials);
+        try headers.initKey("http://127.0.0.1:9/responses", null, "sk-test", .bearer, true, &credentials);
     }
     var refused: Headers = .{};
-    try std.testing.expectError(error.InsecureKeyEndpoint, refused.initKey("http://127.0.0.1:9/responses", null, "sk-test", false, &credentials));
-    try std.testing.expectError(error.InvalidKeyFixtureEndpoint, refused.initKey(own, null, "sk-test", true, &credentials));
-    try std.testing.expectError(error.InvalidCredentialHeader, refused.initKey(own, null, "sk test", false, &credentials));
+    try std.testing.expectError(error.InsecureKeyEndpoint, refused.initKey("http://127.0.0.1:9/responses", null, "sk-test", .bearer, false, &credentials));
+    try std.testing.expectError(error.InvalidKeyFixtureEndpoint, refused.initKey(own, null, "sk-test", .bearer, true, &credentials));
+    try std.testing.expectError(error.InvalidCredentialHeader, refused.initKey(own, null, "sk test", .bearer, false, &credentials));
     try std.testing.expectEqual(@as(?*provider_transport.SharedCredential, null), credentials.head);
 }
 
@@ -598,7 +651,7 @@ test "ChatGPT headers carry the credential, user-agent and FedRAMP fields" {
             for (entries) |entry| try std.testing.expectEqual(entry.name.len + entry.value.len > 16, entry.borrowed);
             const shared = headers.credential.?;
             try std.testing.expectEqualStrings("authorization", entries[0].name);
-            try std.testing.expectEqual(shared.authorization().ptr, entries[0].value.ptr);
+            try std.testing.expectEqual(shared.headerValue(.bearer).ptr, entries[0].value.ptr);
             try std.testing.expectEqualStrings("chatgpt-account-id", entries[1].name);
             try std.testing.expectEqual(shared.accountId().ptr, entries[1].value.ptr);
             try std.testing.expectEqualStrings("user-agent", entries[2].name);
@@ -841,7 +894,7 @@ test "each route says how its model list reads, and a provider's list is live on
     try std.testing.expectEqual(@as(?ListingSlot, null), providers.listingSlot(connection.Name.parse("gamma").?));
 }
 
-test "Draft connection and saved model discovery agree on a Responses sibling" {
+test "Draft connection and saved model discovery agree on a sibling of the format's path" {
     const allocator = std.testing.allocator;
     const name = connection.Name.parse("gateway").?;
     const policy: connection.Connection = .{
@@ -858,7 +911,8 @@ test "Draft connection and saved model discovery agree on a Responses sibling" {
     for ([_]struct { endpoint: []const u8, codec: provider_name.Codec, listing: ?Listing, url: ?[]const u8 }{
         .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"openai-responses/2", .listing = .openai, .url = "https://gateway.example/v1/models" },
         .{ .endpoint = "https://gateway.example/custom", .codec = .@"openai-responses/2", .listing = .openai, .url = null },
-        .{ .endpoint = "https://gateway.example/v1/messages", .codec = .@"anthropic-messages/1", .listing = .openai, .url = null },
+        .{ .endpoint = "https://gateway.example/v1/messages", .codec = .@"anthropic-messages/1", .listing = .openai, .url = "https://gateway.example/v1/models" },
+        .{ .endpoint = "https://gateway.example/v1/messages", .codec = .@"anthropic-messages/1", .listing = .anthropic, .url = "https://gateway.example/v1/models?limit=1000" },
         .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"anthropic-messages/1", .listing = .openai, .url = null },
         .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"openai-responses/2", .listing = null, .url = null },
     }) |row| {

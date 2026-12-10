@@ -188,9 +188,20 @@ pub const Connection = struct {
         };
     }
 
+    pub fn only(self: *const Connection) ?Endpoint {
+        return if (self.formats.len == 1) self.formats[0] else null;
+    }
+
     pub fn onlyResponses(self: *const Connection) ?Endpoint {
-        if (self.formats.len != 1 or self.formats[0].family != .responses) return null;
-        return self.formats[0];
+        const endpoint = self.only() orelse return null;
+        return if (endpoint.family == .responses) endpoint else null;
+    }
+
+    pub fn keyPlacement(self: *const Connection) Key.Placement {
+        return switch (self.credential) {
+            .key => |key| key.placement,
+            .oauth, .@"openai-device", .none => .bearer,
+        };
     }
 
     fn cleartext(self: *const Connection) endpoint_value.Cleartext {
@@ -1418,17 +1429,16 @@ pub const Connections = struct {
     pub fn unserved(self: *const Connections) ?Unserved {
         for (self.entries) |*entry| {
             const name = entry.value.name.slice();
-            const responses = entry.value.onlyResponses() orelse return .{ .name = name, .field = "formats", .why = "this Rui version serves exactly one format, of the responses family" };
+            const format = entry.value.only() orelse return .{ .name = name, .field = "formats", .why = "this Rui version serves exactly one format" };
+            if (format.web_search and format.family != .responses) return .{ .name = name, .field = "formats", .why = "web search is served only with a responses format" };
             if (entry.value.headers.len > max_extra_headers) return .{ .name = name, .field = "headers", .why = "this Rui version serves at most 4 extra headers" };
             for (entry.value.headers) |header| {
                 if (header.from == .claim) return .{ .name = name, .field = "headers", .why = "this Rui version serves only literal extra headers" };
             }
             switch (entry.value.credential) {
-                .key => |key| {
-                    if (key.placement != .bearer) return .{ .name = name, .field = "credential", .why = "this Rui version sends a key only as a bearer token" };
-                },
-                .oauth => if (responses.dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" },
-                .@"openai-device" => if (responses.dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" },
+                .key => {},
+                .oauth => if (format.dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" },
+                .@"openai-device" => if (format.dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" },
                 .none => {},
             }
         }

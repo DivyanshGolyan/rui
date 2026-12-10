@@ -7,6 +7,8 @@ const chat_completions = @import("codecs/chat_completions.zig");
 const messages = @import("codecs/messages.zig");
 const responses = @import("codecs/responses.zig");
 
+pub const anthropic_version = messages.anthropic_version;
+
 fn module(comptime codec: Codec) type {
     return switch (codec) {
         .@"openai-responses/1" => Responses(.one),

@@ -1674,7 +1674,7 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     var source: ?store_module.ModelCatalogSource = null;
     var fields: [1]http.Field = undefined;
     const request_fields: []const http.Field = if (slotConnection(run, kind)) |found| fields: {
-        try found.served.requestHeaders(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
+        try found.served.listingHeaders(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
         work.credential = headers.takeCredential();
         break :fields headers.fields();
     } else fields: {
