@@ -211,13 +211,13 @@ test "an activation refuses a cancel during publication, keeps the receipt befor
 pub const State = struct {
     page: Page = .account,
     attempt: u64 = 0,
-    focus: Control = .chatgpt,
+    focus: ?Control = .chatgpt,
 
     pub fn current(self: State) Page {
         return self.page;
     }
 
-    pub fn focused(self: State) Control {
+    pub fn focused(self: State) ?Control {
         return self.focus;
     }
 
@@ -238,9 +238,10 @@ pub const State = struct {
         };
     }
 
-    fn show(self: *State, page: Page, focus: Control) void {
+    fn show(self: *State, page: Page, focus: ?Control) void {
         self.page = page;
         self.focus = focus;
+        std.debug.assert(if (focus) |control| std.mem.indexOfScalar(Control, self.controls(), control) != null else self.controls().len == 0);
     }
 
     fn start(self: *State, attempt: Attempt) Effect {
@@ -252,7 +253,7 @@ pub const State = struct {
         }, switch (attempt) {
             .browser => .callback,
             .device => .copy_code,
-            else => .back,
+            else => null,
         });
         return .{ .start = attempt };
     }
@@ -262,8 +263,8 @@ pub const State = struct {
             .move => |forward| {
                 const controls_ = self.controls();
                 if (controls_.len == 0) return .none;
-                const at = std.mem.indexOfScalar(Control, controls_, self.focus) orelse 0;
-                self.focus = controls_[if (forward) (at + 1) % controls_.len else (at + controls_.len - 1) % controls_.len];
+                const at = if (self.focus) |control| std.mem.indexOfScalar(Control, controls_, control) else null;
+                self.focus = controls_[if (at) |i| (if (forward) (i + 1) % controls_.len else (i + controls_.len - 1) % controls_.len) else if (forward) 0 else controls_.len - 1];
                 return .none;
             },
             .cancelled => {
@@ -288,7 +289,7 @@ pub const State = struct {
                 self.show(.{ .failed = .{ .failure = failure, .retry = retry } }, .retry);
             },
             .pending => self.show(.pending, .recheck),
-            .connected => self.show(.connected, .close),
+            .connected => self.show(.connected, null),
             .invalid => |field| self.show(.api, switch (field) {
                 .base => .base,
                 .key => .key,
@@ -316,7 +317,7 @@ pub const State = struct {
                     .copy_url => |link| if (self.page == .browser and link.len != 0) return .{ .copy_text = link },
                     .command => |text| if (self.page == .pending) return .{ .copy_text = text },
                     .switch_method => if (self.page == .browser or self.page == .device) {
-                        self.show(.{ .stopping = .method }, .back);
+                        self.show(.{ .stopping = .method }, null);
                         return .cancel;
                     },
                     .retry => if (self.page == .failed) {
@@ -330,7 +331,7 @@ pub const State = struct {
                         .method, .api, .failed => self.show(.account, .chatgpt),
                         .browser, .device, .saving => {
                             const destination: Destination = if (drawn.action == .close) .close else if (self.page == .saving and (self.page.saving == .key or self.page.saving == .recheck)) .account else .method;
-                            self.show(.{ .stopping = destination }, .back);
+                            self.show(.{ .stopping = destination }, null);
                             return .cancel;
                         },
                         .stopping => {},
@@ -448,50 +449,55 @@ test "Sign-in published failures retry existing credentials before either OAuth 
 }
 
 test "Back and Close leave each page for the one before it, through stopping while an attempt runs" {
-    const Want = struct { effect: std.meta.Tag(Effect), page: Page, focus: Control };
+    const Want = struct { effect: std.meta.Tag(Effect), page: Page, focus: ?Control };
     const Row = struct { page: Page, back: Want, close: Want };
     const stays: Page = .{ .stopping = .method };
     const rows = [_]Row{
-        .{ .page = .account, .back = .{ .effect = .close, .page = .account, .focus = .back }, .close = .{ .effect = .close, .page = .account, .focus = .back } },
+        .{ .page = .account, .back = .{ .effect = .close, .page = .account, .focus = null }, .close = .{ .effect = .close, .page = .account, .focus = null } },
         .{ .page = .method, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .none, .page = .account, .focus = .chatgpt } },
         .{ .page = .api, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .none, .page = .account, .focus = .chatgpt } },
         .{ .page = .{ .failed = .{ .failure = .login, .retry = .browser } }, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .none, .page = .account, .focus = .chatgpt } },
-        .{ .page = .browser, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
-        .{ .page = .device, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
-        .{ .page = .{ .saving = .existing }, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
-        .{ .page = .{ .saving = .key }, .back = .{ .effect = .cancel, .page = .{ .stopping = .account }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
-        .{ .page = .{ .saving = .recheck }, .back = .{ .effect = .cancel, .page = .{ .stopping = .account }, .focus = .back }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = .back } },
-        .{ .page = stays, .back = .{ .effect = .none, .page = stays, .focus = .back }, .close = .{ .effect = .none, .page = stays, .focus = .back } },
-        .{ .page = .pending, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .close, .page = .pending, .focus = .back } },
-        .{ .page = .connected, .back = .{ .effect = .close, .page = .connected, .focus = .back }, .close = .{ .effect = .close, .page = .connected, .focus = .back } },
+        .{ .page = .browser, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = null }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = null } },
+        .{ .page = .device, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = null }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = null } },
+        .{ .page = .{ .saving = .existing }, .back = .{ .effect = .cancel, .page = .{ .stopping = .method }, .focus = null }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = null } },
+        .{ .page = .{ .saving = .key }, .back = .{ .effect = .cancel, .page = .{ .stopping = .account }, .focus = null }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = null } },
+        .{ .page = .{ .saving = .recheck }, .back = .{ .effect = .cancel, .page = .{ .stopping = .account }, .focus = null }, .close = .{ .effect = .cancel, .page = .{ .stopping = .close }, .focus = null } },
+        .{ .page = stays, .back = .{ .effect = .none, .page = stays, .focus = null }, .close = .{ .effect = .none, .page = stays, .focus = null } },
+        .{ .page = .pending, .back = .{ .effect = .none, .page = .account, .focus = .chatgpt }, .close = .{ .effect = .close, .page = .pending, .focus = null } },
+        .{ .page = .connected, .back = .{ .effect = .close, .page = .connected, .focus = null }, .close = .{ .effect = .close, .page = .connected, .focus = null } },
     };
     for (rows) |row| for ([_]Action{ .back, .close }) |action| {
         const want = if (action == .back) row.back else row.close;
-        var state: State = .{ .page = row.page, .focus = .back };
+        var state: State = .{ .page = row.page, .focus = null };
         try std.testing.expectEqual(want.effect, std.meta.activeTag(act(&state, action)));
         try std.testing.expectEqualDeep(want.page, state.page);
         try std.testing.expectEqual(want.focus, state.focus);
     };
 }
 
-test "Tab moves to the page's next control and Shift-Tab to the one before, wrapping at either end" {
-    for ([_]Page{ .account, .method, .api, .browser, .device, .pending }) |page| {
-        var state: State = .{ .page = page };
+test "Tab moves to the page's next control and Shift-Tab to the one before, wrapping at either end; with nothing focused they land on the first or last, and a page with no controls keeps nothing focused" {
+    for ([_]Page{ .account, .method, .api, .browser, .device, .{ .stopping = .method }, .{ .saving = .key }, .{ .failed = .{ .failure = .login, .retry = .browser } }, .pending, .connected }) |page| {
+        var state: State = .{ .page = page, .focus = null };
         const controls = state.controls();
+        _ = state.step(.{ .move = true });
+        try std.testing.expectEqual(if (controls.len > 0) @as(?Control, controls[0]) else null, state.focus);
+        state.focus = null;
+        _ = state.step(.{ .move = false });
+        try std.testing.expectEqual(if (controls.len > 0) @as(?Control, controls[controls.len - 1]) else null, state.focus);
         for (controls, 0..) |control, at| {
             state.focus = control;
             _ = state.step(.{ .move = true });
-            try std.testing.expectEqual(controls[(at + 1) % controls.len], state.focus);
+            try std.testing.expectEqual(@as(?Control, controls[(at + 1) % controls.len]), state.focus);
             state.focus = control;
             _ = state.step(.{ .move = false });
-            try std.testing.expectEqual(controls[(at + controls.len - 1) % controls.len], state.focus);
+            try std.testing.expectEqual(@as(?Control, controls[(at + controls.len - 1) % controls.len]), state.focus);
         }
     }
 }
 
 test "keys act on the drawn focused control only while that draw is current, and edit a field or take a paste only while no worker reads the form" {
     const Want = struct { action: ?Action, editable: bool, field: ?Field, paste: Paste = .ignore };
-    const Row = struct { page: Page = .api, focus: Control = .key, drawn: Shown, worker: bool = false, want: Want };
+    const Row = struct { page: Page = .api, focus: ?Control = .key, drawn: Shown, worker: bool = false, want: Want };
     const key_field: Action = .{ .field = .key };
     const rows = [_]Row{
         .{ .drawn = .{ .attempt = 3, .page = .api, .focused = .{ .control = .key, .action = key_field } }, .want = .{ .action = key_field, .editable = true, .field = .key, .paste = .{ .field = .key } } },

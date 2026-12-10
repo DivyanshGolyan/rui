@@ -607,6 +607,7 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
         .field = shown.activeField(self.state, self.task.thread != null),
         .action = shown.focusedAction(self.state),
         .copy = self.layout.drawn.copy,
+        .done = self.state.page == .connected,
     };
     switch (sign_in_keys.take(@import("keypress.zig").signInPress(key), focus)) {
         .none => {},
@@ -828,7 +829,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     var selected: usize = 0;
     for (rows.items, fields, 0..) |row, *field, i| {
         field.* = .{ .label = row.label, .value = row.value, .selectable = row.control != null or row.action != null };
-        if (row.control == self.state.focused()) {
+        if (row.control != null and row.control == self.state.focused()) {
             selected = i;
             self.layout.drawn.focused = if (row.action) |action| .{ .control = row.control.?, .action = action } else null;
         }
