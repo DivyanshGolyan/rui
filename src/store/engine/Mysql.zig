@@ -359,9 +359,8 @@ pub const fence_bytes = blk: {
     break :blk n;
 };
 
-/// The transaction's one ownership check, sent right before its COMMIT: commit_seq cannot be NULL,
-/// so when another Host has opened the Store or committed since, the UPDATE fails and the server
-/// runs nothing after it in the message. It saves the identity marks the transaction took.
+// MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
+// server runs nothing after it in the message.
 fn writeFence(s: *State, marks: ?*const engine.Marks) std.Io.Writer.Error!void {
     const w = s.connection.batch();
     try w.print("UPDATE store SET commit_seq=IF(epoch={d} AND commit_seq={d},commit_seq+1,NULL)", .{ s.epoch, s.commit_seq });

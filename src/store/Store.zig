@@ -3337,7 +3337,6 @@ fn IdentityCeiling(comptime column: Identity) type {
     });
 }
 
-/// The identity marks a MySQL COMMIT saves in its fence: null when the transaction took none.
 pub fn commitMarks(self: *Store, marks: *@import("engine.zig").Marks) ?*const @import("engine.zig").Marks {
     const values = self.identities();
     if (values.taken.count() == 0) return null;
