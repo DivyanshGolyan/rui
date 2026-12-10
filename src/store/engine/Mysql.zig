@@ -361,17 +361,27 @@ pub const fence_bytes = blk: {
 
 // MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
 // server runs nothing after it in the message.
-fn writeFence(s: *State, marks: ?*const engine.Marks) std.Io.Writer.Error!void {
+fn writeSave(s: *State, marks: ?*const engine.Marks) !void {
     const w = s.connection.batch();
     try w.print("UPDATE store SET commit_seq=IF(epoch={d} AND commit_seq={d},commit_seq+1,NULL)", .{ s.epoch, s.commit_seq });
     if (marks) |values| inline for (engine.issued_identities, values) |issued, value| try w.print("," ++ issued.mark() ++ "={d}", .{value});
     try w.writeAll(" WHERE slot=1;");
+    try s.connection.writeCommit();
 }
 
-fn fenceFailed(self: *Mysql, err: Failure) Failure {
-    if (err != error.StatementFailed or self.state.last_error.code != 1048) return err;
-    self.state.failure = error.OwnershipLost;
-    return error.OwnershipLost;
+fn fenceResult(stepped: Failure!u64, code: u16) Failure!void {
+    const changed = stepped catch |err| return if (err == error.StatementFailed and code == 1048) error.OwnershipLost else err;
+    if (changed != 1) return error.OwnershipLost;
+}
+
+fn stepFence(self: *Mysql) Failure!void {
+    const stepped = self.stepWrite();
+    fenceResult(stepped, self.state.last_error.code) catch |err| return self.keepFailure(err);
+}
+
+fn keepFailure(self: *Mysql, err: Failure) Failure {
+    if (err == error.OwnershipLost) self.state.failure = err;
+    return err;
 }
 
 pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!void {
@@ -460,14 +470,10 @@ fn sendPass(self: *Mysql) Failure!void {
             _ = self.state.connection.next() catch {};
             self.state.connection.disconnect();
         }
-        const changed = self.stepWrite() catch |err| return if (fence) self.fenceFailed(err) else err;
+        if (fence) try self.stepFence() else _ = try self.stepWrite();
         self.state.prefix_results -= 1;
         self.state.fence_result -|= 1;
         self.state.commit_result -|= 1;
-        if (fence and changed != 1) {
-            self.state.failure = error.OwnershipLost;
-            return error.OwnershipLost;
-        }
         if (commit) self.committed();
     }
     self.state.statement_done = false;
@@ -651,11 +657,9 @@ pub fn queueCommit(self: *Mysql, marks: ?*const engine.Marks) Failure!void {
         try self.finishPass();
     }
     try self.appendControls();
-    writeFence(self.state, marks) catch return error.BindFailed;
-    self.state.prefix_results += 1;
-    self.state.fence_result = self.state.prefix_results;
-    self.state.connection.writeCommit() catch return error.BindFailed;
-    self.state.prefix_results += 1;
+    writeSave(self.state, marks) catch return error.BindFailed;
+    self.state.fence_result = self.state.prefix_results + 1;
+    self.state.prefix_results += 2;
     self.state.commit_result = self.state.prefix_results;
     self.state.committing = true;
     if (is_test) self.state.testing_shape.controls += 1;
@@ -674,8 +678,7 @@ pub fn appendCommit(self: *Mysql, marks: ?*const engine.Marks) bool {
     std.debug.assert(s.inline_commit == .none);
     if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
     if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
-    writeFence(s, marks) catch return false;
-    s.connection.writeCommit() catch return false;
+    writeSave(s, marks) catch return false;
     s.committing = true;
     s.inline_commit = .buffered;
     return true;
@@ -708,11 +711,7 @@ pub fn keepCommitOut(self: *Mysql) void {
 
 pub fn stepCommit(self: *Mysql) Failure!void {
     const s = self.state;
-    const fenced = self.stepWrite() catch |err| return self.fenceFailed(err);
-    if (fenced != 1) {
-        s.failure = error.OwnershipLost;
-        return error.OwnershipLost;
-    }
+    try self.stepFence();
     _ = try self.stepWrite();
     s.inline_commit = .none;
     self.committed();

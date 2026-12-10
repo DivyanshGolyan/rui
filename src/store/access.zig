@@ -188,6 +188,13 @@ fn refuses(comptime expect: rsql.Expect) bool {
     };
 }
 
+fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_core.IdentityMarks.Args {
+    if (fence_saves_marks or !took) return null;
+    var marks: store_core.IdentityMarks.Args = undefined;
+    inline for (comptime std.enums.values(store_core.Identity)) |column| @field(marks, @tagName(column)) = issued.get(column) - 1;
+    return marks;
+}
+
 fn writesLinks(comptime S: type) bool {
     return @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_link");
 }
@@ -543,14 +550,10 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
             };
-            if (comptime mode != .single) if (!a.store.engine.batches() or a.store.engine.nothingWritten()) {
+            if (comptime mode != .single) {
                 const values = a.store.identities();
-                if (values.taken.count() != 0) {
-                    var marks: store_core.IdentityMarks.Args = undefined;
-                    inline for (comptime std.enums.values(store_core.Identity)) |column| @field(marks, @tagName(column)) = values.next.get(column) - 1;
-                    a.write(store_core.IdentityMarks, marks);
-                }
-            };
+                if (identityMarks(values.taken.count() != 0, values.next, a.store.engine.fenceSavesMarks())) |marks| a.write(store_core.IdentityMarks, marks);
+            }
             const commits = a.bindCommit();
             if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;
@@ -588,7 +591,8 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             if (a.failure != null or !store_core.commitsWithWrites(a.store)) return false;
             const slot = a.reserve() orelse return false;
             var marks: engine.Marks = undefined;
-            if (!a.store.engine.appendCommit(store_core.commitMarks(a.store, &marks))) return false;
+            const values = a.store.identities();
+            if (!a.store.engine.appendCommit(engine.commitMarks(store_core.Identity, values.taken.count() != 0, values.next, &marks))) return false;
             slot.* = .{ .statement = null, .run = runCommit, .target = .{ .none = {} } };
             slot.borrowed = .of(struct {}, &.{});
             a.queued += 1;

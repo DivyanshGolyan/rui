@@ -17,6 +17,12 @@ pub const ControlError = Failure;
 pub const Marks = [schema.issued_identities.len]u64;
 pub const issued_identities = schema.issued_identities;
 
+pub fn commitMarks(comptime Identity: type, took: bool, issued: anytype, marks: *Marks) ?*const Marks {
+    if (!took) return null;
+    inline for (comptime std.enums.values(Identity), 0..) |column, index| marks[index] = issued.get(column) - 1;
+    return marks;
+}
+
 pub const Failure = error{
     StoreConnectionLost,
     CommitOutcomeUnknown,
@@ -92,10 +98,10 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn nothingWritten(e: *const Engine) bool {
+    pub inline fn fenceSavesMarks(e: *const Engine) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.state.begin == .pending,
+            .mysql => |*s| s.state.begin != .pending,
         };
     }
 
