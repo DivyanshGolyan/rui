@@ -743,7 +743,7 @@ const Corpus = struct {
     /// Lists Sessions whose current label holds every word, newest Session first, from
     /// `cursor.labels_before` until the page is full; sets it to 0 once none are left.
     /// Labels are few and short, so this reads them rather than index them.
-    fn labelled(db: *c.sqlite3, words: []const []const u8, cursor: *CursorState, out: *api.Page) !void {
+    fn labelled(db: *c.sqlite3, words: []const search_cursor.Term, cursor: *CursorState, out: *api.Page) !void {
         const stmt = try sqlite.prepare(db, "SELECT session_ref,label,next_position-1,archive_seq IS NOT NULL,created_seq FROM session WHERE label IS NOT NULL AND next_position>1 AND created_seq<?1 ORDER BY created_seq DESC");
         defer _ = c.sqlite3_finalize(stmt);
         try sqlite.bindI64(stmt, 1, cursor.labels_before);
@@ -778,7 +778,7 @@ const Corpus = struct {
         if (!try row(stmt)) cursor.labels_before = 0;
     }
 
-    fn witness(db: *c.sqlite3, key: i64, word: []const u8, words: []const []const u8, out: *api.Witness) !bool {
+    fn witness(db: *c.sqlite3, key: i64, word: search_cursor.Term, words: []const search_cursor.Term, out: *api.Witness) !bool {
         const stmt = try sqlite.prepare(db, "SELECT body,field,part,byte_offset FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid>=?2 AND rowid<?3 ORDER BY rowid LIMIT 1");
         defer _ = c.sqlite3_finalize(stmt);
         var query_buffer: [max_match_query_bytes]u8 = undefined;
@@ -796,7 +796,7 @@ const Corpus = struct {
         return true;
     }
 
-    fn matchText(out: *api.Witness, field: api.Field, part: ?u32, base: u64, body: []const u8, word: []const u8, words: []const []const u8) !bool {
+    fn matchText(out: *api.Witness, field: api.Field, part: ?u32, base: u64, body: []const u8, word: search_cursor.Term, words: []const search_cursor.Term) !bool {
         const found = search_cursor.excerpt(body, word, words) orelse return false;
         out.field = field;
         out.part = part;
@@ -807,7 +807,7 @@ const Corpus = struct {
     }
 
     const LinkedMatch = struct {
-        words: []const []const u8,
+        words: []const search_cursor.Term,
         hit: *api.Hit,
 
         pub fn linkedCall(self: *LinkedMatch, name: []const u8, description: []const u8) !void {
@@ -863,15 +863,16 @@ const Corpus = struct {
         }
     };
 
-    const body_query = "body:\"{s}\"";
+    const body_query = "body:\"{s}\"{s}";
     const linked_query = " OR linked:" ++ linked_marker;
-    const max_match_query_bytes = api.max_query_bytes + body_query.len - "{s}".len + linked_query.len;
+    const max_match_query_bytes = api.max_query_bytes + body_query.len - "{s}{s}".len + "*".len + linked_query.len;
 
-    fn matchQuery(buffer: *[max_match_query_bytes]u8, word: []const u8, include_linked: bool) ![]const u8 {
+    fn matchQuery(buffer: *[max_match_query_bytes]u8, word: search_cursor.Term, include_linked: bool) ![]const u8 {
+        const star: []const u8 = if (word.prefix) "*" else "";
         return if (include_linked)
-            std.fmt.bufPrint(buffer, body_query ++ linked_query, .{word})
+            std.fmt.bufPrint(buffer, body_query ++ linked_query, .{ word.text, star })
         else
-            std.fmt.bufPrint(buffer, body_query, .{word});
+            std.fmt.bufPrint(buffer, body_query, .{ word.text, star });
     }
 
     fn row(stmt: *c.sqlite3_stmt) !bool {
