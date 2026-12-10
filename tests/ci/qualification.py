@@ -4,17 +4,11 @@ import argparse
 import json
 
 
-RESOURCES = (
-    "measure-repeat-work", "measure-admission", "measure-message-admission",
-    "measure-model-dispatch", "measure-model-output", "measure-model-retry",
-    "measure-model-queue", "measure-model-control", "measure-call-classification",
-    "measure-execution-service",
-)
 NATIVE = (
     "check-full", "test-logic", "admission-debug-integration", "dispatch-debug-integration",
     "transport-h2-integration", "codex-h2-integration", "codex-credential-integration",
     "current-facts-integration", "server-delivery-integration", "test-full",
-    "measurement-check", "installer-integration",
+    "installer-integration",
 )
 LINUX_SHARDS = 10
 LONG_GATES = frozenset(("check", "check-full", "test"))
@@ -28,7 +22,7 @@ ISOLATED_MYSQL_TARGETS = frozenset((
 ))
 ISOLATED_CLI_TARGETS = frozenset((
     "chatgpt-login-integration", "codex-credential-integration", "deep-modules", "human-cli-integration",
-    "measurement-check", "public-parts-integration", "skills-integration", "test-logic",
+    "public-parts-integration", "skills-integration", "test-logic",
 ))
 
 
@@ -58,31 +52,21 @@ def shards(targets, platform="linux", limit=LINUX_SHARDS, *, mysql_suites=None, 
 
     if platform == "macos":
         rows = []
-        remaining = [t for t in targets if t not in RESOURCES]
-        if remaining:
-            rows.append(dict(name="native", targets=remaining,
-                             part="both" if split_native_full and "check-full" in remaining else "all",
-                             resource=False, args=[]))
-        rows.extend(shards([t for t in targets if t in RESOURCES], limit=None, mysql_suites=set())["include"])
+        if targets:
+            rows.append(dict(name="native", targets=list(targets),
+                             part="both" if split_native_full and "check-full" in targets else "all"))
         return provision(rows)
     rows, packed = [], []
     for target in targets:
-        if target == "measure-model-output":
-            for scenario in ("growth", "1", "8", "16", "100"):
-                args = ["--growth-only"] if scenario == "growth" else ["--capacity", scenario]
-                rows.append(dict(name=f"{target}-{scenario}", targets=[target],
-                                 part="all", resource=True, args=args))
-        elif target == "check-full":
+        if target == "check-full":
             for part in FULL_PARTS:
-                rows.append(dict(name=matrix_name(target, part), targets=[target], part=part, resource=False, args=[]))
-        elif target in RESOURCES:
-            rows.append(dict(name=target, targets=[target], part="all", resource=True, args=[]))
+                rows.append(dict(name=matrix_name(target, part), targets=[target], part=part))
         else:
             packed.append(target)
     long = [target for target in packed if target in LONG_GATES]
     short = [target for target in packed if target not in LONG_GATES]
     for target in long:
-        rows.append(dict(name=target, targets=[target], part="all", resource=False, args=[]))
+        rows.append(dict(name=target, targets=[target], part="all"))
     if limit is None:
         count = len(short)
     else:
@@ -92,7 +76,7 @@ def shards(targets, platform="linux", limit=LINUX_SHARDS, *, mysql_suites=None, 
         count = max(1, min(len(short), slots))
     for shard in range(count if short else 0):
         members = short[shard::count]
-        rows.append(dict(name="+".join(members), targets=members, part="all", resource=False, args=[]))
+        rows.append(dict(name="+".join(members), targets=members, part="all"))
     return provision(rows)
 
 
@@ -100,7 +84,7 @@ def pack_promotion_callers(matrix):
     packed, separate = [], []
     for row in matrix["include"]:
         callers = row["part"] == "callers" or len(row["targets"]) > 1
-        if callers and not (row["resource"] or row["live_mysql"] or row["live_postgres"] or row.get("groups")):
+        if callers and not (row["live_mysql"] or row["live_postgres"] or row.get("groups")):
             packed.append(row)
         else:
             separate.append(row)
@@ -109,7 +93,7 @@ def pack_promotion_callers(matrix):
     separate.append(dict(
         name="+".join(row["name"] for row in packed),
         targets=sorted({target for row in packed for target in row["targets"]}),
-        part="all", resource=False, args=[], live_mysql=False, live_postgres=False, mysql_dialect=False,
+        part="all", live_mysql=False, live_postgres=False, mysql_dialect=False,
         groups=[{"name": row["name"], "targets": row["targets"], "part": row["part"]} for row in packed],
     ))
     return {"include": separate}
@@ -132,7 +116,7 @@ def isolated_lane(group):
 def pair_promotion_processes(matrix):
     rows = matrix["include"]
     processes = [row for row in rows if isolated_lane(row) == "processes"]
-    engine = [row for row in rows if isolated_lane(row) == "settings" and row["live_mysql"] and not row["resource"]
+    engine = [row for row in rows if isolated_lane(row) == "settings" and row["live_mysql"]
               and not row["live_postgres"] and not row["mysql_dialect"] and not row.get("groups")]
     if len(processes) != 1 or len(engine) != 1:
         return matrix
@@ -147,7 +131,7 @@ def pair_promotion_processes(matrix):
 def pair_promotion_clients(matrix):
     paired = []
     for row in matrix["include"]:
-        if (row["part"] == "all" and "ts-client" in row["targets"] and not row["resource"] and not row["live_postgres"]
+        if (row["part"] == "all" and "ts-client" in row["targets"] and not row["live_postgres"]
                 and not row["mysql_dialect"] and not row.get("groups")):
             cli_targets = [target for target in row["targets"] if target != "ts-client"]
             cli = dict(name="+".join(cli_targets), targets=cli_targets, part="all")
@@ -157,18 +141,10 @@ def pair_promotion_clients(matrix):
     return {"include": paired}
 
 
-def qualification(suite, platform):
-    targets = []
-    if suite in ("footprint", "resources", "all"):
-        resources = RESOURCES[:1] if suite == "footprint" else RESOURCES
-        macos_only = {"measure-admission", "measure-message-admission",
-                      "measure-model-dispatch", "measure-model-retry"}
-        targets.extend(target for target in resources
-                       if platform == "macos" or target not in macos_only)
-    if suite in ("native", "all"):
-        targets.extend(NATIVE)
-        if platform == "linux":
-            targets.extend(("login-signal-integration", "mysql-wire-integration"))
+def qualification(platform):
+    targets = list(NATIVE)
+    if platform == "linux":
+        targets.extend(("login-signal-integration", "mysql-wire-integration"))
     return shards(targets, platform, limit=None)
 
 
@@ -176,10 +152,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--targets", help="JSON target array from select_tests.py")
-    source.add_argument("--suite", choices=("footprint", "resources", "native", "all"))
+    source.add_argument("--native", action="store_true", help="Every native gate")
     parser.add_argument("--platform", choices=("linux", "macos"), default="linux")
     args = parser.parse_args()
-    result = shards(json.loads(args.targets), args.platform) if args.targets is not None else qualification(args.suite, args.platform)
+    result = shards(json.loads(args.targets), args.platform) if args.targets is not None else qualification(args.platform)
     print(json.dumps(result))
 
 

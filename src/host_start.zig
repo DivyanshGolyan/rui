@@ -1517,7 +1517,7 @@ pub fn resolveProviders(init: std.process.Init, settings: *hs.Settings, failure:
                     if (entry.key.source == .default) {
                         try defaultKeySource(init, &entry.key);
                         resolve(init, &entry.key) catch |err| {
-                            if (err == error.ApiKeyMissing) stderr.diagnostic("rui: no OpenAI API key; save one with `" ++ comptime protocol.Provider.openai.facts().login.? ++ "`, then start the Host again.\n", .{});
+                            if (err == error.ApiKeyMissing) stderr.diagnostic("rui: no OpenAI API key; save one with `" ++ comptime protocol.Provider.openai.facts().login ++ "`, then start the Host again.\n", .{});
                             return err;
                         };
                     } else resolve(init, &entry.key) catch |err| return resolutionFailure(failure, "providers." ++ @tagName(provider) ++ ".key", entry.key.source, err);

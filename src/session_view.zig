@@ -1,5 +1,6 @@
 const std = @import("std");
 const duration_text = @import("duration_text.zig");
+const more_lines = @import("more_lines.zig");
 const Caps = @import("terminal.zig").Caps;
 const tool_fold = @import("tool_fold.zig");
 const tool_input = @import("tool_input.zig");
@@ -229,7 +230,7 @@ pub fn UserBody(comptime Sink: type) type {
                 try self.escaped.finish();
                 if (target) |value| {
                     try Text.writeBody(self.output(), "\n");
-                    try writeCollapsed(self.output(), value, Mark.summary ++ "┄ show less" ++ Mark.reset);
+                    try writeCollapsed(self.output(), value, Mark.summary ++ more_lines.mark ++ " show less" ++ Mark.reset);
                     try self.output().feed(Mark.reset);
                     collapsed = true;
                 }
@@ -242,12 +243,8 @@ pub fn UserBody(comptime Sink: type) type {
                 if (self.shown != 0) try Text.writeBody(self.output(), "\n");
                 var count: [96]u8 = undefined;
                 const hidden = self.nonblank - self.shown;
-                var number: [32]u8 = undefined;
-                const summary = try std.fmt.bufPrint(&count, Mark.summary ++ "┄{s}" ++ Mark.reset, .{switch (hidden) {
-                    0 => "",
-                    1 => " 1 more line",
-                    else => try std.fmt.bufPrint(&number, " {d} more lines", .{hidden}),
-                }});
+                var line: [more_lines.max_marker_bytes]u8 = undefined;
+                const summary = try std.fmt.bufPrint(&count, Mark.summary ++ "{s}" ++ Mark.reset, .{if (hidden == 0) more_lines.mark else more_lines.marker(&line, hidden)});
                 if (target) |value| {
                     try writeCollapsed(self.output(), value, summary);
                     try self.output().feed(Mark.reset);
