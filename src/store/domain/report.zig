@@ -930,6 +930,11 @@ pub const WorkRead = struct {
         return &w.count;
     }
 
+    pub fn advanceFor(w: *WorkRead, session: []const u8) !void {
+        w.session = session;
+        try w.advance();
+    }
+
     pub fn advance(w: *WorkRead) !void {
         if (w.stage == .cutoff and w.cutoffApprovalDue()) {
             const row = w.approval.row orelse return error.ActionReadFailed;

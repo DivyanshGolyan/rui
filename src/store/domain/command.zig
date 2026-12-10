@@ -2984,8 +2984,7 @@ fn messageQueue(row: *const message_observation.Row) !AcceptedMessageQueue {
 }
 
 fn readMessageWork(a: *report_domain.ReadAccess, read: *report_domain.WorkRead, session_ref: []const u8, created_at: u64, state: AcceptedMessageQueue.State) !session_work.Work {
-    read.session = session_ref;
-    try read.advance();
+    try read.advanceFor(session_ref);
     try report_domain.readWorks(a, read[0..1]);
     const work = try read.work(created_at, std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
     if (state == .processing and work.turn != state.processing.turn_id) return error.CorruptStore;
