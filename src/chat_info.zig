@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const card_box = @import("card_box.zig");
 const connection_names = @import("connection_names.zig");
@@ -550,7 +551,7 @@ fn folderValue(self: *const Self, ctx: vxfw.DrawContext, room: u16) ![]const u8 
     const shortened = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ path.prefix, path.rest });
     const text = try Panel.displayText(ctx.arena, try safe(ctx.arena, shortened), self.panel.props.unicode);
     if (ctx.stringWidth(text) <= room) return text;
-    const ellipsis = if (self.panel.props.unicode) "…" else "...";
+    const ellipsis = glyphs.of(self.panel.props.unicode).ellipsis;
     const mark_width = ctx.stringWidth(ellipsis);
     if (mark_width > room) return "";
     for (text, 0..) |byte, at| {
@@ -578,7 +579,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     if (!self.read.ready) {
         const caps = self.props.caps;
         const notice: Footer = .{
-            .left = if (self.read.failed()) "Couldn't read chat" else if (caps.unicode) "Loading…" else "Loading...",
+            .left = if (self.read.failed()) "Couldn't read chat" else glyphs.text(caps.unicode, "Loading…"),
             .right = "",
             .left_inset = 3,
             .style = widget_style.of(caps, .{ .colour = .quiet }),
@@ -644,7 +645,7 @@ fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const caps = self.props.caps;
     const name = try safe(ctx.arena, self.title());
-    const refresh_label = if (caps.unicode) " Couldn't refresh · esc " else " Couldn't refresh . esc ";
+    const refresh_label = glyphs.text(caps.unicode, " Couldn't refresh · esc ");
     const show_refresh = self.read.ready and self.read.failed() and
         ctx.max.size().width >= ctx.stringWidth(refresh_label) + 2;
     const footer: Footer = .{

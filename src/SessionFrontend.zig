@@ -1334,7 +1334,7 @@ fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipbo
         .delegated => try self.pasteLocalImage(),
         .failure => |reason| self.notice.update(.{ .post = switch (reason) {
             .text_too_long => refusedNotice(.paste_overflow),
-            .image_too_large => .attention(std.fmt.comptimePrint("Clipboard image exceeds the {d} MB a message carries", .{image_limit / 1_000_000})),
+            .image_too_large => .attention("Clipboard image exceeds the " ++ comptime @import("byte_size.zig").comptimeText(image_limit) ++ " a message carries"),
             .invalid => .attention("Clipboard paste is invalid"),
             .unavailable => .attention("Could not read the clipboard"),
             .timed_out => .attention("Clipboard read timed out"),
@@ -2684,7 +2684,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         const text = try held.rendered(waiting);
         errdefer std.debug.print("waiting frame:\n{s}\n", .{text});
         try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode) "Loading skills…" else "Loading skills...") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode) "Loading skills…" else "Loading skills.") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
         try std.testing.expect(self.menu.drawnPick() == null);
         stage = "settled reply";

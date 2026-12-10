@@ -10,12 +10,8 @@ pub const Method = session_line.Method;
 
 pub const Tone = enum { normal, quiet, attention };
 
-pub const Script = enum { unicode, ascii };
-pub const Glyphs = struct { dot: []const u8, ellipsis: []const u8 };
-pub const glyphs = std.enums.EnumArray(Script, Glyphs).init(.{
-    .unicode = .{ .dot = "·", .ellipsis = session_line.ellipsis },
-    .ascii = .{ .dot = "-", .ellipsis = "." },
-});
+const glyphs = @import("glyphs.zig");
+pub const Script = glyphs.Script;
 
 pub const Call = struct { operation: u64, ordinal: u64 };
 
@@ -104,7 +100,7 @@ const ms_per_s = 1000;
 
 pub const max_dot_bytes = max: {
     var bytes = 0;
-    for (glyphs.values) |set| bytes = @max(bytes, set.dot.len);
+    for (glyphs.table.values) |set| bytes = @max(bytes, set.dot.len);
     break :max bytes;
 };
 const duration_text = @import("duration_text.zig");
@@ -200,7 +196,7 @@ test "SUI-48 work line presents every work state" {
         .{ .state = .{ .bash = .{ .since = test_now_s - 42, .call = 1, .description = bounded(session_work.max_description_bytes, "Run zig build test-store"), .running = 1, .approvals = 0 } }, .conversation = "◝ Run zig build test-store · 42s", .row = "Run zig build test-store", .ascii = "Run zig build test-store" },
         .{ .state = .{ .bash = .{ .since = test_now_s - 72, .call = 0, .description = null, .running = 2, .approvals = 1 } }, .conversation = "◝ Running a command · 1m 12s", .row = "Running a command", .ascii = "Running a command" },
         .{ .state = .{ .approval = .{ .since = test_now_s - 3 * 3600 - 5 * 60 } }, .conversation = "● Needs approval · 3h 5m", .row = "Needs approval", .ascii = "Needs approval", .tone = .attention },
-        .{ .state = .{ .stopping = .{ .since = test_now_s - 9 } }, .conversation = "Stopping…", .row = "Stopping…", .ascii = "Stopping.", .tone = .quiet },
+        .{ .state = .{ .stopping = .{ .since = test_now_s - 9 } }, .conversation = "Stopping…", .row = "Stopping…", .ascii = "Stopping...", .tone = .quiet },
         .{ .state = .{ .finished = .{ .since = 1 } }, .conversation = "", .row = "", .ascii = "" },
         .{ .state = .{ .failed = .{ .since = 1, .code = .{}, .resets_at = null } }, .conversation = "", .row = "", .ascii = "" },
         .{ .state = .{ .stopped = .{ .since = 1, .cause = .stop } }, .conversation = "", .row = "", .ascii = "" },

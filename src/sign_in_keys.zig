@@ -8,7 +8,7 @@ pub const Press = struct {
     pub const Key = enum { quit, escape, tab, shift_tab, enter, backspace, up, down, left, right, copy_code, other };
 };
 
-pub const Focus = struct { field: ?core.Field = null, action: ?core.Action = null, copy: ?core.Code = null };
+pub const Focus = struct { field: ?core.Field = null, action: ?core.Action = null, copy: ?core.Code = null, done: bool = false };
 
 pub const Take = union(enum) {
     none,
@@ -39,7 +39,7 @@ pub fn take(press: Press, focus: Focus) Take {
     return switch (press.key) {
         .up, .left => .{ .move = false },
         .down, .right => .{ .move = true },
-        .enter => if (focus.action) |action| .{ .activate = action } else .none,
+        .enter => if (focus.action) |action| .{ .activate = action } else if (focus.done) .{ .activate = .back } else .none,
         .copy_code => if (focus.copy) |code| .{ .activate = .{ .copy = code } } else .none,
         else => .none,
     };
@@ -53,6 +53,7 @@ test "sign-in keys: global keys first, then the focused field, the callback addr
     const on_connect: Focus = .{ .action = .connect };
     const with_code: Focus = .{ .action = .{ .open = "https://example.test/device" }, .copy = code };
     const nothing: Focus = .{};
+    const done: Focus = .{ .done = true };
     const Row = struct { press: Press, focus: Focus, want: Take };
     const rows = [_]Row{
         .{ .press = .{ .key = .quit }, .focus = in_field, .want = .quit },
@@ -60,6 +61,7 @@ test "sign-in keys: global keys first, then the focused field, the callback addr
         .{ .press = .{ .key = .tab }, .focus = on_callback, .want = .{ .move = true } },
         .{ .press = .{ .key = .shift_tab }, .focus = in_field, .want = .{ .move = false } },
         .{ .press = .{ .key = .escape }, .focus = nothing, .want = .{ .activate = .back } },
+        .{ .press = .{ .key = .enter }, .focus = done, .want = .{ .activate = .back } },
         .{ .press = .{ .key = .enter }, .focus = in_field, .want = .{ .field_enter = .key } },
         .{ .press = .{ .key = .other, .text = "x" }, .focus = in_field, .want = .{ .field_key = .key } },
         .{ .press = .{ .key = .copy_code, .text = "c" }, .focus = in_field, .want = .{ .field_key = .key } },

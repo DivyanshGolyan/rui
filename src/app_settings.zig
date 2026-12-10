@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
@@ -958,7 +959,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const backend = self.backend;
     const offers_add = backend != null and backend.?.edit_connections != null;
     const offers_restart = backend != null and backend.?.restart_host != null;
-    const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
+    const notice = if (self.requests.detail != null) glyphs.text(self.panel.props.unicode, "Reading saved connection…") else if (self.requests.connection_edit) glyphs.text(self.panel.props.unicode, "Saving to Host settings…") else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
     const shown_notice = notice orelse if (offers_add or offers_restart) @as(?[]const u8, "") else null;
     const all = self.connection_rows.withTail(fields, .{
         .add = offers_add,
@@ -1750,7 +1751,7 @@ test "App settings live Memory is optional read-only and independent of saved pr
         for ([_]Case{
             .{ .memory = null, .expected = null },
             .{ .memory = .{ .rui = 38 * view.mib, .tools = null }, .expected = "Memory          rui 38 MB" },
-            .{ .memory = .{ .rui = 38 * view.mib, .tools = 120 * view.mib }, .expected = if (unicode) "Memory          rui 38 MB · tools 120 MB" else "Memory          rui 38 MB . tools 120 MB" },
+            .{ .memory = .{ .rui = 38 * view.mib, .tools = 120 * view.mib }, .expected = if (unicode) "Memory          rui 38 MB · tools 120 MB" else "Memory          rui 38 MB - tools 120 MB" },
             .{ .memory = .{ .rui = 1024 * view.mib, .tools = null }, .expected = "Memory          rui 1.0 GB" },
             .{ .memory = null, .expected = null },
         }) |case| {
@@ -2190,6 +2191,70 @@ test "a signed-in connection's own dialog offers Remove, which asks first and re
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expectEqualDeep(saved.revision, fixture.removed.?.revision);
     try std.testing.expect(fixture.removed.?.name.eql(saved.name));
+}
+
+test "Esc goes back exactly one level from every connection dialog: the question to the form or window it came from, either to the list" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    const frame: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+    var page: Self = .{ .backend = backend };
+    defer page.closeReference();
+    const edge: host_settings.SavedConnection = .{ .name = connection.Name.parse("edge").?, .label = try .from("Gateway"), .revision = @splat(42), .credential = .keyless };
+    const chatgpt: host_settings.SavedConnection = .{ .name = connection.Name.parse("chatgpt").?, .label = try .from("ChatGPT"), .revision = @splat(7), .credential = .sign_in };
+    var snapshot: host_settings.SavedConnections = .{ .len = 2 };
+    snapshot.entries[0] = chatgpt;
+    snapshot.entries[1] = edge;
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    page.updateConnections(.{ .saved = snapshot });
+    _ = try page.widget().draw(frame);
+    try std.testing.expectEqual(Page.connections, page.shownPage());
+
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.connection, page.shownPage());
+    _ = try page.widget().draw(frame);
+    const info = &page.connection_info.?;
+    info.panel.place(info.fields.len + 1);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqual(Page.connection, page.shownPage());
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqual(Page.connections, page.shownPage());
+
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.down);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.enter);
+    page.updateConnections(.{ .detail = .{ .request = fixture.requested_detail.?, .result = .{ .found = .{
+        .name = edge.name,
+        .label = edge.label.slice(),
+        .base_url = "http://localhost:8700/v1",
+        .responses_path = try .from(connection.Family.responses.defaultPath()),
+        .dialect = .@"open-responses/1",
+        .revision = edge.revision,
+        .credential = .keyless,
+    } } } });
+    const editor = page.connection_editor.?;
+    try std.testing.expectEqualStrings("Edit connection", page.edgeLabels().title);
+    _ = try page.widget().draw(frame);
+    editor.panel.place(editor.fields.len + editor.panel.props.actions.len - 1);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqualStrings("Edit connection", page.edgeLabels().title);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqual(Page.connections, page.shownPage());
+    try std.testing.expectEqual(null, fixture.removed);
 }
 
 test "Connection draft Test settlement preserves the current form ticket" {
