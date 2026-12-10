@@ -31,10 +31,10 @@ pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options
 
 pub fn detached(store: []const u8, opened: ?[]const u8, action: ?u64) void {
     const protocol = @import("protocol.zig");
-    const session_notice = @import("session_notice.zig");
+    const resume_notice = @import("resume_notice.zig");
     var buffer: [4 * (4 * (protocol.max_store_bytes + protocol.max_session_bytes) + 128)]u8 = undefined;
     var notice = std.Io.Writer.fixed(&buffer);
-    session_notice.writeDeparture(&notice, .{ .store = store, .opened = opened, .action = action }) catch unreachable;
+    resume_notice.writeDeparture(&notice, .{ .store = store, .opened = opened, .action = action }) catch unreachable;
     _ = @import("stderr.zig").write(notice.buffered());
 }
 

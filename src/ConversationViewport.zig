@@ -1,4 +1,5 @@
 const std = @import("std");
+const more_lines = @import("more_lines.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const vaxis = @import("vaxis");
 const gwidth = @import("terminal_width");
@@ -1106,7 +1107,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var result: Summaries = .{};
             var index = from;
             const end = @min(to, bytes.len);
-            while (std.mem.indexOfPos(u8, bytes[0..end], index, "┄")) |found| : (index = found + 1) {
+            while (std.mem.indexOfPos(u8, bytes[0..end], index, more_lines.mark)) |found| : (index = found + 1) {
                 if (self.styles[found] & run != run) continue;
                 if (found != 0 and self.styles[found - 1] & run == run) continue;
                 result.count += 1;
@@ -1322,7 +1323,7 @@ test "a text cut at any line end and resumed with Resume's escapes styles its re
 
 test "an Action's wrapped description, command and stdin rows carry a wrap mark, so none passes for a field or a new line" {
     const pad: [30]u8 = @splat(' ');
-    const text = comptime lead_quoted("?") ++ " Probe" ++ pad ++ "$ rm -rf x\n  " ++ lead_quoted("$") ++ " echo a" ++ pad ++ "Time limit: 1 min\n  " ++ lead_quoted("│") ++ " x" ++ pad ++ "stdin:\n  Time limit: 5 s\n";
+    const text = comptime lead_quoted("?") ++ " Probe" ++ pad ++ "$ rm -rf x\n  " ++ lead_quoted("$") ++ " echo a" ++ pad ++ "Time limit: 1 min\n  " ++ lead_quoted("│") ++ " x" ++ pad ++ "stdin:\n  Time limit: 5s\n";
     for ([_]bool{ false, true }) |quotes| {
         errdefer std.debug.print("quotes={}\n", .{quotes});
         var view: Sized(256, true) = .{ .quotes = quotes };
@@ -1343,7 +1344,7 @@ test "an Action's wrapped description, command and stdin rows carry a wrap mark,
             try std.testing.expectEqual(@as(usize, 2), spoofs);
             if (from.offset == 0) try std.testing.expectEqualStrings(if (quotes) "┆ $ rm -rf x" else "  $ rm -rf x", test_screen.row(1, &storage));
             var field = false;
-            for (0..drawn.rows) |index| field = field or std.mem.eql(u8, test_screen.row(@intCast(index), &storage), "  Time limit: 5 s");
+            for (0..drawn.rows) |index| field = field or std.mem.eql(u8, test_screen.row(@intCast(index), &storage), "  Time limit: 5s");
             try std.testing.expect(field);
         }
     }

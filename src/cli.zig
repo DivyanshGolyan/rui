@@ -26,6 +26,7 @@ const cli_args = @import("cli_args.zig");
 const cli_invocation = @import("cli_invocation.zig");
 const store_target = @import("store_target.zig");
 const configure_outcome = @import("configure_outcome.zig");
+const host_pause = @import("host_pause.zig");
 const configure_input = @import("configure_input.zig");
 const json_ascii = @import("json_ascii.zig");
 const client = @import("client.zig");
@@ -483,7 +484,7 @@ fn signInNames() defaults_report.Names {
     var names: defaults_report.Names = .{ .shown = undefined, .login = undefined, .choices = comptime joinedProviders("|") };
     for (std.enums.values(protocol.Provider)) |provider| {
         names.shown[@backingInt(provider)] = provider.facts().shown;
-        names.login[@backingInt(provider)] = provider.facts().login orelse "";
+        names.login[@backingInt(provider)] = provider.facts().login;
     }
     return names;
 }
@@ -542,8 +543,8 @@ const PlanShown = struct {
                 \\{s}
                 \\
                 \\If the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.
-                \\If the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.
-                \\Waiting for the browser (Ctrl+C cancels)...
+                \\If the browser ends on a page that cannot load, copy its address and paste it here, then press enter.
+                \\Waiting for the browser (ctrl+c cancels)...
                 \\
             , .{link}),
             .stray_paste => |port| try writer.print("rui: that is not the address the browser ended on. Paste the whole address, which starts with http://127.0.0.1:{d}/auth/callback\n", .{port}),
@@ -572,7 +573,7 @@ const PlanShown = struct {
 
 test "the terminal shows each plan sign-in value in the words the login printed before it took a display" {
     for ([_]struct { chatgpt_plan_login.Shown, []const u8 }{
-        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:\n\nhttps://example.test/x\n\nIf the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.\nWaiting for the browser (Ctrl+C cancels)...\n" },
+        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:\n\nhttps://example.test/x\n\nIf the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press enter.\nWaiting for the browser (ctrl+c cancels)...\n" },
         .{ .{ .stray_paste = 1455 }, "rui: that is not the address the browser ended on. Paste the whole address, which starts with http://127.0.0.1:1455/auth/callback\n" },
         .{ .{ .failed = .{ .invalid_host_id = "/h/host-id" } }, "rui: /h/host-id does not hold a host id Rui wrote; move it aside and sign in again.\n" },
         .{ .{ .failed = .{ .refused = "access_denied" } }, "rui: ChatGPT did not grant the sign-in (access_denied). Nothing was saved.\n" },
@@ -1302,6 +1303,11 @@ fn writeToolsNotice(writer: *std.Io.Writer, outcomes: *const client.ToolsOutcome
     try writer.writeAll("\n");
 }
 
+const pause_refusal_errors: std.enums.EnumArray(host_pause.Refusal, error{ HostInstanceChanged, HostStopUnconfirmed }) = .init(.{
+    .instance_changed = error.HostInstanceChanged,
+    .unavailable = error.HostStopUnconfirmed,
+});
+
 fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.InstanceId, drain_seconds: ?u32) !void {
     const target = explicit_instance orelse switch (client.hostStatus(io, selected)) {
         .ready => |ready| ready.instance,
@@ -1328,20 +1334,11 @@ fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.Inst
         stderr.diagnostic("rui: pause reply unconfirmed ({s}); inspect this Store and retry only the same --instance target. Do not target a replacement implicitly.\n", .{@tagName(caller_error.of(@as(anyerror, err)))});
         return err;
     };
-    switch (outcome) {
-        .acknowledged => try reportPause(io, selected, paths.store_identity.slice(), &hex, product_defaults.host_shutdown_seconds * std.time.ns_per_s, drain_seconds != null),
-        .draining => |until_unix_ms| {
-            const now_ms: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).toMilliseconds()));
-            const left_ns = (until_unix_ms -| now_ms) *| std.time.ns_per_ms;
-            try reportPause(io, selected, paths.store_identity.slice(), &hex, left_ns +| product_defaults.host_shutdown_seconds * std.time.ns_per_s, true);
-        },
-        .instance_changed => {
-            stderr.diagnostic("rui: Host instance changed; replacement was not paused. Inspect rui host status before any new intent.\n", .{});
-            return error.HostInstanceChanged;
-        },
-        .unavailable => {
-            stderr.diagnostic("rui: Host pause unavailable; shutdown/completion unconfirmed. Inspect rui host status; do not switch the retry target.\n", .{});
-            return error.HostStopUnconfirmed;
+    switch (host_pause.land(outcome, std.Io.Clock.real.now(io).toMilliseconds(), drain_seconds != null, product_defaults.host_shutdown_seconds * std.time.ns_per_s)) {
+        .retiring => |retiring| try reportPause(io, selected, paths.store_identity.slice(), &hex, retiring.within_ns, retiring.drained),
+        .refused => |refusal| {
+            stderr.diagnostic("{s}", .{refusal.words()});
+            return pause_refusal_errors.get(refusal);
         },
     }
 }
@@ -1497,14 +1494,43 @@ fn writeRetainedHostNotice(writer: *std.Io.Writer, selector: []const u8, retaine
     try writer.writeByte('\n');
 }
 
-fn loginProvider(name: []const u8, device_code: bool) ?protocol.Provider {
-    const named = std.meta.stringToEnum(protocol.Provider, name) orelse return null;
-    return switch (named) {
-        .chatgpt => if (device_code) .codex else .chatgpt,
-        .codex => .codex,
-        .openai => if (device_code) null else .openai,
-    };
-}
+const LoginRefusal = union(enum) {
+    unknown,
+    key_has_no_name,
+    invalid_name,
+    fixture_needs_browser,
+};
+
+const LoginRoute = union(enum) {
+    refused: LoginRefusal,
+    api_key,
+    browser: struct { record: credential_location.Record, fixture: ?[]const u8 },
+    device: credential_location.Record,
+
+    fn provider(name: []const u8, device_code: bool) ?protocol.Provider {
+        const named = std.meta.stringToEnum(protocol.Provider, name) orelse return null;
+        return switch (named) {
+            .chatgpt => if (device_code) .codex else .chatgpt,
+            .codex => .codex,
+            .openai => if (device_code) null else .openai,
+        };
+    }
+
+    fn of(name: []const u8, device_code: bool, connection_name: ?[]const u8, fixture: ?[]const u8) LoginRoute {
+        const chosen = provider(name, device_code) orelse return .{ .refused = .unknown };
+        const credential = chosen.facts().credential;
+        const record: credential_location.Record = if (connection_name) |given| named: {
+            if (credential == .api_key) return .{ .refused = .key_has_no_name };
+            if (!@import("connection.zig").signInName(given)) return .{ .refused = .invalid_name };
+            break :named .{ .connection = given };
+        } else .{ .provider = chosen };
+        if (fixture) |endpoint| return if (chosen == .chatgpt) .{ .browser = .{ .record = record, .fixture = endpoint } } else .{ .refused = .fixture_needs_browser };
+        return switch (credential) {
+            .api_key => .api_key,
+            .sign_in => if (chosen == .chatgpt) .{ .browser = .{ .record = record, .fixture = null } } else .{ .device = record },
+        };
+    }
+};
 
 test "auth login reads its provider and --device-code as one of the two ways into ChatGPT, or a key" {
     for ([_]struct { []const u8, bool, ?protocol.Provider }{
@@ -1516,32 +1542,69 @@ test "auth login reads its provider and --device-code as one of the two ways int
         .{ "openai", true, null },
         .{ "ChatGPT", false, null },
         .{ "claude", true, null },
-    }) |case| try std.testing.expectEqual(case[2], loginProvider(case[0], case[1]));
+    }) |case| try std.testing.expectEqual(case[2], LoginRoute.provider(case[0], case[1]));
+}
+
+test "auth login routes a key to its own save, a sign-in to the browser or a device code under its provider or a valid connection name, and a fixture only to the browser" {
+    const Row = struct { name: []const u8, device_code: bool = false, connection: ?[]const u8 = null, fixture: ?[]const u8 = null, want: LoginRoute };
+    const rows = [_]Row{
+        .{ .name = "claude", .want = .{ .refused = .unknown } },
+        .{ .name = "openai", .device_code = true, .want = .{ .refused = .unknown } },
+        .{ .name = "openai", .want = .api_key },
+        .{ .name = "openai", .connection = "work", .want = .{ .refused = .key_has_no_name } },
+        .{ .name = "openai", .connection = "Bad Name", .want = .{ .refused = .key_has_no_name } },
+        .{ .name = "openai", .fixture = "http://127.0.0.1:1", .want = .{ .refused = .fixture_needs_browser } },
+        .{ .name = "chatgpt", .want = .{ .browser = .{ .record = .{ .provider = .chatgpt }, .fixture = null } } },
+        .{ .name = "chatgpt", .connection = "work", .want = .{ .browser = .{ .record = .{ .connection = "work" }, .fixture = null } } },
+        .{ .name = "chatgpt", .fixture = "http://127.0.0.1:1", .want = .{ .browser = .{ .record = .{ .provider = .chatgpt }, .fixture = "http://127.0.0.1:1" } } },
+        .{ .name = "chatgpt", .connection = "work", .fixture = "http://127.0.0.1:1", .want = .{ .browser = .{ .record = .{ .connection = "work" }, .fixture = "http://127.0.0.1:1" } } },
+        .{ .name = "chatgpt", .connection = "Work", .want = .{ .refused = .invalid_name } },
+        .{ .name = "chatgpt", .connection = "", .want = .{ .refused = .invalid_name } },
+        .{ .name = "chatgpt", .connection = "chatgpt", .want = .{ .refused = .invalid_name } },
+        .{ .name = "chatgpt", .connection = "codex", .fixture = "http://127.0.0.1:1", .want = .{ .refused = .invalid_name } },
+        .{ .name = "chatgpt", .device_code = true, .want = .{ .device = .{ .provider = .codex } } },
+        .{ .name = "codex", .want = .{ .device = .{ .provider = .codex } } },
+        .{ .name = "codex", .connection = "work", .want = .{ .device = .{ .connection = "work" } } },
+        .{ .name = "codex", .fixture = "http://127.0.0.1:1", .want = .{ .refused = .fixture_needs_browser } },
+        .{ .name = "chatgpt", .device_code = true, .connection = "work", .fixture = "http://127.0.0.1:1", .want = .{ .refused = .fixture_needs_browser } },
+    };
+    for (&rows) |*row| {
+        const got = LoginRoute.of(row.name, row.device_code, row.connection, row.fixture);
+        try std.testing.expectEqual(std.meta.activeTag(row.want), std.meta.activeTag(got));
+        switch (row.want) {
+            .refused => |refusal| try std.testing.expectEqual(refusal, got.refused),
+            .api_key => {},
+            .browser => |browser| {
+                try expectLoginRecord(browser.record, got.browser.record);
+                if (browser.fixture) |want| try std.testing.expectEqualStrings(want, got.browser.fixture.?) else try std.testing.expectEqual(null, got.browser.fixture);
+            },
+            .device => |record| try expectLoginRecord(record, got.device),
+        }
+    }
+}
+
+fn expectLoginRecord(want: credential_location.Record, got: credential_location.Record) !void {
+    try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        .provider => |named| try std.testing.expectEqual(named, got.provider),
+        .connection => |name| try std.testing.expectEqualStrings(name, got.connection),
+    }
 }
 
 fn login(init: std.process.Init, name: []const u8, device_code: bool, connection_name: ?[]const u8, fixture_endpoint: ?[]const u8, comptime exchange: anytype) !void {
-    const provider = loginProvider(name, device_code) orelse return usage();
-    if (provider.facts().login == null) {
-        stderr.diagnostic("rui auth login: {s} has no terminal sign-in yet; nothing was changed.\n", .{provider.facts().shown});
-        return usage();
-    }
-    const record: credential_location.Record = if (connection_name) |given| named: {
-        if (provider == .openai) {
-            stderr.diagnostic("rui auth login: --connection keeps a ChatGPT sign-in under its own name; an API key has none. Nothing was changed.\n", .{});
+    const record = switch (LoginRoute.of(name, device_code, connection_name, fixture_endpoint)) {
+        .refused => |refusal| {
+            switch (refusal) {
+                .unknown, .fixture_needs_browser => {},
+                .key_has_no_name => stderr.diagnostic("rui auth login: --connection keeps a ChatGPT sign-in under its own name; an API key has none. Nothing was changed.\n", .{}),
+                .invalid_name => stderr.diagnostic("rui auth login: --connection names an account: a lowercase letter then lowercase letters, digits and '-', at most {d} bytes, and not codex or chatgpt. Nothing was changed.\n", .{@import("connection.zig").max_name_bytes}),
+            }
             return usage();
-        }
-        if (!@import("connection.zig").signInName(given)) {
-            stderr.diagnostic("rui auth login: --connection names an account: a lowercase letter then lowercase letters, digits and '-', at most {d} bytes, and not codex or chatgpt. Nothing was changed.\n", .{@import("connection.zig").max_name_bytes});
-            return usage();
-        }
-        break :named .{ .connection = given };
-    } else .{ .provider = provider };
-    if (fixture_endpoint) |fixture| return if (provider == .chatgpt) planLogin(init, record, fixture) else usage();
-    switch (provider) {
-        .openai => return saveApiKey(init),
-        .codex => {},
-        .chatgpt => return planLogin(init, record, null),
-    }
+        },
+        .api_key => return saveApiKey(init),
+        .browser => |browser| return planLogin(init, browser.record, browser.fixture),
+        .device => |record| record,
+    };
     var interrupt = LoginInterrupt.init();
     defer interrupt.deinit();
     provider_login.codex(init, record, exchange, struct {
@@ -1635,11 +1698,11 @@ test "a login's default receipt says what changed and, when nothing did, how to 
 
 const device_login_guidance =
     \\The code signs Rui in to your ChatGPT account. Never share it.
-    \\If the page says device code login is off, press Ctrl+C here. Turn on device
+    \\If the page says device code login is off, press ctrl+c here. Turn on device
     \\code authorization for Codex in your ChatGPT security settings, or ask your
     \\workspace admin to allow it. Then run
     \\
-++ protocol.Provider.codex.facts().login.? ++ " again.\n";
+++ protocol.Provider.codex.facts().login ++ " again.\n";
 
 const LoginState = enum(u8) { cancellable, cancelled, publishing };
 var login_state = std.atomic.Value(LoginState).init(.cancellable);
@@ -1683,7 +1746,7 @@ fn saveApiKey(init: std.process.Init) !void {
     var buffer: [api_key.max_key_bytes + 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
     const line: []const u8 = if (stdin.isTty(init.io) catch false) blk: {
-        const entered = TerminalEditor.readSecretLine(init.io, &buffer, "Paste your OpenAI API key, then press Enter (it is not shown): ") catch |err| {
+        const entered = TerminalEditor.readSecretLine(init.io, &buffer, "Paste your OpenAI API key, then press enter (it is not shown): ") catch |err| {
             if (err == error.SecretEntryInterrupted) return error.LoginInterrupted;
             try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
             if (err == error.StreamTooLong) break :blk &buffer;
@@ -2644,8 +2707,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     var captured = try takeCapture(step, client.captureConfigure(io, input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;
-    const tells_person = replay == .generated and interactive;
-    var admitted: ?bool = null;
+    var telling: configure_outcome.Telling = .of(replay == .generated, interactive);
     var reply_buffer: client.ReplyBuffer = .{};
     const reply = blk: {
         defer captured.close(io);
@@ -2653,24 +2715,24 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
         break :blk takeReply(step, sender.sendCaptured(&captured, .{ .map = init.environ_map }, &reply_buffer), &captured);
     } catch |err| {
         if (observed) |outcome| outcome.* = configure_outcome.failed(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, if (step.*) |where| where.mayHaveReachedHost() else false);
-        if (tells_person and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
+        if (telling.failure(err, saved.key.slice())) |report| reportConfigurationFailure(report);
         return err;
     };
     if (observed) |outcome| outcome.* = configure_outcome.of(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, reply.answer);
-    if (tells_person) admitted = @import("mutation_answer.zig").admitted(reply.answer);
-    writeMutationReply(io, reply, if (tells_person) .interactive_configuration else .json, replay) catch |err| {
-        if (tells_person and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
+    telling.heard(reply.answer);
+    writeMutationReply(io, reply, if (telling.toPerson()) .interactive_configuration else .json, replay) catch |err| {
+        if (telling.failure(err, saved.key.slice())) |report| reportConfigurationFailure(report);
         return err;
     };
-    if (tells_person) if (requester.cancellation) |token| if (token.stopped.load(.acquire)) {
-        stderr.diagnostic("rui: Configuration {s}; use rui request inspect {s} to inspect the same saved admission.\n", .{ configure_outcome.verdict(admitted.?), saved.key.slice() });
+    if (requester.cancellation) |token| if (telling.stopped(token.stopped.load(.acquire))) |verdict| {
+        stderr.diagnostic("rui: Configuration {s}; use rui request inspect {s} to inspect the same saved admission.\n", .{ verdict, saved.key.slice() });
     };
     return reply.isAccepted();
 }
 
-fn reportConfigurationFailure(err: anyerror, admitted: ?bool, key: []const u8) void {
-    if (admitted == null) recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
-    stderr.diagnostic("{f}", .{configure_outcome.FailureReport{ .admitted = admitted, .code = @tagName(caller_error.of(err)), .key = key }});
+fn reportConfigurationFailure(report: configure_outcome.FailureReport) void {
+    if (report.unconfirmed()) recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
+    stderr.diagnostic("{f}", .{report});
 }
 
 const StartMessage = struct {

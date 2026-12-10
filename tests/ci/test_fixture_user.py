@@ -317,10 +317,9 @@ class FixtureUserTest(unittest.TestCase):
             tools = parent / "tools"
             found = {fixture_user.PYTHON: install(tools, fixture_user.PYTHON, "bin/python3.12", "lib/python3.12/os.py",
                                                   lambda program, home: f"{program}\n{home}"),
-                     "zig": zig(tools),
-                     "go": install(tools, "go", "bin/go", "src/runtime/runtime.go", lambda program, home: str(home))}
+                     "zig": zig(tools)}
             (parent / "shims").mkdir()
-            for tool in ("zig", "go"):
+            for tool in ("zig",):
                 (parent / "shims" / tool).write_text(f"#!/bin/sh\nexec '{found[tool]}' \"$@\"\n")
                 (parent / "shims" / tool).chmod(0o755)
             return found
@@ -442,9 +441,6 @@ class FixtureUserTest(unittest.TestCase):
             "Python in /bin": ("/bin/python3.12", "/usr"),
             "Zig in /usr/local/bin, lib in /usr/local/lib/zig": ("/usr/local/bin/zig", "/usr/local/lib/zig"),
             "Zig in /usr/bin": ("/usr/bin/zig", "/usr/lib/zig"),
-            "Go in /usr/bin": ("/usr/bin/go", "/usr/lib/go"),
-            "Go in /usr/local/go": ("/usr/local/go/bin/go", "/usr/local/go"),
-            "Go in /usr/lib/go": ("/usr/lib/go-1.27/bin/go", "/usr/lib/go-1.27"),
         }
         for name, (binary, tree) in cases.items():
             with self.subTest(name):
@@ -468,17 +464,12 @@ class FixtureUserTest(unittest.TestCase):
         base = self.root.resolve()
         zon = answers(base / "zon/zig", f'.{{\n    .zig_exe = "{base}/zon/zig",\n    .lib_dir = "{base}/zon/lib",\n}}')
         json = answers(base / "json/bin/zig", f'{{\n "zig_exe": "{base}/json/bin/zig",\n "lib_dir": "{base}/json/lib/zig"\n}}')
-        go = answers(base / "go/bin/go", f"{base}/go")
         cases = {
             "zig in ZON": (zon, Install(zon, (base / "zon/lib",))),
             "zig in JSON from a prefix": (json, Install(json, (base / "json/lib/zig",))),
             "zig behind a shim": (shim("zig-shim", "zig", json), Install(json, (base / "json/lib/zig",))),
-            "go": (go, Install(go, (base / "go",))),
-            "go behind a shim": (shim("go-shim", "go", go), Install(go, (base / "go",))),
             "zig without zig_exe": (answers(base / "no-exe/zig", f'.{{ .lib_dir = "{base}/zon/lib" }}'), None),
             "zig silent": (answers(base / "zig-silent/zig", ""), None),
-            "go silent": (answers(base / "go-silent/go", ""), None),
-            "go whose GOROOT has no bin/go": (answers(base / "go-empty/go", f"{base}/zon"), None),
         }
         for name, (found, expected) in cases.items():
             with self.subTest(name):
@@ -488,7 +479,6 @@ class FixtureUserTest(unittest.TestCase):
                 else:
                     self.assertEqual(fixture_user.find_tool(found.name, str(found.parent)), expected)
         self.assertEqual(Install(base / "json/bin/zig", (base / "json/lib/zig",)).root, base / "json")
-        self.assertEqual(Install(go, (base / "go",)).parts, (base / "go",))
 
     def git(self, *args):
         return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",

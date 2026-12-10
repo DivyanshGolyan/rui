@@ -1,6 +1,8 @@
 const std = @import("std");
+const more_lines = @import("more_lines.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const tool_fold = @import("tool_fold.zig");
+const duration_text = @import("duration_text.zig");
 const vaxis = @import("vaxis");
 const unicode = @import("terminal_unicode");
 const viewport = @import("ConversationViewport.zig");
@@ -982,10 +984,10 @@ pub const Window = struct {
 
     fn buildHeader(self: *const Window, presentation: Presentation, group: tool_fold.Group, open: bool, timed: bool) FoldDoc {
         var doc = self.foldDoc();
-        var seconds: [8]u8 = undefined;
+        var seconds: [duration_text.max_one_bytes]u8 = undefined;
         const glyph: []const u8 = if (presentation.unicode) (if (open) "▾" else "✓") else (if (open) "v" else "+");
         appendFmt(&doc, "\x1b[90m{s} {d} steps", .{ glyph, group.count });
-        if (timed) appendFmt(&doc, " · {s}", .{tool_fold.span(group.seconds, &seconds)});
+        if (timed) appendFmt(&doc, " · {s}", .{duration_text.one(&seconds, group.seconds)});
         doc.append("\x1b[0m\n") catch unreachable;
         doc.prepare() catch unreachable;
         return doc;
@@ -1015,8 +1017,8 @@ pub const Window = struct {
 
     fn stepLine(self: *const Window, index: usize, line: usize, start: usize, end: usize, marker: []const u8, layout: viewport.Layout, timed: bool) FoldLine {
         var doc = self.foldDoc();
-        var seconds: [8]u8 = undefined;
-        const duration: []const u8 = if (timed) tool_fold.span(tool_fold.stepSeconds(self.foldRows(), index), &seconds) else "";
+        var seconds: [duration_text.max_one_bytes]u8 = undefined;
+        const duration: []const u8 = if (timed) duration_text.one(&seconds, tool_fold.stepSeconds(self.foldRows(), index)) else "";
         const used = marker_cells + self.document.cellsBetween(start, end) + duration.len;
         const pad = @as(usize, layout.width) -| used;
         const fits = timed and pad >= 1 and pad <= fold_pad.len;
@@ -1220,7 +1222,8 @@ pub const Window = struct {
         const hidden_bytes = bytes[head..];
         const hidden = std.mem.count(u8, hidden_bytes, "\n") + @intFromBool(hidden_bytes.len != 0 and hidden_bytes[hidden_bytes.len - 1] != '\n');
         var result: Plan = .{ .head = head, .length = undefined };
-        const marker = std.fmt.bufPrint(&result.marker, "{s}┄ {d} more line{s}\n", .{ if (head != 0 and bytes[head - 1] == '\n') "" else "\n", hidden, if (hidden == 1) "" else "s" }) catch unreachable;
+        var line: [more_lines.max_marker_bytes]u8 = undefined;
+        const marker = std.fmt.bufPrint(&result.marker, "{s}{s}\n", .{ if (head != 0 and bytes[head - 1] == '\n') "" else "\n", more_lines.marker(&line, hidden) }) catch unreachable;
         result.marker_length = marker.len;
         result.length = head + marker.len;
         return result;

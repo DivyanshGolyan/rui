@@ -1,4 +1,5 @@
 const std = @import("std");
+const more_lines = @import("more_lines.zig");
 const tool_fold = @import("tool_fold.zig");
 const fake_host = @import("testing/fake_host.zig");
 const client = @import("client.zig");
@@ -739,7 +740,7 @@ pub fn tool(raw: *anyopaque, task: *Task) !void {
 
 pub fn writeSubmission(view: ?Submission.View, failure: ?[]const u8, out: *std.Io.Writer) !void {
     const submission = view orelse return;
-    try out.print("Original reserved request: {s}\n{s}\n", .{ submission.key, failure orelse if (submission.state == .rejected) "Submission rejected; /discard releases only this original, retaining the next draft." else "Publication/admission may be incomplete; Ctrl-R retries this exact original." });
+    try out.print("Original reserved request: {s}\n{s}\n", .{ submission.key, failure orelse if (submission.state == .rejected) "Submission rejected; /discard releases only this original, retaining the next draft." else "Publication/admission may be incomplete; ctrl+r retries this exact original." });
     if (submission.last_error) |err| try out.print("Last submission error: {s}\n", .{@errorName(err)});
 }
 
@@ -757,7 +758,7 @@ const DisplayCapture = struct {
 
 const RowCapture = struct {
     const notice_capacity = 128;
-    const more_omitted = TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ More content omitted" ++ View.Mark.reset ++ "\n";
+    const more_omitted = TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ more_lines.mark ++ " More content omitted" ++ View.Mark.reset ++ "\n";
     task: *Task,
     file: std.Io.File,
     row: *RenderedRow,
@@ -914,7 +915,7 @@ const RowCapture = struct {
         if (!self.cut and self.omitted_summaries == 0) return;
         if (self.cut) self.length = self.boundary;
         const notice = if (self.omitted_summaries != 0)
-            try std.fmt.bufPrint(&aggregate, TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ {d} more summar{s}{s}" ++ View.Mark.reset ++ "\n", .{ self.omitted_summaries, if (self.omitted_summaries == 1) "y" else "ies", if (self.cut) "; more content omitted" else "" })
+            try std.fmt.bufPrint(&aggregate, TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ more_lines.mark ++ " {d} more summar{s}{s}" ++ View.Mark.reset ++ "\n", .{ self.omitted_summaries, if (self.omitted_summaries == 1) "y" else "ies", if (self.cut) "; more content omitted" else "" })
         else
             more_omitted;
         try self.file.writePositionalAll(self.task.io, notice, self.start + self.length);
@@ -3479,7 +3480,7 @@ test "session_reads takes the running tools' rows from the Current report, in ba
 
 test "a repair page names the original's key, then its held failure or what its state lets the person do, then its last error" {
     const key: [36]u8 = @splat('K');
-    const incomplete = "Publication/admission may be incomplete; Ctrl-R retries this exact original.";
+    const incomplete = "Publication/admission may be incomplete; ctrl+r retries this exact original.";
     const rejected = "Submission rejected; /discard releases only this original, retaining the next draft.";
     const Case = struct { state: Submission.State, failure: ?[]const u8 = null, last_error: ?anyerror = null, expected: []const u8 };
     const cases = [_]Case{

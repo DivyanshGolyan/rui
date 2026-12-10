@@ -1,4 +1,5 @@
 const std = @import("std");
+const poll_timeout = @import("poll_timeout.zig");
 const protocol = @import("protocol.zig");
 const named_scratch = @import("named_scratch.zig");
 const SchemaEncoder = @import("schema_json.zig").Encoder;
@@ -263,15 +264,13 @@ pub fn pollExchange(io: std.Io, fd: std.posix.fd_t, events: i16, deadline: ?i128
         return;
     };
     while (true) {
-        const remaining = end - std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
-        if (remaining <= 0) return error.ExchangeDeadlineExceeded;
-        const milliseconds: c_int = @intCast(@min(60_000, @divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+        const milliseconds = poll_timeout.milliseconds(end, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, 60_000) orelse return error.ExchangeDeadlineExceeded;
         var descriptors = [_]std.c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
         // Recompute after EINTR rather than retrying the original timeout.
         const result = std.c.poll(&descriptors, descriptors.len, milliseconds);
         switch (std.posix.errno(result)) {
             .SUCCESS => if (result > 0) {
-                if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= end) return error.ExchangeDeadlineExceeded;
+                if (poll_timeout.passed(end, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)) return error.ExchangeDeadlineExceeded;
                 return;
             },
             .INTR => {},

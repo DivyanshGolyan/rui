@@ -4,7 +4,6 @@ const ci_module = @import("build/ci.zig");
 const darwin = @import("build/darwin.zig");
 const screen_module = @import("build/screen.zig");
 const unit_module = @import("build/unit.zig");
-const measurement_module = @import("build/measurement.zig");
 const cross_module = @import("build/cross.zig");
 const fixtures_module = @import("build/fixtures.zig");
 const link_table = @import("build/link_table.zig");
@@ -83,7 +82,6 @@ pub fn build(b: *std.Build) void {
 
     const test_filters = b.option([]const []const u8, "test-filter", "Run tests whose names contain this text (repeatable)") orelse &.{};
     if (ci.directory != null and test_filters.len != 0) @panic("CI artifacts contain unfiltered tests");
-    const model_queue_output = b.option([]const u8, "model-queue-output", "Write model-queue qualification JSON to this path");
     const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci, ci_mode);
     const ci_names = ci_module.nameTests(b, ci, target, optimize);
     if (test_filters.len == 0) {
@@ -598,9 +596,7 @@ pub fn build(b: *std.Build) void {
     if (!pr_ci and rui_under_test == null) process_integrations.addFileInput(ci.path(release_small));
     if (full_execution != .units) full_check_step.dependOn(&process_integrations.step);
 
-    const sqlite_shell = measurement_module.addCheck(b, ci, target, release_safe);
     cross_module.add(b, target, pinned_transport);
-    measurement_module.add(b, ci, release_safe, sqlite_shell, model_queue_output);
 
     darwin.configureAcceptance(b, ci.directory);
     link_table.add(b);

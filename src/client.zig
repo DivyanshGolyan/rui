@@ -1,4 +1,5 @@
 const std = @import("std");
+const poll_timeout = @import("poll_timeout.zig");
 const message_operands = @import("message_operands.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const input_bytes = @import("input_bytes.zig");
@@ -766,12 +767,7 @@ pub const HostStopInput = struct {
     drop_reply: ?[]const u8 = null,
 };
 
-pub const HostStopResult = union(enum) {
-    acknowledged,
-    draining: u64,
-    instance_changed,
-    unavailable,
-};
+pub const HostStopResult = @import("host_pause.zig").Reply;
 
 pub fn stopHost(io: std.Io, input: HostStopInput, reply_buffer: *ReplyBuffer) !HostStopResult {
     reply_buffer.len = 0;
@@ -3587,7 +3583,7 @@ fn connectUntil(requests: Requests, path: []const u8, deadline: ?i128) !std.posi
     if (@hasField(std.posix.sockaddr.un, "len")) address.len = @intCast(size);
     while (true) {
         try requests.check();
-        if (deadline) |end| if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= end) return error.TransferInactive;
+        if (poll_timeout.passed(deadline, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)) return error.TransferInactive;
         const result_code = std.posix.errno(std.c.connect(socket, @ptrCast(&address), size));
         if (result_code != .SUCCESS) try requests.check();
         switch (result_code) {
@@ -3604,9 +3600,7 @@ fn connectUntil(requests: Requests, path: []const u8, deadline: ?i128) !std.posi
             .AGAIN => {
                 // Linux AF_UNIX backlog AGAIN has not begun a connection.
                 // Writable/HUP plus SO_ERROR=0 is not a successful connect.
-                var ms: c_int = 100;
-                if (deadline) |end| ms = @intCast(@min(ms, @divTrunc(end - std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-                if (ms <= 0) return error.TransferInactive;
+                const ms = poll_timeout.milliseconds(deadline, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, 100) orelse return error.TransferInactive;
                 var none: [0]std.c.pollfd = .{};
                 const slept = std.c.poll(&none, 0, ms);
                 try requests.check();
@@ -4170,19 +4164,13 @@ fn readCommandBodyUntil(requests: Requests, fd: std.posix.fd_t, head: ResponseHe
 fn waitRequest(requests: Requests, fd: std.posix.fd_t, events: i16, deadline: ?i128) !bool {
     while (true) {
         try requests.check();
-        var milliseconds: c_int = if (requests.cancellation != null) 100 else -1;
-        if (deadline) |end| {
-            const left = end - std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds;
-            if (left <= 0) return false;
-            milliseconds = @intCast(@min(if (milliseconds < 0) std.math.maxInt(c_int) else milliseconds, @divTrunc(left + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-        }
+        const milliseconds = poll_timeout.milliseconds(deadline, std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds, if (requests.cancellation != null) 100 else null) orelse return false;
         var poll_fd = [_]std.c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
         const result = std.c.poll(&poll_fd, poll_fd.len, milliseconds);
         try requests.check();
         switch (std.posix.errno(result)) {
             .SUCCESS => if (result != 0) {
-                if (deadline) |end| if (std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds >= end) return false;
-                return true;
+                return !poll_timeout.passed(deadline, std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds);
             },
             .INTR => continue,
             else => return error.PollFailed,

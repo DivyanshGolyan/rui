@@ -1,4 +1,5 @@
 const std = @import("std");
+const more_lines = @import("more_lines.zig");
 const Caps = @import("terminal.zig").Caps;
 const activity_facts = @import("activity_facts.zig");
 const connection_names = @import("connection_names.zig");
@@ -3164,7 +3165,7 @@ fn settleAccepted(self: *Self, probe: Submission.Probe, verdict: Submission.Verd
         .taken => self.notice.update(.{ .post = Say.quiet("Message sent earlier in the conversation") }),
         .queued => self.notice.update(.{ .post = Say.quiet("Message accepted and still queued") }),
         .stopped => self.notice.update(.{ .show = .{ .say = Say.attention("Stopped before it ran · send it again to run it"), .now_ms = self.nowMs() } }),
-        .unverified => self.notice.update(.{ .post = Say.quiet("Message accepted; could not confirm it yet · Enter asks again") }),
+        .unverified => self.notice.update(.{ .post = Say.quiet("Message accepted; could not confirm it yet · enter asks again") }),
         .elsewhere => self.notice.update(.{ .post = Say.quiet("Message accepted on another Store; reopen that Store to settle it") }),
     }
 }
@@ -4036,7 +4037,7 @@ fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document,
     var count: usize = 0;
     var at: usize = 0;
     while (at < document.length and count < row.collapsed_count) : (at += 1) {
-        if (document.collapsed(at, @min(at + "┄".len, document.length)).last == at) {
+        if (document.collapsed(at, @min(at + more_lines.mark.len, document.length)).last == at) {
             targets[count] = .{ .offset = at, .target = row.collapsed_targets[count] };
             count += 1;
         }
@@ -4852,7 +4853,7 @@ test "App Session request overflow opens in place with a continuation click" {
         const before = try held.shown();
         if (typing) try std.testing.expect(std.mem.indexOf(u8, before, "kept draft") != null);
         try std.testing.expect(std.mem.indexOf(u8, before, "shift+") == null);
-        const expected = if (case.size.height.? == 30) "… 14 more lines" else "… 4 more lines";
+        const expected = if (case.size.height.? == 30) "┄ 14 more lines" else "┄ 4 more lines";
         try std.testing.expect(std.mem.indexOf(u8, before, expected) != null);
         try std.testing.expect(std.mem.indexOf(u8, before, "row 039") == null);
         try std.testing.expectEqual(.action, held.screen.view);
@@ -5787,7 +5788,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     self.submission.core.intent = .{ .decision = .{ .action = 1, .choice = .deny } };
     defer self.submission.core.intent = null;
     for ([_]struct { Submission.State, Submission.Publication, ?[]const u8 }{
-        .{ .not_started, .not_sent, "Esc returns to the overview once Ctrl-R retries the original." },
+        .{ .not_started, .not_sent, "Esc returns to the overview once ctrl+r retries the original." },
         .{ .rejected, .published, null },
     }) |case| {
         self.submission.core.progress.state = case[0];
@@ -8053,7 +8054,7 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         const said: []const u8 = switch (verdict) {
             .taken => "Message sent earlier in the conversation",
             .queued => "Message accepted and still queued",
-            .unverified => "Message accepted; could not confirm it yet · Enter asks again",
+            .unverified => "Message accepted; could not confirm it yet · enter asks again",
             .elsewhere => "Message accepted on another Store; reopen that Store to settle it",
             .stopped => "! Stopped before it ran · send it again to run it",
         };
@@ -8429,7 +8430,7 @@ test "SessionFrontend actionable repair details remain drawn beside a folder at 
             try std.testing.expect(std.mem.indexOf(u8, repair, "BIG_TOKEN") != null);
             try std.testing.expect(std.mem.indexOf(u8, repair, "Unset or shorten them in another shell") != null);
             try std.testing.expect(std.mem.indexOf(u8, repair, "rui request recover") != null);
-            try std.testing.expect(std.mem.indexOf(u8, repair, "Ctrl-R retries this exact original") == null);
+            try std.testing.expect(std.mem.indexOf(u8, repair, "ctrl+r retries this exact original") == null);
             try std.testing.expectEqualStrings("original model input", try self.input.message(original.?));
         }
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
@@ -8473,7 +8474,7 @@ test "SessionFrontend keeps refused environment diagnosis attached and repair de
     try held.settle();
     try std.testing.expect((try rowWith(held, "BIG_TOKEN")) != null);
     try std.testing.expectEqualStrings(" Unset or shorten them in another shell, then run rui request recover there.", (try rowWith(held, "rui request recover")).?);
-    try std.testing.expect((try rowWith(held, "Ctrl-R retries this exact original")) == null);
+    try std.testing.expect((try rowWith(held, "ctrl+r retries this exact original")) == null);
 }
 
 test "App Session shows a command's two-line result as a page, both lines whole" {
@@ -10954,7 +10955,7 @@ test "repair details rewrite from byte zero on first repeated and changed held f
         break :page bytes;
     };
     const cases = [_]struct { key: u8, state: Submission.State, page: ?[]const u8, body: []const u8, last_error: ?anyerror = null, error_line: []const u8 = "", replace_failure: bool = true }{
-        .{ .key = 'K', .state = .not_started, .page = null, .body = "Publication/admission may be incomplete; Ctrl-R retries this exact original." },
+        .{ .key = 'K', .state = .not_started, .page = null, .body = "Publication/admission may be incomplete; ctrl+r retries this exact original." },
         .{ .key = 'K', .state = .not_started, .page = &long_page, .body = &long_page },
         .{ .key = 'K', .state = .rejected, .page = null, .body = "Submission rejected; /discard releases only this original, retaining the next draft.", .replace_failure = false },
     };

@@ -448,8 +448,8 @@ def issue(number, signature, paths, workflows, last_sha, state='OPEN', escape=''
 MYSQL_BUNDLE = ('qualify / selected / linux suites (chatgpt-login-integration+codex-credential-integration+'
                 'dispatch-debug-integration+installer-integration+mysql-wire-integration+server-delivery-integration+'
                 'test-full+ts-client)')
-MEASUREMENT_BUNDLE = ('qualify / selected / linux suites (admission-debug-integration+cli-image-integration+'
-                      'current-facts-integration+human-cli-integration+measurement-check+public-parts-integration+'
+CLI_BUNDLE = ('qualify / selected / linux suites (admission-debug-integration+cli-image-integration+'
+                      'current-facts-integration+human-cli-integration+public-parts-integration+'
                       'skills-integration+transport-h2-integration)')
 FULL_CALLERS = 'qualify / selected / linux suites (full-callers)'
 FULL_EXECUTION = 'qualify / selected / linux suites (full-execution)'
@@ -467,9 +467,9 @@ class EscapeClassTest(unittest.TestCase):
             (MYSQL_BUNDLE, 'failure', [(selected, failed)], Cause('signature', zig_binary='test-full'), 'unknown'),
             (MYSQL_BUNDLE, 'failure', [(selected, failed)], Cause('signature', ['tests/integration/mysql_wire_integration.py']),
              'own-files:mysql-wire-integration'),
-            (MEASUREMENT_BUNDLE, 'failure', [(selected, failed)], Cause('signature', zig_binary='measurement-check'),
-             'own-files:measurement-check'),
-            (MEASUREMENT_BUNDLE, 'failure', [(selected, failed)], Cause('signature'), 'unknown'),
+            (MYSQL_BUNDLE, 'failure', [(selected, failed)], Cause('signature', zig_binary='mysql-wire-integration'),
+             'own-files:mysql-wire-integration'),
+            (CLI_BUNDLE, 'failure', [(selected, failed)], Cause('signature'), 'pr-tier'),
             ('qualify / selected / linux suites (deep-modules)', 'failure', [(selected, failed)], Cause('signature'),
              'pr-tier'),
             ('qualify / selected / cache execution (ubuntu-24.04)', 'failure',
@@ -490,7 +490,7 @@ class EscapeClassTest(unittest.TestCase):
              'pr-tier'),
             (FULL_CALLERS, 'failure', [(selected, failed)],
              Cause('signature', ['tests/integration/human_cli_integration.py']), 'pr-tier'),
-            (MEASUREMENT_BUNDLE, 'failure', [(selected, failed)],
+            (CLI_BUNDLE, 'failure', [(selected, failed)],
              Cause('signature', zig_binary='admission-debug-integration'), 'pr-tier'),
             (FULL_EXECUTION, 'failure', [(selected, failed)], Cause('signature'), 'unknown'),
             (FULL_EXECUTION, 'failure', [('Build the artifact', failed), (DIALECT, failed)], Cause('signature'),

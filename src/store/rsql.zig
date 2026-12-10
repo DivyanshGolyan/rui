@@ -369,9 +369,29 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const uses_now = facts.uses_now;
         pub const sqlite_uses_now = marksNow(written_sqlite);
         pub const session_fields: []const []const u8 = sessionFields(Args);
+        pub const target: []const u8 = targetOf(spec.sql);
     };
     if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.mysql, facts);
     return Made;
+}
+
+pub fn targetOf(comptime sql: []const u8) []const u8 {
+    comptime {
+        const rest = for ([_][]const u8{ "INSERT INTO ", "UPDATE ", "DELETE FROM " }) |lead| {
+            if (std.mem.startsWith(u8, sql, lead)) break sql[lead.len..];
+        } else return "";
+        var end: usize = 0;
+        while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) end += 1;
+        return rest[0..end];
+    }
+}
+
+test "a write names the table it writes" {
+    try std.testing.expectEqualStrings("session_link", comptime targetOf("INSERT INTO session_link(link_id) VALUES(?1)"));
+    try std.testing.expectEqualStrings("session_link", comptime targetOf("UPDATE session_link SET settled=1 WHERE child_ref=?1"));
+    try std.testing.expectEqualStrings("session", comptime targetOf("UPDATE session SET head=?1"));
+    try std.testing.expectEqualStrings("admission", comptime targetOf("DELETE FROM admission WHERE admission_id=?1"));
+    try std.testing.expectEqualStrings("", comptime targetOf("SELECT 1"));
 }
 
 fn stamped(comptime dialect: Dialect, comptime sql: []const u8) []const u8 {

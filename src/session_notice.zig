@@ -134,7 +134,7 @@ pub const Action = struct {
 
 pub fn decision(action: Action) Say {
     if (action.preview) return .attention("Action exceeds in-app preview. Approval disabled.");
-    return .attention(if (action.visible) "Action needs a decision; Esc returns to the choice." else "Action needs a decision; Esc returns to it.");
+    return .attention(if (action.visible) "Action needs a decision; esc returns to the choice." else "Action needs a decision; esc returns to it.");
 }
 
 pub const reason_not_ready: Say = .attention("Not ready; nothing denied · " ++ ConsentPolicy.deny_words);
@@ -165,19 +165,19 @@ pub fn busy(facts: Busy) Say {
     };
     if (facts.action) |action| {
         if (!action.reason) return decision(action);
-        return if (facts.letter) .attention("Use ←→ and Enter to choose; a message denies the call.") else reason_not_ready;
+        return if (facts.letter) .attention("Use ←→ and enter to choose; a message denies the call.") else reason_not_ready;
     }
-    if (facts.held) |held| if (held.kind == .decision) return .attention("Decision pending. Keep editing; Ctrl-R retries that decision.");
-    return .attention("Input still pending. Keep editing; Ctrl-R retries the original.");
+    if (facts.held) |held| if (held.kind == .decision) return .attention("Decision pending. Keep editing; ctrl+r retries that decision.");
+    return .attention("Input still pending. Keep editing; ctrl+r retries the original.");
 }
 
 pub const Close = union(enum) { leave, stay: []const u8 };
 
 pub fn close(held: ?submission.State, published: bool, draft_empty: bool) Close {
     if (held) |state| switch (state) {
-        .not_started => return .{ .stay = "Esc returns to the overview once Ctrl-R retries the original." },
+        .not_started => return .{ .stay = "Esc returns to the overview once ctrl+r retries the original." },
         .submitting => return .{ .stay = "Esc returns to the overview once the original is confirmed." },
-        .unconfirmed => if (!published) return .{ .stay = "Esc returns to the overview once Ctrl-R retries the original." },
+        .unconfirmed => if (!published) return .{ .stay = "Esc returns to the overview once ctrl+r retries the original." },
         .rejected => {},
     };
     return if (draft_empty) .leave else .{ .stay = "Esc returns to the overview once the draft is empty." };
@@ -255,10 +255,10 @@ test "Enter in the draft says the most pressing reason it sent nothing" {
         .{ .{ .refusal = .rejected, .held = rejected, .action = reason, .letter = false }, "Original rejected. Keep editing; /discard releases it." },
         .{ .{ .refusal = .preparing, .held = pending, .action = reason, .letter = false }, "Action needs a decision." },
         .{ .{ .refusal = null, .held = pending, .action = reason, .letter = false }, reason_not_ready.words },
-        .{ .{ .refusal = null, .held = null, .action = reason, .letter = true }, "Use ←→ and Enter to choose; a message denies the call." },
-        .{ .{ .refusal = null, .held = null, .action = .{ .preview = false, .visible = false, .reason = false }, .letter = true }, "Action needs a decision; Esc returns to it." },
-        .{ .{ .refusal = null, .held = pending, .action = null, .letter = true }, "Decision pending. Keep editing; Ctrl-R retries that decision." },
-        .{ .{ .refusal = .submitting, .held = .{ .kind = .message, .state = .unconfirmed }, .action = null, .letter = false }, "Input still pending. Keep editing; Ctrl-R retries the original." },
+        .{ .{ .refusal = null, .held = null, .action = reason, .letter = true }, "Use ←→ and enter to choose; a message denies the call." },
+        .{ .{ .refusal = null, .held = null, .action = .{ .preview = false, .visible = false, .reason = false }, .letter = true }, "Action needs a decision; esc returns to it." },
+        .{ .{ .refusal = null, .held = pending, .action = null, .letter = true }, "Decision pending. Keep editing; ctrl+r retries that decision." },
+        .{ .{ .refusal = .submitting, .held = .{ .kind = .message, .state = .unconfirmed }, .action = null, .letter = false }, "Input still pending. Keep editing; ctrl+r retries the original." },
     };
     for (cases) |case| try expectAttention(case[1], busy(case[0]));
     try std.testing.expect(reason_not_ready.tone == .attention);
@@ -294,8 +294,8 @@ test "every way Enter is refused names its own reason, whatever original or Acti
             try expectAttention(words, busy(.{ .refusal = send.refusal(), .held = held, .action = action, .letter = letter }));
         };
         if (send.refusal() == .submitting) {
-            try expectAttention("Input still pending. Keep editing; Ctrl-R retries the original.", busy(.{ .refusal = .submitting, .held = null, .action = null, .letter = false }));
-            try expectAttention("Decision pending. Keep editing; Ctrl-R retries that decision.", busy(.{ .refusal = .submitting, .held = helds[2], .action = null, .letter = false }));
+            try expectAttention("Input still pending. Keep editing; ctrl+r retries the original.", busy(.{ .refusal = .submitting, .held = null, .action = null, .letter = false }));
+            try expectAttention("Decision pending. Keep editing; ctrl+r retries that decision.", busy(.{ .refusal = .submitting, .held = helds[2], .action = null, .letter = false }));
         }
         if (bits == std.math.maxInt(u8)) break;
     }
@@ -306,7 +306,7 @@ test "a waiting Action that is a preview says it is decided in the shell, whethe
     for ([_]bool{ false, true }) |visible| {
         try expectAttention("Action exceeds in-app preview. Approval disabled.", decision(.{ .preview = true, .visible = visible, .reason = false }));
     }
-    try expectAttention("Action needs a decision; Esc returns to the choice.", decision(.{ .preview = false, .visible = true, .reason = false }));
+    try expectAttention("Action needs a decision; esc returns to the choice.", decision(.{ .preview = false, .visible = true, .reason = false }));
 }
 
 test "Esc leaves the settled view with an empty draft unless the held original is not yet saved" {
@@ -314,9 +314,9 @@ test "Esc leaves the settled view with an empty draft unless the held original i
         try std.testing.expectEqual(Close.leave, close(held, true, true));
         try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", close(held, true, false).stay);
     }
-    try std.testing.expectEqualStrings("Esc returns to the overview once Ctrl-R retries the original.", close(.unconfirmed, false, true).stay);
+    try std.testing.expectEqualStrings("Esc returns to the overview once ctrl+r retries the original.", close(.unconfirmed, false, true).stay);
     for ([_]bool{ false, true }) |empty| {
-        try std.testing.expectEqualStrings("Esc returns to the overview once Ctrl-R retries the original.", close(.not_started, false, empty).stay);
+        try std.testing.expectEqualStrings("Esc returns to the overview once ctrl+r retries the original.", close(.not_started, false, empty).stay);
         try std.testing.expectEqualStrings("Esc returns to the overview once the original is confirmed.", close(.submitting, false, empty).stay);
     }
 }
@@ -360,135 +360,6 @@ test "SUI-14 message and decision notices retain their placement during opening 
                 try std.testing.expectEqual(if (opening) true else if (waiting) false else case.in_flight, shown.in_flight);
             }
         }
-    }
-}
-
-pub const Departure = struct { store: []const u8, opened: ?[]const u8, action: ?u64 };
-
-pub fn writeDeparture(writer: *std.Io.Writer, facts: Departure) !void {
-    try writer.writeAll("\nYour chats keep working while you are away.\nCome back with: rui\n");
-    if (facts.opened) |session| {
-        try writer.writeAll("Resume: rui session resume --store ");
-        try Text.writeShellWord(writer, facts.store);
-        try Text.writeShellSession(writer, session, true);
-        try writer.writeByte('\n');
-        if (facts.action) |id| {
-            try writer.writeAll("Pending Action: inspect the complete proposal before deciding.\n");
-            for ([_][]const u8{ "inspect", "allow", "deny" }) |command| {
-                try writer.print("rui action {s} --store ", .{command});
-                try Text.writeShellWord(writer, facts.store);
-                try Text.writeShellSession(writer, session, false);
-                try writer.print(" --action {d}\n", .{id});
-            }
-        }
-    } else {
-        try writer.writeAll("Overview: rui --store ");
-        try Text.writeShellWord(writer, facts.store);
-        try writer.writeByte('\n');
-    }
-}
-
-test "SUI-62 departure names the Store, the Session and the pending Action" {
-    const decodeWord = struct {
-        fn decode(text: []const u8, out: []u8) !struct { value: []const u8, end: usize } {
-            if (!std.mem.startsWith(u8, text, "$'")) return error.NotQuotedWord;
-            var index: usize = 2;
-            var length: usize = 0;
-            while (true) {
-                if (index >= text.len) return error.UnterminatedWord;
-                const byte = text[index];
-                if (byte == '\'') return .{ .value = out[0..length], .end = index + 1 };
-                if (byte == '\\') {
-                    if (index + 1 >= text.len) return error.UnterminatedWord;
-                    const escaped = text[index + 1];
-                    if (escaped == '\\' or escaped == '\'') {
-                        out[length] = escaped;
-                        index += 2;
-                    } else {
-                        if (index + 4 > text.len) return error.UnterminatedWord;
-                        out[length] = try std.fmt.parseInt(u8, text[index + 1 .. index + 4], 8);
-                        index += 4;
-                    }
-                } else {
-                    out[length] = byte;
-                    index += 1;
-                }
-                length += 1;
-            }
-        }
-    }.decode;
-    var storage: [64 * 1024]u8 = undefined;
-    var out = std.Io.Writer.fixed(&storage);
-    const ordinary = "\nYour chats keep working while you are away.\nCome back with: rui\n";
-    try writeDeparture(&out, .{ .store = "/s", .opened = "k7m2qx", .action = 7 });
-    try std.testing.expectEqualStrings(ordinary ++
-        "Resume: rui session resume --store $'/s' k7m2qx\n" ++
-        "Pending Action: inspect the complete proposal before deciding.\n" ++
-        "rui action inspect --store $'/s' --session k7m2qx --action 7\n" ++
-        "rui action allow --store $'/s' --session k7m2qx --action 7\n" ++
-        "rui action deny --store $'/s' --session k7m2qx --action 7\n", out.buffered());
-    out.end = 0;
-    try writeDeparture(&out, .{ .store = "/s", .opened = "k7m2qx", .action = null });
-    try std.testing.expectEqualStrings(ordinary ++ "Resume: rui session resume --store $'/s' k7m2qx\n", out.buffered());
-    out.end = 0;
-    try writeDeparture(&out, .{ .store = "/s", .opened = null, .action = 7 });
-    try std.testing.expectEqualStrings(ordinary ++ "Overview: rui --store $'/s'\n", out.buffered());
-
-    const hostile_store = "it's a \\ \n\xe2\x80\xae ";
-    var long_buffer: [4095]u8 = undefined;
-    for (&long_buffer, 0..) |*byte, index| byte.* = "a'\\\n "[index % 5];
-    const long_store: []const u8 = &long_buffer;
-    const stores = [_][]const u8{ "/plain/store", "/with space", "/quote'd", hostile_store, long_store };
-    const sessions = [_][]const u8{ "k7m2qx", "09azvw" };
-    const actions = [_]?u64{ null, 7, std.math.maxInt(u64) };
-    for (stores) |store| for (sessions) |session| for (actions) |action| {
-        out.end = 0;
-        try writeDeparture(&out, .{ .store = store, .opened = session, .action = action });
-        var rest = out.buffered()[ordinary.len..];
-        var decoded: [4096]u8 = undefined;
-        const resume_prefix = "Resume: rui session resume --store ";
-        try std.testing.expect(std.mem.startsWith(u8, rest, resume_prefix));
-        const resumed = try decodeWord(rest[resume_prefix.len..], &decoded);
-        try std.testing.expectEqualSlices(u8, store, resumed.value);
-        rest = rest[resume_prefix.len + resumed.end ..];
-        try std.testing.expectEqual(@as(u8, ' '), rest[0]);
-        try std.testing.expectEqualStrings(session, rest[1 .. 1 + session.len]);
-        rest = rest[1 + session.len ..];
-        try std.testing.expectEqual(@as(u8, '\n'), rest[0]);
-        rest = rest[1..];
-        if (action) |id| {
-            try std.testing.expect(std.mem.startsWith(u8, rest, "Pending Action: inspect the complete proposal before deciding.\n"));
-            rest = rest["Pending Action: inspect the complete proposal before deciding.\n".len..];
-            for ([_][]const u8{ "inspect", "allow", "deny" }) |command| {
-                const command_prefix = try std.fmt.allocPrint(std.testing.allocator, "rui action {s} --store ", .{command});
-                defer std.testing.allocator.free(command_prefix);
-                try std.testing.expect(std.mem.startsWith(u8, rest, command_prefix));
-                const word = try decodeWord(rest[command_prefix.len..], &decoded);
-                try std.testing.expectEqualSlices(u8, store, word.value);
-                rest = rest[command_prefix.len + word.end ..];
-                try std.testing.expect(std.mem.startsWith(u8, rest, " --session "));
-                rest = rest[" --session ".len..];
-                try std.testing.expectEqualStrings(session, rest[0..session.len]);
-                rest = rest[session.len..];
-                const action_text = try std.fmt.allocPrint(std.testing.allocator, " --action {d}\n", .{id});
-                defer std.testing.allocator.free(action_text);
-                try std.testing.expect(std.mem.startsWith(u8, rest, action_text));
-                rest = rest[action_text.len..];
-            }
-        }
-        try std.testing.expectEqual(@as(usize, 0), rest.len);
-    };
-
-    for (stores) |store| {
-        out.end = 0;
-        try writeDeparture(&out, .{ .store = store, .opened = null, .action = null });
-        var decoded: [4096]u8 = undefined;
-        const prefix = "Overview: rui --store ";
-        const rest = out.buffered()[ordinary.len..];
-        try std.testing.expect(std.mem.startsWith(u8, rest, prefix));
-        const word = try decodeWord(rest[prefix.len..], &decoded);
-        try std.testing.expectEqualSlices(u8, store, word.value);
-        try std.testing.expectEqualStrings("\n", rest[prefix.len + word.end ..]);
     }
 }
 

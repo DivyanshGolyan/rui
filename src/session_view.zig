@@ -1,4 +1,6 @@
 const std = @import("std");
+const duration_text = @import("duration_text.zig");
+const more_lines = @import("more_lines.zig");
 const Caps = @import("terminal.zig").Caps;
 const tool_fold = @import("tool_fold.zig");
 const tool_input = @import("tool_input.zig");
@@ -228,7 +230,7 @@ pub fn UserBody(comptime Sink: type) type {
                 try self.escaped.finish();
                 if (target) |value| {
                     try Text.writeBody(self.output(), "\n");
-                    try writeCollapsed(self.output(), value, Mark.summary ++ "┄ show less" ++ Mark.reset);
+                    try writeCollapsed(self.output(), value, Mark.summary ++ more_lines.mark ++ " show less" ++ Mark.reset);
                     try self.output().feed(Mark.reset);
                     collapsed = true;
                 }
@@ -241,12 +243,8 @@ pub fn UserBody(comptime Sink: type) type {
                 if (self.shown != 0) try Text.writeBody(self.output(), "\n");
                 var count: [96]u8 = undefined;
                 const hidden = self.nonblank - self.shown;
-                var number: [32]u8 = undefined;
-                const summary = try std.fmt.bufPrint(&count, Mark.summary ++ "┄{s}" ++ Mark.reset, .{switch (hidden) {
-                    0 => "",
-                    1 => " 1 more line",
-                    else => try std.fmt.bufPrint(&number, " {d} more lines", .{hidden}),
-                }});
+                var line: [more_lines.max_marker_bytes]u8 = undefined;
+                const summary = try std.fmt.bufPrint(&count, Mark.summary ++ "{s}" ++ Mark.reset, .{if (hidden == 0) more_lines.mark else more_lines.marker(&line, hidden)});
                 if (target) |value| {
                     try writeCollapsed(self.output(), value, summary);
                     try self.output().feed(Mark.reset);
@@ -680,34 +678,8 @@ test "hanging indentation survives split windows and trusted styles" {
 }
 
 fn writeTimeLimit(out: anytype, milliseconds: u64) !void {
-    if (milliseconds != 0 and milliseconds % 60_000 == 0) return print(out, "{d} min", .{milliseconds / 60_000});
-    if (milliseconds != 0 and milliseconds % 1000 == 0) return print(out, "{d} s", .{milliseconds / 1000});
-    return print(out, "{d} ms", .{milliseconds});
-}
-
-test "a time limit shows in its largest whole unit, never rounded" {
-    const Sink = struct {
-        bytes: [32]u8 = undefined,
-        length: usize = 0,
-        pub fn feed(self: *@This(), bytes: []const u8) !void {
-            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
-            self.length += bytes.len;
-        }
-    };
-    for ([_]struct { u64, []const u8 }{
-        .{ 600_000, "10 min" },
-        .{ 60_000, "1 min" },
-        .{ 90_000, "90 s" },
-        .{ 1000, "1 s" },
-        .{ 1500, "1500 ms" },
-        .{ 1, "1 ms" },
-        .{ 0, "0 ms" },
-        .{ std.math.maxInt(u64), "18446744073709551615 ms" },
-    }) |case| {
-        var sink: Sink = .{};
-        try writeTimeLimit(&sink, case[0]);
-        try std.testing.expectEqualStrings(case[1], sink.bytes[0..sink.length]);
-    }
+    var buffer: [duration_text.max_exact_bytes]u8 = undefined;
+    return out.feed(duration_text.exactMs(&buffer, milliseconds));
 }
 
 pub const content_mark = Text.quoted_leader_on ++ "│" ++ Text.leader_off ++ " ";
@@ -982,7 +954,7 @@ test "an Action's command and stdin lines carry the content mark, so neither can
         },
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"Time limit: 1 min\\nx\",\"timeout_ms\":5000}",
-            .expected = "\n● Probe\n  in /w\n  $ cat\n  Time limit: 5 s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
+            .expected = "\n● Probe\n  in /w\n  $ cat\n  Time limit: 5s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
         },
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"x\\n\",\"timeout_ms\":null}",
