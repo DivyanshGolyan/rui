@@ -163,9 +163,7 @@ test "host identity decoder refuses truncated and malformed synthetic records" {
 }
 
 test "host identity native snapshot observes only a gated synthetic child" {
-    // The child runs only this selected test, with a synthetic-only env. Its
-    // gate avoids protected system binaries: Darwin intentionally
-    // hides the environment of SIP-restricted executables such as /bin/sh.
+    // SIP: Darwin hides the environment of restricted executables such as /bin/sh.
     if (std.c.getenv("RUI_IDENTITY_FIXTURE")) |marker| {
         if (std.mem.eql(u8, std.mem.span(marker), "synthetic-only")) {
             if (std.c.write(1, "R", 1) != 1) std.c._exit(1);

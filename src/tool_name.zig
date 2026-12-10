@@ -1,6 +1,6 @@
 const std = @import("std");
 
-/// A tool name: 1-64 bytes of [A-Za-z0-9_-] (OpenAI's function name limit).
+/// OpenAI: a function name is 1-64 bytes of [A-Za-z0-9_-].
 pub const max_bytes = 64;
 
 pub const max_tools = 128;

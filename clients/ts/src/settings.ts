@@ -101,6 +101,6 @@ function environmentName(source: unknown, path: string): string | undefined {
 			throw new RuiStartError("settings_invalid", `${path}: Node requires UTF-8 environment names; use a file source for OS-byte names`);
 		}
 	}
-	// Node truncates NUL and replaces lone UTF-16 surrogates; neither may choose another key.
+	// Node: environment names truncate at NUL and replace lone UTF-16 surrogates.
 	return name.length !== 0 && !/[\0=\uD800-\uDFFF]/u.test(name) ? name : undefined;
 }

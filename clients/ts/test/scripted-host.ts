@@ -23,7 +23,7 @@ export const dispatched = JSON.stringify({ version: WIRE_VERSION, type: "host_un
 export const emptyPage = JSON.stringify({ version: WIRE_VERSION, type: "activity_page", delta: "full", since: "t0", items: [], more: false, end: "0", aggregates: { as_of: "0", call_activity: { total: "0", entries: [] }, queued: { count: "0" } }, work: { actions: { stop: false, interrupt: null, decide: null }, state: { kind: "idle", since: "1" } } });
 export const unrelatedInvocation = JSON.stringify({ version: WIRE_VERSION, type: "invocation_error", code: "invalid_arguments" });
 export const unrelatedBusy = JSON.stringify({ version: WIRE_VERSION, type: "busy", code: "ordinary_capacity_exhausted" });
-// Short, so the receipt socket fits Darwin's 104-byte sun_path beneath macOS's long temp root.
+// Darwin: sun_path holds 104 bytes, and macOS's temp root is long.
 const RECEIPTS = "r.sock";
 export const fenceLine = JSON.stringify({ rui_start_error: { code: "store_fenced", message: "the MySQL Store lost ownership or its connection; restart the Host" } }) + "\n";
 
@@ -192,8 +192,7 @@ export async function openScriptedLine(lineFrames: object[][], ...plans: Step[][
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-store-failed-")));
 	const executable = join(directory, "host.cjs");
 	writeFileSync(executable, hostScript(plans, join(directory, "attempts"), lineFrames), { mode: 0o700 });
-	// The scripted Host reports each receipt as a line on this socket. A file-system watch would be a second
-	// channel that can lose the event: a macOS FSEvents stream starts after fs.watch returns (#2831).
+	// FSEvents (#2831): a stream starts after fs.watch returns and can miss the event.
 	const received = new Set<string>();
 	const wakes = new Set<() => void>();
 	const reporters = new Set<Socket>();

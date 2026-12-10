@@ -22,8 +22,7 @@ def mount_and_drop(uid, gid, temporary, root, interpreter, *command):
     for arguments in (('--make-rprivate', '/'), ('--bind', f'{root}/tmp', '/tmp'),
                       ('--bind', f'{root}/fixture-tmp', temporary)):
         subprocess.run(['mount', *arguments], check=True)
-    # sudo discards the caller's environment. Restore the per-lane environment
-    # only as the ordinary runner user, after establishing the mount namespace.
+    # sudo: discards the caller's environment.
     os.execvp('setpriv', ['setpriv', '--reuid', uid, '--regid', gid, '--init-groups',
                          interpreter, '-B', SCRIPT, 'init', f'{root}/env.json', *command])
 
@@ -33,9 +32,7 @@ def init(environment, *command):
         raise ValueError('isolated fixture init needs a private PID namespace and the runner UID')
     env = json.loads(Path(environment).read_text())
     Path(environment).unlink()
-    # PID 1 drops any signal it has no handler for, so the handlers exist
-    # before the child does; a signal that arrives before the child is known
-    # waits in `early` and is forwarded once it is.
+    # Linux: PID 1 drops any signal it has no handler for.
     child = None
     early = []
 

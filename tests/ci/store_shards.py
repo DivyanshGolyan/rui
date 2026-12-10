@@ -435,8 +435,7 @@ def select_workspace(mode, environ, hosted, scratch=RAM_SCRATCH):
 
 
 def run_in_workspace(binary, arguments, timeout, mode, environ, output, scratch):
-    # Zig std.testing.tmpDir uses the child working directory. The hosted
-    # SQLite-only root is self-contained there and keeps its real sync calls.
+    # std.testing: tmpDir uses the child working directory.
     workspace = nullcontext()
     try:
         if scratch is not None:

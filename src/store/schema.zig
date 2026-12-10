@@ -161,8 +161,8 @@ pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
     const migration = comptime mysqlMigrations();
     const start = migration.starts[@intCast(from - migration_baseline)];
     std.debug.assert(start <= migration.script.len);
-    // Zig's x86 backend mischecks the terminator when reslicing a sentinel
-    // slice with a runtime start. The checked pointer range includes it.
+    // Zig x86 backend: reslicing a sentinel slice with a runtime start
+    // mischecks the terminator unless the checked pointer range includes it.
     return migration.script.ptr[start..migration.script.len :0];
 }
 
@@ -585,9 +585,8 @@ pub const mysql_session = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin" ++
     std.fmt.comptimePrint(",SESSION group_concat_max_len={d}", .{mysql_group_concat_max_len}) ++
     std.fmt.comptimePrint(",SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}) ++
     ",SESSION autocommit=1" ++
-    // MySQL 8.4.13 answers a dependent subquery wrongly when it runs a hash join whose build side filters on the
-    // outer row: it reuses one outer row's hash table for the next (#3264's readiness statement gave every Session
-    // the first Session's MCP call). Rui's reads are index walks, so no hash join is worth that risk.
+    // MySQL 8.4.13 (#3264): a hash join whose build side filters on the outer row reuses one outer row's
+    // hash table for the next, so a dependent subquery answers wrongly; block_nested_loop=off avoids it.
     ",SESSION optimizer_switch='block_nested_loop=off'";
 
 const MysqlObjects = union(enum) { refused: []const u8, objects: []const Object };
@@ -631,7 +630,7 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
-            // A strict Store migrated to plain keeps these after DROP FOREIGN KEY, so a fresh plain one creates them.
+            // MySQL: DROP FOREIGN KEY keeps the index the key created.
             if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
                 lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
             };
@@ -1000,7 +999,7 @@ fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (form == .strict) {
         for (tableChecks(table)) |check| lines = lines ++ .{" CHECK(" ++ expression(.sqlite, table, check) ++ ")"};
     }
-    // SQLite's ADD COLUMN writes ", <column>" before the table's first constraint, or before its ")" when it has none.
+    // SQLite: ADD COLUMN writes ", <column>" before the table's first constraint, or before its ")" when it has none.
     var close: []const u8 = "\n)";
     if (appended.len != 0) {
         const columns = columnLines(table);
@@ -1252,7 +1251,7 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
 
     const stage_file = "b";
     var stage_name: [6]u8 = ".00000".*;
-    // SQLite must have room for its sidecars even at the maximum Store path.
+    // SQLite: sidecar files add a suffix to the database path.
     comptime std.debug.assert(stage_name.len + 1 + stage_file.len <= store_extension.len);
     const alphabet = std.base64.url_safe_no_pad.alphabet_chars;
     while (true) {
@@ -1281,7 +1280,7 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
         try copy.sync(io);
     }
     try stage.rename(stage_file, directory, backup_name, io);
-    // Only the directory sync can confirm durability after rename makes the copy visible.
+    // POSIX: a rename is durable only once its directory is synced.
     const directory_file: std.Io.File = .{ .handle = directory.handle, .flags = .{ .nonblocking = false } };
     try directory_file.sync(io);
 }

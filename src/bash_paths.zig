@@ -90,8 +90,8 @@ const Substitutions = struct {
 
     const Open = struct { quote: Quote, closer: u8 };
 
-    /// The closer of a substitution that opens at `command[at]`, or null. A backtick closes an open backtick
-    /// substitution rather than opening one, as backticks nest only when escaped.
+    /// Bash: backticks nest only when escaped, so a backtick closes an open backtick
+    /// substitution rather than opening one.
     fn opener(substitutions: *const Substitutions, command: []const u8, at: usize) ?u8 {
         if (command[at] == '`') return if (substitutions.closes('`')) null else '`';
         if (command[at] == '$' and at + 1 < command.len and command[at + 1] == '(') return ')';
@@ -131,8 +131,7 @@ const Word = struct {
     }
 };
 
-/// A word resolved against the Workspace or HOME and tidied without the filesystem: `.` and empty components go. `..`
-/// stays for the filesystem to resolve, as a symlinked component before it changes which directory it names.
+/// POSIX: `..` after a symlinked component names the parent of the link's target.
 const Resolved = struct {
     bytes: [max_path_bytes]u8 = undefined,
     len: usize = 0,

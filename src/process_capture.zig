@@ -56,15 +56,14 @@ pub fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []
         }
         if (!progressed) try std.Io.sleep(io, .fromMilliseconds(5), .awake);
     }
-    // Observe exit without reaping: the unreaped leader reserves the group
-    // ID until any descendants have been killed, including on success.
+    // POSIX: an unreaped leader keeps its process group ID reserved.
     while (true) {
         try checkHelper(io, deadline, cancel, clock);
         var observation: ChildObservation = undefined;
         const observed = rui_bash_observe(child.id.?, &observation);
         if (observed < 0) {
-            // ECHILD means another owner reaped it; do not signal a group ID
-            // that may now have been recycled.
+            // POSIX: ECHILD means the child was already reaped, and its group ID
+            // may since have been recycled.
             if (observed == -@as(c_int, @intCast(@backingInt(std.posix.E.CHILD)))) child.id = null;
             return error.ProcessFailed;
         }

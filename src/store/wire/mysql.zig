@@ -343,8 +343,8 @@ pub const Client = struct {
                 self.state = .closed;
                 return .{ .consumed = consumed, .event = .{ .err = try parseErr(payload) } };
             },
-            // AuthMoreData: the scramble matched a cached entry (3), or the
-            // server needs the password itself (4).
+            // MySQL caching_sha2_password: AuthMoreData 3 means the scramble matched a cached entry,
+            // and 4 means the server needs the password itself.
             0x01 => {
                 if (payload.len != 2) return error.ProtocolViolation;
                 switch (payload[1]) {
