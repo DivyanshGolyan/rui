@@ -31,7 +31,6 @@
 .github/workflows/renderer-contracts.yml 1d6a29120778
 .github/workflows/renderer-contracts.yml dac03a5f2263
 .github/workflows/renderer-contracts.yml f451bd80d232
-clients/ts/src/sessions.ts 033ec1369d3e
 screen-emulator/build.zig.zon 22069d2e74f2
 src/TestObservation.zig 22f7d701b86a
 src/bash_platform.c 378f6a075385
