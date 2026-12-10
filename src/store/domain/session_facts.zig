@@ -52,6 +52,7 @@ pub fn uncoveredInputSql(comptime sessions: []const u8) []const u8 {
 }
 
 pub const session_facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
@@ -116,6 +117,7 @@ test "only writes to what a Session's readiness reads move it" {
 }
 
 pub const session_heads = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,state.detail " ++
         "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref LEFT JOIN owed ON owed.child_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
@@ -353,6 +355,7 @@ pub const Picked = struct {
 };
 
 const picked_queue = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH " ++ stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
         "FROM admission m @index(admission_session_pending) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE " ++ uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",

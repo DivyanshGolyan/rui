@@ -31,7 +31,7 @@ const report_domain = @import("report.zig");
 const tool_set = @import("tool_set.zig");
 const app_tools = @import("../../tool_record.zig").app_tools;
 const CurrentConfiguration = configuration_domain.CurrentConfiguration;
-const ReadAccess = reads_domain.ReadAccess;
+const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const SessionCounts = report_domain.SessionCounts;
 const WorkRead = report_domain.WorkRead;
 const archive_state = report_domain.archive_state;
@@ -75,23 +75,23 @@ pub const Pressure = struct {
     }
 };
 
-pub fn readSessionReport(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype) !void {
+pub fn readSessionReport(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype) !void {
     var pressure: Pressure = .{};
     return readSessionReportWithPressure(a, session_ref, profile, watched, &pressure);
 }
 
-pub fn readSessionReportWithPressure(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !void {
+pub fn readSessionReportWithPressure(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !void {
     if (!try readHeadWithPressure(a, session_ref, profile, watched, pressure)) return;
     if (profile == .full) try report_domain.readFull(a, session_ref, watched);
     try watched.call("tail", .{});
 }
 
-pub noinline fn readHead(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype) !bool {
+pub noinline fn readHead(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype) !bool {
     var pressure: Pressure = .{};
     return readHeadWithPressure(a, session_ref, profile, watched, &pressure);
 }
 
-fn readHeadWithPressure(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !bool {
+fn readHeadWithPressure(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !bool {
     var current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } };
     var found: store_access.Found = undefined;
     configuration_domain.readSaved(a, session_ref, &current, &found);
@@ -336,7 +336,7 @@ pub const current_failures = .{
     .{ actionable_permissions, error.ActionReadFailed },
 } ++ report_domain.session_count_failures ++ model_admission_domain.compaction_failures ++ report_domain.report_failures;
 
-fn runCurrent(a: *ReadAccess) !void {
+fn runCurrent(a: *EdgeReadAccess) !void {
     return store_access.runNamed(a, current_failures, error.CorruptStore);
 }
 
@@ -387,7 +387,7 @@ fn publicAvailable(content_id: u64, metadata: content_domain.content_field.Resul
 
 const CurrentScratch = struct { facts: CurrentFacts, tools: ToolNames };
 
-noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
+noinline fn readCurrent(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
     const compacts = configuration_domain.compacts(current);
     const policy = model_capability.compactionPolicy(current.model.slice(), compacts, current.compaction_trigger, current.output_reservation);
     const scratch = a.store.reportScratch(CurrentScratch);
@@ -420,7 +420,7 @@ fn contentIdsValid(current: *const CurrentConfiguration) bool {
     return current.instructions_id.? >= 0 and (current.output_schema_id orelse 1) >= 0 and (current.compaction_instructions_id orelse 1) >= 0 and (current.metadata_id orelse 1) >= 0;
 }
 
-fn queueCurrent(a: *ReadAccess, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
+fn queueCurrent(a: *EdgeReadAccess, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
     const instructions_id = current.instructions_id.?;
     if (!contentIdsValid(current)) return error.CorruptStore;
     const metadata = content_domain.content_field;
@@ -440,7 +440,7 @@ fn queueCurrent(a: *ReadAccess, session_ref: []const u8, current: *const Current
     a.readEach(selected_active, .{ .session = session_ref }, 1, &facts.active);
 }
 
-fn runCurrentReads(a: *ReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
+fn runCurrentReads(a: *EdgeReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
     const metadata = content_domain.content_field;
     try runCurrent(a);
     try pressure.advance(&facts.compaction);
@@ -535,7 +535,7 @@ fn listOf(
     return .{ .limit = limit, .read = read };
 }
 
-fn readLists(a: *ReadAccess, watched: anytype, lists: anytype, args: struct { session: []const u8 }) !void {
+fn readLists(a: *EdgeReadAccess, watched: anytype, lists: anytype, args: struct { session: []const u8 }) !void {
     const Watcher = @TypeOf(watched);
     const Lists = @TypeOf(lists);
     const count = @typeInfo(Lists).@"struct".field_types.len;

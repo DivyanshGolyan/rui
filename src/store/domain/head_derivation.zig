@@ -18,6 +18,7 @@ const unchecked = rsql.Read(.{
 });
 
 pub const CheckHeads = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .unchecked = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

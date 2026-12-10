@@ -866,7 +866,7 @@ fn reportRoundsForTesting(case: *store_testing.Case, shape: TestingWorkShape) !u
     defer capture.deinit();
     const entry = try store_core.enter(&storage, .none);
     defer entry.release();
-    var a: reads_domain.ReadAccess = .open(&entry);
+    var a: reads_domain.EdgeReadAccess = .open(&entry);
     defer a.deinit();
     var reply: TestingReportReply = .{ .capture = &capture, .execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 } };
     var watched: session_report_read_domain.Watched(*TestingReportReply) = .{ .visitor = &reply };

@@ -75,7 +75,7 @@ pub const list_failures = .{
     .{ descendant_work, error.SessionReadFailed },
 } ++ report_domain.work_rows_failures;
 
-fn runList(a: *ReadAccess) !void {
+fn runList(a: anytype) !void {
     return store_access.runNamed(a, list_failures, error.CorruptStore);
 }
 
@@ -225,6 +225,7 @@ const ListPage = struct {
 };
 
 const retry_crossings = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry_due) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_code IS NULL " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
@@ -236,6 +237,7 @@ const retry_crossings = rsql.Read(.{
 });
 
 const next_retry_crossing = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry_due) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_code IS NULL " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
@@ -266,7 +268,7 @@ pub const RetryCrossings = struct {
     }
 };
 
-pub fn retryCrossings(a: *ReadAccess, from: u64, now: u64, crossings: *RetryCrossings) !?u64 {
+pub fn retryCrossings(a: anytype, from: u64, now: u64, crossings: *RetryCrossings) !?u64 {
     var next: next_retry_crossing.Result = null;
     a.readEach(retry_crossings, .{ .after = @min(from, now), .through = @max(from, now) }, change_ring.Touched.max + 1, crossings);
     a.read(next_retry_crossing, .{ .after = now }, &next);
@@ -378,7 +380,7 @@ fn firstPrefix(blob: ?*const rsql.Blob(session_list.max_first_prefix_bytes)) ?[]
     return if (bytes.len == 0) null else bytes;
 }
 
-fn readArchivedWindow(a: *ReadAccess, window: session_list.ArchivedWindow, generation: u64, page: *ArchivedPage, visitor: anytype) !void {
+fn readArchivedWindow(a: anytype, window: session_list.ArchivedWindow, generation: u64, page: *ArchivedPage, visitor: anytype) !void {
     page.reset();
     const cursor = window.cursor;
     const size: usize = window.rows;
@@ -440,7 +442,7 @@ pub const Scratch = struct {
     subtree: SubtreeFold = .{},
 };
 
-pub fn readSessionList(a: *ReadAccess, request: *const session_list.ListSessions, scratch: *Scratch, visitor: anytype) !void {
+pub fn readSessionList(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, visitor: anytype) !void {
     const self = a.store;
     const generation = self.commit_generation.load(.acquire);
     switch (request.read(self.instance, generation)) {
@@ -450,7 +452,7 @@ pub fn readSessionList(a: *ReadAccess, request: *const session_list.ListSessions
     }
 }
 
-fn readAllSessions(a: *ReadAccess, request: *const session_list.ListSessions, generation: u64, scratch: *Scratch, visitor: anytype) !void {
+fn readAllSessions(a: anytype, request: *const session_list.ListSessions, generation: u64, scratch: *Scratch, visitor: anytype) !void {
     var maximum: reads_domain.First(list_ceiling.Row) = .{};
     if (request.after == 0) a.readEach(list_ceiling, .{}, 1, &maximum);
     const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
@@ -552,7 +554,7 @@ const ChangedCandidates = struct {
     }
 };
 
-fn readChangedSessions(a: *ReadAccess, request: *const session_list.ListSessions, since: u64, through: u64, generation: u64, scratch: *Scratch, visitor: anytype) !void {
+fn readChangedSessions(a: anytype, request: *const session_list.ListSessions, since: u64, through: u64, generation: u64, scratch: *Scratch, visitor: anytype) !void {
     var workspace: ?u64 = null;
     if (request.workspace) |*scope| {
         var key: workspace_key.Result = undefined;
@@ -759,7 +761,7 @@ const ListRows = struct {
     rows: [session_list.session_list_page_size]ListRow = undefined,
     slots: page_slots.PageSlots(error{CorruptStore}) = .{},
 
-    fn queue(rows: *ListRows, a: *ReadAccess, references: []const change_ring.Id) error{CorruptStore}!void {
+    fn queue(rows: *ListRows, a: anytype, references: []const change_ring.Id) error{CorruptStore}!void {
         try rows.slots.bind(null, references);
         if (rows.slots.args()) |args| a.readEach(list_rows, args, std.math.maxInt(u64), rows);
     }
@@ -777,7 +779,7 @@ const ListRows = struct {
     }
 };
 
-noinline fn readRows(a: *ReadAccess, request: *const session_list.ListSessions, scratch: *Scratch, references: []const change_ring.Id, visitor: anytype) !void {
+noinline fn readRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, references: []const change_ring.Id, visitor: anytype) !void {
     const now_ms = try store_core.readUnixMilliseconds(a.store.io);
     try visitor.head();
     const list = a.store.reportScratch(ListScratch);
@@ -805,7 +807,7 @@ noinline fn readRows(a: *ReadAccess, request: *const session_list.ListSessions, 
 
 const ShownRow = struct { reference: *const change_ring.Id, work: *const WorkRead };
 
-noinline fn readRowSettings(a: *ReadAccess, rows: []const ShownRow, settings: []ListRow, rollups: []const Rollup, now_ms: u64, visitor: anytype) !void {
+noinline fn readRowSettings(a: anytype, rows: []const ShownRow, settings: []ListRow, rollups: []const Rollup, now_ms: u64, visitor: anytype) !void {
     const read_version: change_ring.Token = .{ .instance = a.store.instance, .generation = a.store.commitGeneration() };
     for (settings[0..rows.len], 0..) |*row, index| {
         var sorted: [tool_name.max_tools][]const u8 = undefined;

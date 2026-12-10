@@ -316,8 +316,9 @@ pub const ReadSpec = struct {
     Row: type,
     cardinality: Cardinality,
     compound: bool = false,
+    loop_debt: bool = false,
 };
-pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect };
+pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false };
 
 pub fn Read(comptime spec: ReadSpec) type {
     return ReadFrom(statement_table, spec);
@@ -350,7 +351,11 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
         pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(spec.sql);
         pub const uses_now = facts.uses_now;
         pub const single_row = facts.single_row;
+        pub const simple = facts.simple;
+        pub const loop_debt = spec.loop_debt;
+        pub const text = spec.sql;
     };
+    comptime if (facts.simple and spec.loop_debt) @compileError(simple_debt_message ++ spec.sql);
     if (collecting()) collect(.read, spec.sql, signature(.read, spec.Args, spec.Row, spec.compound), Made.sql, Made.mysql, facts);
     return Made;
 }
@@ -362,6 +367,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
     const facts: Facts = comptime if (hit) |found| found.facts else factsOf(accepted(.write, written, spec.Args, void, false));
     comptime if (shapeExpectError(facts.shape, spec.expect)) |message| @compileError(message ++ ": " ++ spec.sql);
     comptime if (shapeDeleteError(facts.shape, @import("builtin").is_test)) |message| @compileError(message ++ ": " ++ spec.sql);
+    comptime if (facts.simple and spec.loop_debt) @compileError(simple_debt_message ++ spec.sql);
     const Made = struct {
         pub const kind: StatementKind = .write;
         pub const made_from = spec;
@@ -373,11 +379,29 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(written);
         pub const uses_now = facts.uses_now;
         pub const sqlite_uses_now = marksNow(written_sqlite);
+        pub const simple = facts.simple;
+        pub const loop_debt = spec.loop_debt;
+        pub const text = spec.sql;
         pub const session_fields: []const []const u8 = sessionFields(Args);
         pub const target: []const u8 = targetOf(spec.sql);
     };
     if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.mysql, facts);
     return Made;
+}
+
+const simple_debt_message = "rsql: a simple statement owes the per-call loop nothing; drop .loop_debt: ";
+
+pub fn loopError(comptime S: type) ?[]const u8 {
+    comptime {
+        if (S.simple or S.loop_debt) return null;
+        @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
+        const reason = switch (parse(S.text)) {
+            .refused => |message| message,
+            .accepted => |parsed| parsed.unsimple.?,
+        };
+        return "rsql: a statement on the per-call loop reads or writes one table by key or by one index range, and this one has " ++ reason ++
+            "; reshape it, or mark it .loop_debt while the loop still needs it: " ++ (if (S.text.len > 160) S.text[0..160] ++ "..." else S.text);
+    }
 }
 
 pub fn targetOf(comptime sql: []const u8) []const u8 {
@@ -546,6 +570,7 @@ pub const Facts = struct {
     shape: Shape,
     single_row: bool = false,
     bound: []const BoundColumn = &.{},
+    simple: bool = false,
 };
 
 pub const TableVariant = struct { signature: []const u8, sqlite: [:0]const u8 };
@@ -733,7 +758,7 @@ fn signature(comptime kind: StatementKind, comptime Args: type, comptime Row: ty
 
 fn factsOf(comptime parsed: Parsed) Facts {
     const shape = shapeOf(parsed.statement);
-    return .{ .uses_now = parsed.uses_now, .shape = shape, .single_row = shape == .select_one, .bound = boundOf(parsed.statement) };
+    return .{ .uses_now = parsed.uses_now, .shape = shape, .single_row = shape == .select_one, .bound = boundOf(parsed.statement), .simple = parsed.unsimple == null };
 }
 
 fn shapeOf(comptime statement: Statement) Shape {
@@ -792,6 +817,7 @@ fn collect(
         @setEvalBranchQuota(100 * (sql.len + sqlite.len) + 1_000_000);
         _ = Exported(@tagName(kind) ++ "\x1f" ++ sql ++ "\x1f" ++ checked ++ "\x1f" ++ sqlite ++ "\x1f" ++ templateRecord(mysql) ++ "\x1f" ++
             (if (facts.uses_now) "1" else "0") ++ "\x1f" ++ @tagName(facts.shape) ++ "\x1f" ++ boundRecord(facts.bound) ++ "\x1f" ++
+            (if (facts.simple) "1" else "0") ++ "\x1f" ++
             keyRecord(keyOf(&.{ sql, sqlite }, mysql.parts)) ++ "\x1c");
     }
 }
@@ -989,8 +1015,22 @@ fn parseAs(comptime sql: []const u8, comptime fixture: bool) Checked {
             .uses_now = p.uses_now,
             .compounds = p.compounds,
             .queries = p.queries,
+            .unsimple = p.unsimple orelse unsimpleOf(statement, p.queries),
         } };
     }
+}
+
+fn unsimpleOf(comptime statement: Statement, comptime queries: []const Query) ?[]const u8 {
+    const own: usize = switch (statement) {
+        .select => |select| if (select.compound) return "a compound SELECT" else 1,
+        .insert => |insert| if (insert.values == .select) return "an INSERT ... SELECT" else 0,
+        .update => 1,
+        .delete => return "a DELETE",
+    };
+    if (queries.len > own) return "a subquery";
+    for (queries) |query| if (query.sources.len > 1) return "a join";
+    for (queries) |query| if (query.sources.len == 1 and query.where == null) return "no WHERE, so it reads every row";
+    return null;
 }
 
 const written_read_message = "rsql: MySQL refuses a write whose subquery reads the table it writes (error 1093); read the value first and bind it";
@@ -1110,6 +1150,7 @@ const Parsed = struct {
     uses_now: bool,
     compounds: usize,
     queries: []const Query,
+    unsimple: ?[]const u8,
 };
 
 const Query = struct { id: usize, parent: ?usize, sources: []const Source, where: ?Expr };
@@ -1266,6 +1307,11 @@ const Parser = struct {
     columns: []const Column = &.{},
     bytes_columns: []const []const u8 = &.{},
     fixture: bool = false,
+    unsimple: ?[]const u8 = null,
+
+    fn notSimple(p: *Parser, what: []const u8) void {
+        if (p.unsimple == null) p.unsimple = what;
+    }
 
     const Opened = struct { id: usize, parent: ?usize };
 
@@ -1421,6 +1467,7 @@ const Parser = struct {
     fn select(p: *Parser) Refused!Select {
         const outer_defined = p.defined;
         if (p.accept("WITH")) {
+            p.notSimple("a WITH");
             _ = p.accept("RECURSIVE");
             while (true) {
                 const defined = try p.name();
@@ -1472,7 +1519,7 @@ const Parser = struct {
     fn core(p: *Parser) Refused!Core {
         try p.expect("SELECT");
         const opened = p.open();
-        if (!p.accept("DISTINCT")) _ = p.accept("ALL");
+        if (p.accept("DISTINCT")) p.notSimple("DISTINCT") else _ = p.accept("ALL");
         var results: []const Result = &.{};
         while (true) {
             const value = try p.expr();
@@ -1497,6 +1544,7 @@ const Parser = struct {
         }
         const where: ?Expr = if (p.accept("WHERE")) try p.expr() else null;
         if (p.accept("GROUP")) {
+            p.notSimple("GROUP BY");
             try p.expect("BY");
             _ = try p.expressions();
             if (p.accept("HAVING")) _ = try p.expr();
@@ -1680,6 +1728,7 @@ const Parser = struct {
             try p.expectSymbol(")");
             if (std.ascii.eqlIgnoreCase(first, "length") and !p.lengthOfBytes(values)) return p.refuseWith(length_message);
             if (p.accept("OVER")) {
+                p.notSimple("a window");
                 try p.window(std.ascii.eqlIgnoreCase(first, "row_number") and count == 0);
             } else if (knownFunction(first, count) == null) return p.refuseWith(functionMessage(first, count));
             return .other;
@@ -1758,6 +1807,7 @@ const Parser = struct {
             return .{ .session = k };
         }
         const arity = (expressionMarker(marker_name) orelse return p.refuseWith("rsql: unknown marker " ++ written)).arity;
+        if (std.mem.eql(u8, marker_name, "payload")) p.notSimple("@payload, a subquery on MySQL");
         try p.expectSymbol("(");
         const arguments = try p.expressions();
         try p.expectSymbol(")");
@@ -2842,6 +2892,7 @@ pub const PageSpec = struct {
     arms: []const Arm,
     Row: type,
     take: u16,
+    loop_debt: bool = false,
 };
 
 pub const Walk = struct {
@@ -2862,14 +2913,15 @@ pub fn Page(comptime spec: PageSpec) type {
         .refused => |message| @compileError(message),
         .walk => |walk| walk,
     };
-    const text = comptime pageText(spec, walk);
-    comptime if (pageError(text, walk)) |message| @compileError(message ++ ": " ++ text);
+    const page_text = comptime pageText(spec, walk);
+    comptime if (pageError(page_text, walk)) |message| @compileError(message ++ ": " ++ page_text);
     const R = Read(.{
-        .sql = text,
+        .sql = page_text,
         .Args = KeyArgs(walk.names),
         .Row = spec.Row,
         .cardinality = .each,
         .compound = spec.arms.len > 1,
+        .loop_debt = spec.loop_debt,
     });
     return struct {
         pub const kind = R.kind;
@@ -2882,6 +2934,9 @@ pub fn Page(comptime spec: PageSpec) type {
         pub const mysql = R.mysql;
         pub const uses_now = R.uses_now;
         pub const single_row = R.single_row;
+        pub const simple = R.simple;
+        pub const loop_debt = R.loop_debt;
+        pub const text = R.text;
 
         pub const page_walk: Walk = walk;
         pub const take: u16 = spec.take;
@@ -4430,4 +4485,53 @@ test "heads read in an Access tell the touched Sessions whether they hold open A
     try std.testing.expectEqual(change_ring.Actions.none, touched.actionsOf(&"000002".*));
     try std.testing.expectEqual(change_ring.Actions.unknown, touched.actionsOf(&"000003".*));
     try std.testing.expectEqual(@as(u8, 3), touched.count);
+}
+
+test "a loop statement reads or writes one table by key or one index range, and every other shape names what it holds" {
+    const cases = [_]struct { sql: []const u8, holds: ?[]const u8 }{
+        .{ .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .holds = null },
+        .{ .sql = "SELECT t.turn_id FROM turn t WHERE t.session_ref=?1 AND @after(t.turn_id,?2) ORDER BY t.turn_id LIMIT 8", .holds = null },
+        .{ .sql = "SELECT max(turn_id) AS turn_id FROM turn WHERE session_ref=?1", .holds = null },
+        .{ .sql = "UPDATE turn SET outcome_at=@now WHERE turn_id=?1 AND session_ref=@session(?2)", .holds = null },
+        .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES(?1,?2,?3)", .holds = null },
+        .{ .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.turn_id=?1", .holds = "a join" },
+        .{ .sql = "SELECT t.turn_id FROM turn t LEFT JOIN model_call o ON o.operation_id=t.operation_id WHERE t.turn_id=?1", .holds = "a join" },
+        .{ .sql = "SELECT (SELECT max(turn_id) FROM turn WHERE session_ref=?1) AS turn_id", .holds = "a subquery" },
+        .{ .sql = "SELECT turn_id FROM turn WHERE EXISTS(SELECT 1 FROM model_call WHERE operation_id=?1)", .holds = "a subquery" },
+        .{ .sql = "SELECT turn_id FROM turn WHERE operation_id IN (SELECT operation_id FROM model_call WHERE turn_id=?1)", .holds = "a subquery" },
+        .{ .sql = "UPDATE turn SET outcome_at=(SELECT max(outcome_at) FROM model_call) WHERE turn_id=?1 AND session_ref=@session(?2)", .holds = "a subquery" },
+        .{ .sql = "WITH latest AS (SELECT max(turn_id) AS turn_id FROM turn) SELECT turn_id FROM latest", .holds = "a WITH" },
+        .{ .sql = "SELECT turn_id FROM turn WHERE turn_id=?1 UNION SELECT turn_id FROM turn WHERE turn_id=?2", .holds = "a compound SELECT" },
+        .{ .sql = "SELECT session_ref,count(*) AS turns FROM turn GROUP BY session_ref", .holds = "GROUP BY" },
+        .{ .sql = "SELECT row_number() OVER (ORDER BY turn_id) AS rank FROM turn WHERE session_ref=?1", .holds = "a window" },
+        .{ .sql = "SELECT DISTINCT session_ref FROM turn WHERE outcome_code IS NULL", .holds = "DISTINCT" },
+        .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .holds = "@payload, a subquery on MySQL" },
+        .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) SELECT ?1,action_id,?2 FROM action_operation WHERE action_id=?3", .holds = "an INSERT ... SELECT" },
+        .{ .sql = "DELETE FROM action_stop WHERE stop_key=?1", .holds = "a DELETE" },
+        .{ .sql = "SELECT turn_id FROM turn", .holds = "no WHERE, so it reads every row" },
+        .{ .sql = "SELECT turn_id FROM turn ORDER BY turn_id DESC LIMIT 1", .holds = "no WHERE, so it reads every row" },
+    };
+    inline for (cases) |case| {
+        const parsed = comptime switch (parse(case.sql)) {
+            .refused => |message| @compileError(message ++ ": " ++ case.sql),
+            .accepted => |parsed| parsed,
+        };
+        if (case.holds) |holds| try std.testing.expectEqualStrings(holds, parsed.unsimple.?) else try std.testing.expectEqual(null, parsed.unsimple);
+    }
+}
+
+test "the per-call loop takes a simple statement or one marked as debt, and names what any other holds" {
+    const Args = struct { turn_id: u64 };
+    const Row = struct { turn_id: u64 };
+    const key = Read(.{ .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .Args = Args, .Row = Row, .cardinality = .optional });
+    const join = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.turn_id=?1";
+    const owed = Read(.{ .sql = join, .Args = Args, .Row = Row, .cardinality = .optional, .loop_debt = true });
+    const heavy = Read(.{ .sql = join, .Args = Args, .Row = Row, .cardinality = .optional });
+    try std.testing.expectEqual(null, comptime loopError(key));
+    try std.testing.expectEqual(null, comptime loopError(owed));
+    try std.testing.expectEqualStrings(
+        "rsql: a statement on the per-call loop reads or writes one table by key or by one index range, and this one has a join; " ++
+            "reshape it, or mark it .loop_debt while the loop still needs it: " ++ join,
+        comptime loopError(heavy).?,
+    );
 }

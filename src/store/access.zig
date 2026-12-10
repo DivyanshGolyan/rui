@@ -215,7 +215,17 @@ fn writesLinks(comptime S: type) bool {
     return @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_link");
 }
 
+pub const Path = enum { loop, edge };
+
 pub fn Access(comptime mode: Mode, comptime Guards: type) type {
+    return AccessOn(.loop, mode, Guards);
+}
+
+pub fn EdgeAccess(comptime mode: Mode, comptime Guards: type) type {
+    return AccessOn(.edge, mode, Guards);
+}
+
+pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type) type {
     return struct {
         const Self = @This();
         pub const Error = Guards || Failure;
@@ -705,6 +715,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         }
 
         fn queueStatement(a: *Self, comptime S: type, args: *const S.Args, runner: Runner, target: @FieldType(Queued, "target")) bool {
+            if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
             if (comptime writesLinks(S)) a.store.links().wrote();
             a.ensureOpen();
             if (a.failure != null) return false;
