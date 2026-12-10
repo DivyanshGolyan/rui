@@ -396,8 +396,8 @@ pub const SubmitMessage = struct {
         if (command.configuration == null) t.scratch = .{ .plain = undefined };
         const message = t.reads();
         if (t.input.parts_saving) |saving| saving.restart();
-        const identity = if (t.input.parts_saving) |saving| saving.reference.identity() else null;
-        message.* = .{ .digest = if (t.input.parts_saving) |saving| command.semanticDigestForInput(saving.reference) else command.semanticDigest(), .text = if (identity) |value| .{ .digest = value.digest, .length = value.length, .private = false } else content_domain.sealedIdentity(&command.text) };
+        const submitted = t.submittedInput().identity();
+        message.* = .{ .digest = if (t.input.parts_saving) |saving| command.semanticDigestForInput(saving.reference) else command.semanticDigest(), .text = .{ .digest = submitted.digest, .length = submitted.length, .private = false } };
         if (t.input.parts_saving) |saving| {
             if (try saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
         }
@@ -430,9 +430,9 @@ pub const SubmitMessage = struct {
                 _ = existing.primary_content_id orelse return error.CorruptStore;
                 t.later = .{ .replay = undefined };
                 r.read(message_replay, .{ .key = command.key.slice() }, &t.later.replay);
-                if (command.configuration != null and t.input.receipt != null) {
+                if (t.creationReceipt()) |receipt| {
                     t.scratch = .{ .receipt = undefined };
-                    prepareReceipt(&t.scratch.receipt, t.input.receipt.?);
+                    prepareReceipt(&t.scratch.receipt, receipt);
                     r.readInto(creation_receipt_read, .{ .session = message.saved.?.target.slice(), .key = command.key.slice() }, &t.scratch.receipt, &t.receipt_found);
                 }
                 return .{ .round = .replay };
@@ -474,8 +474,11 @@ pub const SubmitMessage = struct {
             .accepted => |existing| existing,
             else => unreachable,
         };
-        if (command.configuration != null and t.input.receipt != null and !t.receipt_found.get()) return error.CorruptStore;
-        if (command.configuration != null and t.input.receipt != null) try replayedReceipt(&t.scratch.receipt, t.input.receipt orelse return error.CorruptStore);
+        const receipt = t.creationReceipt();
+        if (receipt) |out| {
+            if (!t.receipt_found.get()) return error.CorruptStore;
+            try replayedReceipt(&t.scratch.receipt, out);
+        }
         const row = &t.later.replay;
         if (row.input_ref.get() != existing.primary_content_id.? or !existing.target.eql(row.session_ref.slice())) return error.CorruptStore;
         const admission_id = row.admission_id.get();
@@ -483,19 +486,21 @@ pub const SubmitMessage = struct {
         const content = switch (try content_domain.Field.of(row, "input")) {
             .unavailable => inputValue(submitted, admission_id),
             .present => |found| content: {
-                const identity = submitted.identity();
-                if (found.metadata.form != @backingInt(std.meta.activeTag(submitted)) or found.metadata.byte_length != identity.length or
-                    !std.mem.eql(u8, &found.metadata.digest, &identity.digest)) return error.CorruptStore;
+                if (!submitted.storedAs(found.metadata.form, found.metadata.byte_length, &found.metadata.digest)) return error.CorruptStore;
                 break :content try content_parts.publicValue(&found.metadata, .{ .message = admission_id });
             },
         };
         return t.done(.{ .accepted = .{
             .replayed = true,
             .admission_id = admission_id,
-            .configuration = if (command.configuration != null) t.input.receipt else null,
+            .configuration = receipt,
             .content = content,
             .session = existing.target,
         } });
+    }
+
+    fn creationReceipt(t: *const SubmitMessage) ?*command_reply.CreationConfiguration {
+        return if (t.input.command.configuration != null) t.input.receipt else null;
     }
 
     fn submittedInput(t: *const SubmitMessage) input_parts.Reference {
@@ -677,7 +682,7 @@ pub const SubmitMessage = struct {
             .accepted = .{
                 .replayed = false,
                 .admission_id = t.admission_id,
-                .configuration = if (command.configuration != null) t.input.receipt else null,
+                .configuration = t.creationReceipt(),
                 .content = t.acceptedInput(),
                 .session = if (command.configuration != null) t.applied.?.session else command.session,
             },
