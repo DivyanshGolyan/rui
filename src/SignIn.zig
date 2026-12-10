@@ -608,6 +608,7 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
         .field = shown.activeField(self.state, self.task.thread != null),
         .action = shown.focusedAction(self.state),
         .copy = self.layout.drawn.copy,
+        .done = self.state.leavesOnEnter(),
     };
     switch (sign_in_keys.take(@import("keypress.zig").signInPress(key), focus)) {
         .none => {},
@@ -639,7 +640,7 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
 
 const Button = struct { label: []const u8, control: core.Control, action: ?core.Action };
 fn button(buttons: *std.ArrayList(Button), alloc: std.mem.Allocator, label: []const u8, control: core.Control, action: ?core.Action) !void {
-    try buttons.append(alloc, .{ .label = if (std.mem.eql(u8, label, "Close")) try alloc.dupe(u8, label) else try std.fmt.allocPrint(alloc, "[ {s} ]", .{label}), .control = control, .action = action });
+    try buttons.append(alloc, .{ .label = try std.fmt.allocPrint(alloc, "[ {s} ]", .{label}), .control = control, .action = action });
 }
 const Row = Layout.Row;
 fn append(rows: *std.ArrayList(Row), alloc: std.mem.Allocator, label: []const u8, value: []const u8, control: ?core.Control, action: ?core.Action) !void {
@@ -756,7 +757,6 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         .account => {
             try append(&rows, a, "ChatGPT", "Use your subscription", .chatgpt, .{ .choose = .chatgpt });
             try append(&rows, a, "API key", "OpenAI or a custom Responses API", .api_key, .{ .choose = .api_key });
-            try button(&buttons, a, "Close", .close, .close);
         },
         .method => {
             try append(&rows, a, "Browser", "Recommended. Paste callback if needed.", .browser, .{ .method = .browser });
@@ -764,7 +764,6 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             const readiness = seen.readiness;
             const usable: ?core.Provider = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) .chatgpt else if (readiness.get(provider_route.nameOf(.codex)).usable()) .codex else null;
             try append(&rows, a, "Use saved login", if (usable != null) "Reuse this account's local sign-in" else "No usable saved ChatGPT sign-in", .reuse, if (usable) |provider| .{ .reuse = provider } else null);
-            try button(&buttons, a, "Back", .back, .back);
         },
         .api => {
             if (self.form) |mapped| {
@@ -774,7 +773,6 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
                 try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.original.reusable()) "Existing source (type to replace)" else "Paste your API key");
                 try appendEditor(&rows, ctx, form.label(.model), &form.model, .model, field_width, "Required for custom services");
                 try button(&buttons, a, "Connect", .connect, .connect);
-                try button(&buttons, a, "Back", .back, .back);
             }
         },
         .browser => {
@@ -793,7 +791,6 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try button(&buttons, a, "Open browser", .open_page, if (browser_link.len != 0) .{ .open = browser_link } else null);
             try button(&buttons, a, "Copy URL", .copy_url, if (browser_link.len != 0) .{ .copy_url = browser_link } else null);
             try button(&buttons, a, "Change method", .switch_method, .switch_method);
-            try button(&buttons, a, "Back", .back, .back);
         },
         .device => {
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
@@ -802,18 +799,15 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try button(&buttons, a, "Copy code", .copy_code, if (code.slice().len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
             try button(&buttons, a, "Change method", .switch_method, .switch_method);
-            try button(&buttons, a, "Back", .back, .back);
         },
         .stopping => try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Ending the sign-in…"), null, null),
         .saving => {
             try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Saving your sign-in…"), null, null);
-            try button(&buttons, a, "Back", .back, .back);
         },
         .failed => |failure| {
             try append(&rows, a, "Result", failure.failure.words(), null, null);
             if (self.launchSummary()) |report| try append(&rows, a, "Host", report.words(), null, null);
             try button(&buttons, a, "Retry", .retry, .retry);
-            try button(&buttons, a, "Back", .back, .back);
         },
         .pending => {
             try append(&rows, a, "Saved", "The serving Host may still use old settings.", null, null);
@@ -824,12 +818,10 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try appendWrapped(&rows, ctx, "Copy start cmd", start_command, .start_command, .{ .command = start_command }, room);
             if (self.launchSummary()) |report| try append(&rows, a, "Host", report.words(), null, null);
             try button(&buttons, a, "Recheck", .recheck, .recheck);
-            try button(&buttons, a, "Back", .back, .back);
             try button(&buttons, a, "Return", .close, .close);
         },
         .connected => {
             try append(&rows, a, "Connected", "New chats use this sign-in.", null, null);
-            try button(&buttons, a, "Close", .close, .close);
         },
     }
     if (try self.pasteStatus(a)) |message| {
@@ -840,7 +832,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     var selected: usize = 0;
     for (rows.items, fields, 0..) |row, *field, i| {
         field.* = .{ .label = row.label, .value = row.value, .selectable = row.control != null or row.action != null };
-        if (row.control == self.state.focused()) {
+        if (row.control != null and row.control == self.state.focused()) {
             selected = i;
             self.layout.drawn.focused = if (row.action) |action| .{ .control = row.control.?, .action = action } else null;
         }
@@ -944,7 +936,12 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     }
     self.layout.drawn.hits = hits.items;
     if (!focused_visible) self.layout.drawn.focused = null;
-    return self.hold.lay(ctx, owner, look, child, size, .{}, @backingInt(std.meta.activeTag(self.state.current())));
+    const laid = try self.hold.lay(ctx, owner, look, child, size, .{ .leave = Dialog.leave_key }, @backingInt(std.meta.activeTag(self.state.current())));
+    if (self.hold.leave) |spot| {
+        try hits.append(a, .{ .row = spot.row, .start = spot.col, .end = spot.col + spot.width, .action = .back });
+        self.layout.drawn.hits = hits.items;
+    }
+    return laid;
 }
 
 fn palette(self: *const Self) Dialog.Look {
@@ -1367,7 +1364,7 @@ test "SUI-63 Sign-in cross-field paste refusals name the locked field, block Con
     }
 }
 
-test "Sign-in choices subtitle footer and action buttons keep separate drawn keyboard and mouse authority" {
+test "Sign-in choices subtitle footer and action buttons keep separate drawn keyboard and mouse authority, and the edge's esc leaves like Esc" {
     const Owner = struct {
         closed: usize = 0,
         fn close(raw: *anyopaque, _: *vxfw.EventContext) !void {
@@ -1391,27 +1388,22 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
         try std.testing.expect(std.mem.indexOf(u8, text, "Choose account") == null and std.mem.indexOf(u8, text, "Navigation") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Sign in to begin.") != null and std.mem.indexOf(u8, text, "Tab / Shift-Tab") == null);
         try std.testing.expectEqual(@as(usize, 1), account.children[0].surface.children.len);
-        const button_hit = page.layout.drawn.hits[2];
-        try std.testing.expect(button_hit.action == .close and button_hit.row > page.layout.drawn.hits[1].row + 1);
-        try std.testing.expectEqualStrings("C", account.children[0].surface.readCell(@intCast(button_hit.start - account.children[0].origin.col), @intCast(button_hit.row - account.children[0].origin.row)).char.grapheme);
-        try testingSend(&page, &ctx, "\t\t\r", width, 30);
+        const leave_hit = page.layout.drawn.hits[2];
+        try std.testing.expect(leave_hit.action == .back and leave_hit.row > page.layout.drawn.hits[1].row + 1);
+        try std.testing.expectEqualStrings("e", account.children[1].surface.readCell(@intCast(leave_hit.start - account.children[1].origin.col), @intCast(leave_hit.row - account.children[1].origin.row)).char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Close") == null);
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
         try std.testing.expectEqual(@as(usize, 1), owner.closed);
         _ = try testingDraw(&page, ctx.alloc, width, 30);
-        for (page.layout.drawn.hits) |hit| if (hit.action == .close) {
-            try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
-            break;
-        };
+        try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(leave_hit.row), .col = @intCast(leave_hit.start), .button = .left, .type = .press, .mods = .{} } });
         try std.testing.expectEqual(@as(usize, 2), owner.closed);
         const Case = struct { page: core.Page, labels: []const []const u8, controls: []const core.Control };
         const cases = [_]Case{
-            .{ .page = .method, .labels = &.{"[ Back ]"}, .controls = &.{.back} },
-            .{ .page = .api, .labels = &.{ "[ Connect ]", "[ Back ]" }, .controls = &.{ .connect, .back } },
-            .{ .page = .browser, .labels = &.{ "[ Open browser ]", "[ Change method ]", "[ Back ]" }, .controls = &.{ .open_page, .switch_method, .back } },
-            .{ .page = .device, .labels = &.{ "[ Copy code ]", "[ Open browser ]", "[ Change method ]", "[ Back ]" }, .controls = &.{ .copy_code, .open_page, .switch_method, .back } },
-            .{ .page = .{ .saving = .key }, .labels = &.{"[ Back ]"}, .controls = &.{.back} },
-            .{ .page = .{ .failed = .{ .failure = .expired, .retry = .device } }, .labels = &.{ "[ Retry ]", "[ Back ]" }, .controls = &.{ .retry, .back } },
-            .{ .page = .pending, .labels = &.{ "[ Recheck ]", "[ Back ]", "[ Return ]" }, .controls = &.{ .recheck, .back, .close } },
-            .{ .page = .connected, .labels = &.{"Close"}, .controls = &.{.close} },
+            .{ .page = .api, .labels = &.{"[ Connect ]"}, .controls = &.{.connect} },
+            .{ .page = .browser, .labels = &.{ "[ Open browser ]", "[ Change method ]" }, .controls = &.{ .open_page, .switch_method } },
+            .{ .page = .device, .labels = &.{ "[ Copy code ]", "[ Open browser ]", "[ Change method ]" }, .controls = &.{ .copy_code, .open_page, .switch_method } },
+            .{ .page = .{ .failed = .{ .failure = .expired, .retry = .device } }, .labels = &.{"[ Retry ]"}, .controls = &.{.retry} },
+            .{ .page = .pending, .labels = &.{ "[ Recheck ]", "[ Return ]" }, .controls = &.{ .recheck, .close } },
         };
         for (cases) |case| {
             page.state.page = case.page;
