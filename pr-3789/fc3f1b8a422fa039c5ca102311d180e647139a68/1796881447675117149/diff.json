@@ -1,0 +1,99 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-tool-parts",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-tool-parts",
+        "size": "140x40",
+        "files": {
+          "png": "fold-tool-parts@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "fc3f1b8a422fa039c5ca102311d180e647139a68",
+        "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+        "cells_sha256": "a546d9bee8b5596ca0498f23c7a95b08c60fd39ff3816844ec3c46f22c25d7dc"
+      }
+    },
+    {
+      "name": "click-opens-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "click-opens-tool",
+        "size": "140x40",
+        "files": {
+          "png": "click-opens-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "fc3f1b8a422fa039c5ca102311d180e647139a68",
+        "note": "A click anywhere on a step's row, here its name, opens it in place, as a click anywhere on the group's row opened the group.",
+        "cells_sha256": "48a188b6ad722b38e1ea38c35ecac645780ea1196072ebfea0327cd53e1c4c98"
+      }
+    },
+    {
+      "name": "tool-open-long",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open-long",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open-long@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "fc3f1b8a422fa039c5ca102311d180e647139a68",
+        "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+        "cells_sha256": "98d594afc9214a5d17807bb16c1bc977639729e129398ed6e18a05ac3902abcf"
+      }
+    },
+    {
+      "name": "tool-open-long",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open-long",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open-long@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "fc3f1b8a422fa039c5ca102311d180e647139a68",
+        "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+        "cells_sha256": "fc80e0c9e28d599fc3de8fbf06b5eb1bac07f19757e638ae3e5d6e37e7e752ae"
+      }
+    },
+    {
+      "name": "tool-output-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-output-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-output-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "fc3f1b8a422fa039c5ca102311d180e647139a68",
+        "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+        "cells_sha256": "bb73bc32ee9fefa5e816f4262f65d27bf98f45d259caf10f307255972ed2b317"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
