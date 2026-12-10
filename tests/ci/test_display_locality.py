@@ -14,9 +14,11 @@ class DisplayLocalityTest(unittest.TestCase):
                        'const d = if (caps.unicode) "Loading…" else "Loading...";\n'
                        'const e = if (self.ascii) "-" else " · ";\n'
                        'const f = "Saving to Host settings...";\n'
-                       'const g = "Esc returns once Ctrl-R retries";\n')
+                       'const g = "Esc returns once Ctrl-R retries";\n'
+                       'const h = std.fmt.bufPrint(b, "{d}h {d}m", .{ x, y });\n'
+                       'const i = "\\x1b[<0;{d};{d}m";\n')
         hits = [name for name, _, pattern in RULES for _ in pattern.finditer(code)]
-        self.assertEqual(hits, [RULES[0][0], RULES[1][0], RULES[2][0], RULES[2][0], RULES[3][0], RULES[3][0], RULES[4][0]])
+        self.assertEqual(hits, [RULES[0][0], RULES[1][0], RULES[2][0], RULES[3][0], RULES[3][0], RULES[4][0], RULES[4][0], RULES[5][0]])
 
     def test_tests_and_test_helpers_may_spell_what_people_see(self):
         code = shipped('test "x" {\n    _ = "3 more lines";\n}\n'
@@ -27,7 +29,7 @@ class DisplayLocalityTest(unittest.TestCase):
 
     def test_glyph_rule_ignores_choices_without_the_dot_or_ellipsis(self):
         code = shipped('const a = if (unicode) "─" else "-";\nconst b = glyphs.text(caps.unicode, "Loading…");\n')
-        self.assertIsNone(RULES[2][2].search(code))
+        self.assertIsNone(RULES[3][2].search(code))
 
 
 if __name__ == "__main__":

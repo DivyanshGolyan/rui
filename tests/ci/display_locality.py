@@ -12,6 +12,8 @@ RULES = (
      re.compile(r'"[^"\n]*\{d\}(?:\.\{d\})? ?(?:B|KB|MB|GB|KiB|MiB|GiB)\b[^"\n]*"')),
     ('words hidden lines; call more_lines', "more_lines.zig",
      re.compile(r'"[^"\n]*more lines?\b[^"\n]*"')),
+    ("writes a compact duration; call duration_text", "duration_text.zig",
+     re.compile(r'"[^"\n]*(?<![;\[\d])\{d\}(?:ms|[smhd])\b[^"\n]*"')),
     ("picks its own dot or ellipsis for a script; read glyphs", "glyphs.zig",
      re.compile(r'if \([^)\n]*(?:unicode|ascii)[^)\n]*\)+\s*(?:"[^"\n]*[…·][^"\n]*"\s*else\s*"[^"\n]*"|"[^"\n]*"\s*else\s*"[^"\n]*[…·][^"\n]*")', re.IGNORECASE)),
     ('ends a word with "..."; write "…" through glyphs.text', None,
