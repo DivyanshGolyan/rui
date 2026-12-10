@@ -693,7 +693,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         if (patch.label) |label| try put(gpa, entry, "label", .{ .string = label });
         if (patch.base_url) |url| try put(gpa, entry, "base_url", .{ .string = url });
         if (patch.credential) |credential| {
-            try put(gpa, entry, "credential", try savedCredentialValue(gpa, credential, key_path, failure));
+            try put(gpa, entry, "credential", try savedCredentialValue(gpa, credential, savedKeyPlacement(entry.*), key_path, failure));
             if (credential == .pasted_key) key = .{ .pasted = credential.pasted_key };
         }
         const next = try entryRevision(gpa, entry.*);
@@ -795,7 +795,14 @@ fn evaluateDraftConnection(init: std.process.Init, payload: check_worker.Candida
     return .{ .observed = observed };
 }
 
-fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, key_path: ?[]const u8, failure: *start_report.Failure) !std.json.Value {
+fn savedKeyPlacement(entry: std.json.Value) []const u8 {
+    const credential = entry.object.get("credential") orelse return "bearer";
+    if (credential != .object) return "bearer";
+    const placement = credential.object.get("placement") orelse return "bearer";
+    return if (placement == .string) placement.string else "bearer";
+}
+
+fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, placement: []const u8, key_path: ?[]const u8, failure: *start_report.Failure) !std.json.Value {
     if (credential == .keyless) return jsonValue(gpa, .{ .kind = "none" }, failure);
     const source = switch (credential) {
         .keyless => unreachable,
@@ -807,7 +814,7 @@ fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, key_
         .environment => |env| try jsonValue(gpa, .{ .kind = "env", .name = env }, failure),
         .command => |command| try jsonValue(gpa, .{ .kind = "command", .command = command }, failure),
     };
-    return jsonValue(gpa, .{ .kind = "key", .placement = "bearer", .source = source }, failure);
+    return jsonValue(gpa, .{ .kind = "key", .placement = placement, .source = source }, failure);
 }
 
 const ConnectionTransaction = struct {
@@ -2348,6 +2355,44 @@ test "the connection form saves the request format it shows, and changes only th
     var expected = (try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
     try put(arena.allocator(), &expected.object.getPtr("formats").?.array.items[0], "dialect", .{ .string = "open-responses/1" });
     try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[0]);
+}
+
+test "a key changed from the form keeps the header its connection saved" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    var failure: start_report.Failure = undefined;
+    const claude = served_connection.Name.parse("claude").?;
+    const raw =
+        \\[{
+        \\ "name":"claude", "label":"Claude", "base_url":"https://api.anthropic.example/v1",
+        \\ "credential":{"kind":"key","source":{"kind":"env","name":"OLD_KEY"},"placement":"x-api-key"},
+        \\ "formats":[{"family":"messages","dialect":"anthropic-messages/1","web_search":false}],
+        \\ "headers":[], "refusals":[], "assign":[], "models":{"list":"anthropic"}
+        \\}]
+    ;
+    try savedEdit(init, dir, "connections", raw, &failure);
+    var before = (try inspectSavedConnection(init, dir, claude, gpa, &failure)).?;
+    defer before.deinit(gpa);
+    _ = try editSavedConnection(init, dir, claude, .{ .edit = .{
+        .expected = before.revision,
+        .patch = .{ .credential = .{ .environment = "NEW_KEY" } },
+    } }, &failure);
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const doc = try saved(init, arena.allocator(), dir, settings, &failure);
+    const credential = lookup(doc, "connections").?.array.items[0].object.get("credential").?.object;
+    try std.testing.expectEqualStrings("x-api-key", credential.get("placement").?.string);
+    try std.testing.expectEqualStrings("NEW_KEY", credential.get("source").?.object.get("name").?.string);
 }
 
 test "saved connection detail is safe to read offline and carries the entry revision" {
