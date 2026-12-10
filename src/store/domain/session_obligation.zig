@@ -52,9 +52,7 @@ fn owedMessageSql(comptime session: []const u8) []const u8 {
         "WHERE f.target_ref=" ++ session ++ " AND f.message_delivered=0 AND " ++ session_link.forwardPresent("f") ++ ")";
 }
 
-const Input = struct { table: []const u8, columns: ?[]const []const u8 = null };
-
-const inputs = [_]Input{
+const inputs = [_]rsql.Input{
     .{ .table = "admission" },
     .{ .table = "command" },
     .{ .table = "session_link" },
@@ -63,16 +61,7 @@ const inputs = [_]Input{
 };
 
 pub fn moves(comptime sql: []const u8) bool {
-    comptime {
-        const target = rsql.targetOf(sql);
-        if (target.len == 0 or std.mem.startsWith(u8, sql, "DELETE")) return true;
-        for (inputs) |input| if (std.mem.eql(u8, input.table, target)) {
-            const columns = input.columns orelse return true;
-            for (columns) |column| if (rsql.writesColumn(sql, column)) return true;
-            return false;
-        };
-        return false;
-    }
+    return comptime rsql.writesInput(sql, &inputs);
 }
 
 test "only writes to what an obligation reads move it" {
