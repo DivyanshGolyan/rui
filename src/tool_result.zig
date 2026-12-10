@@ -581,6 +581,38 @@ test "plain result preserves unavailable-retention footer" {
     try std.testing.expectEqualStrings("abc\n[3 more bytes not shown]\nFull output was not retained.\n", finished.value.text);
 }
 
+test "final reservation yields spill before choosing footer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.posix.PATH_MAX]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var used: std.atomic.Value(u64) = .init(0);
+    var entries: [2]retention.Entry = @splat(.{});
+    var queue = retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = 100_000 }, &entries);
+    defer queue.cleanupAll();
+    const results: Results = .{ .io = std.testing.io, .allocator = std.testing.allocator, .retention = &queue };
+    const result = try results.create(1, .{ .excerpt_bytes = 8, .retain = true });
+    defer result.destroy();
+    const long: [20_000]u8 = @splat('x');
+    try result.text().writeAll(&long);
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    try std.testing.expect(testImage(result, png, true) == .kept);
+    const competing = queue.budget.limit - used.load(.acquire) - 1;
+    try std.testing.expect(queue.budget.charge(competing));
+    defer queue.budget.release(competing);
+    const finished = result.finish();
+    try std.testing.expect(finished == .value and finished.value == .parts);
+    try std.testing.expect(!result.advertised);
+    try std.testing.expect(!result.spill.?.alive());
+    var cursor = finished.value.parts.cursor();
+    _ = (try cursor.next()).?;
+    _ = (try cursor.next()).?;
+    const footer = (try cursor.next()).?;
+    var buffer: [128]u8 = undefined;
+    const n = try footer.range.file.readPositionalAll(std.testing.io, &buffer, footer.range.offset);
+    try std.testing.expectEqualStrings(excerpt.not_retained, buffer[0..n]);
+}
+
 test "result accepts exactly the full image part limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

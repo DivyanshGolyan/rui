@@ -478,6 +478,32 @@ fn matchInput(target: @FieldType(Target, "message"), form: InputForm, bytes: u64
 pub fn validateInvocationDiagnostic(current_version: []const u8, status: u16, version: []const u8, diagnostic: InvocationDiagnostic) error{InvalidResponse}!void {
     if (status == 200 or !std.mem.eql(u8, version, current_version) or diagnostic.type.len == 0 or diagnostic.code.len == 0) return error.InvalidResponse;
     if (diagnostic.code.eql("canonical_store_failure") and (status != 500 or !diagnostic.type.eql("invocation_error"))) return error.InvalidResponse;
+    if (diagnostic.code.eql(instance_changed_code) and !diagnostic.type.eql("invocation_error")) return error.InvalidResponse;
+}
+
+test "an invocation diagnostic is valid only off 200, on this wire, named, and with the type its code demands" {
+    const current = @import("protocol.zig").wire_version;
+    const Row = struct { status: u16, version: []const u8, type: []const u8, code: []const u8, valid: bool };
+    for ([_]Row{
+        .{ .status = 503, .version = current, .type = "busy", .code = "ordinary_capacity_exhausted", .valid = true },
+        .{ .status = 200, .version = current, .type = "busy", .code = "ordinary_capacity_exhausted", .valid = false },
+        .{ .status = 503, .version = stale, .type = "busy", .code = "ordinary_capacity_exhausted", .valid = false },
+        .{ .status = 503, .version = current, .type = "", .code = "ordinary_capacity_exhausted", .valid = false },
+        .{ .status = 503, .version = current, .type = "busy", .code = "", .valid = false },
+        .{ .status = 500, .version = current, .type = "invocation_error", .code = "canonical_store_failure", .valid = true },
+        .{ .status = 503, .version = current, .type = "invocation_error", .code = "canonical_store_failure", .valid = false },
+        .{ .status = 500, .version = current, .type = "busy", .code = "canonical_store_failure", .valid = false },
+        .{ .status = 409, .version = current, .type = "invocation_error", .code = instance_changed_code, .valid = true },
+        .{ .status = 409, .version = current, .type = "host_error", .code = instance_changed_code, .valid = false },
+        .{ .status = 409, .version = current, .type = "busy", .code = instance_changed_code, .valid = false },
+        .{ .status = 409, .version = current, .type = "invocation_error", .code = "wrong_store_identity", .valid = true },
+    }) |row| {
+        var diagnostic: InvocationDiagnostic = .{ .type = .{}, .code = .{} };
+        try diagnostic.type.set(row.type);
+        try diagnostic.code.set(row.code);
+        const got = validateInvocationDiagnostic(current, row.status, row.version, diagnostic);
+        if (row.valid) try got else try std.testing.expectError(error.InvalidResponse, got);
+    }
 }
 
 const stale = "6";

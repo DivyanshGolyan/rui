@@ -1,6 +1,5 @@
 const std = @import("std");
 const host_away = @import("host_away.zig");
-const mutation_answer = @import("mutation_answer.zig");
 const poll_timeout = @import("poll_timeout.zig");
 const message_operands = @import("message_operands.zig");
 const utf8_validation = @import("utf8_validation.zig");
@@ -794,13 +793,8 @@ fn stopReply(status: u16, body: []const u8) error{InvalidHostStopResponse}!HostS
             if (drainUntil(body)) |until| return .{ .draining = until };
         },
         409 => {
-            const Failure = struct { version: []const u8, type: []const u8, code: []const u8 };
-            var parse_storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
-            var arena = std.heap.FixedBufferAllocator.init(&parse_storage);
-            const failure = std.json.parseFromSliceLeaky(Failure, arena.allocator(), body, .{ .ignore_unknown_fields = false }) catch return error.InvalidHostStopResponse;
-            if (std.mem.eql(u8, failure.version, protocol.wire_version) and
-                std.mem.eql(u8, failure.type, "invocation_error") and
-                std.mem.eql(u8, failure.code, mutation_answer.instance_changed_code)) return .instance_changed;
+            const failure = protocol_reply.decodeReadFailure(.{ .status = status, .body = body }, false) catch return error.InvalidHostStopResponse;
+            if (failure.instanceChanged()) return .instance_changed;
         },
         503 => return .unavailable,
         else => {},
@@ -813,8 +807,6 @@ test "a stop reply is an acknowledgement, a drain deadline, a changed instance, 
     const drain = try std.fmt.bufPrint(&drain_buffer, "{s}{d}{s}", .{ protocol.host_drain_reply[0], 42, protocol.host_drain_reply[2] });
     const changed = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\"}";
     const other_code = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"busy\"}";
-    const other_type = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_error\",\"code\":\"host_instance_changed\"}";
-    const old_wire = "{\"version\":\"0\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\"}";
     const extra_field = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\",\"x\":1}";
     const Want = error{InvalidHostStopResponse}!HostStopResult;
     const Row = struct { status: u16, body: []const u8, want: Want };
@@ -824,9 +816,7 @@ test "a stop reply is an acknowledgement, a drain deadline, a changed instance, 
         .{ .status = 200, .body = "ok", .want = error.InvalidHostStopResponse },
         .{ .status = 409, .body = changed, .want = .instance_changed },
         .{ .status = 409, .body = other_code, .want = error.InvalidHostStopResponse },
-        .{ .status = 409, .body = other_type, .want = error.InvalidHostStopResponse },
-        .{ .status = 409, .body = old_wire, .want = error.InvalidHostStopResponse },
-        .{ .status = 409, .body = extra_field, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = extra_field, .want = .instance_changed },
         .{ .status = 409, .body = "not json", .want = error.InvalidHostStopResponse },
         .{ .status = 409, .body = protocol.host_stop_ack, .want = error.InvalidHostStopResponse },
         .{ .status = 503, .body = "", .want = .unavailable },
