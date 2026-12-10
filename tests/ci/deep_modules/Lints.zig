@@ -17,7 +17,8 @@ const TestCode = @import("TestCode.zig");
 const Wrappers = @import("Wrappers.zig");
 
 pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items, roles: *const Roles.Roles, scope: ?Sources.NodeId) Allocator.Error![]Diagnostic.Diagnostic {
-    const refs = try TestCode.production(arena, sources, items, try References.collect(arena, sources, items));
+    const all = try References.collect(arena, sources, items);
+    const refs = try TestCode.production(arena, sources, items, all);
     var wrappers = try Wrappers.find(arena, items, sources, refs);
     const graph = try Graph.build(arena, items, refs, &wrappers);
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
@@ -29,7 +30,7 @@ pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items,
     try found.appendSlice(arena, try Shallow.check(arena, sources, items, refs, &graph, &wrappers, scope));
     try found.appendSlice(arena, try Shell.state(arena, sources, items, refs, roles, scope));
     try found.appendSlice(arena, try Shell.read(arena, sources, items, refs, roles, scope));
-    try found.appendSlice(arena, try ShellDecision.check(arena, sources, items, refs, scope));
+    try found.appendSlice(arena, try ShellDecision.check(arena, sources, items, refs, try TestCode.reachedOnlyFromTests(arena, sources, items, all), scope));
     return sorted(arena, found.items);
 }
 

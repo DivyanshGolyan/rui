@@ -14,6 +14,9 @@ const none = std.math.maxInt(u32);
 nodes: []const []const Ast.Node.Index,
 holders: []const []const u32,
 functions: []const []const u32,
+tests: []const []const Test,
+
+pub const Test = struct { decl: Ast.Node.Index, scope: ItemId };
 
 pub fn holder(self: *const Bodies, file: FileId, token: Ast.TokenIndex) ?ItemId {
     return toItem(self.holders[@backingInt(file)][token]);
@@ -44,17 +47,19 @@ pub fn collect(arena: Allocator, sources: *const Sources, items: *const Items.It
     for (lists) |*list| list.* = .empty;
     const holders = try arena.alloc([]const u32, sources.files.len);
     const functions = try arena.alloc([]const u32, sources.files.len);
+    const tests = try arena.alloc([]const Test, sources.files.len);
     for (sources.files, 0..) |*file, i| {
         const swept = try sweep(arena, items, &file.ast, per_file[i].items, lists);
         holders[i] = swept.holders;
         functions[i] = swept.functions;
+        tests[i] = swept.tests;
     }
     const nodes = try arena.alloc([]const Ast.Node.Index, items.list.len);
     for (lists, nodes) |*list, *slot| slot.* = list.items;
-    return .{ .nodes = nodes, .holders = holders, .functions = functions };
+    return .{ .nodes = nodes, .holders = holders, .functions = functions, .tests = tests };
 }
 
-const Sweep = struct { holders: []const u32, functions: []const u32 };
+const Sweep = struct { holders: []const u32, functions: []const u32, tests: []const Test };
 
 fn sweep(arena: Allocator, items: *const Items.Items, ast: *const Ast, file_items: []const ItemId, lists: []std.ArrayList(Ast.Node.Index)) Allocator.Error!Sweep {
     const token_count = ast.tokens.len;
@@ -90,9 +95,11 @@ fn sweep(arena: Allocator, items: *const Items.Items, ast: *const Ast, file_item
     const owner = try arena.alloc(u32, token_count);
     @memset(owner, 0);
     const holds = try arena.alloc(u32, frames.items.len);
+    var tests: std.ArrayList(Test) = .empty;
     for (frames.items, 0..) |frame, i| {
         const parent = owner[frame.first];
         holds[i] = if (frame.test_decl) none else if (frame.item != none) frame.item else holds[parent];
+        if (frame.test_decl and holds[parent] != none) try tests.append(arena, .{ .decl = frame.decl, .scope = @fromBackingInt(holds[parent]) });
         @memset(owner[frame.first .. frame.last + 1], @as(u32, @intCast(i)));
     }
 
@@ -107,7 +114,7 @@ fn sweep(arena: Allocator, items: *const Items.Items, ast: *const Ast, file_item
         functions[i] = if (is_function) frame.item else none;
         if (is_function) try lists[frame.item].append(arena, node);
     }
-    return .{ .holders = holders, .functions = functions };
+    return .{ .holders = holders, .functions = functions, .tests = tests.items };
 }
 
 fn frameBefore(_: void, a: Frame, b: Frame) bool {
