@@ -606,7 +606,7 @@ test "an API key goes only over https or to a loopback fixture, with no account"
     {
         var headers: Headers = .{};
         defer headers.deinit();
-        try headers.initKey(own, null, "sk-test", false, &credentials);
+        try headers.initKey(own, null, "sk-test", .bearer, false, &credentials);
         const entries = headers.fields();
         try std.testing.expectEqual(@as(usize, 2), entries.len);
         try std.testing.expectEqualStrings("authorization", entries[0].name);
@@ -618,12 +618,12 @@ test "an API key goes only over https or to a loopback fixture, with no account"
     {
         var headers: Headers = .{};
         defer headers.deinit();
-        try headers.initKey("http://127.0.0.1:9/responses", null, "sk-test", true, &credentials);
+        try headers.initKey("http://127.0.0.1:9/responses", null, "sk-test", .bearer, true, &credentials);
     }
     var refused: Headers = .{};
-    try std.testing.expectError(error.InsecureKeyEndpoint, refused.initKey("http://127.0.0.1:9/responses", null, "sk-test", false, &credentials));
-    try std.testing.expectError(error.InvalidKeyFixtureEndpoint, refused.initKey(own, null, "sk-test", true, &credentials));
-    try std.testing.expectError(error.InvalidCredentialHeader, refused.initKey(own, null, "sk test", false, &credentials));
+    try std.testing.expectError(error.InsecureKeyEndpoint, refused.initKey("http://127.0.0.1:9/responses", null, "sk-test", .bearer, false, &credentials));
+    try std.testing.expectError(error.InvalidKeyFixtureEndpoint, refused.initKey(own, null, "sk-test", .bearer, true, &credentials));
+    try std.testing.expectError(error.InvalidCredentialHeader, refused.initKey(own, null, "sk test", .bearer, false, &credentials));
     try std.testing.expectEqual(@as(?*provider_transport.SharedCredential, null), credentials.head);
 }
 
