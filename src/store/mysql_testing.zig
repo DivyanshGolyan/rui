@@ -1580,7 +1580,7 @@ test "store.mysql live a write saves in its one message whether or not the batch
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     var id: u64 = 9000900;
     var carried: [2]bool = .{ false, false };
-    var room: usize = 32;
+    var room: usize = Mysql.fence_bytes + 8;
     while (room <= 32768) : (room *= 2) {
         storage.links().forget();
         const before = queries.*;
@@ -1679,7 +1679,8 @@ pub fn liveBackupFence(comptime column: []const u8) !void {
     };
     try exec(&storage, "UPDATE store SET " ++ column ++ "=" ++ column ++ "+1 WHERE slot=1", .{});
     try storage.engine.mysql.control(.begin);
-    try std.testing.expectError(error.OwnershipLost, liveWrite(&storage, live_noop, .{}));
+    try std.testing.expectEqual(@as(u64, 1), try liveWrite(&storage, live_noop, .{}));
+    try std.testing.expectError(error.OwnershipLost, storage.engine.mysql.control(.commit));
     try std.testing.expectEqual(error.OwnershipLost, storage.engine.mysql.state.failure.?);
     try std.testing.expectError(error.OwnershipLost, storage.engine.mysql.check());
 }
@@ -2072,7 +2073,7 @@ test "store.mysql live single commit's done closes every opening state" {
         try entry.finishTransaction(error{LiveGuard}, .{}, transition.run(&entry, LiveSingle, &single, .{}));
         if (state == .read or state == .queued or state == .stepped) {
             try std.testing.expect(single.read_open);
-            try std.testing.expectEqual(seq + 1, single.row.commit_seq);
+            try std.testing.expectEqual(seq, single.row.commit_seq);
         }
         try std.testing.expect(!storage.engine.inTransaction());
         try std.testing.expect(storage.engine.mysql.state.connection.isReady());

@@ -188,6 +188,13 @@ fn refuses(comptime expect: rsql.Expect) bool {
     };
 }
 
+fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_core.IdentityMarks.Args {
+    if (fence_saves_marks or !took) return null;
+    var marks: store_core.IdentityMarks.Args = undefined;
+    inline for (comptime std.enums.values(store_core.Identity)) |column| @field(marks, @tagName(column)) = issued.get(column) - 1;
+    return marks;
+}
+
 fn writesLinks(comptime S: type) bool {
     return @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_link");
 }
@@ -548,11 +555,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             };
             if (comptime mode != .single) {
                 const values = a.store.identities();
-                if (values.taken.count() != 0) {
-                    var marks: store_core.IdentityMarks.Args = undefined;
-                    inline for (comptime std.enums.values(store_core.Identity)) |column| @field(marks, @tagName(column)) = values.next.get(column) - 1;
-                    a.write(store_core.IdentityMarks, marks);
-                }
+                if (identityMarks(values.taken.count() != 0, values.next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
             }
             const commits = a.bindCommit();
             if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
