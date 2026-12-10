@@ -2240,7 +2240,7 @@
         "Welcome to Rui",
         "ChatGPT",
         "API key",
-        "Close",
+        "esc",
         "Sign in to begin."
       ],
       "absent": [
@@ -2288,7 +2288,7 @@
         "[ Open browser ]",
         "[ Copy URL ]",
         "[ Change method ]",
-        "[ Back ]"
+        "esc"
       ],
       "absent": [
         "Provider: [c]",
@@ -2332,7 +2332,7 @@
         "[ Copy code ]",
         "[ Open browser ]",
         "[ Change method ]",
-        "[ Back ]",
+        "esc",
         "c copies code"
       ],
       "absent": [
@@ -2372,7 +2372,7 @@
         "Model ID",
         "*********",
         "[ Connect ]",
-        "[ Back ]"
+        "esc"
       ],
       "absent": [
         "sk-secret",
@@ -2601,7 +2601,7 @@
         "Welcome to Rui",
         "ChatGPT",
         "API key",
-        "Close"
+        "esc"
       ],
       "absent": [
         "Notifications"

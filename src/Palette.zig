@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -122,7 +123,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const shown = switch (frame) {
         .ranked => |shown| shown,
         .waiting => {
-            const text = if (self.caps.unicode) "Loading skills…" else "Loading skills...";
+            const text = glyphs.text(self.caps.unicode, "Loading skills…");
             _ = body.child(.{ .x_off = @intCast(bounds.start), .width = bounds.width(), .height = 1 }).printSegment(.{ .text = text, .style = self.quiet }, .{ .wrap = .none });
             return surface;
         },
@@ -436,15 +437,16 @@ test "Palette description clipping ends with the list row ellipsis at every widt
                     const room = width -| 4 -| column;
                     if (room == 0) continue;
                     const clipped = description.len > room;
-                    const kept = @min(description.len, room - @intFromBool(clipped));
+                    const mark_cells: usize = if (!clipped) 0 else if (unicode) 1 else @min(3, room);
+                    const kept = @min(description.len, room - mark_cells);
                     for (description[0..kept], 0..) |byte, index| {
                         const cell = surface.readCell(@intCast(column + 2 + index), @intCast(row));
                         try std.testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
                         try std.testing.expect(!cell.style.dim);
                         try std.testing.expectEqual(if (row == selected) widget_style.of(palette.caps, .{ .background = .selection }) else palette.style, cell.style);
                     }
-                    if (clipped) {
-                        const cell = surface.readCell(@intCast(width - 3), @intCast(row));
+                    for (0..mark_cells) |at| {
+                        const cell = surface.readCell(@intCast(column + 2 + kept + at), @intCast(row));
                         try std.testing.expectEqualStrings(if (unicode) "…" else ".", cell.char.grapheme);
                         try std.testing.expect(!cell.style.dim);
                         try std.testing.expectEqual(if (row == selected) widget_style.of(palette.caps, .{ .background = .selection }) else palette.style, cell.style);
@@ -464,8 +466,8 @@ test "Palette description fitting keeps whole wide and combining clusters" {
         .{ .text = "e\u{301}clair", .room = 5, .expected = "e\u{301}cla…", .query = "e", .bold = true },
         .{ .text = "e\u{301}clair", .room = 1, .expected = "…", .query = "e" },
         .{ .text = "abcd e", .room = 4, .expected = "abc…", .query = "e" },
-        .{ .text = "archive this chat", .room = 8, .expected = "archive.", .unicode = false },
-        .{ .text = "界abcd", .room = 3, .expected = "?a.", .unicode = false },
+        .{ .text = "archive this chat", .room = 8, .expected = "archi...", .unicode = false },
+        .{ .text = "界abcd", .room = 3, .expected = "...", .unicode = false },
         .{ .text = "", .room = 1, .expected = "" },
     };
     for (std.enums.values(vaxis.gwidth.Method)) |method| {

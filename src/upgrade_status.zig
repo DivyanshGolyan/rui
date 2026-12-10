@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 
 pub const Outcome = enum { unchanged, compatible, incompatible };
 
@@ -85,7 +86,7 @@ pub const Lasts = enum { until_done, notice, persistent };
 
 pub const Line = struct { text: []const u8, tone: Tone, lasts: Lasts };
 
-pub const Script = enum { unicode, ascii };
+pub const Script = glyphs.Script;
 
 pub const max_line_bytes = 160;
 
@@ -112,7 +113,9 @@ pub const Control = struct {
 pub fn control(current: []const u8, available: ?Version, run: ?Run, buffer: *[max_line_bytes]u8, script: Script) Control {
     var selected: ?Version = null;
     if (run) |active| {
-        if (active.going()) return .{ .text = if (script == .unicode) "Updating…" else "Updating...", .tone = .quiet, .enabled = false };
+        if (active.going()) return .{ .text = switch (script) {
+            inline else => |known| "Updating" ++ comptime glyphs.get(known).ellipsis,
+        }, .tone = .quiet, .enabled = false };
         switch (active.ended.how) {
             .failed => |why| return failedControl(failure_words.get(why), buffer),
             .refused => |why| return failedControl(refusals.get(why), buffer),
@@ -134,8 +137,8 @@ fn failedControl(reason: []const u8, buffer: *[max_line_bytes]u8) Control {
 }
 
 pub fn line(run: Run, buffer: *[max_line_bytes]u8, script: Script) Line {
-    const dot = if (script == .unicode) "·" else "-";
-    const ellipsis = if (script == .unicode) "…" else "...";
+    const dot = glyphs.get(script).dot;
+    const ellipsis = glyphs.get(script).ellipsis;
     const shell = "run rui upgrade in a shell for details";
     var writer = std.Io.Writer.fixed(buffer);
     const said: struct { Tone, Lasts } = switch (run) {

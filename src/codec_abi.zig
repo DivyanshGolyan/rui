@@ -316,6 +316,8 @@ pub const Fragment = union(enum) {
     copy: Range,
 };
 
+pub const summary_without_calls = "Write the summary as text. Do not call any tool.";
+
 pub const max_fragments = 6;
 
 pub const Normalized = struct {
