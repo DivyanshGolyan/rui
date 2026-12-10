@@ -18,6 +18,11 @@ pub const Bound = union(enum) {
     }
 };
 
+pub fn asked(drain: bool, seconds: ?u32) ?u32 {
+    if (seconds) |given| return given;
+    return if (drain) default_seconds else null;
+}
+
 pub const PhaseView = enum { open, fenced, ending, stopping };
 
 pub const Ask = union(enum) {
@@ -138,6 +143,18 @@ test "a drain bound is 1 to 86400 seconds, and no bound is a plain stop" {
     try std.testing.expectEqual(Bound{ .within_ns = ns_per_s }, try Bound.seconds(1));
     try std.testing.expectEqual(Bound{ .within_ns = max_seconds * ns_per_s }, try Bound.seconds(max_seconds));
     for ([_]u32{ 0, max_seconds + 1, std.math.maxInt(u32) }) |bad| try std.testing.expectError(error.InvalidDrainSeconds, Bound.seconds(bad));
+}
+
+test "a pause drains when asked to or given seconds, for the default 300 seconds unless given" {
+    const Row = struct { drain: bool, seconds: ?u32, want: ?u32 };
+    for ([_]Row{
+        .{ .drain = false, .seconds = null, .want = null },
+        .{ .drain = true, .seconds = null, .want = default_seconds },
+        .{ .drain = false, .seconds = 1, .want = 1 },
+        .{ .drain = true, .seconds = 1, .want = 1 },
+        .{ .drain = false, .seconds = max_seconds, .want = max_seconds },
+        .{ .drain = true, .seconds = 60, .want = 60 },
+    }) |row| try std.testing.expectEqual(row.want, asked(row.drain, row.seconds));
 }
 
 test "a stop request only ever brings the stop earlier, a stopping Host ignores it, and an ending one just stops" {

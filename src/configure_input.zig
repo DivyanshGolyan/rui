@@ -53,11 +53,37 @@ pub const ConfigureInput = struct {
         permission_mode: ?PermissionMode = null,
     };
 
-    pub fn creationReads(self: ConfigureInput) struct { binding: bool, preferences: bool, saved_effort: bool } {
+    pub const Creation = struct {
+        provider: ?[]const u8,
+        model: ?[]const u8,
+        binding: bool,
+        preferences: bool,
+        saved_effort: bool,
+        workspace_from_cwd: bool,
+
+        pub fn savedEffort(self: Creation, saved: ?ReasoningEffort) ?ReasoningEffort {
+            return if (self.saved_effort) saved else null;
+        }
+    };
+
+    pub fn creation(self: ConfigureInput) ?Creation {
+        if (self.session != .create or self.preset.present) return null;
         const binding = !self.parent.present or !self.model.present;
         const binding_preferences = binding and (!self.provider.present or !self.model.present);
         const saved_effort = !self.reasoning_effort.present;
-        return .{ .binding = binding, .preferences = binding_preferences or saved_effort or !self.permission_mode.present, .saved_effort = saved_effort };
+        return .{
+            .provider = if (self.provider.present) self.provider.value else null,
+            .model = if (self.model.present) self.model.value else null,
+            .binding = binding,
+            .preferences = binding_preferences or saved_effort or !self.permission_mode.present,
+            .saved_effort = saved_effort,
+            .workspace_from_cwd = !self.parent.present and !self.workspace.present,
+        };
+    }
+
+    pub fn bind(self: *ConfigureInput, provider: []const u8, model: []const u8) void {
+        self.model = .{ .present = true, .value = model };
+        if (!self.parent.present) self.provider = .{ .present = true, .value = provider };
     }
 
     pub fn applySavedCreation(self: *ConfigureInput, saved_effort: ?ReasoningEffort, saved_permission: ?PermissionMode) void {
@@ -196,24 +222,43 @@ fn checkSavedEffort() !void {
     try std.testing.expect(!input.reasoning_effort.present and !input.permission_mode.present);
 }
 
-fn checkCreationReads() !void {
-    var input: ConfigureInput = .{
-        .store = "/store",
-        .session = .create,
-        .parent = .{ .present = true, .value = "k7m2qx" },
-        .model = .{ .present = true, .value = "unlisted-model" },
-        .permission_mode = .{ .present = true, .value = "ask" },
-        .reasoning_effort = policy("high"),
-    };
-    const reads = input.creationReads();
-    try std.testing.expect(!reads.binding and !reads.preferences and !reads.saved_effort);
-    input.reasoning_effort = .{};
-    try std.testing.expect(!input.creationReads().binding and input.creationReads().preferences);
-    input.reasoning_effort = policy("default");
-    input.compaction_trigger = policy("default");
-    try std.testing.expect(!input.creationReads().binding and !input.creationReads().preferences);
-    input.model = .{};
-    try std.testing.expect(input.creationReads().binding and input.creationReads().preferences);
+test "a fresh unpreset Session reads its binding, saved preferences and workspace only for what the command omits" {
+    const Creation = ConfigureInput.Creation;
+    const Row = struct { input: ConfigureInput, want: ?Creation };
+    const parent: OptionalText = .{ .present = true, .value = "k7m2qx" };
+    const model: OptionalText = .{ .present = true, .value = "unlisted-model" };
+    const provider: OptionalText = .{ .present = true, .value = "openai" };
+    const ask: OptionalText = .{ .present = true, .value = "ask" };
+    const workspace: OptionalText = .{ .present = true, .value = "/work" };
+    for ([_]Row{
+        .{ .input = .{ .store = "/store", .session = .{ .named = "k7m2qx" } }, .want = null },
+        .{ .input = .{ .store = "/store", .session = .create, .preset = .{ .present = true, .value = "review" } }, .want = null },
+        .{ .input = .{ .store = "/store", .session = .create }, .want = .{ .provider = null, .model = null, .binding = true, .preferences = true, .saved_effort = true, .workspace_from_cwd = true } },
+        .{ .input = .{ .store = "/store", .session = .create, .parent = parent, .model = model, .permission_mode = ask, .reasoning_effort = policy("high") }, .want = .{ .provider = null, .model = "unlisted-model", .binding = false, .preferences = false, .saved_effort = false, .workspace_from_cwd = false } },
+        .{ .input = .{ .store = "/store", .session = .create, .parent = parent, .model = model, .permission_mode = ask }, .want = .{ .provider = null, .model = "unlisted-model", .binding = false, .preferences = true, .saved_effort = true, .workspace_from_cwd = false } },
+        .{ .input = .{ .store = "/store", .session = .create, .parent = parent, .model = model, .reasoning_effort = policy("default") }, .want = .{ .provider = null, .model = "unlisted-model", .binding = false, .preferences = true, .saved_effort = false, .workspace_from_cwd = false } },
+        .{ .input = .{ .store = "/store", .session = .create, .parent = parent, .permission_mode = ask, .reasoning_effort = policy("default") }, .want = .{ .provider = null, .model = null, .binding = true, .preferences = true, .saved_effort = false, .workspace_from_cwd = false } },
+        .{ .input = .{ .store = "/store", .session = .create, .provider = provider, .model = model, .permission_mode = ask, .reasoning_effort = policy("max") }, .want = .{ .provider = "openai", .model = "unlisted-model", .binding = true, .preferences = false, .saved_effort = false, .workspace_from_cwd = true } },
+        .{ .input = .{ .store = "/store", .session = .create, .provider = provider, .permission_mode = ask, .reasoning_effort = policy("max") }, .want = .{ .provider = "openai", .model = null, .binding = true, .preferences = true, .saved_effort = false, .workspace_from_cwd = true } },
+        .{ .input = .{ .store = "/store", .session = .create, .workspace = workspace, .model = model, .provider = provider, .permission_mode = ask, .reasoning_effort = policy("max") }, .want = .{ .provider = "openai", .model = "unlisted-model", .binding = true, .preferences = false, .saved_effort = false, .workspace_from_cwd = false } },
+    }) |row| try std.testing.expectEqualDeep(row.want, row.input.creation());
+    const saved: Creation = .{ .provider = null, .model = null, .binding = false, .preferences = true, .saved_effort = true, .workspace_from_cwd = false };
+    var stated = saved;
+    stated.saved_effort = false;
+    try std.testing.expectEqual(@as(?ReasoningEffort, .high), saved.savedEffort(.high));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), saved.savedEffort(null));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), stated.savedEffort(.high));
+}
+
+test "a resolved binding sets the model, and the connection unless a parent supplies it" {
+    var fresh: ConfigureInput = .{ .store = "/store", .session = .create, .provider = .{ .present = true, .value = "codex" } };
+    fresh.bind("openai", "gpt-5");
+    try std.testing.expectEqualStrings("openai", fresh.provider.value);
+    try std.testing.expectEqualStrings("gpt-5", fresh.model.value);
+    var child: ConfigureInput = .{ .store = "/store", .session = .create, .parent = .{ .present = true, .value = "k7m2qx" } };
+    child.bind("openai", "gpt-5");
+    try std.testing.expect(!child.provider.present);
+    try std.testing.expectEqualStrings("gpt-5", child.model.value);
 }
 
 fn checkToolIntent() !void {
@@ -258,7 +303,6 @@ fn checkImageToolIntent() !void {
 test "CLI-29 saved creation intent" {
     try checkCreationCombinations();
     try checkSavedEffort();
-    try checkCreationReads();
     try checkToolIntent();
     try checkImageToolIntent();
 }

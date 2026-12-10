@@ -517,7 +517,7 @@ const Corpus = struct {
         const digest = hash.finalResult();
         result.generation.bytes = std.fmt.bytesToHex(digest[0..16].*, .lower);
         result.generation.len = 32;
-        if (result.indexed < 0 or result.initial < 0 or result.latest < result.initial or result.latest < result.indexed or result.latest >= std.math.maxInt(i64) / stride) return error.CorruptStore;
+        if (!search_cursor.soundCounts(result.indexed, result.initial, result.latest)) return error.CorruptStore;
         return result;
     }
 
@@ -733,7 +733,7 @@ const Corpus = struct {
         if (!try row(stmt)) return error.CorruptStore;
         hit.kind = try kindAt(stmt, 2);
         hit.archived = c.sqlite3_column_int(stmt, 4) != 0;
-        if (!filter.kinds.contains(hit.kind) or (filter.archive == .active and hit.archived) or (filter.archive == .archived and !hit.archived)) return false;
+        if (!filter.admits(hit.kind, hit.archived)) return false;
         try sqlite.readText(stmt, 0, &hit.session);
         hit.position = try positive(stmt, 1);
         hit.ordinal = 0;
@@ -760,7 +760,7 @@ const Corpus = struct {
             }
             cursor.labels_before = c.sqlite3_column_int64(stmt, 4);
             const archived = c.sqlite3_column_int(stmt, 3) != 0;
-            if ((filter.archive == .active and archived) or (filter.archive == .archived and !archived)) continue;
+            if (!filter.archive.includes(archived)) continue;
             const text = c.sqlite3_column_text(stmt, 1) orelse return error.CorruptStore;
             const label = text[0..@intCast(c.sqlite3_column_bytes(stmt, 1))];
             const hit = &out.hits[out.count];

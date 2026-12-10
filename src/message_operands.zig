@@ -1,4 +1,5 @@
 const std = @import("std");
+const cli_args = @import("cli_args.zig");
 const max_parts = @import("input_parts.zig").max_parts;
 const protocol = @import("protocol.zig");
 
@@ -8,6 +9,31 @@ pub const Operand = union(enum) {
     image: []const u8,
     image_bytes: []const u8,
 };
+
+fn fits(count: usize) error{TooManyInputParts}!void {
+    if (count > max_parts) return error.TooManyInputParts;
+}
+
+pub fn ofOptions(gpa: std.mem.Allocator, parsed: *const cli_args.Parsed) error{ TooManyInputParts, OutOfMemory }![]const Operand {
+    var iterator = parsed.ordered();
+    var count: usize = 0;
+    while (iterator.next()) |_| {
+        count += 1;
+        try fits(count);
+    }
+    const operands = try gpa.alloc(Operand, count);
+    iterator = parsed.ordered();
+    var filled: usize = 0;
+    while (iterator.next()) |option| : (filled += 1) {
+        operands[filled] = if (std.mem.eql(u8, option.name, "text"))
+            .{ .text = option.value }
+        else if (std.mem.eql(u8, option.name, "text-file"))
+            .{ .text_file = option.value }
+        else
+            .{ .image = option.value };
+    }
+    return operands;
+}
 
 pub fn namesStdin(path: []const u8) bool {
     return std.mem.eql(u8, path, "-");
@@ -34,7 +60,7 @@ pub const Survey = struct {
     has_image: bool = false,
 
     pub fn of(operands: []const Operand) error{ TooManyInputParts, DuplicateStdin }!Survey {
-        if (operands.len > max_parts) return error.TooManyInputParts;
+        try fits(operands.len);
         var survey: Survey = .{};
         for (operands) |operand| switch (operand) {
             .text => survey.explicit_text = true,
@@ -61,6 +87,50 @@ pub const Survey = struct {
         if (length > protocol.max_sqlite_content_bytes) return error.ContentTooLarge;
     }
 };
+
+test "a message's operands are its text, text-file and image options in command-line order, within the part cap" {
+    const Row = struct { args: []const []const u8, want: error{ TooManyInputParts, OutOfMemory }![]const Operand };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const memory = arena.allocator();
+    const at_cap = try memory.alloc([]const u8, 2 * max_parts);
+    for (0..max_parts) |at| {
+        at_cap[2 * at] = "--text";
+        at_cap[2 * at + 1] = "x";
+    }
+    const past_cap = try memory.alloc([]const u8, 2 * max_parts + 2);
+    @memcpy(past_cap[0..at_cap.len], at_cap);
+    past_cap[at_cap.len] = "--image";
+    past_cap[at_cap.len + 1] = "a.png";
+    const all_text: [max_parts]Operand = @splat(.{ .text = "x" });
+    for ([_]Row{
+        .{ .args = &.{ "--session", "k7m2qx" }, .want = &.{} },
+        .{ .args = &.{ "--session", "k7m2qx", "--text", "hi" }, .want = &.{.{ .text = "hi" }} },
+        .{ .args = &.{ "--session", "k7m2qx", "--text-file", "-" }, .want = &.{.{ .text_file = "-" }} },
+        .{ .args = &.{ "--session", "k7m2qx", "--image", "a.png" }, .want = &.{.{ .image = "a.png" }} },
+        .{ .args = &.{ "--text", "first", "--session", "k7m2qx", "--image", "a.png", "--text-file", "notes.md", "--image", "b.jpg", "--text", "last" }, .want = &.{ .{ .text = "first" }, .{ .image = "a.png" }, .{ .text_file = "notes.md" }, .{ .image = "b.jpg" }, .{ .text = "last" } } },
+        .{ .args = at_cap, .want = &all_text },
+        .{ .args = past_cap, .want = error.TooManyInputParts },
+    }) |row| {
+        var refusal: cli_args.Refusal = undefined;
+        const parsed = try cli_args.Command.session_send.definition().parse(row.args, memory, &refusal);
+        const got = ofOptions(memory, &parsed);
+        if (row.want) |want| {
+            const operands = try got;
+            try std.testing.expectEqual(want.len, operands.len);
+            for (want, operands) |expected, operand| {
+                try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(operand));
+                const expected_path = switch (expected) {
+                    inline else => |path| path,
+                };
+                const path = switch (operand) {
+                    inline else => |value| value,
+                };
+                try std.testing.expectEqualStrings(expected_path, path);
+            }
+        } else |err| try std.testing.expectError(err, got);
+    }
+}
 
 test "the operands say which text they carry, name standard input at most once, and fit the part cap" {
     const Case = struct { operands: []const Operand, want: error{ TooManyInputParts, DuplicateStdin }!Survey };

@@ -1,3 +1,6 @@
+const std = @import("std");
+const Purpose = @import("turn_policy.zig").Purpose;
+
 pub const Use = enum { history, selected_base };
 
 pub const Kind = enum(u8) {
@@ -7,3 +10,28 @@ pub const Kind = enum(u8) {
     compaction = 4,
     web_search_call = 5,
 };
+
+pub const Publication = struct {
+    call: bool,
+    entry: bool,
+
+    pub fn of(purpose: Purpose, kind: Kind, hosted: bool) Publication {
+        return .{ .call = kind == .function_call or hosted, .entry = purpose == .assistant_response and kind == .message };
+    }
+};
+
+test "a settled item publishes as a call when it is a function call or a hosted action, and as an entry only as an assistant response's message" {
+    const Row = struct { purpose: Purpose, kind: Kind, hosted: bool, want: Publication };
+    for ([_]Row{
+        .{ .purpose = .assistant_response, .kind = .message, .hosted = false, .want = .{ .call = false, .entry = true } },
+        .{ .purpose = .compaction, .kind = .message, .hosted = false, .want = .{ .call = false, .entry = false } },
+        .{ .purpose = .assistant_response, .kind = .function_call, .hosted = false, .want = .{ .call = true, .entry = false } },
+        .{ .purpose = .compaction, .kind = .function_call, .hosted = false, .want = .{ .call = true, .entry = false } },
+        .{ .purpose = .assistant_response, .kind = .web_search_call, .hosted = true, .want = .{ .call = true, .entry = false } },
+        .{ .purpose = .assistant_response, .kind = .web_search_call, .hosted = false, .want = .{ .call = false, .entry = false } },
+        .{ .purpose = .assistant_response, .kind = .reasoning, .hosted = false, .want = .{ .call = false, .entry = false } },
+        .{ .purpose = .assistant_response, .kind = .compaction, .hosted = false, .want = .{ .call = false, .entry = false } },
+        .{ .purpose = .compaction, .kind = .compaction, .hosted = false, .want = .{ .call = false, .entry = false } },
+        .{ .purpose = .assistant_response, .kind = .message, .hosted = true, .want = .{ .call = true, .entry = true } },
+    }) |row| try std.testing.expectEqual(row.want, Publication.of(row.purpose, row.kind, row.hosted));
+}
