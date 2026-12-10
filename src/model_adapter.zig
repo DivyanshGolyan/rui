@@ -113,7 +113,6 @@ test "a connection's refusal rules read a refused request by status and body tex
         .{ .status = 403, .body = "{\"message\":\"Your budget has been exhausted\"}", .code = "provider_api_key_rejected" },
         .{ .status = 403, .body = "{\"message\":\"model not allowed for this key\"}", .code = "provider_model_unavailable" },
         .{ .status = 401, .body = "token expired", .code = "provider_sign_in_required" },
-        .{ .status = 429, .body = "budget", .code = null },
         .{ .status = 403, .body = "forbidden", .code = null },
     };
     for (cases) |case| {

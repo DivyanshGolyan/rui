@@ -12,9 +12,9 @@ const TransferOutcome = transport_policy.TransferOutcome;
 
 pub const FailureKind = enum { permanent, temporary, context_overflow, effort_change_refused };
 
-pub const CredentialRefusal = enum { key_rejected, sign_in_required };
+pub const CredentialRefusal = @import("error_response.zig").CredentialRefusal;
 
-pub const ErrorResponse = union(enum) { ordinary, context_overflow, effort_change_refused, quota: transport_policy.Quota, refusal: transport_policy.Refusal, credential: CredentialRefusal, unreadable: anyerror };
+pub const ErrorResponse = @import("error_response.zig").ErrorResponse;
 
 pub const TransferFailure = struct {
     code: union(enum) { named: []const u8, http: u16, temporary_http: u16 },
