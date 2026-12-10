@@ -1,5 +1,5 @@
 const std = @import("std");
-const Rejection = @import("../configuration_admission.zig").Rejection;
+const Rejection = @import("configuration_admission.zig").Rejection;
 
 pub const PresetRejection = enum { unknown_preset, preset_on_update };
 
