@@ -1,0 +1,54 @@
+[
+  {
+    "name": "sidebar-current",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-current@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ddf9dbeaa458f7c4296680ca42485748db6edf89",
+    "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+    "cells_sha256": "1d5150fac68e0d58e62e8a97179a98c6f4b723d34e23bcbf84e14f910669a217"
+  },
+  {
+    "name": "sidebar-current",
+    "size": "46x30",
+    "files": {
+      "png": "sidebar-current@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ddf9dbeaa458f7c4296680ca42485748db6edf89",
+    "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+    "cells_sha256": "c8cae8ddf3f8de451a01eb07f06e00eaca3dcb70ee4438c0bf40c36bf9670264"
+  },
+  {
+    "name": "settings-available",
+    "size": "140x40",
+    "files": {
+      "png": "settings-available@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ddf9dbeaa458f7c4296680ca42485748db6edf89",
+    "note": "App settings while a newer release is offered: Version names it after the installed version",
+    "cells_sha256": "87ebbee2ac40d20671a38d5c7ce9b0a8381e2464c4f483b7857711142a36c5f1"
+  },
+  {
+    "name": "settings-available",
+    "size": "46x30",
+    "files": {
+      "png": "settings-available@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ddf9dbeaa458f7c4296680ca42485748db6edf89",
+    "note": "App settings while a newer release is offered: Version names it after the installed version",
+    "cells_sha256": "251c684213e57daee67b41c63708601827097dd4a8d010f2606f00c171437398"
+  }
+]
