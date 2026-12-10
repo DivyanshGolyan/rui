@@ -7,7 +7,6 @@ const platform = @import("platform.zig");
 const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const policy = @import("request_wait.zig");
-const command_read = @import("command_read.zig");
 const host_away = @import("host_away.zig");
 
 pub const Disposition = policy.Disposition;
@@ -84,7 +83,7 @@ const Waiter = struct {
 
     fn observe(self: *Waiter, instance: ?*const protocol.InstanceId) !Observed {
         const reply = self.requests.observeCommandAt(self.paths, self.key, self.since, &self.buffer, self.until, instance) catch |err| {
-            if (command_read.settlesLater(err, nowNs(self.io) >= self.until)) return .{ .settled = self.later() };
+            if (settlesLater(err, nowNs(self.io) >= self.until)) return .{ .settled = self.later() };
             return err;
         };
         switch (reply) {
@@ -242,6 +241,11 @@ fn nowMs(io: std.Io) u64 {
     return @intCast(@divTrunc(nowNs(io), std.time.ns_per_ms));
 }
 
+fn settlesLater(err: anyerror, past_deadline: bool) bool {
+    if (err == error.Cancelled) return true;
+    return past_deadline and (err == error.TransferInactive or err == error.ResponseInactive);
+}
+
 test "a watch set the line cannot send closes the line and reports its ticket" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -255,4 +259,18 @@ test "a watch set the line cannot send closes the line and reports its ticket" {
     const event = try waiter.run(.{ .send_watch = .all });
     try std.testing.expect(waiter.line == null);
     try std.testing.expectEqual(ticket, event.?.closed);
+}
+
+test "a failed command read settles the wait as later when cancelled or when it went quiet past the deadline, and otherwise fails" {
+    const Row = struct { err: anyerror, past: bool, want: bool };
+    for ([_]Row{
+        .{ .err = error.Cancelled, .past = false, .want = true },
+        .{ .err = error.Cancelled, .past = true, .want = true },
+        .{ .err = error.TransferInactive, .past = true, .want = true },
+        .{ .err = error.ResponseInactive, .past = true, .want = true },
+        .{ .err = error.TransferInactive, .past = false, .want = false },
+        .{ .err = error.ResponseInactive, .past = false, .want = false },
+        .{ .err = error.ConnectionRefused, .past = true, .want = false },
+        .{ .err = error.InvalidResponse, .past = false, .want = false },
+    }) |row| try std.testing.expectEqual(row.want, settlesLater(row.err, row.past));
 }

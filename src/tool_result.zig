@@ -10,7 +10,6 @@ const retention = @import("output_retention.zig");
 const ScratchBudget = @import("ScratchBudget.zig");
 const Failure = @import("result_fault.zig").Failure;
 const fault = @import("result_fault.zig");
-const result_footer = @import("result_footer.zig");
 const Profile = @import("tool_record.zig").Profile;
 
 pub const SeekableStream = struct {
@@ -305,26 +304,26 @@ pub const Result = struct {
         self.done = true;
         self.closeRun();
         if (self.window.omittedAny() and self.profile.retain) {
-            var footer: result_footer.Footer = .not_retained;
+            var path: ?[]const u8 = null;
             if (self.spill) |*spill| {
-                if (spill.alive()) footer = .offered(file_excerpt.retainedPath(self.results.retention.scratch_path, spill.name(), &self.path_buffer));
-                if (footer == .not_retained) _ = spill.yield();
+                if (spill.alive()) path = file_excerpt.retainedPath(self.results.retention.scratch_path, spill.name(), &self.path_buffer);
+                if (path == null) _ = spill.yield();
             }
             if (self.capture != null) {
-                const reservation = result_footer.Reservation.first(self.run_len, footer) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
-                const granted = self.credit.?.reserve(reservation.amount);
+                var footer_buffer: [excerpt.footer_max]u8 = undefined;
+                const path_footer = excerpt.footer(&.{.{ .label = "output", .path = path }}, true, &footer_buffer) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
+                const granted = self.credit.?.reserve(self.run_len + @max(path_footer.len, excerpt.not_retained.len) + input_parts.Record.byte_length);
                 if (comptime @import("builtin").is_test) if (self.test_reserve_hook) |hook| hook(self);
-                footer = switch (reservation.answered(granted, if (self.spill) |*spill| spill.alive() else false)) {
-                    .write => |kept| kept,
-                    .fallback => |amount| blk: {
-                        if (self.spill) |*spill| _ = spill.yield();
-                        if (!self.credit.?.reserve(amount)) return .{ .failed = .{ .failure = .{ .capture = error.ScratchCapacityExceeded }, .seal = false } };
-                        break :blk .not_retained;
-                    },
-                };
+                if (!granted) {
+                    if (self.spill) |*spill| _ = spill.yield();
+                    path = null;
+                    if (!self.credit.?.reserve(self.run_len + excerpt.not_retained.len + input_parts.Record.byte_length)) return .{ .failed = .{ .failure = .{ .capture = error.ScratchCapacityExceeded }, .seal = false } };
+                } else if (self.spill) |*spill| {
+                    if (!spill.alive()) path = null;
+                }
             }
-            self.advertised = footer == .path;
-            const written = excerpt.footer(&.{footer.retained()}, true, self.run[self.run_len..]) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
+            self.advertised = path != null;
+            const written = excerpt.footer(&.{.{ .label = "output", .path = path }}, true, self.run[self.run_len..]) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
             self.run_len += written.len;
         }
         defer if (self.credit) |*credit| credit.releaseUnused();

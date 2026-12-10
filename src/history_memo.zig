@@ -105,20 +105,6 @@ pub const Resume = struct {
     }
 };
 
-pub const Heads = struct { free: ?u32, stranded: ?u32, lru: ?u32 };
-
-pub const Placement = union(enum) {
-    skip: struct { stale: ?u32 },
-    write: u32,
-
-    pub fn of(slots: usize, byte_limit: u64, length: u64, current: ?u32, heads: Heads) Placement {
-        if (slots == 0) return .{ .skip = .{ .stale = null } };
-        if (length > byte_limit) return .{ .skip = .{ .stale = current } };
-        const slot = current orelse heads.free orelse heads.stranded orelse heads.lru orelse return .{ .skip = .{ .stale = null } };
-        return .{ .write = slot };
-    }
-};
-
 pub const Table = struct {
     pub const Entry = struct {
         memo: ?Memo = null,
@@ -229,13 +215,12 @@ pub const Table = struct {
         const held_memo: ?*const Memo = if (current) |slot| &self.entries[slot].memo.? else null;
         if (prefix) |value| std.debug.assert(held_memo != null and held_memo.?.identical(&value.memo));
         const resumed: Resume = .from(held_memo, prefix);
-        const slot = switch (Placement.of(self.entries.len, self.byte_limit, next.length, current, .{ .free = self.free.head, .stranded = self.stranded.head, .lru = self.lru.head })) {
-            .skip => |skip| {
-                if (skip.stale) |stale| _ = self.drop(io, stale);
-                return null;
-            },
-            .write => |slot| slot,
-        };
+        if (self.entries.len == 0) return null;
+        if (next.length > self.byte_limit) {
+            if (current) |stale| _ = self.drop(io, stale);
+            return null;
+        }
+        const slot = current orelse self.free.head orelse self.stranded.head orelse self.lru.head orelse return null;
         self.unhold(slot);
         self.park(.writing, slot);
         const old = self.entries[slot].file_bytes;
@@ -501,25 +486,6 @@ test "a span resumes only the exact memo it copied, with that memo's hasher" {
     }
 }
 
-test "a new memo writes into its Session's slot, else a free, a stranded, then the least recent slot, and skips one that cannot fit" {
-    const heads: Heads = .{ .free = 4, .stranded = 5, .lru = 6 };
-    const Row = struct { slots: usize = 8, length: u64 = 10, current: ?u32 = null, heads: Heads = heads, want: Placement };
-    const rows = [_]Row{
-        .{ .current = 2, .want = .{ .write = 2 } },
-        .{ .want = .{ .write = 4 } },
-        .{ .heads = .{ .free = null, .stranded = 5, .lru = 6 }, .want = .{ .write = 5 } },
-        .{ .heads = .{ .free = null, .stranded = null, .lru = 6 }, .want = .{ .write = 6 } },
-        .{ .heads = .{ .free = null, .stranded = null, .lru = null }, .want = .{ .skip = .{ .stale = null } } },
-        .{ .current = 2, .heads = .{ .free = null, .stranded = null, .lru = null }, .want = .{ .write = 2 } },
-        .{ .length = 11, .current = 2, .want = .{ .skip = .{ .stale = 2 } } },
-        .{ .length = 11, .want = .{ .skip = .{ .stale = null } } },
-        .{ .length = 0, .want = .{ .write = 4 } },
-        .{ .slots = 0, .want = .{ .skip = .{ .stale = null } } },
-        .{ .slots = 0, .length = 11, .current = 2, .want = .{ .skip = .{ .stale = null } } },
-    };
-    for (rows) |row| try std.testing.expectEqual(row.want, Placement.of(row.slots, 10, row.length, row.current, row.heads));
-}
-
 fn testFileBytes(table: *Table, session: []const u8, buffer: []u8) ![]const u8 {
     const memo = table.held(session) orelse return error.TestUnexpectedResult;
     const file = table.open(std.testing.io, &memo) orelse return error.TestUnexpectedResult;
@@ -584,6 +550,45 @@ test "a Session's slot, a free slot, a stranded slot, then the least recently co
     try testKeep(&table, try testMemo("e", "m", null, 4, 11), request, 0, null);
     try std.testing.expect(table.held("e") == null);
     try std.testing.expectEqual(@as(u64, 0), table.bytes);
+}
+
+test "a new memo claims a stranded slot before the least recent memo, and skips when every slot is writing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "aaaabbbbcc", 0);
+    var entries: [2]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, root);
+    table.byte_limit = 10;
+    defer table.deinit(std.testing.io);
+    try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 0, null);
+    try testKeep(&table, try testMemo("b", "m", null, 2, 4), request, 4, null);
+    const memo = table.held("a").?;
+    var name_buffer: [64]u8 = undefined;
+    const name = try named_scratch.NumericName.@"history-memo".format(&name_buffer, 1, 1);
+    try tmp.dir.deleteFile(std.testing.io, name);
+    try tmp.dir.createDir(std.testing.io, name, .fromMode(0o700));
+    var inner_buffer: [96]u8 = undefined;
+    const inner = try std.fmt.bufPrint(&inner_buffer, "{s}/x", .{name});
+    (try tmp.dir.createFile(std.testing.io, inner, .{})).close(std.testing.io);
+    try std.testing.expect(table.open(std.testing.io, &memo) == null);
+    try std.testing.expectEqual(Table.Place.stranded, entries[0].place);
+    try std.testing.expect(table.begin(std.testing.io, try testMemo("c", "m", null, 2, 2), 8, null) == null);
+    try std.testing.expectEqual(Table.Place.stranded, entries[0].place);
+    try std.testing.expect(table.held("b") != null);
+    try tmp.dir.deleteFile(std.testing.io, inner);
+    try tmp.dir.deleteDir(std.testing.io, name);
+
+    var one: [1]Table.Entry = @splat(.{});
+    var busy = Table.of(&one, root);
+    defer busy.deinit(std.testing.io);
+    var first = busy.begin(std.testing.io, try testMemo("d", "m", null, 2, 1), 0, null).?;
+    try std.testing.expect(busy.begin(std.testing.io, try testMemo("e", "m", null, 2, 1), 0, null) == null);
+    try std.testing.expectEqual(Table.Place.writing, one[first.slot].place);
+    busy.abandon(std.testing.io, &first);
 }
 
 test "a Session lookup touches only the entry it finds" {

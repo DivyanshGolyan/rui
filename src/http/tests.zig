@@ -1558,6 +1558,20 @@ test "exchange: on Linux, SSL_CERT_FILE and SSL_CERT_DIR replace the bundle prob
         try std.testing.expectEqual(@as(u16, 200), (try systemTrustExchange(&peer)).answered.status);
         try TrustVariables.clear("SSL_CERT_DIR");
     }
+    {
+        var peer: PeerThread = undefined;
+        try peer.start(.{ .tls = .h2 });
+        defer peer.stop();
+        try TrustVariables.set("SSL_CERT_FILE", "");
+        try TrustVariables.set("SSL_CERT_DIR", "");
+        if (systemTrustExchange(&peer)) |outcome| {
+            try std.testing.expectEqual(http.Cause.untrusted_peer, outcome.failed.cause);
+        } else |err| {
+            try std.testing.expectEqual(error.TrustUnavailable, err);
+        }
+        try TrustVariables.clear("SSL_CERT_FILE");
+        try TrustVariables.clear("SSL_CERT_DIR");
+    }
     try TrustVariables.set("SSL_CERT_FILE", "/nonexistent/h2-ca.pem");
     try std.testing.expectError(error.InvalidSslCertFile, systemTrustExchange(null));
     try TrustVariables.set("SSL_CERT_FILE", "/dev/null");
@@ -1575,6 +1589,11 @@ test "exchange: on Linux, SSL_CERT_FILE and SSL_CERT_DIR replace the bundle prob
         try std.testing.expectError(error.InvalidSslCertDir, systemTrustExchange(null));
         try TrustVariables.set("SSL_CERT_DIR", "::");
         try std.testing.expectError(error.InvalidSslCertDir, systemTrustExchange(null));
+        try TrustVariables.set("SSL_CERT_FILE", peer.peer.caPath());
+        try std.testing.expectError(error.InvalidSslCertDir, systemTrustExchange(null));
+        try TrustVariables.set("SSL_CERT_FILE", "/nonexistent/h2-ca.pem");
+        try TrustVariables.set("SSL_CERT_DIR", directory);
+        try std.testing.expectError(error.InvalidSslCertFile, systemTrustExchange(null));
     }
 }
 

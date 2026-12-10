@@ -1,9 +1,8 @@
 const std = @import("std");
 const TerminalText = @import("TerminalText.zig");
-const installation_search = @import("installation_search.zig");
 
 pub const Observation = struct {
-    state: installation_search.State,
+    state: enum { selected, shadowed, missing, unavailable },
     other: ?[]const u8 = null,
 
     pub fn deinit(self: *Observation, allocator: std.mem.Allocator) void {
@@ -20,10 +19,10 @@ pub fn inspect(allocator: std.mem.Allocator, io: std.Io, home: []const u8, searc
         else => return err,
     };
     defer if (ours) |physical| allocator.free(physical);
-    var walk: installation_search.Walk = .{ .ours = ours };
+    var shadowing: ?[]const u8 = null;
     var entries = std.mem.splitScalar(u8, search_path, ':');
-    const state: installation_search.State = while (entries.next()) |entry| {
-        const directory = installation_search.directory(entry);
+    const state: @FieldType(Observation, "state") = while (entries.next()) |entry| {
+        const directory = if (entry.len == 0) "." else entry;
         const candidate = try std.fs.path.join(allocator, &.{ directory, "rui" });
         defer allocator.free(candidate);
         const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
@@ -31,9 +30,10 @@ pub fn inspect(allocator: std.mem.Allocator, io: std.Io, home: []const u8, searc
         std.Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch continue;
         const physical = std.Io.Dir.cwd().realPathFileAlloc(io, directory, allocator) catch continue;
         defer allocator.free(physical);
-        if (walk.found(directory, physical)) |found| break found;
+        if (ours) |own| if (std.mem.eql(u8, physical, own)) break if (shadowing == null) .selected else .shadowed;
+        if (shadowing == null) shadowing = directory;
     } else .missing;
-    return .{ .state = state, .other = if (walk.shadowing) |directory| try std.fs.path.join(allocator, &.{ directory, "rui" }) else null };
+    return .{ .state = state, .other = if (shadowing) |directory| try std.fs.path.join(allocator, &.{ directory, "rui" }) else null };
 }
 
 fn field(writer: *std.Io.Writer, value: []const u8) !void {
@@ -91,17 +91,34 @@ test "installation PATH observes physical directories, first executable and miss
     try tmp.dir.writeFile(io, .{ .sub_path = ".local/bin/rui", .data = "fixture", .flags = .{ .permissions = .fromMode(0o700) } });
     try tmp.dir.writeFile(io, .{ .sub_path = "other/rui", .data = "fixture", .flags = .{ .permissions = .fromMode(0o700) } });
     try tmp.dir.symLink(io, ".local/bin", "alias", .{ .is_directory = true });
-    for ([_]struct { suffix: []const u8, expected: @FieldType(Observation, "state") }{
-        .{ .suffix = "/alias", .expected = .selected },
-        .{ .suffix = "/.local/bin/../bin", .expected = .selected },
-        .{ .suffix = "/other", .expected = .missing },
+    for ([_]struct { suffix: []const u8, expected: @FieldType(Observation, "state"), other: ?[]const u8 }{
+        .{ .suffix = "/alias", .expected = .selected, .other = null },
+        .{ .suffix = "/.local/bin/../bin", .expected = .selected, .other = null },
+        .{ .suffix = "/other", .expected = .missing, .other = "/other/rui" },
+        .{ .suffix = "/alias:{home}/other", .expected = .selected, .other = null },
+        .{ .suffix = "/missing:{home}/other:{home}/.local", .expected = .missing, .other = "/other/rui" },
     }) |case| {
-        const search = try std.fmt.allocPrint(allocator, "{s}{s}", .{ home, case.suffix });
+        const suffix = try std.mem.replaceOwned(u8, allocator, case.suffix, "{home}", home);
+        defer allocator.free(suffix);
+        const search = try std.fmt.allocPrint(allocator, "{s}{s}", .{ home, suffix });
         defer allocator.free(search);
         var observed = try inspect(allocator, io, home, search);
         defer observed.deinit(allocator);
         try std.testing.expectEqual(case.expected, observed.state);
+        if (case.other) |other| {
+            const want = try std.fmt.allocPrint(allocator, "{s}{s}", .{ home, other });
+            defer allocator.free(want);
+            try std.testing.expectEqualStrings(want, observed.other.?);
+        } else try std.testing.expectEqual(null, observed.other);
     }
+    const no_home = try std.fs.path.join(allocator, &.{ home, "other" });
+    defer allocator.free(no_home);
+    const other_only = try std.fmt.allocPrint(allocator, "{s}/other", .{home});
+    defer allocator.free(other_only);
+    var unowned = try inspect(allocator, io, no_home, other_only);
+    defer unowned.deinit(allocator);
+    try std.testing.expectEqual(.missing, unowned.state);
+    try std.testing.expect(std.mem.endsWith(u8, unowned.other.?, "/other/rui"));
     const shadowed = try std.fmt.allocPrint(allocator, "{s}/other:{s}/alias:{s}/.local/bin", .{ home, home, home });
     defer allocator.free(shadowed);
     var observation = try inspect(allocator, io, home, shadowed);

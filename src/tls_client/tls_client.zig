@@ -1,7 +1,6 @@
 const std = @import("std");
 pub const environment = @import("transport_environment");
 const os = @import("os");
-const trust_order = @import("trust_order.zig");
 
 pub const c = @import("openssl_c");
 
@@ -12,7 +11,7 @@ pub const Trust = union(enum) {
     ca_file: []const u8,
 };
 
-pub const TrustError = error{InvalidCaFile} || trust_order.Failure;
+pub const TrustError = error{ TrustUnavailable, InvalidCaFile, InvalidSslCertFile, InvalidSslCertDir };
 
 pub const HostKind = enum { dns_name, ip_literal };
 
@@ -31,8 +30,6 @@ pub const system_bundles = [_][:0]const u8{
     "/etc/pki/tls/cacert.pem",
     "/etc/ssl/cert.pem",
 };
-
-const system_trust = trust_order.System(&system_directories, &system_bundles);
 
 /// TLS 1.2 suites, all AEAD with ephemeral keys (RFC 9113 9.2.2). TLS 1.3
 /// suites are set apart and already qualify.
@@ -74,27 +71,27 @@ pub fn loadTrust(ctx: *c.SSL_CTX, trust: Trust) TrustError!void {
             if (c.SSL_CTX_load_verify_file(ctx, terminated) != 1) return error.InvalidCaFile;
         },
         .system => {
-            const order = system_trust.order(.{ .ssl_cert_file = opensslTrustVariable(environment.ssl_cert_file), .ssl_cert_dir = opensslTrustVariable(environment.ssl_cert_dir) }, os.hashed_trust_directories);
-            for (order.listed()) |source| {
-                const loaded = switch (source) {
-                    .ssl_cert_file => |path| c.SSL_CTX_load_verify_file(ctx, path) == 1,
-                    .bundle => |path| std.c.access(path, std.c.R_OK) == 0 and c.SSL_CTX_load_verify_file(ctx, path) == 1,
-                    .hashed_directory => |path| hashedDirectory(path) and c.SSL_CTX_load_verify_dir(ctx, path) == 1,
-                    .ssl_cert_dir => |list| allDirectories(list) and c.SSL_CTX_load_verify_dir(ctx, list) == 1,
-                };
-                switch (source.after(loaded)) {
-                    .next => {},
-                    .trusted => return,
-                    .refused => |failure| return failure,
-                }
+            const file = opensslTrustVariable(environment.ssl_cert_file);
+            const dirs = opensslTrustVariable(environment.ssl_cert_dir);
+            if (file != null or dirs != null) {
+                if (file) |path| if (c.SSL_CTX_load_verify_file(ctx, path) != 1) return error.InvalidSslCertFile;
+                if (dirs) |list| if (!allDirectories(list) or c.SSL_CTX_load_verify_dir(ctx, list) != 1) return error.InvalidSslCertDir;
+                return;
             }
-            return order.exhausted();
+            if (os.hashed_trust_directories) for (system_directories) |path| {
+                if (hashedDirectory(path) and c.SSL_CTX_load_verify_dir(ctx, path) == 1) return;
+            };
+            for (system_bundles) |path| {
+                if (std.c.access(path, std.c.R_OK) == 0 and c.SSL_CTX_load_verify_file(ctx, path) == 1) return;
+            }
+            return error.TrustUnavailable;
         },
     }
 }
 
 fn opensslTrustVariable(name: [*:0]const u8) ?[:0]const u8 {
-    return std.mem.span(std.c.getenv(name) orelse return null);
+    const value = std.mem.span(std.c.getenv(name) orelse return null);
+    return if (value.len == 0) null else value;
 }
 
 pub noinline fn hashedDirectory(path: [:0]const u8) bool {
