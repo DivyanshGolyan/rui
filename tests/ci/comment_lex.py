@@ -330,8 +330,8 @@ def _type_arguments_call(source, i):
 def _closes_into_call(source, i):
     closers = {"(": ")", "[": "]", "{": "}", "<": ">"}
     expected = []
-    j, end = i, min(len(source), i + 2000)
-    while j < end:
+    j = i
+    while j < len(source):
         j = _after_trivia(source, j)
         c = source[j:j + 1]
         if c in ("\"", "'"):
