@@ -103,6 +103,8 @@ class TypeScriptTest(LexTable):
         ("export class A extends B<{ x: [C] }> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export const f = <T,>(x: T) => {\n  // doc\n};\n", [(2, 2, "line", False, ("doc",), ())]),
         ("export class A extends base(1 < 2) {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const config = 1 < 2 ? {\n  // doc\n  value: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export interface I extends J<{ a: 1 }> {\n  // doc\n  m: 1;\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export class A extends B<Map<K, V<W>>> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export class A extends B<(x: T) => void> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export function g(a: number) { return a < 1 ? { b: 1 } : {}; }\n// after\n", [(2, 2, "line", False, ("after",), ())]),

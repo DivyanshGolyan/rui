@@ -234,6 +234,7 @@ def _clike(source, *, raw_strings, regexes, templates):
     last = ""
     exported = body = declared = False
     nest = angle = 0
+    typed = False
     i, n = 0, len(source)
     while i < n:
         c = source[i]
@@ -242,7 +243,7 @@ def _clike(source, *, raw_strings, regexes, templates):
             continue
         if (i == 0 or source[i - 1] == "\n") and not source.startswith(("//", "/*"), i):
             if _word(source, i) == "export":
-                exported, body, declared, nest, angle = True, False, False, 0, 0
+                exported, body, declared, nest, angle, typed = True, False, False, 0, 0, False
         if source.startswith("//", i):
             end = source.find("\n", i)
             end = n if end < 0 else end
@@ -279,11 +280,12 @@ def _clike(source, *, raw_strings, regexes, templates):
             last = "v"
         elif c.isalnum() or c in "_$":
             last = _word(source, i)
+            typed = typed or (last in ("class", "interface") and not declared and not nest)
             if last == "function" and not declared:
                 body = True
             i += len(last)
         else:
-            if c in "([" or (c == "<" and exported and not declared and not body and nest == angle):
+            if c in "([" or (c == "<" and typed and not declared and not body and nest == angle):
                 nest += 1
                 angle += c == "<"
             elif c in ")]" or (c == ">" and angle and nest == angle and source[i - 1] != "="):
