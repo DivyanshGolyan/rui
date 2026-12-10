@@ -392,7 +392,7 @@ def interactive_cases(state, binding=False, null_code=False):
                         assert "details" in control, control
                         os.write(master, human.footer_click(control, marker="details"))
                         diagnostic = human.read_terminal(master, f"Last submission error: {reason}", composer=True)
-                        assert key in diagnostic and "Ctrl-R retries this exact original" in diagnostic, diagnostic
+                        assert key in diagnostic and "ctrl+r retries this exact original" in diagnostic, diagnostic
                         human.return_to_live(master, lambda screen: "Last submission error" not in screen)
                         human.settled_frame(master, b"\r")
                         assert len(proxy.exchanges) == 1, "empty input retried unconfirmed intent"
