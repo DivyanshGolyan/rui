@@ -312,23 +312,23 @@ test "Enter on a peer's collapsed message opens it in place instead of following
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 70 }, .open = true } }, held.self.asks.queued.ready.target);
 }
 
-pub const SkillRead = *const fn (client.ReadContext, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!skill_suggestions.Page;
+pub const SkillRead = *const fn (client.ReadContext, std.mem.Allocator, []const u8, skill_suggestions.Scope, []const u8) anyerror!skill_suggestions.Page;
 
-fn clientSkills(read: client.ReadContext, gpa: std.mem.Allocator, store: []const u8, session: []const u8, prefix: []const u8) !skill_suggestions.Page {
-    return read.requests().skillSuggestions(gpa, store, .{ .session = session }, prefix);
+fn clientSkills(read: client.ReadContext, gpa: std.mem.Allocator, store: []const u8, scope: skill_suggestions.Scope, prefix: []const u8) !skill_suggestions.Page {
+    return read.requests().skillSuggestions(gpa, store, scope, prefix);
 }
 
 const SkillJob = struct {
     run: SkillRead = clientSkills,
     gpa: std.mem.Allocator = undefined,
     store: []const u8 = "",
-    session: []const u8 = "",
+    scope: skill_suggestions.Scope = undefined,
     ask: skill_completion.Ask = .{ .read = 0, .prefix = .{} },
     page: ?skill_suggestions.Page = null,
 
     fn work(raw: *anyopaque, task: *Task) !void {
         const job: *SkillJob = @ptrCast(@alignCast(raw));
-        job.page = try job.run(task.readContext(), job.gpa, job.store, job.session, job.ask.name());
+        job.page = try job.run(task.readContext(), job.gpa, job.store, job.scope, job.ask.name());
     }
 };
 
@@ -360,7 +360,8 @@ fn serviceSkills(self: *Self) !bool {
     const draft = self.input.composition();
     const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
     const ask = self.skills.next(if (word) |at| at.name(draft.bytes) else null, self.upgradeHeld() or self.hostHeld()) orelse return changed;
-    self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .session = self.session, .ask = ask };
+    const scope: skill_suggestions.Scope = if (self.prospective) |*draft_session| .{ .workspace = draft_session.workspace.slice() } else .{ .session = self.session };
+    self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .scope = scope, .ask = ask };
     self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
         _ = self.skills.end(ask, .{ .failed = .{} }, null);
         return err;
@@ -1558,9 +1559,7 @@ fn presentState(self: *Self, ctx: *vxfw.EventContext) void {
 
 fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     self.presentState(ctx);
-    if (self.presence == .here and self.prospective == null) {
-        if (try self.serviceSkills()) ctx.redraw = true;
-    }
+    if (self.presence == .here and try self.serviceSkills()) ctx.redraw = true;
     try self.screen.prepare();
     try self.depart(ctx);
 }
@@ -2579,13 +2578,78 @@ test "frontend answers local and unknown commands in place and keeps Host comman
     }
 }
 
+test "prospective composer lists workspace skills and attachment reads the Session catalog for the same draft" {
+    const Fake = struct {
+        const WorkspaceRead = enum { cached, unjoined, failed };
+        const workspace = "/draft/workspace";
+        const reference = "k7m2qx";
+        var workspace_read: WorkspaceRead = undefined;
+
+        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, scope: skill_suggestions.Scope, prefix: []const u8) !skill_suggestions.Page {
+            try std.testing.expectEqualStrings("", prefix);
+            const name = switch (scope) {
+                .workspace => |folder| name: {
+                    try std.testing.expectEqualStrings(workspace, folder);
+                    if (workspace_read == .failed) return error.InvalidResponse;
+                    break :name "workspace-skill";
+                },
+                .session => |session| name: {
+                    try std.testing.expectEqualStrings(reference, session);
+                    break :name "session-skill";
+                },
+            };
+            const entries = try gpa.alloc(skill_suggestions.Entry, 1);
+            errdefer gpa.free(entries);
+            entries[0] = .{ .name = try gpa.dupe(u8, name), .description = "" };
+            return .{ .entries = entries, .total = 1 };
+        }
+
+        fn answered(self: *Self) !void {
+            try std.testing.expect(self.skill_task.thread != null);
+            const io = std.testing.io;
+            try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &self.skill_task, Task.completed);
+            return self.skill_task.result.outcome.?;
+        }
+    };
+    for (std.enums.values(Fake.WorkspaceRead)) |workspace_read| {
+        const held = try HeldFrontend.createWithDrafts("", null);
+        defer held.destroy();
+        const self = &held.self;
+        const route: @FieldType(FirstCreation, "route") = .{ .connection = @import("provider_route.zig").nameOf(.codex), .model = try .from("gpt-5.5") };
+        self.openDraft(.{ .route = route, .workspace = try .from(Fake.workspace), .preferences = .{} }, null);
+        self.skill_read = Fake.read;
+        Fake.workspace_read = workspace_read;
+
+        try held.keys("please /");
+        if (workspace_read == .failed) {
+            try std.testing.expectError(error.InvalidResponse, Fake.answered(self));
+        } else try Fake.answered(self);
+        if (workspace_read != .unjoined) try held.settle();
+        try std.testing.expectEqual(workspace_read == .cached, std.mem.indexOf(u8, try held.shown(), "/workspace-skill") != null);
+        try std.testing.expect(self.isDraft() and self.submission.facts().view == null);
+
+        self.submission.core.destination = .{ .created = Fake.reference.* };
+        try self.attachCreated(.{ .reference = Fake.reference.*, .store = .{}, .route = route });
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/workspace-skill") == null);
+        var ctx = held.context();
+        try held.deliver(&ctx, .focus_in);
+        try Fake.answered(self);
+        try held.deliver(&ctx, .focus_in);
+        const shown = try held.shown();
+        try std.testing.expect(std.mem.indexOf(u8, shown, "/session-skill") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "/workspace-skill") == null);
+        try std.testing.expectEqualStrings("please /", self.input.composition().bytes);
+    }
+}
+
 test "a Session lists the skills it saved for the caret's /word, and Tab or Enter on a drawn row replaces the name" {
     const Fake = struct {
         var calls: usize = 0;
         var session: [6]u8 = undefined;
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, reference: []const u8, prefix: []const u8) !skill_suggestions.Page {
+        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, scope: skill_suggestions.Scope, prefix: []const u8) !skill_suggestions.Page {
             calls += 1;
-            @memcpy(&session, reference);
+            try std.testing.expect(scope == .session);
+            @memcpy(&session, scope.session);
             const entries = try gpa.alloc(skill_suggestions.Entry, 2);
             entries[0] = .{ .name = try gpa.dupe(u8, "recap"), .description = try gpa.dupe(u8, "Summarise") };
             entries[1] = .{ .name = try gpa.dupe(u8, "review"), .description = try gpa.dupe(u8, "Review a change") };
@@ -2773,7 +2837,7 @@ test "a Session's /reload-skills drops the skills it listed, and the next read l
     const Fake = struct {
         var reloaded = false;
         var calls: usize = 0;
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8) !skill_suggestions.Page {
+        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
             calls += 1;
             const entries = try gpa.alloc(skill_suggestions.Entry, 1);
             entries[0] = .{ .name = try gpa.dupe(u8, if (reloaded) "release" else "recap"), .description = try gpa.dupe(u8, "") };
@@ -3809,11 +3873,13 @@ fn preferencesRevision(self: *Self) ?u64 {
 
 fn attachCreated(self: *Self, created: Created) !void {
     std.debug.assert(self.prospective != null and self.session.len == 0 and self.reader.thread == null);
+    const skills_error = self.dropSkills();
     self.session = self.submission.facts().reference;
     self.prospective = null;
     self.reading.opening.on(.created);
     self.line.update(.{ .created = created.route });
     if (self.app_hooks.created) |attach_session| try attach_session(self.app_hooks.context, created);
+    if (skills_error) |err| return err;
 }
 
 fn sayFirstFailure(self: *Self, err: anyerror) void {
@@ -6050,7 +6116,7 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
 
 test "Enter on a rejected draft clears it even while a skill list shows" {
     const Fake = struct {
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8) !skill_suggestions.Page {
+        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
             const entries = try gpa.alloc(skill_suggestions.Entry, 1);
             entries[0] = .{ .name = try gpa.dupe(u8, "recap"), .description = try gpa.dupe(u8, "") };
             return .{ .entries = entries, .total = 1 };
@@ -11487,7 +11553,7 @@ test "App Session palette clicks requests rows with an empty draft as Enter does
 
 test "App Session palette clicks replace the caret skill without sending or moving focus on hover" {
     const Fake = struct {
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8) !skill_suggestions.Page {
+        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
             const entries = try gpa.alloc(skill_suggestions.Entry, 2);
             entries[0] = .{ .name = try gpa.dupe(u8, "recap"), .description = try gpa.dupe(u8, "Summarise") };
             entries[1] = .{ .name = try gpa.dupe(u8, "review"), .description = try gpa.dupe(u8, "Review a change") };
