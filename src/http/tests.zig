@@ -1806,9 +1806,9 @@ test "a 100,000-stream engine commits one step of its tables and grows by steps"
     defer harness.destroy();
     const engine = http.test_access.engineOf(&harness.client);
     try std.testing.expectEqual(@as(usize, 100_000), engine.connections.items.len);
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
-    try std.testing.expectEqual(@as(usize, 64), engine.views.committed);
-    try std.testing.expectEqual(@as(usize, 2 * 64 + 1), engine.pollfds.committed);
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
+    try std.testing.expectEqual(@as(usize, 64), engine.views.usable().len);
+    try std.testing.expectEqual(@as(usize, 2 * 64 + 1), engine.pollfds.usable().len);
 
     var stream: http.Stream = .idle;
     defer stream.deinit();
@@ -1816,7 +1816,7 @@ test "a 100,000-stream engine commits one step of its tables and grows by steps"
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntilPeerStreams(1);
     try std.testing.expectEqual(@as(u32, 1), engine.connections_len);
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
     harness.peer.respond(harness.peer.streams.items[0], 200, "ok");
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
@@ -1831,14 +1831,14 @@ test "opening more connections than one step keeps earlier connection pointers v
     try harness.launch(&streams[0], bytesRequest(harness.endpoint, "x", &sinks[0]));
     try harness.runUntilPeerStreams(1);
     const first = &engine.connections.usable()[0];
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
 
     for (streams[1..], sinks[1..]) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
     try harness.runUntilPeerStreams(65);
     try std.testing.expectEqual(@as(u32, 65), engine.connections_len);
-    try std.testing.expectEqual(@as(usize, 128), engine.connections.committed);
-    try std.testing.expectEqual(@as(usize, 128), engine.views.committed);
-    try std.testing.expectEqual(@as(usize, 2 * 128 + 1), engine.pollfds.committed);
+    try std.testing.expectEqual(@as(usize, 128), engine.connections.usable().len);
+    try std.testing.expectEqual(@as(usize, 128), engine.views.usable().len);
+    try std.testing.expectEqual(@as(usize, 2 * 128 + 1), engine.pollfds.usable().len);
     try std.testing.expectEqual(first, &engine.connections.usable()[0]);
 
     for (harness.peer.streams.items) |stream| harness.peer.respond(stream, 200, "ok");
