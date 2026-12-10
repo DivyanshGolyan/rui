@@ -55,7 +55,6 @@ pub fn match(query: []const u8, candidate_bytes: []const u8) ?Hit {
     const candidate = candidate_bytes[0..@min(candidate_bytes.len, max_candidate_bytes)];
     var hit: Hit = .{ .score = 0, .marked = .empty };
     var words = std.mem.tokenizeAny(u8, query, " \t");
-    var any = false;
     while (words.next()) |raw| {
         var word: [max_word_bytes]u8 = undefined;
         var len: usize = 0;
@@ -63,11 +62,10 @@ pub fn match(query: []const u8, candidate_bytes: []const u8) ?Hit {
             word[len] = std.ascii.toLower(byte);
             len += 1;
         };
-        if (len == 0) continue;
-        any = true;
+        if (len == 0) return null;
         hit.score += best(word[0..len], candidate, &hit.marked) orelse return null;
     }
-    return if (any) hit else .{ .score = 0, .marked = .empty };
+    return hit;
 }
 
 fn best(word: []const u8, candidate: []const u8, marked: *Marked) ?i32 {
@@ -142,7 +140,9 @@ test "a query matches when each word's letters appear in order, case-blind, punc
         .{ .query = "qwenmax", .candidate = "alibaba/qwen-max", .marks = &.{ "qwen", "max" } },
         .{ .query = "xyz", .candidate = "reload-tools", .marks = null },
         .{ .query = "", .candidate = "anything", .marks = &.{} },
-        .{ .query = " -. ", .candidate = "anything", .marks = &.{} },
+        .{ .query = "  ", .candidate = "anything", .marks = &.{} },
+        .{ .query = " -. ", .candidate = "any-thing.", .marks = null },
+        .{ .query = "any -", .candidate = "any-thing", .marks = null },
         .{ .query = "toolsx", .candidate = "tools", .marks = null },
     }) |case| {
         const found = match(case.query, case.candidate) orelse {

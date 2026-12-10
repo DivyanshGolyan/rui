@@ -431,6 +431,8 @@ test "a name matches by its letters in order, bolding each matched letter, and a
         .{ .typed = "Help", .name = "help", .rank = .exact, .bold = "help" },
         .{ .typed = "rt", .name = "result", .rank = null },
         .{ .typed = "rt", .name = "result", .description = "Show a part", .rank = .description },
+        .{ .typed = "-", .name = "reload-tools", .rank = null },
+        .{ .typed = "-", .name = "help", .description = "a-b", .rank = .description },
     }) |case| {
         errdefer std.debug.print("typed={s} name={s}\n", .{ case.typed, case.name });
         const found = match(case.typed, case.name, case.description);
@@ -665,7 +667,7 @@ test "every list row matches the word the list was built for, at every caret of 
     var reads: Reads = .{};
     var rows: Rows = .{};
     _ = reads.answer(reads.ask("").?.read, testPage(&entries), "");
-    const drafts = [_][]const u8{ "/", "/arch", "/arch.foo", "/arch foo", "/archive", "/archive now", "/effort hi", "/effort /re", "/review this", "use /re now", "//arch", "/re/view", "/copy code" };
+    const drafts = [_][]const u8{ "/", "/-", "/arch", "/arch.foo", "/arch foo", "/archive", "/archive now", "/effort hi", "/effort /re", "/review this", "use /re now", "//arch", "/re/view", "/copy code" };
     for (drafts) |draft| {
         for (0..draft.len + 1) |caret| {
             var shown = reads.shown(&rows, draft, caret, 1, .{ .model = "gpt-5.5" }, null) orelse continue;
