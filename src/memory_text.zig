@@ -1,6 +1,7 @@
 const std = @import("std");
 const Memory = @import("process_memory.zig").Memory;
 const display_text = @import("display_text.zig");
+const byte_size = @import("byte_size.zig");
 const mib = 1024 * 1024;
 
 pub fn fit(arena: std.mem.Allocator, memory: ?Memory, unicode: bool, columns: u16) error{OutOfMemory}![]const u8 {
@@ -12,27 +13,18 @@ pub fn fit(arena: std.mem.Allocator, memory: ?Memory, unicode: bool, columns: u1
 
 pub fn sidebar(arena: std.mem.Allocator, memory: ?Memory, columns: u16) error{OutOfMemory}![]const u8 {
     const live = memory orelse return "";
-    var buffer: [16]u8 = undefined;
-    const text = sizeText(&buffer, live.rui);
+    var buffer: [byte_size.max_text_bytes]u8 = undefined;
+    const text = byte_size.text(live.rui, &buffer);
     return if (display_text.width(text, .terminal) <= columns) try arena.dupe(u8, text) else "";
 }
 
 fn choices(arena: std.mem.Allocator, memory: ?Memory, unicode: bool) error{OutOfMemory}![3][]const u8 {
     const live = memory orelse return .{ "", "", "" };
-    var buffer: [16]u8 = undefined;
-    const rui = try std.fmt.allocPrint(arena, "rui {s}", .{sizeText(&buffer, live.rui)});
+    var buffer: [byte_size.max_text_bytes]u8 = undefined;
+    const rui = try std.fmt.allocPrint(arena, "rui {s}", .{byte_size.text(live.rui, &buffer)});
     const bytes = live.tools orelse return .{ rui, "", "" };
-    const tools = try std.fmt.allocPrint(arena, "tools {s}", .{sizeText(&buffer, bytes)});
+    const tools = try std.fmt.allocPrint(arena, "tools {s}", .{byte_size.text(bytes, &buffer)});
     return .{ try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ rui, if (unicode) "·" else ".", tools }), rui, "" };
-}
-
-fn sizeText(buffer: *[16]u8, bytes: u64) []const u8 {
-    const gib = 1024 * mib;
-    if (bytes >= gib) {
-        const tenths = (bytes / (gib / 10)) + @intFromBool(bytes % (gib / 10) >= gib / 20);
-        return std.fmt.bufPrint(buffer, "{d}.{d} GB", .{ tenths / 10, tenths % 10 }) catch unreachable;
-    }
-    return std.fmt.bufPrint(buffer, "{d} MB", .{(bytes + mib / 2) / mib}) catch unreachable;
 }
 
 test "live memory text covers absent tools rounding and the GiB boundary" {
@@ -40,14 +32,14 @@ test "live memory text covers absent tools rounding and the GiB boundary" {
     const gib = 1024 * mib;
     const cases = [_]Case{
         .{ .memory = null, .full = "" },
-        .{ .memory = .{ .rui = 0, .tools = null }, .full = "rui 0 MB" },
+        .{ .memory = .{ .rui = 0, .tools = null }, .full = "rui 0 B" },
         .{ .memory = .{ .rui = 38 * mib, .tools = null }, .full = "rui 38 MB" },
-        .{ .memory = .{ .rui = 9 * mib, .tools = mib }, .full = "rui 9 MB · tools 1 MB", .reduced = "rui 9 MB" },
+        .{ .memory = .{ .rui = 9 * mib, .tools = mib }, .full = "rui 9.0 MB · tools 1.0 MB", .reduced = "rui 9.0 MB" },
         .{ .memory = .{ .rui = 38 * mib, .tools = 120 * mib }, .full = "rui 38 MB · tools 120 MB", .reduced = "rui 38 MB" },
-        .{ .memory = .{ .rui = mib / 2 - 1, .tools = mib / 2 }, .full = "rui 0 MB · tools 1 MB", .reduced = "rui 0 MB" },
-        .{ .memory = .{ .rui = gib - 1, .tools = gib }, .full = "rui 1024 MB · tools 1.0 GB", .reduced = "rui 1024 MB" },
-        .{ .memory = .{ .rui = gib + gib / 2, .tools = 0 }, .full = "rui 1.5 GB · tools 0 MB", .reduced = "rui 1.5 GB" },
-        .{ .memory = .{ .rui = std.math.maxInt(u64), .tools = null }, .full = "rui 17179869248.0 GB" },
+        .{ .memory = .{ .rui = mib / 2 - 1, .tools = mib / 2 }, .full = "rui 512 KB · tools 512 KB", .reduced = "rui 512 KB" },
+        .{ .memory = .{ .rui = gib - 1, .tools = gib }, .full = "rui 1.0 GB · tools 1.0 GB", .reduced = "rui 1.0 GB" },
+        .{ .memory = .{ .rui = gib + gib / 2, .tools = 0 }, .full = "rui 1.5 GB · tools 0 B", .reduced = "rui 1.5 GB" },
+        .{ .memory = .{ .rui = std.math.maxInt(u64), .tools = null }, .full = "rui 16 EB" },
     };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
