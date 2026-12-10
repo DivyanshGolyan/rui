@@ -1,0 +1,54 @@
+[
+  {
+    "name": "settings-connections-editor",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4c54778e8e199a2459fc263045b8d2b32bbaa10",
+    "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+    "cells_sha256": "5a81cf50012c2732aabe209de7393fd57bfe2e0cb03b1b9f17b5ccc4da042588"
+  },
+  {
+    "name": "settings-connections-editor",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4c54778e8e199a2459fc263045b8d2b32bbaa10",
+    "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+    "cells_sha256": "cd933675ad930eed3449c0694161570b1662927afc967f6cd856a9f5fc220536"
+  },
+  {
+    "name": "settings-connections-editor-formats",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor-formats@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4c54778e8e199a2459fc263045b8d2b32bbaa10",
+    "note": "Request format's choices list the three request shapes a new endpoint can speak.",
+    "cells_sha256": "621f300f5bdb35b671f1ae1f5746da70e0bf51f137d91339cb8f950215863cf2"
+  },
+  {
+    "name": "settings-connections-editor-formats",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor-formats@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4c54778e8e199a2459fc263045b8d2b32bbaa10",
+    "note": "Request format's choices list the three request shapes a new endpoint can speak.",
+    "cells_sha256": "57b1b8d81aa8e7cbc5cbbd97d4ed5ddcd99db472e4182616097d1109467b0e3a"
+  }
+]
