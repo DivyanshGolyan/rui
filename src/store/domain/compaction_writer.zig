@@ -39,10 +39,10 @@ pub fn itemKindSql(comptime base: []const u8) []const u8 {
 test "one rule says the Host writes a Session's compactions, and an import wrote the Operations it opened" {
     const session = comptime hostCompactsSql("s.session_ref", "s.revision");
     try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_revision hc WHERE hc.session_ref=s.session_ref AND hc.revision=s.revision AND " ++
-        "(hc.compaction_instructions_content_id IS NOT NULL OR hc.codec IN ('anthropic-messages/1','open-responses/1')))", session);
+        "(hc.compaction_instructions_content_id IS NOT NULL OR hc.codec IN ('anthropic-messages/1','open-responses/1','openai-chat-completions/1')))", session);
     for (std.enums.values(provider_name.Codec)) |codec| {
         try std.testing.expect(hostCompacts(codec, true));
-        try std.testing.expectEqual(codec == .@"open-responses/1" or codec == .@"anthropic-messages/1", hostCompacts(codec, false));
+        try std.testing.expectEqual(codec == .@"open-responses/1" or codec == .@"anthropic-messages/1" or codec == .@"openai-chat-completions/1", hostCompacts(codec, false));
     }
     const instructions = comptime hostCompactsSql("base.session_ref", "base.settings_revision");
     try std.testing.expectEqualStrings("(base.import_ordinal IS NOT NULL OR " ++ instructions ++ ")", comptime hostWroteSql("base"));

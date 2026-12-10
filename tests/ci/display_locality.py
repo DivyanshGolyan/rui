@@ -16,7 +16,22 @@ OWN_CUTS = {
     "outcome_code.zig": "sizes the stored report, mark included",
 }
 
-GLYPH_WORDS = re.compile(r'glyphs\.text\([^(),]*,\s*"[^"\n]*"\)')
+PANEL = "words drawn by widgets/Panel.zig, whose displayText spells them for the terminal"
+NOTICE = "notice and status words; session_chrome.noticeLine and the footer's state line spell them"
+SPANS = "drawn through overview_view's fittedMarked, whose stand-ins spell them"
+SPELLED_WHEN_DRAWN = {
+    "widgets/Panel.zig": "displayText spells every panel's words through glyphs",
+    "app_settings.zig": PANEL, "chat_info.zig": PANEL, "chat_info_rows.zig": PANEL, "chat_info_edit.zig": PANEL,
+    "model_choice.zig": PANEL, "model_choice_step.zig": PANEL, "panel_editor.zig": PANEL, "ConnectionEditor.zig": PANEL,
+    "keymap.zig": PANEL, "upgrade_status.zig": PANEL + "; its own lines take a script",
+    "session_notice.zig": NOTICE, "SessionFrontend.zig": NOTICE, "TerminalText.zig": NOTICE, "session_upgrade.zig": NOTICE,
+    "session_line.zig": "the footer's facts row spells the model fact",
+    "overview_view.zig": SPANS, "slash_commands.zig": SPANS, "slash_menu.zig": SPANS,
+    "call_classification.zig": "tool error text for the model, never drawn",
+    "session_view.zig": "the transcript document keeps Unicode marks and separators in every script",
+}
+
+GLYPH_WORDS = re.compile(r'\b(?:glyphs|glyph_set)\.text\((?:[^(),]|\([^()]*\))*,\s*"[^"\n]*"\)')
 
 RULES = (
     ("writes a byte-size unit; call byte_size.text", "byte_size.zig",
@@ -25,12 +40,14 @@ RULES = (
      re.compile(r'"[^"\n]*more lines?\b[^"\n]*"')),
     ("writes a compact duration; call duration_text", "duration_text.zig",
      re.compile(r'"[^"\n]*(?<![;\[\d])\{d\}(?:ms|[smhd])\b[^"\n]*"')),
-    ("picks its own dot or ellipsis for a script; read glyphs", "glyphs.zig",
+    ("picks its own dot or ellipsis for a script; read glyphs", "widgets/glyphs.zig",
      re.compile(r'if \([^)\n]*(?:unicode|ascii)[^)\n]*\)+\s*(?:"[^"\n]*[…·][^"\n]*"\s*else\s*"[^"\n]*"|"[^"\n]*"\s*else\s*"[^"\n]*[…·][^"\n]*")', re.IGNORECASE)),
     ('ends a word with "..."; write "…" through glyphs.text', None,
      re.compile(r'"[^"\n]*[A-Za-z]\.\.\."')),
-    ("cuts text by hand; call text_cut (cells) or first_line (bytes)", ("glyphs.zig", "text_cut.zig", "first_line.zig") + tuple(OWN_CUTS),
+    ("cuts text by hand; call text_cut (cells) or first_line (bytes)", ("widgets/glyphs.zig", "text_cut.zig", "first_line.zig") + tuple(OWN_CUTS),
      re.compile(r'\bellipsis\b|"…"')),
+    ("writes a dot or ellipsis glyph; take it from glyphs or glyphs.text", ("widgets/glyphs.zig",) + tuple(SPELLED_WHEN_DRAWN),
+     re.compile(r'[·…]')),
     ('spells a key "Ctrl-X" or "Ctrl+X"; key names read "ctrl+x"', None,
      re.compile(r'"[^"\n]*\b(?:Ctrl[-+]|CTRL[-+]|ctrl-)[A-Za-z][^"\n]*"')),
 )
@@ -66,7 +83,7 @@ def scan(paths, root=SRC):
         for name, owner, pattern in RULES:
             if relative == owner or (isinstance(owner, tuple) and relative in owner) or (owner is None and name.startswith("ends a word") and relative in DOTS_ALLOWED):
                 continue
-            for match in pattern.finditer(words if name.startswith("cuts text") else code):
+            for match in pattern.finditer(words if name.startswith(("cuts text", "writes a dot")) else code):
                 line = code.count("\n", 0, match.start()) + 1
                 found.append(f"src/{relative}:{line}: {name}: {match.group(0)}")
     return found

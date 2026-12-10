@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const Memory = @import("process_memory.zig").Memory;
 const display_text = @import("display_text.zig");
 const byte_size = @import("byte_size.zig");

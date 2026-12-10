@@ -58,8 +58,17 @@ test "every openai-responses version writes one dialect, and Messages writes its
         const expected: codec_abi.Dialect = switch (codec) {
             .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" => .openai_responses,
             .@"anthropic-messages/1" => .anthropic_messages,
+            .@"openai-chat-completions/1" => .openai_chat_completions,
         };
         try std.testing.expectEqual(expected, codecs.dialect(codec));
+    }
+}
+
+test "only Chat Completions puts an output's text before its calls and sends a tool result as text alone" {
+    for (std.enums.values(Codec)) |codec| {
+        const chat = codecs.dialect(codec) == .openai_chat_completions;
+        try std.testing.expectEqual(chat, codecs.textBeforeCalls(codec));
+        try std.testing.expectEqual(!chat, codecs.toolResultImages(codec));
     }
 }
 
@@ -295,7 +304,7 @@ fn expectLegacyImageGolden(codec: Codec, compact: bool, actual: []const u8) !voi
         .@"openai-responses/2" => if (compact) @embedFile("codecs/fixtures/image-input/2-compaction.json") else @embedFile("codecs/fixtures/image-input/2-regular.json"),
         .@"openai-responses/3" => if (compact) @embedFile("codecs/fixtures/image-input/3-compaction.json") else @embedFile("codecs/fixtures/image-input/3-regular.json"),
         .@"open-responses/1" => if (compact) unreachable else @embedFile("codecs/fixtures/image-input/open-regular.json"),
-        .@"anthropic-messages/1" => unreachable,
+        .@"anthropic-messages/1", .@"openai-chat-completions/1" => unreachable,
     };
     try std.testing.expectEqualStrings(expected, actual);
 }
@@ -360,7 +369,7 @@ test "additive image inputs use typed parts and preserve whole-element carry" {
             .@"openai-responses/2" => @embedFile("codecs/fixtures/image-input/2-image.json"),
             .@"openai-responses/3" => @embedFile("codecs/fixtures/image-input/3-image.json"),
             .@"open-responses/1" => @embedFile("codecs/fixtures/image-input/open-image.json"),
-            .@"anthropic-messages/1" => unreachable,
+            .@"anthropic-messages/1", .@"openai-chat-completions/1" => unreachable,
         };
         try std.testing.expectEqualStrings(expected, out.buffered());
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.buffered(), .{});
@@ -448,7 +457,7 @@ test "additive typed image pieces stay bounded over the new value domain" {
 fn fragmentCarry(codec: Codec) Carry {
     return switch (codecs.initialCarry(codec, null)) {
         inline else => |initial, tag| reader: {
-            if (comptime tag == .@"anthropic-messages/1") unreachable;
+            if (comptime tag == .@"anthropic-messages/1" or tag == .@"openai-chat-completions/1") unreachable;
             break :reader @unionInit(Carry, @tagName(tag), .{ .version = initial.version, .input = .first });
         },
     };
@@ -511,7 +520,7 @@ test "a summary request asks for the summary after the history and forbids calls
             "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"},{\"type\":\"input_text\",\"text\":\"Write the summary as text. Do not call any tool.\"}]}]"
         else switch (codecs.dialect(codec)) {
             .openai_responses => "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
-            .anthropic_messages => "\"done\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep \\\"the\\\" ledger\"},{\"type\":\"text\",\"text\":\"Write the summary as text. Do not call any tool.\"}]}]",
+            .anthropic_messages, .openai_chat_completions => "\"done\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep \\\"the\\\" ledger\"},{\"type\":\"text\",\"text\":\"Write the summary as text. Do not call any tool.\"}]}]",
         };
         try std.testing.expect(std.mem.indexOf(u8, bytes, summary) != null);
         if (codecs.summarizes(codec)) {

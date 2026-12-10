@@ -23,50 +23,11 @@ pub fn writeDeparture(writer: *std.Io.Writer, facts: Departure) !void {
     }
 }
 
-fn writeResume(writer: *std.Io.Writer, store: []const u8, session: []const u8) !void {
+pub fn writeResume(writer: *std.Io.Writer, store: []const u8, session: []const u8) !void {
     try writer.writeAll("Resume: rui session resume --store ");
     try Text.writeShellWord(writer, store);
     try Text.writeShellSession(writer, session, true);
     try writer.writeByte('\n');
-}
-
-pub const OpenFailure = struct {
-    temporary_directory: bool,
-    store: []const u8,
-    session: ?SessionId,
-    started: ?SessionId,
-
-    const SessionId = @import("change_ring.zig").Id;
-};
-
-pub fn writeOpenFailure(writer: *std.Io.Writer, failure: OpenFailure) !void {
-    if (failure.temporary_directory)
-        try writer.writeAll(if (failure.session == null) "rui: Fix or unset TMPDIR before opening the overview.\n" else "rui: Fix or unset TMPDIR before resuming.\n");
-    const session = failure.session orelse return;
-    if (failure.started) |started| if (std.mem.eql(u8, &started, &session)) try writer.print("\nrui: Created {s}.\n", .{&session});
-    try writer.writeByte('\n');
-    try writeResume(writer, failure.store, &session);
-}
-
-test "a failed open names the TMPDIR fix for the overview or a resume, a Session it created, and how to resume the Session" {
-    const resume_line = "\nResume: rui session resume --store $'/s' k7m2qx\n";
-    const Row = struct { temporary_directory: bool, session: ?[6]u8, started: ?[6]u8, want: []const u8 };
-    for ([_]Row{
-        .{ .temporary_directory = false, .session = null, .started = null, .want = "" },
-        .{ .temporary_directory = false, .session = null, .started = "k7m2qx".*, .want = "" },
-        .{ .temporary_directory = true, .session = null, .started = null, .want = "rui: Fix or unset TMPDIR before opening the overview.\n" },
-        .{ .temporary_directory = true, .session = null, .started = "k7m2qx".*, .want = "rui: Fix or unset TMPDIR before opening the overview.\n" },
-        .{ .temporary_directory = false, .session = "k7m2qx".*, .started = null, .want = resume_line },
-        .{ .temporary_directory = false, .session = "k7m2qx".*, .started = "09azvw".*, .want = resume_line },
-        .{ .temporary_directory = false, .session = "k7m2qx".*, .started = "k7m2qx".*, .want = "\nrui: Created k7m2qx.\n" ++ resume_line },
-        .{ .temporary_directory = true, .session = "k7m2qx".*, .started = null, .want = "rui: Fix or unset TMPDIR before resuming.\n" ++ resume_line },
-        .{ .temporary_directory = true, .session = "k7m2qx".*, .started = "k7m2qx".*, .want = "rui: Fix or unset TMPDIR before resuming.\n\nrui: Created k7m2qx.\n" ++ resume_line },
-    }) |row| {
-        var storage: [256]u8 = undefined;
-        var out = std.Io.Writer.fixed(&storage);
-        try writeOpenFailure(&out, .{ .temporary_directory = row.temporary_directory, .store = "/s", .session = row.session, .started = row.started });
-        try std.testing.expectEqualStrings(row.want, out.buffered());
-    }
 }
 
 test "SUI-62 departure names the Store, the Session and the pending Action" {

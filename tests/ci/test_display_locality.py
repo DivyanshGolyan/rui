@@ -20,7 +20,7 @@ class DisplayLocalityTest(unittest.TestCase):
                        'const h = std.fmt.bufPrint(b, "{d}h {d}m", .{ x, y });\n'
                        'const i = "\\x1b[<0;{d};{d}m";\n')
         hits = [name for name, _, pattern in RULES for _ in pattern.finditer(code)]
-        self.assertEqual(hits, [RULES[0][0], RULES[1][0], RULES[2][0], RULES[3][0], RULES[3][0], RULES[4][0], RULES[4][0], RULES[6][0]])
+        self.assertEqual(hits, [RULES[0][0], RULES[1][0], RULES[2][0], RULES[3][0], RULES[3][0], RULES[4][0], RULES[4][0], RULES[6][0], RULES[6][0], RULES[7][0]])
 
     def test_tests_and_test_helpers_may_spell_what_people_see(self):
         code = shipped('test "x" {\n    _ = "3 more lines";\n}\n'
@@ -41,6 +41,18 @@ class DisplayLocalityTest(unittest.TestCase):
             path.write_text(source)
             found = [hit for hit in scan([path], Path(root)) if RULES[5][0] in hit]
         self.assertEqual([int(hit.split(":")[1]) for hit in found], [1, 2, 3, 4])
+
+    def test_dot_rule_sends_bare_glyphs_to_glyphs(self):
+        source = ('const a = " · ";\n'
+                  'const b = "Searching…";\n'
+                  'const c = glyphs.text(self.caps.drawsUnicode(), "Saving…");\n'
+                  'const d = glyph_set.text(caps.unicode, "· drop here");\n'
+                  'const e = glyphs.get(script).separator;\n')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "view.zig"
+            path.write_text(source)
+            found = [hit for hit in scan([path], Path(root)) if RULES[6][0] in hit]
+        self.assertEqual([int(hit.split(":")[1]) for hit in found], [1, 2])
 
     def test_glyph_rule_ignores_choices_without_the_dot_or_ellipsis(self):
         code = shipped('const a = if (unicode) "─" else "-";\nconst b = glyphs.text(caps.unicode, "Loading…");\n')

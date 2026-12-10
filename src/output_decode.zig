@@ -33,7 +33,7 @@ pub const ProviderFailure = struct {
 
 pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, body: std.Io.File, length: u64, status: u16, rules: []const connection.RefusalRule, failure: *ProviderFailure) execution.ErrorResponse {
     failure.clear();
-    if (!error_response.errorStatus(status)) return .ordinary;
+    if (status < 400 or status >= 600) return .ordinary;
     const bytes = pages.mapReadOnly(io, body, length) catch |err| return .{ .unreadable = switch (err) {
         error.FileShorter => error.ShortSealedRead,
         else => err,
@@ -478,31 +478,34 @@ const SseEvents = struct {
         const staged = self.lines != 1;
         if (!staged and self.first_line.len == 0) return error.EmptySseData;
         const source = if (staged) self.events[@intCast(self.staged_start)..@intCast(self.event_data.length)] else self.first_line;
-        var normalized: codec_abi.Normalized = .{};
-        codecs.normalize(self.stream, self.scratch, source, &normalized);
-        const event: sse_staging.Event = .{
-            .staged = staged,
-            .source_length = source.len,
-            .nothing_pending = self.whole_start == self.event_data.length,
-            .pending_from_staged = self.whole_start == self.staged_start,
-        };
-        switch (try sse_staging.place(&normalized, event)) {
-            .by_reference => return self.verbatim(),
-            .shift_down => try self.event_data.shiftDown(self.whole_start, self.staged_start),
-            .in_place => {},
-            .replace => {
-                try self.event_data.truncate(self.whole_start);
-                try appendFragments(self.event_data, self.events.len, source, &normalized);
-            },
-            .append => try appendFragments(self.event_data, self.events.len, source, &normalized),
-            .restart => {
+        while (true) {
+            var normalized: codec_abi.Normalized = .{};
+            codecs.normalize(self.stream, self.scratch, source, &normalized);
+            const event: sse_staging.Event = .{
+                .staged = staged,
+                .source_length = source.len,
+                .nothing_pending = self.whole_start == self.event_data.length,
+                .pending_from_staged = self.whole_start == self.staged_start,
+            };
+            switch (try sse_staging.place(&normalized, event)) {
+                .by_reference => return self.verbatim(),
+                .shift_down => try self.event_data.shiftDown(self.whole_start, self.staged_start),
+                .in_place => {},
+                .replace => {
+                    try self.event_data.truncate(self.whole_start);
+                    try appendFragments(self.event_data, self.events.len, source, &normalized);
+                },
+                .append => try appendFragments(self.event_data, self.events.len, source, &normalized),
+                .restart => {
+                    self.whole_start = self.event_data.length;
+                    try appendFragments(self.event_data, self.events.len, source, &normalized);
+                },
+            }
+            if (normalized.whole) {
+                _ = try self.grammar.event(self.stream, self.scratch, self.events[@intCast(self.whole_start)..@intCast(self.event_data.length)], self.whole_start, self.raw_start);
                 self.whole_start = self.event_data.length;
-                try appendFragments(self.event_data, self.events.len, source, &normalized);
-            },
-        }
-        if (normalized.whole) {
-            _ = try self.grammar.event(self.stream, self.scratch, self.events[@intCast(self.whole_start)..@intCast(self.event_data.length)], self.whole_start, self.raw_start);
-            self.whole_start = self.event_data.length;
+            }
+            if (!normalized.again) break;
         }
         self.lines = 0;
     }
@@ -2549,6 +2552,64 @@ test "anthropic-messages/1 an error inside an open block is classified as betwee
     try expectReport("overloaded_error: Overloaded", &testingProviderFailure().report);
     const staged_violation = comptime open_block ++ "data: {\"type\":\"content_block_delta\",\"index\":1,\n" ++ "data: \"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n";
     try std.testing.expectError(error.InvalidProviderIndex, validateTestingWire(&tmp, messages_codec, staged_violation, 64 * 1024, .assistant_response));
+}
+
+const chat_codec: protocol.Codec = .@"openai-chat-completions/1";
+
+fn chatChunk(comptime delta: []const u8, comptime finish_reason: []const u8) []const u8 {
+    return "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":" ++ delta ++ ",\"logprobs\":null,\"finish_reason\":" ++ finish_reason ++ "}],\"usage\":null}\n\n";
+}
+
+const chat_recorded = chatChunk("{\"role\":\"assistant\",\"content\":\"\",\"refusal\":null}", "null") ++
+    chatChunk("{\"content\":\"Look\"}", "null") ++
+    chatChunk("{\"content\":\"ing.\"}", "null") ++
+    chatChunk("{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\"}}]}", "null") ++
+    chatChunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"q\\\":\"}}]}", "null") ++
+    chatChunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}},{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}", "null") ++
+    chatChunk("{}", "\"tool_calls\"") ++
+    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":9,\"total_tokens\":29,\"prompt_tokens_details\":{\"cached_tokens\":6}}}\n\n" ++
+    "data: [DONE]\n\n";
+
+test "openai-chat-completions/1 interprets the recorded stream to its items, calls, answer and usage" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const accepted = try validateTestingWire(&tmp, chat_codec, chat_recorded, 64 * 1024, .assistant_response);
+    try std.testing.expectEqualStrings(
+        "item message {\"type\":\"text\",\"text\":\"Looking.\"}\n" ++
+            "item function_call {\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}\n" ++
+            "item function_call {\"type\":\"function_call\",\"id\":\"call_2\",\"name\":\"read\",\"arguments\":\"{}\"}\n",
+        accepted.items(),
+    );
+    try std.testing.expectEqual(@as(u64, 3), accepted.output.item_count);
+    try std.testing.expectEqual(@as(u64, 2), accepted.output.call_count);
+    try std.testing.expectEqual(protocol.contentDigest("Looking."), accepted.output.answer_digest);
+    try std.testing.expectEqualStrings("chatcmpl-1", accepted.output.evidence.response_id.slice());
+    try std.testing.expectEqualStrings("m", accepted.output.evidence.served_model.slice());
+    const usage = accepted.usage orelse return error.MissingUsage;
+    try std.testing.expectEqual(@as(u64, 14), usage.uncached);
+    try std.testing.expectEqual(@as(u64, 6), usage.cache_read);
+    try std.testing.expectEqual(@as(u64, 0), usage.cache_write);
+    try std.testing.expectEqual(@as(u64, 9), usage.output);
+}
+
+test "openai-chat-completions/1 names each ended or failed stream by its outcome" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text = comptime chatChunk("{\"content\":\"Hi\"}", "null");
+    const cases = [_]struct { name: []const u8, stream: []const u8, outcome: anyerror }{
+        .{ .name = "no [DONE]", .stream = comptime text ++ chatChunk("{}", "\"stop\""), .outcome = error.IncompleteProviderOutput },
+        .{ .name = "ends inside an item", .stream = text, .outcome = error.ProviderConnectionClosed },
+        .{ .name = "length", .stream = comptime text ++ chatChunk("{}", "\"length\"") ++ "data: [DONE]\n\n", .outcome = error.IncompleteProviderOutput },
+        .{ .name = "content_filter", .stream = comptime text ++ chatChunk("{}", "\"content_filter\"") ++ "data: [DONE]\n\n", .outcome = error.PermanentProviderFailure },
+        .{ .name = "error inside an item", .stream = comptime text ++ "data: {\"error\":{\"message\":\"busy\",\"type\":\"server_error\",\"code\":null}}\n\n", .outcome = error.TemporaryProviderFailure },
+        .{ .name = "overflow", .stream = "data: {\"error\":{\"message\":\"Too long.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}\n\n", .outcome = error.ContextOverflow },
+        .{ .name = "lower index", .stream = comptime chatChunk("{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"g\"}},{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"f\"}}]}", "null"), .outcome = error.InvalidProviderIndex },
+        .{ .name = "multi-line chunk", .stream = "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\n" ++ "data: \"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n", .outcome = error.UnsupportedNormalizedLayout },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        try std.testing.expectError(case.outcome, validateTestingWire(&tmp, chat_codec, case.stream, 64 * 1024, .assistant_response));
+    }
 }
 
 test "a stream that ends or fails inside an open event names its outcome on each codec" {

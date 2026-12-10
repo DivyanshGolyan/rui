@@ -8,6 +8,7 @@ const unicode = @import("terminal_unicode");
 const viewport = @import("ConversationViewport.zig");
 const View = @import("session_view.zig");
 const keymap = @import("keymap.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const feed_tools = @import("feed_tools.zig");
 const input_media = @import("input_media.zig");
 const Say = @import("marks.zig").Say;
@@ -138,21 +139,31 @@ const NoteLine = struct {
         self.document = .{ .width_method = window.document.width_method };
         self.document.append("\x1b[90m  ") catch unreachable;
         self.document.append(note.say.sign()) catch unreachable;
-        self.document.append(note.say.words) catch unreachable;
+        var spelled: [message_note_capacity]u8 = undefined;
+        var words = std.Io.Writer.fixed(&spelled);
+        glyphs.project(&words, note.say.words, .of(presentation.unicode)) catch unreachable;
+        self.document.append(words.buffered()) catch unreachable;
         self.document.append("\x1b[0m\n") catch unreachable;
         self.document.prepare() catch unreachable;
         return true;
     }
 };
 
-const retry_separator = " · ";
-const retry_suffix = retry_separator ++ keymap.retry_hint;
+const retry_suffixes = std.enums.EnumArray(glyphs.Script, []const u8).init(.{
+    .unicode = glyphs.get(.unicode).separator ++ keymap.retry_hint,
+    .ascii = glyphs.get(.ascii).separator ++ keymap.retry_hint,
+});
 
 pub fn retryCell(cell: vaxis.Cell) ?enum { separator, hint } {
     const at = @intFromPtr(cell.char.grapheme.ptr);
-    const start = @intFromPtr(retry_suffix.ptr);
-    if (cell.char.grapheme.len == 0 or at < start or at >= start + retry_suffix.len) return null;
-    return if (at - start < retry_separator.len) .separator else .hint;
+    if (cell.char.grapheme.len == 0) return null;
+    for (std.enums.values(glyphs.Script)) |script| {
+        const suffix = retry_suffixes.get(script);
+        const start = @intFromPtr(suffix.ptr);
+        if (at < start or at >= start + suffix.len) continue;
+        return if (at - start < glyphs.get(script).separator.len) .separator else .hint;
+    }
+    return null;
 }
 
 const FoldDoc = viewport.Sized(512, true);
@@ -598,7 +609,7 @@ pub const Window = struct {
 
     fn endingSuffix(self: *const Window, entry: Stored, offset: usize, presentation: Presentation) []const u8 {
         const retry = presentation.retry orelse return "";
-        return if (entry.ended_turn == retry.turn and self.document.lineEnd(offset) + 1 == entry.shownEnd()) retry_suffix else "";
+        return if (entry.ended_turn == retry.turn and self.document.lineEnd(offset) + 1 == entry.shownEnd()) retry_suffixes.get(.of(presentation.unicode)) else "";
     }
 
     pub fn positionAt(self: *const Window, visible: Feed.Visible, row: u32, layout: viewport.Layout) ?viewport.Position {
@@ -1008,7 +1019,7 @@ pub const Window = struct {
         var seconds: [duration_text.max_one_bytes]u8 = undefined;
         const glyph: []const u8 = if (presentation.unicode) (if (open) "▾" else "✓") else (if (open) "v" else "+");
         appendFmt(&doc, "\x1b[90m{s} {d} steps", .{ glyph, group.count });
-        if (timed) appendFmt(&doc, " · {s}", .{duration_text.one(&seconds, group.seconds)});
+        if (timed) appendFmt(&doc, "{s}{s}", .{ glyphs.of(presentation.unicode).separator, duration_text.one(&seconds, group.seconds) });
         doc.append("\x1b[0m\n") catch unreachable;
         doc.prepare() catch unreachable;
         return doc;

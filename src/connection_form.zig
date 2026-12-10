@@ -61,11 +61,12 @@ pub const RequestFormat = enum {
 
     pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses", "Anthropic Messages" };
 
-    pub fn of(saved: connection.Codec) RequestFormat {
+    pub fn of(saved: connection.Codec) ?RequestFormat {
         return switch (saved) {
             .@"open-responses/1" => .open_responses,
             .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => .openai_responses,
             .@"anthropic-messages/1" => .anthropic_messages,
+            .@"openai-chat-completions/1" => null,
         };
     }
 
@@ -185,6 +186,7 @@ test "the request format starts from the saved dialect and a save writes it only
     for ([_]Case{
         .{ .saved = null, .shown = null, .unchanged = null, .switched = null },
         .{ .saved = .@"anthropic-messages/1", .shown = .anthropic_messages, .unchanged = null, .switched = null },
+        .{ .saved = .@"openai-chat-completions/1", .shown = null, .unchanged = null, .switched = null },
         .{ .saved = .@"open-responses/1", .shown = .open_responses, .unchanged = null, .switched = .@"openai-responses/2" },
         .{ .saved = .@"openai-responses/1", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
         .{ .saved = .@"openai-responses/2", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },

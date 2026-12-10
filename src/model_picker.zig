@@ -1,5 +1,6 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const fuzzy = @import("fuzzy_match.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const connection_names = @import("connection_names.zig");
 const catalog = @import("model_catalog.zig");
 const product_defaults = @import("product_defaults.zig");
@@ -94,6 +95,8 @@ pub const Row = struct {
     effort: ?ReasoningEffort,
     provider: connection.Name,
     current: bool,
+    marked: fuzzy.Marked = .empty,
+    score: i32 = 0,
 };
 
 pub const Query = struct {
@@ -128,9 +131,15 @@ pub const Query = struct {
         for (std.enums.values(ReasoningEffort)) |effort| {
             if (model_capability.supportsReasoningEffort(catalog.shipped, entry.id, effort)) efforts.insert(effort);
         }
+        var marked: fuzzy.Marked = .empty;
+        var score: i32 = 0;
         var each = std.mem.tokenizeScalar(u8, self.words, ' ');
         while (each.next()) |word| {
-            if (std.ascii.findIgnoreCase(entry.id, word) != null) continue;
+            if (fuzzy.match(word, entry.id)) |hit| {
+                marked.setUnion(hit.marked);
+                score += hit.score;
+                continue;
+            }
             if (beginsOne(word, efforts, entry.providers)) continue;
             return null;
         }
@@ -144,6 +153,8 @@ pub const Query = struct {
             .effort = self.effort orelse defaults.effort,
             .provider = provider,
             .current = if (defaults.model) |model| std.mem.eql(u8, model, entry.id) else false,
+            .marked = marked,
+            .score = score,
         };
     }
 
@@ -497,7 +508,7 @@ test "/model terra low api leaves one row, set to low on the API key, whatever w
     try std.testing.expectEqual(@as(?ReasoningEffort, .medium), codex.effort);
 }
 
-test "a word narrows to the rows whose ID holds it or that offer the effort or sign-in it begins" {
+test "a word narrows to the rows whose ID matches it or that offer the effort or sign-in it begins" {
     var menu = try pickerMenu();
     defer menu.deinit(std.testing.allocator);
     for ([_][]const u8{ "6.1-terra l", "6.1-terra lo", "6.1-terra ap", "6.1-terra AP" }) |typed| {
@@ -522,6 +533,22 @@ test "a word narrows to the rows whose ID holds it or that offer the effort or s
         chat_count += 1;
     };
     try std.testing.expectEqual(chat_count, all);
+}
+
+test "a word's letters match the ID in order with punctuation skipped, and the row marks the letters that matched" {
+    var menu = try pickerMenu();
+    defer menu.deinit(std.testing.allocator);
+    try expectRows(&menu, "61terra", &.{"gpt-6.1-terra"});
+    try expectRows(&menu, "terra 61", &.{"gpt-6.1-terra"});
+    try expectRows(&menu, "qwenmax", &.{"alibaba/qwen-max"});
+    try expectRows(&menu, "stral med", &.{"auto/mistralai/mistral-medium-3.5"});
+    const row = Query.parse("terra 61 low").row(entryOf(&menu, "gpt-6.1-terra"), .{}).?;
+    var spans = (fuzzy.Hit{ .score = 0, .marked = row.marked }).spans();
+    for ([_][]const u8{ "6", "1", "terra" }) |want| {
+        const span = spans.next().?;
+        try std.testing.expectEqualStrings(want, "gpt-6.1-terra"[span.start..][0..span.len]);
+    }
+    try std.testing.expect(spans.next() == null);
 }
 
 test "model picker domain admits chat and unknown live IDs but not catalog-proven non-chat families" {

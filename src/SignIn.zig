@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const authorize_core = @import("oauth/authorize.zig");
 const Caps = @import("terminal.zig").Caps;

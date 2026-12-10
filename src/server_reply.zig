@@ -216,7 +216,7 @@ pub const Reply = struct {
     }
 
     fn renew(self: *Reply) void {
-        self.inactivity_deadline = std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds + 60 * std.time.ns_per_s;
+        self.inactivity_deadline = std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds + reply_send.window_inactivity_ns;
     }
 
     fn deadline(self: *const Reply) i128 {
@@ -577,9 +577,9 @@ test "reply delivery renews on short writes and excludes production between wind
     try writeAll(io, sockets[0], &expected);
     try std.testing.expectEqualSlices(u8, &expected, peer.actual[0..peer.used]);
     try std.testing.expect(peer.writes >= 3);
-    try std.testing.expect(peer.at > 60 * std.time.ns_per_s);
+    try std.testing.expect(peer.at > reply_send.window_inactivity_ns);
     peer.used = 0;
-    peer.at += 120 * std.time.ns_per_s;
+    peer.at += 2 * reply_send.window_inactivity_ns;
     try writeAll(io, sockets[0], "next\x00window");
     try std.testing.expectEqualSlices(u8, "next\x00window", peer.actual[0..peer.used]);
 }

@@ -4,6 +4,8 @@ const json = @import("json.zig");
 const import_transcript = @import("../import_transcript.zig");
 
 pub const dialect: codec_abi.Dialect = .openai_responses;
+pub const text_before_calls = false;
+pub const tool_result_images = true;
 
 pub const manifest: codec_abi.Manifest = .{
     .observe = .{
