@@ -1352,9 +1352,8 @@ fn checkOutputsStep(a: *ReadAccess, view: *RequestPage) !bool {
     var page: OutputSources = .{ .view = view };
     a.readEach(output_source, .{
         .operation = view.binding.operation_id,
-        // SQLite seeks the index only on this bound, never on the
-        // cursor's OR, so it carries the cursor; each step then starts at
-        // the next Operation instead of rescanning from the frontier.
+        // SQLite: the planner seeks an index on a range bound, never on
+        // an OR of cursor terms.
         .from = @max(view.output_frontier.?, view.output_cursor),
         .after_position = view.output_cursor,
         .boundary = view.output_boundary,
@@ -2155,8 +2154,6 @@ const group_calls = rsql.Read(.{
         reads_domain.proposal_joins ++
         content_domain.Field.join("result", rules.render(tool_fulfillment.content("item", "action"))) ++
         "WHERE sources.operation_id>?2 OR item.call_ordinal>=?4 " ++
-        // Ordered by the page's sources, so MySQL reads the calls from
-        // them and never walks every Session's calls in key order.
         "ORDER BY sources.operation_id,item.call_ordinal LIMIT " ++ std.fmt.comptimePrint("{d}", .{Page.call_batch}),
     .Args = struct { operation: u64, from: u64, floor: u64, call: u64 },
     .Row = GroupCallRow,

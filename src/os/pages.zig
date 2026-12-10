@@ -1,9 +1,7 @@
 const std = @import("std");
 
-/// Returns `count` items in fresh anonymous pages: every byte is zero and no
-/// page is resident until first written. Allocator.alloc promises neither,
-/// because ReleaseSafe fills new memory with 0xAA and an init loop writes
-/// every page, so callers whose empty state is all zero bytes use this.
+/// std.mem: Allocator.alloc promises neither zeroed nor unbacked pages, because
+/// ReleaseSafe fills new memory with 0xAA.
 pub fn mapZeroed(comptime T: type, count: usize) ![]T {
     if (count == 0) return &.{};
     const bytes = try std.posix.mmap(

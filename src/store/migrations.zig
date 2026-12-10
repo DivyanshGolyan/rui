@@ -983,7 +983,7 @@ pub const steps = [_]Step{
             "UPDATE turn SET outcome_content_id=NULL WHERE outcome_code<>'completed' AND outcome_content_id IS NOT NULL",
         },
     },
-    // MySQL keeps its strict form until its own step; `DO 0` because a step with no statement sends MySQL an empty query (error 1065).
+    // MySQL: an empty query is error 1065.
     .{
         .sqlite = &.{
             "ALTER TABLE store_meta RENAME TO store_meta_before_100",

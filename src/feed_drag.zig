@@ -3,8 +3,7 @@ const copy_gesture = @import("copy_gesture.zig");
 const interruption = @import("interruption.zig");
 const text_drag = @import("text_drag.zig");
 
-/// A mouse button let go or pressed: `left` for the left button (or none, which some terminals send
-/// on release), `modified` when alt, ctrl or shift is held.
+/// Terminals: some send no button on release.
 pub const Button = struct {
     left: bool,
     modified: bool = false,

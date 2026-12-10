@@ -299,10 +299,10 @@ test("interrupt remembers the last feed page target on its own handle", async ()
 		assert.deepEqual(JSON.parse(build("store")).target, { session: "s", turn: "8", operation: "21" });
 		return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
 	} }, "s");
-	for await (const _entry of session.listActivity()) { /* drain */ }
+	for await (const _entry of session.listActivity()) { }
 	await session.interrupt({ key: "feed-key" });
 	target = null;
-	for await (const _entry of session.listActivity()) { /* drain */ }
+	for await (const _entry of session.listActivity()) { }
 	await session.interrupt();
 	assert.deepEqual(requests, ["/v1/activity-page", "/v1/control/model-interruption", "/v1/activity-page"]);
 });
@@ -317,7 +317,7 @@ test("feed observations belong to the handle that read them", async () => {
 	} };
 	const reader = new Session(link, "s");
 	const other = new Session(link, "s");
-	for await (const _entry of reader.listActivity()) { /* drain */ }
+	for await (const _entry of reader.listActivity()) { }
 	await other.interrupt();
 	assert.deepEqual(paths, ["/v1/activity-page"]);
 });

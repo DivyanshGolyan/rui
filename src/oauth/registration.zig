@@ -1,7 +1,6 @@
-//! How Rui gets a client id from an MCP server's authorization server, in the
-//! MCP 2026-07-28 priority order: a client id the person configured, Rui's
-//! Client ID Metadata Document, then Dynamic Client Registration (RFC 7591).
-//! Pure: it writes request bodies and reads answers; the Host sends them.
+//! MCP 2026-07-28: a client id comes, in priority order, from one the person
+//! configured, the client's Client ID Metadata Document, then Dynamic Client
+//! Registration (RFC 7591).
 const std = @import("std");
 const authorize = @import("authorize.zig");
 const grant = @import("grant.zig");
@@ -38,25 +37,24 @@ fn writeMetadata(writer: *std.Io.Writer, client_id: ?[]const u8) std.Io.Writer.E
     try writer.writeAll("  \"grant_types\": [\"authorization_code\", \"refresh_token\"],\n");
     try writer.writeAll("  \"response_types\": [\"code\"],\n");
     try writer.writeAll("  \"token_endpoint_auth_method\": \"none\",\n");
-    // OpenID servers otherwise assume "web" and refuse loopback redirects.
+    // OpenID: servers otherwise assume "web" and refuse loopback redirects.
     try writer.writeAll("  \"application_type\": \"native\"\n");
     try writer.writeAll("}\n");
 }
 
-/// The body of a dynamic registration request (RFC 7591 §3.1).
 pub fn writeRequest(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     return writeMetadata(writer, null);
 }
 
 pub const Registered = struct {
     client_id: []const u8,
-    /// Present for a confidential client; Rui asks for a public one, but a server may issue one anyway.
+    /// RFC 7591: a server may issue a confidential client even when asked for a public one.
     client_secret: ?[]const u8,
 };
 
 pub const AnswerError = error{ Refused, InvalidAnswer, OutOfMemory };
 
-/// Reads a registration answer: 201 with a client id (RFC 7591 §3.2.1). Values borrow `arena`.
+/// RFC 7591 §3.2.1: a registration answer is 201 with a client id.
 pub fn readAnswer(arena: std.mem.Allocator, status: u16, json: []const u8) AnswerError!Registered {
     if (status != 201 and status != 200) return error.Refused;
     const Wire = struct { client_id: []const u8, client_secret: ?[]const u8 = null };

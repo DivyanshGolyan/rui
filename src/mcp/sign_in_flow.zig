@@ -47,7 +47,6 @@ pub const Pending = struct {
     revocation_endpoint: Url = .{},
     scope: Bounded(auth_record.max_scope_bytes) = .{},
     authorization_endpoint: Bounded(auth_record.max_url_bytes) = .{},
-    /// The authorization server promised `iss` on its callback (RFC 9207).
     promised_iss: bool = false,
     port: u16,
     state: authorize.Secret,
@@ -72,7 +71,6 @@ pub const Pending = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
     }
 
-    /// The address the person opens to sign in (RFC 6749 §4.1.1, RFC 7636 §4.3, RFC 8707).
     pub fn link(self: *const Pending, buffer: *[max_link_bytes]u8) error{LinkTooLong}![]const u8 {
         var writer: std.Io.Writer = .fixed(buffer);
         self.writeLink(&writer) catch return error.LinkTooLong;
@@ -305,10 +303,6 @@ pub const SignedOut = enum {
     unconfirmed,
 };
 
-/// Ends the sign-in stored at `path`: asks the authorization server to revoke
-/// its token (RFC 7009), then keeps only the client, so the next sign-in
-/// reuses it. A Host that refreshes meanwhile only moves the record on, so
-/// signing out retries on its newer generation.
 pub fn signOut(io: std.Io, path: []const u8, net: Net, room: *Room) SignOutError!SignedOut {
     defer room.wipe();
     const stored = auth_file.read(path, &room.file) catch return error.Unreadable;
@@ -335,7 +329,6 @@ pub const SignOutError = error{
     NotStored,
 };
 
-/// Asks the authorization server to revoke a token (RFC 7009 §2); true when it confirmed.
 fn revoke(io: std.Io, revocation: auth_record.Revocation, net: Net, room: *Room) bool {
     const form = grant.revoke(revocation.client, revocation.token, &room.form, &room.authorization) catch return false;
     var fields: [2]http.Field = undefined;

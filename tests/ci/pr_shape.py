@@ -103,7 +103,7 @@ def goal_present(body):
     return False
 
 
-# GitHub closes a PR or issue on merge when a closing keyword, an optional colon and whitespace precede a reference.
+# GitHub: a PR or issue closes on merge when a closing keyword, an optional colon and whitespace precede a reference.
 CLOSING = re.compile(
     r"(?<!\w)(?P<keyword>close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?P<colon>:?)\s+"
     r"(?P<ref>[\w.-]+/[\w.-]+#[0-9]+|#[0-9]+|https?://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/[0-9]+)(?![\w/])",
@@ -214,7 +214,7 @@ def live_body(env_body) -> str:
 
 def screens_unchanged(compare) -> bool:
     files = compare.get("files")
-    # Compare lists at most 300 files; a longer or non-linear history is judged changed.
+    # GitHub: compare lists at most 300 files.
     if compare.get("status") != "ahead" or not isinstance(files, list) or len(files) >= 300:
         return False
     paths = {name for entry in files for name in (entry.get("filename"), entry.get("previous_filename")) if name}

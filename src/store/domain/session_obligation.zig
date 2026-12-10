@@ -24,8 +24,7 @@ pub fn firstChildSql(comptime parent: []const u8, comptime exclusion: []const u8
         exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
 }
 
-/// The admitted time of the Session's open Turn's first input. The generated-column conjunct keeps the one-open-Turn
-/// index on MySQL, where the index is partial.
+/// MySQL: a functional index is used only when the query repeats its expression.
 fn openTurnSql(comptime session: []const u8) []const u8 {
     return "(SELECT admitted_at FROM admission WHERE admission_id=(SELECT t.first_admission_id FROM turn t WHERE t.session_ref=" ++ session ++
         " AND t.outcome_code IS NULL AND (CASE WHEN t.outcome_code IS NULL THEN t.session_ref END)=" ++ session ++ "))";

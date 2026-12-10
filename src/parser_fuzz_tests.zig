@@ -274,7 +274,7 @@ test "fuzz json reader against std.json" {
 
             try std.testing.expectEqual(read, read_source);
             if (read) |_| try std.testing.expectEqualStrings(whole.text.written(), streamed.text.written()) else |err| {
-                // std.json has no depth limit.
+                // std.json: has no depth limit.
                 if (err == error.JsonTooDeep) return;
             }
             const trimmed = std.mem.trimStart(u8, document, " \t\r\n");

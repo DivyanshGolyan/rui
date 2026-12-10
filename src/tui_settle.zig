@@ -1,6 +1,6 @@
 const std = @import("std");
 
-/// A fence is a key the terminal can't produce: `CSI <fence_base + n> u`, a plane-15 private-use codepoint.
+/// Terminals: no key produces `CSI u` with a plane-15 private-use codepoint.
 pub const fence_base: u21 = 0xF0000;
 pub const fence_limit: u21 = 0xFFFFD;
 

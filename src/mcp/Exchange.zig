@@ -144,7 +144,7 @@ fn observe(self: *Exchange, event: http.Event) http.Verdict {
     return .accept;
 }
 
-/// Appends one `WWW-Authenticate` line; a challenge may span several (RFC 9110 §11.6.1).
+/// RFC 9110 §11.6.1: a challenge may span several `WWW-Authenticate` lines.
 fn keepAuthenticate(self: *Exchange, line: []const u8) void {
     const kept = self.authenticate_len orelse return;
     const separator = if (kept == 0) "" else ", ";

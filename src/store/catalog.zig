@@ -207,9 +207,8 @@ fn hasColumn(comptime table: Table, comptime name: []const u8) bool {
     return false;
 }
 
-/// SQLite writes an unbounded payload as a zeroblob its writer then fills in place. That holds only while no column after
-/// it stores bytes in the row: a stamp would make SQLite build the whole blob in memory. Such a table keeps its stamps on
-/// MySQL, where the payload lives in content_chunk.
+/// SQLite: a zeroblob is filled in place only while no later column in the row stores bytes;
+/// otherwise SQLite builds the whole blob in memory.
 fn streamsPayload(comptime table: Table) bool {
     for (table.columns) |column| {
         if (column.engines == .sqlite and column.type == .bytes and column.type.bytes == null) return true;

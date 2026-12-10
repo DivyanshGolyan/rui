@@ -26,6 +26,5 @@ if (strayDocs.length) {
 	process.exit(1);
 }
 execFileSync("npx", ["tsc", "-p", "."], { stdio: "inherit" });
-// The files that read pi-durable's own declarations, which `tsconfig.json` leaves out: that package
-// and its dependencies do not pass this client's `skipLibCheck: false` (#3117).
+// pi-durable (#3117): it and its dependencies fail `skipLibCheck: false`.
 execFileSync("npx", ["tsc", "-p", "tsconfig.pi-durable.json"], { stdio: "inherit" });

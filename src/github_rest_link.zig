@@ -113,7 +113,7 @@ fn matchingFilter(actual: []const u8, expected: []const u8) bool {
     const head = "head=";
     if (!std.mem.startsWith(u8, expected, head)) return std.mem.eql(u8, actual, expected);
     if (!std.mem.startsWith(u8, actual, head)) return false;
-    // GitHub can re-encode the head owner/ref value when it generates a Link.
+    // GitHub: can re-encode the head owner/ref value when it generates a Link.
     var actual_value = actual[head.len..];
     var expected_value = expected[head.len..];
     while (actual_value.len != 0 and expected_value.len != 0) {

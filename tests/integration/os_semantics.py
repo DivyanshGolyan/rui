@@ -63,9 +63,7 @@ def file_access_tracer():
     return shutil.which("strace") if _module.PROC_FS else None
 
 
-# sun_path holds 104 bytes on Darwin and 108 on Linux, the NUL included. Every fixture
-# refuses a path of UNIX_PATH_LIMIT bytes or more on every platform, so a Linux run
-# fails where Darwin would refuse the bind or connect (#1948).
+# Darwin, Linux (#1948): sun_path holds 104 bytes on Darwin and 108 on Linux, the NUL included.
 UNIX_PATH_LIMIT = 104
 
 
@@ -191,8 +189,7 @@ def process_executable(pid):
     return pathlib.Path(os.fsdecode(buffer.value))
 
 
-# Linux keeps one record per process here; Darwin has none, so every reader
-# below is Linux-only unless it says otherwise.
+# procfs: Linux keeps one record per process here; Darwin has none.
 PROCESS_RECORDS = pathlib.Path("/proc")
 
 
@@ -291,8 +288,7 @@ def process_commands(pids):
     return candidates
 
 
-# Rui's Store lease and credential locks are flock locks, whose release on
-# process exit differs across kernels; fixtures contend for them only here.
+# flock: release on process exit differs across kernels.
 def try_lock(file, *, shared=False):
     try:
         fcntl.flock(file, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
@@ -330,7 +326,7 @@ def thread_waits(pid):
 
 
 def sampled_waits(stdout, stderr):
-    """The stacks lead the report; macOS sample then lists every loaded image, which says nothing about the wait."""
+    # macOS: sample lists every loaded image after the stacks.
     return (stdout.partition("\nBinary Images:")[0] + stderr)[:20000]
 
 

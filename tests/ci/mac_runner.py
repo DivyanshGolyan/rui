@@ -159,7 +159,7 @@ def main():
     output = f"runs_on={json.dumps(runs_on)}\nself_hosted={str(isinstance(runs_on, list)).lower()}\n"
     print(output, end="")
     print(f"reason: {reason}")
-    # Unlike the job log and step summary, an annotation shows on the workflow run's summary page.
+    # GitHub: an annotation shows on the workflow run's summary page, unlike the job log and step summary.
     if offline:
         print(f"::warning title=rui-mac offline::{reason}")
     if os.environ.get("GITHUB_OUTPUT"):
