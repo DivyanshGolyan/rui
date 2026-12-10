@@ -1,0 +1,28 @@
+[
+  {
+    "name": "settings",
+    "size": "140x40",
+    "files": {
+      "png": "settings@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "8f2dfe3b1038054ae65a71f64726e0abed50584c",
+    "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+    "cells_sha256": "8d7ab5a4556a779e89690379e154ca775f27cd9c8d0f996939936966041b9d4d"
+  },
+  {
+    "name": "settings",
+    "size": "46x30",
+    "files": {
+      "png": "settings@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "8f2dfe3b1038054ae65a71f64726e0abed50584c",
+    "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+    "cells_sha256": "8dd61bbd6d107bdbb4424b9b4bcb775ff80636f7e3f22f558b75a213f4587313"
+  }
+]
