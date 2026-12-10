@@ -68,7 +68,7 @@ fn plainStatement(comptime statement: [:0]const u8) [:0]const u8 {
             if (std.mem.startsWith(u8, trimmed, "CHECK(") or std.mem.startsWith(u8, trimmed, "FOREIGN KEY(")) continue;
             body = body ++ (if (body.len == 0) "" else ",") ++ withoutConstraints(clause);
         }
-        const kept = std.mem.trimEnd(u8, body, &std.ascii.whitespace) ++ final_clause[std.mem.trimEnd(u8, final_clause, &std.ascii.whitespace).len..];
+        const kept = withLayoutAfter(body, final_clause);
         return std.fmt.comptimePrint("{s}", .{statement[0 .. open + 1] ++ kept ++ statement[close..]});
     }
 }
@@ -95,6 +95,10 @@ fn withoutConstraints(comptime text: []const u8) []const u8 {
         at += 1;
     }
     return result;
+}
+
+fn withLayoutAfter(comptime body: []const u8, comptime last_clause: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, body, &std.ascii.whitespace) ++ last_clause[std.mem.trimEnd(u8, last_clause, &std.ascii.whitespace).len..];
 }
 
 fn matchingParen(comptime text: []const u8, comptime open: usize) usize {

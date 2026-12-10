@@ -2980,10 +2980,10 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (surveyed) survey.queue(&reads, false);
     const ready = &self.identities().ready;
     const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
-    const checked = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
+    const oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();
-    if (@import("builtin").is_test) if (checked) {
+    if (@import("builtin").is_test) if (oracle_fits_tail) {
         oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
         oracle.queueChecks(&reads, ready, queued);
     };
@@ -3001,14 +3001,14 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (follow) |after| after.followed();
     if (!surveyed) return;
     survey.actions.settle(self.links());
-    if (@import("builtin").is_test) if (checked)
+    if (@import("builtin").is_test) if (oracle_fits_tail)
         oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
     if (ready.trusted()) ready.settle(queued, self.servedSet()) catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
         return;
     };
     const answered = self.readyKept(kept.asked == .paused, kept.capacity);
-    if (checked and ready.trusted()) {
+    if (oracle_fits_tail and ready.trusted()) {
         if (@import("builtin").is_test)
             oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| {
                 oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity);
