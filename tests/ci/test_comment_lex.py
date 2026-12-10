@@ -100,6 +100,9 @@ class TypeScriptTest(LexTable):
             (4, 4, "line", False, ("nested",), ()),
         ]),
         ("export class A\n  extends B {\n  // doc\n  m() {}\n}\n", [(3, 3, "line", False, ("doc",), ("on_export",))]),
+        ("export class A extends B<{ x: [C] }> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const f = <T,>(x: T) => {\n  // doc\n};\n", [(2, 2, "line", False, ("doc",), ())]),
+        ("export function g(a: number) { return a < 1 ? { b: 1 } : {}; }\n// after\n", [(2, 2, "line", False, ("after",), ())]),
     )
 
 
