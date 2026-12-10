@@ -550,12 +550,12 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 a.store.touched.know(&claim.head.ref, claim.claim.openActions());
                 a.store.touched.moved(&claim.head.ref, claim.claim.write() != .keep);
             }
-            a.store.touched.moved(null, a.readiness_moved);
-            a.readiness_moved = false;
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
             };
+            a.store.touched.moved(null, a.readiness_moved);
+            a.readiness_moved = false;
             if (comptime mode != .single) {
                 const values = a.store.identities();
                 if (values.taken.count() != 0) {
