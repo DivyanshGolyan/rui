@@ -1,0 +1,28 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { strayDocs } from "../scripts/check-api-docs.mjs";
+
+const cases: [string, string, number[]][] = [
+	["exported function", "/** Greets. */\nexport function hi() {}\n", []],
+	["private function", "/** Greets. */\nfunction hi() {}\n", [1]],
+	["exported class member", "export class A {\n  /** Doc. */\n  m() {}\n}\n", []],
+	["unexported class member", "class A {\n  /** Doc. */\n  m() {}\n}\n", [2]],
+	["doc inside a function body", "export function f() {\n  /** Inner. */\n  const x = 1;\n  return x;\n}\n", [2]],
+	["exported type member", "export type T = {\n  /** Outer. */\n  a: { /** Nested. */ b: 1 };\n};\n", []],
+	["generic constraint", "export type Box<T extends { /** C. */ x: number }> = { /** Value. */ value: T };\n", []],
+	["annotated const", "export const config: Wrapper<{ x: number }> = {\n  /** Doc. */\n  x: 1,\n};\n", []],
+	["comparison initializer", "export const config = 1 < 2 ? {\n  /** Doc. */\n  value: 1,\n} : {};\n", []],
+	["generic call", "export const config = enabled<{ x: `a${string}` }>() ? {\n  /** Doc. */\n  x: 1,\n} : {};\n", []],
+	["interface heritage", "export interface I extends J<{ a: 1 }> {\n  /** Doc. */\n  m: 1;\n}\n", []],
+	["arrow body", "export const f = <T,>(x: T) => {\n  /** Inner. */\n  return x;\n};\n", [2]],
+	["floating doc", "const a = 1;\n/** Floating. */\n\n", [2]],
+	["plain block comment", "/* plain */\nfunction f() {}\n", []],
+	["empty block", "/**/ const x = 1;\n", []],
+	["template before an exported member", "export const t = `a${1}b`;\nexport const o = {\n  /** Doc. */\n  x: 1,\n};\n", []],
+	["regex before a stray doc", "const r = /}/;\n/** Stray. */\nconst s = 1;\n", [2]],
+	["doc before a closing brace in a body", "export function f() {\n  return 1;\n  /** Trailing. */\n}\n", [3]],
+];
+
+for (const [name, source, lines] of cases) {
+	test(`API docs: ${name}`, () => assert.deepEqual(strayDocs("case.ts", source), lines));
+}

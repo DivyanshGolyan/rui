@@ -228,31 +228,19 @@ def _python(source):
     return spans
 
 
-KEYWORD_OPERATORS = frozenset({"as", "satisfies", "in", "instanceof"})
-TYPE_HEADS = frozenset({"type", "interface", "class", "function", "extends", "implements"})
-
-
 def _clike(source, *, raw_strings, regexes, templates):
     spans = []
     stack = []
     last = ""
-    exported = body = declared = typed = alias = assigned = False
-    nest = angle = 0
     i, n = 0, len(source)
     while i < n:
         c = source[i]
         if c.isspace():
             i += 1
-            continue
-        if (i == 0 or source[i - 1] == "\n") and not source.startswith(("//", "/*"), i):
-            if _word(source, i) == "export":
-                exported, body, declared, nest, angle = True, False, False, 0, 0
-                typed = alias = assigned = False
-        if source.startswith("//", i):
+        elif source.startswith("//", i):
             end = source.find("\n", i)
             end = n if end < 0 else end
-            facts = _export_facts(source, end, stack)
-            spans.append(_Span(i, end, "line", (source[i + 2:end].strip(),), facts, "line//"))
+            spans.append(_Span(i, end, "line", (source[i + 2:end].strip(),), frozenset(), "line//"))
             i = end
         elif source.startswith("/*", i):
             end = source.find("*/", i + 2)
@@ -261,137 +249,32 @@ def _clike(source, *, raw_strings, regexes, templates):
             end += 2
             text = source[i:end]
             doc = text.startswith("/**") and text != "/**/"
-            width = 3 if doc else 2
-            facts = _export_facts(source, end, stack)
-            spans.append(_Span(i, end, "doc" if doc else "block", _block_prose(text, width), facts, None))
+            spans.append(_Span(i, end, "doc" if doc else "block", _block_prose(text, 3 if doc else 2), frozenset(), None))
             i = end
         elif c in "\"'" or (c == "`" and raw_strings):
             i = _literal_end(source, i)
             last = "v"
-        elif c == "`" and templates:
+        elif (c == "`" and templates) or (c == "}" and stack[-1:] == ["template"]):
+            if c == "}":
+                stack.pop()
             i, opened = _template_end(source, i + 1)
             if opened:
-                stack.append(("template", False))
-            last = "{" if opened else "v"
-        elif c == "}" and stack and stack[-1][0] == "template":
-            stack.pop()
-            i, opened = _template_end(source, i + 1)
-            if opened:
-                stack.append(("template", False))
+                stack.append("template")
             last = "{" if opened else "v"
         elif c == "/" and regexes and (last == "" or last in REGEX_PREV or last in REGEX_WORDS):
             i = _regex_end(source, i + 1)
             last = "v"
         elif c.isalnum() or c in "_$":
-            word = _word(source, i)
-            if not stack and not nest and not assigned and word in TYPE_HEADS:
-                typed = True
-                alias = alias or (word == "type" and last in ("export", "declare"))
-            last = word
-            if last == "function" and not declared:
-                body = True
+            last = _word(source, i)
             i += len(last)
         else:
-            if c in "([" or (c == "<" and not declared and not body and nest == angle and
-                             (typed or (templates and _opens_expression_types(source, i, last)))):
-                nest += 1
-                angle += c == "<"
-            elif c in ")]" or (c == ">" and angle and nest == angle and source[i - 1] != "="):
-                nest = max(nest - 1, 0)
-                angle -= c == ">"
-            elif c == "{":
-                top = not stack and not nest
-                stack.append(("{", top and not declared and exported and not body))
-                declared = declared or top
+            if c == "{":
+                stack.append("{")
             elif c == "}" and stack:
                 stack.pop()
-            elif c == ";" and not stack and not nest:
-                exported = body = declared = False
-            elif c == "=" and source.startswith("=>", i) and not declared and not angle:
-                body = True
-            elif c == ":" and not stack and not nest and not assigned:
-                typed = True
-            elif c == "=" and not stack and not nest and source[i + 1:i + 2] != "=" and last not in "=!<>":
-                assigned, typed = True, alias
-            elif c == "," and not stack and not nest and not alias:
-                assigned = typed = False
             last = c
             i += 1
     return spans
-
-
-def _opens_expression_types(source, i, last):
-    return last == "" or last in REGEX_PREV or last in REGEX_WORDS or _type_arguments_call(source, i)
-
-
-def _type_arguments_call(source, i):
-    try:
-        return _closes_into_call(source, i)
-    except LexError:
-        return False
-
-
-def _closes_into_call(source, i):
-    closers = {"(": ")", "[": "]", "{": "}", "<": ">"}
-    expected = []
-    j = i
-    while j < len(source):
-        j = _after_trivia(source, j)
-        c = source[j:j + 1]
-        if c in ("\"", "'"):
-            j = _literal_end(source, j)
-            continue
-        if c == "`" or (c == "}" and expected[-1:] == ["${"]):
-            if c == "}":
-                expected.pop()
-            j, opened = _template_end(source, j + 1)
-            if opened:
-                expected.append("${")
-            continue
-        if source.startswith("=>", j):
-            j += 2
-            continue
-        if c in "*/%!" or source.startswith(("&&", "||", "==", "++"), j):
-            return False
-        if c in closers:
-            expected.append(closers[c])
-        elif c and c in ")]}>":
-            if not expected or expected.pop() != c:
-                return False
-            if not expected:
-                return _can_follow_type_arguments(source, j + 1)
-        elif c == ";" and "}" not in expected:
-            return False
-        j += 1
-    return False
-
-
-def _can_follow_type_arguments(source, j):
-    at = _after_trivia(source, j)
-    follow = source[at:at + 1]
-    if follow in ("(", "`", ""):
-        return True
-    if follow in "<>+-":
-        return False
-    if "\n" in source[j:at] or _word(source, at) in KEYWORD_OPERATORS:
-        return True
-    return not (follow.isalnum() or follow in "_$\"'[{")
-
-
-def _after_trivia(source, j):
-    while True:
-        while j < len(source) and source[j].isspace():
-            j += 1
-        if source.startswith("//", j):
-            j = source.find("\n", j)
-            j = len(source) if j < 0 else j
-        elif source.startswith("/*", j):
-            close = source.find("*/", j + 2)
-            if close < 0:
-                raise LexError("unterminated block comment")
-            j = close + 2
-        else:
-            return j
 
 
 def _yaml(source):
@@ -578,30 +461,6 @@ SCANNERS = {
     "shell": _shell,
     "yaml": _yaml,
 }
-
-
-def _export_facts(source, end, stack):
-    k = _next_code(source, end)
-    head = source[source.rfind("\n", 0, k) + 1:k]
-    starts_export = not head.strip() and _word(source, k) == "export"
-    member = len(stack) == 1 and stack[0][1]
-    return frozenset({"on_export"}) if starts_export or member else frozenset()
-
-
-def _next_code(source, i):
-    n = len(source)
-    while i < n:
-        if source[i].isspace():
-            i += 1
-        elif source.startswith("//", i):
-            end = source.find("\n", i)
-            i = n if end < 0 else end
-        elif source.startswith("/*", i):
-            end = source.find("*/", i + 2)
-            i = n if end < 0 else end + 2
-        else:
-            break
-    return i
 
 
 def _word(source, i):
