@@ -316,15 +316,13 @@ const Active = struct {
     }
 
     fn failStart(self: *Active, err: anyerror) void {
-        const fault: result_fault.Failure = .{ .store = err };
-        switch (result_fault.settlement(self.store.isFenced(), fault, .fails_call)) {
-            .fence, .uncertain => _ = self.attempt.settle(.{ .fence = .{ .phase = "pull request watch start", .fault = fault } }),
+        switch (result_fault.storeFailure(self.store.isFenced(), err)) {
+            .fence => _ = self.attempt.settle(.{ .fence = .{ .phase = "pull request watch start", .fault = .{ .store = err } } }),
             .unsettled => {},
             .stopped => self.settleText(.cancelled, tool_record.Runner.github_pr_watch.stoppedText(false, "")),
-            .storage_full => self.settleText(.storage_failed, result_fault.storage_failed_text),
-            .failed => |failed| {
+            .unproven => {
                 var buffer: [128]u8 = undefined;
-                self.settleText(.failed, std.fmt.bufPrint(&buffer, "Pull request watch failed to start: {s}.", .{@errorName(failed)}) catch unreachable);
+                self.settleText(.failed, std.fmt.bufPrint(&buffer, "Pull request watch failed to start: {s}.", .{@errorName(err)}) catch unreachable);
             },
         }
     }

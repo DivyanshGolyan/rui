@@ -40,7 +40,14 @@ test "a usage read starts only on an idle slot with a known endpoint and a stale
         .{ .usage = .{ .slot = ready.slot, .endpoint_known = false, .stale = false, .leased = true }, .want = .skip },
     };
     for (rows) |row| try std.testing.expectEqual(row.want, usageRead(row.usage));
-    for ([_]Slot{ .{ .in_flight = false, .auth = .none }, .{ .in_flight = true, .auth = .none }, .{ .in_flight = false, .auth = .waiting }, .{ .in_flight = true, .auth = .requested } }, [_]bool{ true, false, false, false }) |slot, idle| {
-        try std.testing.expectEqual(idle, slot.idle());
-    }
+    const Idle = struct { slot: Slot, want: bool };
+    const slots = [_]Idle{
+        .{ .slot = .{ .in_flight = false, .auth = .none }, .want = true },
+        .{ .slot = .{ .in_flight = false, .auth = .waiting }, .want = false },
+        .{ .slot = .{ .in_flight = false, .auth = .requested }, .want = false },
+        .{ .slot = .{ .in_flight = true, .auth = .none }, .want = false },
+        .{ .slot = .{ .in_flight = true, .auth = .waiting }, .want = false },
+        .{ .slot = .{ .in_flight = true, .auth = .requested }, .want = false },
+    };
+    for (slots) |row| try std.testing.expectEqual(row.want, row.slot.idle());
 }

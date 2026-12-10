@@ -47,26 +47,29 @@ fn at(milliseconds: i96) Timestamp {
 }
 
 test "lifecycle service traces each boundary with its wait, and the widest gap at most once per interval and at stop" {
-    const Event = union(enum) { wait: [2]i96, service: i96, stop: i96 };
-    const Row = struct { event: Event, service: ?Service = null, stop: ?Stop = null };
-    const rows = [_]Row{
-        .{ .event = .{ .service = 1000 }, .service = .{ .boundary = null, .lifecycle_gap_ns = 0 } },
-        .{ .event = .{ .wait = .{ 1001, 1004 } } },
-        .{ .event = .{ .wait = .{ 1005, 1006 } } },
-        .{ .event = .{ .service = 1010 }, .service = .{ .boundary = .{ .start_ns = 1000 * ms, .end_ns = 1010 * ms, .wait_ns = 4 * ms }, .lifecycle_gap_ns = null } },
-        .{ .event = .{ .service = 1050 }, .service = .{ .boundary = .{ .start_ns = 1010 * ms, .end_ns = 1050 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = null } },
-        .{ .event = .{ .service = 1060 }, .service = .{ .boundary = .{ .start_ns = 1050 * ms, .end_ns = 1060 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = null } },
-        .{ .event = .{ .service = 1099 }, .service = .{ .boundary = .{ .start_ns = 1060 * ms, .end_ns = 1099 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = null } },
-        .{ .event = .{ .service = 1100 }, .service = .{ .boundary = .{ .start_ns = 1099 * ms, .end_ns = 1100 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = 40 * ms } },
-        .{ .event = .{ .service = 1105 }, .service = .{ .boundary = .{ .start_ns = 1100 * ms, .end_ns = 1105 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = null } },
-        .{ .event = .{ .wait = .{ 1106, 1107 } } },
-        .{ .event = .{ .stop = 1170 }, .stop = .{ .boundary = .{ .start_ns = 1105 * ms, .end_ns = 1170 * ms, .wait_ns = 1 * ms }, .lifecycle_gap_ns = 65 * ms } },
+    const Event = union(enum) {
+        wait: [2]i96,
+        service: struct { at: i96, want: Service },
+        stop: struct { at: i96, want: Stop },
+    };
+    const events = [_]Event{
+        .{ .service = .{ .at = 1000, .want = .{ .boundary = null, .lifecycle_gap_ns = 0 } } },
+        .{ .wait = .{ 1001, 1004 } },
+        .{ .wait = .{ 1005, 1006 } },
+        .{ .service = .{ .at = 1010, .want = .{ .boundary = .{ .start_ns = 1000 * ms, .end_ns = 1010 * ms, .wait_ns = 4 * ms }, .lifecycle_gap_ns = null } } },
+        .{ .service = .{ .at = 1050, .want = .{ .boundary = .{ .start_ns = 1010 * ms, .end_ns = 1050 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = null } } },
+        .{ .service = .{ .at = 1060, .want = .{ .boundary = .{ .start_ns = 1050 * ms, .end_ns = 1060 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = null } } },
+        .{ .service = .{ .at = 1099, .want = .{ .boundary = .{ .start_ns = 1060 * ms, .end_ns = 1099 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = null } } },
+        .{ .service = .{ .at = 1100, .want = .{ .boundary = .{ .start_ns = 1099 * ms, .end_ns = 1100 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = 40 * ms } } },
+        .{ .service = .{ .at = 1105, .want = .{ .boundary = .{ .start_ns = 1100 * ms, .end_ns = 1105 * ms, .wait_ns = 0 }, .lifecycle_gap_ns = null } } },
+        .{ .wait = .{ 1106, 1107 } },
+        .{ .stop = .{ .at = 1170, .want = .{ .boundary = .{ .start_ns = 1105 * ms, .end_ns = 1170 * ms, .wait_ns = 1 * ms }, .lifecycle_gap_ns = 65 * ms } } },
     };
     var measurement: Measurement = .{};
-    for (rows) |row| switch (row.event) {
+    for (events) |event| switch (event) {
         .wait => |span| measurement.waited(at(span[0]), at(span[1])),
-        .service => |when| try std.testing.expectEqualDeep(row.service.?, measurement.serviced(at(when))),
-        .stop => |when| try std.testing.expectEqualDeep(row.stop.?, measurement.stopped(at(when))),
+        .service => |service| try std.testing.expectEqualDeep(service.want, measurement.serviced(at(service.at))),
+        .stop => |stop| try std.testing.expectEqualDeep(stop.want, measurement.stopped(at(stop.at))),
     };
     var unserved: Measurement = .{};
     unserved.waited(at(0), at(5));

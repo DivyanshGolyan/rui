@@ -16,6 +16,7 @@ const bash = @import("bash.zig");
 const codecs = @import("codecs.zig");
 const execution = @import("execution.zig");
 const failure_class = @import("failure_class.zig");
+const result_fault = @import("result_fault.zig");
 const DispatchCapacity = @import("execution.zig").DispatchCapacity;
 const execution_turn = @import("execution_turn.zig");
 const failed_responses = @import("failed_responses.zig");
@@ -2721,14 +2722,14 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
             return;
         },
         .handoff => |err| {
-            if (err == error.SupersededByControl) {
-                settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
-            } else if (err == error.BashSpawnFailed) {
-                settleActionFailure(slot, .spawn_failed, "Bash process creation failed.");
-            } else if (err == error.BashArgumentsTooLarge) {
-                settleArgumentsTooLarge(slot, refused);
-            } else if (err != error.HostDispatchSuppressed) {
-                run.shared.lifecycle.fenceDispatch("Bash dispatch handoff", err);
+            switch (err) {
+                error.BashSpawnFailed => settleActionFailure(slot, .spawn_failed, "Bash process creation failed."),
+                error.BashArgumentsTooLarge => settleArgumentsTooLarge(slot, refused),
+                else => switch (result_fault.storeFailure(run.shared.store.isFenced(), err)) {
+                    .fence, .unproven => run.shared.lifecycle.fenceDispatch("Bash dispatch handoff", err),
+                    .unsettled => {},
+                    .stopped => settleActionFailure(slot, .cancelled, "Bash was stopped before launch."),
+                },
             }
             discardBashResources(run, slot, prepared.takeCleanup());
             return;

@@ -8,6 +8,7 @@ const arguments = @import("timer_arguments.zig");
 const Interval = @import("timer_interval.zig").Interval;
 const Admission = @import("execution_turn.zig").Admission;
 const Timestamp = std.Io.Clock.Timestamp;
+const HostDiagnostics = @import("HostDiagnostics.zig");
 const timeout_ms = 24 * std.time.ms_per_hour;
 
 const labels: action_attempt.Labels = .{
@@ -103,12 +104,10 @@ pub const Calls = struct {
         defer if (!installed) active.destroy(allocator);
         active.controls_seen = parts.store.controlGeneration();
         prepare(active, parts.store, io) catch |err| {
-            const fault: result_fault.Failure = .{ .store = err };
-            switch (result_fault.settlement(parts.store.isFenced(), fault, .fences_host)) {
-                .fence, .uncertain, .failed => _ = active.attempt.settle(.{ .fence = .{ .phase = "timer start", .fault = fault } }),
+            switch (result_fault.storeFailure(parts.store.isFenced(), err)) {
+                .fence, .unproven => _ = active.attempt.settle(.{ .fence = .{ .phase = "timer start", .fault = .{ .store = err } } }),
                 .unsettled => {},
                 .stopped => _ = active.settle(.cancelled, tool_record.Runner.timer.stoppedText(false, "")),
-                .storage_full => _ = active.settle(.storage_failed, result_fault.storage_failed_text),
             }
             return .admitted;
         };
@@ -201,6 +200,13 @@ const TestFixture = struct {
     calls: Calls,
 
     fn open(self: *TestFixture) !void {
+        const selected = try self.select();
+        try std.testing.expectEqual(Admission.admitted, self.calls.admit(self.parts(), allocator, io, selected));
+        try std.testing.expect(self.calls.contains(self.id));
+        try std.testing.expectEqual(@as(usize, 1), self.custody.occupied());
+    }
+
+    fn select(self: *TestFixture) !store.ReadyAction {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         try testing.testingSqliteStore(&self.storage, &self.tmp, io);
@@ -230,10 +236,11 @@ const TestFixture = struct {
         }});
         const selected = (try self.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.TimerNotSelected).timer;
         self.id = selected.action_id;
-        const parts: action_attempt.Parts = .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody, .background_after_ms = 30_000 };
-        try std.testing.expectEqual(Admission.admitted, self.calls.admit(parts, allocator, io, selected));
-        try std.testing.expect(self.calls.contains(self.id));
-        try std.testing.expectEqual(@as(usize, 1), self.custody.occupied());
+        return selected;
+    }
+
+    fn parts(self: *TestFixture) action_attempt.Parts {
+        return .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody, .background_after_ms = 30_000 };
     }
 
     fn close(self: *TestFixture) void {
@@ -362,4 +369,44 @@ test "recurring timer drops a tick at full backlog and resumes on a later interv
     try std.testing.expect(fixture.advance(interval.next_due_ns));
     var key: [32]u8 = undefined;
     try fixture.expectValue(capacity, try std.fmt.bufPrint(&key, "timer/{d}", .{capacity + 2}));
+}
+
+test "a timer whose start the Host suppresses stays unsettled, and a Store fault in its start fences dispatch at timer start" {
+    const Start = enum { suppressed, missing_arguments };
+    for ([_]Start{ .suppressed, .missing_arguments }) |start| {
+        var fixture: TestFixture = undefined;
+        const selected = try fixture.select();
+        defer fixture.close();
+        var diagnostics: HostDiagnostics = try .open(TestFixture.io, fixture.tmp.dir, HostDiagnostics.default_cap_bytes);
+        defer diagnostics.close();
+        fixture.lifecycle.attachDiagnostics(&diagnostics);
+        switch (start) {
+            .suppressed => _ = fixture.lifecycle.advance(.stopping),
+            .missing_arguments => {
+                const content_id = try TestFixture.testing.queryU64(&fixture.storage, "SELECT t.arguments_content_id FROM model_output_item t JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{fixture.id});
+                try TestFixture.testing.withoutForeignKeys(&fixture.storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            },
+        }
+        try std.testing.expectEqual(Admission.admitted, fixture.calls.admit(fixture.parts(), TestFixture.allocator, TestFixture.io, selected));
+        try std.testing.expect(!fixture.calls.contains(fixture.id));
+        try std.testing.expectEqual(@as(usize, 0), fixture.custody.occupied());
+        var buffer: [4096]u8 = undefined;
+        const recorded = fixture.tmp.dir.readFile(TestFixture.io, "diagnostics/host-1.jsonl", &buffer) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => return err,
+        };
+        switch (start) {
+            .suppressed => {
+                var result: TestFixture.Read = undefined;
+                try fixture.read(0, &result);
+                try std.testing.expect(result.status == .pending);
+                try std.testing.expect(!fixture.storage.isFenced());
+                try std.testing.expectEqualStrings("", recorded);
+            },
+            .missing_arguments => {
+                try std.testing.expect(fixture.storage.isFenced() and fixture.lifecycle.stopping());
+                try std.testing.expect(std.mem.indexOf(u8, recorded, "\"phase\":\"timer start\"") != null);
+            },
+        }
+    }
 }
