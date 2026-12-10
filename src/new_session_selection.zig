@@ -51,6 +51,21 @@ pub const Snapshot = struct {
         };
     }
 
+    pub fn choose(self: *const Snapshot, store_identity: ?[]const u8, readiness: *const provider_selection.Readinesses) !Choice {
+        if (store_identity) |store| if (self.rememberedBinding(store)) |remembered| return .{ .binding = remembered, .remembered = true };
+        return .{ .binding = try self.resolve(readiness), .remembered = false };
+    }
+
+    pub fn serves(self: *const Snapshot, choice: Choice, served: *const protocol.Connections) bool {
+        const binding = choice.binding orelse return false;
+        return (choice.remembered and self.intent.provider == null) or served.route(binding.provider.slice()) != .unserved;
+    }
+
+    pub fn launched(self: *const Snapshot, choice: Choice, served: *const protocol.Connections) ?Binding {
+        const binding = choice.binding orelse return null;
+        return if (choice.remembered) binding else self.startupBinding(binding, served.route(binding.provider.slice()));
+    }
+
     pub fn resolve(self: *const Snapshot, readiness: *const provider_selection.Readinesses) !?Binding {
         return self.resolveWith(self.intent.provider, readiness);
     }
@@ -111,6 +126,65 @@ pub const Binding = struct {
     provider: protocol.Bounded(16) = .{},
     model: protocol.Bounded(protocol.max_model_bytes) = .{},
 };
+
+pub const Choice = struct { binding: ?Binding, remembered: bool };
+
+test "a new Session takes the chat remembered for its Store unless another connection is named, else the resolved binding" {
+    var readiness: provider_selection.Readinesses = .initFill(.missing);
+    readiness.set(connection.Name.parse("openai").?, .configured);
+    var remembering: preferences.Values = .{};
+    try remembering.provider.set("openai");
+    remembering.last_chat = .{ .store = try .from("store-a"), .connection = connection.Name.parse("alpha").?, .model = try .from("remembered-model"), .effort = null };
+    const Row = struct { intent: Intent, identity: ?[]const u8, provider: []const u8, model: []const u8 = "", remembered: bool };
+    for ([_]Row{
+        .{ .intent = .{}, .identity = "store-a", .provider = "alpha", .model = "remembered-model", .remembered = true },
+        .{ .intent = .{ .model = "pinned" }, .identity = "store-a", .provider = "alpha", .model = "pinned", .remembered = true },
+        .{ .intent = .{ .provider = "alpha" }, .identity = "store-a", .provider = "alpha", .model = "remembered-model", .remembered = true },
+        .{ .intent = .{ .provider = "openai" }, .identity = "store-a", .provider = "openai", .remembered = false },
+        .{ .intent = .{}, .identity = "store-b", .provider = "openai", .remembered = false },
+        .{ .intent = .{}, .identity = null, .provider = "openai", .remembered = false },
+        .{ .intent = .{ .model = "pinned" }, .identity = "store-b", .provider = "openai", .model = "pinned", .remembered = false },
+    }) |row| {
+        const snapshot: Snapshot = .{ .intent = row.intent, .defaults = remembering };
+        const choice = try snapshot.choose(row.identity, &readiness);
+        try std.testing.expectEqual(row.remembered, choice.remembered);
+        try std.testing.expectEqualStrings(row.provider, choice.binding.?.provider.slice());
+        if (row.model.len != 0) try std.testing.expectEqualStrings(row.model, choice.binding.?.model.slice());
+    }
+}
+
+test "a started Host must serve the chosen connection unless a remembered chat starts without a named one, and only a resolved binding takes the startup model" {
+    var resolved: Binding = .{};
+    try resolved.provider.set("openai");
+    try resolved.model.set("resolved-model");
+    const Row = struct { intent: Intent, choice: Choice, route: provider_route.Route, serves: bool, model: ?[]const u8 };
+    for ([_]Row{
+        .{ .intent = .{}, .choice = .{ .binding = resolved, .remembered = true }, .route = .unserved, .serves = true, .model = "resolved-model" },
+        .{ .intent = .{}, .choice = .{ .binding = resolved, .remembered = true }, .route = .endpoint, .serves = true, .model = "resolved-model" },
+        .{ .intent = .{ .provider = "openai" }, .choice = .{ .binding = resolved, .remembered = true }, .route = .unserved, .serves = false, .model = "resolved-model" },
+        .{ .intent = .{ .provider = "openai" }, .choice = .{ .binding = resolved, .remembered = true }, .route = .chatgpt_plan, .serves = true, .model = "resolved-model" },
+        .{ .intent = .{}, .choice = .{ .binding = resolved, .remembered = false }, .route = .unserved, .serves = false, .model = "" },
+        .{ .intent = .{}, .choice = .{ .binding = resolved, .remembered = false }, .route = .endpoint, .serves = true, .model = "" },
+        .{ .intent = .{}, .choice = .{ .binding = resolved, .remembered = false }, .route = .key_file, .serves = true, .model = "" },
+        .{ .intent = .{}, .choice = .{ .binding = resolved, .remembered = false }, .route = .chatgpt_device, .serves = true, .model = "resolved-model" },
+        .{ .intent = .{ .model = "resolved-model" }, .choice = .{ .binding = resolved, .remembered = false }, .route = .endpoint, .serves = true, .model = "resolved-model" },
+        .{ .intent = .{}, .choice = .{ .binding = null, .remembered = false }, .route = .endpoint, .serves = false, .model = null },
+        .{ .intent = .{}, .choice = .{ .binding = null, .remembered = true }, .route = .endpoint, .serves = false, .model = null },
+    }) |row| {
+        const snapshot: Snapshot = .{ .intent = row.intent, .defaults = .{} };
+        var served: protocol.Connections = .{};
+        if (row.route != .unserved) {
+            served.items[0] = .{ .name = connection.Name.parse("openai").?, .label = provider_route.Label.parse("OpenAI").?, .route = row.route };
+            served.len = 1;
+        }
+        try std.testing.expectEqual(row.serves, snapshot.serves(row.choice, &served));
+        const launched = snapshot.launched(row.choice, &served);
+        if (row.model) |model| {
+            try std.testing.expectEqualStrings("openai", launched.?.provider.slice());
+            try std.testing.expectEqualStrings(model, launched.?.model.slice());
+        } else try std.testing.expectEqual(null, launched);
+    }
+}
 
 test "CM-61 new Session store destination takes the explicit store, else the saved store, else the home default" {
     for (0..8) |mask| {

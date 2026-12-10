@@ -15,15 +15,25 @@ pub fn admitCandidate(intent: Intent, candidate: Selection, expected: ?Version) 
     if (candidate.released.order(version) != .eq) return error.ReleaseExecutableVersionMismatch;
 }
 
-pub const Publication = enum { replace, keep_selected };
+pub fn Publication(comptime Kept: type) type {
+    return union(enum) { replace, keep_selected: Kept };
+}
 
-pub fn publication(intent: Intent, selection: Selection, prepared: ?Version) Refusal!Publication {
+pub fn Released(comptime SelectionType: type) type {
+    return @FieldType(SelectionType, "released");
+}
+
+fn versionOf(selected: anytype) Version {
+    return if (@TypeOf(selected) == Version) selected else selected.fact();
+}
+
+pub fn publication(intent: Intent, selection: anytype, prepared: ?Version) Refusal!Publication(Released(@TypeOf(selection))) {
     if (intent == .intentional_source) return .replace;
     const version = prepared orelse return error.InvalidReleaseExecutable;
     switch (selection) {
         .ineligible => return error.IneligibleInstallation,
         .source, .unknown_managed, .absent => if (intent == .released_upgrade) return error.IneligibleInstallation,
-        .released => |selected| if (version.order(selected) != .gt) return .keep_selected,
+        .released => |selected| if (version.order(versionOf(selected)) != .gt) return .{ .keep_selected = selected },
     }
     return .replace;
 }
@@ -57,13 +67,13 @@ test "a published candidate is the prepared release unless the source is intenti
 }
 
 test "a release replaces the selection only when it is newer, and an upgrade needs a released selection" {
-    const Expected = union(enum) { publication: Publication, refusal: Refusal };
+    const Expected = union(enum) { publication: Publication(Version), refusal: Refusal };
     const cases = [_]struct { intent: Intent, selection: Selection, prepared: ?Version, expected: Expected }{
         .{ .intent = .released_upgrade, .selection = .{ .released = older }, .prepared = prepared_version, .expected = .{ .publication = .replace } },
         .{ .intent = .released_upgrade, .selection = .{ .released = older_schema_higher_patch }, .prepared = prepared_version, .expected = .{ .publication = .replace } },
-        .{ .intent = .released_upgrade, .selection = .{ .released = prepared_version }, .prepared = prepared_version, .expected = .{ .publication = .keep_selected } },
-        .{ .intent = .released_upgrade, .selection = .{ .released = newer_patch }, .prepared = prepared_version, .expected = .{ .publication = .keep_selected } },
-        .{ .intent = .released_install, .selection = .{ .released = newer_schema }, .prepared = prepared_version, .expected = .{ .publication = .keep_selected } },
+        .{ .intent = .released_upgrade, .selection = .{ .released = prepared_version }, .prepared = prepared_version, .expected = .{ .publication = .{ .keep_selected = prepared_version } } },
+        .{ .intent = .released_upgrade, .selection = .{ .released = newer_patch }, .prepared = prepared_version, .expected = .{ .publication = .{ .keep_selected = newer_patch } } },
+        .{ .intent = .released_install, .selection = .{ .released = newer_schema }, .prepared = prepared_version, .expected = .{ .publication = .{ .keep_selected = newer_schema } } },
         .{ .intent = .released_install, .selection = .{ .released = older }, .prepared = prepared_version, .expected = .{ .publication = .replace } },
         .{ .intent = .released_install, .selection = .absent, .prepared = prepared_version, .expected = .{ .publication = .replace } },
         .{ .intent = .released_install, .selection = .source, .prepared = prepared_version, .expected = .{ .publication = .replace } },

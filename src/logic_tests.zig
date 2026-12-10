@@ -228,6 +228,7 @@ const cores = .{
     .{ "input_parts.zig", @import("input_parts.zig") },
     .{ "input_walk.zig", @import("input_walk.zig") },
     .{ "installation_admission.zig", @import("installation_admission.zig") },
+    .{ "installation_search.zig", @import("installation_search.zig") },
     .{ "intake_transitions.zig", @import("intake_transitions.zig") },
     .{ "intake_wait.zig", @import("intake_wait.zig") },
     .{ "interruption.zig", @import("interruption.zig") },

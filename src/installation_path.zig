@@ -1,8 +1,9 @@
 const std = @import("std");
 const TerminalText = @import("TerminalText.zig");
+const installation_search = @import("installation_search.zig");
 
 pub const Observation = struct {
-    state: enum { selected, shadowed, missing, unavailable },
+    state: installation_search.State,
     other: ?[]const u8 = null,
 
     pub fn deinit(self: *Observation, allocator: std.mem.Allocator) void {
@@ -19,11 +20,10 @@ pub fn inspect(allocator: std.mem.Allocator, io: std.Io, home: []const u8, searc
         else => return err,
     };
     defer if (ours) |physical| allocator.free(physical);
-    var result: Observation = .{ .state = .missing };
-    errdefer result.deinit(allocator);
+    var walk: installation_search.Walk = .{ .ours = ours };
     var entries = std.mem.splitScalar(u8, search_path, ':');
-    while (entries.next()) |entry| {
-        const directory = if (entry.len == 0) "." else entry;
+    const state: installation_search.State = while (entries.next()) |entry| {
+        const directory = installation_search.directory(entry);
         const candidate = try std.fs.path.join(allocator, &.{ directory, "rui" });
         defer allocator.free(candidate);
         const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
@@ -31,13 +31,9 @@ pub fn inspect(allocator: std.mem.Allocator, io: std.Io, home: []const u8, searc
         std.Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch continue;
         const physical = std.Io.Dir.cwd().realPathFileAlloc(io, directory, allocator) catch continue;
         defer allocator.free(physical);
-        if (ours != null and std.mem.eql(u8, physical, ours.?)) {
-            result.state = if (result.other == null) .selected else .shadowed;
-            return result;
-        }
-        if (result.other == null) result.other = try allocator.dupe(u8, candidate);
-    }
-    return result;
+        if (walk.found(directory, physical)) |found| break found;
+    } else .missing;
+    return .{ .state = state, .other = if (walk.shadowing) |directory| try std.fs.path.join(allocator, &.{ directory, "rui" }) else null };
 }
 
 fn field(writer: *std.Io.Writer, value: []const u8) !void {
