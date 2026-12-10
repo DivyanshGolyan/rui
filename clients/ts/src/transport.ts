@@ -136,7 +136,7 @@ export function refusal(status: number | undefined, reply: Buffer): Error {
 }
 
 function hasUniqueFenceFields(json: string): boolean {
-	// JSON.parse validates syntax but has already discarded duplicate object keys.
+	// Node: JSON.parse validates syntax but has already discarded duplicate object keys.
 	const punctuation = /[{}\[\]"\\]/g;
 	const colon = /\s*:/y;
 	const seen = new Set<string>();

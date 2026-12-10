@@ -134,7 +134,7 @@ export async function main(argv: readonly string[], write: (text: string) => voi
 	return run.failed.length === 0 && run.conversations.every((imported) => imported.sealed) ? 0 : 1;
 }
 
-// `import.meta.main` needs Node 24, and this package serves Node 22.6 (`package.json`).
+// Node 22.6 (`package.json`): `import.meta.main` needs Node 24.
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	process.exitCode = await main(process.argv.slice(2)).catch((error: unknown) => {
 		process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);

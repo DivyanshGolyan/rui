@@ -2971,7 +2971,6 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     const surveyed = kept.asked != .never;
     if (!surveyed and follow == null) return writer.passCommit(null);
     kept.kept = .none;
-    // What the batch holds so far is the writer's own; a tail with no room is cut back to here.
     self.engine.markTail();
     var reads: store_access.Access(.survey, error{}) = .{ .store = self, .tail = true };
     defer reads.deinit();

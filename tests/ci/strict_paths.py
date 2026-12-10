@@ -10,8 +10,7 @@ STRICT = (
 
 
 def matches(path, pattern):
-    # A pattern ending in `/` covers its whole tree. GitHub path filters do
-    # not let `*` cross `/`; fnmatch does, so check the directory depth as well.
+    # GitHub: path filters do not let `*` cross `/`; fnmatch does, so the directory depth is checked too.
     if pattern.endswith("/"):
         return path.startswith(pattern)
     return fnmatch.fnmatchcase(path, pattern) and path.count("/") == pattern.count("/")

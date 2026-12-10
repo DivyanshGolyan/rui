@@ -1,9 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-# Runner-only entrypoint: a rejected manual invocation kills its calling process.
-# actions/runner v2.338.2 ScriptHandler -> DefaultStepHost -> ProcessInvoker
-# starts this Bash directly under Runner.Worker. A mere failed step still permits
-# always()/failure() steps, so terminate that worker before returning a refusal.
+# GitHub (actions/runner v2.338.2): a failed step still permits always()/failure() steps, so a refusal
+# terminates the Runner.Worker that starts this Bash directly.
 refuse_worker() {
     local result=$?
     if [[ $result != 0 ]]; then

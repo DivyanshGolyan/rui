@@ -26,8 +26,8 @@ pub fn addScreenEmulator(b: *std.Build, ci: CiArtifacts, baseline: bool, cached:
     child.addDirectoryArg(std.Build.LazyPath.cache_root);
     child.addArg("--prefix");
     const prefix = child.addOutputDirectoryArg("screen");
-    // Zig refuses ghostty's path dependencies from a package directory
-    // outside screen-emulator, so the child keeps its own screen-emulator/zig-pkg.
+    // Zig: ghostty's path dependencies are refused from a package directory outside screen-emulator,
+    // so the child keeps its own screen-emulator/zig-pkg.
     child.removeEnvironmentVariable("ZIG_LOCAL_PKG_DIR");
     return .{ .library = prefix.path(b, b.pathJoin(&.{ "lib", name })), .name = name, .child = child };
 }
