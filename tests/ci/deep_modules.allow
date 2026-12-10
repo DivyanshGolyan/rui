@@ -122,7 +122,7 @@ shell-decision cli.host 16
 shell-decision cli.login 12
 shell-root cli.main 72 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
 shell-decision cli.openExistingOverview 12
-shell-decision cli.prepareOverviewUsing 15
+shell-decision cli.prepareOverviewUsing 14
 shell-decision cli.runUpgrade 14
 shell-decision cli.saveApiKey 15
 shell-decision cli.sessionCommandWithOutcome 32

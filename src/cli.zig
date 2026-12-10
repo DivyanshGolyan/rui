@@ -2188,25 +2188,26 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     try preflightNewSession(init.io, destination.path, destination.saved);
     const served = storeReadiness(init, destination.path, localReadiness(init)).readiness;
     const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
-    const choice = try snapshot.choose(if (paths) |*selected| selected.store_identity.slice() else null, &served);
-    entry.binding = choice.binding;
-    if (entry.binding == null) _ = try host_start.inspectConnection(init, destination.path);
+    const choice = try snapshot.choose(if (paths) |*selected| selected.store_identity.slice() else null, .resolved, &served);
     entry.login_at = null;
-    try entry.store.set(destination.path);
     entry.launch = null;
-    if (entry.binding != null) {
-        entry.launch = .failed(.setup, error.HostLaunchFailed);
-        var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
-        var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
-        defer memory.deinit();
-        const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
-        startSelectedOverviewHost(init, destination.path, &snapshot, choice, &served, assignments, ops, &entry.launch.?);
-        if (entry.launch.?.outcome == .ready) {
-            entry.binding = snapshot.launched(choice, &entry.launch.?.outcome.ready.facts.capabilities.connections);
-            var canonical: [protocol.max_store_bytes]u8 = undefined;
-            const selection = platform.resolveClientSelection(destination.path);
-            try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
-        }
+    entry.binding = choice.binding();
+    if (entry.binding == null) {
+        _ = try host_start.inspectConnection(init, destination.path);
+        return entry.store.set(destination.path);
+    }
+    try entry.store.set(destination.path);
+    entry.launch = .failed(.setup, error.HostLaunchFailed);
+    var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
+    startSelectedOverviewHost(init, destination.path, &snapshot, choice, &served, assignments, ops, &entry.launch.?);
+    if (entry.launch.?.outcome == .ready) {
+        entry.binding = snapshot.launched(choice, &entry.launch.?.outcome.ready.facts.capabilities.connections);
+        var canonical: [protocol.max_store_bytes]u8 = undefined;
+        const selection = platform.resolveClientSelection(destination.path);
+        try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
     }
 }
 
@@ -2939,11 +2940,10 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     const home = init.environ_map.get("HOME");
     const binding: ?new_session_selection.Binding = blk: {
         const snapshot: new_session_selection.Snapshot = .{ .intent = selectors, .defaults = if (selectors.needsPreferences()) preferences.load(home orelse break :blk null) catch break :blk null else .{} };
-        if (platform.resolveClientPaths(init.io, destination)) |paths| {
-            if (snapshot.rememberedBinding(paths.store_identity.slice())) |remembered| break :blk remembered;
-        } else |_| {}
-        var usable = selectableReadiness(init, destination);
-        break :blk snapshot.resolveUnprompted(&usable) catch null;
+        const paths = platform.resolveClientPaths(init.io, destination) catch null;
+        const usable = selectableReadiness(init, destination);
+        const choice = snapshot.choose(if (paths) |*selected| selected.store_identity.slice() else null, .unprompted, &usable) catch break :blk null;
+        break :blk choice.binding();
     };
     return openOverview(init, .{
         .store = destination,

@@ -33,7 +33,17 @@ pub const Selection = union(enum) {
         self.* = undefined;
     }
 
-    pub fn fact(self: Selection) installation_admission.Selection {
+    pub fn admission(self: Selection) installation_admission.Selection(Released) {
+        return switch (self) {
+            .absent => .absent,
+            .ineligible => .ineligible,
+            .source => .source,
+            .unknown_managed => .unknown_managed,
+            .released => |value| .{ .released = value },
+        };
+    }
+
+    pub fn fact(self: Selection) installation_admission.Selection(installation_admission.Version) {
         return switch (self) {
             .absent => .absent,
             .ineligible => .ineligible,
@@ -471,7 +481,7 @@ fn publishWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, prepar
     try installation_admission.admitCandidate(intent, candidate.fact(), expected);
     var selection = try inspectCancellable(allocator, io, home, cancellation);
     defer selection.deinit(allocator);
-    switch (try installation_admission.publication(intent, selection, expected)) {
+    switch (try installation_admission.publication(Released, intent, selection.admission(), Released.fact, expected)) {
         .replace => {},
         .keep_selected => |selected| {
             if (std.mem.eql(u8, complete, selected.build)) prepared.published = true;

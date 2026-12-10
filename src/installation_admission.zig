@@ -1,14 +1,16 @@
 const std = @import("std");
-const upgrade_run = @import("upgrade_run.zig");
 
-pub const Version = upgrade_run.Version;
-pub const Selection = upgrade_run.Selection;
+pub const Version = @import("upgrade_status.zig").Version;
+
+pub fn Selection(comptime Released: type) type {
+    return union(enum) { absent, ineligible, source, unknown_managed, released: Released };
+}
 
 pub const Intent = enum { released_upgrade, released_install, intentional_source };
 
 pub const Refusal = error{ InvalidReleaseExecutable, ReleaseExecutableVersionMismatch, IneligibleInstallation };
 
-pub fn admitCandidate(intent: Intent, candidate: Selection, expected: ?Version) Refusal!void {
+pub fn admitCandidate(intent: Intent, candidate: Selection(Version), expected: ?Version) Refusal!void {
     if (intent == .intentional_source) return;
     if (candidate != .released) return error.InvalidReleaseExecutable;
     const version = expected orelse return error.InvalidReleaseExecutable;
@@ -19,23 +21,19 @@ pub fn Publication(comptime Kept: type) type {
     return union(enum) { replace, keep_selected: Kept };
 }
 
-pub fn Released(comptime SelectionType: type) type {
-    return @FieldType(SelectionType, "released");
-}
-
-fn versionOf(selected: anytype) Version {
-    return if (@TypeOf(selected) == Version) selected else selected.fact();
-}
-
-pub fn publication(intent: Intent, selection: anytype, prepared: ?Version) Refusal!Publication(Released(@TypeOf(selection))) {
+pub fn publication(comptime Released: type, intent: Intent, selection: Selection(Released), comptime version: fn (Released) Version, prepared: ?Version) Refusal!Publication(Released) {
     if (intent == .intentional_source) return .replace;
-    const version = prepared orelse return error.InvalidReleaseExecutable;
+    const offered = prepared orelse return error.InvalidReleaseExecutable;
     switch (selection) {
         .ineligible => return error.IneligibleInstallation,
         .source, .unknown_managed, .absent => if (intent == .released_upgrade) return error.IneligibleInstallation,
-        .released => |selected| if (version.order(versionOf(selected)) != .gt) return .{ .keep_selected = selected },
+        .released => |selected| if (offered.order(version(selected)) != .gt) return .{ .keep_selected = selected },
     }
     return .replace;
+}
+
+fn sameVersion(version: Version) Version {
+    return version;
 }
 
 const older: Version = .{ .schema = 60, .patch = 4 };
@@ -45,7 +43,7 @@ const newer_schema: Version = .{ .schema = 61, .patch = 0 };
 const older_schema_higher_patch: Version = .{ .schema = 59, .patch = 9 };
 
 test "a published candidate is the prepared release unless the source is intentional" {
-    const cases = [_]struct { intent: Intent, candidate: Selection, expected: ?Version, refusal: ?Refusal }{
+    const cases = [_]struct { intent: Intent, candidate: Selection(Version), expected: ?Version, refusal: ?Refusal }{
         .{ .intent = .released_upgrade, .candidate = .{ .released = prepared_version }, .expected = prepared_version, .refusal = null },
         .{ .intent = .released_install, .candidate = .{ .released = prepared_version }, .expected = prepared_version, .refusal = null },
         .{ .intent = .released_upgrade, .candidate = .{ .released = newer_patch }, .expected = prepared_version, .refusal = error.ReleaseExecutableVersionMismatch },
@@ -68,7 +66,7 @@ test "a published candidate is the prepared release unless the source is intenti
 
 test "a release replaces the selection only when it is newer, and an upgrade needs a released selection" {
     const Expected = union(enum) { publication: Publication(Version), refusal: Refusal };
-    const cases = [_]struct { intent: Intent, selection: Selection, prepared: ?Version, expected: Expected }{
+    const cases = [_]struct { intent: Intent, selection: Selection(Version), prepared: ?Version, expected: Expected }{
         .{ .intent = .released_upgrade, .selection = .{ .released = older }, .prepared = prepared_version, .expected = .{ .publication = .replace } },
         .{ .intent = .released_upgrade, .selection = .{ .released = older_schema_higher_patch }, .prepared = prepared_version, .expected = .{ .publication = .replace } },
         .{ .intent = .released_upgrade, .selection = .{ .released = prepared_version }, .prepared = prepared_version, .expected = .{ .publication = .{ .keep_selected = prepared_version } } },
@@ -91,8 +89,8 @@ test "a release replaces the selection only when it is newer, and an upgrade nee
     };
     for (cases) |case| {
         switch (case.expected) {
-            .publication => |expected| try std.testing.expectEqual(expected, try publication(case.intent, case.selection, case.prepared)),
-            .refusal => |refusal| try std.testing.expectError(refusal, publication(case.intent, case.selection, case.prepared)),
+            .publication => |expected| try std.testing.expectEqual(expected, try publication(Version, case.intent, case.selection, sameVersion, case.prepared)),
+            .refusal => |refusal| try std.testing.expectError(refusal, publication(Version, case.intent, case.selection, sameVersion, case.prepared)),
         }
     }
 }
