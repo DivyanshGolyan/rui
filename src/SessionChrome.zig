@@ -9,6 +9,7 @@ const ActivityBlock = @import("ActivityBlock.zig");
 const StatusRow = @import("StatusRow.zig");
 const Chip = @import("Chip.zig");
 const Hover = @import("widgets/Hover.zig");
+const lit = @import("widgets/lit.zig");
 const Footer = @import("widgets/Footer.zig");
 const session_line = @import("session_line.zig");
 const Caps = @import("terminal.zig").Caps;
@@ -102,6 +103,7 @@ notice_priority: @FieldType(View, "notice_priority") = .normal,
 list_visible: bool = false,
 stoppable: bool = false,
 stop_text: []const u8 = "",
+open: ?chrome.EdgeView = null,
 
 pub fn init(actions: Actions) Self {
     const chip = struct {
@@ -147,10 +149,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.status.key.focused = view.focused == .needs;
     self.status.stop.focused = view.focused == .stop;
     self.tools.focused = view.focused == .tools;
-    self.facts.connection.open = view.open == .connection;
-    self.facts.model.open = view.open == .model;
-    self.facts.effort.open = view.open == .effort;
-    self.tools.open = view.open == .tools;
+    self.open = view.open;
     self.status.bar = chrome.bar(.{
         .needs = view.needs,
         .progress = view.progress,
@@ -323,7 +322,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const back_col: u16 = 2;
     if (!self.list_visible and right_col > back_col) {
         self.facts.back.label = "‹";
-        children[count] = try footerChip(&self.facts.back, self.facts.style, self.facts.method, ctx, back_col, 1);
+        children[count] = try footerChip(&self.facts.back, self.facts.style, false, self.facts.method, ctx, back_col, 1);
         count += 1;
     }
     var identity_col: usize = ctx.stringWidth(prefix);
@@ -338,7 +337,11 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
             chip.label = span.text;
             chip.focused = focused;
             if (identity_col + width <= right_col) {
-                children[count] = try footerChip(chip, self.facts.style, self.facts.method, ctx, @intCast(identity_col), @intCast(width));
+                children[count] = try footerChip(chip, self.facts.style, self.open == @as(chrome.EdgeView, switch (field) {
+                    .connection => .connection,
+                    .model => .model,
+                    .effort => .effort,
+                }), self.facts.method, ctx, @intCast(identity_col), @intCast(width));
                 count += 1;
             }
         }
@@ -351,7 +354,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         const width = ctx.stringWidth(background);
         if (col + width <= surface.size.width) {
             self.tools.label = background;
-            children[count] = try footerChip(&self.tools, self.facts.style, self.facts.method, ctx, @intCast(col), @intCast(width));
+            children[count] = try footerChip(&self.tools, self.facts.style, self.open == .tools, self.facts.method, ctx, @intCast(col), @intCast(width));
             count += 1;
         }
     }
@@ -361,7 +364,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         first = false;
         if (col < surface.size.width) {
             const width: u16 = @intCast(@min(ctx.stringWidth(key.label), surface.size.width - col));
-            children[count] = try footerChip(key, self.facts.style, self.facts.method, ctx, @intCast(col), width);
+            children[count] = try footerChip(key, self.facts.style, false, self.facts.method, ctx, @intCast(col), width);
             count += 1;
         }
         col += ctx.stringWidth(key.label);
@@ -382,7 +385,9 @@ fn choiceChip(self: *Self, action: chrome.ChoiceAction) *Chip {
     };
 }
 
-fn footerChip(chip: *Chip, style: vaxis.Style, method: vaxis.gwidth.Method, ctx: vxfw.DrawContext, col: u16, width: u16) !vxfw.SubSurface {
+fn footerChip(chip: *Chip, quiet: vaxis.Style, open: bool, method: vaxis.gwidth.Method, ctx: vxfw.DrawContext, col: u16, width: u16) !vxfw.SubSurface {
+    var style = quiet;
+    style.bold = lit.control(.{ .active = open }).emphasis;
     chip.method = method;
     chip.style = style;
     chip.hover = Hover.underlined(style);
@@ -637,16 +642,16 @@ test "SUI-162 recovery notice priority follows the current view" {
     try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
     const labels: Footer = .{ .left = "Chat", .right = "esc ", .left_inset = 2, .style = widget_style.of(view.caps, .{ .colour = .quiet }) };
     view.info_footer = labels.widget();
-    for ([_]bool{ false, true }) |lit| for ([_]@TypeOf(view.notice_priority){ .recovery, .normal }) |priority| {
+    for ([_]bool{ false, true }) |keyboard| for ([_]@TypeOf(view.notice_priority){ .recovery, .normal }) |priority| {
         view.notice_priority = priority;
-        view.keyboard = lit;
+        view.keyboard = keyboard;
         self.place(&screen, &input, view);
         try std.testing.expect(input.status == null);
         const edge = try input.facts.draw(ctx.withConstraints(.{}, .{ .width = 14, .height = 1 }));
         var shown: std.ArrayList(u8) = .empty;
         for (0..14) |col| try shown.appendSlice(arena.allocator(), edge.readCell(@intCast(col), 0).char.grapheme);
         try std.testing.expectEqualStrings("\u{2500} Chat \u{2500}\u{2500} esc ", shown.items);
-        try std.testing.expectEqualDeep(widget_style.frame(view.caps, .horizontal, lit), edge.readCell(0, 0));
+        try std.testing.expectEqualDeep(widget_style.frame(view.caps, .horizontal, keyboard), edge.readCell(0, 0));
         try std.testing.expectEqualDeep(self.facts.fill, edge.readCell(7, 0));
     };
 }
