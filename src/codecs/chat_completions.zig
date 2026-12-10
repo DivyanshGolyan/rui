@@ -21,6 +21,8 @@ pub fn requestHeaders(settings: *const codec_abi.Settings, out: *codec_abi.Heade
 
 pub const compacts = false;
 pub const summarizes = true;
+pub const text_before_calls = true;
+pub const tool_result_images = false;
 
 pub fn declaresTools() bool {
     return false;
