@@ -3370,6 +3370,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     };
     try self.engine.finishPass();
     self.identities().taken = .empty;
+    self.engine.trackIssued(&self.identities().next.values);
 }
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {

@@ -33,6 +33,7 @@ pub const State = struct {
     served: *const provider_route.Served = &unserved,
     pauses: *const @import("../../connection_pause.zig").Pauses = &@import("../../connection_pause.zig").none,
     epoch: u64 = 0,
+    issued: ?*const engine.Marks = null,
     commit_seq: u64 = 0,
     changes: i64 = 0,
     failure: ?Failure = null,
@@ -353,7 +354,40 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
 }
 
-const guard_text = "DO (SELECT 1 FROM (SELECT 1 AS x UNION ALL SELECT 2) g WHERE g.x=1 OR ";
+pub const fence_bytes = blk: {
+    var n = "UPDATE store SET commit_seq=IF(epoch= AND commit_seq=,commit_seq+1,NULL) WHERE slot=1;".len + 2 * 20;
+    for (engine.issued_identities) |issued| n += ",=".len + issued.mark().len + 20;
+    break :blk n;
+};
+
+// MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
+// server runs nothing after it in the message.
+fn writeSave(s: *State) !void {
+    const w = s.connection.batch();
+    try w.print("UPDATE store SET commit_seq=IF(epoch={d} AND commit_seq={d},commit_seq+1,NULL)", .{ s.epoch, s.commit_seq });
+    if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, value| try w.print("," ++ issued.mark() ++ "={d}", .{value - 1});
+    try w.writeAll(" WHERE slot=1;");
+    try s.connection.writeCommit();
+}
+
+pub fn trackIssued(self: *Mysql, counters: *const engine.Marks) void {
+    self.state.issued = counters;
+}
+
+fn fenceResult(stepped: Failure!u64, code: u16) Failure!void {
+    const changed = stepped catch |err| return if (err == error.StatementFailed and code == 1048) error.OwnershipLost else err;
+    if (changed != 1) return error.OwnershipLost;
+}
+
+fn stepFence(self: *Mysql) Failure!void {
+    const stepped = self.stepWrite();
+    fenceResult(stepped, self.state.last_error.code) catch |err| return self.keepFailure(err);
+}
+
+fn keepFailure(self: *Mysql, err: Failure) Failure {
+    if (err == error.OwnershipLost) self.state.failure = err;
+    return err;
+}
 
 pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!void {
     try self.check();
@@ -389,9 +423,8 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
 fn appendControls(self: *Mysql) Failure!void {
     const s = self.state;
     if (s.begin == .pending) {
-        s.connection.batch().print("START TRANSACTION;UPDATE store SET commit_seq=commit_seq+1 WHERE slot=1 AND epoch={d} AND commit_seq={d};" ++ guard_text ++ "ROW_COUNT()<>1);", .{ s.epoch, s.commit_seq }) catch return error.BindFailed;
-        s.prefix_results += 3;
-        s.fence_result = 2;
+        s.connection.batch().writeAll("START TRANSACTION;") catch return error.BindFailed;
+        s.prefix_results += 1;
         s.begin = .buffered;
     }
     if (s.replacement == .pending) {
@@ -442,14 +475,10 @@ fn sendPass(self: *Mysql) Failure!void {
             _ = self.state.connection.next() catch {};
             self.state.connection.disconnect();
         }
-        const changed = try self.stepWrite();
+        if (fence) try self.stepFence() else _ = try self.stepWrite();
         self.state.prefix_results -= 1;
         self.state.fence_result -|= 1;
         self.state.commit_result -|= 1;
-        if (fence and changed != 1) {
-            self.state.failure = error.OwnershipLost;
-            return error.OwnershipLost;
-        }
         if (commit) self.committed();
     }
     self.state.statement_done = false;
@@ -633,8 +662,9 @@ pub fn queueCommit(self: *Mysql) Failure!void {
         try self.finishPass();
     }
     try self.appendControls();
-    self.state.connection.writeCommit() catch return error.BindFailed;
-    self.state.prefix_results += 1;
+    writeSave(self.state) catch return error.BindFailed;
+    self.state.fence_result = self.state.prefix_results + 1;
+    self.state.prefix_results += 2;
     self.state.commit_result = self.state.prefix_results;
     self.state.committing = true;
     if (is_test) self.state.testing_shape.controls += 1;
@@ -652,8 +682,8 @@ pub fn appendCommit(self: *Mysql) bool {
     const s = self.state;
     std.debug.assert(s.inline_commit == .none);
     if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
-    if (s.begin == .none or s.begin == .pending or 8 > s.connection.batchRoom()) return false;
-    s.connection.writeCommit() catch return false;
+    if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
+    writeSave(s) catch return false;
     s.committing = true;
     s.inline_commit = .buffered;
     return true;
@@ -686,6 +716,7 @@ pub fn keepCommitOut(self: *Mysql) void {
 
 pub fn stepCommit(self: *Mysql) Failure!void {
     const s = self.state;
+    try self.stepFence();
     _ = try self.stepWrite();
     s.inline_commit = .none;
     self.committed();

@@ -14,6 +14,8 @@ pub const Statement = *opaque {};
 pub const Control = @import("write_batch.zig").Control;
 
 pub const ControlError = Failure;
+pub const Marks = [schema.issued_identities.len]u64;
+pub const issued_identities = schema.issued_identities;
 
 pub const Failure = error{
     StoreConnectionLost,
@@ -88,6 +90,13 @@ pub const Engine = union(Kind) {
             .sqlite => |*s| .{ .sqlite = s.diagnostic() },
             .mysql => |*s| .{ .mysql = s.diagnostic() },
         };
+    }
+
+    pub inline fn trackIssued(e: *Engine, next: *const Marks) void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| s.trackIssued(next),
+        }
     }
 
     pub inline fn batches(e: *const Engine) bool {
