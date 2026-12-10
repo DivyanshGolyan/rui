@@ -4,7 +4,6 @@ const Bounded = @import("../bounded.zig").Bounded;
 const isBounded = @import("../bounded.zig").isBounded;
 const mysql = @import("wire/mysql.zig");
 const rsql = @import("rsql.zig");
-const session_head = @import("../session_head.zig");
 const session_state = @import("../session_state.zig");
 const isBlob = rsql.isBlob;
 
@@ -137,10 +136,10 @@ fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, 
 
 fn readState(kind: Kind, len: ?u32, source: anytype) !?session_state.State {
     const n = len orelse return null;
-    var bytes: [session_head.encoding.max_bytes]u8 = undefined;
-    if (kind != .bytes or n > bytes.len) return error.CorruptStore;
+    var bytes: [session_state.detail.max_bytes]u8 = undefined;
+    if (kind != .other or n > bytes.len) return error.CorruptStore;
     try readBytes(source, bytes[0..n]);
-    return session_head.encoding.decode(bytes[0..n]);
+    return session_state.detail.decode(bytes[0..n]);
 }
 
 fn maxTagBytes(comptime Enum: type) usize {
@@ -276,9 +275,9 @@ test "a row decodes each field type, its values streamed in pieces" {
     };
     const events = [_]mysql.Event{
         integer_column, integer_column, integer_column, text_column,    bytes_column, text_column, integer_column, integer_column,
-        bytes_column,   text_column,    bytes_column,   integer_column, text_column,  text_column, text_column,
+        text_column,    text_column,    bytes_column,   integer_column, text_column,  text_column, text_column,
     } ++ testValue("9223372036854775807") ++ testValue("0") ++ testValue("1") ++ testValue("closed_for_good") ++ testValue("\x00\xff\x10") ++
-        testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue(&session_head.encoding.idle_bytes) ++ testValue("é!") ++ testValue("") ++
+        testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue(session_state.detail.idle_text) ++ testValue("é!") ++ testValue("") ++
         [_]mysql.Event{ .{ .value = null }, .{ .value = null } } ++ testValue("ok") ++ testValue("in place");
     var target: Bounded(16) = .{ .len = 0 };
     var row: Row = undefined;

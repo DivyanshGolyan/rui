@@ -3,15 +3,16 @@ const rsql = @import("../rsql.zig");
 const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 const change_ring = @import("../../change_ring.zig");
-const session_head = @import("../../session_head.zig");
+const session_state = @import("../../session_state.zig");
 
 const per_access = change_ring.Touched.max;
 
 const unchecked = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s WHERE s.session_ref>?1 AND (s.head IS NULL OR s.head<>?2 OR " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s LEFT JOIN session_state checked ON checked.session_ref=s.session_ref " ++
+        "WHERE s.session_ref>?1 AND (checked.detail IS NULL OR checked.detail<>?2 OR " ++
         "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_code IS NULL)) ORDER BY s.session_ref LIMIT " ++
         std.fmt.comptimePrint("{d}", .{per_access}),
-    .Args = struct { after: []const u8, idle: rsql.Bytes },
+    .Args = struct { after: []const u8, idle: []const u8 },
     .Row = struct { session: rsql.SessionHead },
     .cardinality = .each,
 });
@@ -33,7 +34,7 @@ pub const CheckHeads = struct {
 
     pub fn step(t: *CheckHeads, r: *transition.Round(CheckHeads), ran: ?rounds.At) !transition.Next(CheckHeads) {
         if (ran == null) {
-            r.readEach(unchecked, .{ .after = t.input.after, .idle = .{ .bytes = &session_head.encoding.idle_bytes } }, per_access, t);
+            r.readEach(unchecked, .{ .after = t.input.after, .idle = session_state.detail.idle_text }, per_access, t);
             return .{ .round = .unchecked };
         }
         if (t.count == 0) return .{ .done = null };

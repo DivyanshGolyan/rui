@@ -221,6 +221,124 @@ pub const Open = struct {
     pub const none: Open = .{ .turn_id = 0, .call_id = 0, .action_count = 0 };
 };
 
+pub const detail = struct {
+    pub const version = 1;
+    pub const max_bytes = 768;
+    pub const idle_text = "{\"v\":1}";
+
+    pub const Bytes = struct {
+        buffer: [max_bytes]u8 = undefined,
+        len: usize = 0,
+
+        pub fn slice(bytes: *const Bytes) []const u8 {
+            return bytes.buffer[0..bytes.len];
+        }
+    };
+
+    pub fn encode(state: State) Bytes {
+        var out: Bytes = .{};
+        var writer: std.Io.Writer = .fixed(&out.buffer);
+        write(state, &writer) catch unreachable;
+        out.len = writer.end;
+        return out;
+    }
+
+    fn write(state: State, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{\"v\":{d}", .{version});
+        if (state.open_actions != 0) try w.print(",\"open_actions\":{d}", .{state.open_actions});
+        if (state.queue) |queue| try w.print(",\"queue\":{{\"first\":{d},\"last\":{d}}}", .{ queue.first, queue.last });
+        if (state.turn) |turn| {
+            const facts = turn.facts;
+            try w.print(",\"turn\":{{\"id\":{d},\"first_admission\":{d},\"input_cutoff\":{d},\"operation\":{d},\"continues\":{},\"selected\":{},\"retry_start\":{},\"responded\":{}", .{
+                turn.id, turn.first_admission, turn.input_cutoff, facts.operation, facts.continues, facts.selected, facts.retry_start, facts.responded,
+            });
+            if (facts.current) |current| {
+                try w.print(",\"current\":{{\"resolution\":\"{s}\"", .{resolutionName(current.resolution)});
+                if (current.retry_due_at_ms) |due| try w.print(",\"retry_due_at_ms\":{d}", .{due});
+                try w.print(",\"attempt\":{d},\"proposals\":{d},\"calls\":{d},\"unanswered\":{d},\"unbound\":{d}}}", .{
+                    current.attempt_ordinal, current.proposals, current.calls, current.unanswered, current.unbound,
+                });
+            }
+            try w.writeAll("}");
+        }
+        try w.writeAll("}");
+    }
+
+    const Stored = struct {
+        v: u64,
+        open_actions: u64 = 0,
+        queue: ?struct { first: u64, last: u64 } = null,
+        turn: ?struct {
+            id: u64,
+            first_admission: u64,
+            input_cutoff: u64,
+            operation: u64,
+            continues: bool,
+            selected: bool,
+            retry_start: bool,
+            responded: bool,
+            current: ?struct {
+                resolution: []const u8,
+                retry_due_at_ms: ?u64 = null,
+                attempt: u64,
+                proposals: u64,
+                calls: u64,
+                unanswered: u64,
+                unbound: u64,
+            } = null,
+        } = null,
+    };
+
+    pub fn decode(text: []const u8) ?State {
+        if (text.len > max_bytes) return null;
+        var scratch: [2 * max_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+        const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
+        if (stored.v != version) return null;
+        var state: State = .{ .open_actions = stored.open_actions };
+        if (stored.queue) |queue| {
+            if (queue.first == 0 or queue.first > queue.last) return null;
+            state.queue = .{ .first = queue.first, .last = queue.last };
+        }
+        if (stored.turn) |turn| state.turn = .{
+            .id = turn.id,
+            .first_admission = turn.first_admission,
+            .input_cutoff = turn.input_cutoff,
+            .facts = .{
+                .operation = turn.operation,
+                .continues = turn.continues,
+                .selected = turn.selected,
+                .retry_start = turn.retry_start,
+                .responded = turn.responded,
+                .current = if (turn.current) |current| .{
+                    .own = true,
+                    .resolution = resolutionOf(current.resolution) orelse return null,
+                    .retry_due_at_ms = current.retry_due_at_ms,
+                    .attempt_ordinal = current.attempt,
+                    .proposals = current.proposals,
+                    .calls = current.calls,
+                    .unanswered = current.unanswered,
+                    .unbound = current.unbound,
+                } else null,
+            },
+        };
+        return state;
+    }
+
+    fn resolutionName(resolution: readiness_rule.Resolution) []const u8 {
+        return switch (resolution) {
+            .unresolved => "unresolved",
+            .resolved => |code| if (code) |known| @tagName(known) else "other",
+        };
+    }
+
+    fn resolutionOf(name: []const u8) ?readiness_rule.Resolution {
+        if (std.mem.eql(u8, name, "unresolved")) return .unresolved;
+        if (std.mem.eql(u8, name, "other")) return .{ .resolved = null };
+        return .{ .resolved = turn_policy.Resolution.parse(name) orelse return null };
+    }
+};
+
 pub fn openOf(state: State) Open {
     const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions };
     const calling = if (turn.facts.current) |current| current.resolution == .unresolved else false;
@@ -548,4 +666,43 @@ test "every event moves a Session's state as its row in this table says" {
         try std.testing.expectEqual(case.after, transition(case.before, case.event));
     }
     try std.testing.expect(seen.eql(.full));
+}
+
+test "every state survives its detail, and text of another version or shape is not a state" {
+    var states = [_]State{ .idle, openState(), transition(openState(), .{ .resolved = .{ .operation = 40, .code = .tool_proposals } }), transition(openState(), .{ .resolved = .{ .operation = 40, .code = null } }), .{ .open_actions = 3 }, openState(), .{ .queue = .{ .first = 7, .last = 7 } }, openState() };
+    states[1].turn.?.facts.continues = true;
+    states[1].turn.?.facts.selected = true;
+    states[2].turn.?.facts.current = null;
+    states[5].open_actions = std.math.maxInt(u64);
+    states[5].turn.?.facts.current.?.retry_due_at_ms = null;
+    states[7].open_actions = 2;
+    states[7].queue = .{ .first = 9, .last = std.math.maxInt(u64) };
+    states[7].turn.?.facts.current.?.retry_due_at_ms = 1_800_000_000_000;
+    for (states) |state| {
+        const text = detail.encode(state);
+        try std.testing.expectEqual(@as(?State, state), detail.decode(text.slice()));
+    }
+    try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
+    const most = std.math.maxInt(u64);
+    const widest: State = .{ .open_actions = most, .queue = .{ .first = most, .last = most }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .facts = .{
+        .operation = most,
+        .continues = false,
+        .selected = false,
+        .retry_start = false,
+        .responded = false,
+        .current = .{ .own = true, .resolution = .{ .resolved = .context_overflow }, .retry_due_at_ms = most, .attempt_ordinal = most, .proposals = most, .calls = most, .unanswered = most, .unbound = most },
+    } } };
+    try std.testing.expectEqual(@as(?State, widest), detail.decode(detail.encode(widest).slice()));
+    const refused = [_][]const u8{
+        "",
+        "{}",
+        "{\"v\":2}",
+        "{\"v\":1,\"extra\":1}",
+        "{\"v\":1,\"queue\":{\"first\":0,\"last\":3}}",
+        "{\"v\":1,\"queue\":{\"first\":4,\"last\":3}}",
+        "{\"v\":1,\"open_actions\":-1}",
+        "{\"v\":1,\"turn\":{\"id\":5}}",
+        "{\"v\":1,\"turn\":{\"id\":5,\"first_admission\":3,\"input_cutoff\":4,\"operation\":40,\"continues\":false,\"selected\":false,\"retry_start\":false,\"responded\":false,\"current\":{\"resolution\":\"shrug\",\"attempt\":1,\"proposals\":0,\"calls\":0,\"unanswered\":0,\"unbound\":0}}}",
+    };
+    for (refused) |text| try std.testing.expectEqual(@as(?State, null), detail.decode(text));
 }

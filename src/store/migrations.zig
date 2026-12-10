@@ -2087,4 +2087,16 @@ pub const steps = [_]Step{
             "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) SELECT s.session_ref,1,s.next_position,COALESCE((SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL),0),COALESCE((SELECT m.operation_id FROM turn t JOIN model_call m ON m.operation_id=t.operation_id WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL AND m.resolution_code IS NULL),0),(SELECT count(*) FROM action_operation a WHERE a.session_ref=s.session_ref AND a.resolution_code IS NULL) FROM session s",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN detail TEXT CHECK(detail IS NULL OR length(CAST(detail AS BLOB)) BETWEEN 7 AND 768)",
+            "UPDATE session_state SET detail='{\"v\":1}' WHERE session_ref IN (SELECT s.session_ref FROM session s WHERE s.head=X'030000')",
+            "ALTER TABLE session DROP COLUMN head",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN detail TEXT AFTER updated_at",
+            "UPDATE session_state SET detail='{\"v\":1}' WHERE session_ref IN (SELECT s.session_ref FROM session s WHERE s.head=X'030000')",
+            "ALTER TABLE session DROP COLUMN head",
+        },
+    },
 };
