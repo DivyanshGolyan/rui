@@ -44,6 +44,7 @@ function onExportedApi(token) {
 	if (!DOCUMENTED.has(target.kind)) return false;
 	for (let at = target; at.parent; at = at.parent) {
 		if (ts.isSourceFile(at.parent)) return exported(at);
+		if (ts.isModuleBlock(at.parent) && !exported(at)) return false;
 		if (ts.isBlock(at.parent) || ts.isExpression(at.parent) && !PASSES_API.has(at.parent.kind)) return false;
 	}
 	return false;
