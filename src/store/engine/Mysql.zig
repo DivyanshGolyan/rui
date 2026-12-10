@@ -33,6 +33,7 @@ pub const State = struct {
     served: *const provider_route.Served = &unserved,
     pauses: *const @import("../../connection_pause.zig").Pauses = &@import("../../connection_pause.zig").none,
     epoch: u64 = 0,
+    issued: ?*const engine.Marks = null,
     commit_seq: u64 = 0,
     changes: i64 = 0,
     failure: ?Failure = null,
@@ -361,12 +362,16 @@ pub const fence_bytes = blk: {
 
 // MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
 // server runs nothing after it in the message.
-fn writeSave(s: *State, marks: ?*const engine.Marks) !void {
+fn writeSave(s: *State) !void {
     const w = s.connection.batch();
     try w.print("UPDATE store SET commit_seq=IF(epoch={d} AND commit_seq={d},commit_seq+1,NULL)", .{ s.epoch, s.commit_seq });
-    if (marks) |values| inline for (engine.issued_identities, values) |issued, value| try w.print("," ++ issued.mark() ++ "={d}", .{value});
+    if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, value| try w.print("," ++ issued.mark() ++ "={d}", .{value - 1});
     try w.writeAll(" WHERE slot=1;");
     try s.connection.writeCommit();
+}
+
+pub fn trackIssued(self: *Mysql, counters: *const engine.Marks) void {
+    self.state.issued = counters;
 }
 
 fn fenceResult(stepped: Failure!u64, code: u16) Failure!void {
@@ -629,7 +634,7 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
         else => {},
     }
     if (which == .commit) {
-        try self.queueCommit(null);
+        try self.queueCommit();
         try self.startPass();
         return self.finishPass();
     }
@@ -649,7 +654,7 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
     if (which == .rollback) self.state.endTransaction();
 }
 
-pub fn queueCommit(self: *Mysql, marks: ?*const engine.Marks) Failure!void {
+pub fn queueCommit(self: *Mysql) Failure!void {
     try self.check();
     std.debug.assert(self.state.begin != .none and self.state.commit_result == 0);
     if (self.state.long_query or self.state.connection.batchLen() != 0) {
@@ -657,7 +662,7 @@ pub fn queueCommit(self: *Mysql, marks: ?*const engine.Marks) Failure!void {
         try self.finishPass();
     }
     try self.appendControls();
-    writeSave(self.state, marks) catch return error.BindFailed;
+    writeSave(self.state) catch return error.BindFailed;
     self.state.fence_result = self.state.prefix_results + 1;
     self.state.prefix_results += 2;
     self.state.commit_result = self.state.prefix_results;
@@ -673,12 +678,12 @@ pub fn groupBytes(self: *const Mysql) u64 {
     return self.state.group_bytes;
 }
 
-pub fn appendCommit(self: *Mysql, marks: ?*const engine.Marks) bool {
+pub fn appendCommit(self: *Mysql) bool {
     const s = self.state;
     std.debug.assert(s.inline_commit == .none);
     if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
     if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
-    writeSave(s, marks) catch return false;
+    writeSave(s) catch return false;
     s.committing = true;
     s.inline_commit = .buffered;
     return true;

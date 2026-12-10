@@ -2913,9 +2913,7 @@ const BatchExecutor = struct {
     pub fn finishCommit(executor: *BatchExecutor) !void {
         const store = executor.store;
         if (store.engine != .mysql) return store.engine.control(.commit);
-        var marks: @import("engine.zig").Marks = undefined;
-        const values = store.identities();
-        try store.engine.mysql.queueCommit(@import("engine.zig").commitMarks(Identity, values.taken.count() != 0, values.next, &marks));
+        try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
         commitWithSurvey(store, &closing, null);
         if (closing.failure) |err| return err;
@@ -3372,6 +3370,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     };
     try self.engine.finishPass();
     self.identities().taken = .empty;
+    self.engine.trackIssued(&self.identities().next.values);
 }
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {

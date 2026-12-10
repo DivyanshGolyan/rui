@@ -1355,7 +1355,7 @@ pub const live_count = rsql.Read(.{
 
 pub fn commitThenCount(storage: *Store, id: u64) !u64 {
     const mysql = &storage.engine.mysql;
-    try mysql.queueCommit(null);
+    try mysql.queueCommit();
     try mysql.bind(live_count, &.{ .id = id }, 0);
     try mysql.startPass();
     return countAfterCommit(storage);

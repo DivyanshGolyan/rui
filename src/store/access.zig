@@ -552,7 +552,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             };
             if (comptime mode != .single) {
                 const values = a.store.identities();
-                if (identityMarks(values.taken.count() != 0, values.next, a.store.engine.fenceSavesMarks())) |marks| a.write(store_core.IdentityMarks, marks);
+                if (identityMarks(values.taken.count() != 0, values.next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
             }
             const commits = a.bindCommit();
             if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
@@ -590,9 +590,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         fn bindCommit(a: *Self) bool {
             if (a.failure != null or !store_core.commitsWithWrites(a.store)) return false;
             const slot = a.reserve() orelse return false;
-            var marks: engine.Marks = undefined;
-            const values = a.store.identities();
-            if (!a.store.engine.appendCommit(engine.commitMarks(store_core.Identity, values.taken.count() != 0, values.next, &marks))) return false;
+            if (!a.store.engine.appendCommit()) return false;
             slot.* = .{ .statement = null, .run = runCommit, .target = .{ .none = {} } };
             slot.borrowed = .of(struct {}, &.{});
             a.queued += 1;
