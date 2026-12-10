@@ -13,8 +13,8 @@ pub fn flushBefore(queued: u8, cap: u8, prepared_already_queued: bool, fits: boo
     return prepared_already_queued or !fits or queued == cap;
 }
 pub const Expect = union(enum) { exact: u64, at_most: u64, counted };
-pub const Verdict = enum { ok, otherwise, corrupt };
-pub fn verdict(expect: Expect, changed: u64, stated: u64) Verdict {
+const Verdict = enum { ok, otherwise, corrupt };
+fn verdict(expect: Expect, changed: u64, stated: u64) Verdict {
     return switch (expect) {
         .exact => |rows| if (changed == rows) .ok else .otherwise,
         .at_most => |rows| if (changed <= rows) .ok else .corrupt,
@@ -22,13 +22,13 @@ pub fn verdict(expect: Expect, changed: u64, stated: u64) Verdict {
     };
 }
 pub const Outcome = enum { ok, refuse, corrupt, fence };
-pub fn writeOutcome(v: Verdict, commit_ran: bool) Outcome {
+pub fn writeOutcome(expect: Expect, changed: u64, stated: u64, commit_ran: bool) Outcome {
+    return outcome(verdict(expect, changed, stated), commit_ran);
+}
+fn outcome(v: Verdict, commit_ran: bool) Outcome {
     if (v == .ok) return .ok;
     if (commit_ran) return .fence;
     return if (v == .corrupt) .corrupt else .refuse;
-}
-pub fn ridesCommit(refuses: bool) bool {
-    return !refuses;
 }
 pub const Class = enum { none, ordinary, fencing };
 pub const Source = enum { statement, finish, reset };
@@ -113,11 +113,9 @@ test "a wrong row count refuses or reads as corrupt before COMMIT runs, and fenc
     const before = [_]Outcome{ .ok, .refuse, .corrupt };
     const after = [_]Outcome{ .ok, .fence, .fence };
     for (verdicts, before, after) |v, not_ran, ran| {
-        try std.testing.expectEqual(not_ran, writeOutcome(v, false));
-        try std.testing.expectEqual(ran, writeOutcome(v, true));
+        try std.testing.expectEqual(not_ran, outcome(v, false));
+        try std.testing.expectEqual(ran, outcome(v, true));
     }
-    try std.testing.expect(ridesCommit(false));
-    try std.testing.expect(!ridesCommit(true));
 }
 
 test "a settled COMMIT clears its unknown outcome, and a failure to settle replaces the batch's failure" {
