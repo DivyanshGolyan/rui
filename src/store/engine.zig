@@ -44,6 +44,7 @@ pub const Failure = error{
     TooManyPositionClaims,
     ContentNotInserted,
     ColumnRuleRefused,
+    CheckFailedAfterCommit,
 };
 
 pub const ContentHost = struct {

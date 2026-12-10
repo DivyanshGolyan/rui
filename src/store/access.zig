@@ -798,7 +798,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                     };
                     const stated = if (S.expect == .counted) entry.target.counted else 0;
                     const verdict = pass_plan.verdict(expected, changed, stated);
-                    if (verdict != .ok and a.store.engine.checkFailed()) return error.CorruptStore;
+                    if (verdict != .ok and a.store.engine.checkFailed()) return error.CheckFailedAfterCommit;
                     switch (verdict) {
                         .ok => {},
                         .corrupt => return error.CorruptStore,
