@@ -206,8 +206,7 @@ shell-decision store/access.Access.commit 23
 shell-decision store/access.Access.passWith 19
 shell-decision store/access.Access.queueStatement 12
 shell-decision store/domain/action.SettleAttempt.step 12
-shell-decision store/domain/command.SubmitMessage.decide 17
-shell-decision store/domain/command.SubmitMessage.step 16
+shell-decision store/domain/command.SubmitMessage.step 13
 shell-decision store/domain/command.observeCommand 20
 shell-decision store/domain/configuration.applyContent 15
 shell-decision store/domain/configuration.applyStep 15
