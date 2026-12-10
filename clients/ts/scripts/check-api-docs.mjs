@@ -34,7 +34,8 @@ const DOCUMENTED = new Set([
 
 const PASSES_API = new Set([
 	ts.SyntaxKind.ObjectLiteralExpression, ts.SyntaxKind.ParenthesizedExpression, ts.SyntaxKind.AsExpression,
-	ts.SyntaxKind.SatisfiesExpression, ts.SyntaxKind.ConditionalExpression,
+	ts.SyntaxKind.SatisfiesExpression, ts.SyntaxKind.ConditionalExpression, ts.SyntaxKind.TypeAssertionExpression,
+	ts.SyntaxKind.NonNullExpression, ts.SyntaxKind.ClassExpression,
 ]);
 
 function onExportedApi(token) {
