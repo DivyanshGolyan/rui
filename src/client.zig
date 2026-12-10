@@ -768,7 +768,12 @@ pub const HostStopInput = struct {
     drop_reply: ?[]const u8 = null,
 };
 
-pub const HostStopResult = @import("host_pause.zig").Reply;
+pub const HostStopResult = union(enum) {
+    acknowledged,
+    draining: u64,
+    instance_changed,
+    unavailable,
+};
 
 pub fn stopHost(io: std.Io, input: HostStopInput, reply_buffer: *ReplyBuffer) !HostStopResult {
     reply_buffer.len = 0;

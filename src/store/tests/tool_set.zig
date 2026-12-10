@@ -1273,6 +1273,15 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             try std.testing.expect((try storage.configure(&clear, .{})) == .accepted);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND app_tool_set_id IS NULL", .{root}));
 
+            const oversized = try std.testing.allocator.alloc(u8, app_tools.max_document_bytes + 1);
+            defer std.testing.allocator.free(oversized);
+            @memset(oversized, ' ');
+            var too_large: wire_request.ConfigureCommand = .{};
+            try too_large.key.set("app-root-too-large");
+            try too_large.session.set(root);
+            declareAppTools(&too_large.configuration, oversized);
+            try std.testing.expectEqual(protocol.ConfigurationRejection.app_tools_too_large, (try storage.configure(&too_large, .{})).rejected.code);
+
             var child: wire_request.ConfigureCommand = .{};
             try child.key.set("app-child");
             child.configuration = try shared_fixtures.testingAgentSpec(&.{}, "bypass");

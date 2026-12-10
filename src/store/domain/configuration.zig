@@ -7,7 +7,6 @@ const command_reply = @import("../../command_reply.zig");
 const command_input = @import("../../command_input.zig");
 const configuration_defaults = @import("../../configuration_defaults.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
-const app_tools_admission = @import("../../app_tools_admission.zig");
 const configure_shape = @import("../../configure_shape.zig");
 const configuration_apply = @import("../../configuration_apply.zig");
 const workspace_path = @import("../../workspace_path.zig");
@@ -964,13 +963,18 @@ fn metadataRejection(request: *const Request) !?configuration_admission.Rejectio
 }
 
 fn declareAppTools(request: *const Request, reads: *ConfigurationReads) !?configuration_admission.Rejection {
+    if (isChild(request, reads)) return .app_tools_on_child;
     const field = &request.configuration.app_tools;
-    if (app_tools_admission.beforeRead(isChild(request, reads), field.length)) |rejection| return rejection;
+    if (field.length > app_tools.max_document_bytes) return .app_tools_too_large;
     const bytes = declarationBytes(request.io, field, request.declarations) catch return .invalid_app_tools;
-    switch (app_tools_admission.declare(request.declarations, bytes, request.tools.host_tool_set)) {
-        .rejected => |rejection| return rejection,
-        .declared => |declaration| reads.apps.declaration = declaration,
-    }
+    const declaration = switch (app_tools.parse(request.declarations, bytes)) {
+        .refused => |refusal| return switch (refusal) {
+            inline else => |tag| @field(configuration_admission.Rejection, @tagName(tag)),
+        },
+        .declared => |declared| declared,
+    };
+    for (declaration.records) |*record| if (request.tools.host_tool_set.find(record.name) != null) return .app_tool_host_clash;
+    reads.apps.declaration = declaration;
     return null;
 }
 

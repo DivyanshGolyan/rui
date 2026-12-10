@@ -693,7 +693,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         if (patch.label) |label| try put(gpa, entry, "label", .{ .string = label });
         if (patch.base_url) |url| try put(gpa, entry, "base_url", .{ .string = url });
         if (patch.credential) |credential| {
-            try put(gpa, entry, "credential", try savedCredentialValue(gpa, credential, savedKeyPlacement(entry.*), key_path, failure));
+            try put(gpa, entry, "credential", try savedCredentialValue(gpa, credential, savedKeyPlacement(settings, name), key_path, failure));
             if (credential == .pasted_key) key = .{ .pasted = credential.pasted_key };
         }
         const next = try entryRevision(gpa, entry.*);
@@ -795,14 +795,14 @@ fn evaluateDraftConnection(init: std.process.Init, payload: check_worker.Candida
     return .{ .observed = observed };
 }
 
-fn savedKeyPlacement(entry: std.json.Value) []const u8 {
-    const credential = entry.object.get("credential") orelse return "bearer";
-    if (credential != .object) return "bearer";
-    const placement = credential.object.get("placement") orelse return "bearer";
-    return if (placement == .string) placement.string else "bearer";
+fn savedKeyPlacement(settings: *const hs.Settings, name: []const u8) served_connection.Key.Placement {
+    for (settings.connections.entries) |*entry| {
+        if (std.mem.eql(u8, entry.value.name.slice(), name)) return entry.value.keyPlacement();
+    }
+    return .bearer;
 }
 
-fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, placement: []const u8, key_path: ?[]const u8, failure: *start_report.Failure) !std.json.Value {
+fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, placement: served_connection.Key.Placement, key_path: ?[]const u8, failure: *start_report.Failure) !std.json.Value {
     if (credential == .keyless) return jsonValue(gpa, .{ .kind = "none" }, failure);
     const source = switch (credential) {
         .keyless => unreachable,
@@ -814,7 +814,7 @@ fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, plac
         .environment => |env| try jsonValue(gpa, .{ .kind = "env", .name = env }, failure),
         .command => |command| try jsonValue(gpa, .{ .kind = "command", .command = command }, failure),
     };
-    return jsonValue(gpa, .{ .kind = "key", .placement = placement, .source = source }, failure);
+    return jsonValue(gpa, .{ .kind = "key", .placement = @tagName(placement), .source = source }, failure);
 }
 
 const ConnectionTransaction = struct {

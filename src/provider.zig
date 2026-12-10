@@ -12,7 +12,6 @@ const provider_route = @import("provider_route.zig");
 const host_headers = @import("host_headers.zig");
 const attempt = @import("attempt.zig");
 const transport_policy = @import("transport_policy.zig");
-const reactor_limits = @import("reactor_limits.zig");
 const codec_abi = @import("codec_abi.zig");
 const codecs = @import("codecs.zig");
 const pages = @import("os/pages.zig");
@@ -366,12 +365,11 @@ pub const Reactor = struct {
     }
 
     fn initWithProxy(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options, proxy: ?http.Proxy) !void {
-        const limits = try reactor_limits.of(.{
-            .inactivity_seconds = options.inactivity_seconds,
-            .ca_file = options.ca_file,
-            .capacity = options.capacity,
-            .listing_urls = &options.listing_urls.values,
-        });
+        if (options.inactivity_seconds <= 0) return error.InvalidTransportTimeout;
+        const interval_ns = std.math.mul(u64, @intCast(options.inactivity_seconds), std.time.ns_per_s) catch
+            return error.InvalidTransportTimeout;
+        if (options.ca_file) |path| if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null)
+            return error.InvalidProviderCaFile;
         self.* = .{
             .client = undefined,
             .endpoints = .{},
@@ -385,10 +383,14 @@ pub const Reactor = struct {
             .listings = .initFill(null),
             .wake = options.wake,
         };
+        var streams = options.capacity;
+        for (options.listing_urls.values) |url| {
+            streams = std.math.add(usize, streams, @intFromBool(url != null)) catch return error.TransportCapacityTooLarge;
+        }
         try self.client.init(allocator, io, .{
-            .stream_capacity = limits.stream_capacity,
-            .inactivity_ns = limits.inactivity_ns,
-            .connect_timeout_ns = limits.inactivity_ns,
+            .stream_capacity = std.math.cast(u32, streams) orelse return error.TransportCapacityTooLarge,
+            .inactivity_ns = interval_ns,
+            .connect_timeout_ns = interval_ns,
             .trust = if (options.ca_file) |path| .{ .ca_file = path } else .system,
             .proxy = proxy,
         });
@@ -1052,6 +1054,38 @@ test "EXR-109 Reactor signals the dispatch wake it was given when a failure is r
         reactor.fail(error.PollFailed);
         try std.testing.expectEqual(given, event.isSet());
         try std.testing.expectEqual(@as(?http.DriveError, error.PollFailed), reactor.failed());
+    }
+}
+
+test "Reactor refuses a non-positive or overflowing inactivity, an unusable CA path and more streams than the client holds" {
+    var used: std.atomic.Value(u64) = .init(0);
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
+    const max_seconds: i64 = @intCast(std.math.maxInt(u64) / std.time.ns_per_s);
+    const Row = struct { inactivity_seconds: i64 = 1, ca_file: ?[]const u8 = null, capacity: usize = 1, listing: bool = false, want: anyerror };
+    for ([_]Row{
+        .{ .inactivity_seconds = 0, .want = error.InvalidTransportTimeout },
+        .{ .inactivity_seconds = -1, .ca_file = "", .want = error.InvalidTransportTimeout },
+        .{ .inactivity_seconds = max_seconds + 1, .want = error.InvalidTransportTimeout },
+        .{ .ca_file = "", .want = error.InvalidProviderCaFile },
+        .{ .ca_file = "/etc/ca\x00.pem", .capacity = std.math.maxInt(usize), .listing = true, .want = error.InvalidProviderCaFile },
+        .{ .capacity = @as(usize, std.math.maxInt(u32)) + 1, .want = error.TransportCapacityTooLarge },
+        .{ .capacity = std.math.maxInt(u32), .listing = true, .want = error.TransportCapacityTooLarge },
+        .{ .capacity = std.math.maxInt(usize), .listing = true, .want = error.TransportCapacityTooLarge },
+    }) |row| {
+        var listing_urls: ListingArray(?[]const u8) = .initFill(null);
+        if (row.listing) listing_urls.set(.catalog, "http://127.0.0.1:4/catalog");
+        var reactor: Reactor = undefined;
+        try std.testing.expectError(row.want, reactor.initForTesting(std.testing.allocator, std.testing.io, .{
+            .credentials = &credentials,
+            .endpoints = .{},
+            .ca_file = row.ca_file,
+            .capacity = row.capacity,
+            .inactivity_seconds = row.inactivity_seconds,
+            .scratch_path = "/nonexistent",
+            .budget = .{ .used = &used, .limit = 1 },
+            .listing_urls = listing_urls,
+        }));
     }
 }
 

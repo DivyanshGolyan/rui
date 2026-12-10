@@ -47,7 +47,6 @@ const server_host = @import("server_host.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
 const usage_fetch = @import("usage_fetch.zig");
-const listing_start = @import("listing_start.zig");
 const lifecycle_measurement = @import("lifecycle_measurement.zig");
 const UsageAsks = @import("UsageAsks.zig");
 const model_refusals = @import("model_refusals.zig");
@@ -891,7 +890,7 @@ const ListingWork = struct {
     generation: ?u64 = null,
     usage_epoch: u64 = 0,
     usage_account: provider.AccountEmail = .{},
-    auth: listing_start.Auth = .none,
+    auth: credential_queue.Auth = .none,
 };
 
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
@@ -1611,7 +1610,7 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
             }
             continue;
         };
-        if (!(listing_start.Slot{ .in_flight = active.listings.get(kind) != null, .auth = work.auth }).idle()) continue;
+        if (!(credential_queue.Slot{ .in_flight = active.listings.get(kind) != null, .auth = work.auth }).idle()) continue;
         if (run.settings.providers.listed(kind)) |found| {
             work.generation = run.shared.model_lists.startRefresh(found.name) orelse continue;
         }
@@ -1648,7 +1647,7 @@ noinline fn startUsageReads(run: *Run, reactor: ?*provider.Reactor, works: *list
     for (listing_slot.ListingSlot.all) |kind| {
         const found = usageRead(run.settings.providers, kind) orelse continue;
         const work = works.getPtr(kind);
-        switch (listing_start.usageRead(.{
+        switch (credential_queue.usageRead(.{
             .slot = .{ .in_flight = active.listings.get(kind) != null, .auth = work.auth },
             .endpoint_known = active.listing_endpoints.get(kind) != null,
             .stale = usage_fetch.stale(run.shared.usage.fact(found.name).reading, now),
