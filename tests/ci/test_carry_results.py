@@ -28,8 +28,8 @@ class CarriedTest(unittest.TestCase):
     def test_record_keeps_ran_and_carried_targets(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pr-results.json"
-            carry_results.record(path, "h", "m", {"b", "a"})
-            self.assertEqual(json.loads(path.read_text()), {"head": "h", "main": "m", "targets": ["a", "b"]})
+            carry_results.record(path, 7, "h", "m", {"b", "a"})
+            self.assertEqual(json.loads(path.read_text()), {"pr": 7, "head": "h", "main": "m", "targets": ["a", "b"]})
 
 
 class CarryPlanTest(unittest.TestCase):
@@ -50,8 +50,9 @@ class CarryPlanTest(unittest.TestCase):
         self.assertEqual(result.outputs["carried"], [])
 
 
-def run(number, pr=7, repo="o/r"):
-    return {"id": number, "head_repository": {"full_name": repo}, "pull_requests": [{"number": pr}]}
+def run(number, repo="o/r"):
+    # GitHub: the workflow runs list leaves pull_requests empty, even for same-repository PRs.
+    return {"id": number, "head_repository": {"full_name": repo}, "pull_requests": []}
 
 
 def lookup(runs, recorded, expired=()):
@@ -61,15 +62,20 @@ def lookup(runs, recorded, expired=()):
         found = int(path.split("/runs/")[1].split("/")[0])
         return {"artifacts": [{"expired": found in expired, "archive_download_url": f"u{found}"}]
                 if found in recorded else []}
-    return carry_results.previous(api, "o/r", "b", 9, 7)
+    return carry_results.previous(api, "o/r", "b", 9)
 
 
 class PreviousTest(unittest.TestCase):
     def test_newest_earlier_recorded_run_of_this_pr(self):
         self.assertEqual(lookup([run(9), run(3), run(2), run(1)], {9, 2, 1}), ("u2", 2))
 
-    def test_never_another_pr_or_a_fork(self):
-        self.assertEqual(lookup([run(3, pr=8), run(2, repo="fork/r")], {3, 2}), (None, None))
+    def test_never_a_fork(self):
+        self.assertEqual(lookup([run(2, repo="fork/r")], {2}), (None, None))
+
+    def test_never_another_prs_record(self):
+        with self.assertRaises(ValueError):
+            carry_results.owned({"pr": 8, "head": "h", "main": "m", "targets": []}, 7)
+        self.assertEqual(carry_results.owned({"pr": 7}, 7), {"pr": 7})
 
     def test_never_an_expired_record(self):
         self.assertEqual(lookup([run(2)], {2}, expired={2}), (None, None))
