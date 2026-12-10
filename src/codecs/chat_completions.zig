@@ -294,7 +294,7 @@ fn expectEncoding(steps: []const Step, expected: []const u8) !void {
 }
 
 const request_steps = [_]Step{
-    step(settingsItem(), 0b1, .{ "gpt-x", "", "" }),
+    step(settingsItem(), 0b1, .{ "m1", "", "" }),
     step(.{ .operation = .high }, 0, no_strings),
     step(.{ .message = .instruction }, 0b1, .{ "be brief", "", "" }),
     step(.history_start, 0, no_strings),
@@ -323,7 +323,7 @@ const request_steps = [_]Step{
 };
 
 test "CC-1 a whole request encodes to its exact Chat Completions body" {
-    try expectEncoding(&request_steps, "{\"model\":\"gpt-x\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"prompt_cache_key\":\"rui\"," ++
+    try expectEncoding(&request_steps, "{\"model\":\"m1\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"prompt_cache_key\":\"rui\"," ++
         "\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"}," ++
         "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}," ++
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"looking\"}]," ++
