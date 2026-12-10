@@ -10,6 +10,7 @@ const text_drag = @import("text_drag.zig");
 const Spot = text_drag.Spot;
 const Self = @This();
 const Hover = @import("widgets/Hover.zig");
+const more_lines = @import("more_lines.zig");
 const style = @import("widget_style.zig");
 
 pub const Props = struct {
@@ -282,7 +283,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (below > self.size.height) {
         var quiet = self.look.style;
         quiet.fg = self.look.colours.quiet;
-        const remaining = try std.fmt.allocPrint(ctx.arena, "… {d} more lines", .{below - drawn.rows});
+        var line: [more_lines.max_marker_bytes]u8 = undefined;
+        const remaining = try ctx.arena.dupe(u8, more_lines.marker(&line, below - drawn.rows));
         _ = window.child(.{ .y_off = text.height, .height = 1 }).print(&.{.{ .text = remaining, .style = quiet }}, .{ .wrap = .none });
     }
     if (!self.sameDrawnDocument(self.props.document)) self.selection = null;
@@ -371,7 +373,7 @@ test "DocumentView forwards foreground roles and keeps its overflow state quiet"
             try std.testing.expectEqual(if (colour) foreground else plain.fg, surface.readCell(@intCast(column), 0).style.fg);
         }
         try std.testing.expectEqual(if (colour) colours.quiet else plain.fg, surface.readCell(0, 1).style.fg);
-        try std.testing.expectEqualStrings("…", surface.readCell(0, 2).char.grapheme);
+        try std.testing.expectEqualStrings(more_lines.mark, surface.readCell(0, 2).char.grapheme);
         try std.testing.expectEqual(colours.quiet, surface.readCell(0, 2).style.fg);
         for (surface.buffer) |cell| try std.testing.expectEqual(plain.bg, cell.style.bg);
     }
@@ -672,10 +674,10 @@ test "DocumentView active edge drag survives zero one and two row resizes as dea
             try std.testing.expectEqualDeep(anchor, h.transcript.selection.?.anchor);
             if (height < 2) {
                 try std.testing.expectEqual(null, h.transcript.continuation());
-                if (height == 1) try std.testing.expect(!std.mem.eql(u8, "…", surface.readCell(0, 0).char.grapheme));
+                if (height == 1) try std.testing.expect(!std.mem.eql(u8, more_lines.mark, surface.readCell(0, 0).char.grapheme));
             } else {
                 try std.testing.expect(h.transcript.continuation() != null);
-                try std.testing.expectEqualStrings("…", surface.readCell(0, 1).char.grapheme);
+                try std.testing.expectEqualStrings(more_lines.mark, surface.readCell(0, 1).char.grapheme);
             }
             try std.testing.expectEqual(@as(usize, 0), h.ctx.cmds.items.len);
         }

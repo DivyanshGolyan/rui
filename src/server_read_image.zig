@@ -87,8 +87,8 @@ pub const Calls = struct {
         };
         prepare(results, active) catch |err| {
             switch (active.preparation_failure orelse PreparationFailure{ .ordinary = .{ .source = err } }) {
-                .ordinary => |fault| fail(active, fault),
-                .result_creation => |fault| failInput(active, fault),
+                .ordinary => |fault| settleFailure(active, fault, .fails_call),
+                .result_creation => |fault| settleFailure(active, fault, .fences_host),
             }
             active.destroy(results);
             return .admitted;
@@ -113,7 +113,7 @@ pub const Calls = struct {
                     switch (progress_result) {
                         .pending => continue,
                         .failed => |fault| {
-                            failInput(active, fault);
+                            settleFailure(active, fault, .fences_host);
                             active.destroy(results);
                             entry.* = null;
                             continue;
@@ -121,7 +121,7 @@ pub const Calls = struct {
                         .kept => {},
                         .rejected => |rejection| {
                             switch (rejection) {
-                                .failure => |fault| failInput(active, fault),
+                                .failure => |fault| settleFailure(active, fault, .fences_host),
                                 .reason => unreachable,
                             }
                             active.destroy(results);
@@ -154,7 +154,7 @@ fn publish(active: *Active) void {
             if (failure.seal) {
                 _ = active.attempt.settle(.{ .fence = .{ .phase = "image snapshot sealing", .fault = failure.failure } });
             } else {
-                failInput(active, failure.failure);
+                settleFailure(active, failure.failure, .fences_host);
             }
             return;
         },
@@ -170,39 +170,17 @@ fn failedText(buffer: *[256]u8, err: anyerror) []const u8 {
     return std.fmt.bufPrint(buffer, "Image read failed: {s}.", .{@errorName(err)}) catch unreachable;
 }
 
-fn fail(active: *Active, fault: result_fault.Failure) void {
-    const err = switch (fault) {
-        inline else => |value| value,
-    };
-    if (active.store.isFenced()) {
-        _ = active.attempt.settle(.{ .fence = .{ .phase = "image read canonical input", .fault = fault } });
-    } else if (err == error.HostDispatchSuppressed) {
-        return;
-    } else if (err == error.SupersededByControl) {
-        settleText(active, .cancelled, "Stopped before this image read completed.");
-    } else if (result_fault.classify(fault) == .storage_full) {
-        _ = active.attempt.settle(.{ .failure = .{ .fault = fault, .phase = "image snapshot capture" } });
-    } else {
-        var buffer: [256]u8 = undefined;
-        settleText(active, .failed, failedText(&buffer, err));
-    }
-}
-
-fn failInput(active: *Active, fault: result_fault.Failure) void {
-    if (active.store.isFenced()) {
-        _ = active.attempt.settle(.{ .fence = .{ .phase = "image read canonical input", .fault = fault } });
-        return;
-    }
-    switch (result_fault.classify(fault)) {
-        .rejected => {
-            const err = switch (fault) {
-                inline else => |value| value,
-            };
+fn settleFailure(active: *Active, fault: result_fault.Failure, unproven: result_fault.Unproven) void {
+    switch (result_fault.settlement(active.store.isFenced(), fault, unproven)) {
+        .fence => _ = active.attempt.settle(.{ .fence = .{ .phase = "image read canonical input", .fault = fault } }),
+        .uncertain => _ = active.attempt.settle(.{ .fence = .{ .phase = "image snapshot capture", .fault = fault } }),
+        .unsettled => {},
+        .stopped => settleText(active, .cancelled, "Stopped before this image read completed."),
+        .storage_full => _ = active.attempt.settle(.storage_full),
+        .failed => |err| {
             var buffer: [256]u8 = undefined;
             settleText(active, .failed, failedText(&buffer, err));
         },
-        .storage_full, .suppressed, .uncertain => _ = active.attempt.settle(.{ .failure = .{ .fault = fault, .phase = "image snapshot capture" } }),
-        .superseded => settleText(active, .cancelled, "Stopped before this image read completed."),
     }
 }
 
@@ -402,7 +380,7 @@ fn testReadImage(cases: []const TestCase) !void {
                 const outcome = active.result.?.stepImage();
                 try std.testing.expect(outcome == .failed);
                 try std.testing.expect(outcome.failed == .source);
-                failInput(active, outcome.failed);
+                settleFailure(active, outcome.failed, .fences_host);
                 active.destroy(results);
                 calls.entries[0] = null;
                 try std.testing.expect(parts.lifecycle.launchAllowed());

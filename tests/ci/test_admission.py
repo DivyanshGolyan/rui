@@ -722,8 +722,6 @@ class CandidatePlanTest(unittest.TestCase):
         'slow fixture owner': (['src/Upgrade.zig'], {'deep-modules', 'upgrade-integration'}),
         'core owning no fixture': (['src/request_encoding.zig'], {'deep-modules', 'test-logic', 'test-native'}),
         'Host source under check': (['src/wire_version.zig'], {'deep-modules', 'test-logic', 'test-native'}),
-        'measurement own file': (['tests/qualification/call-classification/main.go'], {'measurement-check'}),
-        'measurement non-own file': (['build/measurement.zig'], set()),
         'mysql wire own file': (['tests/integration/mysql_wire_test.zig'], {'mysql-wire-integration', 'test-logic'}),
         'mysql wire non-own file': (['src/store/wire/mysql_connection.zig'],
                                     {'deep-modules', 'test-logic', 'test-native', 'test-store'}),

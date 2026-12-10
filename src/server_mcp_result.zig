@@ -110,7 +110,7 @@ fn settleFailure(settler: anytype, failure: result_fault.Failure, seal: bool) vo
     if (seal) {
         _ = settler.settle(.{ .fence = .{ .phase = "MCP image sealing", .fault = failure } });
     } else if (result_fault.classify(failure) == .storage_full) {
-        _ = settler.settle(.{ .failure = .{ .fault = failure, .phase = "MCP result capture" } });
+        _ = settler.settle(.storage_full);
     } else {
         _ = settler.settle(.{ .fence = .{ .phase = "MCP result capture", .fault = failure } });
     }
