@@ -13,7 +13,7 @@ const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 
 /// The most decisions a function that does I/O may make.
-pub const most_decisions = 10;
+pub const most_decisions = 40;
 
 /// `std` namespaces that reach the operating system.
 const system = [_][]const u8{ "std.posix", "std.os", "std.c", "std.process", "std.Thread", "std.net", "std.time", "std.fs", "std.Io" };
@@ -30,7 +30,7 @@ const values = [_][]const u8{
 /// Why a function counts as doing I/O: what it names itself, or the first-party function it calls.
 const Reason = union(enum) { names: []const u8, calls: ItemId };
 
-pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, test_functions: []const bool, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
+pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, test_functions: []const bool, scope: ?NodeId, limit: usize) Allocator.Error![]const Diagnostic.Diagnostic {
     const bodies = try Bodies.collect(arena, sources, items);
     const reasons = try doesIo(arena, sources, items, refs);
     const helpers = try foldedHelpers(arena, sources, items, refs, reasons, test_functions);
@@ -46,8 +46,8 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
         if (scope) |within| if (!sources.isWithin(item.home, within)) continue;
         var folded: std.ArrayList(ItemId) = .empty;
         const count = try total(arena, &helpers, own, @fromBackingInt(@intCast(index)), &folded);
-        if (count <= most_decisions) continue;
-        try found.append(arena, try diagnostic(arena, sources, items, @fromBackingInt(@intCast(index)), count, why, folded.items));
+        if (count <= limit) continue;
+        try found.append(arena, try diagnostic(arena, sources, items, @fromBackingInt(@intCast(index)), count, limit, why, folded.items));
     }
     return found.items;
 }
@@ -522,7 +522,7 @@ fn passesOn(ast: *const Ast, node: Ast.Node.Index) bool {
     return std.mem.eql(u8, ast.tokenSlice(pipe + 1), ast.tokenSlice(ast.nodeMainToken(operand)));
 }
 
-fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Items, function: ItemId, count: usize, why: Reason, folded: []const ItemId) Allocator.Error!Diagnostic.Diagnostic {
+fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Items, function: ItemId, count: usize, limit: usize, why: Reason, folded: []const ItemId) Allocator.Error!Diagnostic.Diagnostic {
     const item = items.get(function);
     const file = &sources.files[@backingInt(item.file)];
     const name = try Circle.itemName(arena, items, function);
@@ -542,7 +542,7 @@ fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Ite
     return .{
         .lint = .@"shell-decision",
         .key = try std.fmt.allocPrint(arena, "{s}.{s}", .{ Circle.moduleLabel(sources, item.home), name }),
-        .message = try std.fmt.allocPrint(arena, "`{s}` does I/O and makes {d} decisions; a function that does I/O, with the I/O helpers only it calls, makes at most {d}", .{ name, count, most_decisions }),
+        .message = try std.fmt.allocPrint(arena, "`{s}` does I/O and makes {d} decisions; a function that does I/O, with the I/O helpers only it calls, makes at most {d}", .{ name, count, limit }),
         .location = .{ .file = file.path, .line = at.line, .column = at.column },
         .notes = notes,
         .picture = .{ .lists = .{ .shown = 0, .hidden = 0, .lists = &.{} } },

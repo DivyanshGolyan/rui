@@ -9,6 +9,8 @@ const TestCode = @import("TestCode.zig");
 
 const testing = std.testing;
 
+const limit = 10;
+
 const main_text = "const shell = @import(\"shell.zig\");\npub fn run() void {\n    shell.go();\n}\n";
 
 /// Eleven decisions, one past the limit.
@@ -56,7 +58,7 @@ fn foundWith(arena: Allocator, shell: []const u8, other: []const u8) ![]const Di
     }, "src/main.zig");
     const all = try References.collect(arena, &loaded.sources, &loaded.items);
     const refs = try TestCode.production(arena, &loaded.sources, &loaded.items, all);
-    return ShellDecision.check(arena, &loaded.sources, &loaded.items, refs, try TestCode.reachedOnlyFromTests(arena, &loaded.sources, &loaded.items, all), null);
+    return ShellDecision.check(arena, &loaded.sources, &loaded.items, refs, try TestCode.reachedOnlyFromTests(arena, &loaded.sources, &loaded.items, all), null, limit);
 }
 
 fn expectKeys(arena: Allocator, want: []const []const u8, shell: []const u8) !void {

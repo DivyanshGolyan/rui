@@ -325,19 +325,19 @@ test "excess counts shell-decision debt past the limit, and composition roots ap
     defer arena.deinit();
     const a = arena.allocator();
     var found: [3]Diagnostic = undefined;
-    for (&found, [_][]const u8{ "a.f", "a.g", "a.h" }, [_]usize{ 14, 12, 30 }) |*d, key, measure| {
+    for (&found, [_][]const u8{ "a.f", "a.g", "a.h" }, [_]usize{ 44, 42, 60 }) |*d, key, measure| {
         d.* = .{ .lint = .@"shell-decision", .key = key, .message = "", .location = null, .notes = &.{}, .picture = .{ .lists = .{ .shown = 0, .hidden = 0, .lists = &.{} } }, .measure = measure };
     }
     const cases = [_]struct { allowed: []const u8, want: []const u8 }{
         .{ .allowed = "", .want = "deep-modules: shell-decision: 26 decisions past the limit in 3 functions\n" },
         .{
-            .allowed = "shell-decision a.f 14\nshell-root a.h 30 wires it\n",
+            .allowed = "shell-decision a.f 44\nshell-root a.h 60 wires it\n",
             .want = "deep-modules: shell-decision: 6 decisions past the limit in 2 functions\n" ++
-                "deep-modules: shell-root: 30 decisions in 1 composition roots\n",
+                "deep-modules: shell-root: 60 decisions in 1 composition roots\n",
         },
         .{
-            .allowed = "shell-root a.f 14 wires it\nshell-root a.g 12 wires it\nshell-root a.h 30 wires it\n",
-            .want = "deep-modules: shell-root: 56 decisions in 3 composition roots\n",
+            .allowed = "shell-root a.f 44 wires it\nshell-root a.g 42 wires it\nshell-root a.h 60 wires it\n",
+            .want = "deep-modules: shell-root: 146 decisions in 3 composition roots\n",
         },
     };
     for (cases) |case| {

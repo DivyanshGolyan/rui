@@ -1,4 +1,5 @@
 const std = @import("std");
+const disclosure = @import("disclosure.zig");
 
 pub fn State(comptime List: type) type {
     return struct {
@@ -78,8 +79,10 @@ pub fn State(comptime List: type) type {
                 if (self.choice == null) return .none;
                 self.point(index);
             } else {
+                const shown: ?usize = if (only == null) if (self.choice) |choice| choice.field else null else null;
                 self.close();
                 self.selected = index;
+                if (disclosure.press(usize, shown, index) == .close) return .none;
             }
             return self.activate(shape, only);
         }
@@ -142,7 +145,7 @@ test "panel cursor moves over selectable rows, inside an open list, and pinned t
     }
 }
 
-test "panel cursor: Enter and presses pick from the open list or activate a row" {
+test "panel cursor: Enter and presses pick from the open list, activate a row, and a press on the open list's own row closes it" {
     var cursor: Cursor = .{ .selected = 2 };
     try std.testing.expectEqual(Cursor.Activation{ .activate = 2 }, cursor.activate(rows, null));
     try std.testing.expectEqual(Cursor.Activation.none, cursor.activate(rows, 1));
@@ -160,6 +163,13 @@ test "panel cursor: Enter and presses pick from the open list or activate a row"
     cursor.open(rows, 7, 4, 0);
     try std.testing.expectEqual(Cursor.Activation{ .activate = 5 }, cursor.press(rows, 5, false, null));
     try std.testing.expect(cursor.choice == null);
+    cursor.select(rows, 3);
+    cursor.open(rows, 7, 4, 0);
+    try std.testing.expectEqual(Cursor.Activation.none, cursor.press(rows, 3, false, null));
+    try std.testing.expect(cursor.choice == null and cursor.selected == 3);
+    try std.testing.expectEqual(Cursor.Activation{ .activate = 3 }, cursor.press(rows, 3, false, null));
+    cursor.open(rows, 7, 4, 0);
+    try std.testing.expectEqual(Cursor.Activation{ .activate = 3 }, cursor.press(rows, 3, false, 3));
 
     cursor.point(9);
     cursor.land(0);

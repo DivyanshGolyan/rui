@@ -1729,6 +1729,24 @@ test "App settings mouse hover and click use the same field choices as Enter" {
     }
 }
 
+test "App settings: a second click on a row whose list is open closes it without an edit, and a third opens it again" {
+    var fixture: Fixture = .{ .values = .{ .permission_mode = .ask } };
+    var page: Self = .{ .backend = fixture.backend() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 12 }, .cell_size = .{} };
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try page.refresh();
+    const click: vxfw.Event = .{ .mouse = .{ .col = 1, .row = 1 + @backingInt(Row.permissions), .button = .left, .type = .press, .mods = .{} } };
+    for ([_]bool{ true, false, true }) |open| {
+        _ = try page.widget().draw(draw_ctx);
+        try page.widget().handleEvent(&events, click);
+        try std.testing.expectEqual(open, page.hasChoice());
+        try std.testing.expectEqual(@as(usize, @backingInt(Row.permissions)), page.panel.cursor.selected);
+    }
+    try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
+}
+
 test "App settings Keys and Connections are last and Keys opens by Enter or click without a backend" {
     try std.testing.expectEqual(row_count - 2, @as(usize, @backingInt(Row.keys)));
     try std.testing.expectEqual(row_count - 1, @as(usize, @backingInt(Row.connections)));
