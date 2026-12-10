@@ -136,14 +136,19 @@ def digest_totals(text: str) -> dict:
     return {"statements": statements, "cpu_ms": cpu_ps / 1e9, "wait_ms": wait_ps / 1e9}
 
 
+def workload(run: dict) -> tuple:
+    return run["engine"], run["agents"], run["turns"]
+
+
 class Comparison(NamedTuple):
     lines: list
     regressed: list
 
 
 def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
-    if {r["engine"] for r in base} | {r["engine"] for r in head} != {base[0]["engine"]}:
-        raise ValueError("base and head runs must all use the same engine")
+    workloads = {workload(r) for r in base + head}
+    if len(workloads) != 1:
+        raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads)}")
     rows = [per_call(r) for r in base], [per_call(r) for r in head]
     lines = [(f"{base[0]['engine']}, {base[0]['agents']} agents x {base[0]['turns']} turns, "
              f"{len(base)} base and {len(head)} head runs (medians)"),

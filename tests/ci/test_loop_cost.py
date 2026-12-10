@@ -79,10 +79,13 @@ class CostTest(unittest.TestCase):
         head = [run(loop_s=4.2), run(loop_s=20.0), run(loop_s=4.3)]
         self.assertEqual(loop_cost.compare(base, head).regressed, [])
 
-    def test_compare_refuses_mixed_engines(self):
-        with self.assertRaises(ValueError):
-            loop_cost.compare([run("sqlite")], [run("mysql")])
-
+    def test_compare_refuses_runs_of_different_workloads(self):
+        self.assertEqual(loop_cost.compare([run(), run()], [run(), run()]).regressed, [])
+        for base, head in (([run("sqlite")], [run()]), ([run()], [run(agents=1000)]), ([run()], [run(turns=2)]),
+                           ([run(), run(agents=1000)], [run()]), ([run()], [run(), run(turns=2)])):
+            label = [loop_cost.workload(r) for r in base + head]
+            with self.subTest(runs=label), self.assertRaises(ValueError):
+                loop_cost.compare(base, head)
 
 class FailingMysql:
     url = "mysql://unused/rui_loop_cost_x"
