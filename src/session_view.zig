@@ -1688,7 +1688,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     const value = switch (shown) {
         .value => |value| value,
         .unavailable => {
-            try partLabel(sink, side, null);
+            try partLabel(sink, side);
             try lines.feed(Mark.body ++ Mark.summary ++ unavailable_words ++ Mark.reset);
             return lines.finish();
         },
@@ -1702,7 +1702,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     if (text.empty()) return;
     const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .part = side };
-    try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);
+    try partLabel(sink, side);
     if (display.tiled) try sink.feed(Text.tiles_on);
     var body: UserBody(*PartLines(@TypeOf(sink))) = undefined;
     try body.init(&lines, text.length, whole and long);
@@ -1711,12 +1711,9 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     try lines.finish();
 }
 
-fn partLabel(sink: anytype, side: tool_fold.Side, mark: ?struct { target: Collapsed, whole: bool }) !void {
+fn partLabel(sink: anytype, side: tool_fold.Side) !void {
     try sink.feed(side.marker());
-    if (mark) |long| {
-        try writeCollapsed(sink, long.target, Mark.summary ++ (if (long.whole) "▾ " else "▸ ") ++ Mark.reset);
-    } else try sink.feed("  ");
-    try sink.feed(Mark.summary);
+    try sink.feed("  " ++ Mark.summary);
     try sink.feed(switch (side) {
         .input => "Input",
         .output => "Output",

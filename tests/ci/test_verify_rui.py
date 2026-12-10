@@ -1632,7 +1632,7 @@ while True:
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
         self.assertIn({"mouse": {"at": "› ✓ List project files", "do": "click"}}, states["tool-open-two"]["steps"])
-        self.assertIn("▸ Output", states["tool-open-long"]["expect"])
+        self.assertIn("  Output", states["tool-open-long"]["expect"])
         self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)

@@ -776,20 +776,20 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Se
     }
     const point = self.laidRows().pin.clickAt(at.row) orelse held.anchor.start;
     const hit = if (self.rowPosition(@intCast(at.row))) |position| self.foldHit(position) else null;
-    switch (clickAct(.{ .fold = hit != null, .tool = self.window.toolAt(point) != null, .caret = self.onLead(at), .more = self.window.messageAt(point) != null })) {
+    switch (clickAct(.{ .fold = hit != null, .heading = self.window.headingAt(point), .tool = self.window.toolAt(point) != null, .caret = self.onLead(at), .more = self.window.messageAt(point) != null })) {
         .select => try selectAt(ctx, handler, point),
         .fold => if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit.?),
         .open => if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, point),
     }
 }
 
-pub const ClickOn = struct { fold: bool, tool: bool = false, caret: bool, more: bool };
+pub const ClickOn = struct { fold: bool, heading: bool = false, tool: bool = false, caret: bool, more: bool };
 pub const ClickAct = enum { select, fold, open };
 
 pub fn clickAct(on: ClickOn) ClickAct {
-    if (!on.caret and !on.more) return .select;
     if (on.fold) return .fold;
-    return if (on.more or on.tool) .open else .select;
+    if (on.heading or on.more) return .open;
+    return if (on.tool and on.caret) .open else .select;
 }
 
 fn selectAt(ctx: *vxfw.EventContext, handler: Handler, point: resident.Point) !void {
@@ -1757,10 +1757,12 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
     }
 }
 
-test "FeedView click acts: only a caret or a more-lines row opens; anywhere else selects" {
+test "FeedView click acts: a group's or tool's heading row folds or opens anywhere, a more-lines row opens, an open message's caret closes it, anything else selects" {
     const cases = [_]struct { on: ClickOn, act: ClickAct }{
         .{ .on = .{ .fold = true, .caret = true, .more = false }, .act = .fold },
-        .{ .on = .{ .fold = true, .caret = false, .more = false }, .act = .select },
+        .{ .on = .{ .fold = true, .caret = false, .more = false }, .act = .fold },
+        .{ .on = .{ .fold = true, .heading = true, .caret = false, .more = false }, .act = .fold },
+        .{ .on = .{ .fold = false, .heading = true, .tool = true, .caret = false, .more = false }, .act = .open },
         .{ .on = .{ .fold = false, .caret = true, .more = false }, .act = .select },
         .{ .on = .{ .fold = false, .caret = false, .more = true }, .act = .open },
         .{ .on = .{ .fold = false, .caret = false, .more = false }, .act = .select },
@@ -1771,7 +1773,7 @@ test "FeedView click acts: only a caret or a more-lines row opens; anywhere else
     for (cases) |case| try std.testing.expectEqual(case.act, clickAct(case.on));
 }
 
-test "FeedView a click opens only through a drawn caret of an openable row; any other cell selects" {
+test "FeedView a click anywhere on a tool's heading row opens it; a click on any other row selects it" {
     const Actions = struct {
         opened: usize = 0,
         selected: usize = 0,
@@ -1812,7 +1814,7 @@ test "FeedView a click opens only through a drawn caret of an openable row; any 
     };
     const cases = [_]struct { row: u16, col: u16, opens: bool }{
         .{ .row = tool_row.?, .col = 0, .opens = true },
-        .{ .row = tool_row.?, .col = 5, .opens = false },
+        .{ .row = tool_row.?, .col = 5, .opens = true },
         .{ .row = if (tool_row.? == 0) 1 else 0, .col = 0, .opens = false },
         .{ .row = 2, .col = 0, .opens = false },
     };
@@ -1827,7 +1829,7 @@ test "FeedView a click opens only through a drawn caret of an openable row; any 
     }
 }
 
-test "FeedView steps fold: a caret click opens the group or step, a click elsewhere on the row selects it" {
+test "FeedView steps fold: a click anywhere on a group's or step's heading row folds it, a click on another row selects it" {
     const Actions = struct {
         hits: usize = 0,
         last: ?resident.FoldHit = null,
@@ -1875,13 +1877,13 @@ test "FeedView steps fold: a caret click opens the group or step, a click elsewh
 
     _ = try testFrame(&view, arena.allocator(), 40, 3);
 
+    try retryMouse(&view, &ctx, .{ .row = 0, .col = 1 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 0, .col = 1 }, .release);
+    try std.testing.expectEqual(@as(usize, 0), actions.hits);
+    try std.testing.expectEqual(resident.Key{ .position = 10 }, actions.selected.?.key);
+
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 8 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 8 }, .release);
-    try std.testing.expectEqual(@as(usize, 0), actions.hits);
-    try std.testing.expectEqual(resident.Key{ .position = 20 }, actions.selected.?.key);
-
-    try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .press);
-    try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .release);
     try std.testing.expectEqual(@as(usize, 1), actions.hits);
     try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, actions.last.?);
 
@@ -1891,22 +1893,23 @@ test "FeedView steps fold: a caret click opens the group or step, a click elsewh
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 3 }, .release);
     try std.testing.expectEqual(@as(usize, 2), actions.hits);
     try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 20 } }, actions.last.?);
-    actions.selected = null;
     try retryMouse(&view, &ctx, .{ .row = 3, .col = 12 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 3, .col = 12 }, .release);
-    try std.testing.expectEqual(@as(usize, 2), actions.hits);
-    try std.testing.expectEqual(resident.Key{ .position = 30 }, actions.selected.?.key);
+    try std.testing.expectEqual(@as(usize, 3), actions.hits);
+    try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 30 } }, actions.last.?);
 
+    actions.selected = null;
     try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .release);
-    try std.testing.expectEqual(@as(usize, 2), actions.hits);
+    try std.testing.expectEqual(@as(usize, 3), actions.hits);
+    try std.testing.expectEqual(resident.Key{ .position = 50 }, actions.selected.?.key);
 
     try window.toggleGroup(.{ .position = 20 });
     _ = try testFrame(&view, arena.allocator(), 40, 3);
     try std.testing.expect(!window.groupOpen(.{ .position = 20 }));
 }
 
-test "FeedView an open step's caret and its parts' marks act through the heading band: the caret folds, each mark opens its part, body lines select" {
+test "FeedView an open step folds from anywhere on its heading row through the heading band, each part's more-lines row opens that part, labels and body lines select" {
     const Actions = struct {
         folds: usize = 0,
         opened: ?resident.Point = null,
@@ -1935,15 +1938,15 @@ test "FeedView an open step's caret and its parts' marks act through the heading
     try read.prepare();
     var edit: viewport.Sized(512, true) = .{};
     try edit.append(fold.heading_marker ++ "Edit b.zig\n" ++
-        fold.input_marker ++ S ++ "▸ " ++ R ++ S ++ "Input" ++ R ++ "\n" ++ fold.input_marker ++ "  path: b.zig\n" ++ fold.input_marker ++ S ++ "┄ 4 more lines" ++ R ++ "\n" ++
-        fold.output_marker ++ S ++ "▸ " ++ R ++ S ++ "Output" ++ R ++ "\n" ++ fold.output_marker ++ "  edited\n" ++ fold.output_marker ++ S ++ "┄ 3 more lines" ++ R ++ "\n");
+        fold.input_marker ++ "  " ++ S ++ "Input" ++ R ++ "\n" ++ fold.input_marker ++ "  path: b.zig\n" ++ fold.input_marker ++ S ++ "┄ 4 more lines" ++ R ++ "\n" ++
+        fold.output_marker ++ "  " ++ S ++ "Output" ++ R ++ "\n" ++ fold.output_marker ++ "  edited\n" ++ fold.output_marker ++ S ++ "┄ 3 more lines" ++ R ++ "\n");
     try edit.prepare();
     const part = struct {
         fn of(side: fold.Side) View.Collapsed {
             return .{ .position = 30, .ordinal = 0, .content = .{ .text = .{ .length = 1, .digest = @splat(0) } }, .part = side };
         }
     };
-    const written = [_]View.Collapsed{ part.of(.input), part.of(.input), part.of(.output), part.of(.output) };
+    const written = [_]View.Collapsed{ part.of(.input), part.of(.output) };
     var targets: [16]resident.MessageTarget = undefined;
     const marks = resident.markTargets(&edit, &written, &targets);
     try std.testing.expectEqual(written.len, marks.len);
@@ -1997,9 +2000,12 @@ test "FeedView an open step's caret and its parts' marks act through the heading
     const output_more = Find.row(surface, "3 more lines").?;
     const cases = [_]Case{
         .{ .row = step, .col = Find.col(surface, step, "▾"), .act = .fold },
-        .{ .row = input_label, .col = Find.col(surface, input_label, "▸"), .act = .input },
+        .{ .row = step, .col = Find.col(surface, step, "E"), .act = .fold },
+        .{ .row = step, .col = 0, .act = .fold },
+        .{ .row = input_label, .col = Find.col(surface, input_label, "I"), .act = .select },
         .{ .row = input_more, .col = Find.col(surface, input_more, "┄"), .act = .input },
-        .{ .row = output_label, .col = Find.col(surface, output_label, "▸"), .act = .output },
+        .{ .row = input_more, .col = Find.col(surface, input_more, "4"), .act = .input },
+        .{ .row = output_label, .col = Find.col(surface, output_label, "O"), .act = .select },
         .{ .row = output_more, .col = Find.col(surface, output_more, "┄"), .act = .output },
         .{ .row = Find.row(surface, "edited").?, .col = 1, .act = .select },
     };

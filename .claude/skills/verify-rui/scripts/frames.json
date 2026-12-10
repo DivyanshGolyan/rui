@@ -210,7 +210,7 @@
     },
     {
       "name": "fold-tool-parts",
-      "note": "An open step whose Input and Output are both long: its Output's more-lines row opens Output, not Input",
+      "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
       "open": "Tool parts witness",
       "cast": [
         {
@@ -222,15 +222,16 @@
       ],
       "steps": [
         {"wait": "2 steps"},
-        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"mouse": {"at": "2 steps", "do": "click"}},
         {"wait": "Run the long script"},
-        {"mouse": {"at": "› ✓ Run the long script", "do": "click"}},
+        {"mouse": {"at": "Run the long script", "do": "click"}},
         {"wait": "16 more lines"},
         {"mouse": {"at": "┄ 16 more lines", "do": "click"}},
         {"wait": "tail 5"}
       ],
       "sizes": ["140x40"],
-      "expect": ["▾ ✓ Run the long script", "┄ 12 more lines", "▾ Output", "tail 5", "┄ show less"],
+      "expect": ["▾ ✓ Run the long script", "  Input", "┄ 12 more lines", "  Output", "tail 5", "┄ show less"],
+      "absent": ["▸ Input", "▾ Output"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
@@ -3693,8 +3694,8 @@
       ]
     },
     {
-      "name": "click-selects-tool",
-      "note": "A click on a step's name selects it (time and copy mark show, the keys move to the feed) and leaves it closed; only its caret opens it.",
+      "name": "click-opens-tool",
+      "note": "A click anywhere on a step's row, here its name, opens it in place, as a click anywhere on the group's row opened the group.",
       "open": "Fix retry deadline",
       "needs": [
         "start"
@@ -3719,16 +3720,13 @@
           }
         },
         {
-          "sleep": 1.0
+          "wait": "usage: example"
         }
       ],
       "expect": [
         "\u25be 3 steps",
-        "\u00d7 Fail with an excerpt"
-      ],
-      "absent": [
-        "usage: example",
-        "Opening tool output"
+        "\u25be \u00d7 Fail with an excerpt",
+        "usage: example"
       ],
       "sizes": [
         "140x40"
@@ -4222,7 +4220,7 @@
       ],
       "expect": [
         "\u2713 Print thirty-two lines",
-        "\u25b8 Output",
+        "  Output",
         "  output line 01",
         "\u2504 30 more lines"
       ],
@@ -4347,7 +4345,7 @@
       ],
       "expect": [
         "Print three thousand lines",
-        "▾ Output"
+        "  Output"
       ],
       "sizes": [
         "140x40"
