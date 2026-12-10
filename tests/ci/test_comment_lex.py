@@ -117,6 +117,11 @@ class TypeScriptTest(LexTable):
         ("export const a = 1, b: Wrapper<{ x: number }> = {\n  // doc\n  x: 1,\n};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export type F = <T extends {\n  // inner\n  a: 1;\n}>() => T;\n", [(2, 2, "line", False, ("inner",), ())]),
         ("export type G = Map<K, (x: Set<{\n  // inner\n  a: 1;\n}>) => void>;\n", [(2, 2, "line", False, ("inner",), ())]),
+        ("export const config = make<{\n  // inner\n  a: 1;\n}>();\n", [(2, 2, "line", False, ("inner",), ())]),
+        ("export const config = enabled<{ x: number }>() ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const tag = html<{ a: 1 }>`x` ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const v = <{\n  // inner\n  a: 1;\n}>value;\n", [(2, 2, "line", False, ("inner",), ())]),
+        ("export const k = a < b && c > (d) ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
     )
 
 

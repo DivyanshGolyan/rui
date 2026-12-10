@@ -291,7 +291,8 @@ def _clike(source, *, raw_strings, regexes, templates):
                 body = True
             i += len(last)
         else:
-            if c in "([" or (c == "<" and typed and not declared and not body and nest == angle):
+            bracket = typed or last == "" or last in REGEX_PREV or last in REGEX_WORDS or _type_arguments_call(source, i)
+            if c in "([" or (c == "<" and bracket and not declared and not body and nest == angle):
                 nest += 1
                 angle += c == "<"
             elif c in ")]" or (c == ">" and angle and nest == angle and source[i - 1] != "="):
@@ -316,6 +317,45 @@ def _clike(source, *, raw_strings, regexes, templates):
             last = c
             i += 1
     return spans
+
+
+def _type_arguments_call(source, i):
+    closers = {"(": ")", "[": "]", "{": "}", "<": ">"}
+    expected = []
+    j, end = i, min(len(source), i + 2000)
+    while j < end:
+        c = source[j]
+        if source.startswith("//", j):
+            j = source.find("\n", j)
+            j = end if j < 0 else j
+            continue
+        if source.startswith("/*", j):
+            j = source.find("*/", j)
+            j = end if j < 0 else j + 2
+            continue
+        if c in "\"'":
+            close = source.find(c, j + 1)
+            if close < 0 or "\n" in source[j:close]:
+                return False
+            j = close + 1
+            continue
+        if c == "`":
+            return False
+        if c == "=" and source.startswith("=>", j):
+            j += 2
+            continue
+        if c in closers:
+            expected.append(closers[c])
+        elif c in ")]}>":
+            if not expected or expected.pop() != c:
+                return False
+            if not expected:
+                rest = source[j + 1:].lstrip()
+                return rest[:1] in ("(", "`")
+        elif c == ";" and "}" not in expected:
+            return False
+        j += 1
+    return False
 
 
 def _yaml(source):
