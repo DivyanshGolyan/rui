@@ -384,10 +384,8 @@ fn resultOf(reads: client.SessionReads, call: Key) !?Key {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    for (after.facts.items[0..after.facts.count]) |item| {
-        if (item.value == .tool_result and item.value.tool_result.call == call.position) return .{ .position = item.position, .ordinal = item.ordinal };
-    }
-    return null;
+    const result = after.facts.resultOf(call.position) orelse return null;
+    return .{ .position = result.position, .ordinal = result.ordinal };
 }
 
 const ContentStaging = struct {
@@ -705,12 +703,7 @@ fn listImages(reads: client.SessionReads, parts: content_value.Value.Parts, scra
     while (try iterator.next()) |part| {
         switch (part.kind) {
             .text => {},
-            .image => |image| {
-                images.total += 1;
-                if (images.count == max_row_images) continue;
-                images.shown[images.count] = .{ .owner = parts.owner, .ordinal = part.ordinal, .reference = part.reference, .media = image.media };
-                images.count += 1;
-            },
+            .image => |image| images.add(.{ .owner = parts.owner, .ordinal = part.ordinal, .reference = part.reference, .media = image.media }),
         }
     }
 }
@@ -1000,47 +993,82 @@ fn lastAnswer(requests: client.Requests, store: []const u8, session: []const u8)
     return .{ .position = item.position, .ordinal = item.ordinal, .content = .{ .bytes = text.length, .digest = text.digest } };
 }
 
-const ConfigureObservation = enum { accepted, rejected, absent, invalid };
+const ConfigureObservation = union(enum) {
+    resolved: @import("configure_outcome.zig").Resolved,
+    absent,
+    unconfirmed,
+    fails_read: protocol_reply.ReadFailure,
+};
 
-fn configureObservation(reply: protocol_reply.ObservationReply, original: @import("configure_outcome.zig").Original, store: []const u8, session: []const u8) ConfigureObservation {
-    if (!original.store.eql(store)) return .invalid;
+fn configureObservation(reply: protocol_reply.ObservationReply, original: @import("configure_outcome.zig").Original, session: []const u8) ConfigureObservation {
     return switch (reply) {
         .observation => |observation| blk: {
             const facts = observation.facts;
-            if (!facts.key.eql(&original.key)) break :blk .invalid;
+            if (!facts.key.eql(&original.key)) break :blk .unconfirmed;
             if (facts.status == .absent) break :blk .absent;
-            if (facts.kind != .configure or facts.target == null or !facts.target.?.eql(session)) break :blk .invalid;
-            break :blk if (facts.status == .accepted) .accepted else .rejected;
+            if (facts.kind != .configure or facts.target == null or !facts.target.?.eql(session)) break :blk .unconfirmed;
+            const accepted = facts.status == .accepted;
+            break :blk .{ .resolved = .{ .original = original, .accepted = accepted, .choice = if (accepted) facts.choice else null } };
         },
-        .failure, .not_modified => .invalid,
+        .failure => |failure| if (failure.err() == error.CanonicalStoreFailure) .{ .fails_read = failure } else .unconfirmed,
+        .not_modified => .unconfirmed,
     };
 }
 
-test "SUI-137 Configure observations settle only the exact saved key and Session" {
+test "SUI-137 Configure observations settle only the exact saved key and Session, and a canonical Store failure fails the read" {
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
     const other: [36]u8 = "01234567-89ab-4cde-8012-0123456789ac".*;
     const store = try @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes).from("/store-a");
     const original: @import("configure_outcome.zig").Original = .{ .key = key, .store = store };
-    const other_original: @import("configure_outcome.zig").Original = .{ .key = other, .store = store };
-    var facts: protocol_reply.CommandObservation = .{ .key = .{}, .status = .absent };
-    try facts.key.set(&key);
-    const reply = struct {
-        fn make(value: protocol_reply.CommandObservation) protocol_reply.ObservationReply {
-            return .{ .observation = .{ .facts = value, .since = null } };
+    const choice: @import("chat_choice.zig").Choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high };
+    const Facts = protocol_reply.CommandObservation;
+    const Fact = struct {
+        fn of(at: [36]u8, status: @FieldType(Facts, "status"), kind: ?protocol.CommandKind, target: ?[]const u8, chosen: ?@import("chat_choice.zig").Choice) protocol_reply.ObservationReply {
+            var facts: Facts = .{ .key = .{}, .status = status, .choice = chosen };
+            facts.key.set(&at) catch unreachable;
+            if (kind) |value| facts.kind = value;
+            if (target) |session| {
+                facts.target = .{};
+                facts.target.?.set(session) catch unreachable;
+            }
+            return .{ .observation = .{ .facts = facts, .since = null } };
         }
-    }.make;
-    try std.testing.expectEqual(ConfigureObservation.absent, configureObservation(reply(facts), original, "/store-a", "k7m2qx"));
-    for ([_]@TypeOf(facts.status){ .accepted, .rejected }) |status| {
-        facts.status = status;
-        facts.kind = .configure;
-        facts.target = .{};
-        try facts.target.?.set("k7m2qx");
-        try std.testing.expectEqual(if (status == .accepted) ConfigureObservation.accepted else .rejected, configureObservation(reply(facts), original, "/store-a", "k7m2qx"));
-        try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), other_original, "/store-a", "k7m2qx"));
-        try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), original, "/store-b", "k7m2qx"));
-        try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), original, "/store-a", "a1b2c3"));
-        facts.kind = .message;
-        try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), original, "/store-a", "k7m2qx"));
+        fn failure(code: []const u8) protocol_reply.ObservationReply {
+            var failed: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
+            failed.diagnostic.code.set(code) catch unreachable;
+            return .{ .failure = failed };
+        }
+    };
+    const Want = union(enum) { resolved: struct { accepted: bool, choice: bool }, absent, unconfirmed, fails_read };
+    const Row = struct { reply: protocol_reply.ObservationReply, want: Want };
+    for ([_]Row{
+        .{ .reply = Fact.of(key, .absent, null, null, null), .want = .absent },
+        .{ .reply = Fact.of(other, .absent, null, null, null), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .accepted, .configure, "k7m2qx", choice), .want = .{ .resolved = .{ .accepted = true, .choice = true } } },
+        .{ .reply = Fact.of(key, .accepted, .configure, "k7m2qx", null), .want = .{ .resolved = .{ .accepted = true, .choice = false } } },
+        .{ .reply = Fact.of(key, .rejected, .configure, "k7m2qx", choice), .want = .{ .resolved = .{ .accepted = false, .choice = false } } },
+        .{ .reply = Fact.of(other, .accepted, .configure, "k7m2qx", choice), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .accepted, .configure, "a1b2c3", choice), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .accepted, .configure, null, choice), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .accepted, .message, "k7m2qx", choice), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .rejected, .message, "k7m2qx", null), .want = .unconfirmed },
+        .{ .reply = Fact.failure("canonical_store_failure"), .want = .fails_read },
+        .{ .reply = Fact.failure("busy"), .want = .unconfirmed },
+        .{ .reply = .{ .not_modified = undefined }, .want = .unconfirmed },
+    }, 0..) |row, at| {
+        errdefer std.debug.print("row {d}\n", .{at});
+        const got = configureObservation(row.reply, original, "k7m2qx");
+        try std.testing.expectEqualStrings(@tagName(row.want), @tagName(got));
+        switch (row.want) {
+            .resolved => |want| {
+                try std.testing.expectEqual(key, got.resolved.original.key);
+                try std.testing.expect(got.resolved.original.store.eql("/store-a"));
+                try std.testing.expectEqual(want.accepted, got.resolved.accepted);
+                try std.testing.expectEqual(want.choice, got.resolved.choice != null);
+            },
+            .fails_read => try std.testing.expectEqual(error.CanonicalStoreFailure, got.fails_read.err()),
+            .absent, .unconfirmed => {},
+        }
     }
 }
 
@@ -1113,14 +1141,14 @@ pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
             unable = true;
             continue;
         };
-        if (response == .failure and response.failure.err() == error.CanonicalStoreFailure) return task.requests().failRead(response.failure);
-        switch (configureObservation(response, original, selected.store_identity.slice(), job.env.session)) {
-            .accepted, .rejected => |verdict| {
-                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted, .choice = if (verdict == .accepted) response.observation.facts.choice else null };
+        switch (configureObservation(response, original, job.env.session)) {
+            .resolved => |resolved| {
+                job.result.configure_resolved[job.result.configure_resolved_count] = resolved;
                 job.result.configure_resolved_count += 1;
             },
             .absent => {},
-            .invalid => unable = true,
+            .unconfirmed => unable = true,
+            .fails_read => |failure| return task.requests().failRead(failure),
         }
     }
     if (unable) try output.interface.writeAll("Some original Stores differ or receipts could not be checked; their keys remain unconfirmed.\n");

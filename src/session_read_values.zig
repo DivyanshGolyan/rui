@@ -48,6 +48,13 @@ pub const RowImages = struct {
     count: u8 = 0,
     total: u32 = 0,
 
+    pub fn add(self: *RowImages, image: RowImage) void {
+        self.total += 1;
+        if (self.count == max_row_images) return;
+        self.shown[self.count] = image;
+        self.count += 1;
+    }
+
     pub fn slice(self: *const RowImages) []const RowImage {
         return self.shown[0..self.count];
     }
@@ -86,3 +93,21 @@ pub const Files = struct {
 pub const Target = union(enum) {
     tool: struct { key: Key, open: bool, parts: @import("tool_fold.zig").Parts = .{} },
 };
+
+test "a row shows its first images up to the cap and counts every image it holds" {
+    const Row = struct { added: u32, count: u8, last_shown: ?u32 };
+    for ([_]Row{
+        .{ .added = 0, .count = 0, .last_shown = null },
+        .{ .added = 1, .count = 1, .last_shown = 0 },
+        .{ .added = max_row_images - 1, .count = max_row_images - 1, .last_shown = max_row_images - 2 },
+        .{ .added = max_row_images, .count = max_row_images, .last_shown = max_row_images - 1 },
+        .{ .added = max_row_images + 1, .count = max_row_images, .last_shown = max_row_images - 1 },
+        .{ .added = 3 * max_row_images, .count = max_row_images, .last_shown = max_row_images - 1 },
+    }) |row| {
+        var images: RowImages = .{};
+        for (0..row.added) |ordinal| images.add(.{ .owner = .{ .message = 1 }, .ordinal = @intCast(ordinal), .reference = .{ .length = 1, .digest = @splat(0) }, .media = .{ .format = .png, .width = 1, .height = 1 } });
+        try std.testing.expectEqual(row.added, images.total);
+        try std.testing.expectEqual(row.count, images.count);
+        try std.testing.expectEqual(row.last_shown, if (images.count == 0) null else images.slice()[images.count - 1].ordinal);
+    }
+}

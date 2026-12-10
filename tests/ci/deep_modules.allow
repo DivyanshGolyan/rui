@@ -100,9 +100,6 @@ shell-root Overview.run 73 terminal app startup and teardown; owns the screen, s
 shell-decision Overview.sweepImages 11
 shell-decision SessionFrontend.afterInput 14
 shell-decision SessionFrontend.appKey 19
-shell-decision SessionFrontend.freeze 13
-shell-decision SessionFrontend.runLine 12
-shell-decision SessionFrontend.settle 13
 shell-decision SessionFrontend.settleReader 66
 shell-decision SessionFrontend.updateReaderPresentation 40
 shell-decision SessionFrontend.writeDeparture 15
@@ -217,10 +214,7 @@ shell-decision server_read_image.Calls.admit 18
 shell-decision server_replies.Replies.prepareConfigure 17
 shell-decision server_reply.Reply.advance 22
 shell-decision server_timer.Calls.admit 13
-shell-decision session_reads.collectImages 11
 shell-decision session_reads.copyAnswer 14
-shell-decision session_reads.inspectPage 12
-shell-decision session_reads.reveal 11
 shell-decision session_reads.scanAt 30
 shell-decision session_skills.eachReference 25
 shell-decision session_view.renderWith 39
