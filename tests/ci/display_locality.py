@@ -23,7 +23,7 @@ RULES = (
 )
 
 
-TERMINAL_LINES = {"cli.zig", "cli_args.zig", "mcp_commands.zig"}
+DOTS_ALLOWED = {"cli.zig", "cli_args.zig", "mcp_commands.zig", "store/rsql_table.zig"}
 
 TOP_FN = re.compile(r"^(?:pub )?fn \w+\(", re.MULTILINE)
 
@@ -50,7 +50,7 @@ def scan(paths, root=SRC):
         relative = path.relative_to(root).as_posix()
         code = shipped(path.read_text())
         for name, owner, pattern in RULES:
-            if relative == owner or (owner is None and name.startswith("ends a word") and relative in TERMINAL_LINES):
+            if relative == owner or (owner is None and name.startswith("ends a word") and relative in DOTS_ALLOWED):
                 continue
             for match in pattern.finditer(code):
                 line = code.count("\n", 0, match.start()) + 1
@@ -59,7 +59,7 @@ def scan(paths, root=SRC):
 
 
 def violations(root=SRC):
-    return scan([path for path in sorted(root.rglob("*.zig")) if not path.name.endswith(("_testing.zig", "_tests.zig")) and not {"testing", "store"} & set(path.relative_to(root).parts)], root)
+    return scan([path for path in sorted(root.rglob("*.zig")) if not path.name.endswith(("_testing.zig", "_tests.zig")) and not {"testing"} & set(path.relative_to(root).parts)], root)
 
 
 if __name__ == "__main__":
