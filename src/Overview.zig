@@ -1155,10 +1155,11 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
     const release = self.release_watch.poll(self.init, self.animationMs());
-    if (!std.meta.eql(release, self.state.release())) {
-        _ = try self.event(.{ .release = release });
-        ctx.redraw = true;
-    }
+    const shown = self.state.release();
+    if (std.meta.eql(release, shown)) return;
+    if (!self.root.input.settingsOpen() and std.meta.eql(release.offer(), shown.offer())) return;
+    _ = try self.event(.{ .release = release });
+    ctx.redraw = true;
 }
 
 fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
