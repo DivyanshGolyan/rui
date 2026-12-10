@@ -906,6 +906,16 @@ const RowCapture = struct {
         try self.writer.?.feed(bytes);
     }
 
+    fn cutNotice(buffer: *[notice_capacity]u8, omitted: u64, cut: bool) []const u8 {
+        if (omitted == 0) return more_omitted;
+        return std.fmt.bufPrint(buffer, TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ more_lines.mark ++ " {d} more summar{s}{s}" ++ View.Mark.reset ++ "\n", .{ omitted, if (omitted == 1) "y" else "ies", if (cut) "; more content omitted" else "" }) catch unreachable;
+    }
+
+    fn closingMark(cut: bool, closing: ?View.Collapsed, marks: usize, length: u64) ?View.Collapsed {
+        if (!cut or marks == @typeInfo(@FieldType(RenderedRow, "collapsed_targets")).array.len) return null;
+        return if (length + show_less.len <= feed_window.row_capacity) closing else null;
+    }
+
     fn finish(self: *@This()) !void {
         try self.feed("");
         if (self.writer) |*writer| {
@@ -918,18 +928,15 @@ const RowCapture = struct {
         var aggregate: [notice_capacity]u8 = undefined;
         if (!self.cut and self.omitted_summaries == 0) return;
         if (self.cut) self.length = self.boundary;
-        const notice = if (self.omitted_summaries != 0)
-            try std.fmt.bufPrint(&aggregate, TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ more_lines.mark ++ " {d} more summar{s}{s}" ++ View.Mark.reset ++ "\n", .{ self.omitted_summaries, if (self.omitted_summaries == 1) "y" else "ies", if (self.cut) "; more content omitted" else "" })
-        else
-            more_omitted;
+        const notice = cutNotice(&aggregate, self.omitted_summaries, self.cut);
         try self.file.writePositionalAll(self.task.io, notice, self.start + self.length);
         self.length += notice.len;
-        if (self.cut) if (self.closing) |part| if (self.row.collapsed_count < self.row.collapsed_targets.len and self.length + show_less.len <= feed_window.row_capacity) {
+        if (closingMark(self.cut, self.closing, self.row.collapsed_count, self.length)) |part| {
             try self.file.writePositionalAll(self.task.io, show_less, self.start + self.length);
             self.row.collapsed_targets[self.row.collapsed_count] = part;
             self.row.collapsed_count += 1;
             self.length += show_less.len;
-        };
+        }
         try self.file.setLength(self.task.io, self.start + self.length);
     }
 };
