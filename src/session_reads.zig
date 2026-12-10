@@ -1309,11 +1309,11 @@ test "session_reads plain text keeps whole code points within its bound, escapes
         if (whole.len <= 12) {
             try std.testing.expectEqualStrings(whole, shown);
         } else {
-            const kept = shown[0 .. shown.len - session_line.ellipsis.len];
-            try std.testing.expect(std.mem.endsWith(u8, shown, session_line.ellipsis));
+            const kept = shown[0 .. shown.len - @import("first_line.zig").ellipsis.len];
+            try std.testing.expect(std.mem.endsWith(u8, shown, @import("first_line.zig").ellipsis));
             try std.testing.expect(std.mem.startsWith(u8, whole, kept));
             const unit_len = whole.len / count;
-            try std.testing.expect(kept.len % unit_len == 0 and kept.len + unit_len + session_line.ellipsis.len > 12);
+            try std.testing.expect(kept.len % unit_len == 0 and kept.len + unit_len + @import("first_line.zig").ellipsis.len > 12);
         }
     };
 }

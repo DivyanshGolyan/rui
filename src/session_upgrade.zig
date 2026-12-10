@@ -72,7 +72,7 @@ pub const Busy = struct {
 };
 
 pub const Upgrade = struct {
-    available: ?upgrade_status.Version = null,
+    release: upgrade_status.Release = .{},
     run: ?upgrade_status.Run = null,
     after: After = .open,
 

@@ -10,12 +10,9 @@ pub const Method = session_line.Method;
 
 pub const Tone = enum { normal, quiet, attention };
 
-pub const Script = enum { unicode, ascii };
-pub const Glyphs = struct { dot: []const u8, ellipsis: []const u8 };
-pub const glyphs = std.enums.EnumArray(Script, Glyphs).init(.{
-    .unicode = .{ .dot = "·", .ellipsis = session_line.ellipsis },
-    .ascii = .{ .dot = "-", .ellipsis = "." },
-});
+const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
+pub const Script = glyphs.Script;
 
 pub const Call = struct { operation: u64, ordinal: u64 };
 
@@ -28,7 +25,7 @@ pub const Line = struct {
 };
 
 pub const Clock = union(enum) {
-    ellipsis,
+    ongoing,
     elapsed: u64,
     retry: struct { attempt: u64, seconds: u64 },
 };
@@ -42,7 +39,7 @@ const looks = std.enums.EnumArray(session_work.Kind, ?Look).init(.{
     .retrying = .{ .tone = .attention, .words = "Provider error", .clock = .retry },
     .bash = .{ .words = "Running a command", .clock = .elapsed },
     .approval = .{ .tone = .attention, .words = "Needs approval", .clock = .elapsed },
-    .stopping = .{ .marked = false, .tone = .quiet, .words = "Stopping", .clock = .ellipsis },
+    .stopping = .{ .marked = false, .tone = .quiet, .words = "Stopping", .clock = .ongoing },
     .finished = null,
     .failed = null,
     .stopped = null,
@@ -63,7 +60,7 @@ fn markOf(kind: session_work.Kind, look: Look) []const u8 {
 
 pub const stopping: Line = line: {
     const look = looks.get(.stopping).?;
-    break :line .{ .mark = markOf(.stopping, look), .tone = look.tone, .words = look.words, .clock = .ellipsis };
+    break :line .{ .mark = markOf(.stopping, look), .tone = look.tone, .words = look.words, .clock = .ongoing };
 };
 
 pub fn ofWork(words: *[max_words_bytes]u8, work: *const session_work.Work, now_ms: u64) ?Line {
@@ -104,7 +101,7 @@ const ms_per_s = 1000;
 
 pub const max_dot_bytes = max: {
     var bytes = 0;
-    for (glyphs.values) |set| bytes = @max(bytes, set.dot.len);
+    for (glyphs.table.values) |set| bytes = @max(bytes, set.dot.len);
     break :max bytes;
 };
 const duration_text = @import("duration_text.zig");
@@ -117,7 +114,7 @@ pub const Form = enum { conversation, row };
 pub fn clockText(buffer: *[max_clock_bytes]u8, clock: Clock, form: Form, script: Script) []const u8 {
     const set = glyphs.get(script);
     return switch (clock) {
-        .ellipsis => set.ellipsis,
+        .ongoing => glyphs.text(script == .unicode, "…"),
         .elapsed => |seconds| if (form == .row) "" else elapsed: {
             var span: [max_span_bytes]u8 = undefined;
             break :elapsed std.fmt.bufPrint(buffer, " {s} {s}", .{ set.dot, duration_text.two(&span, seconds) }) catch unreachable;
@@ -135,27 +132,28 @@ pub fn clockText(buffer: *[max_clock_bytes]u8, clock: Clock, form: Form, script:
 
 pub const Fitted = struct {
     mark: []const u8,
-    words: []const u8,
-    cut: bool,
+    words: text_cut.Cut,
     clock: []const u8,
 };
 
+pub const Words = struct { words: text_cut.Cut, clock: []const u8 };
+
 const min_words_cells = 4;
 
-pub fn fit(buffer: *[max_clock_bytes]u8, line: Line, width: usize, method: Method) Fitted {
-    const mark_cells = session_line.cells(line.mark, method);
+pub fn fit(buffer: *[max_clock_bytes]u8, line: Line, width: usize, script: Script, method: Method) Fitted {
+    const mark_cells = text_cut.cells(line.mark, method);
     const mark: []const u8 = if (line.mark.len != 0 and mark_cells < width) line.mark else "";
     const lead = if (mark.len == 0) 0 else mark_cells + 1;
-    const words_cells = session_line.cells(line.words, method);
-    const clock = clockText(buffer, line.clock, .conversation, .unicode);
-    const clock_cells = session_line.cells(clock, method);
-    if (lead + words_cells + clock_cells <= width) return .{ .mark = mark, .words = line.words, .cut = false, .clock = clock };
-    const ellipsis_cells = session_line.cells(session_line.ellipsis, method);
-    const kept_clock = if (lead + min_words_cells + ellipsis_cells + clock_cells <= width) clock else "";
-    const room = width -| lead -| session_line.cells(kept_clock, method);
-    if (words_cells <= room) return .{ .mark = mark, .words = line.words, .cut = false, .clock = kept_clock };
-    const kept = session_line.fit(line.words, room -| ellipsis_cells, method);
-    return .{ .mark = mark, .words = line.words[0..kept.len], .cut = room >= ellipsis_cells, .clock = kept_clock };
+    const shown = fitWords(line.words, clockText(buffer, line.clock, .conversation, script), width -| lead, script, method);
+    return .{ .mark = mark, .words = shown.words, .clock = shown.clock };
+}
+
+pub fn fitWords(words: []const u8, clock: []const u8, room: usize, script: Script, method: Method) Words {
+    const clock_cells = text_cut.cells(clock, method);
+    if (text_cut.cells(words, method) + clock_cells <= room) return .{ .words = .{ .kept = words }, .clock = clock };
+    const mark_cells = text_cut.markCells(script, method);
+    const kept_clock = if (min_words_cells + mark_cells + clock_cells <= room) clock else "";
+    return .{ .words = text_cut.fit(words, room -| text_cut.cells(kept_clock, method), .head, script, method), .clock = kept_clock };
 }
 
 const test_now_ms = 1_792_937_000_000;
@@ -200,7 +198,7 @@ test "SUI-48 work line presents every work state" {
         .{ .state = .{ .bash = .{ .since = test_now_s - 42, .call = 1, .description = bounded(session_work.max_description_bytes, "Run zig build test-store"), .running = 1, .approvals = 0 } }, .conversation = "◝ Run zig build test-store · 42s", .row = "Run zig build test-store", .ascii = "Run zig build test-store" },
         .{ .state = .{ .bash = .{ .since = test_now_s - 72, .call = 0, .description = null, .running = 2, .approvals = 1 } }, .conversation = "◝ Running a command · 1m 12s", .row = "Running a command", .ascii = "Running a command" },
         .{ .state = .{ .approval = .{ .since = test_now_s - 3 * 3600 - 5 * 60 } }, .conversation = "● Needs approval · 3h 5m", .row = "Needs approval", .ascii = "Needs approval", .tone = .attention },
-        .{ .state = .{ .stopping = .{ .since = test_now_s - 9 } }, .conversation = "Stopping…", .row = "Stopping…", .ascii = "Stopping.", .tone = .quiet },
+        .{ .state = .{ .stopping = .{ .since = test_now_s - 9 } }, .conversation = "Stopping…", .row = "Stopping…", .ascii = "Stopping...", .tone = .quiet },
         .{ .state = .{ .finished = .{ .since = 1 } }, .conversation = "", .row = "", .ascii = "" },
         .{ .state = .{ .failed = .{ .since = 1, .code = .{}, .resets_at = null } }, .conversation = "", .row = "", .ascii = "" },
         .{ .state = .{ .stopped = .{ .since = 1, .cause = .stop } }, .conversation = "", .row = "", .ascii = "" },
@@ -218,7 +216,7 @@ test "SUI-48 work line presents every work state" {
     const host_stopping = of(&test_words, &.{ .stopping = .{ .since = 1 } }, 7, test_now_ms).?;
     try std.testing.expectEqualStrings(stopping.words, host_stopping.words);
     try std.testing.expectEqual(stopping.tone, host_stopping.tone);
-    try std.testing.expectEqual(Clock.ellipsis, host_stopping.clock);
+    try std.testing.expectEqual(Clock.ongoing, host_stopping.clock);
     try std.testing.expectEqualStrings("◌ Queued · 0s", try conversation(retry, retry.retrying.due_at_ms));
     try std.testing.expectEqualStrings("◌ Queued · 6s", try conversation(retry, retry.retrying.due_at_ms + 5_999));
     try std.testing.expectEqualStrings("◝ Thinking · 0s", try conversation(.{ .working = .{ .since = test_now_s + 3 } }, test_now_ms));
@@ -263,25 +261,25 @@ test "a fitted line never takes more than its width and keeps the clock while wo
     for (descriptions) |description| for ([_]Method{ .unicode, .wcwidth }) |method| for (0..240) |width| {
         const state: WorkState = .{ .bash = .{ .since = test_now_s - 42, .call = 0, .description = bounded(session_work.max_description_bytes, description), .running = 1, .approvals = 0 } };
         var buffer: [max_clock_bytes]u8 = undefined;
-        const fitted = fit(&buffer, of(&test_words, &state, null, test_now_ms).?, width, method);
+        const fitted = fit(&buffer, of(&test_words, &state, null, test_now_ms).?, width, .unicode, method);
         const mark_cells: usize = 2;
         const clock_cells: usize = 6;
         const ellipsis_cells: usize = 1;
-        const cells = (if (fitted.mark.len == 0) 0 else mark_cells) + session_line.cells(fitted.words, method) + (if (fitted.cut) ellipsis_cells else 0) + session_line.cells(fitted.clock, method);
+        const cells = (if (fitted.mark.len == 0) 0 else mark_cells) + session_line.cells(fitted.words.kept, method) + session_line.cells(fitted.words.mark, method) + session_line.cells(fitted.clock, method);
         try std.testing.expect(cells <= width);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(fitted.words));
-        try std.testing.expect(std.mem.startsWith(u8, description, fitted.words));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(fitted.words.kept));
+        try std.testing.expect(std.mem.startsWith(u8, description, fitted.words.kept));
         if (mark_cells + session_line.cells(description, method) + clock_cells <= width) {
-            try std.testing.expectEqualStrings(description, fitted.words);
+            try std.testing.expectEqualStrings(description, fitted.words.kept);
             try std.testing.expectEqualStrings(clock, fitted.clock);
         } else {
-            try std.testing.expect(fitted.words.len < description.len or fitted.clock.len == 0);
-            if (fitted.words.len < description.len and width >= mark_cells + ellipsis_cells) try std.testing.expect(fitted.cut);
+            try std.testing.expect(fitted.words.kept.len < description.len or fitted.clock.len == 0);
+            if (fitted.words.kept.len < description.len and width >= mark_cells + ellipsis_cells) try std.testing.expect(!fitted.words.whole);
             if (width >= mark_cells + min_words_cells + ellipsis_cells + clock_cells) try std.testing.expectEqualStrings(clock, fitted.clock);
         }
     };
     var buffer: [max_clock_bytes]u8 = undefined;
-    const stopped = fit(&buffer, stopping, 80, .unicode);
-    try std.testing.expectEqualStrings("Stopping", stopped.words);
+    const stopped = fit(&buffer, stopping, 80, .unicode, .unicode);
+    try std.testing.expectEqualStrings("Stopping", stopped.words.kept);
     try std.testing.expectEqualStrings("…", stopped.clock);
 }

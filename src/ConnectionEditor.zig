@@ -1,4 +1,6 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
@@ -45,6 +47,7 @@ label: Editor = undefined,
 url: Editor = undefined,
 source: Editor = undefined,
 label_kept_outside_editor: bool = false,
+before_removal: ?form_core.State = null,
 issue: ?[]const u8 = null,
 failure: ?Failure = null,
 
@@ -128,6 +131,17 @@ fn edit(self: *Self, field: Field, input: vxfw.Event, pasting: bool) Editor.KeyO
     return change;
 }
 
+pub fn back(self: *Self) void {
+    if (self.form.submitted or self.form.paste != .idle) return;
+    if (self.panel.choosing()) return self.panel.closeChoice();
+    const form = self.before_removal orelse return self.cancel();
+    self.before_removal = null;
+    self.form = form;
+    self.issue = null;
+    self.failure = null;
+    self.panel.place(self.fields.len + 1 + @as(usize, @intFromBool(self.backend.check != null)));
+}
+
 fn cancel(self: *Self) void {
     self.updateCheck(.invalidate);
     self.wipeSource();
@@ -160,7 +174,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press) {
         const key = input.key_press;
         if (key.matchExact(vaxis.Key.escape, .{}) or key.matchExact('g', .{ .ctrl = true })) {
-            if (self.panel.choosing()) self.panel.closeChoice() else self.cancel();
+            self.back();
             return ctx.consumeAndRedraw();
         }
         if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
@@ -203,7 +217,7 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
         self.panel.openChoice(choices.labels, choices.at(format));
     } else if (index >= self.fields.len) {
         const at = index - self.fields.len;
-        if (self.form.screen == .remove) return if (at == 0) self.cancel() else self.perform(.save);
+        if (self.form.screen == .remove) return if (at == 0) self.back() else self.perform(.save);
         if (at == 0) return self.perform(.save);
         if (self.backend.check != null and at == 1) return self.perform(.check);
         if (self.form.screen == .edit) self.confirmRemoval();
@@ -235,7 +249,7 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !voi
 fn confirmRemoval(self: *Self) void {
     const target = self.form.screen.edit.target;
     self.updateCheck(.invalidate);
-    self.wipeSource();
+    self.before_removal = self.form;
     self.form = .opened(.{ .remove = target });
     self.issue = null;
     self.failure = null;
@@ -302,7 +316,7 @@ fn perform(self: *Self, action: Action) !void {
             errdefer request.destroy(self.gpa);
             try self.backend.submit(self.backend.context, request);
             self.form.submitted = true;
-            self.wipeSource();
+            if (self.form.screen != .remove) self.wipeSource();
         },
     }
 }
@@ -313,16 +327,12 @@ fn labelValue(self: *const Self) []const u8 {
     return edited;
 }
 
-fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, focused: bool, width: u16) !line.Viewport {
+fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, focused: bool, width: u16, unicode: bool) !line.Viewport {
     if (width == 0) return .{ .text = "", .caret = 0 };
     if (!masked) {
         const text = input.text();
         if (focused) return line.viewport(ctx, text, input.cursor(), width, .codepoint);
-        const visible = line.fit(ctx, text, width).text;
-        if (visible.len == text.len) return .{ .text = visible, .caret = 0 };
-        const ellipsis = "..."[0..@min(width, 3)];
-        const prefix = line.fit(ctx, text, width - @as(u16, @intCast(ellipsis.len))).text;
-        return .{ .text = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, ellipsis }), .caret = 0 };
+        return .{ .text = try text_cut.fit(text, width, .head, .of(unicode), ctx.widthMethod()).text(ctx.arena), .caret = 0 };
     }
     const caret: u16 = @intCast(@min(input.cursor(), width - 1));
     const start = input.cursor() - caret;
@@ -352,11 +362,8 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     const width = Panel.valueEnd(ctx.max.size().width) -| 3;
     if (width <= prefix.len) return null;
     const limit: u16 = @intCast(@min(@as(usize, width) * 2 - prefix.len, std.math.maxInt(u16)));
-    const visible = line.fit(ctx, request, limit).text;
-    if (visible.len == request.len) return try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, request });
-    const ellipsis = "...";
-    const suffix = line.viewport(ctx, request, request.len, limit - @as(u16, ellipsis.len) + 1, .codepoint).text;
-    return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}", .{ prefix, ellipsis, suffix });
+    const shown = text_cut.fit(request, limit, .tail, .of(self.look.unicode), ctx.widthMethod());
+    return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}", .{ prefix, shown.mark, shown.kept });
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -377,12 +384,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (self.form.submitted) row.selectable = false;
         if (self.editor(field)) |input| {
             row.reserve = width;
-            const shown = try view(ctx, input, field == .source and self.form.authentication.masked(), active == field, width);
+            const shown = try view(ctx, input, field == .source and self.form.authentication.masked(), active == field, width, self.look.unicode);
             if (field != .label or !self.label_kept_outside_editor or input.text().len != 0) row.value = shown.text;
             if (active == field and width > 0) caret = .{ .field = @backingInt(field), .col = Panel.value_column + shown.caret };
         }
     }
-    const status: ?[]const u8 = if (self.form.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
+    const status: ?[]const u8 = if (self.form.submitted) glyphs.text(self.look.unicode, "Saving to Host settings…") else self.issue orelse if (self.failure) |*failure|
         failure.message.slice()
     else if (removing) @as(?[]const u8, "Chats stay readable. The Host restarts to stop serving it.") else switch (self.form.check) {
         .idle => try self.requestPreview(ctx),
@@ -709,14 +716,14 @@ test "Connection editor truncates an unfocused URL from the end" {
     var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from(url) } }, &fixture);
     defer drive.deinit();
     const width = comptime Panel.valueWidth(46);
-    const truncated = url[0 .. width - 3] ++ "...";
     for ([_]u16{ 46, 140 }) |columns| {
         const surface = try drive.frame(columns, 30);
         const row = drive.editor.panel.fieldRow(@backingInt(Field.url)).?;
-        const expected: []const u8 = if (columns == 46) truncated else url;
-        for (expected, 0..) |byte, col| {
+        const kept: []const u8 = if (columns == 46) url[0 .. width - 1] else url;
+        for (kept, 0..) |byte, col| {
             try std.testing.expectEqualStrings(&.{byte}, surface.readCell(Panel.value_column + @as(u16, @intCast(col)), row).char.grapheme);
         }
+        if (columns == 46) try std.testing.expectEqualStrings("…", surface.readCell(Panel.value_column + width - 1, row).char.grapheme);
     }
     try drive.key(vaxis.Key.tab);
     const focused = try drive.frame(46, 30);
@@ -743,6 +750,55 @@ test "Connection editor removes only after confirmation and carries the displaye
     try drive.key(vaxis.Key.tab);
     try drive.key(vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+}
+
+test "Esc or Cancel on the removal question goes back to the edit form it came from, which keeps what was typed; opened on its own, it closes" {
+    const target = try testTarget();
+    for ([_]u21{ vaxis.Key.escape, vaxis.Key.enter }) |leave| {
+        var fixture: TestBackend = .{ .want = .{ .remove = target.revision } };
+        var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+        defer drive.deinit();
+        _ = try drive.frame(46, 30);
+        try drive.send(.{ .key_press = .{ .codepoint = '2', .text = "2" } });
+        try drive.row("Remove");
+        try std.testing.expectEqualStrings("Remove connection?", drive.editor.title());
+        _ = try drive.frame(46, 30);
+        try drive.key(leave);
+        try std.testing.expectEqualStrings("Edit connection", drive.editor.title());
+        try std.testing.expectEqual(@as(usize, 0), fixture.cancelled);
+        try std.testing.expectEqualStrings("Gateway2", drive.editor.label.text());
+        _ = try drive.frame(46, 30);
+        try drive.key(vaxis.Key.escape);
+        try std.testing.expectEqual(@as(usize, 1), fixture.cancelled);
+    }
+}
+
+test "the edit form keeps a typed key across the removal question, left at once or after the removal failed" {
+    const target = try testTarget();
+    for ([_]bool{ false, true }) |failed| {
+        var fixture: TestBackend = .{ .want = .{ .remove = target.revision } };
+        var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+        defer drive.deinit();
+        _ = try drive.frame(46, 30);
+        for ([_]u21{ vaxis.Key.tab, vaxis.Key.tab, vaxis.Key.enter, vaxis.Key.down, vaxis.Key.down }) |key| try drive.key(key);
+        try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+        try drive.paste("example-secret-key");
+        try drive.row("Remove");
+        try std.testing.expectEqualStrings("Remove connection?", drive.editor.title());
+        if (failed) {
+            _ = try drive.frame(46, 30);
+            try drive.key(vaxis.Key.tab);
+            try drive.key(vaxis.Key.enter);
+            try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+            drive.editor.reject(.init(.settings_invalid, "Could not remove the connection."));
+        }
+        _ = try drive.frame(46, 30);
+        try drive.key(vaxis.Key.escape);
+        try std.testing.expectEqualStrings("Edit connection", drive.editor.title());
+        try std.testing.expectEqual(Authentication.pasted_key, drive.editor.form.authentication);
+        try std.testing.expectEqualStrings("example-secret-key", drive.editor.source.text());
+    }
 }
 
 test "Connection editor keeps a refused replacement paste from saving the old value" {

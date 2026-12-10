@@ -60,7 +60,7 @@ pub const Version = enum {
 };
 
 const no_calls = ",\"tool_choice\":\"none\"";
-const no_calls_in_words = ",{\"type\":\"input_text\",\"text\":\"Write the summary as text. Do not call any tool.\"}";
+const no_calls_in_words = ",{\"type\":\"input_text\",\"text\":\"" ++ codec_abi.summary_without_calls ++ "\"}";
 const compaction_request = no_calls ++ ",\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":1000}]";
 
 pub const Input = enum {

@@ -1,4 +1,6 @@
 const std = @import("std");
+const glyph_set = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const duration_text = @import("duration_text.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const session_archive = @import("session_archive.zig");
@@ -457,7 +459,7 @@ pub const Event = union(enum) {
     memory: Memory,
 
     upgrade: upgrade_status.Run,
-    available_upgrade: ?upgrade_status.Version,
+    release: upgrade_status.Release,
     conversed: Conversed,
 
     models: ModelsRead,
@@ -1802,7 +1804,11 @@ pub const State = struct {
     }
 
     pub fn availableUpgrade(self: *const State) ?upgrade_status.Version {
-        return self.upgrade.available;
+        return self.upgrade.release.offer();
+    }
+
+    pub fn release(self: *const State) upgrade_status.Release {
+        return self.upgrade.release;
     }
 
     pub fn upgradeBlocks(self: *const State) bool {
@@ -2435,7 +2441,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 },
                 .sessions => try selectView(state, .active, &effects),
                 .archived => try selectView(state, .archived, &effects),
-                .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.upgrade.available, .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
+                .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.availableUpgrade(), .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
                 .settings => effects.add(.open_settings),
                 .next_question => try nextQuestion(state, &effects),
             }
@@ -2689,7 +2695,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.listSoon(&effects);
             if (signed.default_failed) state.say(.failure, "Sign-in saved; couldn't save default", .{});
         },
-        .available_upgrade => |available| state.upgrade.available = available,
+        .release => |release| state.upgrade.release = release,
         .start_upgrade => startUpgrade(state),
     }
     try archivedReads(state, &effects);
@@ -4142,9 +4148,9 @@ pub const Span = struct {
     style: Style,
 };
 
-const Glyphs = struct { prompt: []const u8, dot: []const u8, ellipsis: []const u8, arrows: []const u8, sides: []const u8, up: []const u8, down: []const u8, newline: []const u8 };
-const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = work_line.glyphs.get(.unicode).dot, .ellipsis = work_line.glyphs.get(.unicode).ellipsis, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
-const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = work_line.glyphs.get(.ascii).dot, .ellipsis = work_line.glyphs.get(.ascii).ellipsis, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
+const Glyphs = struct { prompt: []const u8, dot: []const u8, arrows: []const u8, sides: []const u8, up: []const u8, down: []const u8, newline: []const u8 };
+const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = glyph_set.get(.unicode).dot, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
+const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = glyph_set.get(.ascii).dot, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
 
 pub const Layout = struct {
     top: u16 = 0,
@@ -4261,7 +4267,7 @@ const Spans = struct {
     }
 };
 
-pub const Keep = enum { head, tail };
+pub const Keep = text_cut.Keep;
 
 pub fn fitted(arena: Allocator, caps: Caps, bytes: []const u8, room: usize, keep: Keep) error{OutOfMemory}!Piece {
     return (try fittedMarked(arena, caps, bytes, room, keep, null)).piece;
@@ -4278,14 +4284,15 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
     if (room == 0) return .{ .piece = .{ .bytes = "", .cells = 0 } };
     const glyphs = if (caps.unicode) unicode_glyphs else ascii_glyphs;
     const total = measured(caps, glyphs, bytes);
-    const ellipsis = glyphs.ellipsis;
-    const budget = if (total <= room) total else room - 1;
-    var out = try arena.alloc(u8, bytes.len * 3 + ellipsis.len);
+    const shown = text_cut.plan(total, room, .of(caps.unicode), .unicode);
+    const cut_mark = shown.mark;
+    const budget = shown.budget;
+    var out = try arena.alloc(u8, bytes.len * 3 + cut_mark.len);
     var used: usize = 0;
     var cells: usize = 0;
-    if (keep == .tail and total > room) {
-        @memcpy(out[0..ellipsis.len], ellipsis);
-        used = ellipsis.len;
+    if (keep == .tail) {
+        @memcpy(out[0..cut_mark.len], cut_mark);
+        used = cut_mark.len;
     }
     var skip = if (keep == .tail) total - budget else 0;
     var pieces: Pieces = .{ .bytes = bytes, .caps = caps, .glyphs = glyphs };
@@ -4308,11 +4315,11 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
             }
         }
     }
-    if (keep == .head and total > room) {
-        @memcpy(out[used..][0..ellipsis.len], ellipsis);
-        used += ellipsis.len;
+    if (keep == .head) {
+        @memcpy(out[used..][0..cut_mark.len], cut_mark);
+        used += cut_mark.len;
     }
-    return .{ .piece = .{ .bytes = out[0..used], .cells = cells + @intFromBool(total > room) }, .span = displayed };
+    return .{ .piece = .{ .bytes = out[0..used], .cells = cells + text_cut.cells(cut_mark, .unicode) }, .span = displayed };
 }
 
 fn measured(caps: Caps, glyphs: Glyphs, bytes: []const u8) usize {
@@ -4384,7 +4391,7 @@ fn emptyLine(built: *Spans, state: *const State) error{OutOfMemory}![]const Span
     built.begin();
     const empty: ArchivedWindow.Empty = if (state.archive == .archived) state.archived.empty() else if (state.walk.listed) .confirmed else .loading;
     const text = switch (empty) {
-        .loading => try std.fmt.allocPrint(built.arena, "Loading{s}", .{built.glyphs.ellipsis}),
+        .loading => glyph_set.text(built.caps.unicode, "Loading…"),
         .failed => "Couldn't load archived chats.",
         .confirmed => if (state.archive == .archived) "No archived chats." else "No chats yet.",
     };
@@ -4788,9 +4795,9 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const row_width: usize = width;
     const folded = isFolded(state, row.reference) and node.descendants != 0;
     const hidden = if (folded) try std.fmt.allocPrint(arena, " {s} {d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else "";
-    const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ if (caps.unicode) "·" else ".", node.attention }) else "";
+    const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ glyph_set.of(caps.unicode).dot, node.attention }) else "";
     const archived = if (row.archive_state == .archived and state.archive != .archived)
-        if (caps.unicode) " · archived" else " . archived"
+        try std.fmt.allocPrint(arena, " {s} archived", .{glyph_set.of(caps.unicode).dot})
     else
         "";
     const hidden_cells = built.measure(hidden);
@@ -4853,7 +4860,7 @@ pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: C
     return segmentsOf(arena, try providerBand(&built, trouble, state.now_ms), width, .{});
 }
 
-pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}!Line {
+pub fn controls(arena: Allocator, state: *const State, keys_in_list: bool, width: u16, caps: Caps) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     built.begin();
     var regions: [4]Region = undefined;
@@ -4863,9 +4870,8 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     inline for (.{ .{ "Chats", Selection.sessions, ArchiveFilter.active, Click.sessions }, .{ "Archived", Selection.archived, ArchiveFilter.archived, Click.archived } }, 0..) |tab, index| {
         const start = text_column + index * ("Chats".len + 2);
         const active = state.archive == tab[2];
-        const focused = state.cursor.selected == tab[1];
         const target = drop != null and std.meta.eql(drop.?, tab[3]);
-        const look = lit.control(.{ .cursor = focused, .active = active, .drop = if (!target) .none else if (dropping) .armed else .near });
+        const look = lit.control(.{ .cursor = lit.cursor(state.cursor.selected == tab[1], keys_in_list), .active = active, .drop = if (!target) .none else if (dropping) .armed else .near });
         try built.pad(start, .{});
         const cells = try built.put(start, tab[0], width -| 1 -| start, .{
             .colour = if (look.emphasis) .strong else .quiet,
@@ -4886,7 +4892,7 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     const hint_at = text_column + "Chats".len + gap + "Archived".len + gap;
     var taken: usize = hint_at - gap;
     if (drop != null) {
-        taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
+        taken = hint_at + try built.put(hint_at, glyph_set.text(caps.unicode, "· drop here"), width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
     const open = searchPresentation(state) != null;
     const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
@@ -4894,7 +4900,7 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     const worded = state.conversing == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
     const new_at = width -| 1 -| new.cells(worded);
     const search_at = new_at -| @as(usize, if (worded) 3 else 2) -| search.cells(worded);
-    const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
+    const plus = lit.control(.{ .cursor = lit.cursor(state.cursor.selected == .new_session, keys_in_list) });
     if (search_at >= taken + gap and search_at + search.cells(worded) < new_at) {
         regions[region_count] = try search.put(&built, search_at, worded, false, .search);
         region_count += 1;
@@ -5326,7 +5332,7 @@ const Frame = struct {
             count += 1;
         }
         const first = count;
-        lines[count] = (try controls(gpa, state, width, caps)).segments;
+        lines[count] = (try controls(gpa, state, true, width, caps)).segments;
         count += 1;
         var list_at: usize = 0;
         while (list_at < Lines.count(state)) : (list_at += 1) {
@@ -6298,7 +6304,7 @@ test "conversation footer domain carries chat notices but never upgrade status" 
         .{ .installing = .{ .found = .{ .host = .none }, .step = .preparing } }, .{ .installing = .{ .found = .{ .host = .none }, .step = .publishing } }, .{ .installing = .{ .found = .{ .host = .none }, .step = .restarting } },
     };
     for ([_]?upgrade_status.Version{ null, version }) |available| for (runs) |run| for ([_]bool{ false, true }) |notice| {
-        state.upgrade.available = available;
+        state.upgrade.release = .{ .latest = if (available) |offered| .{ .newer = offered } else .unknown };
         state.upgrade.run = run;
         state.notice = null;
         if (notice) state.say(.normal, "Copied 3 lines", .{});
@@ -8031,7 +8037,7 @@ test "a chat already being archived takes no drop, as the archive action refuses
     try std.testing.expect(state.carry.carrying and state.carry.dropTarget(&state) == null);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ((try controls(arena.allocator(), &state, 38, .{})).segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
+    for ((try controls(arena.allocator(), &state, true, 38, .{})).segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
     for ([_]Click{ .archived, .sessions }) |over| {
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = archiving.reference } } });
         _ = try step(&state, .{ .pointer = .{ .over = over, .phase = .held } });
@@ -8075,9 +8081,9 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
         const target: Click = if (archived_row) .sessions else .archived;
         _ = try step(&state, .{ .pointer = .{ .over = if (over_target) target else null, .phase = .held } });
-        const tabs = (try controls(arena.allocator(), &state, 38, caps)).segments;
+        const tabs = (try controls(arena.allocator(), &state, true, 38, caps)).segments;
         const text = try segmentText(arena.allocator(), tabs);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  . drop here") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  - drop here") != null);
         const shaded = try styleOf(tabs, if (archived_row) "Chats" else "Archived");
         try std.testing.expectEqual(if (over_target) Background.selection else Background.hover, shaded.background);
         const shaded_is_open = state.archive == (if (archived_row) ArchiveFilter.active else ArchiveFilter.archived);
@@ -8086,8 +8092,23 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         try std.testing.expectEqual(Background.ground, other.background);
         for (tabs) |segment| if (segment.style.background != .ground) try std.testing.expectEqualStrings(if (archived_row) "Chats" else "Archived", segment.text);
         _ = try step(&state, .{ .pointer = .{ .over = null, .phase = .free } });
-        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, 38, caps)).segments);
+        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, true, 38, caps)).segments);
         try std.testing.expect(std.mem.indexOf(u8, after, "drop here") == null);
+    };
+}
+
+test "a clicked tab or New is underlined only while the keys stay in the list" {
+    const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
+    for ([_]Click{ .sessions, .archived, .new_session }) |clicked| for ([_]bool{ false, true }) |keys_in_list| {
+        var state = try opened(&.{a});
+        defer testRelease(&state);
+        _ = try step(&state, .{ .clicked = .{ .target = clicked } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const tabs = (try controls(arena.allocator(), &state, keys_in_list, 38, .{})).segments;
+        try std.testing.expectEqual(keys_in_list and clicked == .sessions, (try styleOf(tabs, "Chats")).underline);
+        try std.testing.expectEqual(keys_in_list and clicked == .archived, (try styleOf(tabs, "Archived")).underline);
+        try std.testing.expectEqual(keys_in_list and clicked == .new_session, (try styleOf(tabs, "✚")).underline);
     };
 }
 
@@ -8100,7 +8121,7 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
         state.cursor.selected = cursor;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const tabs = (try controls(arena.allocator(), &state, 38, .{})).segments;
+        const tabs = (try controls(arena.allocator(), &state, true, 38, .{})).segments;
         for (tabs) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
         const chats = try styleOf(tabs, "Chats");
         const archived = try styleOf(tabs, "Archived");
@@ -8130,13 +8151,13 @@ test "archive row marker follows the whole filter and row-state domain" {
         const segments = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), width, .{ .unicode = unicode_marks }, 0)).?.segments;
         const text = try segmentText(arena.allocator(), segments);
         const expected = archive == .archived and filter != .archived;
-        const marker = if (unicode_marks) " · archived" else " . archived";
+        const marker = if (unicode_marks) " · archived" else " - archived";
         try std.testing.expectEqual(@as(usize, @intFromBool(expected)), std.mem.count(u8, text, marker));
         try std.testing.expect(std.mem.indexOf(u8, text, "[Archived]") == null);
         try std.testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, text, " "), "Archive audit"));
         try std.testing.expect(!(try styleOf(segments, "Archive audit")).bold);
         if (expected) {
-            try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_marks) "Archive audit · archived" else "Archive audit . archived") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_marks) "Archive audit · archived" else "Archive audit - archived") != null);
             const style = try styleOf(segments, "archived");
             try std.testing.expectEqual(Colour.quiet, style.colour);
             try std.testing.expect(!style.bold);
@@ -8548,14 +8569,14 @@ test "Archived empty copy settles only from its current window read" {
         defer testRelease(&state);
         var page: ArchivedPage = .{ .since = testToken(1), .rows = &.{}, .first = null, .last = null, .more_above = false, .more_below = false };
         const first = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
 
         var foreign = page;
         foreign.since.instance = @splat(0xcd);
         const before_foreign = state.presentation_revision;
         try expectEffects(&.{}, try step(&state, .{ .archived = .{ .read = first, .page = foreign } }));
         try std.testing.expectEqual(before_foreign, state.presentation_revision);
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
 
         const first_retry = try expectArchivedHead(try step(&state, .{ .tick = state.now_ms + list_interval_ms }));
         _ = try step(&state, .{ .archived = .{ .read = first_retry, .page = null } });
@@ -8563,7 +8584,7 @@ test "Archived empty copy settles only from its current window read" {
         const before_retry = state.presentation_revision;
         const second_retry = try expectArchivedHead(try step(&state, .{ .tick = state.now_ms + list_interval_ms }));
         try std.testing.expect(state.presentation_revision != before_retry);
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
         _ = try step(&state, .{ .archived = .{ .read = second_retry, .page = page } });
         try expectArchivedEmpty(&state, "No archived chats.", "No archived chats.");
 
@@ -8573,11 +8594,11 @@ test "Archived empty copy settles only from its current window read" {
 
         var host: Host = .{ .instance = @splat(0x11), .started_at = test_now_s + 1, .slots = 2, .slots_in_use = 0 };
         const replaced = try expectArchivedHead(try step(&state, .{ .host = host }));
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
         host.instance = @splat(0x22);
         try std.testing.expectEqual(@as(usize, 0), countReads(try step(&state, .{ .host = host })));
         const current = try expectArchivedHead(try step(&state, .{ .archived = .{ .read = replaced, .page = null } }));
-        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        try expectArchivedEmpty(&state, "Loading…", "Loading...");
         page.since.instance = host.instance;
         _ = try step(&state, .{ .archived = .{ .read = current, .page = page } });
         try expectArchivedEmpty(&state, "No archived chats.", "No archived chats.");
@@ -8597,7 +8618,7 @@ test "archive filter switch keeps the roster and reads the window once per entry
     const read = effects.slice()[0].read_archived;
     try std.testing.expect(read.from == .head);
     try std.testing.expect(state.archived.inflight != null);
-    try expectArchivedEmpty(&state, "Loading…", "Loading.");
+    try expectArchivedEmpty(&state, "Loading…", "Loading...");
     var stale = read;
     stale.epoch +%= 1;
     const revision = state.presentation_revision;
@@ -8605,7 +8626,7 @@ test "archive filter switch keeps the roster and reads the window once per entry
     try std.testing.expect(state.find(archived.reference) == null);
     try expectEffects(&.{}, ignored);
     try std.testing.expectEqual(revision, state.presentation_revision);
-    try expectArchivedEmpty(&state, "Loading…", "Loading.");
+    try expectArchivedEmpty(&state, "Loading…", "Loading...");
     _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(0), .rows = &.{archived}, .first = 7, .last = 7, .more_above = false, .more_below = false } } });
     try std.testing.expect(state.find(archived.reference) != null);
     try std.testing.expect(state.archived.inflight == null);
@@ -10531,24 +10552,24 @@ test "the shared row fitter translates source marks through normalization and cl
         .{ .text = "Ver\nify", .source = .{ .start = 0, .len = 7 }, .shown = "Ver↵ify", .span = .{ .start = 0, .len = 9 } },
         .{ .text = "Ver\nify", .source = .{ .start = 0, .len = 7 }, .unicode = false, .shown = "Ver|ify", .span = .{ .start = 0, .len = 7 } },
         .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 9, .shown = "界 Verif…", .span = .{ .start = 4, .len = 5 } },
-        .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 9, .unicode = false, .shown = "? Verify.", .span = .{ .start = 2, .len = 6 } },
+        .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 9, .unicode = false, .shown = "? Veri...", .span = .{ .start = 2, .len = 4 } },
         .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 3, .shown = "界…" },
-        .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 3, .unicode = false, .shown = "? ." },
+        .{ .text = "界 Verify the project", .source = .{ .start = 4, .len = 6 }, .room = 3, .unicode = false, .shown = "..." },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 0, .shown = "" },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 1, .shown = "…" },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 1, .unicode = false, .shown = "." },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 1, .keep = .tail, .shown = "…" },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 6 }, .room = 1, .keep = .tail, .unicode = false, .shown = "." },
         .{ .text = "界 Verify", .source = .{ .start = 4, .len = 6 }, .room = 6, .keep = .tail, .shown = "…erify", .span = .{ .start = 3, .len = 5 } },
-        .{ .text = "界 Verify", .source = .{ .start = 4, .len = 6 }, .room = 6, .keep = .tail, .unicode = false, .shown = ".erify", .span = .{ .start = 1, .len = 5 } },
+        .{ .text = "界 Verify", .source = .{ .start = 4, .len = 6 }, .room = 6, .keep = .tail, .unicode = false, .shown = "...ify", .span = .{ .start = 3, .len = 3 } },
         .{ .text = "界 Verify", .source = .{ .start = 0, .len = 3 }, .room = 6, .keep = .tail, .shown = "…erify" },
-        .{ .text = "界 Verify", .source = .{ .start = 0, .len = 3 }, .room = 6, .keep = .tail, .unicode = false, .shown = ".erify" },
+        .{ .text = "界 Verify", .source = .{ .start = 0, .len = 3 }, .room = 6, .keep = .tail, .unicode = false, .shown = "...ify" },
         .{ .text = "Verify 界", .source = .{ .start = 0, .len = 10 }, .room = 4, .keep = .tail, .shown = "… 界", .span = .{ .start = 3, .len = 4 } },
-        .{ .text = "Verify 界", .source = .{ .start = 0, .len = 10 }, .room = 4, .keep = .tail, .unicode = false, .shown = ".y ?", .span = .{ .start = 1, .len = 3 } },
+        .{ .text = "Verify 界", .source = .{ .start = 0, .len = 10 }, .room = 4, .keep = .tail, .unicode = false, .shown = "...?", .span = .{ .start = 3, .len = 1 } },
         .{ .text = "e\u{301}clair", .source = .{ .start = 0, .len = 1 }, .room = 5, .shown = "e\u{301}cla…", .span = .{ .start = 0, .len = 3 } },
-        .{ .text = "e\u{301}clair", .source = .{ .start = 0, .len = 1 }, .room = 5, .unicode = false, .shown = "e?cl.", .span = .{ .start = 0, .len = 1 } },
+        .{ .text = "e\u{301}clair", .source = .{ .start = 0, .len = 1 }, .room = 5, .unicode = false, .shown = "e?...", .span = .{ .start = 0, .len = 1 } },
         .{ .text = "e\u{301}clair", .source = .{ .start = 1, .len = 2 }, .room = 5, .shown = "e\u{301}cla…", .span = .{ .start = 0, .len = 3 } },
-        .{ .text = "e\u{301}clair", .source = .{ .start = 1, .len = 2 }, .room = 5, .unicode = false, .shown = "e?cl.", .span = .{ .start = 1, .len = 1 } },
+        .{ .text = "e\u{301}clair", .source = .{ .start = 1, .len = 2 }, .room = 5, .unicode = false, .shown = "e?...", .span = .{ .start = 1, .len = 1 } },
         .{ .text = "Verify", .source = null, .shown = "Verify" },
         .{ .text = "Verify", .source = .{ .start = 0, .len = 0 }, .shown = "Verify" },
         .{ .text = "Verify", .source = .{ .start = 99, .len = 1 }, .shown = "Verify" },
@@ -10996,7 +11017,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         }
         try std.testing.expect(std.mem.indexOf(u8, text, "✓") == null);
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, text));
-        const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, width, caps)).segments);
+        const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, true, width, caps)).segments);
         try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
         try std.testing.expect(std.mem.endsWith(u8, tabs, if (!sidebar and width >= 37) (if (caps.unicode) "✚ New " else "+ New ") else if (caps.unicode) "✚ " else "+ "));
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
@@ -11108,7 +11129,7 @@ test "sidebar update admission binds drawn availability run and frontend readine
         var state: State = undefined;
         try testInit(&state, .{ .home = "/h" });
         defer testRelease(&state);
-        _ = try step(&state, .{ .available_upgrade = current });
+        _ = try step(&state, .{ .release = .{ .latest = if (current) |version| .{ .newer = version } else .unknown } });
         state.upgrade.run = current_run;
         const expected = admitted and std.meta.eql(drawn, current) and std.meta.eql(drawn_run, current_run) and (current_run == null or !current_run.?.going());
         _ = try step(&state, .{ .clicked = .{ .target = .{ .update = .{ .available = drawn, .run = drawn_run } }, .upgrade_admitted = admitted } });
@@ -11634,7 +11655,7 @@ fn creatorWidthCase() !void {
         const expected_badges = switch (width) {
             5, 8 => "",
             9 => if (use_unicode) "▸ 2" else "> 2",
-            else => if (use_unicode) "▸ 2 · 1 ?" else "> 2 . 1 ?",
+            else => if (use_unicode) "▸ 2 · 1 ?" else "> 2 - 1 ?",
         };
         const badge_at = std.mem.indexOf(u8, text, if (use_unicode) "▸" else ">");
         if (expected_badges.len == 0) {
@@ -11652,7 +11673,8 @@ fn creatorWidthCase() !void {
             32 => 19,
             else => 23,
         };
-        try std.testing.expect(std.mem.indexOf(u8, text, name[0..minimum_title]) != null);
+        const ascii_mark_cost: usize = if (use_unicode) 0 else 2;
+        try std.testing.expect(std.mem.indexOf(u8, text, name[0..minimum_title -| ascii_mark_cost]) != null);
     };
 }
 
@@ -11755,11 +11777,11 @@ fn creatorSidebarCase() !void {
         const line = (try Lines.at(arena.allocator(), &state, 0, case.width, .{ .unicode = use_unicode }, 0)).?;
         const text = try segmentText(arena.allocator(), line.segments);
         const truncation = try std.fmt.allocPrint(arena.allocator(), "{c}{s} {s} {d}{s}", .{
-            case.last_letter,
-            if (use_unicode) "…" else ".",
+            if (use_unicode) case.last_letter else case.last_letter - 2,
+            if (use_unicode) "…" else "...",
             if (use_unicode) "▸" else ">",
             case.count,
-            if (case.attention == 0) "" else if (use_unicode) " · 1 ?" else " . 1 ?",
+            if (case.attention == 0) "" else if (use_unicode) " · 1 ?" else " - 1 ?",
         });
         try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), truncation));
     };
@@ -12071,7 +12093,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                         try std.testing.expectEqual(if (D.same(conversing, entry.listed.reference)) Colour.strong else Colour.normal, (try styleOf(row.segments, name)).colour);
                         try std.testing.expect(!(try styleOf(row.segments, name)).bold);
                         const text = try segmentText(arena.allocator(), row.segments);
-                        const marker = if (caps.unicode) " · archived" else " . archived";
+                        const marker = if (caps.unicode) " · archived" else " - archived";
                         try std.testing.expectEqual(@as(usize, @intFromBool(archive == .archived and filter != .archived)), std.mem.count(u8, text, marker));
                         try std.testing.expectEqual(@as(usize, @intFromBool(archive == .archiving)), std.mem.count(u8, text, "[Archiving]"));
                         try std.testing.expect(!row.heading);
@@ -12133,7 +12155,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         try std.testing.expect(state.cursor.selected == .new_session);
     };
     try D.checkBoundaries();
-    try std.testing.expectEqual(@as(u64, 0x94f271db42f900a0), bytes_and_styles);
+    try std.testing.expectEqual(@as(u64, 0x3c3f419d57399b56), bytes_and_styles);
 }
 
 fn projectionArchivedFullWalkCase() !void {
@@ -12701,7 +12723,7 @@ test "overview search renders result lines and search control" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const controls_line = try controls(a, &state, 40, .{});
+    const controls_line = try controls(a, &state, true, 40, .{});
     var found = false;
     for (controls_line.regions) |region| if (region.target == .search) {
         found = true;

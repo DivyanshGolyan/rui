@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Composer = @import("Composer.zig");
@@ -76,7 +77,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 fn selectionHint(self: *Self, ctx: vxfw.DrawContext, on_edge: bool) std.mem.Allocator.Error!vxfw.Surface {
     const hint = try ctx.arena.create(vxfw.Text);
     hint.* = .{
-        .text = if (self.composer.ascii) "  <-> choose - enter open - bksp remove - esc back" else "  ←→ choose · enter open · ⌫ remove · esc back",
+        .text = if (self.composer.ascii) glyphs.text(false, "  <-> choose · enter open · bksp remove · esc back") else glyphs.text(true, "  ←→ choose · enter open · ⌫ remove · esc back"),
         .style = widget_style.of(self.composer.caps, .{ .colour = .quiet }),
         .softwrap = false,
         .width_basis = .parent,
@@ -243,6 +244,7 @@ test "InputArea approval has one document title above a choice in the composer's
     var consent: @import("ActionConsent.zig") = .{};
     const document: vxfw.Text = .{ .text = "● Record thirty progress steps\n$ set -eu\n│ printf 'step 01'" };
     var card: PermissionCard = .{ .consent = &consent, .body = document.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    card.present(.{}, true);
     var input: Self = .{ .composer = .{ .editor = &editor }, .permission = &card };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

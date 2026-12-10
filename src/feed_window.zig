@@ -855,7 +855,7 @@ pub const Window = struct {
     fn insetGround(window: vaxis.Window, top: i17, rows: u16, inset: u16) void {
         var row: i32 = @max(top, 0);
         while (row < @min(@as(i32, top) + rows, window.height)) : (row += 1) {
-            const cell = window.readCell(window.width -| 1, @intCast(row)) orelse continue;
+            const cell = window.readCell(inset, @intCast(row)) orelse continue;
             const ground: vaxis.Style = .{ .bg = cell.style.bg, .reverse = cell.style.reverse };
             for (0..inset) |col| window.writeCell(@intCast(col), @intCast(row), .{ .style = ground });
         }
@@ -2540,9 +2540,8 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
         try testing.expectEqual(step_open, plain.toolOpenAt(.{ .offset = 0 }, layout, .{}));
         if (step_open and width >= 20) {
             try testing.expectEqualStrings("        edited", line.row(step + 1, &storage));
-            const ground = screen.readCell(width - 1, step + 1).?.style.bg;
+            const ground = screen.readCell(marker_cells, step + 1).?.style.bg;
             for (0..marker_cells) |col| try testing.expectEqual(ground, screen.readCell(@intCast(col), step + 1).?.style.bg);
-            try testing.expectEqual(if (colour) colours.selection else ground, screen.readCell(marker_cells, step + 1).?.style.bg);
         }
     };
 }

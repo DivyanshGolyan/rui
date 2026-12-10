@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Caps = @import("terminal.zig").Caps;
@@ -39,7 +40,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const title = try std.fmt.allocPrint(ctx.arena, "Image {d} of {d}", .{ self.props.at + 1, self.props.count });
     const arrows = if (self.props.caps.unicode) "← →" else "< >";
     const remove = if (self.props.caps.unicode) "⌫ remove" else "backspace remove";
-    const dot = if (self.props.caps.unicode) " · " else " - ";
+    const dot = try std.fmt.allocPrint(ctx.arena, " {s} ", .{glyphs.of(self.props.caps.unicode).dot});
     const leave = switch (self.props.keys) {
         .history => "esc",
         .draft => if (self.props.count > 1)

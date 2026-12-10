@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_cut = @import("text_cut.zig");
 const more_lines = @import("more_lines.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const vaxis = @import("vaxis");
@@ -769,7 +770,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const can_colour = colour and !colours.no_depth;
             const geometry = self.lineBox(window.width, offset, kind);
             const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry, suffix);
-            if (commit and can_colour and (kind == .input or kind == .output)) paintSpine(window, body_row, used, geometry.band.x, colours.selection);
             if (commit and kind == .user_message) {
                 if (top) paintCap(window, row, 1, geometry.band, can_colour, base, colours);
                 if (tile_rows != 0) paintCap(window, band_row, tile_rows, geometry.band, can_colour, base, colours);
@@ -789,15 +789,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var style = base;
             if (colour) style.bg = colours.user_band else style.reverse = true;
             window.child(.{ .x_off = band.x, .y_off = @intCast(from_row), .width = band.width, .height = @intCast(to_row - from_row) }).fill(.{ .style = style });
-        }
-
-        fn paintSpine(window: vaxis.Window, row: i17, rows: u16, column: u16, colour: vaxis.Color) void {
-            var at: i32 = @max(row, 0);
-            while (at < @min(@as(i32, row) + rows, window.height)) : (at += 1) {
-                var cell = window.readCell(column, @intCast(at)) orelse continue;
-                cell.style.bg = colour;
-                window.writeCell(column, @intCast(at), cell);
-            }
         }
 
         fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8) u16 {
@@ -879,17 +870,18 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (self.shownCells(from, end) <= line.width) {
                 _ = self.printRange(line, from, end, .none, false, true, colour, plain, colours, "");
             } else if (line.width != 0) {
+                const fitted = text_cut.plan(self.shownCells(from, end), line.width, .unicode, self.width_method);
                 var clusters = unicode.graphemeIterator(text_bytes);
                 var used: u16 = 0;
                 var cut = from;
                 while (clusters.next()) |cluster| {
                     const width = if (self.hidden(from + cluster.start)) 0 else gwidth.gwidth(cluster.bytes(text_bytes), self.width_method);
-                    if (used + width > line.width - 1) break;
+                    if (used + width > fitted.budget) break;
                     used += width;
                     cut = from + cluster.start + cluster.len;
                 }
                 _ = self.printRange(line, from, cut, .none, false, true, colour, plain, colours, "");
-                _ = line.child(.{ .x_off = used, .width = 1 }).print(&.{.{ .text = "…", .style = self.segmentStyle(from, colour, plain, colours) }}, .{ .wrap = .none });
+                _ = line.child(.{ .x_off = used }).print(&.{.{ .text = fitted.mark, .style = self.segmentStyle(from, colour, plain, colours) }}, .{ .wrap = .none });
             }
         }
 
@@ -2263,8 +2255,7 @@ test "one line band owner covers adjacent code, selected tool, its input band, i
                 const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
                 const band = row > 0 and row < plain_start;
                 const well = row > selected + 1 and row < plain_start;
-                const part = row > selected and column == 0;
-                const expected = if (!colour or !band) plain.bg else if (row == selected or part) colours.selection else if (well) colours.well else colours.band;
+                const expected = if (!colour or !band) plain.bg else if (row == selected) colours.selection else if (well) colours.well else colours.band;
                 try std.testing.expectEqual(expected, cell.style.bg);
                 if (view.cellOffset(cell) != null) {
                     const quiet = colour and well;

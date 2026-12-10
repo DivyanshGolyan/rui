@@ -447,7 +447,7 @@ test "a compaction's floor weighs compound Action Resolutions as a whole Tool Re
     }
 }
 
-test "an overflow compacts on a codec that cannot only when the Session has compaction instructions" {
+test "an overflow on an anthropic-messages/1 Session compacts with a Host summary, with or without compaction instructions" {
     for ([_]bool{ false, true }) |instructed| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -465,8 +465,7 @@ test "an overflow compacts on a codec that cannot only when the Session has comp
         try submitTestMessage(&storage, &tmp, "overflow-writer-first", "overflow-writer-first", session.slice(), "first");
         const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
-        const next = try storage.admitNextModelAttempt(.{});
-        try std.testing.expectEqual(instructed, next != null);
-        if (next) |admitted| try std.testing.expectEqual(historical_domain.ModelOperationKind.compaction, try storage.modelOperationKind(admitted.permit.binding));
+        const next = (try storage.admitNextModelAttempt(.{})).?;
+        try std.testing.expectEqual(historical_domain.ModelOperationKind.compaction, try storage.modelOperationKind(next.permit.binding));
     }
 }

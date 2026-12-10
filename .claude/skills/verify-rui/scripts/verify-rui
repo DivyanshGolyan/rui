@@ -975,11 +975,9 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
             continue
         provider_sets += ["--set", f"providers.{provider}.endpoint={run.meta['fixture_url']}",
                           "--set", f"providers.{provider}.unauthenticated=true"]
-    host_argv = [str(run.rui), "host", "serve", "--store", str(run.store),
-                 "--test-call-ceiling", str(options['active_capacity']),
-                 "--set", "providers={}", *provider_sets]
+    host_argv = [str(run.rui), "host", "serve", "--store", str(run.store), "--set", "providers={}", *provider_sets]
     if not restartable:
-        host_argv += ["--test-retry-waits-ms", "50,100,150"]
+        host_argv += ["--test-call-ceiling", str(options['active_capacity']), "--test-retry-waits-ms", "50,100,150"]
     host_env = run.env()
     for assignment in options["host_setenv"]:
         key, _, value = assignment.partition("=")
@@ -2454,15 +2452,16 @@ def validate_scenario(data, sizes=None):
                 for rule in styles), f"{name}: expect_dim requires text, dim and optional positive min_columns")
         spans = state.get("expect_style", [])
         require(isinstance(spans, list) and all(isinstance(rule, dict)
-                and set(rule) <= {"text", "within", "draft", "bold", "foreground"} and bool({"bold", "foreground"} & set(rule))
+                and set(rule) <= {"text", "within", "draft", "bold", "underline", "foreground"} and bool({"bold", "underline", "foreground"} & set(rule))
                 and type(rule.get("draft", False)) is bool
                 and isinstance(rule.get("text"), str) and rule["text"] and "\n" not in rule["text"]
                 and isinstance(rule.get("within", rule["text"]), str) and rule["text"] in rule.get("within", rule["text"])
                 and "\n" not in rule.get("within", "")
                 and type(rule.get("bold", False)) is bool
+                and type(rule.get("underline", False)) is bool
                 and ("foreground" not in rule or isinstance(rule["foreground"], str)
                      and re.fullmatch(r"#[0-9a-fA-F]{6}", rule["foreground"]) is not None)
-                for rule in spans), f"{name}: expect_style requires text, optional within holding it, optional boolean draft, and bold or #rrggbb foreground")
+                for rule in spans), f"{name}: expect_style requires text, optional within holding it, optional boolean draft, and bold, underline or #rrggbb foreground")
         adjacent = state.get("expect_next", {})
         require(isinstance(adjacent, dict) and all(isinstance(row, str) and row and "\n" not in row
                 and isinstance(detail, str) and detail and "\n" not in detail for row, detail in adjacent.items()),
@@ -3407,6 +3406,8 @@ def frame_style_failure(state, frame):
         where = repr(text) if text == within else f"{text!r} in {within!r}"
         if "bold" in rule and not all(cell.bold == rule["bold"] for cell in span):
             return f"{where} must have bold={rule['bold']}"
+        if "underline" in rule and not all(bool(cell.underline) == rule["underline"] for cell in span):
+            return f"{where} must have underline={rule['underline']}"
         if "foreground" in rule and not all(frame.colors(cell)[0] == rule["foreground"][1:].lower() for cell in span):
             return f"{where} must have foreground={rule['foreground']}"
     return None
@@ -3737,7 +3738,7 @@ def frame_upgrade_journey(run, terminal, state, fixture, out, size):
             raise FrameFailure("retry did not replace the original Host with a ready Host")
         shot("retry-completed", ["Settings"], [version, "Update to ", "Updating…", "Update failed", "Notifications"], **quiet)
         frame_steps(run, terminal, [{"mouse": {"at": "Settings", "do": "click"}}, {"wait": "Notifications"},
-                                    {"keys": ["Down"] * 5 + ["Enter"]}, {"wait": " · up to date"}])
+                                    {"mouse": {"at": "Version", "do": "click"}}, {"wait": " · up to date"}])
         shot("settings-version-up-to-date", ["Version", " · up to date"], ["Update failed"])
         frame_steps(run, terminal, [{"keys": ["Esc"]}, {"gone": "Notifications"}])
     finally:

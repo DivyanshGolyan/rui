@@ -166,7 +166,7 @@ shell-decision provider.Reactor.observe 18
 shell-decision provider.Transfer.start 16
 shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 23
-shell-root server.serve 77 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
+shell-root server.serve 76 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.reconcileControls 21
 shell-root server_execution.advanceBash 52 Bash tick over slots and the ready set; lifecycle rules live in BashLifecycle
