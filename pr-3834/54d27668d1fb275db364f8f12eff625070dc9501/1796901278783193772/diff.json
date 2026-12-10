@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "draft-chat-skill-suggestions",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "draft-chat-skill-suggestions",
+        "size": "140x40",
+        "files": {
+          "png": "draft-chat-skill-suggestions@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54d27668d1fb275db364f8f12eff625070dc9501",
+        "note": "A new chat lists workspace skills before the first message",
+        "cells_sha256": "6eb89c66e8fc5c0e1f1be6e36e1894309c0e630a2ec799fc697878c5ecaeabf8"
+      }
+    },
+    {
+      "name": "draft-chat-skill-suggestions",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "draft-chat-skill-suggestions",
+        "size": "46x30",
+        "files": {
+          "png": "draft-chat-skill-suggestions@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54d27668d1fb275db364f8f12eff625070dc9501",
+        "note": "A new chat lists workspace skills before the first message",
+        "cells_sha256": "3304d53cfbcf9dff0b43db951fda1ce6c6cb3747de502739c1fd743e081b0d62"
+      }
+    },
+    {
+      "name": "slash-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slash-filter",
+        "size": "140x40",
+        "files": {
+          "png": "slash-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54d27668d1fb275db364f8f12eff625070dc9501",
+        "note": "22-slash-filter",
+        "cells_sha256": "abb16a1f4776b3b8af6ced9d80baaf87be56703077b749329c210c027c175711"
+      }
+    },
+    {
+      "name": "slash-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slash-filter",
+        "size": "46x30",
+        "files": {
+          "png": "slash-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54d27668d1fb275db364f8f12eff625070dc9501",
+        "note": "22-slash-filter",
+        "cells_sha256": "1bf0dc9a95b5d0c0430f178532f6687e1af00517d544d5af3922e27d748663d3"
+      }
+    },
+    {
+      "name": "slashlist-help",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-help",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-help@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54d27668d1fb275db364f8f12eff625070dc9501",
+        "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+        "cells_sha256": "4c096c260249c8ef7d0ab9bbebd6cfc05a25f42044d95dd5e2562197dbb514d9"
+      }
+    },
+    {
+      "name": "slashlist-help",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-help",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-help@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54d27668d1fb275db364f8f12eff625070dc9501",
+        "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+        "cells_sha256": "91f604dc4c2f36dd7edfc44bba06f8d96500aacfb3431d438b96457fe64dbb20"
+      }
+    },
+    {
+      "name": "slashlist-description",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-description",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-description@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54d27668d1fb275db364f8f12eff625070dc9501",
+        "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+        "cells_sha256": "ae924ca58dad0e87475aed096856c9315bce6c8bd33eb3500c1b9cf50d965d72"
+      }
+    },
+    {
+      "name": "slashlist-description",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-description",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-description@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54d27668d1fb275db364f8f12eff625070dc9501",
+        "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+        "cells_sha256": "1e1c5e5f2679c35bc3262ebc1b3f4effe41bdd8eaacf91501f93141b3bc29270"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
