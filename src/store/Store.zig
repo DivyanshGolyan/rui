@@ -3164,7 +3164,8 @@ pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, hea
     defer entry.release();
     var a: ReadAccess = .open(&entry);
     defer a.deinit();
-    var derived: @import("domain/session_facts.zig").Derived = undefined;
+    const session_facts = @import("domain/session_facts.zig");
+    var derived: session_facts.Derived(session_facts.batch) = undefined;
     derived.queue(&a, sessions);
     try entry.finish(Ordinary.none, a.run());
     @memcpy(heads, derived.heads[0..sessions.len]);

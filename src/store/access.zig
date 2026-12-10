@@ -29,23 +29,19 @@ pub const Positions = struct {
     }
 
     pub fn event(self: *Positions, stated: ?session_state.Event) void {
-        self.change(.{ .stated = stated orelse return });
+        self.claim = self.claim.after(.{ .stated = stated orelse return });
     }
 
-    pub fn check(self: *Positions) void {
-        self.change(.check);
-    }
-
-    fn change(self: *Positions, next: session_state.Claim.Change) void {
-        self.claim = self.claim.after(next);
+    pub fn derived(self: *Positions, state: session_state.State) void {
+        self.claim = self.claim.after(.{ .derived = state });
     }
 
     const Writes = struct { advance: advance.Args, state: record_state.Args };
 
-    fn sessionWrite(self: *Positions) ?Writes {
+    fn sessionWrite(self: *Positions) error{CorruptStore}!?Writes {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
-        std.debug.assert(write != .derive);
+        if (write == .unknown) return error.CorruptStore;
         if (self.taken == 0 and write == .keep) return null;
         const expected = self.head.next_position.get();
         const next = expected + self.taken;
@@ -379,6 +375,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return &a.claims[a.claimed - 1];
         }
 
+        pub fn created(a: *Self, head: rsql.SessionHead) void {
+            comptime std.debug.assert(!reads_only and mode != .single);
+            a.heads_read.?.record(&head.ref, .idle);
+        }
+
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
             if (S.expect == .counted) @compileError("rsql: a .counted write states its rows through writeCount: " ++ S.sql);
             a.queueWrite(S, &args, .{ .none = {} });
@@ -570,8 +571,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             if (a.failure) |err| return err;
-            try a.deriveHeads();
-            for (a.claims[0..a.claimed]) |*claim| if (claim.sessionWrite()) |writes| {
+            for (a.claims[0..a.claimed]) |*claim| if (try claim.sessionWrite()) |writes| {
                 _ = a.queueStatement(advance, &writes.advance, runWrite(advance), .{ .none = {} });
                 _ = a.queueStatement(record_state, &writes.state, runWrite(record_state), .{ .none = {} });
             };
@@ -677,23 +677,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             comptime std.debug.assert(!reads_only and mode != .single);
             a.pass();
             if (a.failure) |err| return err;
-        }
-
-        noinline fn deriveHeads(a: *Self) Error!void {
-            if (comptime reads_only or mode == .single) return;
-            var claims: [max_claims]session_state.Claim = undefined;
-            for (a.claims[0..a.claimed], claims[0..a.claimed]) |*held, *claim| claim.* = held.claim;
-            var places: [max_claims]usize = undefined;
-            const count = session_state.Claim.unfolded(claims[0..a.claimed], &places);
-            var ids: [max_claims]change_ring.Id = undefined;
-            for (places[0..count], ids[0..count]) |at, *id| id.* = a.claims[at].head.ref;
-            if (count == 0) return;
-            var derived: session_facts.Derived = undefined;
-            derived.queue(a, ids[0..count]);
-            try a.stepQueued();
-            var heads: [max_claims]session_state.State = undefined;
-            try derived.found(heads[0..count]);
-            for (places[0..count], heads[0..count]) |at, head| a.claims[at].change(.{ .derived = head });
         }
 
         noinline fn reconcileObligations(a: *Self) Error!void {
