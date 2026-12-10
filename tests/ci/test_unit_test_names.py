@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("unit_test_names", ROOT / "tests/ci/unit_test_names.py")
 names = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(names)
+sys.path.insert(0, str(ROOT / "tests/ci"))
+import unit_test_metadata  # noqa: E402
 
 
 def metadata(items):
@@ -35,19 +37,19 @@ def message(tag, body):
 class MetadataTest(unittest.TestCase):
     def test_names_preserve_duplicates_and_unicode(self):
         expected = ["root.test_0", "nested.Inner.test.λ", "root.test_0"]
-        self.assertEqual(names.parse_stream(message(0, b"0.17.0") + message(3, metadata(expected))), expected)
+        self.assertEqual(unit_test_metadata.parse_stream(message(0, b"0.17.0") + message(3, metadata(expected))), expected)
 
     def test_malformed_metadata(self):
         for body in (b"", metadata(["a"])[:-1], struct.pack("<IIII", 1, 1, 9, 0) + b"\0",
                      struct.pack("<IIII", 1, 1, 0, 0) + b"a"):
             with self.subTest(body=body), self.assertRaises(ValueError):
-                names.parse_metadata(body)
+                unit_test_metadata.parse_metadata(body)
 
     def test_malformed_stream(self):
         for data in (b"", b"a", message(3, metadata([]))[:-1], message(9, b""),
-                     message(3, metadata([])) * 2, struct.pack("<II", 3, names.MAX_BYTES + 1)):
+                     message(3, metadata([])) * 2, struct.pack("<II", 3, unit_test_metadata.MAX_BYTES + 1)):
             with self.subTest(data=data), self.assertRaises(ValueError):
-                names.parse_stream(data)
+                unit_test_metadata.parse_stream(data)
 
     def test_counter_compare(self):
         names.compare(["a", "a", "b"], ["b", "a", "a"])
@@ -71,7 +73,7 @@ class MetadataTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "failed "):
                 names.query(script)
             write("import sys\nsys.stdout.buffer.write(b'x' * 100)\n")
-            with patch.object(names.metadata, "MAX_BYTES", 32), self.assertRaisesRegex(ValueError, "size limit"):
+            with patch.object(unit_test_metadata, "MAX_BYTES", 32), self.assertRaisesRegex(ValueError, "size limit"):
                 names.query(script)
 
     def test_cli_compare_and_dump(self):
