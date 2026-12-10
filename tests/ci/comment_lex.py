@@ -233,7 +233,7 @@ def _clike(source, *, raw_strings, regexes, templates):
     stack = []
     last = ""
     exported = body = declared = False
-    nest = 0
+    nest = angle = 0
     i, n = 0, len(source)
     while i < n:
         c = source[i]
@@ -242,7 +242,7 @@ def _clike(source, *, raw_strings, regexes, templates):
             continue
         if (i == 0 or source[i - 1] == "\n") and not source.startswith(("//", "/*"), i):
             if _word(source, i) == "export":
-                exported, body, declared, nest = True, False, False, 0
+                exported, body, declared, nest, angle = True, False, False, 0, 0
         if source.startswith("//", i):
             end = source.find("\n", i)
             end = n if end < 0 else end
@@ -283,10 +283,12 @@ def _clike(source, *, raw_strings, regexes, templates):
                 body = True
             i += len(last)
         else:
-            if c in "([":
+            if c in "([" or (c == "<" and exported and not declared and not body and nest == angle):
                 nest += 1
-            elif c in ")]":
+                angle += c == "<"
+            elif c in ")]" or (c == ">" and angle and nest == angle and source[i - 1] != "="):
                 nest = max(nest - 1, 0)
+                angle -= c == ">"
             elif c == "{":
                 top = not stack and not nest
                 stack.append(("{", top and not declared and exported and not body))
@@ -295,7 +297,7 @@ def _clike(source, *, raw_strings, regexes, templates):
                 stack.pop()
             elif c == ";" and not stack and not nest:
                 exported = body = declared = False
-            elif c == "=" and source.startswith("=>", i) and not declared:
+            elif c == "=" and source.startswith("=>", i) and not declared and not angle:
                 body = True
             last = c
             i += 1
