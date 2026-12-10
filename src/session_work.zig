@@ -274,7 +274,7 @@ fn baseState(inputs: Inputs) error{CorruptStore}!WorkState {
     if (latest.stopped_at) |at| return .{ .stopping = .{ .since = at } };
     return switch (latest.op) {
         .in_flight => |attempt| .{ .working = .{ .since = attempt.attempt_at, .compaction = latest.compaction } },
-        .waiting => |retry| if (retry.attempt == 0 or retry.attempt > max_retried_attempt) return error.CorruptStore else (WorkState{ .retrying = .{
+        .waiting => |retry| if (retry.attempt == 0 or retry_policy.isFinal(retry.attempt)) return error.CorruptStore else (WorkState{ .retrying = .{
             .since = retry.scheduled_at,
             .due_at_ms = retry.due_at_ms,
             .cause = try bounded(max_code_bytes, retry.cause),
@@ -570,7 +570,7 @@ test "inputs no writer produces are corrupt" {
         activeTurn(proposals(340), .{ .total = 1 }),
         activeTurn(proposals(340), .{ .total = 1, .unresolved = 1, .awaiting = 1, .first_awaiting = 41, .latest_resolution_at = 1 }),
         .{ .turn_id = 7, .operation_id = 19, .input_cutoff = 5, .terminal = .{ .outcome = .completed, .code = "completed", .at = 500, .position = 40 }, .op = unresolved },
-        activeTurn(.{ .waiting = .{ .scheduled_at = 1, .due_at_ms = 2, .cause = "c", .attempt = max_retried_attempt + 1 } }, .{}),
+        activeTurn(.{ .waiting = .{ .scheduled_at = 1, .due_at_ms = 2, .cause = "c", .attempt = retry_policy.maximum_attempts } }, .{}),
         activeTurn(.{ .waiting = .{ .scheduled_at = 1, .due_at_ms = 2, .cause = "c", .attempt = 0 } }, .{}),
         activeTurn(.{ .waiting = .{ .scheduled_at = 1, .due_at_ms = 2, .cause = &@as([max_code_bytes + 1]u8, @splat('x')), .attempt = 1 } }, .{}),
     }) |turn| {

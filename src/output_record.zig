@@ -61,6 +61,14 @@ pub const Record = struct {
     pub fn messageTextLength(self: *const Record) u64 {
         return if (self.tag == .part and self.kind == .message) self.decoded_length else 0;
     }
+
+    pub fn holds(self: *const Record, written: u64, digest: *const [32]u8) bool {
+        return written == self.decoded_length and std.mem.eql(u8, digest, &self.content_digest);
+    }
+
+    pub fn memberOf(self: *const Record, bag: *const Record) bool {
+        return self.tag == .member and self.scope == bag.scope;
+    }
 };
 
 pub fn encode(record: *const Record) [record_bytes]u8 {
@@ -293,5 +301,31 @@ test "only a message part adds to the decoded message text length" {
         const record: Record = .{ .tag = tag, .kind = kind, .start = 0, .length = 0, .decoded_length = 11 };
         const expected: u64 = if (tag == .part and kind == .message) 11 else 0;
         try std.testing.expectEqual(expected, record.messageTextLength());
+    };
+}
+
+test "streamed content is a record's only at its decoded length and content digest" {
+    const digest: [32]u8 = @splat(8);
+    const other: [32]u8 = @splat(9);
+    const record: Record = .{ .tag = .part, .start = 0, .length = 4, .decoded_length = 12, .content_digest = digest };
+    const empty: Record = .{ .tag = .part, .start = 0, .length = 0 };
+    const zero: [32]u8 = @splat(0);
+    const Row = struct { record: *const Record, written: u64, digest: *const [32]u8, holds: bool };
+    for ([_]Row{
+        .{ .record = &record, .written = 12, .digest = &digest, .holds = true },
+        .{ .record = &record, .written = 11, .digest = &digest, .holds = false },
+        .{ .record = &record, .written = 13, .digest = &digest, .holds = false },
+        .{ .record = &record, .written = 12, .digest = &other, .holds = false },
+        .{ .record = &record, .written = 0, .digest = &other, .holds = false },
+        .{ .record = &empty, .written = 0, .digest = &zero, .holds = true },
+        .{ .record = &empty, .written = 0, .digest = &digest, .holds = false },
+    }) |row| try std.testing.expectEqual(row.holds, row.record.holds(row.written, row.digest));
+}
+
+test "a bag's members are the member records of its own scope" {
+    for (std.enums.values(BagScope)) |bag_scope| for (std.enums.values(Tag)) |tag| for (std.enums.values(BagScope)) |scope| {
+        const bag: Record = .{ .tag = .extras, .start = 0, .length = 0, .scope = bag_scope };
+        const record: Record = .{ .tag = tag, .start = 0, .length = 0, .scope = scope };
+        try std.testing.expectEqual(tag == .member and scope == bag_scope, record.memberOf(&bag));
     };
 }

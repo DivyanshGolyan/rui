@@ -17,7 +17,9 @@ pub fn refusalEligibleSql(comptime operation: []const u8) []const u8 {
 }
 
 fn priorSql(comptime projection: []const u8, comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
-    return "(SELECT " ++ projection ++ " FROM model_call prior_effort @index(model_call_admission) JOIN session_revision prior_model ON prior_model.session_ref=prior_effort.session_ref AND prior_model.revision=prior_effort.settings_revision WHERE prior_effort.session_ref=" ++ session ++ " AND prior_effort.admission_position<" ++ boundary ++ " AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("prior_model"), request) ++ " ORDER BY prior_effort.admission_position DESC LIMIT 1)";
+    return "(SELECT " ++ projection ++ " FROM model_call prior_effort @index(model_call_admission) WHERE prior_effort.session_ref=" ++ session ++ " AND prior_effort.admission_position<" ++ boundary ++
+        " AND (SELECT 1 FROM session_revision prior_model WHERE prior_model.session_ref=prior_effort.session_ref AND prior_model.revision=prior_effort.settings_revision AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("prior_model"), request) ++ ") IS NOT NULL" ++
+        " ORDER BY prior_effort.admission_position DESC LIMIT 1)";
 }
 
 pub fn previousSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
