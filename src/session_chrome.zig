@@ -12,6 +12,7 @@ pub const Say = marks.Say;
 pub const Method = session_line.Method;
 
 pub const FooterField = @import("app_input.zig").FooterField;
+pub const EdgeView = enum { connection, model, effort, tools };
 pub const FooterFocus = @import("app_input.zig").Field;
 pub const FooterInput = @import("app_input.zig").FooterInput;
 pub const FooterDecision = @import("app_input.zig").FooterDecision;

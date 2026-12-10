@@ -14,6 +14,7 @@ on_click: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
 pressed: bool = false,
 hovered: bool = false,
 focused: bool = false,
+open: bool = false,
 
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
@@ -63,9 +64,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const max = ctx.max.size();
     const size: vxfw.Size = .{ .width = @min(self.width(), max.width), .height = @min(1, max.height) };
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
-    const control = lit.control(.{ .cursor = if (self.focused) .enter else .none, .hovered = self.hovered });
+    const control = lit.control(.{ .cursor = if (self.focused) .enter else .none, .active = self.open, .hovered = self.hovered });
     var style = if (control.tint == .hover) self.hover else self.style;
     if (control.underline) style.ul_style = .single;
+    if (control.emphasis) style.bold = true;
     @memset(surface.buffer, .{ .style = style });
     _ = print(surface, self.method, 0, 0, self.label, style, size.width);
     return surface;

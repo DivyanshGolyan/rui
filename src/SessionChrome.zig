@@ -65,6 +65,7 @@ pub const View = struct {
     facts: Identity = .{},
     notice: ?chrome.Say = null,
     notice_priority: enum { normal, recovery } = .normal,
+    open: ?chrome.EdgeView = null,
     overlay: ?@import("InputArea.zig").Panel = null,
     info_footer: ?vxfw.Widget = null,
     choice: chrome.ChoiceState = .closed,
@@ -146,6 +147,10 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.status.key.focused = view.focused == .needs;
     self.status.stop.focused = view.focused == .stop;
     self.tools.focused = view.focused == .tools;
+    self.facts.connection.open = view.open == .connection;
+    self.facts.model.open = view.open == .model;
+    self.facts.effort.open = view.open == .effort;
+    self.tools.open = view.open == .tools;
     self.status.bar = chrome.bar(.{
         .needs = view.needs,
         .progress = view.progress,
@@ -1224,4 +1229,39 @@ test "SessionChrome footer folder yields to the whole model and effort, never sq
         if (columns >= prefix + identity_cells) try std.testing.expect(std.mem.indexOf(u8, trimmed, identity) != null);
         try std.testing.expectEqual(columns >= prefix + identity_cells + 1 + folder_cells, std.mem.indexOf(u8, trimmed, long) != null);
     };
+}
+
+test "an edge control draws bold while the view it opened is shown, and plain otherwise" {
+    const Found = struct {
+        fn find(surface: vxfw.Surface, target: vxfw.Widget) ?vxfw.Surface {
+            if (surface.widget.eql(target) and surface.size.width != 0 and surface.size.height != 0) return surface;
+            for (surface.children) |child| if (find(child.surface, target)) |found| return found;
+            return null;
+        }
+    };
+    var recorder: Recorder = .{};
+    var self: Self = .init(recorder.actions());
+    var bytes: [16]u8 = undefined;
+    var editor: @import("DraftEditor.zig") = .init(&bytes);
+    var input: @import("InputArea.zig") = .{ .composer = .{ .editor = &editor } };
+    var content: AppScreen.Content = .{ .shown = undefined };
+    var transcript: @import("DocumentView.zig") = .{};
+    content.shown = transcript.widget();
+    var screen: AppScreen.Session = .{ .content = &content, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
+    for ([_]?chrome.EdgeView{ null, .model, .effort, .tools }) |open| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        self.place(&screen, &input, .{
+            .caps = .{ .unicode = true, .width = .unicode },
+            .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .background = 2 } },
+            .open = open,
+            .width = 100,
+        });
+        const frame = try screen.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 100, .height = 24 }, .cell_size = .{} });
+        const chips = [_]struct { chrome.EdgeView, *Chip }{ .{ .model, &self.facts.model }, .{ .effort, &self.facts.effort }, .{ .tools, &self.tools } };
+        for (chips) |entry| {
+            const drawn = Found.find(frame, entry[1].widget()) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(open == entry[0], drawn.readCell(0, 0).style.bold);
+        }
+    }
 }
