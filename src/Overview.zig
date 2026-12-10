@@ -5405,7 +5405,7 @@ test "SUI-104 overview End then Up shows the tail title before its age" {
             if (std.mem.indexOf(u8, try selected.line(@intCast(y)), "ABCDEFGHIJ") != null) break @intCast(y);
         } else return error.TestExpectedRow;
         const border = if (unicode) "│" else "|";
-        const want = try std.fmt.allocPrint(selected.arena.allocator(), "{s}     {s}{s}{s}   {s}", .{ border, case.prefix, if (unicode) "…" else ".", case.age, border });
+        const want = try std.fmt.allocPrint(selected.arena.allocator(), "{s}     {s}{s}{s}   {s}", .{ border, if (unicode) case.prefix else case.prefix[0 .. case.prefix.len - 2], if (unicode) "…" else "...", case.age, border });
         try std.testing.expectEqualStrings(want, try selected.line(tail_row));
         try std.testing.expectEqualDeep(tint, selected.screen.readCell(6, tail_row).?.style.bg);
     };

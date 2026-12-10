@@ -421,7 +421,7 @@ test "SUI-183 an account row shows the whole email when it fits the narrowest di
         .{ .email = "x@y", .unicode = true, .want = "|x@y" },
         .{ .email = exact, .unicode = true, .want = "|" ++ exact },
         .{ .email = over, .unicode = true, .want = "|" ++ over[0 .. max_account_cells - 1] ++ "…" },
-        .{ .email = over, .unicode = false, .want = "|" ++ over[0 .. max_account_cells - 1] ++ "." },
+        .{ .email = over, .unicode = false, .want = "|" ++ over[0 .. max_account_cells - 3] ++ "..." },
     };
     for (cases) |case| {
         const facts = [_]protocol.ConnectionFact{signedIn(served("w", "ChatGPT (device code)", .chatgpt_device, null), case.email)};

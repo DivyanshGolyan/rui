@@ -268,7 +268,7 @@ test "SH-183 how a run ended: a notice, or held until another Upgrade when the c
 
 test "ASCII spells the ellipsis and dot" {
     var buffer: [max_line_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("Checking for updates.", line(.checking, &buffer, .ascii).text);
+    try std.testing.expectEqualStrings("Checking for updates...", line(.checking, &buffer, .ascii).text);
     try std.testing.expectEqualStrings("Preparing Upgrade - restarts every eligible Host (2 found) - esc cancels", line(.{ .installing = .{ .found = .{ .host = .{ .running = 2 } } } }, &buffer, .ascii).text);
 }
 
@@ -391,7 +391,7 @@ test "update control spans every run outcome and available state" {
         for ([_]Run{ .checking, .cancelling, .{ .installing = .{ .found = .{ .host = .none } } } }) |run| {
             const busy = control("0.75.1", available, run, &buffer, script);
             try std.testing.expect(!busy.enabled and busy.tone == .quiet);
-            try std.testing.expectEqualStrings(if (script == .unicode) "Updating…" else "Updating.", busy.text);
+            try std.testing.expectEqualStrings(if (script == .unicode) "Updating…" else "Updating...", busy.text);
         }
         for (outcomes) |how| {
             const ended = control("0.75.1", available, .{ .ended = .{ .how = how, .outcome = .unchanged } }, &buffer, script);
