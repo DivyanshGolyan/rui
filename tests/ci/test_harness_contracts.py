@@ -50,10 +50,6 @@ class ObservationCodecTest(unittest.TestCase):
         self.assertEqual(len(entries), len(expected), "missing or duplicate codec field")
         self.assertEqual({int(value): name for name, value in entries}, expected)
         self.assertEqual(HOST.OBSERVATION_FIELDS, expected)
-        go = (ROOT / "tests/qualification/measurement/observation.go").read_text()
-        table = re.search(r"var observationFields = \[\.\.\.\]string\{([^}]+)\}", go)
-        self.assertIsNotNone(table, "Go qualification codec must list field IDs in order")
-        self.assertEqual(dict(enumerate(re.findall(r'"(\w+)"', table[1]))), expected)
 
     def test_frame_decodes_every_id_independent_of_field_order(self):
         values = {name: f"value-{index}" for index, name in enumerate(FIELDS)}
@@ -153,16 +149,6 @@ class TemporaryDirectoryTest(unittest.TestCase):
                      for path in sorted((ROOT / "src").rglob("*.zig"))
                      for line in path_only_handle_uses(path.read_text())]
         self.assertEqual(offenders, [], "open the directory with std.testing.tmpDir(.{ .iterate = true })")
-
-
-class QualificationEvidenceTest(unittest.TestCase):
-    def test_qualification_never_reads_stderr_phase_traces(self):
-        offenders = [
-            str(path.relative_to(ROOT))
-            for path in sorted((ROOT / "tests/qualification").rglob("*.go"))
-            if re.search(r"--test-phase-trace|trace_lost", path.read_text())
-        ]
-        self.assertEqual(offenders, [])
 
 
 FIXTURE_DIRECTORIES = ("tests/integration", "tests/qualification/direct-pty")
@@ -341,18 +327,6 @@ class FixtureEntryTest(unittest.TestCase):
                                      env=expected, capture_output=True, text=True, timeout=60)
             self.assertEqual(control.returncode, 0, control.stderr)
             self.assertEqual(json.loads(ran.read_text()), json.loads(control.stdout))
-
-    def test_go_measurements_run_through_the_exec_entry(self):
-        build = build_files.source()
-        steps = re.findall(r'const (\w+)_step = b\.step\(\s*"measure-', build)
-        self.assertGreaterEqual(len(steps), 10)
-        for name in steps:
-            self.assertRegex(build, rf"const {name} = addMeasurement\(b, ", name)
-        helper = re.search(r"\nfn addMeasurement\(.*?\n\}\n", build, re.S).group(0)
-        self.assertIn('run.addFileArg(b.path("tests/integration/host_process.py"));\n'
-                      '    run.addArgs(&.{ "exec", "env", "GOTOOLCHAIN=local", "go", "run", "-mod=readonly" });',
-                      helper)
-        self.assertEqual(build.count('"go", "run"'), 1, "a Go measurement launched outside the fixture boundary")
 
 
 class ProcessCensusTest(unittest.TestCase):

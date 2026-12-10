@@ -23,7 +23,7 @@ from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, normalize, tooling)
 from select_tests import BROAD, DIRECT, EXTRA_OWN_FILES, GRAPH, attribute, covers, tree_fixture_literals
-from qualification import LONG_GATES, NATIVE, RESOURCES, SHARDS_BESIDE_LONG_GATE, qualification, shards
+from qualification import LONG_GATES, NATIVE, SHARDS_BESIDE_LONG_GATE, qualification, shards
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 from host_process import dispose_all, wait_for
@@ -837,8 +837,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_shared_context_text_keeps_all_request_oracle_consumers(self):
         request = {"test-native", "transport-h2-integration"}
-        readers = {"codex-h2-integration", "current-facts-integration", "server-delivery-integration",
-                   "measurement-check"}
+        readers = {"codex-h2-integration", "current-facts-integration", "server-delivery-integration"}
         for path, consumers in (("src/model_instructions.txt", request | readers | {"dispatch-integration", "peer-integration"}),
                                 *((f"src/model_instructions/{name}.txt", request | readers)
                                   for name in ("luna", "terra-astra", "sol")),
@@ -846,14 +845,6 @@ class SelectionTest(unittest.TestCase):
             with self.subTest(path=path):
                 targets = set(select([path], "review", AVAILABLE)["targets"])
                 self.assertEqual({target for target in consumers if not covers(target, targets)}, set())
-
-    def test_cli_configuration_surface_runs_the_measurement_configure_contract(self):
-        for path in ("src/cli_args.zig", "src/client.zig", "src/configure_input.zig", "src/product_defaults.zig",
-                     "src/protocol.zig", "src/store/domain/configuration.zig", "openapi.json"):
-            result = select([path], "review", AVAILABLE)
-            for family in ("targets", "native_targets"):
-                with self.subTest(path=path, family=family):
-                    self.assertIn("measurement-check", result[family])
 
     def test_generated_ts_files_select_their_staleness_test(self):
         for path in ("clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts"):
@@ -1053,7 +1044,7 @@ class SelectionTest(unittest.TestCase):
         for path in ("src/cli_grammar.zig", "src/cli_option_names.zig"):
             targets = set(select([path], "review", AVAILABLE)["targets"])
             for target in ("human-cli-integration", "request-wait-integration", "admission-debug-integration",
-                           "measurement-check", "upgrade-integration", "installer-integration"):
+                           "upgrade-integration", "installer-integration"):
                 self.assertTrue(covers(target, targets), (path, target))
 
     def test_strict_paths_never_retry(self):
@@ -1605,10 +1596,9 @@ class SelectionTest(unittest.TestCase):
             self.assertTrue(setup_requirements(targets)["node"], fixture)
 
     def test_setup_installs_fixture_packages_for_any_target(self):
-        self.assertEqual(setup_requirements([]), {"go": False, "node": False, "python": False, "screen": False, "tmux": False})
-        self.assertEqual(setup_requirements(["test-logic"]), {"go": False, "node": False, "python": True, "screen": False, "tmux": False})
-        self.assertEqual(setup_requirements(["measurement-check"]), {"go": True, "node": False, "python": True, "screen": False, "tmux": False})
-        self.assertEqual(setup_requirements(["ts-client"]), {"go": False, "node": True, "python": True, "screen": False, "tmux": False})
+        self.assertEqual(setup_requirements([]), {"node": False, "python": False, "screen": False, "tmux": False})
+        self.assertEqual(setup_requirements(["test-logic"]), {"node": False, "python": True, "screen": False, "tmux": False})
+        self.assertEqual(setup_requirements(["ts-client"]), {"node": True, "python": True, "screen": False, "tmux": False})
         imported = set()
         for fixture in (Path(__file__).parents[1] / "integration").glob("*.py"):
             imported |= set(re.findall(r"(?m)^\s*(?:import|from) (h2)\b", fixture.read_text()))
@@ -1618,7 +1608,7 @@ class SelectionTest(unittest.TestCase):
     def test_artifact_producers_keep_the_screen_source_but_install_no_runtime_tools(self):
         action = Path(".github/actions/setup/fixtures/action.yml").read_text()
         selection = action.split("      run: |\n", 1)[1].split("    - name:", 1)[0]
-        targets = json.dumps(["check-full", "measurement-check", "ts-client", "upgrade-integration"])
+        targets = json.dumps(["check-full", "ts-client", "upgrade-integration"])
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "requirements"
             for part in ("compiled", "compiled-unit", "execution", "all"):
@@ -1629,7 +1619,7 @@ class SelectionTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     expected = str(part not in ("compiled", "compiled-unit")).lower()
                     self.assertEqual(dict(line.split("=") for line in output.read_text().splitlines()),
-                                     {"go": expected, "node": expected, "python": expected, "screen": "true", "tmux": expected})
+                                     {"node": expected, "python": expected, "screen": "true", "tmux": expected})
 
     def test_screen_package_is_fetched_only_for_steps_that_run_the_observer(self):
         for targets in ([], ["test-logic"], ["installer-integration"], ["ts-client"]):
@@ -1669,16 +1659,7 @@ class SelectionTest(unittest.TestCase):
             with self.subTest(targets=targets):
                 self.assertTrue(setup_requirements(targets)["tmux"])
 
-    def test_setup_uses_actual_shard_targets_without_losing_resource_go(self):
-        for platform in ("linux", "macos"):
-            for row in qualification("all", platform)["include"]:
-                with self.subTest(platform=platform, row=row["name"]):
-                    required = setup_requirements(row["targets"])
-                    if row["resource"]:
-                        self.assertTrue(required["go"])
-                        self.assertFalse(required["tmux"])
-                    elif "measurement-check" not in row["targets"]:
-                        self.assertFalse(required["go"])
+    def test_setup_uses_actual_shard_targets(self):
         for path, jobs in ((".github/workflows/check.yml", ("linux_suites", "macos_suites")),
                            (".github/workflows/qualify-macos.yml", ("qualify",))):
             workflow = Path(path).read_text()
@@ -1752,15 +1733,15 @@ fi
                         self.assertTrue(calls)
 
     def test_shards_keep_every_selected_target_and_both_full_parts(self):
-        targets = ["check-full", "codex-credential-integration", "test-full", "measurement-check"]
+        targets = ["check-full", "codex-credential-integration", "test-full", "installer-integration"]
         rows = shards(targets)["include"]
         self.assertEqual(len({row["name"] for row in rows}), len(rows))
         self.assertEqual([row["targets"] for row in rows],
                          [["check-full"], ["check-full"], ["codex-credential-integration"],
-                          ["test-full"], ["measurement-check"]])
+                          ["test-full"], ["installer-integration"]])
         self.assertEqual([batch for row in rows for batch in execution_batches(row["targets"], row["part"])],
                          [["check-full", "-Dcheck-part=execution"], ["check-full", "-Dcheck-part=callers"],
-                          ["codex-credential-integration"], ["test-full"], ["measurement-check"]])
+                          ["codex-credential-integration"], ["test-full"], ["installer-integration"]])
         self.assertEqual(shards([]), {"include": []})
 
     def test_long_gate_runs_alone_and_short_suites_share_three_shards(self):
@@ -1781,7 +1762,7 @@ fi
         self.assertTrue(all(len(row["targets"]) == 1 for row in shards(["check", *short], limit=None)["include"]))
 
     def test_macos_native_work_is_one_row_without_losing_selected_checks(self):
-        rows = qualification("native", "macos")["include"]
+        rows = qualification("macos")["include"]
         self.assertEqual(len(rows), 1, "one hosted job pays one queue, setup and artifact restore")
         row = rows[0]
         self.assertEqual((row["name"], row["part"]), ("native", "all"))
@@ -2943,17 +2924,6 @@ class SuspectAttributionTest(unittest.TestCase):
 
     def test_a_targets_own_script_or_source_is_direct(self):
         self.assertEqual(self.reach("tests/integration/bash_integration.py")["bash-integration"], DIRECT)
-
-    def test_a_go_test_under_qualification_is_its_packages_own_source(self):
-        self.assertEqual(self.reach("tests/qualification/measurement/measurement_test.go")["measurement-check"], DIRECT)
-
-    def test_measurement_own_files_are_the_qualification_go_rule(self):
-        own = EXTRA_OWN_FILES["measurement-check"]
-        for path, expected in (("tests/qualification/measurement/measurement_test.go", True),
-                               ("tests/qualification/go.mod", True), ("tests/qualification/run.sh", False),
-                               ("src/measurement.go", False)):
-            with self.subTest(path=path):
-                self.assertEqual(matches(path, own), expected)
 
     def test_the_verify_rui_skill_reaches_no_build_target_its_consumers_are_policy_tests(self):
         self.assertEqual(self.reach(".claude/skills/verify-rui/scripts/verify-rui"), {})
