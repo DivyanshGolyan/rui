@@ -36,8 +36,7 @@ TOOL_TRUST = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "PIP_CER
 TRUST_LISTS = ("SSL_CERT_DIR",)
 PASSED = (*network_variables.PROXY, "TERM", "LANG", "LC_ALL", "LC_CTYPE", "GITHUB_BASE_REF")
 TOOLS = {"zig": (("env",), re.compile(r'\blib_dir"?\s*[:=]\s*"([^"]+)"'),
-                 re.compile(r'\bzig_exe"?\s*[:=]\s*"([^"]+)"')),
-         "go": (("env", "GOROOT"), re.compile(r"^(/.*)$", re.M), Path("bin/go"))}
+                 re.compile(r'\bzig_exe"?\s*[:=]\s*"([^"]+)"'))}
 BASE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 SYSTEM_PLACES = (Path("/usr"), *(Path(entry) for entry in BASE_PATH.split(os.pathsep)))
 EXPORTED = ("+refs/remotes/origin/main:refs/remotes/origin/main", "+refs/tags/v*:refs/tags/v*")

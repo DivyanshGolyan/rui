@@ -4,14 +4,14 @@
 
 [Linux qualification](../../.github/workflows/qualify-linux.yml) runs full native gates on demand in isolated jobs.
 [Scheduled promotion](release.md#scheduled-promotion) is CI's only scheduled run.
-Full native and resource campaigns run through manual qualification on both platforms.
+Full native campaigns run through manual qualification on both platforms.
 
 A later green run alone does not prove a recurring defect fixed; retain the counterexample and name the fixing commit.
 Manual qualification reports only the requested SHA, not intermediate merges, and files no issues.
 A failed, cancelled or skipped attempt is never a pass.
 Missing evidence is not a pass.
 
-[On-demand Mac qualification](../../.github/workflows/qualify-macos.yml) runs existing targets on `macos-15` VMs: `gh workflow run qualify-macos.yml -f ref=<revision> -f suite=<suite>`.
+[On-demand Mac qualification](../../.github/workflows/qualify-macos.yml) runs existing targets on `macos-15` VMs: `gh workflow run qualify-macos.yml -f ref=<revision>`.
 Gates execute fresh.
 Replay a named case on one Apple Silicon worker with `gh workflow run qualify-macos.yml -f ref=<revision> -f witness=configure-current`. Use `configure-receipt` for the Configure receipt case.
 With `-f promotion_run=<run-id>`, the replay checks the exact revision and verifies the release executable and observer from that main Promote run. Omit the run ID to build only the human CLI fixture inputs on the replay worker.
@@ -51,8 +51,6 @@ zig build -Doptimize=ReleaseSafe -j2 --summary all
 
 ## Measurement and release evidence
 
-Go is measurement-only; its version and modules are pinned in `tests/qualification/go.mod` and `go.sum`.
-Before `zig build measure-*`, run `GOTOOLCHAIN=local go -C tests/qualification mod download`, then `zig build measurement-check`.
 Classify unused, conditional and test declarations and remove obsolete interfaces.
 Never label interrupted or unrun checks passed.
 
@@ -83,7 +81,7 @@ Native Mac live C-linked fuzzing fails at link with the stock Zig 0.17 compiler 
 These rules define the workload behind the [Host targets](../contracts/resources.md#resources-and-accepted-host-qualification-targets):
 
 - **Capacity:** 100 model Operations live at once, each completing its original result and releasing scratch and custody, in two fill and drain rounds on one Host. Keep 1, 8 and 16 capacity baselines with independent payload, item, history-growth and failure checks. A 1,000-capacity model, Bash, Edit and mixed proof belongs to finished-product qualification.
-- **Repeated work:** `zig build measure-repeat-work` runs 20 six-second waves on one Host across 100 stable Sessions. The 25,000,000-byte target applies to every wave. Snapshots (`heap --noContent -s`, `vmmap -summary`) after each drain are diagnostics, not additive counters; a missing tool is reported as unavailable, not zero. Retained-idle deltas need attribution before a stable-churn claim. Obsolete request encodings do not qualify.
+- **Repeated work:** 20 six-second waves on one Host across 100 stable Sessions. The 25,000,000-byte target applies to every wave. Snapshots (`heap --noContent -s`, `vmmap -summary`) after each drain are diagnostics, not additive counters; a missing tool is reported as unavailable, not zero. Retained-idle deltas need attribution before a stable-churn claim. Obsolete request encodings do not qualify.
 - **Pacing:** 260-byte SSE records at nominally 30 events per second per stream (100 at capacity 100) across 60 seconds: exactly 1,800 or 6,000 events per stream, none dropped, delivery after all streams are ready. Delivery duration, achieved rate and gaps are diagnostics; a run with jitter qualifies only the observed workload. The 120-second collection bound is a test timeout, not a throughput promise.
 - **CPU:** exclude the provider fixture from Rui totals but record it; its populations must drive representative transport allocations inside Rui. The first Host CPU read is no earlier than second 10 and the second no earlier than second 50. Divide by the interval from the first read's finish to the second read's start (at least 40 seconds), and finish the second read before any stream completes. Report both read brackets and the delivery duration; missing overlap evidence leaves average CPU unqualified. Measure complete-work CPU from admission through result audit and release without an idle tail; report tool or mixed CPU separately.
 - **Controls:** keep 100 live model Operations before each control sample and replace cancelled work. Include exact interruption and Session stop, inspect saved outcomes and verify cleanup; keep inspection and import-contention checks. Report physical cleanup apart from acknowledgement, and retry discovery apart from dispatch.

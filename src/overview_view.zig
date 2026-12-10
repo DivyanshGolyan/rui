@@ -4512,7 +4512,7 @@ fn searchPresentation(state: *const State) ?@import("overview_search.zig").Prese
 
 fn searchNotice(search: @import("overview_search.zig").Presentation) ?[]const u8 {
     if (search.limited) return "Limit: 1024 sessions";
-    if (search.catching_up) return "Indexing · Ctrl+R refresh";
+    if (search.catching_up) return "Indexing · ctrl+r refresh";
     return null;
 }
 
@@ -4624,7 +4624,7 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
         const message: []const u8 = switch (search.status) {
             .idle => "",
             .loading => "Searching…",
-            .ready => if (search.catching_up) "Indexing · Ctrl+R refresh" else "No matching sessions",
+            .ready => if (search.catching_up) "Indexing · ctrl+r refresh" else "No matching chats",
             .building => "Search index is building",
             .failed => "Search failed",
             .unsupported => "Search is unavailable",
@@ -12731,7 +12731,7 @@ test "overview search renders result lines and search control" {
     const notice = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
     const first = (try Lines.at(a, &state, 1, 40, .{}, 0)).?;
     const second = (try Lines.at(a, &state, 2, 40, .{}, 0)).?;
-    try std.testing.expect((try styleOf(notice.segments, "Indexing · Ctrl+R refresh")).colour == .quiet);
+    try std.testing.expect((try styleOf(notice.segments, "Indexing · ctrl+r refresh")).colour == .quiet);
     const drawn: Click = .{ .search_result = .{ .generation = indexing.generation, .target = row.target } };
     try std.testing.expectEqual(drawn, first.target.?);
     try std.testing.expectEqual(drawn, second.target.?);
@@ -12741,7 +12741,7 @@ test "overview search renders result lines and search control" {
     const empty = search.step(.take_work).work.?;
     _ = search.step(.{ .answered = .{ .work = empty, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } });
     const empty_line = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
-    try std.testing.expect((try styleOf(empty_line.segments, "No matching sessions")).colour == .quiet);
+    try std.testing.expect((try styleOf(empty_line.segments, "No matching chats")).colour == .quiet);
 }
 
 test "a search result bolds every query word its excerpt shows, and only those, at any width" {

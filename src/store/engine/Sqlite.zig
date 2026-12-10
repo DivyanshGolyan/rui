@@ -9,6 +9,7 @@ const store_schema = @import("../schema.zig");
 const sqlite = @import("../sqlite.zig");
 const api = @import("../../session_search.zig");
 const search_cursor = @import("../../session_search_cursor.zig");
+const corpus_window = @import("../../corpus_window.zig");
 const pages = @import("../../os/pages.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const store_core = @import("../Store.zig");
@@ -679,23 +680,17 @@ const Corpus = struct {
                 const count = try reader.readWithAccess(read_context, self.progress.offset, &self.buffer);
                 if (count == 0) return error.CorruptStore;
                 self.budget -= count;
-                var start: usize = 0;
-                if (self.progress.skipping) while (start < count and wordByte(self.buffer[start])) {
-                    start += 1;
-                };
-                var end = count;
-                if (self.progress.offset + count < length) {
-                    while (end > start and wordByte(self.buffer[end - 1])) end -= 1;
+                switch (corpus_window.of(self.buffer[0..count], self.progress.skipping, self.progress.offset + count < length)) {
+                    .skip => {
+                        self.progress.skipping = true;
+                        self.progress.offset += count;
+                    },
+                    .index => |span| {
+                        try self.chunk(field, part, self.progress.offset + span.start, self.buffer[span.start..span.end], false);
+                        self.progress.skipping = false;
+                        self.progress.offset += span.end;
+                    },
                 }
-                if (end == start) {
-                    // A whole window of a single word cannot match a bounded query.
-                    self.progress.skipping = true;
-                    self.progress.offset += count;
-                    continue;
-                }
-                try self.chunk(field, part, self.progress.offset + start, self.buffer[start..end], false);
-                self.progress.skipping = false;
-                self.progress.offset += end;
             }
             self.finishField();
         }

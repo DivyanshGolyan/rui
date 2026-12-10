@@ -1,4 +1,5 @@
 const std = @import("std");
+const pressure_limit = @import("pressure_limit.zig");
 
 pub const Purpose = enum { assistant_response, compaction };
 
@@ -176,7 +177,7 @@ pub const Weighing = union(enum) {
         const limit = compacting orelse return .unguarded;
         return switch (pressure) {
             .over => .compact,
-            .weighed => if (preparation.matching and preparation.ready) .prepared else .{ .candidate = limit },
+            .weighed => if (preparation.matching and preparation.ready) .prepared else .{ .candidate = pressure_limit.stored(limit) },
         };
     }
 };
@@ -374,7 +375,8 @@ test "an admission inside the compacting band compacts when over, uses a matchin
         .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = stale, .expected = .{ .candidate = 40 } },
         .{ .purpose = .assistant_response, .compacting = 40, .pressure = .weighed, .preparation = unready, .expected = .{ .candidate = 40 } },
         .{ .purpose = .assistant_response, .compacting = 0, .pressure = .weighed, .preparation = none, .expected = .{ .candidate = 0 } },
-        .{ .purpose = .assistant_response, .compacting = std.math.maxInt(u64), .pressure = .weighed, .preparation = none, .expected = .{ .candidate = std.math.maxInt(u64) } },
+        .{ .purpose = .assistant_response, .compacting = std.math.maxInt(i64), .pressure = .weighed, .preparation = none, .expected = .{ .candidate = std.math.maxInt(i64) } },
+        .{ .purpose = .assistant_response, .compacting = std.math.maxInt(u64), .pressure = .weighed, .preparation = none, .expected = .{ .candidate = std.math.maxInt(i64) } },
     };
     for (cases) |case| try std.testing.expectEqual(case.expected, Weighing.of(case.purpose, case.compacting, case.pressure, case.preparation));
 }

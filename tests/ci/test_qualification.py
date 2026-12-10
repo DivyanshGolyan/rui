@@ -53,13 +53,11 @@ class MatrixIdentityTest(unittest.TestCase):
                               [(target, group["part"]) for group in packed["groups"] for target in group["targets"]])
         self.assertEqual(pack_promotion_callers({"include": result}), {"include": result})
 
-    def test_macos_emits_one_native_row_beside_resource_rows(self):
-        targets = ["check-full", "test-logic", "admission-debug-integration", "measure-repeat-work"]
+    def test_macos_emits_one_native_row(self):
+        targets = ["check-full", "test-logic", "admission-debug-integration"]
         rows = shards(targets, "macos", mysql_suites=set())["include"]
         self.assertEqual([(row["name"], row["targets"], row["part"]) for row in rows],
-                         [("native", ["check-full", "test-logic", "admission-debug-integration"], "all"),
-                          ("measure-repeat-work", ["measure-repeat-work"], "all")])
-        self.assertEqual(sum(1 for row in rows if not row["resource"]), 1)
+                         [("native", ["check-full", "test-logic", "admission-debug-integration"], "all")])
         self.assertEqual(matrix_targets("native"), (("native", "all"),))
 
     def test_isolation_classifies_only_compatible_work(self):
@@ -81,7 +79,7 @@ class MatrixIdentityTest(unittest.TestCase):
                                      lane if part == admitted_part else None)
 
     def test_client_pair_preserves_the_exact_original_suite_and_provisioning(self):
-        for companions in ({'human-cli-integration'}, ISOLATED_CLI_TARGETS - {'test-logic', 'measurement-check'},
+        for companions in ({'human-cli-integration'}, ISOLATED_CLI_TARGETS - {'test-logic'},
                            ISOLATED_CLI_TARGETS):
             for extra in ([], ['upgrade-integration']):
                 with self.subTest(companions=companions, extra=extra):
