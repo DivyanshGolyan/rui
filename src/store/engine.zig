@@ -40,6 +40,7 @@ pub const Failure = error{
     TooManyPositionClaims,
     ContentNotInserted,
     ColumnRuleRefused,
+    CheckFailedAfterCommit,
 };
 
 pub const ContentHost = struct {
@@ -140,11 +141,25 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn guard(e: *Engine, comptime at_most: bool, rows: u64, commit_may_ride: bool) bool {
+    pub inline fn commitSent(e: *const Engine) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.guard(at_most, rows, commit_may_ride),
+            .mysql => |*s| s.commitSent(),
         };
+    }
+
+    pub inline fn fenceAfterCommit(e: *Engine) Failure {
+        return switch (e.*) {
+            .sqlite => unreachable,
+            .mysql => |*s| s.fenceAfterCommit(),
+        };
+    }
+
+    pub inline fn keepCommitOut(e: *Engine) void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| s.keepCommitOut(),
+        }
     }
 
     pub inline fn appendCommit(e: *Engine) bool {

@@ -139,11 +139,8 @@ pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
 
 pub const Summaries = struct { count: usize = 0, first: ?usize = null, last: ?usize = null };
 
-pub const mark_glyphs = [_][]const u8{ more_lines.mark, "▸", "▾" };
-
 pub fn startsWithMark(bytes: []const u8) bool {
-    for (mark_glyphs) |glyph| if (std.mem.startsWith(u8, bytes, glyph)) return true;
-    return false;
+    return std.mem.startsWith(u8, bytes, more_lines.mark);
 }
 
 const LinkEvent = union(enum) { open, close: struct { empty: bool }, reset };

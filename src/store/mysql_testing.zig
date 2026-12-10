@@ -940,7 +940,7 @@ pub const live_guard = rsql.Write(.{
 pub const live_insert = rsql.Write(.{
     .sql = "INSERT INTO content(content_id,digest,byte_length,payload,private) VALUES(?1,?2,?3,zeroblob(?3),0)",
     .Args = struct { id: u64, digest: [32]u8, length: u64 = 0 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.LiveGuard } },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 pub fn openLive(storage: *Store, tmp: *std.testing.TmpDir) !void {
@@ -1383,25 +1383,19 @@ const LiveInsert = struct {
     storage: *Store,
     id: u64,
     touch: ?u64 = null,
-    round: bool = false,
+    refuse: ?u64 = null,
     room: ?usize = null,
     limit: ?usize = null,
-    count: live_count.Result = undefined,
 
     pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
-        if (ran == 0) {
-            r.write(live_insert, .{ .id = b.id, .digest = protocol.contentDigest(std.mem.asBytes(&b.id)), .length = 0 });
-            if (b.round) {
-                r.read(live_count, .{ .id = b.id }, &b.count);
-                return .round;
-            }
-        }
+        if (ran == 0) r.write(live_insert, .{ .id = b.id, .digest = protocol.contentDigest(std.mem.asBytes(&b.id)), .length = 0 });
         if (b.room) |room| {
             const wire_connection = &b.storage.engine.mysql.state.connection;
             b.limit = wire_connection.batch_limit;
             wire_connection.batch_limit = b.limit.? - (wire_connection.batchRoom() - room);
         }
         if (b.touch) |other| r.write(live_touch, .{ .id = other });
+        if (b.refuse) |other| r.write(live_refuse, .{ .id = other });
         return .commit;
     }
 
@@ -1427,46 +1421,56 @@ test "store.mysql live a lone write sends its transaction, its writes and its CO
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     const state = storage.engine.mysql.state;
-    var before = state.connection.queries;
+    const before = state.connection.queries;
     try storage.queue().write(insertTouching, .{ &storage, 9000400, 9000400 });
     try std.testing.expectEqual(before + 1, state.connection.queries);
     try std.testing.expect(!storage.engine.mysql.inTransaction());
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000400", .{}));
-    const seq = state.commit_seq;
-    before = state.connection.queries;
-    try std.testing.expectError(error.LiveGuard, storage.queue().write(insertTouching, .{ &storage, 9000401, 9000499 }));
-    try std.testing.expectEqual(before + 2, state.connection.queries);
-    try std.testing.expect(!storage.isFenced());
-    try std.testing.expectEqual(seq, state.commit_seq);
-    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
-    try storage.queue().write(insertTouching, .{ &storage, 9000402, 9000400 });
-    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000402", .{}));
 }
 
-fn insertThenTouch(storage: *Store, id: u64, other: u64, room: usize) !void {
+fn insertRefused(storage: *Store, id: u64, other: u64) !void {
     const entry = try store_core.enter(storage, .none);
     defer entry.release();
-    var insert: LiveInsert = .{ .storage = storage, .id = id, .touch = other, .round = true, .room = room };
+    var insert: LiveInsert = .{ .storage = storage, .id = id, .refuse = other };
     return insert.run(&entry, error{LiveGuard});
 }
 
-test "store.mysql live a write the batch cannot guard never shares its message with COMMIT" {
+test "store.mysql live a write whose count is a refusal keeps COMMIT out of its message, and its refusal saves nothing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
-    var room: usize = 40;
-    var id: u64 = 9000700;
-    while (room <= 280) : (room += 24) {
-        try std.testing.expectError(error.LiveGuard, storage.queue().write(insertThenTouch, .{ &storage, id, 9000799, room }));
-        try std.testing.expect(!storage.isFenced());
-        try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
-        try storage.queue().write(insertThenTouch, .{ &storage, id, id, room });
-        try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
-        id += 1;
-    }
+    const state = storage.engine.mysql.state;
+    try storage.queue().write(insertTouching, .{ &storage, 9000402, 9000402 });
+    const seq = state.commit_seq;
+    var before = state.connection.queries;
+    try std.testing.expectError(error.LiveGuard, storage.queue().write(insertRefused, .{ &storage, 9000403, 9000499 }));
+    try std.testing.expectEqual(before + 2, state.connection.queries);
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000403", .{}));
+    before = state.connection.queries;
+    try storage.queue().write(insertRefused, .{ &storage, 9000404, 9000402 });
+    try std.testing.expectEqual(before + 2, state.connection.queries);
+    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000404", .{}));
+}
+
+test "store.mysql live a write whose check fails after its COMMIT ran fences the Store, and the save stands" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch |err| {
+        std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
+    };
+    const queries = &storage.engine.mysql.state.connection.queries;
+    const before = queries.*;
+    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(insertTouching, .{ &storage, 9000401, 9000499 }));
+    try std.testing.expectEqual(before + 1, queries.*);
+    try std.testing.expect(storage.isFenced());
+    try std.testing.expectEqual(error.CheckFailedAfterCommit, storage.engine.mysql.state.failure.?);
+    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
 }
 
 test "store.mysql live a lone write saved with every answer lost still counts as a change" {
@@ -1534,11 +1538,6 @@ test "store.mysql live a lone write's message carries the dispatch survey the Ho
     try storage.queue().write(insertHeld, .{ &storage, 9000802 });
     _ = try storage.dispatchWork(true, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expectEqual(before + 2, queries.*);
-    before = queries.*;
-    try std.testing.expectError(error.LiveGuard, storage.queue().write(insertTouching, .{ &storage, 9000803, 9000899 }));
-    _ = try storage.dispatchWork(true, .{ .free_credit = .one, .mcp_open = true });
-    try std.testing.expectEqual(before + 3, queries.*);
-    try std.testing.expect(!storage.isFenced());
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try storage.queue().write(insertHeld, .{ &storage, 9000804 });
     const Writer = struct {
@@ -1686,6 +1685,11 @@ pub fn liveBackupFence(comptime column: []const u8) !void {
 }
 
 const live_touch = rsql.Write(.{
+    .sql = "UPDATE content SET private=private WHERE content_id=?1",
+    .Args = struct { id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+const live_refuse = rsql.Write(.{
     .sql = "UPDATE content SET private=private WHERE content_id=?1",
     .Args = struct { id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.LiveGuard } },
@@ -2131,7 +2135,7 @@ fn singleTouchHeld(storage: *Store, id: u64) !void {
     return transition.apply(storage, LiveSingle, .{ .storage = storage, .write = .{ .touch = id } }, .{});
 }
 
-test "store.mysql live lone single writes guard their shared COMMIT and payload lowering keeps it batched" {
+test "store.mysql live lone single writes share their COMMIT and payload lowering keeps it batched" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -2143,13 +2147,6 @@ test "store.mysql live lone single writes guard their shared COMMIT and payload 
     var before = state.connection.queries;
     try storage.queue().write(singleTouchHeld, .{ &storage, 9000800 });
     try std.testing.expectEqual(before + 1, state.connection.queries);
-    const seq = state.commit_seq;
-    before = state.connection.queries;
-    try std.testing.expectError(error.LiveGuard, storage.queue().write(singleTouchHeld, .{ &storage, 9000899 }));
-    try std.testing.expectEqual(before + 2, state.connection.queries);
-    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
-    try std.testing.expect(!storage.isFenced());
-    try std.testing.expect(!storage.engine.inTransaction());
 
     const Payload = struct {
         pub const Guards = error{LiveGuard};

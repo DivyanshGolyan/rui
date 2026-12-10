@@ -56,7 +56,7 @@ fn foundWith(arena: Allocator, shell: []const u8, other: []const u8) ![]const Di
     }, "src/main.zig");
     const all = try References.collect(arena, &loaded.sources, &loaded.items);
     const refs = try TestCode.production(arena, &loaded.sources, &loaded.items, all);
-    return ShellDecision.check(arena, &loaded.sources, &loaded.items, refs, null);
+    return ShellDecision.check(arena, &loaded.sources, &loaded.items, refs, try TestCode.reachedOnlyFromTests(arena, &loaded.sources, &loaded.items, all), null);
 }
 
 fn expectKeys(arena: Allocator, want: []const []const u8, shell: []const u8) !void {
@@ -257,6 +257,19 @@ test "an I/O helper that only one I/O function in its file calls counts toward t
         "pub fn route(io: std.Io, command: Command, n: u8) !void {\n" ++ six ++ "\n    switch (command) {\n        .read => |r| try onRead(io, r),\n        .write => |*w| return onWrite(io, w),\n    }\n}\n");
 }
 
+test "a test-only caller does not stop an I/O helper folding into its one production caller; a second production caller does" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "pub fn go() void {}\nconst std = @import(\"std\");\n" ++
+        "fn part(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ eleven ++ "\n    return 0;\n}\n" ++
+        "pub fn split(io: std.Io, n: u8) u8 {\n    return part(io, n);\n}\n";
+    try expectKeys(arena.allocator(), &.{"shell.split"}, head ++
+        "fn driver(io: std.Io) u8 {\n    return part(io, 0);\n}\n" ++
+        "test \"fixture\" {\n    _ = driver(undefined);\n}\n");
+    try expectKeys(arena.allocator(), &.{"shell.part"}, head ++
+        "pub fn also(io: std.Io) u8 {\n    return part(io, 0);\n}\n");
+}
+
 test "an I/O helper in another file is that module's own and never folds into its caller" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -301,4 +314,118 @@ test "folding over the rest of the call shapes" {
     try expectKeys(arena.allocator(), &.{"shell.block"}, head ++
         "fn step(io: std.Io, n: u8) !void {\n    _ = io;\n" ++ six ++ "\n}\n" ++
         "pub fn block(io: std.Io, n: u8) !void {\n" ++ six ++ "\n    switch (n) {\n        0 => {\n            try step(io, n);\n        },\n        else => {},\n    }\n}\n");
+}
+
+fn expectDecisions(arena: Allocator, head: []const u8, params: []const u8, shape: []const u8, want: usize) !void {
+    return expectDecisionsWith(arena, head, params, shape, want, "pub fn touch(n: u8) void {\n    _ = n;\n}\n");
+}
+
+fn expectDecisionsWith(arena: Allocator, head: []const u8, params: []const u8, shape: []const u8, want: usize, other: []const u8) !void {
+    errdefer std.debug.print("shape: {s}\nwant: {d}\n", .{ shape, want });
+    for ([_]usize{ 0, 1 }) |extra| {
+        var body: std.Io.Writer.Allocating = .init(arena);
+        for (0..10 - want + extra) |i| try body.writer.print("    if (n == {d}) return {d};\n", .{ i + 1, i + 1 });
+        const source = try std.fmt.allocPrint(arena, "{s}pub fn shaped(io: std.Io, n: u8{s}) !u8 {{\n{s}    {s}\n    return 0;\n}}\n", .{ head, params, body.written(), shape });
+        const keys: []const []const u8 = if (extra == 1) &.{"shell.shaped"} else &.{};
+        try expectKeysWith(arena, keys, source, other);
+    }
+}
+
+test "a condition over comptime parameters, type names and literals decides nothing; one that reads a run-time value still counts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "const std = @import(\"std\");\n" ++
+        "const other = @import(\"other.zig\");\n" ++
+        "pub fn go() void {}\n" ++
+        "fn get(io: std.Io) !u8 {\n    _ = io;\n    return 1;\n}\n" ++
+        "fn noop() void {}\n" ++
+        "const Bytes = struct { bytes: []const u8 };\n" ++
+        "var global_flag = false;\n";
+    const params = ", comptime T: type, comptime schema: bool, comptime limit: u8, Plain: type";
+    const Case = struct { shape: []const u8, want: usize };
+    const cases = [_]Case{
+        .{ .shape = "if (T == Bytes) noop();", .want = 0 },
+        .{ .shape = "if (T == []const u8 or T == Bytes) noop();", .want = 0 },
+        .{ .shape = "if (T == other.Thing) noop();", .want = 0 },
+        .{ .shape = "if (T == u8) noop() else if (T != bool) noop();", .want = 0 },
+        .{ .shape = "if (schema) noop();", .want = 0 },
+        .{ .shape = "if (!schema and limit != 0) noop();", .want = 0 },
+        .{ .shape = "if (@hasDecl(T, \"uses_now\") or @hasField(T, \"bytes\")) noop();", .want = 0 },
+        .{ .shape = "if (@typeInfo(T).int.signedness == .signed) noop();", .want = 0 },
+        .{ .shape = "if (Plain == Bytes) noop();", .want = 0 },
+        .{ .shape = "switch (@typeInfo(T)) {\n        .int => noop(),\n        else => {},\n    }", .want = 0 },
+        .{ .shape = "const both = schema and limit == 3;\n    _ = both;", .want = 0 },
+        .{ .shape = "if (comptime schema and limit == 3) noop();", .want = 0 },
+        .{ .shape = "switch (comptime other.Thing.count) {\n        0 => noop(),\n        else => {},\n    }", .want = 0 },
+        .{ .shape = "if (schema and n > 0) noop();", .want = 2 },
+        .{ .shape = "if (T == Bytes and n == 0) noop();", .want = 2 },
+        .{ .shape = "const copied = n;\n    if (copied == 0) noop();", .want = 1 },
+        .{ .shape = "if (n == limit) noop();", .want = 1 },
+        .{ .shape = "if (global_flag) noop();", .want = 1 },
+        .{ .shape = "if (other.Thing.count == 0) noop();", .want = 1 },
+        .{ .shape = "if (T.count == 0) noop();", .want = 1 },
+        .{ .shape = "if (@sizeOf(T) == 4) noop();", .want = 1 },
+        .{ .shape = "if (T == Bytes) {\n        if (n == 0) noop();\n    }", .want = 1 },
+        .{ .shape = "switch (@typeInfo(T)) {\n        .int => |info| if (info.signedness == .signed) noop(),\n        else => {},\n    }", .want = 1 },
+        .{ .shape = "switch (n) {\n        0 => noop(),\n        else => {},\n    }", .want = 1 },
+        .{ .shape = "_ = get(io) catch if (schema) 0 else 1;", .want = 1 },
+    };
+    const other = "pub const Thing = struct {\n    pub var count: u8 = 0;\n    bytes: []const u8,\n};\n";
+    for (cases) |case| try expectDecisionsWith(arena.allocator(), head, params, case.shape, case.want, other);
+}
+
+test "token-identical catch handlers in one function count once; differing, classifying or separate ones each count" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "const std = @import(\"std\");\n" ++
+        "pub fn go() void {}\n" ++
+        "fn get(io: std.Io) !u8 {\n    _ = io;\n    return 1;\n}\n" ++
+        "fn fail(err: anyerror) u8 {\n    _ = err;\n    return 0;\n}\n";
+    const Case = struct { shape: []const u8, want: usize };
+    const cases = [_]Case{
+        .{ .shape = "_ = get(io) catch return 0;\n    _ = get(io) catch return 0;\n    _ = get(io) catch return 0;", .want = 1 },
+        .{ .shape = "_ = get(io) catch |err| return fail(err);\n    _ = get(io) catch |err| return fail(err);", .want = 1 },
+        .{ .shape = "_ = get(io) catch if (n == 0) return 0 else return 1;\n    _ = get(io) catch if (n == 0) return 0 else return 1;", .want = 2 },
+        .{ .shape = "_ = get(io) catch return 0;\n    _ = (try get(io)) orelse 0;\n    _ = get(io) catch return 0;", .want = 2 },
+        .{ .shape = "_ = get(io) catch return 0;\n    _ = get(io) catch return 1;", .want = 2 },
+        .{ .shape = "_ = get(io) catch |err| return fail(err);\n    _ = get(io) catch |e| return fail(e);", .want = 2 },
+        .{ .shape = "_ = get(io) catch return 0;\n    _ = get(io) catch return 0;\n    _ = get(io) catch return 1;", .want = 2 },
+        .{ .shape = "_ = get(io) catch |err| switch (err) {\n        error.Overflow => return 0,\n        else => return 1,\n    };\n    _ = get(io) catch |err| switch (err) {\n        error.Overflow => return 0,\n        else => return 1,\n    };", .want = 4 },
+        .{ .shape = "_ = get(io) catch |err| if (err == error.Overflow) return 0 else return 1;\n    _ = get(io) catch |err| if (err == error.Overflow) return 0 else return 1;", .want = 4 },
+        .{ .shape = "_ = get(io) catch .unreadable;\n    _ = get(io) catch .unreadable;\n    _ = get(io) catch return 0;", .want = 1 },
+    };
+    for (cases) |case| try expectDecisions(arena.allocator(), head, "", case.shape, case.want);
+    try expectKeys(arena.allocator(), &.{ "shell.first", "shell.second" }, head ++
+        "pub fn first(io: std.Io, n: u8) !u8 {\n" ++ ten ++ "\n    _ = get(io) catch return 0;\n    return 0;\n}\n" ++
+        "pub fn second(io: std.Io, n: u8) !u8 {\n" ++ ten ++ "\n    _ = get(io) catch return 0;\n    return 0;\n}\n");
+}
+
+test "a function that only test declarations and test code reach is test code; one production reaches, or nobody calls, still counts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "const std = @import(\"std\");\n" ++
+        "pub fn go() void {\n    _ = shared(undefined, 0);\n}\n" ++
+        "pub fn also() void {\n    _ = shared(undefined, 1);\n}\n";
+    const io_body = "    _ = io;\n" ++ eleven ++ "\n    return 0;\n}\n";
+    try expectKeys(arena.allocator(), &.{ "shell.Probe.probe", "shell.orphan", "shell.ping", "shell.shared" }, head ++
+        "fn fixture(io: std.Io, n: u8) u8 {\n" ++ io_body ++
+        "fn deep(io: std.Io, n: u8) u8 {\n" ++ io_body ++
+        "fn driver(io: std.Io) u8 {\n    _ = deep(io, 0);\n    _ = deep(io, 1);\n    return 0;\n}\n" ++
+        "const Fake = struct {\n    io: std.Io,\n    fn read(self: *Fake, n: u8) u8 {\n        const io = self.io;\n" ++ io_body ++ "};\n" ++
+        "fn tabled(io: std.Io, n: u8) u8 {\n" ++ io_body ++
+        "const table = [_]*const fn (std.Io, u8) u8{tabled};\n" ++
+        "fn shared(io: std.Io, n: u8) u8 {\n" ++ io_body ++
+        "pub fn orphan(io: std.Io, n: u8) u8 {\n" ++ io_body ++
+        "fn ping(io: std.Io, n: u8) u8 {\n    _ = pong(io, n);\n" ++ io_body ++
+        "fn pong(io: std.Io, n: u8) u8 {\n    _ = ping(io, n);\n    return 0;\n}\n" ++
+        "const Probe = struct {\n    io: std.Io,\n    fn probe(self: *Probe, n: u8) u8 {\n        const io = self.io;\n" ++ io_body ++ "};\n" ++
+        "pub fn drive(thing: anytype) void {\n    _ = thing.probe(0);\n}\n" ++
+        "test \"fixtures\" {\n" ++
+        "    _ = fixture(undefined, 0);\n" ++
+        "    _ = driver(undefined);\n" ++
+        "    var fake: Fake = .{ .io = undefined };\n    _ = fake.read(0);\n" ++
+        "    _ = table[0](undefined, 0);\n" ++
+        "    _ = shared(undefined, 0);\n" ++
+        "    var probe: Probe = .{ .io = undefined };\n    _ = probe.probe(0);\n" ++
+        "}\n");
 }
