@@ -10,11 +10,6 @@ pub const Input = struct {
     retry_after_deadline_ms: ?i64 = null,
 };
 
-pub const Decision = union(enum) {
-    schedule_at_ms: i64,
-    exhausted,
-};
-
 pub fn isFinal(attempt_ordinal: u64) bool {
     return attempt_ordinal >= maximum_attempts;
 }
@@ -26,7 +21,7 @@ pub fn validateWaits(waits_ms: Waits, now_ms: i64) error{InvalidRetryWait}!void 
     }
 }
 
-pub fn decide(attempt_ordinal: u64, input: Input, now_ms: i64, random: u64) !Decision {
+pub fn check(attempt_ordinal: u64, input: Input) error{ InvalidAttemptOrdinal, InvalidRetryWait }!void {
     if (attempt_ordinal == 0 or attempt_ordinal > maximum_attempts) {
         return error.InvalidAttemptOrdinal;
     }
@@ -36,7 +31,11 @@ pub fn decide(attempt_ordinal: u64, input: Input, now_ms: i64, random: u64) !Dec
     if (input.retry_after_ms) |retry_after_ms| {
         if (retry_after_ms > std.math.maxInt(i64)) return error.InvalidRetryWait;
     }
-    if (isFinal(attempt_ordinal)) return .exhausted;
+}
+
+pub fn dueAt(attempt_ordinal: u64, input: Input, now_ms: i64, random: u64) error{ InvalidAttemptOrdinal, InvalidRetryWait, Overflow }!i64 {
+    try check(attempt_ordinal, input);
+    if (isFinal(attempt_ordinal)) return error.InvalidAttemptOrdinal;
     const index: usize = @intCast(attempt_ordinal - 1);
     var due_at_ms = try std.math.add(i64, now_ms, @intCast(input.waits_ms[index]));
     if (input.retry_after_ms) |delay_ms| {
@@ -45,34 +44,34 @@ pub fn decide(attempt_ordinal: u64, input: Input, now_ms: i64, random: u64) !Dec
     }
     due_at_ms = @max(due_at_ms, input.retry_after_deadline_ms orelse 0);
     const jitter_ms: i64 = @intCast(1 + random % @max(1, input.waits_ms[index] / 4));
-    return .{ .schedule_at_ms = due_at_ms +| jitter_ms };
+    return due_at_ms +| jitter_ms;
 }
 
-test "model retry decision applies configured waits Retry-After and exhaustion" {
+test "a retry is due after its configured wait or Retry-After, and the final attempt has no next one" {
     const defaults = Input{ .waits_ms = default_waits_ms };
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = 2_001 }, try decide(1, defaults, 0, 0));
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = 4_001 }, try decide(2, defaults, 0, 0));
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = 8_001 }, try decide(3, defaults, 0, 0));
-    try std.testing.expectEqual(Decision.exhausted, try decide(4, defaults, 0, 0));
+    try std.testing.expectEqual(@as(i64, 2_001), try dueAt(1, defaults, 0, 0));
+    try std.testing.expectEqual(@as(i64, 4_001), try dueAt(2, defaults, 0, 0));
+    try std.testing.expectEqual(@as(i64, 8_001), try dueAt(3, defaults, 0, 0));
+    try std.testing.expectError(error.InvalidAttemptOrdinal, dueAt(4, defaults, 0, 0));
 
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = 6_001 }, try decide(2, .{
+    try std.testing.expectEqual(@as(i64, 6_001), try dueAt(2, .{
         .waits_ms = defaults.waits_ms,
         .retry_after_ms = 6_000,
     }, 0, 0));
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = 8_001 }, try decide(3, .{
+    try std.testing.expectEqual(@as(i64, 8_001), try dueAt(3, .{
         .waits_ms = defaults.waits_ms,
         .retry_after_ms = 6_000,
     }, 0, 0));
 
-    try std.testing.expectError(error.InvalidAttemptOrdinal, decide(0, defaults, 0, 0));
-    try std.testing.expectError(error.InvalidAttemptOrdinal, decide(5, defaults, 0, 0));
-    try std.testing.expectError(error.InvalidRetryWait, decide(1, .{
+    try std.testing.expectError(error.InvalidAttemptOrdinal, dueAt(0, defaults, 0, 0));
+    try std.testing.expectError(error.InvalidAttemptOrdinal, dueAt(5, defaults, 0, 0));
+    try std.testing.expectError(error.InvalidRetryWait, dueAt(1, .{
         .waits_ms = .{ 0, 4_000, 8_000 },
     }, 0, 0));
-    try std.testing.expectError(error.InvalidRetryWait, decide(1, .{
+    try std.testing.expectError(error.InvalidRetryWait, dueAt(1, .{
         .waits_ms = .{ @as(u64, @intCast(std.math.maxInt(i64))) + 1, 4_000, 8_000 },
     }, 0, 0));
-    try std.testing.expectError(error.InvalidRetryWait, decide(1, .{
+    try std.testing.expectError(error.InvalidRetryWait, dueAt(1, .{
         .waits_ms = defaults.waits_ms,
         .retry_after_ms = @as(u64, @intCast(std.math.maxInt(i64))) + 1,
     }, 0, 0));
@@ -82,40 +81,40 @@ test "retry dates stay absolute across body transfer and checked settlement arit
     const now_ms: i64 = 1_700_000_015_000;
     const waits = default_waits_ms;
     for ([_]i64{ now_ms - 5_000, now_ms, now_ms + 1_000 }) |deadline| {
-        try std.testing.expectEqual(Decision{ .schedule_at_ms = now_ms + 2_001 }, try decide(1, .{
+        try std.testing.expectEqual(@as(i64, now_ms + 2_001), try dueAt(1, .{
             .waits_ms = waits,
             .retry_after_deadline_ms = deadline,
         }, now_ms, 0));
     }
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = now_ms + 10_001 }, try decide(1, .{
+    try std.testing.expectEqual(@as(i64, now_ms + 10_001), try dueAt(1, .{
         .waits_ms = waits,
         .retry_after_deadline_ms = now_ms + 10_000,
         .retry_after_ms = 6_000,
     }, now_ms, 0));
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = now_ms + 6_001 }, try decide(1, .{
+    try std.testing.expectEqual(@as(i64, now_ms + 6_001), try dueAt(1, .{
         .waits_ms = waits,
         .retry_after_deadline_ms = now_ms + 3_000,
         .retry_after_ms = 6_000,
     }, now_ms, 0));
-    try std.testing.expectEqual(Decision.exhausted, try decide(4, .{
+    try std.testing.expectError(error.InvalidAttemptOrdinal, dueAt(4, .{
         .waits_ms = waits,
         .retry_after_deadline_ms = std.math.maxInt(i64),
     }, now_ms, 0));
     const extreme_delay: u64 = 9_223_372_036_854_775_000;
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = now_ms + 2_001 }, try decide(1, .{
+    try std.testing.expectEqual(@as(i64, now_ms + 2_001), try dueAt(1, .{
         .waits_ms = waits,
         .retry_after_ms = extreme_delay,
     }, now_ms, 0));
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = now_ms + 10_001 }, try decide(1, .{
+    try std.testing.expectEqual(@as(i64, now_ms + 10_001), try dueAt(1, .{
         .waits_ms = waits,
         .retry_after_ms = extreme_delay,
         .retry_after_deadline_ms = now_ms + 10_000,
     }, now_ms, 0));
-    try std.testing.expectEqual(Decision{ .schedule_at_ms = std.math.maxInt(i64) }, try decide(1, .{
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), try dueAt(1, .{
         .waits_ms = waits,
         .retry_after_deadline_ms = std.math.maxInt(i64),
     }, now_ms, 499));
-    try std.testing.expectError(error.Overflow, decide(1, .{ .waits_ms = waits }, std.math.maxInt(i64) - 1, 0));
+    try std.testing.expectError(error.Overflow, dueAt(1, .{ .waits_ms = waits }, std.math.maxInt(i64) - 1, 0));
 }
 
 test "configured waits must name a deadline from now" {
@@ -136,29 +135,29 @@ test "retry jitter is positive and bounded after every backoff and provider floo
     };
     for (cases) |case| {
         for (0..501) |draw| {
-            const decision = try decide(1, .{
+            const due = try dueAt(1, .{
                 .waits_ms = default_waits_ms,
                 .retry_after_ms = case.delay,
                 .retry_after_deadline_ms = case.date,
             }, now, draw);
-            try std.testing.expect(decision.schedule_at_ms > case.floor);
-            try std.testing.expect(decision.schedule_at_ms <= case.floor + 500);
-            if (draw == 0) try std.testing.expectEqual(case.floor + 1, decision.schedule_at_ms);
-            if (draw == 499) try std.testing.expectEqual(case.floor + 500, decision.schedule_at_ms);
+            try std.testing.expect(due > case.floor);
+            try std.testing.expect(due <= case.floor + 500);
+            if (draw == 0) try std.testing.expectEqual(case.floor + 1, due);
+            if (draw == 499) try std.testing.expectEqual(case.floor + 500, due);
         }
-        const maximal_draw = try decide(1, .{
+        const maximal_draw = try dueAt(1, .{
             .waits_ms = default_waits_ms,
             .retry_after_ms = case.delay,
             .retry_after_deadline_ms = case.date,
         }, now, std.math.maxInt(u64));
-        try std.testing.expect(maximal_draw.schedule_at_ms > case.floor);
-        try std.testing.expect(maximal_draw.schedule_at_ms <= case.floor + 500);
+        try std.testing.expect(maximal_draw > case.floor);
+        try std.testing.expect(maximal_draw <= case.floor + 500);
     }
     for ([_]u64{ 1, 2, 3 }) |ordinal| {
         const waits: Waits = .{ 1, 4, 8 };
-        const decision = try decide(ordinal, .{ .waits_ms = waits }, 0, 1);
+        const due = try dueAt(ordinal, .{ .waits_ms = waits }, 0, 1);
         const expected = [_]i64{ 2, 5, 10 };
-        try std.testing.expectEqual(expected[ordinal - 1], decision.schedule_at_ms);
+        try std.testing.expectEqual(expected[ordinal - 1], due);
     }
 }
 

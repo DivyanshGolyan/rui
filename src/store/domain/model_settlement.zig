@@ -484,12 +484,11 @@ pub const SettleFailure = struct {
             .compact = compact,
             .turn_open = row.turn_open,
             .refresh_claimed = row.refresh_claimed,
-            .now_ms = try store_core.readUnixMilliseconds(t.input.io),
             .random = t.retry_random,
         })) {
-            .retries_at => |due_at_ms| try schedule_retry.queue(r, .{
+            .retries => |due| try schedule_retry.queue(r, .{
                 .operation_id = binding.operation_id,
-                .due_at_ms = due_at_ms,
+                .due_at_ms = try due.at(try store_core.readUnixMilliseconds(t.input.io)),
                 .code = code,
                 .attempt_ordinal = binding.attempt_ordinal,
                 .session = session,
@@ -509,12 +508,10 @@ pub const SettleFailure = struct {
                 switch (resolved.after) {
                     .continues => try turn_domain.queueContinuation(r, binding.turn_id, session),
                     .closes => |close| {
-                        const outcome: TurnOutcome = switch (close) {
-                            inline else => |value, tag| @unionInit(TurnOutcome, @tagName(tag), value),
-                        };
+                        const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (outcome.ending(false) == .context_full) try turn_domain.queueOwedStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
+                        if (close.fillsContext()) try turn_domain.queueOwedStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
                     },
                 }
             },
@@ -526,6 +523,12 @@ pub const SettleFailure = struct {
 
     pub fn committed(_: *const SettleFailure) Result {}
 };
+
+fn closedOutcome(close: failure_settlement.Close) TurnOutcome {
+    return switch (close) {
+        inline else => |value, tag| @unionInit(TurnOutcome, @tagName(tag), value),
+    };
+}
 
 fn optionalText(text: []const u8) ?[]const u8 {
     return if (text.len == 0) null else text;
@@ -2356,5 +2359,19 @@ test "only the answer item carries the answer, as the empty content or its own t
         };
         const got = output.answerAt(case.item, case.text_length, case.digest);
         if (case.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
+    }
+}
+
+test "a failure close fills the context exactly when its turn ends with the context full" {
+    var seen: std.enums.EnumSet(failure_class.Class) = .empty;
+    const codes = [_][]const u8{ "provider_policy", "provider_quota", "provider_plan", "provider_model_unavailable", "provider_sign_in_required", "provider_api_key_rejected", "ResourceExceeded", "provider_http_500", "provider_transport_permanent", "retry_exhausted", "cancelled", "local_failure" };
+    for (codes) |code| {
+        seen.insert(failure_class.of(code));
+        const close: failure_settlement.Close = .{ .failed = code };
+        try std.testing.expectEqual(closedOutcome(close).ending(false) == .context_full, close.fillsContext());
+    }
+    try std.testing.expectEqual(std.enums.values(failure_class.Class).len, seen.count());
+    for ([_]failure_settlement.Close{ .resource_exceeded, .retry_exhausted }) |close| {
+        try std.testing.expectEqual(closedOutcome(close).ending(false) == .context_full, close.fillsContext());
     }
 }
