@@ -395,56 +395,6 @@ pub fn verdict(probe: Probe) Verdict {
     return .{ .done = if (own == .incompatible) .{ .client_incompatible = pid } else .{ .ready = .{ .instance = answered.instance, .pid = pid } } };
 }
 
-pub const Process = struct { pid: c_int, started: u64 };
-
-pub const Retirement = struct {
-    stopped: Process,
-    known: Known = .start,
-
-    pub const Peer = union(enum) { unreadable, serving: Process };
-
-    pub const Known = union(enum) {
-        start,
-        process_gone: bool,
-        lease_released: bool,
-        peer: Peer,
-    };
-
-    pub const Step = union(enum) {
-        read: enum { process, lease, peer },
-        retired,
-        again,
-    };
-
-    pub fn step(self: Retirement) Step {
-        return switch (self.known) {
-            .start => .{ .read = .process },
-            .process_gone => |gone| if (gone) .{ .read = .lease } else .again,
-            .lease_released => |released| if (released) .retired else .{ .read = .peer },
-            .peer => |peer| switch (peer) {
-                .unreadable => .again,
-                .serving => |serving| if (std.meta.eql(serving, self.stopped)) .again else .retired,
-            },
-        };
-    }
-};
-
-test "a stopped Host retires once its process is gone and its lease is released or another process serves the Store" {
-    const stopped: Process = .{ .pid = 41, .started = 7 };
-    const Row = struct { known: Retirement.Known, want: Retirement.Step };
-    for ([_]Row{
-        .{ .known = .start, .want = .{ .read = .process } },
-        .{ .known = .{ .process_gone = false }, .want = .again },
-        .{ .known = .{ .process_gone = true }, .want = .{ .read = .lease } },
-        .{ .known = .{ .lease_released = true }, .want = .retired },
-        .{ .known = .{ .lease_released = false }, .want = .{ .read = .peer } },
-        .{ .known = .{ .peer = .unreadable }, .want = .again },
-        .{ .known = .{ .peer = .{ .serving = stopped } }, .want = .again },
-        .{ .known = .{ .peer = .{ .serving = .{ .pid = 42, .started = 7 } } }, .want = .retired },
-        .{ .known = .{ .peer = .{ .serving = .{ .pid = 41, .started = 8 } } }, .want = .retired },
-    }) |row| try std.testing.expectEqual(row.want, (Retirement{ .stopped = stopped, .known = row.known }).step());
-}
-
 pub const Category = enum { restarted, current, skipped, failed };
 
 pub const Counts = struct {

@@ -141,7 +141,7 @@ pub const Reading = struct {
             const row = &reading.row;
             const field = try content.Field.maybe(row, "catalog");
             const captured: ?skill_catalog_head.Head.Captured = if (field) |value| .{ .source_consistent = row.source_consistent, .available = try content_parts.publicAvailable(value, null) } else null;
-            const length = try skill_catalog_head.catalogLength(.of(reading.found.get(), captured)) orelse return .{ .read = .{ .entries = &.{} } };
+            const length = try skill_catalog_head.catalogLength(if (reading.found.get()) .{ .found = captured } else .missing) orelse return .{ .read = .{ .entries = &.{} } };
             reading.bytes = try std.heap.c_allocator.alloc(u8, @intCast(length));
         }
         return reading.nextWindow(a);
