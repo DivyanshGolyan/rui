@@ -2,7 +2,6 @@ const std = @import("std");
 const listing_start = @import("listing_start.zig");
 const ListingSlot = @import("listing_slot.zig").ListingSlot;
 
-
 pub const SlotClaim = struct { requested: bool, cancelled: bool };
 
 pub const Step = union(enum) {
