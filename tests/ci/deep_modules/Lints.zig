@@ -30,7 +30,7 @@ pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items,
     try found.appendSlice(arena, try Shallow.check(arena, sources, items, refs, &graph, &wrappers, scope));
     try found.appendSlice(arena, try Shell.state(arena, sources, items, refs, roles, scope));
     try found.appendSlice(arena, try Shell.read(arena, sources, items, refs, roles, scope));
-    try found.appendSlice(arena, try ShellDecision.check(arena, sources, items, refs, try TestCode.reachedOnlyFromTests(arena, sources, items, all), scope));
+    try found.appendSlice(arena, try ShellDecision.check(arena, sources, items, refs, try TestCode.reachedOnlyFromTests(arena, sources, items, all), scope, ShellDecision.most_decisions));
     return sorted(arena, found.items);
 }
 
