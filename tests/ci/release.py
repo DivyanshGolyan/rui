@@ -142,8 +142,6 @@ def store_format(sha):
 
 
 def refuse_drifted_steps(sha, releases):
-    """A Store that a release migrated must migrate the same way in every later release: refuse `sha` when it
-    changes the text of a migration step the newest published release shipped."""
     if not releases:
         return
     last = max(releases, key=lambda tag: releases[tag][:2])

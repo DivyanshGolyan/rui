@@ -62,9 +62,6 @@ pub const State = struct {
     armed: bool = false,
     rerunnable: bool = false,
     replaced: bool = false,
-    /// The statement bytes this transaction has sent through its batch and as long queries,
-    /// counted where each leaves: `sendPass` and `bind`. A group that spans a loop pass is
-    /// bounded by it, because MySQL holds the undo and row locks of everything the group wrote.
     group_bytes: u64 = 0,
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
     testing_drop: if (is_test) enum { none, before_commit, after_commit, next_pass } else void = if (is_test) .none else {},
@@ -75,9 +72,6 @@ pub const State = struct {
         s.group_bytes = 0;
     }
 
-    /// Counts statement bytes against the open transaction. A message sent before the BEGIN belongs
-    /// to no group and counts nothing; the message that carries the BEGIN counts whole, reads bound
-    /// ahead of it included, which overstates the group rather than letting it grow unbounded.
     fn countGroupBytes(s: *State, n: usize) void {
         if (s.begin != .none) s.group_bytes +|= n;
     }
@@ -283,7 +277,6 @@ fn ownerOf(epoch: u64, commit_seq: u64) mysql_commit.Owner {
     return .{ .epoch = epoch, .commit_seq = commit_seq };
 }
 
-/// The server's own words for its last refusal since the transaction began, so a failure log can say what MySQL refused and not only that a statement failed.
 pub const ServerErrorText = struct {
     code: u16 = 0,
     sql_state: [5]u8 = @splat('0'),
@@ -689,8 +682,6 @@ pub fn appendCommit(self: *Mysql) bool {
     return true;
 }
 
-/// Marks where reads riding the batch begin: after a COMMIT when one is queued, and after a held
-/// Access's writes when none is.
 pub fn markTail(self: *Mysql) void {
     self.state.connection.markTail();
 }
@@ -794,19 +785,14 @@ pub fn recover(self: *Mysql) bool {
     return true;
 }
 
-/// Whether a lost connection can be given up on rather than fenced: see `mysql_commit.rewinds`.
 pub fn rewinds(self: *const Mysql) bool {
     return mysql_commit.rewinds(commitFacts(self.state));
 }
 
-/// Gives up the transaction a lost connection took with it, on a fresh connection that still owns
-/// the Store and on which nothing landed past our last COMMIT. False, with the failure set, when
-/// either is not so; the Store fences then.
 pub fn rewind(self: *Mysql) bool {
     const s = self.state;
     defer s.replaced = false;
     if (!self.rewinds()) return false;
-    // A lost COMMIT already reconnected and found itself not saved (`settleLostCommit`).
     if (!s.replaced and !self.reconnectUnsaved()) return false;
     self.forgetLostTransaction();
     return true;

@@ -1,4 +1,3 @@
-"""Qualification owns the matrix aliases consumed by red reproduction."""
 import unittest
 
 from qualification import (ISOLATED_CLI_TARGETS, isolated_lane, matrix_targets, pack_promotion_callers,

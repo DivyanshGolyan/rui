@@ -26,7 +26,6 @@ def stall(previous, now, interval=INTERVAL, threshold=STALL):
 
 
 def memory():
-    """Free memory and the running page-in and compression counts; a stall that grows them was memory pressure."""
     try:
         return vm_pressure(subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout)
     except (OSError, subprocess.SubprocessError):
@@ -34,7 +33,6 @@ def memory():
 
 
 def vm_pressure(report):
-    """vm_stat's page counts as free megabytes, page-ins and compressions (macOS runners have no swap)."""
     size = re.search(r"page size of (\d+) bytes", report)
     counts = dict(re.findall(r"^\"?([A-Za-z -]+?)\"?:\s+(\d+)\.", report, re.MULTILINE))
     if not size or not {"Pages free", "Pageins", "Compressions"} <= counts.keys():

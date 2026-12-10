@@ -76,11 +76,6 @@ STACK_DEPTH = 10
 
 
 def require_main(api, repo, pr):
-    """Accept a PR on main, or one stacked on open PRs whose chain reaches main.
-
-    A stacked branch contains every layer below it, so its merge onto main is the tree main
-    becomes once the stack lands in order.
-    """
     for _ in range(STACK_DEPTH):
         if pr["state"] != "open" or pr["base"]["repo"]["full_name"] != repo:
             raise Stale("The PR is closed or no longer targets this repository")

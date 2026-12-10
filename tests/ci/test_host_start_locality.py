@@ -1,4 +1,3 @@
-"""Start reporting remains at the CLI door, not in server.zig."""
 import tempfile
 import unittest
 from pathlib import Path

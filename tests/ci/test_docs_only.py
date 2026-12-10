@@ -1,4 +1,3 @@
-"""Classify committed paths and modes, never working-tree guesses."""
 import os
 from pathlib import Path
 import subprocess

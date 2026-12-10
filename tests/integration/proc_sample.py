@@ -1,5 +1,3 @@
-"""One Linux /proc sample of a process's memory and descriptors, shared by the
-saved-request and message-observation resource witnesses."""
 import os
 
 import os_semantics
@@ -13,7 +11,7 @@ def sample(pid):
         try:
             descriptors.append(os.readlink(descriptor))
         except FileNotFoundError:
-            pass  # The independently polling activity reader closed its socket.
+            pass
     return {"rss_kib": memory["rss_kib"],
         "peak_kib": memory["peak_kib"], "fds": len(descriptors),
         "retained_fds": sum(not descriptor.startswith("socket:") for descriptor in descriptors),

@@ -1,4 +1,3 @@
-"""Public CLI creation receipts retain initial settings across edits and lost replies."""
 import json
 import os
 import pathlib

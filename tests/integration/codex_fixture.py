@@ -1,5 +1,3 @@
-"""Fake Codex credentials and the user agent Rui sends, for every fixture that
-signs in to Codex."""
 import pathlib
 import re
 import shutil

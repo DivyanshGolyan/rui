@@ -12,7 +12,6 @@ REPO = "o/r"
 
 
 def api_for(states, main="m2", head="h"):
-    """states: per poll, (mergeable, merge sha, merge's first parent), or an exception to raise."""
     polls = iter(states)
     current = {}
 

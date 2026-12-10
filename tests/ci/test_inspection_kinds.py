@@ -1,4 +1,3 @@
-"""INS-13: inspection.md names every Activity row kind."""
 import re
 import unittest
 from pathlib import Path
@@ -13,7 +12,6 @@ COMMENT = re.compile(r'//[^\n]*')
 
 
 def kinds(zig):
-    """The tag names of the Activity `Kind` enum, in declaration order."""
     match = KIND_ENUM.search(zig)
     if match is None:
         raise ValueError('no `pub const Kind = enum { ... };` in src/activity_read.zig')
@@ -22,7 +20,6 @@ def kinds(zig):
 
 
 def section(text):
-    """The Public Session activity section, up to the next heading of level 2 or 3."""
     lines = text.splitlines()
     start = next((n for n, line in enumerate(lines) if line.rstrip() == SECTION), None)
     if start is None:
@@ -33,7 +30,6 @@ def section(text):
 
 
 def unnamed(tags, text):
-    """Tags with no backtick-quoted mention in the section text; prose such as 'tool result' does not count."""
     return [tag for tag in tags if f'`{tag}`' not in text]
 
 

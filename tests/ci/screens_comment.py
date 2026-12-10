@@ -18,7 +18,6 @@ def marker(gen, head):
 
 
 def shown(body):
-    """The (generation, head SHA) a screens comment was rendered for, or None."""
     match = re.search(r'^<!-- rui-screens gen=([0-9]{1,20}) head=([0-9a-f]+) -->$', body, re.M)
     return (int(match[1]), match[2]) if match else None
 
@@ -64,7 +63,6 @@ def summary(diff, repo, head, base):
 
 
 def grid(title, pairs, shots, cell):
-    """One row per state, one column per size, each cell showing the head capture."""
     rows = {}
     for pair in pairs:
         rows.setdefault(pair['name'], {})[pair['size']] = pair['after']
@@ -82,7 +80,6 @@ def grid(title, pairs, shots, cell):
 
 
 def render(diff, repo, pr, head, gen, base, shots=(), media=None):
-    """Markdown for the PR's screens comment: what changed first, unchanged screens only as a count."""
     def shown_image(record, label='After'):
         return image(record, repo, pr, head, gen, label, media)
     sections = []

@@ -21,8 +21,6 @@ pub const Queue = struct {
     pub const Batch = struct {
         context: *anyopaque,
         start: *const fn (*anyopaque) void,
-        /// `may_hold` is false once the batch has run again: its jobs are the last that can be
-        /// replayed, so the transaction they rebuilt must commit before they are answered.
         finish: *const fn (*anyopaque, may_hold: bool) bool,
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
@@ -83,7 +81,6 @@ pub const Queue = struct {
         }
     };
 
-    /// Until `end`, commits this thread finishes wait for another thread to hear them before settling.
     pub fn deferOnThisThread(self: *Queue) Deferral {
         self.deferring.store(std.Thread.getCurrentId(), .monotonic);
         return .{ .queue = self };
@@ -126,7 +123,6 @@ pub const Queue = struct {
                     self.batch.arm(self.batch.context, true);
                 }
                 batching = true;
-                // Before the job runs: its Access asks whether anything waits on the COMMIT.
                 owner_only.observed = owner_only.observed or !job.defers;
                 job.run.?(job);
                 ran += 1;
@@ -220,7 +216,6 @@ pub const Queue = struct {
         std.debug.assert(self.head == null);
     }
 
-    /// Whether a job in the drain being run waits to hear that its writes landed.
     pub fn drainObserved(self: *Queue) bool {
         return self.ownerOnly().observed;
     }
