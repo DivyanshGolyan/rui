@@ -228,13 +228,15 @@ def _python(source):
     return spans
 
 
+TYPE_HEADS = frozenset({"type", "interface", "class", "function", "extends", "implements"})
+
+
 def _clike(source, *, raw_strings, regexes, templates):
     spans = []
     stack = []
     last = ""
-    exported = body = declared = False
+    exported = body = declared = typed = alias = assigned = False
     nest = angle = 0
-    typed = False
     i, n = 0, len(source)
     while i < n:
         c = source[i]
@@ -243,7 +245,8 @@ def _clike(source, *, raw_strings, regexes, templates):
             continue
         if (i == 0 or source[i - 1] == "\n") and not source.startswith(("//", "/*"), i):
             if _word(source, i) == "export":
-                exported, body, declared, nest, angle, typed = True, False, False, 0, 0, False
+                exported, body, declared, nest, angle = True, False, False, 0, 0
+                typed = alias = assigned = False
         if source.startswith("//", i):
             end = source.find("\n", i)
             end = n if end < 0 else end
@@ -279,13 +282,17 @@ def _clike(source, *, raw_strings, regexes, templates):
             i = _regex_end(source, i + 1)
             last = "v"
         elif c.isalnum() or c in "_$":
-            last = _word(source, i)
-            typed = typed or (last in ("class", "interface") and not declared and not nest)
+            word = _word(source, i)
+            if not stack and not nest and not assigned and word in TYPE_HEADS:
+                typed = True
+                alias = alias or (word == "type" and last in ("export", "declare"))
+            last = word
             if last == "function" and not declared:
                 body = True
             i += len(last)
         else:
-            if c in "([" or (c == "<" and typed and not declared and not body and nest == angle):
+            opens_type = typed and (last[:1].isalnum() or last[:1] in "_$") and not declared and not body
+            if c in "([" or (c == "<" and opens_type and nest == angle):
                 nest += 1
                 angle += c == "<"
             elif c in ")]" or (c == ">" and angle and nest == angle and source[i - 1] != "="):
@@ -301,6 +308,10 @@ def _clike(source, *, raw_strings, regexes, templates):
                 exported = body = declared = False
             elif c == "=" and source.startswith("=>", i) and not declared and not angle:
                 body = True
+            elif c == ":" and not stack and not nest and not assigned:
+                typed = True
+            elif c == "=" and not stack and not nest and source[i + 1:i + 2] != "=" and last not in "=!<>":
+                assigned, typed = True, alias
             last = c
             i += 1
     return spans

@@ -108,6 +108,12 @@ class TypeScriptTest(LexTable):
         ("export class A extends B<Map<K, V<W>>> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export class A extends B<(x: T) => void> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export function g(a: number) { return a < 1 ? { b: 1 } : {}; }\n// after\n", [(2, 2, "line", False, ("after",), ())]),
+        ("export type Box<T extends { x: number }> = {\n  // doc\n  value: T;\n};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export type Box = Wrapper<{\n  // inner\n  a: 1;\n}>;\n", [(2, 2, "line", False, ("inner",), ())]),
+        ("export const config: Wrapper<{ x: number }> = {\n  // doc\n  x: 1,\n};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const config: Map<K, Set<{ x: 1 }>> = {\n  // doc\n  x: 1,\n};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const big = a < b, small = c > d ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const type = a < b ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
     )
 
 
