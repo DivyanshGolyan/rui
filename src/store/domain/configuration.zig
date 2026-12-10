@@ -7,6 +7,7 @@ const command_reply = @import("../../command_reply.zig");
 const command_input = @import("../../command_input.zig");
 const configuration_defaults = @import("../../configuration_defaults.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
+const app_tools_admission = @import("../../app_tools_admission.zig");
 const configure_shape = @import("../../configure_shape.zig");
 const configuration_apply = @import("../../configuration_apply.zig");
 const workspace_path = @import("../../workspace_path.zig");
@@ -908,7 +909,7 @@ pub const Validation = union(enum) {
 
 const Validating = struct {
     model: model_facts.Model,
-    creation_provider: ?connection.Name,
+    basis: configuration_admission.Basis,
     workspace_matches: ?bool,
     tools: *const command_input.ToolsField,
     loaded: *const command_input.ToolsField,
@@ -959,32 +960,6 @@ test "a saved configuration for a report reads its label as one line and fails w
     try std.testing.expectError(error.CorruptStore, current.checkForReport());
 }
 
-const CreationCheck = union(enum) {
-    missing: required_settings.Missing,
-    unknown_connection,
-    unserved_connection,
-    complete: struct { provider: connection.Name },
-};
-
-fn creationCheck(configuration: *const ConfigurationView, reads: *const ConfigurationReads, served: *const provider_route.Served) CreationCheck {
-    const explicit: ?connection.Name = if (configuration.provider.state == .value)
-        connection.Name.parse(configuration.provider.value.slice()) orelse return .unknown_connection
-    else
-        null;
-    if (explicit) |name| if (served.codecOf(name.slice()) == null) return .unserved_connection;
-    const named: ?connection.Name = if (reads.inherits_parent) reads.inherited.provider else explicit;
-    return switch (required_settings.check(.{
-        .model = configuration.model.state == .value,
-        .workspace = configuration.workspace.state == .value,
-        .parent = reads.inherits_parent,
-        .provider = named,
-        .served = served,
-    })) {
-        .missing => |missing| .{ .missing = missing },
-        .complete => |complete| .{ .complete = .{ .provider = complete.provider } },
-    };
-}
-
 fn metadataRejection(request: *const Request) !?configuration_admission.Rejection {
     const field = &request.configuration.metadata;
     if (field.length > session_metadata.max_bytes) return .invalid_metadata;
@@ -993,18 +968,13 @@ fn metadataRejection(request: *const Request) !?configuration_admission.Rejectio
 }
 
 fn declareAppTools(request: *const Request, reads: *ConfigurationReads) !?configuration_admission.Rejection {
-    if (isChild(request, reads)) return .app_tools_on_child;
     const field = &request.configuration.app_tools;
-    if (field.length > app_tools.max_document_bytes) return .app_tools_too_large;
+    if (app_tools_admission.beforeRead(isChild(request, reads), field.length)) |rejection| return rejection;
     const bytes = declarationBytes(request.io, field, request.declarations) catch return .invalid_app_tools;
-    const declaration = switch (app_tools.parse(request.declarations, bytes)) {
-        .refused => |refusal| return switch (refusal) {
-            inline else => |tag| @field(configuration_admission.Rejection, @tagName(tag)),
-        },
-        .declared => |declared| declared,
-    };
-    for (declaration.records) |*record| if (request.tools.host_tool_set.find(record.name) != null) return .app_tool_host_clash;
-    reads.apps.declaration = declaration;
+    switch (app_tools_admission.declare(request.declarations, bytes, request.tools.host_tool_set)) {
+        .rejected => |rejection| return rejection,
+        .declared => |declaration| reads.apps.declaration = declaration,
+    }
     return null;
 }
 
@@ -1067,26 +1037,31 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     const next = &reads.next;
     try reads.lane.check();
     if (creating) if (try inheritParent(request.configuration, reads)) |code| return .{ .rejected = code };
-    const creation_provider: ?connection.Name = if (creating) switch (creationCheck(configuration, reads, request.served)) {
+    const basis = switch (configuration_admission.connectionBasis(.{
+        .saved = if (creating) null else next.savedConnection(),
+        .provider = configuration.provider,
+        .model = configuration.model.state == .value,
+        .workspace = configuration.workspace.state == .value,
+        .parent = if (reads.inherits_parent) reads.inherited.provider else null,
+    }, request.served)) {
         .missing => |missing| {
             reads.missing = missing;
             return .{ .rejected = .missing_settings };
         },
-        .unknown_connection => return .{ .rejected = .unknown_connection },
-        .unserved_connection => return .{ .rejected = .connection_unserved },
-        .complete => |complete| complete.provider,
-    } else null;
+        .rejected => |rejection| return .{ .rejected = rejection },
+        .basis => |basis| basis,
+    };
     if (request.configuration.app_tools.state == .value) if (try declareAppTools(request, reads)) |code| return .{ .rejected = code };
     if (request.configuration.metadata.state == .value) if (try metadataRejection(request)) |code| return .{ .rejected = code };
     reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(request.tools.host_tool_set, declaration) else reads.lane.view(request.tools.host_tool_set);
     parentApps(reads);
-    if (creating or configuration.tools.state == .value) {
-        reads.tools = tool_set.Selection.of(&reads.lane_tools, if (creating) configuration_defaults.creationTools(configuration.tools, configuration.model.value.slice(), @import("../../os/read_image_file.zig").available) else configuration.tools);
+    if (configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), @import("../../os/read_image_file.zig").available)) |selected| {
+        reads.tools = tool_set.Selection.of(&reads.lane_tools, selected);
         if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
     }
     reads.step = .{ .validating = undefined };
     const v = &reads.step.validating;
-    v.creation_provider = creation_provider;
+    v.basis = basis;
     v.model = .{};
     v.model.read(a, if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice());
     if (!creating) a.readInto(compaction_choice, .{ .session = request.session }, &reads.compaction_choice.row, &reads.compaction_choice.found);
@@ -1121,7 +1096,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         .output_reservation = configuration.output_reservation,
         .provider = configuration.provider,
         .tools = configuration.tools,
-    }, if (current_configuration) |existing| existing.savedConnection() else null, v.creation_provider, request.served, &reads.lane_tools)) {
+    }, v.basis, request.served, &reads.lane_tools)) {
         .rejected => |rejection| return .{ .rejected = rejection },
         .chosen => |chosen| provider: {
             reads.switching = chosen.switching;
@@ -1159,9 +1134,12 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         return .{ .rejected = rejection };
     }
 
-    if (v.creation_provider) |provider_value| {
-        next.provider = provider_value;
-        next.codec = request.served.codecOf(provider_value.slice()) orelse return .{ .rejected = .connection_unserved };
+    switch (v.basis) {
+        .created => |provider_value| {
+            next.provider = provider_value;
+            next.codec = request.served.codecOf(provider_value.slice()) orelse return .{ .rejected = .connection_unserved };
+        },
+        .saved => {},
     }
     v.workspace_matches = switch (configuration_admission.workspaceCheck(creating, reads.inherits_parent, configuration.workspace.state, reads.found.get())) {
         .keep => null,
@@ -1430,22 +1408,21 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .clear => next.metadata_id = null,
         .inherit_parent => next.metadata_id = reads.inherited.metadata_id,
     }
-    const writes = configuration_apply.toolSetWrites(.{
+    const writes = configuration_apply.toolSetWrites(tool_set.Selection, .{
         .creating = creating,
         .tools = configuration.tools.state,
         .loaded_tools = configuration.loaded_tools.state,
         .app_tools = request.configuration.app_tools.state,
-        .loaded_selected = reads.loaded_tools != null,
         .declares_apps = reads.apps.declaration != null,
         .declared_set = reads.apps.set_id,
         .lane_set = reads.lane.set,
-    });
+    }, reads.loaded_tools);
     if (writes.tools) {
         const tools = &(reads.tools orelse return error.CorruptStore);
         next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, writes.app_set);
     }
     switch (writes.loaded) {
-        .select => next.loaded_tool_set_id = try tool_set.finishSelection(a, &reads.loaded_tools.?, next.tool_set_id, writes.app_set),
+        .select => |*loaded| next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id, writes.app_set),
         .clear => next.loaded_tool_set_id = null,
         .keep => {},
     }

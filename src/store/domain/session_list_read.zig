@@ -445,13 +445,11 @@ pub const Scratch = struct {
 pub fn readSessionList(a: *ReadAccess, request: *const session_list.ListSessions, scratch: *Scratch, visitor: anytype) !void {
     const self = a.store;
     const generation = self.commit_generation.load(.acquire);
-    if (request.window) |window| return readArchivedWindow(a, window, generation, &scratch.archived, visitor);
-    if (request.since) |since| {
-        const through = if (request.changed) |changed| changed.through else generation;
-        if (std.mem.eql(u8, &since.instance, &self.instance) and through <= generation)
-            return readChangedSessions(a, request, since.generation, through, generation, scratch, visitor);
+    switch (request.read(self.instance, generation)) {
+        .window => |window| try readArchivedWindow(a, window, generation, &scratch.archived, visitor),
+        .changed => |changed| try readChangedSessions(a, request, changed.since, changed.through, generation, scratch, visitor),
+        .all => try readAllSessions(a, request, generation, scratch, visitor),
     }
-    try readAllSessions(a, request, generation, scratch, visitor);
 }
 
 fn readAllSessions(a: *ReadAccess, request: *const session_list.ListSessions, generation: u64, scratch: *Scratch, visitor: anytype) !void {

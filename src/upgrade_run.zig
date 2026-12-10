@@ -6,7 +6,7 @@ pub const Version = status.Version;
 
 pub const Mode = enum { check, install };
 
-pub const Selection = union(enum) { absent, ineligible, source, unknown_managed, released: Version };
+pub const Selection = @import("installation_admission.zig").Selection(Version);
 
 pub const Cause = enum { cancelled, download, release, preparation, other };
 

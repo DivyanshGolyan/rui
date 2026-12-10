@@ -4,6 +4,7 @@ const grant = @import("../oauth/grant.zig");
 const auth_file = @import("auth_file.zig");
 const auth_record = @import("auth_record.zig");
 const auth_machine = @import("auth_machine.zig");
+const refresh_outcome = @import("refresh_outcome.zig");
 
 const response_limit = 64 * 1024;
 
@@ -24,32 +25,24 @@ pub const Timeouts = struct { connect_ns: u64 = 15 * std.time.ns_per_s, total_ns
 
 pub fn refresh(io: std.Io, path: []const u8, generation: u64, room: *Room, trust: http.Trust, proxy: ?http.Proxy, timeouts: Timeouts, now_seconds: i64) auth_machine.Ended {
     defer room.wipe();
-    _ = auth_file.change(path, &room.file, generation, .refresh_claimed, now_seconds) catch |err| return switch (err) {
-        error.Superseded, error.RefreshRequiresSignIn, error.SignedOut => current(path, room),
-        else => .unknown,
+    _ = auth_file.change(path, &room.file, generation, .refresh_claimed, now_seconds) catch |err| return switch (refresh_outcome.afterRefusedChange(err, .claim)) {
+        .report_current => current(path, room),
+        .unknown => .unknown,
     };
     const claimed = generation + 1;
     const record = (auth_file.read(path, &room.file) catch return .unknown) orelse return .unknown;
     if (!claimedHere(record, claimed)) return current(path, room);
     room.current = record.*;
-    const sent = send(io, room, trust, proxy, timeouts) orelse
-        return settle(path, room, claimed, .refresh_rolled_back, now_seconds);
-    const answer = sent orelse return current(path, room);
-    var arena: std.heap.FixedBufferAllocator = .init(&room.arena);
-    const tokens = grant.readTokens(arena.allocator(), answer.status, answer.body) catch |err| return switch (err) {
-        error.Unavailable => settle(path, room, claimed, .refresh_rolled_back, now_seconds),
-        error.InvalidGrant, error.InvalidClient, error.Refused, error.InvalidAnswer, error.OutOfMemory => .refused,
+    return switch (refresh_outcome.settlement(send(io, room, trust, proxy, timeouts))) {
+        .settle => |event| settle(path, room, claimed, event, now_seconds),
+        .report_current => current(path, room),
+        .refused => .refused,
     };
-    return settle(path, room, claimed, .{ .refreshed = tokens }, now_seconds);
 }
 
-const Answer = struct { status: u16, body: []const u8 };
-const unsent: ??Answer = null;
-const no_answer: ??Answer = @as(?Answer, null);
-
-fn send(io: std.Io, room: *Room, trust: http.Trust, proxy: ?http.Proxy, timeouts: Timeouts) ??Answer {
+fn send(io: std.Io, room: *Room, trust: http.Trust, proxy: ?http.Proxy, timeouts: Timeouts) refresh_outcome.Delivery {
     const record = &room.current;
-    const form = grant.refresh(record.client(), record.refresh_token.slice(), record.resource.slice(), &room.form, &room.authorization) catch return unsent;
+    const form = grant.refresh(record.client(), record.refresh_token.slice(), record.resource.slice(), &room.form, &room.authorization) catch return .unsent;
     var fields_buffer: [2]http.Field = undefined;
     fields_buffer[0] = .{ .name = "content-type", .value = grant.content_type };
     var fields: []const http.Field = fields_buffer[0..1];
@@ -66,28 +59,22 @@ fn send(io: std.Io, room: *Room, trust: http.Trust, proxy: ?http.Proxy, timeouts
         .proxy = proxy,
         .connect_timeout_ns = timeouts.connect_ns,
         .total_timeout_ns = timeouts.total_ns,
-    }) catch |err| switch (err) {
-        error.Interrupted, error.PollFailed => return no_answer,
-        else => return unsent,
-    };
+    }) catch |err| return .afterError(err);
+    var arena: std.heap.FixedBufferAllocator = .init(&room.arena);
     return switch (outcome) {
-        .answered => |answer| .{ .status = answer.status, .body = answer.body },
-        .failed => |end| if (end.request_sent) no_answer else unsent,
-        .timed_out => |timed_out| if (timed_out.request_sent) no_answer else unsent,
+        .answered => |answer| .{ .answered = grant.readTokens(arena.allocator(), answer.status, answer.body) },
+        .failed => |end| .cutShort(end.request_sent),
+        .timed_out => |timed_out| .cutShort(timed_out.request_sent),
     };
 }
 
 fn settle(path: []const u8, room: *Room, claimed: u64, event: auth_record.Event, now_seconds: i64) auth_machine.Ended {
-    _ = auth_file.change(path, &room.file, claimed, event, now_seconds) catch |err| return switch (err) {
-        error.Superseded, error.RefreshRequiresSignIn, error.SignedOut, error.NotSignedIn => current(path, room),
-        else => .unknown,
+    _ = auth_file.change(path, &room.file, claimed, event, now_seconds) catch |err| return switch (refresh_outcome.afterRefusedChange(err, .settle)) {
+        .report_current => current(path, room),
+        .unknown => .unknown,
     };
     const record = (auth_file.read(path, &room.file) catch return .unknown) orelse return .unknown;
-    const loaded = auth_machine.Loaded.of(record);
-    return switch (event) {
-        .refreshed => .{ .refreshed = loaded },
-        else => .{ .unsent = loaded },
-    };
+    return refresh_outcome.ended(event, auth_machine.Loaded.of(record));
 }
 
 fn claimedHere(record: *const auth_record.Record, claimed: u64) bool {
@@ -130,8 +117,6 @@ test "a refresh stores the server's new tokens, rolls back when unsent, and keep
         .{ .reply = Script.jsonReply("{\"access_token\":\"access.two\",\"token_type\":\"Bearer\",\"expires_in\":60}"), .want = .refreshed, .state = .ready, .access = "access.two" },
         .{ .reply = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n", .want = .unsent, .state = .ready, .access = "access.one" },
         .{ .reply = "HTTP/1.1 400 Bad\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"error\":\"invalid_grant\"}", .want = .refused, .state = .refresh_pending, .access = "access.one" },
-        .{ .reply = "HTTP/1.1 429 Slow\r\nContent-Length: 0\r\n\r\n", .want = .unsent, .state = .ready, .access = "access.one" },
-        .{ .reply = Script.jsonReply("{\"access_token\":\"\",\"token_type\":\"Bearer\"}"), .want = .refused, .state = .refresh_pending, .access = "access.one" },
         .{ .reply = null, .want = .unsent, .state = .ready, .access = "access.one" },
     }) |case| {
         const again = [_][]const u8{case.reply orelse ""};

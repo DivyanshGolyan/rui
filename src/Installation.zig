@@ -9,7 +9,14 @@ const stderr = @import("stderr.zig");
 const release_archive = @import("release_archive.zig");
 const installation_admission = @import("installation_admission.zig");
 
-pub const Released = struct { build: []const u8, version: releases.Version };
+pub const Released = struct {
+    build: []const u8,
+    version: releases.Version,
+
+    pub fn fact(self: Released) installation_admission.Version {
+        return versionFact(self.version);
+    }
+};
 pub const Selection = union(enum) {
     absent,
     ineligible,
@@ -26,13 +33,23 @@ pub const Selection = union(enum) {
         self.* = undefined;
     }
 
-    pub fn fact(self: Selection) installation_admission.Selection {
+    pub fn admission(self: Selection) installation_admission.Selection(Released) {
         return switch (self) {
             .absent => .absent,
             .ineligible => .ineligible,
             .source => .source,
             .unknown_managed => .unknown_managed,
-            .released => |value| .{ .released = versionFact(value.version) },
+            .released => |value| .{ .released = value },
+        };
+    }
+
+    pub fn fact(self: Selection) installation_admission.Selection(installation_admission.Version) {
+        return switch (self) {
+            .absent => .absent,
+            .ineligible => .ineligible,
+            .source => .source,
+            .unknown_managed => .unknown_managed,
+            .released => |value| .{ .released = value.fact() },
         };
     }
 };
@@ -464,12 +481,14 @@ fn publishWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, prepar
     try installation_admission.admitCandidate(intent, candidate.fact(), expected);
     var selection = try inspectCancellable(allocator, io, home, cancellation);
     defer selection.deinit(allocator);
-    if (try installation_admission.publication(intent, selection.fact(), expected) == .keep_selected) {
-        const selected = selection.released;
-        if (std.mem.eql(u8, complete, selected.build)) prepared.published = true;
-        const operation = try allocator.dupe(u8, complete);
-        errdefer allocator.free(operation);
-        return .{ .unchanged = .{ .operation_build = operation, .selected_after = try allocator.dupe(u8, selected.build), .selected_version = selected.version } };
+    switch (try installation_admission.publication(Released, intent, selection.admission(), Released.fact, expected)) {
+        .replace => {},
+        .keep_selected => |selected| {
+            if (std.mem.eql(u8, complete, selected.build)) prepared.published = true;
+            const operation = try allocator.dupe(u8, complete);
+            errdefer allocator.free(operation);
+            return .{ .unchanged = .{ .operation_build = operation, .selected_after = try allocator.dupe(u8, selected.build), .selected_version = selected.version } };
+        },
     }
     try prefix.createDirPath(io, "bin");
     const binary = try std.fmt.allocPrint(allocator, "{s}/bin/rui", .{complete});

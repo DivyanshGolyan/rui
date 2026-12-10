@@ -54,7 +54,18 @@ pub const Published = struct {
         };
     }
 };
-pub const Outcome = union(enum) { cancelled, failed: struct { cause: anyerror, shown: ?core.Failure = null }, published: Published };
+pub const Outcome = union(enum) {
+    cancelled,
+    failed: struct { cause: anyerror, shown: ?core.Failure = null },
+    published: Published,
+
+    pub fn ended(attempt: anyerror!Published, cancelled: bool) Outcome {
+        const published = attempt catch |err| return if (err == error.LoginInterrupted and cancelled) .cancelled else .{ .failed = .{ .cause = err } };
+        return .{ .published = published };
+    }
+};
+
+pub const Activate = struct { save_defaults: bool, intended: ?*const host_start.Connection };
 
 frozen: ?Frozen = null,
 saved: ?host_start.ConnectionSave = null,
@@ -67,6 +78,63 @@ pub fn savedConnection(self: *const @This()) ?*const host_start.Connection {
         .failed => null,
     };
     return null;
+}
+
+pub fn activationPlan(self: *const @This(), connection: *const ?host_start.ConnectionSave, provider: core.Provider) ?Activate {
+    if (connection.*) |*saved_| return switch (saved_.*) {
+        .uncertain, .failed => null,
+        .saved => |*published| .{ .save_defaults = provider != .openai, .intended = published },
+    };
+    return .{ .save_defaults = provider != .openai, .intended = if (provider == .openai) self.savedConnection() else null };
+}
+
+test "a finished attempt is cancelled only when an interrupted sign-in was cancelled, else it failed or published" {
+    const Row = struct { attempt: anyerror!Published, cancelled: bool, want: std.meta.Tag(Outcome) };
+    for ([_]Row{
+        .{ .attempt = error.LoginInterrupted, .cancelled = true, .want = .cancelled },
+        .{ .attempt = error.LoginInterrupted, .cancelled = false, .want = .failed },
+        .{ .attempt = error.LoginDenied, .cancelled = true, .want = .failed },
+        .{ .attempt = error.LoginExpired, .cancelled = false, .want = .failed },
+        .{ .attempt = .{ .defaults = {}, .activation = error.ConnectionNotActive }, .cancelled = true, .want = .published },
+        .{ .attempt = .{ .defaults = {}, .activation = error.ConnectionNotActive }, .cancelled = false, .want = .published },
+    }) |row| {
+        const outcome: Outcome = .ended(row.attempt, row.cancelled);
+        try std.testing.expectEqual(row.want, std.meta.activeTag(outcome));
+        if (outcome == .failed) try std.testing.expectError(outcome.failed.cause, row.attempt);
+    }
+}
+
+test "a published sign-in activates its saved connection, an OpenAI sign-in reuses the run's saved one, and only an unsaved connection stops it" {
+    const reused: @This() = .{ .saved = .{ .uncertain = .{ .connection = .{}, .cause = error.InputOutput } } };
+    const fresh: @This() = .{};
+    const Want = enum { inactive, published, reused, none };
+    const Run = @This();
+    const Row = struct { run: *const Run, connection: ?host_start.ConnectionSave, provider: core.Provider, want: Want, save_defaults: bool = false };
+    const rows = [_]Row{
+        .{ .run = &fresh, .connection = .{ .uncertain = .{ .connection = .{}, .cause = error.InputOutput } }, .provider = .openai, .want = .inactive },
+        .{ .run = &fresh, .connection = .{ .failed = .{ .cause = error.AccessDenied } }, .provider = .openai, .want = .inactive },
+        .{ .run = &reused, .connection = .{ .failed = .{ .cause = error.AccessDenied } }, .provider = .openai, .want = .inactive },
+        .{ .run = &reused, .connection = .{ .saved = .{} }, .provider = .openai, .want = .published },
+        .{ .run = &fresh, .connection = .{ .saved = .{} }, .provider = .chatgpt, .want = .published, .save_defaults = true },
+        .{ .run = &reused, .connection = null, .provider = .openai, .want = .reused },
+        .{ .run = &fresh, .connection = null, .provider = .openai, .want = .none },
+        .{ .run = &reused, .connection = null, .provider = .chatgpt, .want = .none, .save_defaults = true },
+        .{ .run = &fresh, .connection = null, .provider = .codex, .want = .none, .save_defaults = true },
+    };
+    for (&rows) |*row| {
+        const plan = row.run.activationPlan(&row.connection, row.provider);
+        if (row.want == .inactive) {
+            try std.testing.expectEqual(null, plan);
+            continue;
+        }
+        try std.testing.expectEqual(row.save_defaults, plan.?.save_defaults);
+        switch (row.want) {
+            .inactive => unreachable,
+            .published => try std.testing.expectEqual(&row.connection.?.saved, plan.?.intended.?),
+            .reused => try std.testing.expectEqual(row.run.savedConnection().?, plan.?.intended.?),
+            .none => try std.testing.expectEqual(null, plan.?.intended),
+        }
+    }
 }
 
 test "a failed save leaves no connection to reuse" {
