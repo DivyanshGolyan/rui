@@ -13,33 +13,38 @@ pub const Refresh = struct {
 
     const Event = union(enum) { ask: bool, start, end: Ending };
 
-    fn move(self: *Refresh, event: Event) void {
+    fn move(self: *Refresh, event: Event) bool {
         switch (event) {
             .ask => |listed| if (!listed) {
                 self.bump();
                 self.phase = .unlisted;
             } else switch (self.phase) {
-                .queued, .running => {},
+                .queued, .running => return false,
                 .idle, .succeeded, .unlisted, .failed => {
                     self.bump();
                     self.phase = .queued;
                     self.cause = .none;
                 },
             },
-            .start => if (self.phase == .queued) {
+            .start => {
+                if (self.phase != .queued) return false;
                 self.phase = .running;
             },
-            .end => |ending| if (self.phase == .running) switch (ending) {
-                .listed => {
-                    self.phase = .succeeded;
-                    self.cause = .none;
-                },
-                .failed => |cause| {
-                    self.phase = .failed;
-                    self.cause = cause;
-                },
+            .end => |ending| {
+                if (self.phase != .running) return false;
+                switch (ending) {
+                    .listed => {
+                        self.phase = .succeeded;
+                        self.cause = .none;
+                    },
+                    .failed => |cause| {
+                        self.phase = .failed;
+                        self.cause = cause;
+                    },
+                }
             },
         }
+        return true;
     }
 
     fn bump(self: *Refresh) void {
@@ -48,20 +53,17 @@ pub const Refresh = struct {
     }
 
     pub fn ask(self: *Refresh, listed: bool) u64 {
-        self.move(.{ .ask = listed });
+        _ = self.move(.{ .ask = listed });
         return self.generation;
     }
 
     pub fn start(self: *Refresh) ?u64 {
-        const queued = self.phase == .queued;
-        self.move(.start);
-        return if (queued) self.generation else null;
+        return if (self.move(.start)) self.generation else null;
     }
 
     pub fn settle(self: *Refresh, generation: ?u64, ending: Ending) bool {
-        const accepted = if (generation) |expected| self.phase == .running and self.generation == expected else self.phase == .idle;
-        if (accepted) self.move(.{ .end = ending });
-        return accepted;
+        if (generation) |expected| return expected == self.generation and self.move(.{ .end = ending });
+        return self.phase == .idle;
     }
 
     pub fn observe(self: Refresh, generation: u64) Observation {

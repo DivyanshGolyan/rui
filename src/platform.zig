@@ -537,7 +537,7 @@ test "Store paths canonicalize aliases to one socket" {
 
 test "a Store lease probe reads as owned only while a Host holds the socket or the lock, as unowned when nothing is there, and otherwise as an access failure" {
     var paths: Paths = .{};
-    paths.store_identity.set("/stores/one") catch unreachable;
+    try paths.store_identity.set("/stores/one");
     const Observation = StoreLease.Observation;
     const Row = struct { probe: Observation.Probe, seen: Observation };
     for ([_]Row{
