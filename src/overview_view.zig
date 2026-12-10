@@ -4856,7 +4856,7 @@ pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: C
     return segmentsOf(arena, try providerBand(&built, trouble, state.now_ms), width, .{});
 }
 
-pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}!Line {
+pub fn controls(arena: Allocator, state: *const State, keys_in_list: bool, width: u16, caps: Caps) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     built.begin();
     var regions: [4]Region = undefined;
@@ -4866,9 +4866,8 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     inline for (.{ .{ "Chats", Selection.sessions, ArchiveFilter.active, Click.sessions }, .{ "Archived", Selection.archived, ArchiveFilter.archived, Click.archived } }, 0..) |tab, index| {
         const start = text_column + index * ("Chats".len + 2);
         const active = state.archive == tab[2];
-        const focused = state.cursor.selected == tab[1];
         const target = drop != null and std.meta.eql(drop.?, tab[3]);
-        const look = lit.control(.{ .cursor = focused, .active = active, .drop = if (!target) .none else if (dropping) .armed else .near });
+        const look = lit.control(.{ .cursor = lit.cursor(state.cursor.selected == tab[1], keys_in_list), .active = active, .drop = if (!target) .none else if (dropping) .armed else .near });
         try built.pad(start, .{});
         const cells = try built.put(start, tab[0], width -| 1 -| start, .{
             .colour = if (look.emphasis) .strong else .quiet,
@@ -4897,7 +4896,7 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     const worded = state.conversing == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
     const new_at = width -| 1 -| new.cells(worded);
     const search_at = new_at -| @as(usize, if (worded) 3 else 2) -| search.cells(worded);
-    const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
+    const plus = lit.control(.{ .cursor = lit.cursor(state.cursor.selected == .new_session, keys_in_list) });
     if (search_at >= taken + gap and search_at + search.cells(worded) < new_at) {
         regions[region_count] = try search.put(&built, search_at, worded, false, .search);
         region_count += 1;
@@ -5329,7 +5328,7 @@ const Frame = struct {
             count += 1;
         }
         const first = count;
-        lines[count] = (try controls(gpa, state, width, caps)).segments;
+        lines[count] = (try controls(gpa, state, true, width, caps)).segments;
         count += 1;
         var list_at: usize = 0;
         while (list_at < Lines.count(state)) : (list_at += 1) {
@@ -8034,7 +8033,7 @@ test "a chat already being archived takes no drop, as the archive action refuses
     try std.testing.expect(state.carry.carrying and state.carry.dropTarget(&state) == null);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ((try controls(arena.allocator(), &state, 38, .{})).segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
+    for ((try controls(arena.allocator(), &state, true, 38, .{})).segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
     for ([_]Click{ .archived, .sessions }) |over| {
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = archiving.reference } } });
         _ = try step(&state, .{ .pointer = .{ .over = over, .phase = .held } });
@@ -8078,7 +8077,7 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
         const target: Click = if (archived_row) .sessions else .archived;
         _ = try step(&state, .{ .pointer = .{ .over = if (over_target) target else null, .phase = .held } });
-        const tabs = (try controls(arena.allocator(), &state, 38, caps)).segments;
+        const tabs = (try controls(arena.allocator(), &state, true, 38, caps)).segments;
         const text = try segmentText(arena.allocator(), tabs);
         try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  . drop here") != null);
         const shaded = try styleOf(tabs, if (archived_row) "Chats" else "Archived");
@@ -8089,8 +8088,23 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         try std.testing.expectEqual(Background.ground, other.background);
         for (tabs) |segment| if (segment.style.background != .ground) try std.testing.expectEqualStrings(if (archived_row) "Chats" else "Archived", segment.text);
         _ = try step(&state, .{ .pointer = .{ .over = null, .phase = .free } });
-        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, 38, caps)).segments);
+        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, true, 38, caps)).segments);
         try std.testing.expect(std.mem.indexOf(u8, after, "drop here") == null);
+    };
+}
+
+test "a clicked tab or New is underlined only while the keys stay in the list" {
+    const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
+    for ([_]Click{ .sessions, .archived, .new_session }) |clicked| for ([_]bool{ false, true }) |keys_in_list| {
+        var state = try opened(&.{a});
+        defer testRelease(&state);
+        _ = try step(&state, .{ .clicked = .{ .target = clicked } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const tabs = (try controls(arena.allocator(), &state, keys_in_list, 38, .{})).segments;
+        try std.testing.expectEqual(keys_in_list and clicked == .sessions, (try styleOf(tabs, "Chats")).underline);
+        try std.testing.expectEqual(keys_in_list and clicked == .archived, (try styleOf(tabs, "Archived")).underline);
+        try std.testing.expectEqual(keys_in_list and clicked == .new_session, (try styleOf(tabs, "✚")).underline);
     };
 }
 
@@ -8103,7 +8117,7 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
         state.cursor.selected = cursor;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const tabs = (try controls(arena.allocator(), &state, 38, .{})).segments;
+        const tabs = (try controls(arena.allocator(), &state, true, 38, .{})).segments;
         for (tabs) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
         const chats = try styleOf(tabs, "Chats");
         const archived = try styleOf(tabs, "Archived");
@@ -10999,7 +11013,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         }
         try std.testing.expect(std.mem.indexOf(u8, text, "✓") == null);
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, text));
-        const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, width, caps)).segments);
+        const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, true, width, caps)).segments);
         try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
         try std.testing.expect(std.mem.endsWith(u8, tabs, if (!sidebar and width >= 37) (if (caps.unicode) "✚ New " else "+ New ") else if (caps.unicode) "✚ " else "+ "));
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
@@ -12705,7 +12719,7 @@ test "overview search renders result lines and search control" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const controls_line = try controls(a, &state, 40, .{});
+    const controls_line = try controls(a, &state, true, 40, .{});
     var found = false;
     for (controls_line.regions) |region| if (region.target == .search) {
         found = true;
