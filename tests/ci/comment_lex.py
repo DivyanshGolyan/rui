@@ -291,8 +291,7 @@ def _clike(source, *, raw_strings, regexes, templates):
                 body = True
             i += len(last)
         else:
-            opens_type = typed and (last[:1].isalnum() or last[:1] in "_$") and not declared and not body
-            if c in "([" or (c == "<" and opens_type and nest == angle):
+            if c in "([" or (c == "<" and typed and not declared and not body and nest == angle):
                 nest += 1
                 angle += c == "<"
             elif c in ")]" or (c == ">" and angle and nest == angle and source[i - 1] != "="):
@@ -312,6 +311,8 @@ def _clike(source, *, raw_strings, regexes, templates):
                 typed = True
             elif c == "=" and not stack and not nest and source[i + 1:i + 2] != "=" and last not in "=!<>":
                 assigned, typed = True, alias
+            elif c == "," and not stack and not nest and not alias:
+                assigned = typed = False
             last = c
             i += 1
     return spans

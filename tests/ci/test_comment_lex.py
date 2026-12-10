@@ -114,6 +114,9 @@ class TypeScriptTest(LexTable):
         ("export const config: Map<K, Set<{ x: 1 }>> = {\n  // doc\n  x: 1,\n};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export const big = a < b, small = c > d ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export const type = a < b ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const a = 1, b: Wrapper<{ x: number }> = {\n  // doc\n  x: 1,\n};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export type F = <T extends {\n  // inner\n  a: 1;\n}>() => T;\n", [(2, 2, "line", False, ("inner",), ())]),
+        ("export type G = Map<K, (x: Set<{\n  // inner\n  a: 1;\n}>) => void>;\n", [(2, 2, "line", False, ("inner",), ())]),
     )
 
 
