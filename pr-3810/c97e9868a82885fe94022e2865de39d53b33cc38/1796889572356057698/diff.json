@@ -1,0 +1,63 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-tool-parts",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-tool-parts",
+        "size": "140x40",
+        "files": {
+          "png": "fold-tool-parts@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c97e9868a82885fe94022e2865de39d53b33cc38",
+        "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+        "cells_sha256": "c058aadaa8852191993406ae08d12349e526632533433a35347be6c54a89ea31"
+      }
+    },
+    {
+      "name": "tool-open-long",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open-long",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open-long@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c97e9868a82885fe94022e2865de39d53b33cc38",
+        "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+        "cells_sha256": "12a2852a5ca1ddf8f026b0f67715b8829832a1883efd59ea8d9ada8608f29a17"
+      }
+    },
+    {
+      "name": "tool-open-long",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open-long",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open-long@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c97e9868a82885fe94022e2865de39d53b33cc38",
+        "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+        "cells_sha256": "2596c86eb8537eca0fea28ceecee7e406d3ffb956e8cd60761780ffd17b0c6ae"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
