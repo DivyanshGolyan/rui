@@ -11656,7 +11656,7 @@ fn creatorWidthCase() !void {
             else => 23,
         };
         const ascii_mark_cost: usize = if (use_unicode) 0 else 2;
-        try std.testing.expect(std.mem.indexOf(u8, text, name[0 .. minimum_title -| ascii_mark_cost]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, name[0..minimum_title -| ascii_mark_cost]) != null);
     };
 }
 
