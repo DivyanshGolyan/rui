@@ -1,5 +1,6 @@
 const std = @import("std");
 const glyph_set = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const duration_text = @import("duration_text.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const session_archive = @import("session_archive.zig");
@@ -4262,7 +4263,7 @@ const Spans = struct {
     }
 };
 
-pub const Keep = enum { head, tail };
+pub const Keep = text_cut.Keep;
 
 pub fn fitted(arena: Allocator, caps: Caps, bytes: []const u8, room: usize, keep: Keep) error{OutOfMemory}!Piece {
     return (try fittedMarked(arena, caps, bytes, room, keep, null)).piece;
@@ -4279,10 +4280,9 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
     if (room == 0) return .{ .piece = .{ .bytes = "", .cells = 0 } };
     const glyphs = if (caps.unicode) unicode_glyphs else ascii_glyphs;
     const total = measured(caps, glyphs, bytes);
-    const cut = total > room;
-    const mark_cells = measured(caps, glyphs, glyphs.ellipsis);
-    const cut_mark = if (!cut) "" else if (mark_cells <= room) glyphs.ellipsis else glyphs.ellipsis[0..room];
-    const budget = if (cut) room - @min(room, mark_cells) else total;
+    const shown = text_cut.plan(total, room, .of(caps.unicode), .unicode);
+    const cut_mark = shown.mark;
+    const budget = shown.budget;
     var out = try arena.alloc(u8, bytes.len * 3 + cut_mark.len);
     var used: usize = 0;
     var cells: usize = 0;
@@ -4315,7 +4315,7 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
         @memcpy(out[used..][0..cut_mark.len], cut_mark);
         used += cut_mark.len;
     }
-    return .{ .piece = .{ .bytes = out[0..used], .cells = cells + @min(room, mark_cells) * @intFromBool(cut) }, .span = displayed };
+    return .{ .piece = .{ .bytes = out[0..used], .cells = cells + text_cut.cells(cut_mark, .unicode) }, .span = displayed };
 }
 
 fn measured(caps: Caps, glyphs: Glyphs, bytes: []const u8) usize {
