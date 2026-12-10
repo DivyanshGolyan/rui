@@ -21,6 +21,7 @@ const content_custody = @import("../content_custody.zig");
 const command_input = @import("../command_input.zig");
 const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
+const link_probe = @import("../link_probe.zig");
 const Guarded = @import("../guarded.zig").Guarded;
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
@@ -137,6 +138,10 @@ pub const Store = struct {
 
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
+    }
+
+    pub fn links(self: *Store) *link_probe.State {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).links;
     }
 
     pub fn headsRead(self: *Store) *rsql.HeadsRead {
@@ -696,6 +701,7 @@ pub const Store = struct {
             return;
         }
         stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
+        self.links().forget();
         self.batch = .none;
         self.savepoint = false;
         self.group_outlived = false;
@@ -2618,6 +2624,7 @@ const OutOfLine = struct {
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     heads_read: rsql.HeadsRead,
+    links: link_probe.State,
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
@@ -2665,6 +2672,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.loss = .{};
     owned.served = .{};
     owned.heads_read = .{};
+    owned.links = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     owned.ring.mutex = .init;
     const ring: *change_ring.Ring = &owned.ring.under_lock;
@@ -2993,6 +3001,7 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     }
     if (follow) |after| after.followed();
     if (!surveyed) return;
+    survey.actions.settle(self.links());
     if (@import("builtin").is_test) if (checked)
         oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
     if (ready.trusted()) ready.settle(queued, self.servedSet()) catch |err| {

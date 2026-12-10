@@ -1693,6 +1693,7 @@ pub const DispatchSurvey = struct {
     }
 
     pub fn conclude(survey: *const DispatchSurvey, reader: anytype, kept: Kept) !DispatchWork {
+        survey.actions.settle(reader.store.links());
         if (survey.whole) |*check| try check.settle(reader);
         return survey.work(kept);
     }

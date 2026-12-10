@@ -235,6 +235,7 @@ const cores = .{
     .{ "keymap.zig", @import("keymap.zig") },
     .{ "launch_readiness.zig", @import("launch_readiness.zig") },
     .{ "line.zig", @import("line.zig") },
+    .{ "link_probe.zig", @import("link_probe.zig") },
     .{ "line_wire.zig", @import("line_wire.zig") },
     .{ "markdown_link.zig", @import("markdown_link.zig") },
     .{ "MarkdownBlock.zig", @import("MarkdownBlock.zig") },
