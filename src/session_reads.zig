@@ -384,10 +384,8 @@ fn resultOf(reads: client.SessionReads, call: Key) !?Key {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    for (after.facts.items[0..after.facts.count]) |item| {
-        if (item.value == .tool_result and item.value.tool_result.call == call.position) return .{ .position = item.position, .ordinal = item.ordinal };
-    }
-    return null;
+    const result = after.facts.resultOf(call.position) orelse return null;
+    return .{ .position = result.position, .ordinal = result.ordinal };
 }
 
 const ContentStaging = struct {
@@ -705,12 +703,7 @@ fn listImages(reads: client.SessionReads, parts: content_value.Value.Parts, scra
     while (try iterator.next()) |part| {
         switch (part.kind) {
             .text => {},
-            .image => |image| {
-                images.total += 1;
-                if (images.count == max_row_images) continue;
-                images.shown[images.count] = .{ .owner = parts.owner, .ordinal = part.ordinal, .reference = part.reference, .media = image.media };
-                images.count += 1;
-            },
+            .image => |image| images.add(.{ .owner = parts.owner, .ordinal = part.ordinal, .reference = part.reference, .media = image.media }),
         }
     }
 }
@@ -1000,47 +993,82 @@ fn lastAnswer(requests: client.Requests, store: []const u8, session: []const u8)
     return .{ .position = item.position, .ordinal = item.ordinal, .content = .{ .bytes = text.length, .digest = text.digest } };
 }
 
-const ConfigureObservation = enum { accepted, rejected, absent, invalid };
+const ConfigureObservation = union(enum) {
+    resolved: @import("configure_outcome.zig").Resolved,
+    absent,
+    unconfirmed,
+    fails_read: protocol_reply.ReadFailure,
+};
 
-fn configureObservation(reply: protocol_reply.ObservationReply, original: @import("configure_outcome.zig").Original, store: []const u8, session: []const u8) ConfigureObservation {
-    if (!original.store.eql(store)) return .invalid;
+fn configureObservation(reply: protocol_reply.ObservationReply, original: @import("configure_outcome.zig").Original, session: []const u8) ConfigureObservation {
     return switch (reply) {
         .observation => |observation| blk: {
             const facts = observation.facts;
-            if (!facts.key.eql(&original.key)) break :blk .invalid;
+            if (!facts.key.eql(&original.key)) break :blk .unconfirmed;
             if (facts.status == .absent) break :blk .absent;
-            if (facts.kind != .configure or facts.target == null or !facts.target.?.eql(session)) break :blk .invalid;
-            break :blk if (facts.status == .accepted) .accepted else .rejected;
+            if (facts.kind != .configure or facts.target == null or !facts.target.?.eql(session)) break :blk .unconfirmed;
+            const accepted = facts.status == .accepted;
+            break :blk .{ .resolved = .{ .original = original, .accepted = accepted, .choice = if (accepted) facts.choice else null } };
         },
-        .failure, .not_modified => .invalid,
+        .failure => |failure| if (failure.err() == error.CanonicalStoreFailure) .{ .fails_read = failure } else .unconfirmed,
+        .not_modified => .unconfirmed,
     };
 }
 
-test "SUI-137 Configure observations settle only the exact saved key and Session" {
+test "SUI-137 Configure observations settle only the exact saved key and Session, and a canonical Store failure fails the read" {
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
     const other: [36]u8 = "01234567-89ab-4cde-8012-0123456789ac".*;
     const store = try @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes).from("/store-a");
     const original: @import("configure_outcome.zig").Original = .{ .key = key, .store = store };
-    const other_original: @import("configure_outcome.zig").Original = .{ .key = other, .store = store };
-    var facts: protocol_reply.CommandObservation = .{ .key = .{}, .status = .absent };
-    try facts.key.set(&key);
-    const reply = struct {
-        fn make(value: protocol_reply.CommandObservation) protocol_reply.ObservationReply {
-            return .{ .observation = .{ .facts = value, .since = null } };
+    const choice: @import("chat_choice.zig").Choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high };
+    const Facts = protocol_reply.CommandObservation;
+    const Fact = struct {
+        fn of(at: [36]u8, status: @FieldType(Facts, "status"), kind: ?protocol.CommandKind, target: ?[]const u8, chosen: ?@import("chat_choice.zig").Choice) protocol_reply.ObservationReply {
+            var facts: Facts = .{ .key = .{}, .status = status, .choice = chosen };
+            facts.key.set(&at) catch unreachable;
+            if (kind) |value| facts.kind = value;
+            if (target) |session| {
+                facts.target = .{};
+                facts.target.?.set(session) catch unreachable;
+            }
+            return .{ .observation = .{ .facts = facts, .since = null } };
         }
-    }.make;
-    try std.testing.expectEqual(ConfigureObservation.absent, configureObservation(reply(facts), original, "/store-a", "k7m2qx"));
-    for ([_]@TypeOf(facts.status){ .accepted, .rejected }) |status| {
-        facts.status = status;
-        facts.kind = .configure;
-        facts.target = .{};
-        try facts.target.?.set("k7m2qx");
-        try std.testing.expectEqual(if (status == .accepted) ConfigureObservation.accepted else .rejected, configureObservation(reply(facts), original, "/store-a", "k7m2qx"));
-        try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), other_original, "/store-a", "k7m2qx"));
-        try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), original, "/store-b", "k7m2qx"));
-        try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), original, "/store-a", "a1b2c3"));
-        facts.kind = .message;
-        try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), original, "/store-a", "k7m2qx"));
+        fn failure(code: []const u8) protocol_reply.ObservationReply {
+            var failed: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
+            failed.diagnostic.code.set(code) catch unreachable;
+            return .{ .failure = failed };
+        }
+    };
+    const Want = union(enum) { resolved: struct { accepted: bool, choice: bool }, absent, unconfirmed, fails_read };
+    const Row = struct { reply: protocol_reply.ObservationReply, want: Want };
+    for ([_]Row{
+        .{ .reply = Fact.of(key, .absent, null, null, null), .want = .absent },
+        .{ .reply = Fact.of(other, .absent, null, null, null), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .accepted, .configure, "k7m2qx", choice), .want = .{ .resolved = .{ .accepted = true, .choice = true } } },
+        .{ .reply = Fact.of(key, .accepted, .configure, "k7m2qx", null), .want = .{ .resolved = .{ .accepted = true, .choice = false } } },
+        .{ .reply = Fact.of(key, .rejected, .configure, "k7m2qx", choice), .want = .{ .resolved = .{ .accepted = false, .choice = false } } },
+        .{ .reply = Fact.of(other, .accepted, .configure, "k7m2qx", choice), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .accepted, .configure, "a1b2c3", choice), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .accepted, .configure, null, choice), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .accepted, .message, "k7m2qx", choice), .want = .unconfirmed },
+        .{ .reply = Fact.of(key, .rejected, .message, "k7m2qx", null), .want = .unconfirmed },
+        .{ .reply = Fact.failure("canonical_store_failure"), .want = .fails_read },
+        .{ .reply = Fact.failure("busy"), .want = .unconfirmed },
+        .{ .reply = .{ .not_modified = undefined }, .want = .unconfirmed },
+    }, 0..) |row, at| {
+        errdefer std.debug.print("row {d}\n", .{at});
+        const got = configureObservation(row.reply, original, "k7m2qx");
+        try std.testing.expectEqualStrings(@tagName(row.want), @tagName(got));
+        switch (row.want) {
+            .resolved => |want| {
+                try std.testing.expectEqual(key, got.resolved.original.key);
+                try std.testing.expect(got.resolved.original.store.eql("/store-a"));
+                try std.testing.expectEqual(want.accepted, got.resolved.accepted);
+                try std.testing.expectEqual(want.choice, got.resolved.choice != null);
+            },
+            .fails_read => try std.testing.expectEqual(error.CanonicalStoreFailure, got.fails_read.err()),
+            .absent, .unconfirmed => {},
+        }
     }
 }
 
@@ -1091,6 +1119,30 @@ test "SUI-137 a retargeted Store cannot reconcile another Store's same key" {
     try fake_host.withHost(&host, &action);
 }
 
+test "SUI-137 a canonical Store failure on a configure observation fails the inspection" {
+    const Action = struct {
+        fn listing(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, out: *std.Io.Writer, _: *SavedRequests) !void {
+            try out.writeAll("Local handles\n");
+        }
+        pub fn run(_: *@This(), host: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
+            const io = std.testing.io;
+            const paths = try client.resolveClientPaths(io, root);
+            const page = try dir.createFile(io, "inspection", .{ .read = true });
+            defer page.close(io);
+            var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .requests = listing, .files = .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page } } };
+            job.request.configure_keys[0] = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = paths.store_identity };
+            job.request.configure_count = 1;
+            var task: Task = .{ .io = io };
+            try std.testing.expectError(error.CanonicalStoreFailure, inspectPage(&job, &task));
+            try std.testing.expectEqual(@as(usize, 1), host.observed);
+            try std.testing.expectEqual(@as(usize, 0), job.result.configure_resolved_count);
+        }
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 0, .canonical_failure = true };
+    var action: Action = .{};
+    try host.withHost(&action);
+}
+
 pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     try job.env.files.inspection.setLength(task.io, 0);
@@ -1113,14 +1165,14 @@ pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
             unable = true;
             continue;
         };
-        if (response == .failure and response.failure.err() == error.CanonicalStoreFailure) return task.requests().failRead(response.failure);
-        switch (configureObservation(response, original, selected.store_identity.slice(), job.env.session)) {
-            .accepted, .rejected => |verdict| {
-                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted, .choice = if (verdict == .accepted) response.observation.facts.choice else null };
+        switch (configureObservation(response, original, job.env.session)) {
+            .resolved => |resolved| {
+                job.result.configure_resolved[job.result.configure_resolved_count] = resolved;
                 job.result.configure_resolved_count += 1;
             },
             .absent => {},
-            .invalid => unable = true,
+            .unconfirmed => unable = true,
+            .fails_read => |failure| return task.requests().failRead(failure),
         }
     }
     if (unable) try output.interface.writeAll("Some original Stores differ or receipts could not be checked; their keys remain unconfirmed.\n");
@@ -1263,7 +1315,7 @@ const FakeHost = struct {
     held: bool = false,
     work_state: ?protocol.WorkState = null,
     refuse_content: bool = false,
-    canonical_content: bool = false,
+    canonical_failure: bool = false,
     drop_content: bool = false,
     content_texts: ?[]const []const u8 = null,
     parts: ?*value_reads.PartsHost = null,
@@ -1369,6 +1421,10 @@ const FakeHost = struct {
         return facts;
     }
 
+    fn respondCanonicalFailure(fd: std.posix.fd_t) void {
+        fake_host.respond(fd, "500 Internal Server Error", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}");
+    }
+
     pub fn answer(self: *FakeHost, fd: std.posix.fd_t) !void {
         var buffer: [8192]u8 = undefined;
         const request = try fake_host.readRequest(fd, &buffer) orelse return;
@@ -1379,6 +1435,7 @@ const FakeHost = struct {
         }
         if (request.is("/v1/observe-command")) {
             self.observed += 1;
+            if (self.canonical_failure) return respondCanonicalFailure(fd);
             const body = self.observation orelse return;
             return fake_host.respond(fd, "200 OK", "application/json", "", body);
         }
@@ -1402,7 +1459,7 @@ const FakeHost = struct {
             self.contents += 1;
             if (self.drop_content) return;
             if (self.refuse_content) return fake_host.refuse(fd, .activity_unavailable, "ContentNotFound");
-            if (self.canonical_content) return fake_host.respond(fd, "500 Internal Server Error", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}");
+            if (self.canonical_failure) return respondCanonicalFailure(fd);
             fake_host.respondContent(fd, if (self.content_texts) |texts| texts[@intCast(position - 1)] else text);
         } else self.others += 1;
     }
@@ -1842,7 +1899,7 @@ test "session_reads optional first message hint reads separately and tolerates r
             try std.testing.expectError(error.CanonicalStoreFailure, readTitleHint(&job, &task));
         }
     };
-    var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1, .canonical_content = true };
+    var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1, .canonical_failure = true };
     var action: Canonical = .{};
     try host.withHost(&action);
     const Disconnect = struct {
