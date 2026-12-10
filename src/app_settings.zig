@@ -2312,7 +2312,7 @@ test "Esc closes only Settings' top page and goes back exactly one level from ev
         .name = edge.name,
         .label = edge.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .responses_path = try .from(connection.Family.responses.defaultPath()),
+        .request_path = try .from(connection.Family.responses.defaultPath()),
         .dialect = .@"open-responses/1",
         .revision = edge.revision,
         .credential = .keyless,
