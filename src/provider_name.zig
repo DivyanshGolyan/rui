@@ -28,7 +28,7 @@ pub const Facts = struct {
     shown: []const u8,
     sign_in: []const u8,
     credential: Credential,
-    login: ?[]const u8,
+    login: []const u8,
     model_list: ModelList,
     usage: ?[]const u8,
     runs_tools: []const []const u8,
@@ -55,9 +55,9 @@ test "every provider's name reads apart, its sign-in reads the same exactly with
             const one_account = facts.same_account == other;
             try std.testing.expectEqual(one_account, std.mem.eql(u8, facts.sign_in, other_facts.sign_in));
             try std.testing.expect(!std.mem.eql(u8, facts.shown, other_facts.shown));
-            if (facts.login) |command| try std.testing.expect(!std.mem.eql(u8, command, other_facts.login orelse ""));
+            try std.testing.expect(!std.mem.eql(u8, facts.login, other_facts.login));
         }
-        if (facts.login) |command| try std.testing.expect(std.mem.startsWith(u8, command, "rui auth login "));
+        try std.testing.expect(std.mem.startsWith(u8, facts.login, "rui auth login "));
         try std.testing.expect(std.ascii.findIgnoreCase(facts.sign_in, "codex") == null);
         try std.testing.expect(std.ascii.findIgnoreCase(facts.shown, "codex") == null);
     }
@@ -65,9 +65,9 @@ test "every provider's name reads apart, its sign-in reads the same exactly with
     try std.testing.expectEqualStrings("ChatGPT (device code)", Provider.codex.facts().shown);
     try std.testing.expectEqualStrings("ChatGPT", Provider.chatgpt.facts().sign_in);
     try std.testing.expectEqualStrings("API key", Provider.openai.facts().sign_in);
-    try std.testing.expectEqualStrings("rui auth login chatgpt --device-code", Provider.codex.facts().login.?);
-    try std.testing.expectEqualStrings("rui auth login chatgpt", Provider.chatgpt.facts().login.?);
-    try std.testing.expectEqualStrings("rui auth login openai", Provider.openai.facts().login.?);
+    try std.testing.expectEqualStrings("rui auth login chatgpt --device-code", Provider.codex.facts().login);
+    try std.testing.expectEqualStrings("rui auth login chatgpt", Provider.chatgpt.facts().login);
+    try std.testing.expectEqualStrings("rui auth login openai", Provider.openai.facts().login);
 }
 
 test "two providers share an account only as each other's, and only as sign-ins" {

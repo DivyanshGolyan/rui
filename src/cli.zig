@@ -483,7 +483,7 @@ fn signInNames() defaults_report.Names {
     var names: defaults_report.Names = .{ .shown = undefined, .login = undefined, .choices = comptime joinedProviders("|") };
     for (std.enums.values(protocol.Provider)) |provider| {
         names.shown[@backingInt(provider)] = provider.facts().shown;
-        names.login[@backingInt(provider)] = provider.facts().login orelse "";
+        names.login[@backingInt(provider)] = provider.facts().login;
     }
     return names;
 }
@@ -1499,7 +1499,6 @@ fn writeRetainedHostNotice(writer: *std.Io.Writer, selector: []const u8, retaine
 
 const LoginRefusal = union(enum) {
     unknown,
-    no_terminal_sign_in: protocol.Provider,
     key_has_no_name,
     invalid_name,
     fixture_needs_browser,
@@ -1522,17 +1521,16 @@ const LoginRoute = union(enum) {
 
     fn of(name: []const u8, device_code: bool, connection_name: ?[]const u8, fixture: ?[]const u8) LoginRoute {
         const chosen = provider(name, device_code) orelse return .{ .refused = .unknown };
-        if (chosen.facts().login == null) return .{ .refused = .{ .no_terminal_sign_in = chosen } };
+        const credential = chosen.facts().credential;
         const record: credential_location.Record = if (connection_name) |given| named: {
-            if (chosen.facts().credential == .api_key) return .{ .refused = .key_has_no_name };
+            if (credential == .api_key) return .{ .refused = .key_has_no_name };
             if (!@import("connection.zig").signInName(given)) return .{ .refused = .invalid_name };
             break :named .{ .connection = given };
         } else .{ .provider = chosen };
         if (fixture) |endpoint| return if (chosen == .chatgpt) .{ .browser = .{ .record = record, .fixture = endpoint } } else .{ .refused = .fixture_needs_browser };
-        return switch (chosen) {
-            .openai => .api_key,
-            .codex => .{ .device = record },
-            .chatgpt => .{ .browser = .{ .record = record, .fixture = null } },
+        return switch (credential) {
+            .api_key => .api_key,
+            .sign_in => if (chosen == .chatgpt) .{ .browser = .{ .record = record, .fixture = null } } else .{ .device = record },
         };
     }
 };
@@ -1601,7 +1599,6 @@ fn login(init: std.process.Init, name: []const u8, device_code: bool, connection
         .refused => |refusal| {
             switch (refusal) {
                 .unknown, .fixture_needs_browser => {},
-                .no_terminal_sign_in => |provider| stderr.diagnostic("rui auth login: {s} has no terminal sign-in yet; nothing was changed.\n", .{provider.facts().shown}),
                 .key_has_no_name => stderr.diagnostic("rui auth login: --connection keeps a ChatGPT sign-in under its own name; an API key has none. Nothing was changed.\n", .{}),
                 .invalid_name => stderr.diagnostic("rui auth login: --connection names an account: a lowercase letter then lowercase letters, digits and '-', at most {d} bytes, and not codex or chatgpt. Nothing was changed.\n", .{@import("connection.zig").max_name_bytes}),
             }
@@ -1708,7 +1705,7 @@ const device_login_guidance =
     \\code authorization for Codex in your ChatGPT security settings, or ask your
     \\workspace admin to allow it. Then run
     \\
-++ protocol.Provider.codex.facts().login.? ++ " again.\n";
+++ protocol.Provider.codex.facts().login ++ " again.\n";
 
 const LoginState = enum(u8) { cancellable, cancelled, publishing };
 var login_state = std.atomic.Value(LoginState).init(.cancellable);
