@@ -11,6 +11,7 @@ pub const Method = session_line.Method;
 pub const Tone = enum { normal, quiet, attention };
 
 const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 pub const Script = glyphs.Script;
 
 pub const Call = struct { operation: u64, ordinal: u64 };
@@ -131,27 +132,28 @@ pub fn clockText(buffer: *[max_clock_bytes]u8, clock: Clock, form: Form, script:
 
 pub const Fitted = struct {
     mark: []const u8,
-    words: []const u8,
-    cut: bool,
+    words: text_cut.Cut,
     clock: []const u8,
 };
 
+pub const Words = struct { words: text_cut.Cut, clock: []const u8 };
+
 const min_words_cells = 4;
 
-pub fn fit(buffer: *[max_clock_bytes]u8, line: Line, width: usize, method: Method) Fitted {
-    const mark_cells = session_line.cells(line.mark, method);
+pub fn fit(buffer: *[max_clock_bytes]u8, line: Line, width: usize, script: Script, method: Method) Fitted {
+    const mark_cells = text_cut.cells(line.mark, method);
     const mark: []const u8 = if (line.mark.len != 0 and mark_cells < width) line.mark else "";
     const lead = if (mark.len == 0) 0 else mark_cells + 1;
-    const words_cells = session_line.cells(line.words, method);
-    const clock = clockText(buffer, line.clock, .conversation, .unicode);
-    const clock_cells = session_line.cells(clock, method);
-    if (lead + words_cells + clock_cells <= width) return .{ .mark = mark, .words = line.words, .cut = false, .clock = clock };
-    const ellipsis_cells = session_line.cells(session_line.ellipsis, method);
-    const kept_clock = if (lead + min_words_cells + ellipsis_cells + clock_cells <= width) clock else "";
-    const room = width -| lead -| session_line.cells(kept_clock, method);
-    if (words_cells <= room) return .{ .mark = mark, .words = line.words, .cut = false, .clock = kept_clock };
-    const kept = session_line.fit(line.words, room -| ellipsis_cells, method);
-    return .{ .mark = mark, .words = line.words[0..kept.len], .cut = room >= ellipsis_cells, .clock = kept_clock };
+    const shown = fitWords(line.words, clockText(buffer, line.clock, .conversation, script), width -| lead, script, method);
+    return .{ .mark = mark, .words = shown.words, .clock = shown.clock };
+}
+
+pub fn fitWords(words: []const u8, clock: []const u8, room: usize, script: Script, method: Method) Words {
+    const clock_cells = text_cut.cells(clock, method);
+    if (text_cut.cells(words, method) + clock_cells <= room) return .{ .words = .{ .kept = words }, .clock = clock };
+    const mark_cells = text_cut.cells(glyphs.get(script).ellipsis, method);
+    const kept_clock = if (min_words_cells + mark_cells + clock_cells <= room) clock else "";
+    return .{ .words = text_cut.fit(words, room -| text_cut.cells(kept_clock, method), .head, script, method), .clock = kept_clock };
 }
 
 const test_now_ms = 1_792_937_000_000;
@@ -259,25 +261,25 @@ test "a fitted line never takes more than its width and keeps the clock while wo
     for (descriptions) |description| for ([_]Method{ .unicode, .wcwidth }) |method| for (0..240) |width| {
         const state: WorkState = .{ .bash = .{ .since = test_now_s - 42, .call = 0, .description = bounded(session_work.max_description_bytes, description), .running = 1, .approvals = 0 } };
         var buffer: [max_clock_bytes]u8 = undefined;
-        const fitted = fit(&buffer, of(&test_words, &state, null, test_now_ms).?, width, method);
+        const fitted = fit(&buffer, of(&test_words, &state, null, test_now_ms).?, width, .unicode, method);
         const mark_cells: usize = 2;
         const clock_cells: usize = 6;
         const ellipsis_cells: usize = 1;
-        const cells = (if (fitted.mark.len == 0) 0 else mark_cells) + session_line.cells(fitted.words, method) + (if (fitted.cut) ellipsis_cells else 0) + session_line.cells(fitted.clock, method);
+        const cells = (if (fitted.mark.len == 0) 0 else mark_cells) + session_line.cells(fitted.words.kept, method) + session_line.cells(fitted.words.mark, method) + session_line.cells(fitted.clock, method);
         try std.testing.expect(cells <= width);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(fitted.words));
-        try std.testing.expect(std.mem.startsWith(u8, description, fitted.words));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(fitted.words.kept));
+        try std.testing.expect(std.mem.startsWith(u8, description, fitted.words.kept));
         if (mark_cells + session_line.cells(description, method) + clock_cells <= width) {
-            try std.testing.expectEqualStrings(description, fitted.words);
+            try std.testing.expectEqualStrings(description, fitted.words.kept);
             try std.testing.expectEqualStrings(clock, fitted.clock);
         } else {
-            try std.testing.expect(fitted.words.len < description.len or fitted.clock.len == 0);
-            if (fitted.words.len < description.len and width >= mark_cells + ellipsis_cells) try std.testing.expect(fitted.cut);
+            try std.testing.expect(fitted.words.kept.len < description.len or fitted.clock.len == 0);
+            if (fitted.words.kept.len < description.len and width >= mark_cells + ellipsis_cells) try std.testing.expect(!fitted.words.whole);
             if (width >= mark_cells + min_words_cells + ellipsis_cells + clock_cells) try std.testing.expectEqualStrings(clock, fitted.clock);
         }
     };
     var buffer: [max_clock_bytes]u8 = undefined;
-    const stopped = fit(&buffer, stopping, 80, .unicode);
-    try std.testing.expectEqualStrings("Stopping", stopped.words);
+    const stopped = fit(&buffer, stopping, 80, .unicode, .unicode);
+    try std.testing.expectEqualStrings("Stopping", stopped.words.kept);
     try std.testing.expectEqualStrings("…", stopped.clock);
 }

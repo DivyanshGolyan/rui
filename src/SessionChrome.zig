@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const say_text = @import("testing/say_text.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -37,12 +38,12 @@ pub const Identity = struct {
     current: ?session_line.Facts = null,
     archive: @import("protocol.zig").SessionArchiveState = .active,
 
-    fn fit(self: Identity, buffer: *[chrome.facts_bytes]u8, width: usize, method: vaxis.gwidth.Method) []const u8 {
-        return self.spans(buffer, width, method).text;
+    fn fit(self: Identity, buffer: *[chrome.facts_bytes]u8, width: usize, script: glyphs.Script, method: vaxis.gwidth.Method) []const u8 {
+        return self.spans(buffer, width, script, method).text;
     }
 
-    fn spans(self: Identity, buffer: *[chrome.facts_bytes]u8, width: usize, method: vaxis.gwidth.Method) chrome.FooterSpans {
-        return chrome.factsSpans(buffer, self.current, self.archive.badge(), width, method);
+    fn spans(self: Identity, buffer: *[chrome.facts_bytes]u8, width: usize, script: glyphs.Script, method: vaxis.gwidth.Method) chrome.FooterSpans {
+        return chrome.factsSpans(buffer, self.current, self.archive.badge(), width, script, method);
     }
 };
 
@@ -76,6 +77,7 @@ facts: struct {
     style: vaxis.Style = .{},
     fill: vaxis.Cell = .{},
     method: vaxis.gwidth.Method = .unicode,
+    script: glyphs.Script = .unicode,
     back: Chip,
     connection: Chip,
     model: Chip,
@@ -130,6 +132,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.status.quiet = quiet;
     self.status.attention = attention;
     self.facts.method = caps.width;
+    self.facts.script = .of(caps.drawsUnicode());
     self.facts.style = quiet;
     self.facts.fill = widget_style.frame(caps, .horizontal, view.keyboard);
     self.facts.focus = view.footer_focus;
@@ -285,7 +288,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     };
     const keys_shown = notice_line == null and right.items.len != lead_bytes;
     const buffer = try ctx.arena.create([chrome.facts_bytes]u8);
-    const identity_cells = ctx.stringWidth(self.facts.identity.fit(buffer, key_room, self.facts.method));
+    const identity_cells = ctx.stringWidth(self.facts.identity.fit(buffer, key_room, self.facts.script, self.facts.method));
     const right_text: []const u8 = if (notice_line) |line|
         try std.fmt.allocPrint(ctx.arena, " {s} ", .{line})
     else if (keys_shown)
@@ -305,7 +308,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const right_width = size.width - right_col;
     const gap: u16 = @intFromBool(right_width != 0);
     const room = right_col -| gap -| @as(u16, @intCast(ctx.stringWidth(prefix)));
-    const spans = self.facts.identity.spans(buffer, room, self.facts.method);
+    const spans = self.facts.identity.spans(buffer, room, self.facts.script, self.facts.method);
     footer.left = try std.fmt.allocPrint(ctx.arena, "{s}{s} ", .{ prefix["─".len..], spans.text });
     var surface = try footer.widget().draw(ctx);
     surface.widget = .{ .userdata = self, .drawFn = drawFooter, .eventHandler = footerEvent };
@@ -824,8 +827,8 @@ test "SessionChrome transient reply categories appear once in Footer and never i
 
 test "SessionChrome identity omits permission and archive command hints" {
     var bytes: [chrome.facts_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("model · high", (@as(Identity, .{ .current = .{ .model = "model", .effort = .high, .context = session_line.Context.atLeft(62) } })).fit(&bytes, 140, .unicode));
-    try std.testing.expectEqualStrings("Archived", (@as(Identity, .{ .archive = .archived })).fit(&bytes, 46, .unicode));
+    try std.testing.expectEqualStrings("model · high", (@as(Identity, .{ .current = .{ .model = "model", .effort = .high, .context = session_line.Context.atLeft(62) } })).fit(&bytes, 140, .unicode, .unicode));
+    try std.testing.expectEqualStrings("Archived", (@as(Identity, .{ .archive = .archived })).fit(&bytes, 46, .unicode, .unicode));
 }
 
 test "SessionChrome footer keeps the input gutter beside the visible list" {
@@ -1215,7 +1218,7 @@ test "SessionChrome footer folder yields to the whole model and effort, never sq
         for (0..width) |col| try text.appendSlice(arena.allocator(), footer.readCell(col, 0).char.grapheme);
         const trimmed = trimFill(text.items);
         var bytes: [chrome.facts_bytes]u8 = undefined;
-        const identity = self.facts.identity.fit(&bytes, 1 << 10, .unicode);
+        const identity = self.facts.identity.fit(&bytes, 1 << 10, .unicode, .unicode);
         const prefix: usize = if (visible) 2 else 4;
         const identity_cells = std.unicode.utf8CountCodepoints(identity) catch unreachable;
         if (columns >= prefix + identity_cells) try std.testing.expect(std.mem.indexOf(u8, trimmed, identity) != null);

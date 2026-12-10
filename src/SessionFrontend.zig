@@ -1682,6 +1682,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
             .open_group = self.open_group,
             .on_group = .{ .userdata = self, .on_group = appGroup },
             .method = caps.measure(),
+            .script = .of(caps.drawsUnicode()),
             .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.screen.colour, .colours = style.colours(caps) },
         },
         .list_visible = list_visible,
@@ -12019,7 +12020,7 @@ test "empty chat footer folder comes from current line with frontend home" {
     try self.line.folder.?.set("/home/u/code/rui");
     for ([_]usize{ 46, 140 }) |width| {
         var buffer: [session_chrome.facts_bytes]u8 = undefined;
-        try std.testing.expectEqualStrings("gpt-6.1-sol · low", session_chrome.factsRow(&buffer, self.line.facts(self.home), null, width, .unicode));
+        try std.testing.expectEqualStrings("gpt-6.1-sol · low", session_chrome.factsRow(&buffer, self.line.facts(self.home), null, width, .unicode, .unicode));
         var right: [session_chrome.facts_right_bytes]u8 = undefined;
         try std.testing.expectEqualStrings("~/code/rui", session_chrome.factsRight(&right, self.line.facts(self.home)).?);
     }
