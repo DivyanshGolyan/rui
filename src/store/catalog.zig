@@ -407,6 +407,18 @@ const written_tables = blk: {
             },
         },
         .{
+            .name = "session_state",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = .{ .min = 6, .max = 6 } } },
+                .{ .name = "state_version", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "next_position", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "open_turn_id", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "open_call_id", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "open_action_count", .type = .int, .range = .{ .min = 0 } },
+            },
+            .primary_key = &.{"session_ref"},
+        },
+        .{
             .name = "command",
             .columns = &.{
                 .{ .name = "command_key", .type = .{ .text = .{ .max = 128 } } },
