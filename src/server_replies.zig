@@ -29,6 +29,9 @@ const session_list_reply = @import("session_list_reply.zig");
 const session_report_reply = @import("session_report_reply.zig");
 const store_module = @import("store.zig");
 const line_intake = @import("line_intake.zig");
+const intake_transitions = @import("intake_transitions.zig");
+const host_request = @import("host_request.zig");
+const command_reply = @import("command_reply.zig");
 const wire_request = @import("wire_request.zig");
 const heap_unfilled = @import("heap_unfilled.zig");
 const activity_reply = @import("activity_reply.zig");
@@ -148,15 +151,18 @@ pub const Replies = struct {
 
     pub fn prepare(self: *Replies, reply: *Reply, prepared: Prepared) !void {
         const request = prepared.request;
-        if (!matchesStore(std.meta.activeTag(request.*), request.store(), self.lease.paths.store_identity.slice())) {
-            return refuse(reply, 409, .invocation_error, "wrong_store_identity");
-        }
-        if (prepared.instance) |instance| {
-            if (!std.mem.eql(u8, &instance, &self.instance)) return refuse(reply, 409, .invocation_error, "host_instance_changed");
-        }
-        if (prepared.needs_instance and prepared.instance == null) {
-            return refuse(reply, 400, .invocation_error, "host_instance_required");
-        }
+        const admission: host_request.Request = .{
+            .discovery = request.* == .host_info,
+            .store = request.store(),
+            .expected_store = self.lease.paths.store_identity.slice(),
+            .asked = prepared.instance,
+            .host = self.instance,
+            .needs_instance = prepared.needs_instance,
+        };
+        admission.admit() catch |err| {
+            const refusal: intake_transitions.Exchange.Refusal = .of(err, .other);
+            return refuse(reply, refusal.status, refusal.kind, refusal.code);
+        };
         if (prepared.drop == .before_admission) return;
         if (prepared.drop == .during_admission and socket_os.shutdown(prepared.socket, std.c.SHUT.RDWR) == .failed) {
             return error.InjectedDisconnectFailed;
@@ -217,18 +223,14 @@ pub const Replies = struct {
         const prepared = (if (loan) |parts|
             skill_owner.prepareMessageParts(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, parts)
         else
-            skill_owner.prepareMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home)) catch |err| {
-            if (self.store.isFenced()) return .infrastructure_failure;
-            return if (err == error.OutOfMemory) error.OutOfMemory else .infrastructure_failure;
-        };
+            skill_owner.prepareMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home)) catch |err|
+            return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
         const initial_skills = prepared.initial;
         const captured_skill = prepared.captured;
         const faults = self.probes.storeFaults(.command);
         if (command.configuration) |*configuration| if (configuration.parent.state == .value) {
-            var inheritance = @import("child_environment.zig").Inheritance.init(self.environments, configuration.parent.value.slice(), self.allocator, memory.allocator()) catch |err| {
-                if (self.store.isFenced()) return .infrastructure_failure;
-                return if (err == error.OutOfMemory) error.OutOfMemory else .infrastructure_failure;
-            };
+            var inheritance = @import("child_environment.zig").Inheritance.init(self.environments, configuration.parent.value.slice(), self.allocator, memory.allocator()) catch |err|
+                return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
             defer inheritance.deinit(self.allocator);
             return submitMessageInputToStore(self.store, command, loan, inheritance.messageCallback(), initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
         };
@@ -280,8 +282,7 @@ pub const Replies = struct {
     }
 
     fn configureFailure(self: *Replies, err: anyerror) error{OutOfMemory}!store_module.ConfigureReply {
-        if (self.store.isFenced()) return .infrastructure_failure;
-        return if (err == error.OutOfMemory) error.OutOfMemory else .infrastructure_failure;
+        return command_reply.preparationFailed(store_module.ConfigureReply, self.store.isFenced(), err);
     }
 
     noinline fn configureCapturedSkills(self: *Replies, command: *const wire_request.ConfigureCommand, preset: ?*const store_module.PresetDecision, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
@@ -1084,20 +1085,6 @@ fn controlSubject(comptime kind: command_spec.CommandKind, command: *const @Fiel
     };
 }
 
-fn matchesStore(kind: std.meta.Tag(wire_request.Request), supplied: []const u8, expected: []const u8) bool {
-    return (kind == .host_info and supplied.len == 0) or std.mem.eql(u8, supplied, expected);
-}
-
-test "settings readiness discovers the canonical Store only through host info" {
-    for (std.enums.values(std.meta.Tag(wire_request.Request))) |kind| {
-        for ([_][]const u8{ "/canonical/sqlite", "0123456789abcdef0123456789abcdef" }) |identity| {
-            try std.testing.expect(matchesStore(kind, identity, identity));
-            try std.testing.expect(!matchesStore(kind, "wrong-identity", identity));
-            try std.testing.expectEqual(kind == .host_info, matchesStore(kind, "", identity));
-        }
-    }
-}
-
 fn renderModelList(out: protocol.JsonOut, lists: *ModelLists, usage: *ConnectionUsage, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     out.writer.writeAll(protocol.model_list_reply.head) catch return error.BufferTooLarge;
     _ = lists.render(out.writer, facts, usage, null) catch return error.BufferTooLarge;
@@ -1107,21 +1094,21 @@ fn renderModelList(out: protocol.JsonOut, lists: *ModelLists, usage: *Connection
 fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *ConnectionUsage, instance_id: protocol.InstanceId, request: *const @FieldType(wire_request.Request, "model_list"), generation: u64, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     const writer = out.writer;
     writer.writeAll(protocol.model_refresh_reply.head) catch return error.BufferTooLarge;
-    var status: []const u8 = "accepted";
+    var status: protocol.ModelRefreshStatus = .accepted;
     var cause: protocol.ModelRefreshCause = .none;
     if (request.mode == .observe) {
         if (!std.mem.eql(u8, &request.instance.?, &instance_id)) {
-            status = "stale_instance";
+            status = .stale_instance;
             writer.writeAll("[]") catch return error.BufferTooLarge;
         } else {
             const result = lists.render(writer, facts, usage, .{ .name = request.connection.?, .generation = generation }) catch return error.BufferTooLarge;
-            status = @tagName(result);
-            if (result == .failed) cause = result.failed;
-            if (result == .pending or result == .superseded or result == .unknown) writer.writeAll("[]") catch return error.BufferTooLarge;
+            status = result.status();
+            cause = result.cause();
+            if (!result.listed()) writer.writeAll("[]") catch return error.BufferTooLarge;
         }
     } else writer.writeAll("[]") catch return error.BufferTooLarge;
     const instance = std.fmt.bytesToHex(instance_id, .lower);
-    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ &instance, generation, status, @tagName(cause) }) catch return error.BufferTooLarge;
+    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ &instance, generation, @tagName(status), @tagName(cause) }) catch return error.BufferTooLarge;
 }
 
 fn renderAppCallClaim(out: protocol.JsonOut, call: ?protocol.ClaimedAppCall) !void {

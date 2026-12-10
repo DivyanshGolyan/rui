@@ -47,6 +47,32 @@ pub fn dueAt(attempt_ordinal: u64, input: Input, now_ms: i64, random: u64) error
     return due_at_ms +| jitter_ms;
 }
 
+pub fn restUntil(input: Input, now_ms: i64) i64 {
+    const wait_ms = @max(input.retry_after_ms orelse 0, input.waits_ms[0]);
+    return @max(now_ms +| @as(i64, @intCast(@min(wait_ms, std.math.maxInt(i64)))), input.retry_after_deadline_ms orelse 0);
+}
+
+test "a rate-limited connection rests until the later of its first retry wait, the provider's Retry-After and the provider's deadline" {
+    const max = std.math.maxInt(i64);
+    const huge: u64 = @as(u64, @intCast(max)) + 1;
+    const Row = struct { input: Input, now_ms: i64, want: i64 };
+    for ([_]Row{
+        .{ .input = .{ .waits_ms = default_waits_ms }, .now_ms = 1_000, .want = 3_000 },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_ms = 500 }, .now_ms = 1_000, .want = 3_000 },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_ms = 2_000 }, .now_ms = 1_000, .want = 3_000 },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_ms = 9_000 }, .now_ms = 1_000, .want = 10_000 },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_deadline_ms = 2_999 }, .now_ms = 1_000, .want = 3_000 },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_deadline_ms = 20_000 }, .now_ms = 1_000, .want = 20_000 },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_ms = 9_000, .retry_after_deadline_ms = 20_000 }, .now_ms = 1_000, .want = 20_000 },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_ms = 30_000, .retry_after_deadline_ms = 20_000 }, .now_ms = 1_000, .want = 31_000 },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_deadline_ms = -5 }, .now_ms = -10_000, .want = -5 },
+        .{ .input = .{ .waits_ms = default_waits_ms }, .now_ms = -10_000, .want = 0 },
+        .{ .input = .{ .waits_ms = .{ huge, 4_000, 8_000 } }, .now_ms = 1_000, .want = max },
+        .{ .input = .{ .waits_ms = default_waits_ms, .retry_after_ms = huge }, .now_ms = 0, .want = max },
+        .{ .input = .{ .waits_ms = default_waits_ms }, .now_ms = max - 1, .want = max },
+    }) |row| try std.testing.expectEqual(row.want, restUntil(row.input, row.now_ms));
+}
+
 test "a retry is due after its configured wait or Retry-After, and the final attempt has no next one" {
     const defaults = Input{ .waits_ms = default_waits_ms };
     try std.testing.expectEqual(@as(i64, 2_001), try dueAt(1, defaults, 0, 0));

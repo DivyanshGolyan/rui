@@ -193,8 +193,7 @@ pub fn Policy(comptime Cursor: type) type {
                     .poll_now => self.next_ns = 0,
                     .hold => self.next_ns = std.math.maxInt(i96),
                     .landed => |landed| {
-                        const cursor: ?Cursor = if (landed.position != 0) .{ .position = landed.position, .ordinal = landed.ordinal orelse std.math.maxInt(u64) } else null;
-                        self.cycle = self.cycle.landed(landed.asked, cursor, landed.end);
+                        self.cycle = self.cycle.landed(landed.asked, edgeAt(landed.position, landed.ordinal), landed.end);
                         self.next_ns = scanDue(landed.now_ns, landed.status_owed);
                     },
                 }
@@ -217,7 +216,7 @@ pub fn Policy(comptime Cursor: type) type {
                 return self.cycle.catchup != null;
             }
 
-            pub fn at(self: Pace) struct { position: u64, ordinal: ?u64, end: ?u64 } {
+            pub fn at(self: Pace) At {
                 const cursor = self.cycle.cursor;
                 return .{
                     .position = if (cursor) |landed| landed.position else 0,
@@ -226,6 +225,19 @@ pub fn Policy(comptime Cursor: type) type {
                 };
             }
         };
+
+        pub const At = struct { position: u64, ordinal: ?u64, end: ?u64 };
+
+        pub fn edgeAt(position: u64, ordinal: ?u64) ?Cursor {
+            if (position == 0) return null;
+            return .{ .position = position, .ordinal = ordinal orelse std.math.maxInt(u64) };
+        }
+
+        pub fn resumed(at: At, opening: bool) Page {
+            const edge = edgeAt(at.position, at.ordinal);
+            if (opening) return .{ .direction = .backward, .kinds = .all, .started_from = edge, .from = null };
+            return .{ .direction = .forward, .kinds = .all, .started_from = edge, .from = edge, .novelty_after = edge, .continuing = at.end != null };
+        }
 
         pub fn isNew(page: Page, key: Cursor) bool {
             return page.novelty_after == null or key.order(page.novelty_after.?) == .gt;
@@ -743,6 +755,27 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
         try std.testing.expectEqual(case.at.position, at.position);
         try std.testing.expectEqual(case.at.ordinal, at.ordinal);
         try std.testing.expectEqual(case.at.end, at.end);
+    }
+}
+
+test "feed_reads resumes a scan with no feed page from the job's cursor: opening reads back from nothing, a scan reads on from its edge" {
+    const Key = struct { position: u64, ordinal: u64 = 0 };
+    const P = Policy(Key);
+    const max = std.math.maxInt(u64);
+    const Case = struct { at: P.At, opening: bool, want: P.Page };
+    const cases = [_]Case{
+        .{ .at = .{ .position = 0, .ordinal = null, .end = null }, .opening = true, .want = .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null } },
+        .{ .at = .{ .position = 0, .ordinal = 3, .end = 20 }, .opening = true, .want = .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null } },
+        .{ .at = .{ .position = 7, .ordinal = 2, .end = 20 }, .opening = true, .want = .{ .direction = .backward, .kinds = .all, .started_from = .{ .position = 7, .ordinal = 2 }, .from = null } },
+        .{ .at = .{ .position = 7, .ordinal = null, .end = null }, .opening = true, .want = .{ .direction = .backward, .kinds = .all, .started_from = .{ .position = 7, .ordinal = max }, .from = null } },
+        .{ .at = .{ .position = 0, .ordinal = null, .end = null }, .opening = false, .want = .{ .direction = .forward, .kinds = .all, .started_from = null, .from = null } },
+        .{ .at = .{ .position = 0, .ordinal = 3, .end = 20 }, .opening = false, .want = .{ .direction = .forward, .kinds = .all, .started_from = null, .from = null, .continuing = true } },
+        .{ .at = .{ .position = 7, .ordinal = 2, .end = null }, .opening = false, .want = .{ .direction = .forward, .kinds = .all, .started_from = .{ .position = 7, .ordinal = 2 }, .from = .{ .position = 7, .ordinal = 2 }, .novelty_after = .{ .position = 7, .ordinal = 2 } } },
+        .{ .at = .{ .position = 7, .ordinal = null, .end = 20 }, .opening = false, .want = .{ .direction = .forward, .kinds = .all, .started_from = .{ .position = 7, .ordinal = max }, .from = .{ .position = 7, .ordinal = max }, .novelty_after = .{ .position = 7, .ordinal = max }, .continuing = true } },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        try std.testing.expectEqual(case.want, P.resumed(case.at, case.opening));
     }
 }
 

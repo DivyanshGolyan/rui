@@ -3483,12 +3483,13 @@ fn failTransfer(
     const owner = active.owner;
     const code = transferFailureCode(active.rejection, failure, code_buffer);
     noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
+    const routed_name = if (routed) |key| key.provider.slice() else null;
     const plan = execution.failurePlan(failure, .{
-        .routed = routed != null,
+        .routed = routed_name,
         .may_refresh = active.rejection == .refresh_once,
         .words = transport_policy.unansweredWords(outcome),
     });
-    if (plan.pause_connection) pauseRateLimited(run, routed.?, failure);
+    if (plan.pause) |name| pauseRateLimited(run, name, failure);
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
         .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response),
@@ -3498,13 +3499,10 @@ fn failTransfer(
     if (execution.partialEnding(partial.length, outcome == .response_capture_failed)) |ending| retainFailedResponse(run, .{
         .file = partial.file,
         .length = partial.length,
-        .transfer = switch (ending) {
-            .capture_failed => .capture_failed,
-            .interrupted => .interrupted,
-        },
+        .transfer = ending,
     }, .{ .binding = owner.binding, .code = code, .request_id = active.transfer.requestId() });
     const record: store_module.ModelFailure = if (unanswered.words) |words|
-        .{ .unanswered = .{ .code = code, .report = unansweredReport(if (routed) |key| key.provider.slice() else null, words) } }
+        .{ .unanswered = .{ .code = code, .report = unansweredReport(routed_name, words) } }
     else
         .{ .uncorrelated = code };
     settleFailure(run, owner.token, owner.binding, record, disposition);
@@ -3555,11 +3553,13 @@ test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
-fn pauseRateLimited(run: *Run, key: provider.TurnStateKey, failure: execution.TransferFailure) void {
+fn pauseRateLimited(run: *Run, name: []const u8, failure: execution.TransferFailure) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
-    const wait_ms = @max(failure.retry_after_ms orelse 0, run.settings.limits.retry_waits_ms[0]);
-    const until_ms = @max(now_ms +| @as(i64, @intCast(@min(wait_ms, std.math.maxInt(i64)))), failure.retry_after_deadline_ms orelse 0);
-    run.shared.store.connectionPauses().pause(key.provider.slice(), until_ms);
+    run.shared.store.connectionPauses().pause(name, retry_policy.restUntil(.{
+        .waits_ms = run.settings.limits.retry_waits_ms,
+        .retry_after_ms = failure.retry_after_ms,
+        .retry_after_deadline_ms = failure.retry_after_deadline_ms,
+    }, now_ms));
 }
 
 fn failureClass(

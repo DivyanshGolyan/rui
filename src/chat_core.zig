@@ -7,7 +7,7 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
     return struct {
         pub const Asks = chat_open.Opening(Target, Key);
         pub const Policy = feed_reads.Policy(Key);
-        pub const Facts = struct { covered: bool };
+        pub const Facts = struct { action_view: bool };
 
         pub const Launch = union(enum) {
             reveal: Key,
@@ -17,7 +17,7 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
         };
 
         pub fn next(asks: *Asks, draft: anytype, facts: Facts, feed: Policy.State, prefetch: feed_reads.Prefetch) ?Launch {
-            switch (asks.update(.{ .reader_idle = .{ .covered = facts.covered or feed.opening } })) {
+            switch (asks.update(.{ .reader_idle = .{ .covered = facts.action_view or feed.choice_open or feed.opening } })) {
                 .reveal => |key| return .{ .reveal = key },
                 .launch => |request| return .{ .open = request },
                 .none => {},
@@ -82,22 +82,25 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
     const Want = enum { reveal, open, older, newer_nothing_shown };
     const Feed = enum { quiet, opening, scan, permission };
     const Tag = std.meta.Tag(S.Launch);
-    const Case = struct { wants: []const Want, covered: bool = false, feed: Feed, first: ?Tag, then: ?Tag, pending: i32 = 0 };
+    const Case = struct { wants: []const Want, action_view: bool = false, choice_open: bool = false, feed: Feed, first: ?Tag, then: ?Tag, pending: i32 = 0 };
     const cases = [_]Case{
         .{ .wants = &.{}, .feed = .quiet, .first = null, .then = null },
         .{ .wants = &.{.reveal}, .feed = .quiet, .first = .reveal, .then = null },
         .{ .wants = &.{ .reveal, .open }, .feed = .quiet, .first = .reveal, .then = .open },
-        .{ .wants = &.{ .reveal, .open }, .covered = true, .feed = .quiet, .first = .open, .then = null },
+        .{ .wants = &.{ .reveal, .open }, .action_view = true, .feed = .quiet, .first = .open, .then = null },
+        .{ .wants = &.{ .reveal, .open }, .choice_open = true, .feed = .quiet, .first = .open, .then = null },
+        .{ .wants = &.{ .reveal, .open }, .action_view = true, .choice_open = true, .feed = .quiet, .first = .open, .then = null },
         .{ .wants = &.{ .reveal, .open }, .feed = .opening, .first = .open, .then = .feed },
         .{ .wants = &.{.reveal}, .feed = .opening, .first = .feed, .then = .feed },
         .{ .wants = &.{ .reveal, .older }, .feed = .scan, .first = .reveal, .then = .recall },
         .{ .wants = &.{ .open, .older }, .feed = .scan, .first = .open, .then = .recall },
         .{ .wants = &.{.older}, .feed = .opening, .first = .feed, .then = .feed, .pending = -1 },
         .{ .wants = &.{.older}, .feed = .scan, .first = .recall, .then = .feed },
-        .{ .wants = &.{.older}, .covered = true, .feed = .quiet, .first = .recall, .then = null },
+        .{ .wants = &.{.older}, .action_view = true, .feed = .quiet, .first = .recall, .then = null },
         .{ .wants = &.{.newer_nothing_shown}, .feed = .scan, .first = .feed, .then = .feed },
         .{ .wants = &.{.newer_nothing_shown}, .feed = .quiet, .first = null, .then = null },
-        .{ .wants = &.{.reveal}, .covered = true, .feed = .permission, .first = .feed, .then = .feed },
+        .{ .wants = &.{.reveal}, .action_view = true, .feed = .permission, .first = .feed, .then = .feed },
+        .{ .wants = &.{.reveal}, .choice_open = true, .feed = .quiet, .first = null, .then = null },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
@@ -115,8 +118,9 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             .scan_due_ns = if (case.feed == .scan or case.feed == .opening) 0 else 1,
             .at_end = true,
             .action_named = case.feed == .permission,
+            .choice_open = case.choice_open,
         };
-        const facts: S.Facts = .{ .covered = case.covered };
+        const facts: S.Facts = .{ .action_view = case.action_view };
         for ([_]?Tag{ case.first, case.then }) |want| {
             const launch = S.next(&asks, &draft, facts, feed, .allow_margin);
             try std.testing.expectEqual(want, if (launch) |got| std.meta.activeTag(got) else null);

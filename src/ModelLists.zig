@@ -132,7 +132,7 @@ fn matches(self: *Self, name: connection.Name, generation: ?u64) bool {
     return refresh.phase == .idle;
 }
 
-pub const Observation = union(enum) { pending, succeeded, unlisted, failed: protocol.ModelRefreshCause, superseded, unknown };
+pub const Observation = @import("model_observation.zig").Observation;
 
 pub const Selector = struct { name: connection.Name, generation: u64 };
 pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, selector: ?Selector) !Observation {
@@ -151,7 +151,7 @@ pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_ca
         .unlisted => .unlisted,
         .failed => .{ .failed = refresh.cause },
     };
-    if (result != .pending and result != .superseded and result != .unknown) try self.renderLocked(out, facts, refusals);
+    if (result.listed()) try self.renderLocked(out, facts, refusals);
     return result;
 }
 
