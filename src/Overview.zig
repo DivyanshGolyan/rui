@@ -60,6 +60,7 @@ const SessionScreen = @import("SessionScreen.zig");
 const session_id = @import("session_id.zig");
 const Follow = @import("session_follow.zig").Follow;
 const TerminalText = @import("TerminalText.zig");
+const resume_notice = @import("resume_notice.zig");
 const keymap = @import("keymap.zig");
 const keypress = @import("keypress.zig");
 const model_capability = @import("model_capability.zig");
@@ -1397,13 +1398,13 @@ fn imageNames(arena: std.mem.Allocator, images: []const @import("SessionInput.zi
 
 fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.zig").Images {
     const Input = @import("SessionInput.zig");
-    if (names.len > Input.max_images) return error.InvalidHandoffDraft;
-    if (names.len == 0) return .{};
+    const digests = try handoff.imageDigests(self.init.gpa, names);
+    defer self.init.gpa.free(digests);
+    if (digests.len == 0) return .{};
     const store = self.images.store orelse return error.InvalidHandoffDraft;
-    const read = try self.init.gpa.alloc(Input.Image, names.len);
+    const read = try self.init.gpa.alloc(Input.Image, digests.len);
     defer self.init.gpa.free(read);
-    for (names, read) |name, *image| {
-        const digest = handoff.parseDigest(name) orelse return error.InvalidHandoffDraft;
+    for (digests, read) |digest, *image| {
         const bytes = try store.read(self.init.gpa, self.init.io, digest);
         defer self.init.gpa.free(bytes);
         image.* = try Input.Image.validate(bytes);
@@ -1584,18 +1585,7 @@ fn failed(self: *const Self, err: anyerror, session: ?view.Reference) anyerror {
 pub fn printFailure(err: anyerror, store: []const u8, session: ?view.Reference, started: ?view.Reference) anyerror {
     var bytes: [4 * (protocol.max_store_bytes + protocol.max_session_bytes) + 384]u8 = undefined;
     var notice = std.Io.Writer.fixed(&bytes);
-    write: {
-        if (err == error.InvalidTemporaryDirectory)
-            notice.writeAll(if (session == null) "rui: Fix or unset TMPDIR before opening the overview.\n" else "rui: Fix or unset TMPDIR before resuming.\n") catch break :write;
-        const reference = session orelse break :write;
-        if (started) |start| if (std.mem.eql(u8, &start, &reference)) {
-            notice.print("\nrui: Created {s}.\n", .{&reference}) catch break :write;
-        };
-        notice.writeAll("\nResume: rui session resume --store ") catch break :write;
-        TerminalText.writeShellWord(&notice, store) catch break :write;
-        TerminalText.writeShellSession(&notice, &reference, true) catch break :write;
-        notice.writeByte('\n') catch break :write;
-    }
+    resume_notice.writeOpenFailure(&notice, .{ .temporary_directory = err == error.InvalidTemporaryDirectory, .store = store, .session = session, .started = started }) catch {};
     _ = stderr.write(notice.buffered());
     return err;
 }
