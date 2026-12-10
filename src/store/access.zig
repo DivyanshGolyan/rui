@@ -207,6 +207,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         claimed: u8 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
         obligation_count: u8 = 0,
+        obligation_moved: bool = false,
         reconciling: bool = false,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
@@ -362,6 +363,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                     return;
                 };
             }
+            if (comptime obligation.moves(S.sql)) a.obligation_moved = true;
             inline for (S.session_fields) |field| a.touch(@field(args, field));
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
@@ -615,6 +617,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
 
         pub fn obligationsChanged(a: *Self, head: rsql.SessionHead) void {
             comptime std.debug.assert(transacts);
+            a.obligation_moved = true;
             a.touch(head);
         }
 
@@ -653,6 +656,8 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             const count = a.obligation_count;
             @memcpy(heads[0..count], a.obligation_heads[0..count]);
             a.obligation_count = 0;
+            if (!a.obligation_moved) return;
+            a.obligation_moved = false;
             a.reconciling = true;
             defer a.reconciling = false;
             try obligation.reconcile(a, heads[0..count]);
