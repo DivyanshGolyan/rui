@@ -814,7 +814,7 @@ class TerminalScreen:
             assert marker not in frame, ("overview retained ignored input", marker, frame)
         assert "Unknown command" not in frame, ("overview interpreted a slash command", frame)
 
-    def start_upgrade(self, releases=None):
+    def open_settings(self):
         frame = self.contains("Settings")
         for row, line in enumerate(frame.splitlines()):
             if "Settings" in line[:40]:
@@ -824,6 +824,20 @@ class TerminalScreen:
         else:
             raise AssertionError(frame)
         self.contains("Notifications")
+
+    def escape_alone(self):
+        drawn = self.capture.generation
+        self.send("\x1b")
+        self.until(lambda: self.capture.generation > drawn, "a frame after Esc, so the next escape sequence reads apart")
+
+    def cancel_upgrade_outside_settings(self):
+        self.close_settings()
+        self.escape_alone()
+        self.open_settings()
+        self.contains(" · cancelled")
+
+    def start_upgrade(self, releases=None):
+        self.open_settings()
         frame = self.contains("Version")
         if releases is not None:
             frame = self.until(self.version_settled, "Settings' own update check settled before Upgrade")
@@ -1428,8 +1442,7 @@ def terminal_cases(root, binary, releases, artifacts):
             screen.contains("Version")
             screen.save(artifacts, "overview-preparing")
             assert c.link.resolve() == c.original and c.status()["instance"] == previous["instance"]
-            screen.send("\x1b")
-            screen.contains(" · cancelled")
+            screen.cancel_upgrade_outside_settings()
             gate.release.set()
             c.assert_unchanged()
             assert old_host.poll() is None and c.status()["instance"] == previous["instance"]
@@ -1491,8 +1504,7 @@ def conversation_case(root, binary, releases, artifacts):
             screen.contains("Version")
             screen.save(artifacts, "conversation-preparing")
             assert c.link.resolve() == c.original and c.status()["instance"] == previous["instance"]
-            screen.send("\x1b")
-            screen.contains(" · cancelled")
+            screen.cancel_upgrade_outside_settings()
             gate.release.set()
             c.assert_unchanged()
             assert old_host.poll() is None and c.status()["instance"] == previous["instance"]
@@ -1761,7 +1773,10 @@ def cancel_selected_version_check(root, binary, releases, artifacts):
                 assert alive()
                 screen.contains("checking for updates")
                 assert releases.requests[start:] == [], "latest discovery ran before selected probe completed"
-                screen.send("\x1b")
+                screen.close_settings()
+                assert alive(), "leaving Settings cancelled the check"
+                screen.escape_alone()
+                screen.open_settings()
                 screen.contains(" · cancelled")
                 screen.save(artifacts, "selected-version-escape")
 
@@ -1863,7 +1878,9 @@ def first_click_watch_cases(root, binary, releases):
                                 screen.until(lookup.entered.is_set, "explicit check held at latest release")
                                 if columns == 140:
                                     screen.contains("checking for updates")
-                                screen.send("\x1b")
+                                screen.close_settings()
+                                screen.escape_alone()
+                                click(screen, "Settings", left_only=True)
                                 screen.contains("cancelled")
                                 assert fixture.sums_path not in fixture.requests[before_requests:], fixture.requests
                                 assert not archive.entered.is_set()

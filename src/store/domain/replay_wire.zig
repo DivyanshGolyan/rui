@@ -35,9 +35,9 @@ pub fn revisionSide(comptime alias: []const u8) Side {
 }
 
 fn dialectSql(comptime codec: []const u8) []const u8 {
-    comptime var out: []const u8 = "CASE";
+    comptime var out: []const u8 = "CASE " ++ codec;
     inline for (std.meta.tags(provider_name.Codec)) |tag| {
-        out = out ++ " WHEN " ++ codec ++ "='" ++ @tagName(tag) ++ "' THEN '" ++ @tagName(codecs.dialect(tag)) ++ "'";
+        out = out ++ " WHEN '" ++ @tagName(tag) ++ "' THEN '" ++ @tagName(codecs.dialect(tag)) ++ "'";
     }
     return out ++ " END";
 }

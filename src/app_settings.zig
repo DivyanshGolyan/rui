@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
@@ -222,18 +222,11 @@ pub fn inputFacts(self: *const Self, key: ?vaxis.Key) @import("app_input.zig").F
         .nested = self.shownPage() != .rows,
         .takes_key = if (key) |pressed| self.takesKey(pressed) else false,
         .takes_paste = self.takesPaste(),
-        .upgrade_takes_escape = self.upgradeTakesEscape(),
     };
 }
 
 fn takesPaste(self: *const Self) bool {
     return self.model_choice.isActive() or self.connection_editor != null;
-}
-
-fn upgradeTakesEscape(self: *const Self) bool {
-    const backend = self.backend orelse return false;
-    const run = backend.run(backend.context) orelse return false;
-    return run.takesEscape();
 }
 
 pub fn select(self: *Self, row: Row) void {

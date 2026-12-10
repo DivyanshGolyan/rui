@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 
 pub const Outcome = enum { unchanged, compatible, incompatible };
 

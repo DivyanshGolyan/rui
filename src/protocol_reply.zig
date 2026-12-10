@@ -3,6 +3,7 @@ const first_line = @import("first_line.zig");
 const activity_facts = @import("activity_facts.zig");
 const model_catalog = @import("model_catalog.zig");
 const protocol = @import("protocol.zig");
+const retry_policy = @import("retry_policy.zig");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
 const command_spec = @import("command_spec.zig");
@@ -2312,7 +2313,7 @@ pub const JsonWorkState = struct {
                 .cause = try code(wire.cause.value.?),
                 .attempt = attempt: {
                     const attempt = number(wire.attempt.value.?, false) catch return error.InvalidCharacter;
-                    if (attempt > protocol.session_work.max_retried_attempt) return error.InvalidCharacter;
+                    if (retry_policy.isFinal(attempt)) return error.InvalidCharacter;
                     break :attempt attempt;
                 },
             } },

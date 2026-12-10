@@ -849,7 +849,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
     }.run;
 }
 
-const EdgeView = enum { connection, model, effort, tools };
+const EdgeView = session_chrome.EdgeView;
 
 fn edgeShown(self: *const Self) ?EdgeView {
     if (self.app_info.standaloneOpen()) return switch (self.app_info.standaloneField().?) {
@@ -1737,6 +1737,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice,
         .info_footer = if (self.panel.shown()) self.app_info.footerWidget() else null,
 
+        .open = self.edgeShown(),
         .overlay = if (self.panel.shown())
             .{ .full = self.app_info.bodyWidget() }
         else if (self.edgeShown()) |view| switch (view) {
@@ -2231,7 +2232,7 @@ pub fn stop(self: *Self) void {
 fn settle(self: *Self, restored: anyerror!void) Settled {
     var skills_error = self.dropSkills();
     const reader = self.joinReader().end;
-    self.finishConfigure(if (reader != .absent and self.job.request.phase.readsConfigure(self.configureJob())) self.job.result.configure else .{}) catch |err| {
+    self.finishConfigure(if (reader != .absent and self.job.request.phase == .inspection and self.configureJob()) self.job.result.configure else .{}) catch |err| {
         if (skills_error == null) skills_error = err;
     };
     self.settleConfigureObservations(reader) catch |err| {

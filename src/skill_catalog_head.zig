@@ -8,10 +8,6 @@ pub const Head = union(enum) {
     found: ?Captured,
 
     pub const Captured = struct { source_consistent: bool, available: content_value.Available };
-
-    pub fn of(session_found: bool, catalog: ?Captured) Head {
-        return if (session_found) .{ .found = catalog } else .missing;
-    }
 };
 
 pub fn catalogLength(head: Head) error{ SessionNotFound, CorruptStore }!?u64 {
@@ -50,11 +46,6 @@ test "a Session's newest catalog reads its public text up to the catalog limit, 
         .{ .head = .{ .found = .{ .source_consistent = true, .available = text(max_catalog_bytes) } }, .want = max_catalog_bytes },
         .{ .head = .{ .found = .{ .source_consistent = true, .available = text(max_catalog_bytes + 1) } }, .want = error.CorruptStore },
     };
-    const captured: Head.Captured = .{ .source_consistent = true, .available = text(5) };
-    try std.testing.expectEqualDeep(Head.missing, Head.of(false, captured));
-    try std.testing.expectEqualDeep(Head.missing, Head.of(false, null));
-    try std.testing.expectEqualDeep(Head{ .found = null }, Head.of(true, null));
-    try std.testing.expectEqualDeep(Head{ .found = captured }, Head.of(true, captured));
     for (rows) |row| {
         if (row.want) |want| {
             try std.testing.expectEqual(want, try catalogLength(row.head));

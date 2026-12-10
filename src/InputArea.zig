@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Composer = @import("Composer.zig");

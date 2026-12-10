@@ -149,9 +149,9 @@ pub fn settle(ended: Ended) Settle {
     return .{
         .lose_host = ended.hostFailure(),
         .abandon_recall = ended.phase == .recall and !complete,
-        .panel = switch (ended.save) {
-            .configure => if (ended.phase.readsConfigure(ended.configure_job)) .configure else .none,
-            .copy => if (ended.phase == .inspection) .{ .copied = complete and ended.copied } else .none,
+        .panel = if (ended.phase != .inspection) .none else switch (ended.save) {
+            .configure => if (ended.configure_job) .configure else .none,
+            .copy => .{ .copied = complete and ended.copied },
             else => .none,
         },
         .settle_open = ended.phase == .tool,

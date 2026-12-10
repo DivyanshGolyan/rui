@@ -6062,12 +6062,10 @@ test "Host launch activation preserves refusal timeout warnings and an unserved 
         const n = try diagnostic_file.readPositionalAll(io, &bytes, 0);
         try std.testing.expect(std.mem.indexOf(u8, bytes[0..n], case.terminal) != null);
         if (case.scenario == .refusal) try std.testing.expect(std.mem.indexOf(u8, bytes[0..n], store) != null);
-        var line: std.Io.Writer.Allocating = .init(arena.allocator());
-        try host_launch.writeSignIn(&line.writer, launch.summary(), false, true);
-        try std.testing.expect(std.mem.indexOf(u8, line.written(), case.words) != null);
-        try std.testing.expectEqual(case.retry, std.mem.indexOf(u8, line.written(), "enter tries again") != null);
-        try std.testing.expect(std.mem.indexOfAny(u8, line.written(), "\r\n\x1b") == null);
-        try std.testing.expect(std.mem.indexOf(u8, line.written(), "[store_format_unsupported]") == null);
+        const failure = launch.summary().failed;
+        var said: [128]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, try std.fmt.bufPrint(&said, "Host {s}", .{failure.words()}), case.words) != null);
+        try std.testing.expectEqual(case.retry, failure.next() != null);
         try std.testing.expectEqual(if (case.scenario == .already_ready) @as(usize, 0) else 1, fixture.launches);
     }
 }

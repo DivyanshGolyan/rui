@@ -356,8 +356,7 @@ pub const CompactionRead = struct {
     fn weigh(read: *CompactionRead, next_first: ?u64) !@TypeOf(read.stage) {
         const latest = read.latest.?;
         const resolution: []const u8 = if (latest.resolution_code) |*code| code.slice() else "";
-        read.facts.previous = try previous_turn.of(.{
-            .has_operation = true,
+        read.facts.previous = previous_turn.of(.{
             .first_admission = latest.first_admission_id.get(),
             .compaction = latest.purpose == 1,
             .host = latest.host,
@@ -1483,7 +1482,7 @@ pub const AdmitModel = struct {
         };
         if (facts.latest_turn != null) {
             const request = replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice());
-            compaction.previous = try previous_turn.of(.{
+            const stored: previous_turn.Stored = .{
                 .has_operation = facts.latest_operation != null,
                 .first_admission = if (facts.latest_first) |first| first.get() else null,
                 .compaction = facts.latest_compaction,
@@ -1491,7 +1490,8 @@ pub const AdmitModel = struct {
                 .resolution = if (facts.latest_resolution) |*code| code.slice() else "",
                 .active = facts.latest_active,
                 .producer = try replay_wire.optionalBinding(facts.latest_provider, facts.latest_codec, if (facts.latest_model) |*model| model.slice() else null),
-            }, first_admission, request);
+            };
+            compaction.previous = previous_turn.of(try stored.latest(), first_admission, request);
         }
         var purpose = turn_policy.nextPurpose(compaction);
         var weighed: ?PressureGuard = null;
