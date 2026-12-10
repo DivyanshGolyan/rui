@@ -1,0 +1,28 @@
+[
+  {
+    "name": "draft-chat-skill-suggestions",
+    "size": "140x40",
+    "files": {
+      "png": "draft-chat-skill-suggestions@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "218bbee3ed661c44b6de9bc6e7cb0556ce5a39ea",
+    "note": "A new chat lists workspace skills before the first message",
+    "cells_sha256": "efb563f6e9948bd37d0a4a7bd71bd66deb3fa43608d6f7d6fb6edf3cfee75b3b"
+  },
+  {
+    "name": "draft-chat-skill-suggestions",
+    "size": "46x30",
+    "files": {
+      "png": "draft-chat-skill-suggestions@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "218bbee3ed661c44b6de9bc6e7cb0556ce5a39ea",
+    "note": "A new chat lists workspace skills before the first message",
+    "cells_sha256": "6fd39f2b3e6a5d37dad11ac7dc96388d42d128fab7aa704c98c4d6591adf8f39"
+  }
+]
