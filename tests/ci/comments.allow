@@ -67,15 +67,6 @@ build/link_table.zig 14ec6a7be3b3
 build/link_table.zig 7fc619b978dc
 build/link_table.zig 823a8032790b
 build/link_table.zig a2edf05d60ee
-clients/ts/src/client.ts 0a21760c0e8e
-clients/ts/src/client.ts 112812bd1cca
-clients/ts/src/client.ts 1f8075980d33
-clients/ts/src/client.ts ab264a97f12b
-clients/ts/src/client.ts d8bb039f2d7b
-clients/ts/src/client.ts e1eb8199f013
-clients/ts/src/client.ts e8a0d07d8db9
-clients/ts/src/client.ts ea145cec7f31
-clients/ts/src/client.ts ff566dfbd6bd
 clients/ts/src/sessions.ts 033ec1369d3e
 clients/ts/test/fixtures/configure-witness.ts 2d099da9f252
 clients/ts/test/line-client.test.ts e9795fdb8b49
