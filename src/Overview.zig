@@ -1155,9 +1155,7 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
     const release = self.release_watch.poll(self.init, self.animationMs());
-    const shown = self.state.release();
-    if (std.meta.eql(release, shown)) return;
-    if (!self.root.input.settingsOpen() and std.meta.eql(release.offer(), shown.offer())) return;
+    if (!release.replaces(self.state.release(), self.root.input.settingsOpen())) return;
     _ = try self.event(.{ .release = release });
     ctx.redraw = true;
 }

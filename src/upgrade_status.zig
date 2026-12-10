@@ -39,7 +39,27 @@ pub const Release = struct {
     pub fn offer(self: Release) ?Version {
         return if (self.latest == .newer) self.latest.newer else null;
     }
+
+    pub fn replaces(polled: Release, shown: Release, settings_open: bool) bool {
+        if (std.meta.eql(polled, shown)) return false;
+        return settings_open or !std.meta.eql(polled.offer(), shown.offer());
+    }
 };
+
+test "a polled release replaces the shown one when Settings shows it or the offer changes, so a read Settings missed arrives once it opens" {
+    const newer: Release.Latest = .{ .newer = .{ .schema = 1, .patch = 2 } };
+    const Case = struct { polled: Release, shown: Release, open: bool, replaces: bool };
+    for ([_]Case{
+        .{ .polled = .{ .reading = true }, .shown = .{}, .open = false, .replaces = false },
+        .{ .polled = .{ .latest = .failed }, .shown = .{ .reading = true }, .open = false, .replaces = false },
+        .{ .polled = .{ .latest = .failed }, .shown = .{ .reading = true }, .open = true, .replaces = true },
+        .{ .polled = .{ .reading = true }, .shown = .{}, .open = true, .replaces = true },
+        .{ .polled = .{ .latest = newer }, .shown = .{ .reading = true }, .open = false, .replaces = true },
+        .{ .polled = .{ .latest = .current }, .shown = .{ .latest = newer }, .open = false, .replaces = true },
+        .{ .polled = .{ .latest = newer }, .shown = .{ .latest = newer }, .open = true, .replaces = false },
+        .{ .polled = .{}, .shown = .{}, .open = false, .replaces = false },
+    }) |case| try std.testing.expectEqual(case.replaces, case.polled.replaces(case.shown, case.open));
+}
 
 pub const Host = union(enum) { none, running: usize };
 
