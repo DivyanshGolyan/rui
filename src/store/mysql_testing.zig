@@ -257,6 +257,7 @@ pub fn execWithoutForeignKeys(storage: *Store, comptime sql: []const u8, args: a
 }
 
 fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptime disable_foreign_keys: bool) !void {
+    storage.links().forget();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
@@ -314,6 +315,7 @@ pub fn storeRawExec(storage: *Store, sql: []const u8) !void {
 }
 
 pub fn rawExec(storage: *Store, sql: []const u8) !void {
+    storage.links().forget();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     for (databases.items) |*entry| {
