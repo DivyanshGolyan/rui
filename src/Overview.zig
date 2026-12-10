@@ -1,5 +1,6 @@
 const std = @import("std");
 const terminal = @import("terminal.zig");
+const disclosure = @import("widgets/disclosure.zig");
 const Caps = terminal.Caps;
 const provider_route = @import("provider_route.zig");
 const session_list = @import("session_list.zig");
@@ -801,13 +802,14 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (click == .search) {
-        if (self.search.presentation() != null) {
-            try self.closeSearch(ctx);
-            ctx.redraw = true;
-            return;
+        const View = enum { search };
+        switch (disclosure.press(View, if (self.search.presentation() != null) .search else null, .search)) {
+            .close => try self.closeSearch(ctx),
+            .open => {
+                self.openSearch();
+                try self.root.focusSearch(ctx);
+            },
         }
-        self.openSearch();
-        try self.root.focusSearch(ctx);
         ctx.redraw = true;
         return;
     }
