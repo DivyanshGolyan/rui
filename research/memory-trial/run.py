@@ -1,4 +1,3 @@
-"""Disposable evidence trial, not a measurement harness. No production mutations."""
 import sys
 import select
 import argparse, hashlib, importlib.util, json, os, pathlib, subprocess, threading, time

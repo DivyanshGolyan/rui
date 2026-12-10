@@ -1,4 +1,3 @@
-"""The one fake `rui` both installer tests serve, and the saved work they install over."""
 from pathlib import Path
 import sqlite3
 import atexit
@@ -8,13 +7,6 @@ import tempfile
 
 
 def script(version_line, wire, answer, pause=False):
-    """A build that prints version_line for --version, answers Host questions
-    as a build speaking `wire` would, and prints `answer` for anything else.
-    Only a `pause` build knows host pause; earlier builds called it host stop.
-    TEST_HOST names the running Host's wire, or `busy` for a Host that holds
-    the Store but does not answer. TEST_REPORT_FAULT=1 makes defaults inspect
-    and host status fail. The JSON mirrors cli.zig's writers;
-    host_status_integration.py pins the installer's reader against them."""
     return f'''#!/bin/sh
 store="$HOME/.local/share/rui/store"
 state() {{
@@ -52,10 +44,6 @@ esac
 
 
 def saved_work(home, schema, *, unwritten=False):
-    """Create the default Store's database in home at `schema`. With
-    `unwritten`, return its open WAL connection: until it closes, the file's
-    header still says user_version 0, as under a Host that has not
-    checkpointed."""
     path = Path(home) / ".local/share/rui/store/rui.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     database = sqlite3.connect(path)

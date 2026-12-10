@@ -194,14 +194,14 @@ fn refOf(value: ?Ref) ?obligation_rule.Ref {
     return bytes[0..session_id.bytes].*;
 }
 
-fn presentParent(comptime column: []const u8) []const u8 {
+fn parentUnlessGone(comptime column: []const u8) []const u8 {
     return "CASE WHEN " ++ session_link.present(column) ++ " THEN " ++ column ++ " END";
 }
 
 pub const Oracle = if (@import("builtin").is_test) struct {
     const path_sql = "WITH RECURSIVE obligation_walk(origin_ref,session_ref,parent_ref) AS (" ++
-        "SELECT origin.session_ref,origin.session_ref," ++ presentParent("origin.parent_ref") ++ " FROM session origin WHERE origin.session_ref IN (?1,?2,?3,?4) UNION " ++
-        "SELECT p.origin_ref,s.session_ref," ++ presentParent("s.parent_ref") ++ " FROM session s JOIN obligation_walk p ON s.session_ref=p.parent_ref)," ++
+        "SELECT origin.session_ref,origin.session_ref," ++ parentUnlessGone("origin.parent_ref") ++ " FROM session origin WHERE origin.session_ref IN (?1,?2,?3,?4) UNION " ++
+        "SELECT p.origin_ref,s.session_ref," ++ parentUnlessGone("s.parent_ref") ++ " FROM session s JOIN obligation_walk p ON s.session_ref=p.parent_ref)," ++
         "obligation_path(session_ref,parent_ref) AS (SELECT DISTINCT session_ref,parent_ref FROM obligation_walk) ";
     const projection_sql = path_sql[0 .. path_sql.len - 1] ++ "," ++
         "obligation_inputs(session_ref,since) AS (" ++

@@ -1,12 +1,3 @@
-"""Keys are read through the key table (src/keymap.zig, src/keypress.zig).
-
-A key matched by hand (`key.matchExact('s', .{ .alt = true })`) has no row in the keys reference, so nobody can find it,
-and no test sends the bytes each terminal sends for it: on a Mac, Option+S types "ß" and search's shortcut never fired.
-The same hand matching gave search its own ten-key editor beside the chat box's. Production code names a key through
-`keypress.named`, `keypress.classify` or a `keymap.Keymap`, and edits text through src/DraftEditor.zig. Code that still
-matches keys by hand is held to the shrink-only KEY_MATCHERS ratchet below.
-"""
-
 from pathlib import Path
 import re
 import shutil
@@ -42,7 +33,6 @@ def is_test_file(name):
 
 
 def key_reads(source):
-    """Counts production calls that match a key against a literal: `.matchExact('c', ...)`, `.matches(vaxis.Key.up, ...)`."""
     tokens = []
     line = 1
     for match in TOKEN.finditer(source):

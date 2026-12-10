@@ -36,7 +36,6 @@ def dispose_provider_case(process, store):
 
 
 def matching_hosts(store, *, descendants=False):
-    """(pid, resolved Store) for each detached Host on `store` (or beneath it, with descendants)."""
     expected = str(pathlib.Path(store).resolve())
     owned = os_semantics.processes_executing(RUI)
     matches = []

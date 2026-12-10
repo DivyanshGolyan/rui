@@ -153,8 +153,6 @@ def prove_case(root, name):
         else:
             wait(lambda: fixture.completed_observation(store, "message", deadline=deadline), "model continuation after tool outcome")
             assert fixture.read_result(store, "message", deadline=deadline) == b"continued"
-        # A background read runs after its Message already completed with the receipt, so only its own
-        # Resolution says the read happened.
         report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
         actions = report["full"]["actions"]
         assert len(actions) == 1, report
@@ -201,9 +199,7 @@ def prove_case(root, name):
             with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), "--", session],
                                   env={**os.environ, "HOME": str(home)}) as (entered, master):
                 human.read_terminal(master, "continued", composer=True)
-                # Shift+Tab puts the keys on the newest feed row, the answer; Up moves to the tool row and Enter opens it.
                 os.write(master, b"\x1b[Z\x1b[A\r")
-                # The keys stay on the feed, so the composer holds no cursor to wait for.
                 screen = human.read_terminal(master, "[image 1: PNG 1x1, 70 B]")
                 assert "continued" in screen, screen
                 human.terminal_step(master, "\x03", "Your chats keep working while you are away.")

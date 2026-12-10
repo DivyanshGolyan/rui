@@ -1,4 +1,3 @@
-"""Mutation tests for settings knowledge, including shared wire vocabulary."""
 import json
 import tempfile
 import unittest

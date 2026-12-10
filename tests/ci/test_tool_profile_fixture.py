@@ -1,4 +1,3 @@
-"""Focused lifecycle and runner checks for the tool-profile database matrix."""
 from contextlib import contextmanager
 import io
 import json
