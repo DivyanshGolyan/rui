@@ -90,7 +90,29 @@ pub const Child = struct {
         };
     }
 
-    pub const Read = union(enum) { bytes: []const u8, idle, interrupted, eof, failed: posix.E };
+    pub const Read = union(enum) {
+        bytes: []const u8,
+        idle,
+        interrupted,
+        eof,
+        failed: posix.E,
+
+        fn ofEmpty(count: isize, errno: posix.E, tail: bool) Read {
+            if (count == 0) return .eof;
+            return switch (errno) {
+                .AGAIN => if (tail) .eof else .idle,
+                .INTR => .interrupted,
+                else => |code| .{ .failed = code },
+            };
+        }
+
+        fn ends(self: Read) bool {
+            return switch (self) {
+                .eof, .failed => true,
+                .bytes, .idle, .interrupted => false,
+            };
+        }
+    };
 
     pub fn read(self: *Child, stream: Stream, buffer: []u8) Read {
         const fd = self.fds[@backingInt(stream)];
@@ -103,12 +125,8 @@ pub const Child = struct {
             if (tail) self.service(.{ .drained = @intCast(count) });
             return .{ .bytes = buffer[0..@intCast(count)] };
         }
-        const result: Read = if (count == 0) .eof else switch (posix.errno(count)) {
-            .AGAIN => if (tail) .eof else .idle,
-            .INTR => .interrupted,
-            else => |code| .{ .failed = code },
-        };
-        if (stream == .diagnostic and (result == .eof or result == .failed)) self.close(.diagnostic);
+        const result: Read = .ofEmpty(count, posix.errno(count), tail);
+        if (stream == .diagnostic and result.ends()) self.close(.diagnostic);
         return result;
     }
 
@@ -226,3 +244,23 @@ pub const Child = struct {
         self.pid = null;
     }
 };
+
+test "an empty stdio read ends at EOF, or when a tailing child has nothing left, and otherwise waits, retries or fails" {
+    const Read = Child.Read;
+    const Row = struct { count: isize, errno: posix.E, tail: bool, read: Read, ends: bool };
+    for ([_]Row{
+        .{ .count = 0, .errno = .SUCCESS, .tail = false, .read = .eof, .ends = true },
+        .{ .count = 0, .errno = .SUCCESS, .tail = true, .read = .eof, .ends = true },
+        .{ .count = -1, .errno = .AGAIN, .tail = false, .read = .idle, .ends = false },
+        .{ .count = -1, .errno = .AGAIN, .tail = true, .read = .eof, .ends = true },
+        .{ .count = -1, .errno = .INTR, .tail = false, .read = .interrupted, .ends = false },
+        .{ .count = -1, .errno = .INTR, .tail = true, .read = .interrupted, .ends = false },
+        .{ .count = -1, .errno = .BADF, .tail = false, .read = .{ .failed = .BADF }, .ends = true },
+        .{ .count = -1, .errno = .IO, .tail = true, .read = .{ .failed = .IO }, .ends = true },
+    }) |row| {
+        const read = Read.ofEmpty(row.count, row.errno, row.tail);
+        try std.testing.expectEqual(row.read, read);
+        try std.testing.expectEqual(row.ends, read.ends());
+    }
+    try std.testing.expect(!(Read{ .bytes = "x" }).ends());
+}

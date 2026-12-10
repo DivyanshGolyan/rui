@@ -430,23 +430,44 @@ fn stamped(comptime dialect: Dialect, comptime sql: []const u8) []const u8 {
     }
 }
 
-fn stampError(comptime sql: []const u8) ?[]const u8 {
+fn writtenColumns(comptime sql: []const u8) []const Token {
     comptime {
         @setEvalBranchQuota(100 * sql.len + 10_000);
         const tokens = tokenize(sql);
+        if (tokens[0].is("INSERT")) return tokens[4..closing(tokens, 3)];
+        if (!tokens[0].is("UPDATE")) return &.{};
+        const set = setAt(tokens) orelse return &.{};
         var written: []const Token = &.{};
-        if (tokens[0].is("UPDATE")) {
-            const set = setAt(tokens) orelse return null;
-            var depth: usize = 0;
-            for (tokens[set + 1 ..], set + 1..) |token, at| {
-                if (token.isSymbol("(")) depth += 1;
-                if (token.isSymbol(")")) depth -= 1;
-                if (depth != 0) continue;
-                if (token.is("WHERE")) break;
-                if (tokens[at - 1].is("SET") or tokens[at - 1].isSymbol(",")) written = written ++ .{token};
-            }
-        } else if (tokens[0].is("INSERT")) written = tokens[4..closing(tokens, 3)];
-        for (written) |token| for (catalog.stamp_columns) |name| {
+        var depth: usize = 0;
+        for (tokens[set + 1 ..], set + 1..) |token, at| {
+            if (token.isSymbol("(")) depth += 1;
+            if (token.isSymbol(")")) depth -= 1;
+            if (depth != 0) continue;
+            if (token.is("WHERE")) break;
+            if (tokens[at - 1].is("SET") or tokens[at - 1].isSymbol(",")) written = written ++ .{token};
+        }
+        return written;
+    }
+}
+
+pub fn writesColumn(comptime sql: []const u8, comptime column: []const u8) bool {
+    comptime {
+        for (writtenColumns(sql)) |token| if (token.is(column)) return true;
+        return false;
+    }
+}
+
+test "a write names the columns it writes" {
+    try std.testing.expect(comptime writesColumn("UPDATE turn SET outcome_code=?2,outcome_at=@now WHERE turn_id=?1", "outcome_code"));
+    try std.testing.expect(!comptime writesColumn("UPDATE turn SET input_cutoff=?2 WHERE turn_id=?1 AND outcome_code IS NULL", "outcome_code"));
+    try std.testing.expect(!comptime writesColumn("UPDATE turn SET input_cutoff=(SELECT outcome_code FROM turn) WHERE turn_id=?1", "outcome_code"));
+    try std.testing.expect(comptime writesColumn("INSERT INTO turn(turn_id,outcome_code) VALUES(?1,NULL)", "outcome_code"));
+    try std.testing.expect(!comptime writesColumn("DELETE FROM turn WHERE outcome_code IS NULL", "outcome_code"));
+}
+
+fn stampError(comptime sql: []const u8) ?[]const u8 {
+    comptime {
+        for (writtenColumns(sql)) |token| for (catalog.stamp_columns) |name| {
             if (token.is(name)) return "rsql: rsql writes " ++ name ++ " itself; drop it from the statement";
         };
         return null;

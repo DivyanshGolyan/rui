@@ -18,11 +18,7 @@ asked: std.atomic.Value(bool) = .init(false),
 catalog_asked: std.atomic.Value(bool) = .init(false),
 refreshes: connection_names.NameArray(Refresh) = .{},
 
-pub const Refresh = struct {
-    generation: u64 = 0,
-    phase: enum { idle, queued, running, succeeded, unlisted, failed } = .idle,
-    cause: protocol.ModelRefreshCause = .none,
-};
+const Refresh = @import("listing_refresh.zig").Refresh;
 
 pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
     const name = selected orelse {
@@ -30,15 +26,7 @@ pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
         defer self.mutex.unlock(self.io);
         for (self.refreshes.names[0..self.refreshes.len], self.refreshes.values[0..self.refreshes.len]) |each, *refresh| {
             if (self.live.find(each) == null) continue;
-            switch (refresh.phase) {
-                .queued, .running => {},
-                .idle, .succeeded, .unlisted, .failed => {
-                    refresh.generation +%= 1;
-                    if (refresh.generation == 0) refresh.generation = 1;
-                    refresh.phase = .queued;
-                    refresh.cause = .none;
-                },
-            }
+            _ = refresh.ask(true);
         }
         self.catalog_asked.store(true, .release);
         self.asked.store(true, .release);
@@ -47,32 +35,17 @@ pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     const refresh = self.refreshes.findMut(name) orelse return null;
-    if (self.live.find(name) == null) {
-        refresh.generation +%= 1;
-        if (refresh.generation == 0) refresh.generation = 1;
-        refresh.phase = .unlisted;
-        return refresh.generation;
-    }
-    switch (refresh.phase) {
-        .queued, .running => {},
-        .idle, .succeeded, .unlisted, .failed => {
-            refresh.generation +%= 1;
-            if (refresh.generation == 0) refresh.generation = 1;
-            refresh.phase = .queued;
-            refresh.cause = .none;
-        },
-    }
-    self.asked.store(true, .release);
-    return refresh.generation;
+    const listed = self.live.find(name) != null;
+    const generation = refresh.ask(listed);
+    if (listed) self.asked.store(true, .release);
+    return generation;
 }
 
 pub fn startRefresh(self: *Self, name: connection.Name) ?u64 {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     const refresh = self.refreshes.findMut(name) orelse return null;
-    if (refresh.phase != .queued) return null;
-    refresh.phase = .running;
-    return refresh.generation;
+    return refresh.start();
 }
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator, providers: *const providers_module.Providers, connections: []const connection.Connections.Entry) Self {
@@ -99,19 +72,17 @@ pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, b
         stderr.print("rui: {s} model list unavailable ({s}); the last available models remain\n", .{ if (served.label.len != 0) served.label else name.slice(), @errorName(err) });
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (!self.matches(name, generation)) return;
+        const refresh = self.refreshes.findMut(name) orelse return;
+        if (!refresh.settle(generation, .{ .failed = @import("provider.zig").listingFailure(err) })) return;
         if (self.live.findMut(name)) |current| if (current.* == .pending) {
             current.* = .catalog_fallback;
-        };
-        if (self.refreshes.findMut(name)) |refresh| if (refresh.phase == .running) {
-            refresh.phase = .failed;
-            refresh.cause = @import("provider.zig").listingFailure(err);
         };
         return;
     };
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    if (!self.matches(name, generation)) {
+    const accepted = if (self.refreshes.findMut(name)) |refresh| refresh.settle(generation, .listed) else false;
+    if (!accepted) {
         self.allocator.free(bytes);
         return;
     }
@@ -120,16 +91,6 @@ pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, b
         else => {},
     };
     self.live.set(name, .{ .live = .{ .bytes = bytes } }) catch unreachable;
-    if (self.refreshes.findMut(name)) |refresh| if (refresh.phase == .running) {
-        refresh.phase = .succeeded;
-        refresh.cause = .none;
-    };
-}
-
-fn matches(self: *Self, name: connection.Name, generation: ?u64) bool {
-    const refresh = self.refreshes.find(name) orelse return false;
-    if (generation) |expected| return refresh.phase == .running and refresh.generation == expected;
-    return refresh.phase == .idle;
 }
 
 pub const Observation = @import("model_observation.zig").Observation;
@@ -143,14 +104,7 @@ pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_ca
         return .succeeded;
     };
     const refresh = self.refreshes.get(selected.name) orelse return .unknown;
-    if (selected.generation != refresh.generation) return .superseded;
-    const result: Observation = switch (refresh.phase) {
-        .idle => .unknown,
-        .queued, .running => .pending,
-        .succeeded => .succeeded,
-        .unlisted => .unlisted,
-        .failed => .{ .failed = refresh.cause },
-    };
+    const result = refresh.observe(selected.generation);
     if (result.listed()) try self.renderLocked(out, facts, refusals);
     return result;
 }
@@ -253,7 +207,6 @@ test "refresh requests coalesce per connection without affecting another" {
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{});
     defer lists.deinit();
     try std.testing.expectEqual(@as(?u64, 1), lists.request(catalog_only));
-    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .unlisted), lists.refreshes.get(catalog_only).?.phase);
     var unlisted_bytes: [512]u8 = undefined;
     var unlisted_out = std.Io.Writer.fixed(&unlisted_bytes);
     try std.testing.expectEqual(Observation.unlisted, try lists.render(&unlisted_out, &.{}, model_list.unrefused, .{ .name = catalog_only, .generation = 1 }));
@@ -263,20 +216,21 @@ test "refresh requests coalesce per connection without affecting another" {
     try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
     try std.testing.expectEqual(@as(?u64, 1), lists.startRefresh(a));
     try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
-    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .idle), lists.refreshes.get(b).?.phase);
+    var other_bytes: [4096]u8 = undefined;
+    var other_out = std.Io.Writer.fixed(&other_bytes);
+    try std.testing.expectEqual(Observation.unknown, try lists.render(&other_out, &.{}, model_list.unrefused, .{ .name = b, .generation = 0 }));
     try std.testing.expectEqual(@as(?u64, 1), lists.request(b));
     try std.testing.expectEqual(@as(?u64, null), lists.startRefresh(a));
     lists.publishGeneration(a, 1, "{\"data\":[{\"id\":\"old\"}]}");
-    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .succeeded), lists.refreshes.get(a).?.phase);
+    try std.testing.expectEqual(Observation.succeeded, try lists.render(&other_out, &.{}, model_list.unrefused, .{ .name = a, .generation = 1 }));
     try std.testing.expectEqual(@as(?u64, 2), lists.request(a));
     try std.testing.expectEqual(@as(?u64, 2), lists.startRefresh(a));
     lists.publishGeneration(a, 2, error.ListingRefused);
-    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .failed), lists.refreshes.get(a).?.phase);
+    try std.testing.expectEqual(Observation{ .failed = .refused }, try lists.render(&other_out, &.{}, model_list.unrefused, .{ .name = a, .generation = 2 }));
     try std.testing.expectEqualStrings("old\n", lists.live.get(a).?.live.bytes);
     try std.testing.expectEqual(@as(?u64, 3), lists.request(a));
     try std.testing.expectEqual(@as(?u64, 3), lists.startRefresh(a));
     lists.publishGeneration(a, 2, "{\"data\":[{\"id\":\"stale\"}]}");
-    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .running), lists.refreshes.get(a).?.phase);
     try std.testing.expectEqualStrings("old\n", lists.live.get(a).?.live.bytes);
     var buf: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);

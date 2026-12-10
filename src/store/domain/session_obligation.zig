@@ -52,6 +52,47 @@ fn owedMessageSql(comptime session: []const u8) []const u8 {
         "WHERE f.target_ref=" ++ session ++ " AND f.message_delivered=0 AND " ++ session_link.forwardPresent("f") ++ ")";
 }
 
+const Input = struct { table: []const u8, columns: ?[]const []const u8 = null };
+
+const inputs = [_]Input{
+    .{ .table = "admission" },
+    .{ .table = "command" },
+    .{ .table = "session_link" },
+    .{ .table = "turn", .columns = &.{ "session_ref", "first_admission_id", "outcome_code" } },
+    .{ .table = "session", .columns = &.{ "parent_ref", "obligation_since" } },
+};
+
+pub fn moves(comptime sql: []const u8) bool {
+    comptime {
+        const target = rsql.targetOf(sql);
+        if (target.len == 0 or std.mem.startsWith(u8, sql, "DELETE")) return true;
+        for (inputs) |input| if (std.mem.eql(u8, input.table, target)) {
+            const columns = input.columns orelse return true;
+            for (columns) |column| if (rsql.writesColumn(sql, column)) return true;
+            return false;
+        };
+        return false;
+    }
+}
+
+test "only writes to what an obligation reads move it" {
+    const cases = [_]struct { sql: []const u8, moves: bool }{
+        .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = true },
+        .{ .sql = "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2)", .moves = true },
+        .{ .sql = "UPDATE session_link SET settled=1 WHERE child_ref=?1 AND settled=0", .moves = true },
+        .{ .sql = "INSERT INTO command(command_key,session_ref) VALUES(?1,@session(?2))", .moves = true },
+        .{ .sql = "INSERT INTO turn(turn_id,session_ref,outcome_code) VALUES(?1,@session(?2),NULL)", .moves = true },
+        .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
+        .{ .sql = "UPDATE turn SET input_cutoff=?2,operation_id=?3 WHERE turn_id=?1 AND outcome_code IS NULL", .moves = false },
+        .{ .sql = "UPDATE session SET obligation_since=?2 WHERE session_ref=@session(?1)", .moves = true },
+        .{ .sql = "UPDATE session SET next_position=?2 WHERE session_ref=@session(?1)", .moves = false },
+        .{ .sql = "INSERT INTO model_call(operation_id,session_ref) VALUES(?1,@session(?2))", .moves = false },
+        .{ .sql = "DELETE FROM model_call WHERE operation_id=?1", .moves = true },
+        .{ .sql = "WITH x AS (SELECT 1) INSERT INTO turn(turn_id) SELECT 1 FROM x", .moves = true },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime moves(case.sql));
+}
+
 const Ref = Bounded(session_id.bytes);
 const Args = struct { one: Ref, two: Ref, three: Ref, four: Ref };
 const in_level = " IN (?1,?2,?3,?4)";

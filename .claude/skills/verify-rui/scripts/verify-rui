@@ -3533,7 +3533,7 @@ def frame_upgrade_run(run, state, build):
         yield run, state, None
         return
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
-    from upgrade_fixture import Releases
+    from upgrade_fixture import ReleaseArchive, Releases
     actor = upgrade_actor(build)
     version_text = subprocess.check_output([str(actor), "--version"], text=True, timeout=5)
     match = re.search(r"\brui (\d+\.\d+\.\d+)\b", version_text)
@@ -3547,7 +3547,7 @@ def frame_upgrade_run(run, state, build):
     from host_process import dispose_all
     releases = isolated = gate = None
     try:
-        releases = Releases(actor, candidate)
+        releases = Releases(ReleaseArchive.build(actor, candidate))
         isolated = copy.copy(run)
         isolated.meta = copy.deepcopy(run.meta)
         isolated.home = run.scratch / "upgrades" / state["name"] / "home"
