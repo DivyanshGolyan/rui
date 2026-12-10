@@ -542,18 +542,29 @@ pub const Window = struct {
     pub fn toolAt(self: *const Window, point: Point) ?Key {
         const offset = self.offsetOf(point) orelse return null;
         const entry = self.entries[self.indexOf(point.key).?];
-        var line = offset;
-        while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
+        const line = self.lineStart(entry, offset);
         if (self.document.toolHeading(line)) return point.key.item();
         return if (line == self.leadLine(entry) and self.openMessage(entry)) point.key.item() else null;
+    }
+
+    fn lineStart(self: *const Window, entry: Stored, offset: usize) usize {
+        var line = offset;
+        while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
+        return line;
+    }
+
+    pub fn headingAt(self: *const Window, point: Point) bool {
+        const offset = self.offsetOf(point) orelse return false;
+        const entry = self.entries[self.indexOf(point.key).?];
+        const line = self.lineStart(entry, offset);
+        return self.document.toolHeading(line);
     }
 
     pub fn messageAt(self: *const Window, point: Point) ?View.Collapsed {
         const offset = self.offsetOf(point) orelse return null;
         const entry = self.entries[self.indexOf(point.key).?];
         const end = self.document.lineEnd(offset);
-        var line = offset;
-        while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
+        const line = self.lineStart(entry, offset);
         const mark = self.document.collapsed(line, end).last orelse return null;
         for (self.targets[0..self.target_count]) |target| {
             if (target.point.key.order(point.key) == .eq and entry.offset + target.point.offset == mark)
