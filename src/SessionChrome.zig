@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const say_text = @import("testing/say_text.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -9,6 +9,7 @@ const ActivityBlock = @import("ActivityBlock.zig");
 const StatusRow = @import("StatusRow.zig");
 const Chip = @import("Chip.zig");
 const Hover = @import("widgets/Hover.zig");
+const lit = @import("widgets/lit.zig");
 const Footer = @import("widgets/Footer.zig");
 const session_line = @import("session_line.zig");
 const Caps = @import("terminal.zig").Caps;
@@ -65,6 +66,7 @@ pub const View = struct {
     facts: Identity = .{},
     notice: ?chrome.Say = null,
     notice_priority: enum { normal, recovery } = .normal,
+    open: ?chrome.EdgeView = null,
     overlay: ?@import("InputArea.zig").Panel = null,
     info_footer: ?vxfw.Widget = null,
     choice: chrome.ChoiceState = .closed,
@@ -101,6 +103,7 @@ notice_priority: @FieldType(View, "notice_priority") = .normal,
 list_visible: bool = false,
 stoppable: bool = false,
 stop_text: []const u8 = "",
+open: ?chrome.EdgeView = null,
 
 pub fn init(actions: Actions) Self {
     const chip = struct {
@@ -146,6 +149,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.status.key.focused = view.focused == .needs;
     self.status.stop.focused = view.focused == .stop;
     self.tools.focused = view.focused == .tools;
+    self.open = view.open;
     self.status.bar = chrome.bar(.{
         .needs = view.needs,
         .progress = view.progress,
@@ -162,7 +166,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.details.label = if (view.details) "details" else "";
     self.repair_details = view.repair_details;
     self.notice_priority = view.notice_priority;
-    self.state.text = stateText(&self.state_text, self.status.bar.left, self.status.key.label);
+    self.state.text = stateText(&self.state_text, self.status.bar.left, self.status.key.label, self.facts.script);
     self.state.style = if (self.status.bar.tone == .attention) self.status.attention else self.status.quiet;
     input.facts = .{ .userdata = self, .drawFn = drawFooter };
     input.status = self.state.widget();
@@ -206,13 +210,17 @@ pub fn noteVisible(self: *const Self) bool {
     return self.activity.noteVisible();
 }
 
-fn stateText(buffer: *[state_text_bytes]u8, said: chrome.Say, key: []const u8) []const u8 {
+fn stateText(buffer: *[state_text_bytes]u8, said: chrome.Say, key: []const u8, script: glyphs.Script) []const u8 {
+    const between = glyphs.get(.unicode).separator;
     var words = said.words;
     if (key.len != 0 and std.mem.endsWith(u8, words, key)) {
         const prefix = words[0 .. words.len - key.len];
-        if (std.mem.endsWith(u8, prefix, " · ")) words = prefix[0 .. prefix.len - " · ".len];
+        if (std.mem.endsWith(u8, prefix, between)) words = prefix[0 .. prefix.len - between.len];
     }
-    return std.fmt.bufPrint(buffer, "{s}{s}", .{ said.sign(), words }) catch unreachable;
+    var out = std.Io.Writer.fixed(buffer);
+    out.writeAll(said.sign()) catch unreachable;
+    glyphs.project(&out, words, script) catch unreachable;
+    return out.buffered();
 }
 
 fn drawInfoEdge(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -224,23 +232,23 @@ fn drawInfoEdge(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
 
 const state_text_bytes = @import("marks.zig").attention_sign.len + @import("session_notice.zig").max_line_bytes;
 
-fn keysWidth(ctx: vxfw.DrawContext, keys: []const *Chip) usize {
+fn keysWidth(ctx: vxfw.DrawContext, keys: []const *Chip, script: glyphs.Script) usize {
     var total: usize = 0;
     var count: usize = 0;
     for (keys) |key| if (key.label.len != 0) {
-        if (count != 0) total += ctx.stringWidth(" · ");
+        if (count != 0) total += ctx.stringWidth(glyphs.get(script).separator);
         total += @as(usize, key.width());
         count += 1;
     };
     return if (count == 0) 0 else total + 2;
 }
 
-fn rightFacts(ctx: vxfw.DrawContext, facts: ?session_line.Facts, background: []const u8, room: usize) std.mem.Allocator.Error![]const u8 {
+fn rightFacts(ctx: vxfw.DrawContext, facts: ?session_line.Facts, background: []const u8, room: usize, script: glyphs.Script) std.mem.Allocator.Error![]const u8 {
     const buffer = try ctx.arena.create([chrome.facts_right_bytes]u8);
     const lead = if (background.len == 0) "" else try std.fmt.allocPrint(ctx.arena, " {s}", .{background});
     const words = chrome.factsRight(buffer, facts) orelse return if (lead.len == 0) "" else std.fmt.allocPrint(ctx.arena, "{s} ", .{lead});
     const padded = try std.fmt.allocPrint(ctx.arena, " {s} ", .{words});
-    if (ctx.stringWidth(padded) <= room) return if (lead.len == 0) padded else std.fmt.allocPrint(ctx.arena, "{s} ·{s}", .{ lead, padded });
+    if (ctx.stringWidth(padded) <= room) return if (lead.len == 0) padded else std.fmt.allocPrint(ctx.arena, "{s} {s}{s}", .{ lead, glyphs.get(script).dot, padded });
     return if (lead.len == 0) "" else std.fmt.allocPrint(ctx.arena, "{s} ", .{lead});
 }
 
@@ -264,25 +272,25 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const edge_room: usize = @as(usize, ctx.max.width.?) -| ctx.stringWidth(prefix);
     const background_buffer = try ctx.arena.create([chrome.background_bytes]u8);
     const background: []const u8 = if (chrome.backgroundWords(background_buffer, self.facts.identity.current)) |words| if (ctx.stringWidth(words) + 2 <= edge_room) words else "" else "";
-    const background_cells: usize = if (background.len == 0) 0 else ctx.stringWidth(background) + ctx.stringWidth(" · ");
+    const background_cells: usize = if (background.len == 0) 0 else ctx.stringWidth(background) + ctx.stringWidth(glyphs.get(self.facts.script).separator);
     const key_room: usize = edge_room -| background_cells;
     const repair_details = self.repair_details and self.keys.other_actions;
     if (repair_details) {
         self.status.key.label = "";
-        if (keysWidth(ctx, &keys) > key_room) primary.label = "";
-        if (keysWidth(ctx, &keys) > key_room) self.status.stop.label = "";
+        if (keysWidth(ctx, &keys, self.facts.script) > key_room) primary.label = "";
+        if (keysWidth(ctx, &keys, self.facts.script) > key_room) self.status.stop.label = "";
     } else {
-        if (keysWidth(ctx, &keys) > key_room) self.details.label = "";
-        if (keysWidth(ctx, &keys) > key_room) self.status.stop.label = "";
+        if (keysWidth(ctx, &keys, self.facts.script) > key_room) self.details.label = "";
+        if (keysWidth(ctx, &keys, self.facts.script) > key_room) self.status.stop.label = "";
     }
     const notice = if (repair_details and self.notice_priority == .normal) null else self.status.bar.notice;
-    const notice_line: ?[]const u8 = if (notice) |text| try chrome.noticeLine(ctx.arena, text) else null;
+    const notice_line: ?[]const u8 = if (notice) |text| try chrome.noticeLine(ctx.arena, text, self.facts.script) else null;
     var right: std.ArrayList(u8) = .empty;
     if (notice_line == null and background.len != 0) try right.appendSlice(ctx.arena, background);
     const lead_bytes = right.items.len;
     if (notice_line == null) for (keys) |key| {
         if (key.label.len != 0) {
-            if (right.items.len != 0) try right.appendSlice(ctx.arena, " · ");
+            if (right.items.len != 0) try right.appendSlice(ctx.arena, glyphs.get(self.facts.script).separator);
             try right.appendSlice(ctx.arena, key.label);
         }
     };
@@ -294,7 +302,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     else if (keys_shown)
         try std.fmt.allocPrint(ctx.arena, " {s} ", .{right.items})
     else
-        try rightFacts(ctx, self.facts.identity.current, background, key_room -| identity_cells -| 1);
+        try rightFacts(ctx, self.facts.identity.current, background, key_room -| identity_cells -| 1, self.facts.script);
     const footer = try ctx.arena.create(Footer);
     footer.* = .{ .left = "", .right = right_text, .notice = if (notice_line != null) right_text else null, .style = self.facts.style, .fill = self.facts.fill };
     if (notice) |text| {
@@ -318,7 +326,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const back_col: u16 = 2;
     if (!self.list_visible and right_col > back_col) {
         self.facts.back.label = "‹";
-        children[count] = try footerChip(&self.facts.back, self.facts.style, self.facts.method, ctx, back_col, 1);
+        children[count] = try footerChip(&self.facts.back, self.facts.style, false, self.facts.method, ctx, back_col, 1);
         count += 1;
     }
     var identity_col: usize = ctx.stringWidth(prefix);
@@ -333,7 +341,11 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
             chip.label = span.text;
             chip.focused = focused;
             if (identity_col + width <= right_col) {
-                children[count] = try footerChip(chip, self.facts.style, self.facts.method, ctx, @intCast(identity_col), @intCast(width));
+                children[count] = try footerChip(chip, self.facts.style, self.open == @as(chrome.EdgeView, switch (field) {
+                    .connection => .connection,
+                    .model => .model,
+                    .effort => .effort,
+                }), self.facts.method, ctx, @intCast(identity_col), @intCast(width));
                 count += 1;
             }
         }
@@ -346,17 +358,17 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         const width = ctx.stringWidth(background);
         if (col + width <= surface.size.width) {
             self.tools.label = background;
-            children[count] = try footerChip(&self.tools, self.facts.style, self.facts.method, ctx, @intCast(col), @intCast(width));
+            children[count] = try footerChip(&self.tools, self.facts.style, self.open == .tools, self.facts.method, ctx, @intCast(col), @intCast(width));
             count += 1;
         }
     }
     if (!first) col += ctx.stringWidth(background);
     for (keys) |key| if (keys_shown and key.label.len != 0) {
-        if (!first) col += ctx.stringWidth(" · ");
+        if (!first) col += ctx.stringWidth(glyphs.get(self.facts.script).separator);
         first = false;
         if (col < surface.size.width) {
             const width: u16 = @intCast(@min(ctx.stringWidth(key.label), surface.size.width - col));
-            children[count] = try footerChip(key, self.facts.style, self.facts.method, ctx, @intCast(col), width);
+            children[count] = try footerChip(key, self.facts.style, false, self.facts.method, ctx, @intCast(col), width);
             count += 1;
         }
         col += ctx.stringWidth(key.label);
@@ -377,7 +389,9 @@ fn choiceChip(self: *Self, action: chrome.ChoiceAction) *Chip {
     };
 }
 
-fn footerChip(chip: *Chip, style: vaxis.Style, method: vaxis.gwidth.Method, ctx: vxfw.DrawContext, col: u16, width: u16) !vxfw.SubSurface {
+fn footerChip(chip: *Chip, quiet: vaxis.Style, open: bool, method: vaxis.gwidth.Method, ctx: vxfw.DrawContext, col: u16, width: u16) !vxfw.SubSurface {
+    var style = quiet;
+    style.bold = lit.control(.{ .active = open }).emphasis;
     chip.method = method;
     chip.style = style;
     chip.hover = Hover.underlined(style);
@@ -632,16 +646,16 @@ test "SUI-162 recovery notice priority follows the current view" {
     try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
     const labels: Footer = .{ .left = "Chat", .right = "esc ", .left_inset = 2, .style = widget_style.of(view.caps, .{ .colour = .quiet }) };
     view.info_footer = labels.widget();
-    for ([_]bool{ false, true }) |lit| for ([_]@TypeOf(view.notice_priority){ .recovery, .normal }) |priority| {
+    for ([_]bool{ false, true }) |keyboard| for ([_]@TypeOf(view.notice_priority){ .recovery, .normal }) |priority| {
         view.notice_priority = priority;
-        view.keyboard = lit;
+        view.keyboard = keyboard;
         self.place(&screen, &input, view);
         try std.testing.expect(input.status == null);
         const edge = try input.facts.draw(ctx.withConstraints(.{}, .{ .width = 14, .height = 1 }));
         var shown: std.ArrayList(u8) = .empty;
         for (0..14) |col| try shown.appendSlice(arena.allocator(), edge.readCell(@intCast(col), 0).char.grapheme);
         try std.testing.expectEqualStrings("\u{2500} Chat \u{2500}\u{2500} esc ", shown.items);
-        try std.testing.expectEqualDeep(widget_style.frame(view.caps, .horizontal, lit), edge.readCell(0, 0));
+        try std.testing.expectEqualDeep(widget_style.frame(view.caps, .horizontal, keyboard), edge.readCell(0, 0));
         try std.testing.expectEqualDeep(self.facts.fill, edge.readCell(7, 0));
     };
 }
@@ -716,6 +730,7 @@ test "SUI-248 SessionChrome footer right side shows the background count, then s
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
         const shown = text.written();
         const stop_word = if (unicode) "▪ stop" else "# stop";
+        const dot = if (unicode) "·" else "-";
         const stop_shown = stoppable;
         const needed = @as(usize, if (list_visible) 2 else 4) + session_line.cells("model · high", .unicode) + 1 + @as(usize, if (background != 0) session_line.cells("& 3 · ", .unicode) else 0) + " 46% context left ".len;
         const context_shown = !stop_shown and with_context and width >= needed;
@@ -726,13 +741,13 @@ test "SUI-248 SessionChrome footer right side shows the background count, then s
         try std.testing.expect(session_line.cells(shown, .unicode) <= width);
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+x") == null);
         try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, "& 3") != null);
-        if (background != 0 and stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena.allocator(), "& 3 · {s}", .{stop_word})) != null);
-        if (background != 0 and context_shown) try std.testing.expect(std.mem.indexOf(u8, shown, "& 3 · 46% context left") != null);
+        if (background != 0 and stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena.allocator(), "& 3 {s} {s}", .{ dot, stop_word })) != null);
+        if (background != 0 and context_shown) try std.testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena.allocator(), "& 3 {s} 46% context left", .{dot})) != null);
         if (background != 0 and !stop_shown and !context_shown) try std.testing.expect(std.mem.endsWith(u8, shown, "& 3 "));
         if (width >= 40) {
             const rule = self.facts.fill.char.grapheme;
             const prefix = try std.fmt.allocPrint(arena.allocator(), "{s} {s}", .{ rule, if (list_visible) "" else "‹ " });
-            try std.testing.expect(std.mem.startsWith(u8, shown, try std.fmt.allocPrint(arena.allocator(), "{s}model · high", .{prefix})));
+            try std.testing.expect(std.mem.startsWith(u8, shown, try std.fmt.allocPrint(arena.allocator(), "{s}model {s} high", .{ prefix, dot })));
             const edge = widget_style.frame(caps, .horizontal, false);
             const gap = footer.readCell(@as(u16, if (list_visible) 2 else 4) + 13, 0);
             try std.testing.expectEqualStrings(edge.char.grapheme, gap.char.grapheme);
@@ -769,7 +784,7 @@ test "SUI-248 SessionChrome recovery footer drops whole controls to fit beside t
         try std.testing.expect(std.mem.indexOf(u8, shown, "details") != null);
         try std.testing.expectEqual(stop_shown, std.mem.indexOf(u8, shown, stop_word) != null);
         if (!stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, "stop") == null);
-        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, "& 3 · details") != null);
+        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, if (unicode) "& 3 · details" else "& 3 - details") != null);
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+r retries") == null);
         try std.testing.expect(std.mem.startsWith(u8, shown, if (list_visible) "─ " else "─ ‹ ") or !unicode);
         try std.testing.expect(session_line.cells(shown, .unicode) <= width);
@@ -1224,4 +1239,39 @@ test "SessionChrome footer folder yields to the whole model and effort, never sq
         if (columns >= prefix + identity_cells) try std.testing.expect(std.mem.indexOf(u8, trimmed, identity) != null);
         try std.testing.expectEqual(columns >= prefix + identity_cells + 1 + folder_cells, std.mem.indexOf(u8, trimmed, long) != null);
     };
+}
+
+test "an edge control draws bold while the view it opened is shown, and plain otherwise" {
+    const Found = struct {
+        fn find(surface: vxfw.Surface, target: vxfw.Widget) ?vxfw.Surface {
+            if (surface.widget.eql(target) and surface.size.width != 0 and surface.size.height != 0) return surface;
+            for (surface.children) |child| if (find(child.surface, target)) |found| return found;
+            return null;
+        }
+    };
+    var recorder: Recorder = .{};
+    var self: Self = .init(recorder.actions());
+    var bytes: [16]u8 = undefined;
+    var editor: @import("DraftEditor.zig") = .init(&bytes);
+    var input: @import("InputArea.zig") = .{ .composer = .{ .editor = &editor } };
+    var content: AppScreen.Content = .{ .shown = undefined };
+    var transcript: @import("DocumentView.zig") = .{};
+    content.shown = transcript.widget();
+    var screen: AppScreen.Session = .{ .content = &content, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
+    for ([_]?chrome.EdgeView{ null, .model, .effort, .tools }) |open| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        self.place(&screen, &input, .{
+            .caps = .{ .unicode = true, .width = .unicode },
+            .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .background = 2 } },
+            .open = open,
+            .width = 100,
+        });
+        const frame = try screen.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 100, .height = 24 }, .cell_size = .{} });
+        const chips = [_]struct { chrome.EdgeView, *Chip }{ .{ .model, &self.facts.model }, .{ .effort, &self.facts.effort }, .{ .tools, &self.tools } };
+        for (chips) |entry| {
+            const drawn = Found.find(frame, entry[1].widget()) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(open == entry[0], drawn.readCell(0, 0).style.bold);
+        }
+    }
 }

@@ -612,7 +612,7 @@ const Intake = struct {
                         exchange.apply(.retire);
                     },
                     .settle => |settled| {
-                        exchange.apply(settled.event);
+                        exchange.state = settled.state orelse unreachable;
                         exchange.job = settled.job;
                         exchange.deadline = settled.deadline;
                     },

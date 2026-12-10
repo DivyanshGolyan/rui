@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -410,7 +410,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     };
     const actions = self.action_words[0..if (self.form.submitted) @as(usize, 0) else count];
     var action_width: usize = 3 + 5 * (actions.len -| 1) + if (offers_remove) @as(usize, 5) else 0;
-    for (actions) |action| action_width += ctx.stringWidth(action);
+    for (actions) |action| action_width += try Panel.displayWidth(ctx, action, self.look.unicode);
     const first_choice: usize = if (self.form.screen == .add) 1 else 0;
     self.panel.present(.{
         .title = self.title(),

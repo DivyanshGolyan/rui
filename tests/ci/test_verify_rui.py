@@ -1667,7 +1667,7 @@ while True:
         self.assertIn("gpt-6.1-sol", escape["expect"])
         self.assertIn("alt+i info", escape["absent"])
         self.assertEqual(escape["steps"][-1], {"gone": "enter pick"})
-        for suffix, theme, ink in (("", "night", "#a9b6ec"), ("-day", "day", "#1f2d6b")):
+        for suffix, theme, ink in (("", "night", "#b7c2e8"), ("-day", "day", "#1f2d6b")):
             with self.subTest(theme=theme):
                 help_state = states["slashlist-help" + suffix]
                 description = states["slashlist-description" + suffix]
@@ -1683,8 +1683,8 @@ while True:
                 self.assertIn({"text": " the project", "within": "Verify the project", "bold": False}, description["expect_style"])
                 self.assertIn({"text": "/help", "bold": False}, description["expect_style"])
                 self.assertIn({"text": "/new", "draft": True, "foreground": ink}, known["expect_style"])
-                body = "#2f2b25" if theme == "day" else "#d4cebf"
-                wash = "#dedad5" if theme == "day" else "#2b2f45"
+                body = "#2f2b25" if theme == "day" else "#ddd5c3"
+                wash = "#dedad5" if theme == "day" else "#30374f"
                 self.assertIn({"text": "/help", "draft": True, "foreground": ink}, help_state["expect_style"])
                 self.assertIn({"text": "/verify", "draft": True, "foreground": body}, description["expect_style"])
                 for state, marker, word in ((help_state, "/help           Verify", "/help"),

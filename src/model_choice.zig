@@ -1,4 +1,5 @@
 const std = @import("std");
+const fuzzy = @import("fuzzy_match.zig");
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
@@ -312,12 +313,19 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.hover.targets = &.{};
     const limit = ctx.max.size();
     if (!self.validate()) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = limit.width, .height = 0 });
+    var places: std.array_list.Managed(step.Place) = .init(ctx.arena);
+    for (0..self.menu.entries.len) |at| if (step.place(self.context(), self.menu.entries, at)) |found| try places.append(found);
+    std.mem.sort(step.Place, places.items, {}, struct {
+        fn lessThan(_: void, left: step.Place, right: step.Place) bool {
+            return left.before(right);
+        }
+    }.lessThan);
     var indices: std.array_list.Managed(usize) = .init(ctx.arena);
     var selected_row: usize = 0;
-    for (self.menu.entries, 0..) |entry, at| if (self.row(entry) != null) {
-        if (self.state.focus.selected() == at) selected_row = indices.items.len;
-        try indices.append(at);
-    };
+    for (places.items) |found| {
+        if (self.state.focus.selected() == found.at) selected_row = indices.items.len;
+        try indices.append(found.at);
+    }
     const size: vxfw.Size = .{ .width = limit.width, .height = @intCast(@min(limit.height, indices.items.len)) };
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.ground });
@@ -361,14 +369,23 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const text_col: u16 = mark_col + 2;
         const line = try picker_view.modelLine(ctx.arena, entry, widest, inset.end -| text_col, self.props.unicode);
         paint(ctx, surface, lit.mark(facts, self.props.unicode), @intCast(y), mark_col, inset.end, Panel.quietOn(self.props.quiet, style));
-        paint(ctx, surface, line, @intCast(y), text_col, inset.end, style);
+        paint(ctx, surface, line.text, @intCast(y), text_col, inset.end, style);
+        var marked = style;
+        marked.bold = true;
+        var spans = (fuzzy.Hit{ .score = 0, .marked = picked.marked }).spans();
+        while (spans.next()) |span| {
+            const stop = @min(span.start + span.len, line.id_shown);
+            if (span.start >= stop) break;
+            const column = @as(usize, text_col) + ctx.stringWidth(entry.id[0..span.start]);
+            if (column < inset.end) paint(ctx, surface, entry.id[span.start..stop], @intCast(y), @intCast(column), inset.end, marked);
+        }
         const note_bytes = try ctx.arena.alloc(u8, picker.max_limit_note);
         const note = picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.state.provider, limited, self.props.unicode) orelse picker.refusedNote(entry.refused, self.state.provider);
         if (note) |text| {
             var dim = style;
             dim.dim = true;
             const gap = 2;
-            const start: usize = @as(usize, text_col) + ctx.stringWidth(line) + gap;
+            const start: usize = @as(usize, text_col) + ctx.stringWidth(line.text) + gap;
             if (start < inset.end) paint(ctx, surface, text, @intCast(y), @intCast(start), inset.end, dim);
         }
     }
@@ -560,6 +577,35 @@ test "Model choice marks the current value in quiet ink on its row's own backgro
     drawn = try choice.widget().draw(draw_ctx);
     try std.testing.expectEqualStrings("+", drawn.readCell(3, 1).char.grapheme);
     try std.testing.expectEqualStrings("g", drawn.readCell(5, 1).char.grapheme);
+}
+
+test "Model choice bolds the letters of each row's ID that the typed words matched, and nothing else" {
+    const ids = [_][]const u8{ "gpt-6.1-terra", "gpt-6.2-sol" };
+    var entries: [ids.len]picker.Entry = undefined;
+    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+    const menu: picker.Menu = .{ .entries = &entries };
+    var fixture: Fixture = .{};
+    var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = Fixture.pickModel } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    choice.open(&menu, provider_route.nameOf(.codex), "gpt-6.1-terra");
+    for ("sol 62") |byte| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = byte, .text = &.{byte} } });
+    for ([_]u16{ 40, 12 }) |width| {
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 3 }, .cell_size = .{} };
+        const drawn = try choice.widget().draw(draw_ctx);
+        try std.testing.expectEqualStrings("g", drawn.readCell(5, 0).char.grapheme);
+        var bold: [16]u8 = undefined;
+        var count: usize = 0;
+        for (5..width) |x| {
+            const cell = drawn.readCell(@intCast(x), 0);
+            if (cell.style.bold) {
+                bold[count] = cell.char.grapheme[0];
+                count += 1;
+            }
+        }
+        try std.testing.expectEqualStrings(if (width == 40) "62sol" else "", bold[0..count]);
+    }
 }
 
 test "SUI-246 Model choice lights the row Enter picks from the moment it opens, while typing filters, and after moving" {
@@ -1133,7 +1179,7 @@ test "Model choice shared ASCII inline input and compact matches preserve PR4 ge
         var out: std.Io.Writer.Allocating = .init(arena.allocator());
         for (input_surface.buffer) |cell| try out.writer.writeAll(cell.char.grapheme);
         for (out.written()) |byte| try std.testing.expect(byte < 0x80);
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), ". no matches") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "- no matches") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "Filter:") == null);
         try std.testing.expect(input_surface.cursor != null);
     }
@@ -1163,8 +1209,8 @@ test "Model choice ASCII cursor projection stays bounded across Unicode prefixes
         choice.state.failure = if (state == .refusal or state == .both) " · text couldn't be entered" else null;
         const expected_tail = switch (state) {
             .plain => "",
-            .no_match => " . no matches",
-            .refusal, .both => " . text couldn't be entered",
+            .no_match => " - no matches",
+            .refusal, .both => " - text couldn't be entered",
         };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();

@@ -3,6 +3,7 @@ const first_line = @import("first_line.zig");
 const activity_facts = @import("activity_facts.zig");
 const model_catalog = @import("model_catalog.zig");
 const protocol = @import("protocol.zig");
+const retry_policy = @import("retry_policy.zig");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
 const command_spec = @import("command_spec.zig");
@@ -2312,7 +2313,7 @@ pub const JsonWorkState = struct {
                 .cause = try code(wire.cause.value.?),
                 .attempt = attempt: {
                     const attempt = number(wire.attempt.value.?, false) catch return error.InvalidCharacter;
-                    if (attempt > protocol.session_work.max_retried_attempt) return error.InvalidCharacter;
+                    if (retry_policy.isFinal(attempt)) return error.InvalidCharacter;
                     break :attempt attempt;
                 },
             } },
@@ -5021,14 +5022,14 @@ pub fn decodeSkillSuggestions(gpa: std.mem.Allocator, bytes: []const u8, query: 
     const revision = std.fmt.parseInt(u64, wire.revision.slice(), 10) catch return error.InvalidResponse;
     const total = std.fmt.parseInt(usize, wire.total.slice(), 10) catch return error.InvalidResponse;
     if (total > 4096 or wire.entries.values.len != @min(total, suggestion.capacity)) return error.InvalidResponse;
-    var previous: ?struct { name: []const u8, rank: completion.Rank } = null;
+    var previous: ?struct { name: []const u8, matched: completion.Match } = null;
     for (wire.entries.values) |entry| {
         const name = entry.name.slice;
         const matched = completion.match(query, name, entry.description.slice) orelse return error.InvalidResponse;
         if (previous) |last| {
-            if (completion.order(last.rank, last.name, matched.rank, name) != .lt) return error.InvalidResponse;
+            if (completion.order(last.matched, last.name, matched, name) != .lt) return error.InvalidResponse;
         }
-        previous = .{ .name = name, .rank = matched.rank };
+        previous = .{ .name = name, .matched = matched };
     }
     const entries = try gpa.alloc(suggestion.Entry, wire.entries.values.len);
     var initialized: usize = 0;

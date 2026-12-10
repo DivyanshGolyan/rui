@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
@@ -222,18 +222,11 @@ pub fn inputFacts(self: *const Self, key: ?vaxis.Key) @import("app_input.zig").F
         .nested = self.shownPage() != .rows,
         .takes_key = if (key) |pressed| self.takesKey(pressed) else false,
         .takes_paste = self.takesPaste(),
-        .upgrade_takes_escape = self.upgradeTakesEscape(),
     };
 }
 
 fn takesPaste(self: *const Self) bool {
     return self.model_choice.isActive() or self.connection_editor != null;
-}
-
-fn upgradeTakesEscape(self: *const Self) bool {
-    const backend = self.backend orelse return false;
-    const run = backend.run(backend.context) orelse return false;
-    return run.takesEscape();
 }
 
 pub fn select(self: *Self, row: Row) void {
@@ -1727,6 +1720,24 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         try std.testing.expect(!page.hasChoice());
         try page.widget().handleEvent(&events, .mouse_leave);
     }
+}
+
+test "App settings: a second click on a row whose list is open closes it without an edit, and a third opens it again" {
+    var fixture: Fixture = .{ .values = .{ .permission_mode = .ask } };
+    var page: Self = .{ .backend = fixture.backend() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 12 }, .cell_size = .{} };
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try page.refresh();
+    const click: vxfw.Event = .{ .mouse = .{ .col = 1, .row = 1 + @backingInt(Row.permissions), .button = .left, .type = .press, .mods = .{} } };
+    for ([_]bool{ true, false, true }) |open| {
+        _ = try page.widget().draw(draw_ctx);
+        try page.widget().handleEvent(&events, click);
+        try std.testing.expectEqual(open, page.hasChoice());
+        try std.testing.expectEqual(@as(usize, @backingInt(Row.permissions)), page.panel.cursor.selected);
+    }
+    try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
 }
 
 test "App settings Keys and Connections are last and Keys opens by Enter or click without a backend" {

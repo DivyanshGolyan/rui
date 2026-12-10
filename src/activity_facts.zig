@@ -317,14 +317,6 @@ pub const Page = struct {
     more: bool = false,
     aggregates: ?Aggregates = null,
     work: PageWork = .{},
-
-    pub fn resultOf(self: *const Page, call: u64) ?*const Item {
-        for (self.items[0..self.count]) |*item| switch (item.value) {
-            .tool_result => |result| if (result.call == call) return item,
-            else => {},
-        };
-        return null;
-    }
 };
 
 pub const Search = struct {
@@ -347,34 +339,6 @@ pub const Search = struct {
         count: usize = 0,
     };
 };
-
-test "a call's result is the first tool result on the page that names the call's position" {
-    const Fact = struct {
-        fn result(position: u64, call: u64) Item {
-            return .{ .position = position, .at = 0, .value = .{ .tool_result = .{ .content = .unavailable, .presentation = .{ .line = null, .code = .succeeded, .sign = .finished, .publication_position = null }, .call = call, .input = .unavailable } } };
-        }
-        fn stop(position: u64) Item {
-            return .{ .position = position, .at = 0, .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = 7, .completion = .completed } } };
-        }
-    };
-    const Row = struct { items: []const Item, count: usize, call: u64, want: ?u64 };
-    const mixed = [_]Item{ Fact.stop(7), Fact.result(8, 6), Fact.result(9, 7), Fact.result(10, 7) };
-    for ([_]Row{
-        .{ .items = &.{}, .count = 0, .call = 7, .want = null },
-        .{ .items = &mixed, .count = 4, .call = 7, .want = 9 },
-        .{ .items = &mixed, .count = 4, .call = 6, .want = 8 },
-        .{ .items = &mixed, .count = 4, .call = 8, .want = null },
-        .{ .items = &mixed, .count = 4, .call = 5, .want = null },
-        .{ .items = &mixed, .count = 1, .call = 7, .want = null },
-        .{ .items = &mixed, .count = 2, .call = 7, .want = null },
-        .{ .items = &.{Fact.stop(7)}, .count = 1, .call = 7, .want = null },
-    }) |row| {
-        var page: Page = .{ .end = 10, .count = row.count };
-        @memcpy(page.items[0..row.items.len], row.items);
-        const found = page.resultOf(row.call);
-        try std.testing.expectEqual(row.want, if (found) |item| item.position else null);
-    }
-}
 
 test "a stop excludes the messages still queued by its cutoff, and a settled one ends what it excluded" {
     const stop: Item.Stop = .{ .key = .{}, .turn = null, .cutoff = 5, .completion = .completed };
