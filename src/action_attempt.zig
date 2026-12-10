@@ -64,8 +64,9 @@ pub const Start = enum { effect, channel };
 pub const Resolution = union(enum) {
     text: struct { code: store.ActionResolutionCode, text: []const u8 },
     result: struct { code: store.ActionResolutionCode, value: tool_delivery.Value, retained: *tool_result.Result, agents_md: []const store.AgentsMdCandidate = &.{} },
-    failure: struct { fault: result_fault.Failure, phase: []const u8 },
     fence: struct { phase: []const u8, fault: result_fault.Failure },
+
+    pub const storage_full: Resolution = .{ .text = .{ .code = .storage_failed, .text = result_fault.storage_failed_text } };
 };
 
 pub const Delivered = enum { delivered, session_stop, lost, fenced };
@@ -188,12 +189,6 @@ fn settleBinding(parts: Parts, labels: Labels, binding: store.ActionAttemptBindi
     return switch (resolution) {
         .text => |text| deliver(parts, binding, custody, text.code, .{ .text = text.text }, &.{}, null, labels.failure),
         .result => |result| deliver(parts, binding, custody, result.code, result.value, result.agents_md, result.retained, labels.result),
-        .failure => |failure| switch (result_fault.classify(failure.fault)) {
-            .storage_full => deliver(parts, binding, custody, .storage_failed, .{ .text = result_fault.storage_failed_text }, &.{}, null, labels.failure),
-            .suppressed => .lost,
-            .uncertain => fenceAt(parts, failure.phase, failure.fault),
-            .rejected, .superseded => unreachable,
-        },
         .fence => |fence| fenceAt(parts, fence.phase, fence.fault),
     };
 }
@@ -492,8 +487,8 @@ test "EXR-96 launch spends authority once, reports authority and handoff failure
 }
 
 test "EXR-97 settle maps each Resolution to one Delivered outcome, and a fenced outcome fences dispatch" {
-    const Case = enum { text, result, storage_full, suppressed, uncertain, fence };
-    for ([_]Case{ .text, .result, .storage_full, .suppressed, .uncertain, .fence }) |case| {
+    const Case = enum { text, result, storage_full, fence };
+    for ([_]Case{ .text, .result, .storage_full, .fence }) |case| {
         var fx: Fixture = undefined;
         try fx.open();
         defer fx.close();
@@ -515,24 +510,9 @@ test "EXR-97 settle maps each Resolution to one Delivered outcome, and a fenced 
                 try std.testing.expect(!fx.stopping());
             },
             .storage_full => {
-                const resolution: Resolution = .{ .failure = .{ .fault = .{ .capture = error.ScratchCapacityExceeded }, .phase = "test failure" } };
-                try std.testing.expectEqual(Delivered.delivered, attempt.settle(resolution));
+                try std.testing.expectEqual(Delivered.delivered, attempt.settle(.storage_full));
                 try fx.expectResolved("storage_failed", result_fault.storage_failed_text);
                 try std.testing.expect(!fx.stopping());
-            },
-            .suppressed => {
-                const resolution: Resolution = .{ .failure = .{ .fault = .{ .store = error.HostDispatchSuppressed }, .phase = "test failure" } };
-                try std.testing.expectEqual(Delivered.lost, attempt.settle(resolution));
-                try std.testing.expect(fx.custody.holdsUndeliveredAction(attempt.token));
-                try fx.expectPending();
-                try std.testing.expect(!fx.stopping());
-            },
-            .uncertain => {
-                const resolution: Resolution = .{ .failure = .{ .fault = .{ .store = error.InputOutput }, .phase = "test failure" } };
-                try std.testing.expectEqual(Delivered.fenced, attempt.settle(resolution));
-                try std.testing.expect(fx.stopping());
-                try std.testing.expect(fx.custody.holdsUndeliveredAction(attempt.token));
-                try fx.expectPending();
             },
             .fence => {
                 const resolution: Resolution = .{ .fence = .{ .phase = "test fence", .fault = .{ .store = error.InputOutput } } };

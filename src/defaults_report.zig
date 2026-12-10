@@ -278,11 +278,7 @@ fn hostProvidersLine(connections: protocol.Connections, names: *const Names, buf
     }
     line.writeAll(" (credentials checked locally, not by status)") catch unreachable;
     for (std.enums.values(protocol.Provider)) |provider| if (connections.route(@tagName(provider)) == .unserved) {
-        const login = names.loginFor(@tagName(provider));
-        if (login.len != 0)
-            line.print("; to add {s}, stop and restart it after `{s}`", .{ names.shownFor(@tagName(provider)), login }) catch unreachable
-        else
-            line.print("; {s} needs a sign-in this terminal cannot make yet", .{names.shownFor(@tagName(provider))}) catch unreachable;
+        line.print("; to add {s}, stop and restart it after `{s}`", .{ names.shownFor(@tagName(provider)), names.loginFor(@tagName(provider)) }) catch unreachable;
     };
     line.writeAll(".\n") catch unreachable;
     return line.buffered();
@@ -537,22 +533,14 @@ test "CLI-30 the defaults report is a function of its facts" {
         try std.testing.expectEqualStrings("Host: serves ChatGPT (device code), OpenAI, ChatGPT (credentials checked locally, not by status).\n", hostProvidersLine(protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .endpoint, .chatgpt = .endpoint }), &names, &buffer));
         const served_one = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .unserved, .chatgpt = .unserved });
         try std.testing.expectEqualStrings("Host: serves ChatGPT (device code) (credentials checked locally, not by status); to add OpenAI, stop and restart it after `rui auth login openai`; to add ChatGPT, stop and restart it after `rui auth login chatgpt`.\n", hostProvidersLine(served_one, &names, &buffer));
-        for ([_]bool{ false, true }) |silent| {
-            var table = names;
-            if (silent) table.login[@backingInt(protocol.Provider.openai)] = "";
-            inline for (@typeInfo(protocol.Provider).@"enum".field_names) |name| {
-                var routes: std.enums.EnumFieldStruct(protocol.Provider, protocol.Route, null) = .{ .codex = .endpoint, .openai = .endpoint, .chatgpt = .endpoint };
-                @field(routes, name) = .unserved;
-                const provider = std.meta.stringToEnum(protocol.Provider, name).?;
-                const said = hostProvidersLine(protocol.connectionsOfRoutes(routes), &table, &buffer);
-                var expected_buffer: [256]u8 = undefined;
-                const login = table.loginFor(@tagName(provider));
-                const expected = if (login.len != 0)
-                    try std.fmt.bufPrint(&expected_buffer, "; to add {s}, stop and restart it after `{s}`", .{ table.shownFor(@tagName(provider)), login })
-                else
-                    try std.fmt.bufPrint(&expected_buffer, "; {s} needs a sign-in this terminal cannot make yet", .{table.shownFor(@tagName(provider))});
-                try std.testing.expect(std.mem.indexOf(u8, said, expected) != null);
-            }
+        inline for (@typeInfo(protocol.Provider).@"enum".field_names) |name| {
+            var routes: std.enums.EnumFieldStruct(protocol.Provider, protocol.Route, null) = .{ .codex = .endpoint, .openai = .endpoint, .chatgpt = .endpoint };
+            @field(routes, name) = .unserved;
+            const provider = std.meta.stringToEnum(protocol.Provider, name).?;
+            const said = hostProvidersLine(protocol.connectionsOfRoutes(routes), &names, &buffer);
+            var expected_buffer: [256]u8 = undefined;
+            const expected = try std.fmt.bufPrint(&expected_buffer, "; to add {s}, stop and restart it after `{s}`", .{ names.shownFor(@tagName(provider)), names.loginFor(@tagName(provider)) });
+            try std.testing.expect(std.mem.indexOf(u8, said, expected) != null);
         }
     }
 
