@@ -607,7 +607,7 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
         .field = shown.activeField(self.state, self.task.thread != null),
         .action = shown.focusedAction(self.state),
         .copy = self.layout.drawn.copy,
-        .done = self.state.page == .connected,
+        .done = self.state.leavesOnEnter(),
     };
     switch (sign_in_keys.take(@import("keypress.zig").signInPress(key), focus)) {
         .none => {},

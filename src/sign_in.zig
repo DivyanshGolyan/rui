@@ -221,6 +221,10 @@ pub const State = struct {
         return self.focus;
     }
 
+    pub fn leavesOnEnter(self: State) bool {
+        return self.page == .connected;
+    }
+
     pub fn attemptNumber(self: State) u64 {
         return self.attempt;
     }
@@ -475,12 +479,13 @@ test "Back and Close leave each page for the one before it, through stopping whi
     };
 }
 
-test "Tab moves to the page's next control and Shift-Tab to the one before, wrapping at either end; with nothing focused they land on the first or last, and a page with no controls keeps nothing focused" {
+test "Tab moves to the page's next control and Shift-Tab to the one before, wrapping at either end; with nothing focused they land on the first or last, a page with no controls keeps nothing focused, and only Connected leaves on Enter" {
     for ([_]Page{ .account, .method, .api, .browser, .device, .{ .stopping = .method }, .{ .saving = .key }, .{ .failed = .{ .failure = .login, .retry = .browser } }, .pending, .connected }) |page| {
         var state: State = .{ .page = page, .focus = null };
         const controls = state.controls();
         _ = state.step(.{ .move = true });
         try std.testing.expectEqual(if (controls.len > 0) @as(?Control, controls[0]) else null, state.focus);
+        try std.testing.expectEqual(page == .connected, state.leavesOnEnter());
         state.focus = null;
         _ = state.step(.{ .move = false });
         try std.testing.expectEqual(if (controls.len > 0) @as(?Control, controls[controls.len - 1]) else null, state.focus);
