@@ -62,7 +62,7 @@ test "the faded bubble shows the newest line after how many wait, cut to its roo
     try std.testing.expectEqualStrings("also update docs/using-rui.md", bubbleText(&buffer, "also update docs/using-rui.md", 1, 80, .unicode, .unicode));
     try std.testing.expectEqualStrings("3 · also update docs/using-rui.md", bubbleText(&buffer, "also update docs/using-rui.md", 3, 80, .unicode, .unicode));
     try std.testing.expectEqualStrings("also upda…", bubbleText(&buffer, "also update docs", 1, 10, .unicode, .unicode));
-    try std.testing.expectEqualStrings("3 · also ...", bubbleText(&buffer, "also update docs", 3, 12, .ascii, .unicode));
+    try std.testing.expectEqualStrings("3 - also ...", bubbleText(&buffer, "also update docs", 3, 12, .ascii, .unicode));
     try std.testing.expectEqualStrings("12 · a…", bubbleText(&buffer, "also", 12, 7, .unicode, .unicode));
     try std.testing.expectEqualStrings("日本…", bubbleText(&buffer, "日本語です", 1, 6, .unicode, .unicode));
     try std.testing.expectEqualStrings("…", bubbleText(&buffer, "also", 3, 1, .unicode, .unicode));
