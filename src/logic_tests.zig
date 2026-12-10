@@ -438,6 +438,7 @@ const cores = .{
     .{ "ticket_ledger.zig", @import("ticket_ledger.zig") },
     .{ "timer_arguments.zig", @import("timer_arguments.zig") },
     .{ "timer_interval.zig", @import("timer_interval.zig") },
+    .{ "tls_client/trust_order.zig", @import("tls_client/trust_order.zig") },
     .{ "tool_digests_generated.zig", @import("tool_digests_generated.zig") },
     .{ "tool_fold.zig", @import("tool_fold.zig") },
     .{ "tool_input.zig", @import("tool_input.zig") },
