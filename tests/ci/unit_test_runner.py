@@ -56,14 +56,19 @@ fn unitTests() []const std.builtin.TestFn {
             count = only_count;
         }
         if (environ.get("RUI_UNIT_NAMES")) |path| {
-            // One exact test name per line; names another root owns, or no test has, select nothing.
+            // Each name is a little-endian u32 length and its bytes (tests/ci/unit_reach.py names_file).
             const listed = std.Io.Dir.cwd().readFileAlloc(runner_threaded_io, path, std.heap.page_allocator, .limited(64 * 1024 * 1024)) catch
                 @panic("cannot read the RUI_UNIT_NAMES file");
             defer std.heap.page_allocator.free(listed);
             var named_count: usize = 0;
             for (selected[0..count]) |test_fn| {
-                var names = std.mem.tokenizeScalar(u8, listed, '\n');
-                while (names.next()) |name| {
+                var rest: []const u8 = listed;
+                while (rest.len != 0) {
+                    if (rest.len < 4) @panic("truncated RUI_UNIT_NAMES file");
+                    const length = std.mem.readInt(u32, rest[0..4], .little);
+                    if (rest.len - 4 < length) @panic("truncated RUI_UNIT_NAMES file");
+                    const name = rest[4..][0..length];
+                    rest = rest[4 + length ..];
                     if (!std.mem.eql(u8, test_fn.name, name)) continue;
                     selected[named_count] = test_fn;
                     named_count += 1;

@@ -310,6 +310,10 @@ fn gamma(_: void, smith: *std.testing.Smith) !void {
 test "fuzzed corpus" {
     try std.testing.fuzz({}, gamma, .{ .corpus = &.{"a"} });
 }
+
+test "line\\nbreak \\"quoted\\" \\\\ \\u{e9}" {
+    try std.testing.expect(beta(1) > 0);
+}
 """)
             (root / "partition.zig").write_text((Path(__file__).resolve().parents[2] / "src/unit_test_partition.zig").read_text())
             (root / "options.zig").write_text(f"pub const root: usize = 0;\npub const reach_prefix = {json.dumps(str(root / 'reach/unit-'))};\n")
@@ -323,10 +327,19 @@ test "fuzzed corpus" {
                            check=True, capture_output=True, timeout=600)
             subprocess.run([str(binary)], check=True, capture_output=True, timeout=60, cwd=root)
             reach = unit_reach.collect(root / "reach", root)
-        self.assertEqual(reach["tests"], ["probe.test.first", "probe.test.fuzzed corpus", "probe.test.second"])
+            escaped = next(name for _, _, name in unit_reach.functions(source.read_text()) if "break" in name)
+            chosen = [unit_reach.test_name("src/probe.zig", escaped), "probe.test.first", "probe.test.absent"]
+            (root / "chosen.names").write_bytes(unit_reach.names_file(chosen))
+            for path in (root / "reach").iterdir():
+                path.unlink()
+            subprocess.run([str(binary)], check=True, capture_output=True, timeout=60, cwd=root,
+                           env=dict(os.environ, RUI_UNIT_NAMES=str(root / "chosen.names")))
+            self.assertEqual(unit_reach.collect(root / "reach", root)["tests"], sorted(chosen[:2]))
+        self.assertEqual(reach["tests"], ["probe.test.first", "probe.test.fuzzed corpus", "probe.test.line\nbreak \"quoted\" \\ é",
+                                          "probe.test.second"])
         ran = {name: {reach["tests"][index] for index in tests} for name, tests in reach["functions"]["src/probe.zig"].items()}
         self.assertEqual(ran["alpha"], {"probe.test.first", "probe.test.fuzzed corpus"})
-        self.assertEqual(ran["beta"], {"probe.test.second"})
+        self.assertEqual(ran["beta"], {"probe.test.second", "probe.test.line\nbreak \"quoted\" \\ é"})
 
 
 if __name__ == "__main__":

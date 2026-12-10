@@ -274,9 +274,14 @@ def roots(names):
                                           ("test-store", any(name.startswith("store.") for name in names))) if wanted]
 
 
+def names_file(names):
+    encoded = [name.encode("utf-8", "surrogateescape") for name in names]
+    return b"".join(struct.pack("<I", len(name)) + name for name in encoded)
+
+
 def run_named(binaries, names, environ, root):
-    with tempfile.NamedTemporaryFile("w", prefix="rui-touched-", suffix=".txt") as listed:
-        listed.write("".join(name + "\n" for name in names))
+    with tempfile.NamedTemporaryFile("wb", prefix="rui-touched-", suffix=".names") as listed:
+        listed.write(names_file(names))
         listed.flush()
         for target in roots(names):
             if status := run_root(binaries, target, dict(environ, RUI_UNIT_NAMES=listed.name), root):
