@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "140x40",
+        "files": {
+          "png": "settings@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6797d1428da6f148c555de90983daeec655e6986",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "fa1f6a9fac2e8bdfe1f3a25a487b3f7423a733d58e732a5a514e540f78350e60"
+      }
+    },
+    {
+      "name": "settings",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "46x30",
+        "files": {
+          "png": "settings@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6797d1428da6f148c555de90983daeec655e6986",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "b0b6ebe2b4be0039584502fe92be23d58a9646c92ce150292af242e01c7db33e"
+      }
+    },
+    {
+      "name": "model-picker",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-picker",
+        "size": "140x40",
+        "files": {
+          "png": "model-picker@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6797d1428da6f148c555de90983daeec655e6986",
+        "note": "App settings inline Model value editor with compact matches",
+        "cells_sha256": "836ba9a4a1d41c3c0c63d2e967ff7c18d7aaa965e25b7a99be18e5803e81fb30"
+      }
+    },
+    {
+      "name": "model-picker",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-picker",
+        "size": "46x30",
+        "files": {
+          "png": "model-picker@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6797d1428da6f148c555de90983daeec655e6986",
+        "note": "App settings inline Model value editor with compact matches",
+        "cells_sha256": "c733ea4267105e901ddcb40ad35adb548d31ffeb61c32f9da339fa5d998d5fa6"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
