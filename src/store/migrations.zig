@@ -2097,6 +2097,7 @@ pub const steps = [_]Step{
             "DROP TABLE turn_before_open",
             "CREATE INDEX turn_open ON turn(outcome_at,session_ref,turn_id)",
             "CREATE INDEX turn_open_operation ON turn(outcome_at,operation_id)",
+            "CREATE INDEX turn_outcome_unpositioned ON turn(outcome_position,session_ref)",
             "CREATE INDEX turn_session_latest ON turn(session_ref,turn_id DESC)",
             "CREATE INDEX turn_outcome_position ON turn(session_ref,outcome_position)",
             "CREATE INDEX turn_created_at ON turn(created_at)",
@@ -2108,6 +2109,7 @@ pub const steps = [_]Step{
             "ALTER TABLE turn DROP COLUMN turn_tool_continuation_lead, DROP COLUMN turn_unpositioned_lead, DROP COLUMN turn_outcome_unpositioned_lead, MODIFY outcome_at BIGINT NOT NULL DEFAULT 0",
             "CREATE INDEX turn_open ON turn(outcome_at,session_ref,turn_id)",
             "CREATE INDEX turn_open_operation ON turn(outcome_at,operation_id)",
+            "CREATE INDEX turn_outcome_unpositioned ON turn(outcome_position,session_ref)",
         },
     },
 };

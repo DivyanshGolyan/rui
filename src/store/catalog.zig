@@ -954,6 +954,7 @@ const written_indexes = [_]Index{
     .{ .name = "session_tab", .table = "session", .columns = &.{ "archive_seq", "created_seq" } },
     .{ .name = "turn_open", .table = "turn", .columns = &.{ "outcome_at", "session_ref", "turn_id" } },
     .{ .name = "turn_open_operation", .table = "turn", .columns = &.{ "outcome_at", "operation_id" } },
+    .{ .name = "turn_outcome_unpositioned", .table = "turn", .columns = &.{ "outcome_position", "session_ref" } },
     .{ .name = "admission_activity", .table = "admission", .columns = &.{ "session_ref", "source_kind", "admission_position" } },
     .{ .name = "admission_session_order", .table = "admission", .columns = &.{ "session_ref", "turn_id", "admission_id" } },
     .{ .name = "admission_pending", .table = "admission", .columns = &.{ "admission_id", "session_ref" }, .where = "turn_id IS NULL" },

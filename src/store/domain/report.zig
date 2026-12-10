@@ -664,7 +664,7 @@ const WorkOldestRow = struct {
 };
 
 const pending_session_sql = "(SELECT pending.session_ref FROM admission pending LEFT JOIN turn own ON own.turn_id=pending.turn_id " ++
-    "WHERE pending.command_key=?1 AND own.outcome_at=0)";
+    "WHERE pending.command_key=?1 AND own.outcome_code IS NULL)";
 
 const pending_operation_sql = "(SELECT CASE WHEN latest.outcome_code IS NULL THEN latest.operation_id END FROM turn latest @index(turn_session_latest) " ++
     "WHERE latest.session_ref=" ++ pending_session_sql ++ " ORDER BY latest.turn_id DESC LIMIT 1)";
