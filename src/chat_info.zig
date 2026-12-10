@@ -579,7 +579,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     if (!self.read.ready) {
         const caps = self.props.caps;
         const notice: Footer = .{
-            .left = if (self.read.failed()) "Couldn't read chat" else if (caps.unicode) "Loading…" else "Loading...",
+            .left = if (self.read.failed()) "Couldn't read chat" else glyphs.text(caps.unicode, "Loading…"),
             .right = "",
             .left_inset = 3,
             .style = widget_style.of(caps, .{ .colour = .quiet }),
@@ -645,7 +645,7 @@ fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const caps = self.props.caps;
     const name = try safe(ctx.arena, self.title());
-    const refresh_label = if (caps.unicode) " Couldn't refresh · esc " else " Couldn't refresh . esc ";
+    const refresh_label = glyphs.text(caps.unicode, " Couldn't refresh · esc ");
     const show_refresh = self.read.ready and self.read.failed() and
         ctx.max.size().width >= ctx.stringWidth(refresh_label) + 2;
     const footer: Footer = .{

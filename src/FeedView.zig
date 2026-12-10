@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const interruption = @import("interruption.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -840,7 +841,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     try self.window.drawWith(visible, win, self.props.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
     if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {
         const title = "rui";
-        const subtitle = if (self.look.unicode) "cotton · light enough to carry far" else "cotton - light enough to carry far";
+        const subtitle = glyphs.text(self.look.unicode, "cotton · light enough to carry far");
         const row = self.size.height / 3;
         _ = win.print(&.{.{ .text = title, .style = self.look.style }}, .{ .row_offset = row, .col_offset = (self.size.width -| @as(u16, title.len)) / 2, .wrap = .none });
         if (row + 1 < self.size.height) {
