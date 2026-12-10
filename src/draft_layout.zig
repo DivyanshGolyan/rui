@@ -1,4 +1,5 @@
 const std = @import("std");
+const more_lines = @import("more_lines.zig");
 
 pub const max_rows = 10;
 pub const min_rule_height = 3;
@@ -26,12 +27,13 @@ pub fn cap(height: u16) u16 {
 pub const Marks = struct { up: []const u8, down: []const u8, dot: []const u8 };
 
 pub fn label(buffer: *[64]u8, above: usize, below: usize, marks: Marks) []const u8 {
+    var count_words: [more_lines.max_count_bytes]u8 = undefined;
     return (if (above == 0 and below == 0) "" else if (below == 0)
-        std.fmt.bufPrint(buffer, " {s} {d} more {s} ", .{ marks.up, above, if (above == 1) "line" else "lines" })
+        std.fmt.bufPrint(buffer, " {s} {s} ", .{ marks.up, more_lines.count(&count_words, above) })
     else if (above == 0)
-        std.fmt.bufPrint(buffer, " {s} {d} more {s} ", .{ marks.down, below, if (below == 1) "line" else "lines" })
+        std.fmt.bufPrint(buffer, " {s} {s} ", .{ marks.down, more_lines.count(&count_words, below) })
     else
-        std.fmt.bufPrint(buffer, " {s} {d} {s} {s} {d} more lines ", .{ marks.up, above, marks.dot, marks.down, below })) catch unreachable;
+        std.fmt.bufPrint(buffer, " {s} {d} {s} {s} {d} {s} ", .{ marks.up, above, marks.dot, marks.down, below, more_lines.words(above +| below) })) catch unreachable;
 }
 
 pub fn labelColumn(label_cells: usize, cells: usize) ?usize {
