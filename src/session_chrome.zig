@@ -70,7 +70,7 @@ pub const Footer = struct {
 
 pub const ChoiceAction = enum { pick, close };
 pub const ChoiceKey = struct { text: []const u8, action: ChoiceAction };
-pub const ChoiceKeys = struct { text: []const u8, actions: [2]ChoiceKey };
+pub const ChoiceKeys = struct { actions: [2]ChoiceKey };
 pub const ChoiceState = enum { closed, pick, retry, edit };
 
 pub fn choiceKeys(choice: ChoiceState) ChoiceKeys {
@@ -82,12 +82,6 @@ pub fn choiceKeys(choice: ChoiceState) ChoiceKeys {
     };
     const close = "esc close";
     return .{
-        .text = switch (choice) {
-            .pick => "enter pick · esc close",
-            .retry => "enter retry · esc close",
-            .edit => "enter edit · esc close",
-            .closed => unreachable,
-        },
         .actions = .{
             .{ .text = action, .action = .pick },
             .{ .text = close, .action = .close },
@@ -280,14 +274,17 @@ test "a composed notice is copied when it shows, so the buffer can compose the n
     try std.testing.expectEqualStrings("composed 2", board.current(11).?.words);
 }
 
-pub fn noticeLine(arena: std.mem.Allocator, say: Say) std.mem.Allocator.Error![]const u8 {
+pub fn noticeLine(arena: std.mem.Allocator, say: Say, script: glyphs.Script) std.mem.Allocator.Error![]const u8 {
     std.debug.assert(!std.mem.startsWith(u8, say.words, "!"));
     const sign = say.sign();
-    const capacity = std.math.add(usize, sign.len, std.math.mul(usize, say.words.len, TerminalText.max_bytes_per_byte) catch return error.OutOfMemory) catch return error.OutOfMemory;
+    var spelled: std.Io.Writer = .fixed(try arena.alloc(u8, say.words.len));
+    glyphs.project(&spelled, say.words, script) catch unreachable;
+    const words = spelled.buffered();
+    const capacity = std.math.add(usize, sign.len, std.math.mul(usize, words.len, TerminalText.max_bytes_per_byte) catch return error.OutOfMemory) catch return error.OutOfMemory;
     var out: std.Io.Writer = .fixed(try arena.alloc(u8, capacity));
     out.writeAll(sign) catch unreachable;
     var text: TerminalText = .{ .mode = .label };
-    for (say.words) |byte| {
+    for (words) |byte| {
         if (byte == '\n' or byte == '\r') {
             text.finish(&out) catch unreachable;
             out.writeByte(' ') catch unreachable;
@@ -299,16 +296,17 @@ pub fn noticeLine(arena: std.mem.Allocator, say: Say) std.mem.Allocator.Error![]
 test "SUI-172 a chat notice draws the sign from its tone, and no other tone carries one" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings("! Busy", try noticeLine(arena.allocator(), Say.attention("Busy")));
-    try std.testing.expectEqualStrings("Busy", try noticeLine(arena.allocator(), Say.quiet("Busy")));
+    try std.testing.expectEqualStrings("! Busy", try noticeLine(arena.allocator(), Say.attention("Busy"), .unicode));
+    try std.testing.expectEqualStrings("Busy", try noticeLine(arena.allocator(), Say.quiet("Busy"), .unicode));
     try std.testing.expectEqualStrings("! ", Say.attention("").sign());
+    try std.testing.expectEqualStrings("! Not sent - ctrl+r retries", try noticeLine(arena.allocator(), Say.attention("Not sent · ctrl+r retries"), .ascii));
 }
 
 test "notice text flattens result lines and escapes terminal controls before Footer draws it" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings("Saved. ! warning\\x1b", try noticeLine(arena.allocator(), Say.quiet("Saved.\n! warning\x1b")));
-    try std.testing.expectEqualStrings("界e\u{301}", try noticeLine(arena.allocator(), Say.quiet("界e\u{301}")));
+    try std.testing.expectEqualStrings("Saved. ! warning\\x1b", try noticeLine(arena.allocator(), Say.quiet("Saved.\n! warning\x1b"), .unicode));
+    try std.testing.expectEqualStrings("界e\u{301}", try noticeLine(arena.allocator(), Say.quiet("界e\u{301}"), .unicode));
 }
 
 pub const stop_key = session_line.stop_hint;
@@ -320,7 +318,7 @@ pub fn send(status: ?Say, in_flight: bool) Send {
     return if (said.words.len == 0) .{} else if (in_flight) .{ .progress = said } else .{ .needs = said };
 }
 
-pub const facts_bytes = @import("model_capability.zig").max_model_bytes + @import("connection.zig").max_name_bytes + text_cut.max_mark_bytes + session_line.max_effort_bytes + 3 * " · ".len + @import("session_archive.zig").State.longest_badge;
+pub const facts_bytes = @import("model_capability.zig").max_model_bytes + @import("connection.zig").max_name_bytes + text_cut.max_mark_bytes + session_line.max_effort_bytes + 3 * glyphs.get(.unicode).separator.len + @import("session_archive.zig").State.longest_badge;
 
 pub const facts_right_bytes = @max(session_line.Context.footer_bytes, @import("protocol.zig").max_workspace_bytes + 1);
 
@@ -374,7 +372,7 @@ pub fn factsRow(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?[]
 
 pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?[]const u8, width: usize, script: glyphs.Script, method: Method) FooterSpans {
     var result: FooterSpans = .{};
-    const between = session_line.separator;
+    const between = glyphs.get(script).separator;
     const separator = session_line.cells(between, method);
     const tail = if (badge) |text| separator + session_line.cells(text, method) else 0;
     const room = width -| tail;
@@ -387,9 +385,13 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
     var used: usize = 0;
     var count: usize = 0;
     var model_buffer: [facts_bytes]u8 = undefined;
+    var spelled_model: [facts_bytes]u8 = undefined;
     for ([_]usize{ 2, 0, 1 }) |index| {
-        const text = parts[index] orelse continue;
-        if (text.len == 0) continue;
+        const written = parts[index] orelse continue;
+        if (written.len == 0) continue;
+        var spelled = std.Io.Writer.fixed(&spelled_model);
+        glyphs.project(&spelled, written, script) catch unreachable;
+        const text = if (index == 1) spelled.buffered() else written;
         const join = if (count != 0) separator else 0;
         const available = room -| used -| join;
         var shown = text;
@@ -517,7 +519,7 @@ pub fn marker(buffer: *[marker_bytes]u8, new_entries: u64) []const u8 {
 
 pub const title_name_bytes = 80;
 pub const name_bytes = TerminalText.max_bytes_per_byte * title_name_bytes;
-pub const title_bytes = name_bytes + " · rui · ".len + 20 + " needs you".len;
+pub const title_bytes = name_bytes + 2 * glyphs.get(.unicode).separator.len + "rui".len + 20 + " needs you".len;
 
 pub fn name(buffer: *[name_bytes]u8, session: []const u8) []const u8 {
     var out = std.Io.Writer.fixed(buffer);
@@ -527,15 +529,16 @@ pub fn name(buffer: *[name_bytes]u8, session: []const u8) []const u8 {
     return out.buffered();
 }
 
-pub fn title(buffer: *[title_bytes]u8, session: ?[]const u8, needs_you: u64) []const u8 {
+pub fn title(buffer: *[title_bytes]u8, session: ?[]const u8, needs_you: u64, script: glyphs.Script) []const u8 {
+    const between = glyphs.get(script).separator;
     var out = std.Io.Writer.fixed(buffer);
     if (session) |text| {
         var named: [name_bytes]u8 = undefined;
         out.writeAll(name(&named, text)) catch unreachable;
-        out.writeAll(" · ") catch unreachable;
+        out.writeAll(between) catch unreachable;
     }
     out.writeAll("rui") catch unreachable;
-    if (needs_you != 0) out.print(" · {d} needs you", .{needs_you}) catch unreachable;
+    if (needs_you != 0) out.print("{s}{d} needs you", .{ between, needs_you }) catch unreachable;
     return out.buffered();
 }
 
@@ -543,9 +546,9 @@ pub const Title = struct {
     bytes: [title_bytes]u8 = undefined,
     len: ?usize = null,
 
-    pub fn next(self: *Title, session: ?[]const u8, needs_you: u64) ?[]const u8 {
+    pub fn next(self: *Title, session: ?[]const u8, needs_you: u64, script: glyphs.Script) ?[]const u8 {
         var buffer: [title_bytes]u8 = undefined;
-        const text = title(&buffer, session, needs_you);
+        const text = title(&buffer, session, needs_you, script);
         if (self.len) |len| if (std.mem.eql(u8, self.bytes[0..len], text)) return null;
         @memcpy(self.bytes[0..text.len], text);
         self.len = text.len;
@@ -616,24 +619,25 @@ test "the marker says how many new entries arrived below" {
 
 test "the title leads with the Session, says how many need the person, and never carries a control" {
     var buffer: [title_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("rui", title(&buffer, null, 0));
-    try std.testing.expectEqualStrings("rui · 2 needs you", title(&buffer, null, 2));
-    try std.testing.expectEqualStrings("Fix flaky store test · rui", title(&buffer, "Fix flaky store test", 0));
-    try std.testing.expectEqualStrings("Fix flaky store test · rui · 1 needs you", title(&buffer, "Fix flaky store test", 1));
-    const hostile = title(&buffer, "a\x07b\x1b\\c\x9c", 0);
+    try std.testing.expectEqualStrings("rui", title(&buffer, null, 0, .unicode));
+    try std.testing.expectEqualStrings("rui · 2 needs you", title(&buffer, null, 2, .unicode));
+    try std.testing.expectEqualStrings("Fix flaky store test - rui - 2 needs you", title(&buffer, "Fix flaky store test", 2, .ascii));
+    try std.testing.expectEqualStrings("Fix flaky store test · rui", title(&buffer, "Fix flaky store test", 0, .unicode));
+    try std.testing.expectEqualStrings("Fix flaky store test · rui · 1 needs you", title(&buffer, "Fix flaky store test", 1, .unicode));
+    const hostile = title(&buffer, "a\x07b\x1b\\c\x9c", 0, .unicode);
     for (hostile) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
     try std.testing.expect(std.unicode.utf8ValidateSlice(hostile));
     const long = comptime repeat("é", 60);
-    const cut = title(&buffer, long, 0);
+    const cut = title(&buffer, long, 0, .unicode);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
     try std.testing.expectEqualStrings(comptime repeat("é", 38) ++ "… · rui", cut);
-    const worst = title(&buffer, &(@as([200]u8, @splat(0x1b))), std.math.maxInt(u64));
+    const worst = title(&buffer, &(@as([200]u8, @splat(0x1b))), std.math.maxInt(u64), .unicode);
     try std.testing.expect(std.mem.endsWith(u8, worst, "… · rui · 18446744073709551615 needs you"));
     var shown: Title = .{};
-    try std.testing.expectEqualStrings("Fix flaky store test · rui", shown.next("Fix flaky store test", 0).?);
-    try std.testing.expectEqual(@as(?[]const u8, null), shown.next("Fix flaky store test", 0));
-    try std.testing.expectEqualStrings("Fix flaky store test · rui · 1 needs you", shown.next("Fix flaky store test", 1).?);
-    try std.testing.expectEqualStrings("rui · 1 needs you", shown.next(null, 1).?);
+    try std.testing.expectEqualStrings("Fix flaky store test · rui", shown.next("Fix flaky store test", 0, .unicode).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), shown.next("Fix flaky store test", 0, .unicode));
+    try std.testing.expectEqualStrings("Fix flaky store test · rui · 1 needs you", shown.next("Fix flaky store test", 1, .unicode).?);
+    try std.testing.expectEqualStrings("rui · 1 needs you", shown.next(null, 1, .unicode).?);
 }
 
 fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
@@ -712,7 +716,7 @@ test "a narrow footer keeps the model chip as its mark alone in both scripts, be
         const facts: session_line.Facts = .{ .model = model, .effort = effort, .choose_settings = true };
         const fitted = factsSpans(&buffer, facts, badge, width, script, .unicode);
         try std.testing.expect(session_line.cells(fitted.text, .unicode) <= width);
-        const sep = session_line.cells(session_line.separator, .unicode);
+        const sep = session_line.cells(glyphs.get(script).separator, .unicode);
         const tail = if (badge) |words| sep + words.len else 0;
         const effort_fits = if (effort) |value| @tagName(value).len <= width -| tail else false;
         const before = if (effort_fits) @tagName(effort.?).len + sep else 0;
@@ -774,8 +778,6 @@ test "footer standalone actions describe pick retry and close from one owner" {
             .edit => "enter edit",
             .closed => unreachable,
         };
-        var buffer: [64]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buffer, "{s} · esc close", .{expected}), choice.text);
         try std.testing.expectEqualStrings(expected, choice.actions[0].text);
         try std.testing.expectEqualStrings("esc close", choice.actions[1].text);
         try std.testing.expectEqual(ChoiceAction.pick, choice.actions[0].action);

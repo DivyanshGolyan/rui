@@ -9,6 +9,7 @@ const cell_line = @import("cell_line.zig");
 const RowInset = @import("RowInset.zig");
 const Rule = @import("Rule.zig");
 const lit = @import("lit.zig");
+const glyphs = @import("../glyphs.zig");
 
 pub const value_column: u16 = 19;
 
@@ -644,18 +645,18 @@ pub fn displayText(arena: std.mem.Allocator, text: []const u8, unicode: bool) st
         const length = std.unicode.utf8ByteSequenceLength(text[at]) catch 1;
         const end = @min(at + length, text.len);
         const scalar = std.unicode.utf8Decode(text[at..end]) catch 0xfffd;
-        out[used] = switch (scalar) {
-            0...0x7f => @intCast(scalar),
-            '┄' => '-',
-            '✓' => '+',
-            '·', '…' => '.',
-            '↑' => '^',
-            '↓' => 'v',
-            '‹' => '<',
-            '›' => '>',
-            else => '?',
+        const shown: []const u8 = glyphs.spell(text[at..end], .ascii) orelse switch (scalar) {
+            0...0x7f => text[at..end],
+            '┄' => "-",
+            '✓' => "+",
+            '↑' => "^",
+            '↓' => "v",
+            '‹' => "<",
+            '›' => ">",
+            else => "?",
         };
-        used += 1;
+        @memcpy(out[used..][0..shown.len], shown);
+        used += shown.len;
         at = end;
     }
     return out[0..used];
@@ -888,7 +889,7 @@ test "Panel reserves failure words beside long ASCII and Unicode field values" {
 test "Panel shared ASCII rendering keeps rules choices tails and canonical values" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings("- + . . ^v <> ?", try displayText(arena.allocator(), "┄ ✓ · … ↑↓ ‹› 界", false));
+    try std.testing.expectEqualStrings("- + - ... ^v <> ?", try displayText(arena.allocator(), "┄ ✓ · … ↑↓ ‹› 界", false));
     const original = "model 界";
     var panel: Self = .{ .props = .{ .title = "Title", .unicode = false, .fields = &.{.{ .label = "Model", .value = original, .tail = " · saving…" }} } };
     panel.openChoice(&.{ "one", "✓ two" }, 1);

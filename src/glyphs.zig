@@ -9,11 +9,11 @@ pub const Script = enum {
     }
 };
 
-pub const Glyphs = struct { dot: []const u8, ellipsis: []const u8 };
+pub const Glyphs = struct { dot: []const u8, ellipsis: []const u8, separator: []const u8 };
 
 pub const table = std.enums.EnumArray(Script, Glyphs).init(.{
-    .unicode = .{ .dot = "·", .ellipsis = "…" },
-    .ascii = .{ .dot = "-", .ellipsis = "..." },
+    .unicode = .{ .dot = "·", .ellipsis = "…", .separator = " · " },
+    .ascii = .{ .dot = "-", .ellipsis = "...", .separator = " - " },
 });
 
 pub fn get(script: Script) Glyphs {
@@ -26,6 +26,44 @@ pub fn of(unicode: bool) Glyphs {
 
 pub fn text(unicode: bool, comptime words: []const u8) []const u8 {
     return if (unicode) words else comptime ascii(words);
+}
+
+/// How `script` spells one Unicode glyph that glyphs owns, or null when glyphs doesn't own it.
+pub fn spell(glyph: []const u8, script: Script) ?[]const u8 {
+    const from = table.get(.unicode);
+    const to = table.get(script);
+    if (std.mem.eql(u8, glyph, from.dot)) return to.dot;
+    if (std.mem.eql(u8, glyph, from.ellipsis)) return to.ellipsis;
+    return null;
+}
+
+/// Words written with the Unicode dot and ellipsis, spelled for `script`; for words a core wrote without knowing the terminal.
+pub fn project(out: *std.Io.Writer, words: []const u8, script: Script) std.Io.Writer.Error!void {
+    if (script == .unicode) return out.writeAll(words);
+    const from = table.get(.unicode);
+    const to = table.get(script);
+    var rest = words;
+    while (rest.len != 0) {
+        if (std.mem.startsWith(u8, rest, from.ellipsis)) {
+            try out.writeAll(to.ellipsis);
+            rest = rest[from.ellipsis.len..];
+        } else if (std.mem.startsWith(u8, rest, from.dot)) {
+            try out.writeAll(to.dot);
+            rest = rest[from.dot.len..];
+        } else {
+            try out.writeByte(rest[0]);
+            rest = rest[1..];
+        }
+    }
+}
+
+test "project spells runtime words like text spells fixed ones" {
+    inline for (.{ "Not sent · ctrl+r retries", "Loading skills…", "界 · é…", "" }) |words| for ([_]bool{ true, false }) |unicode| {
+        var buffer: [64]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        try project(&out, words, .of(unicode));
+        try std.testing.expectEqualStrings(text(unicode, words), out.buffered());
+    };
 }
 
 fn ascii(comptime words: []const u8) []const u8 {

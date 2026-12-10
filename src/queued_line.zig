@@ -24,13 +24,13 @@ pub fn local(text: []const u8, has_image: bool) Line {
     return session_line.plain(session_line.max_line_bytes, joined);
 }
 
-pub const bubble_capacity = std.fmt.count("{d} · ", .{std.math.maxInt(u64)}) + session_line.max_line_bytes + text_cut.max_mark_bytes;
+pub const bubble_capacity = std.fmt.count("{d}", .{std.math.maxInt(u64)}) + glyphs.get(.unicode).separator.len + session_line.max_line_bytes + text_cut.max_mark_bytes;
 
 pub fn bubbleText(buffer: *[bubble_capacity]u8, line: []const u8, count: u64, width: usize, script: glyphs.Script, method: Method) []const u8 {
     std.debug.assert(count != 0 and line.len <= session_line.max_line_bytes);
     var joined: [bubble_capacity]u8 = undefined;
     var source = std.Io.Writer.fixed(&joined);
-    if (count > 1) source.print("{d} · ", .{count}) catch unreachable;
+    if (count > 1) source.print("{d}{s}", .{ count, glyphs.get(script).separator }) catch unreachable;
     source.writeAll(line) catch unreachable;
     const text = source.buffered();
     var total: usize = 0;
