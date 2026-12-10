@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-connections-remove",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-remove",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-remove@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1306aab9732badb940a7f52def55dc4e7c243dda",
+        "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+        "cells_sha256": "ee4ac7ad1a22c77e3b08e9ef877bb94151a169c99b7157cf24d264a5c0000b70"
+      }
+    },
+    {
+      "name": "settings-connections-remove",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-remove",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-remove@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1306aab9732badb940a7f52def55dc4e7c243dda",
+        "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+        "cells_sha256": "d9812456da950ab639710d1716bf502d62958f086f1089400a5f069ae33222f9"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
