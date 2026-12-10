@@ -62,7 +62,6 @@ pub const Positions = struct {
         }
         return .{ .advance = args, .state = .{
             .session = self.head,
-            .expected = expected,
             .next = next,
             .turn_id = open.turn_id,
             .call_id = open.call_id,
@@ -90,10 +89,10 @@ const advance = rsql.Write(.{
 });
 
 const record_state = rsql.Write(.{
-    .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?3,open_turn_id=CASE WHEN ?7 THEN ?4 ELSE open_turn_id END," ++
-        "open_call_id=CASE WHEN ?7 THEN ?5 ELSE open_call_id END,open_action_count=CASE WHEN ?7 THEN ?6 ELSE open_action_count END " ++
-        "WHERE session_ref=@session(?1) AND next_position=?2",
-    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool },
+    .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
+        "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END " ++
+        "WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 

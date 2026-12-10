@@ -715,6 +715,8 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
         "instructions_updated,tool_set_id,permission_mode,effort_source_revision) " ++
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1',s.model,s.instructions_content_id," ++
         "0,s.tool_set_id,s.permission_mode,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
+    try sqlite.exec(database, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) " ++
+        "SELECT s.session_ref,1,s.next_position,0,0,0 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
 }
 
 pub fn sqliteExec(database: *sqlite.c.sqlite3, sql: [:0]const u8, args: anytype) !void {

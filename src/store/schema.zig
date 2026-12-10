@@ -2588,6 +2588,25 @@ test "the import-ordinal step adds one nullable column and leaves every saved mo
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal=0"));
 }
 
+test "the session_state step gives every saved Session one row with its position, open Turn and open Actions" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    const step = migrations[migrations.len - 1];
+    for (migrations[0 .. migrations.len - 1]) |earlier| try applySqliteStep(database, earlier);
+    const sessions = try sqlite.pragmaInt(database, "SELECT count(*) FROM session");
+    try std.testing.expect(sessions > 0);
+    try applySqliteStep(database, step);
+    try std.testing.expectEqual(sessions, try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state x JOIN session s ON s.session_ref=x.session_ref " ++
+        "WHERE x.state_version=1 AND x.next_position=s.next_position AND x.open_turn_id=COALESCE((SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL),0) " ++
+        "AND x.open_action_count=(SELECT count(*) FROM action_operation a WHERE a.session_ref=s.session_ref AND a.resolution_code IS NULL)"));
+    try std.testing.expect(try sqlite.pragmaInt(database, "SELECT count(*) FROM turn WHERE outcome_code IS NULL") > 0);
+}
+
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
     const rebuilt = [_]struct { name: []const u8, step: u32 }{
         .{ .name = "admission", .step = 118 },
