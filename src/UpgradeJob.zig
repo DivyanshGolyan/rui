@@ -30,17 +30,20 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8) !void {
     self.init = init;
     self.store = store;
     self.allocator = init.gpa;
-    try self.run(self.life.step(.begin), work);
+    try self.run(self.life.step(.begin), workers);
 }
 
-fn run(self: *Self, effect: lifecycle.Effect, worker: ClientTask.Run) !void {
+const Workers = std.EnumArray(Operation, ClientTask.Run);
+const workers: Workers = .init(.{ .check = checkWork, .install = installWork });
+
+fn run(self: *Self, effect: lifecycle.Effect, given: Workers) !void {
     switch (effect) {
         .none => {},
-        .start_check, .start_install => {
-            if (effect == .start_install) self.phase.store(.preparing, .release);
-            self.task.start(self.init.io, self, worker) catch |err| {
+        .start => |operation| {
+            if (operation == .install) self.phase.store(.preparing, .release);
+            self.task.start(self.init.io, self, given.get(operation)) catch |err| {
                 self.failure = err;
-                try self.run(self.life.step(.start_failed), worker);
+                try self.run(self.life.step(.start_failed), given);
                 return err;
             };
         },
@@ -49,22 +52,24 @@ fn run(self: *Self, effect: lifecycle.Effect, worker: ClientTask.Run) !void {
         .abandon => {
             self.task.cancel();
             self.joinWorker();
-            try self.run(self.life.step(.{ .joined = .{ .installs = false } }), worker);
+            try self.run(self.life.step(.{ .joined = .{ .installs = false } }), given);
         },
     }
 }
 
-fn work(raw: *anyopaque, task: *ClientTask) !void {
+fn checkWork(raw: *anyopaque, task: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    switch (self.life.operation()) {
-        .check => self.checked = try upgrade.check(self.init, self.allocator, self.store, task.readContext().cancellation, &self.download),
-        .install => self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download),
-    }
+    self.checked = try upgrade.check(self.init, self.allocator, self.store, task.readContext().cancellation, &self.download);
+}
+
+fn installWork(raw: *anyopaque, task: *ClientTask) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download);
 }
 
 fn progress(raw: *anyopaque, phase: upgrade.Phase) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    std.debug.assert(!self.life.finished());
+    std.debug.assert(self.phase.load(.acquire) != .finished);
     if (phase == .publishing) {
         if (self.gate.cmpxchgStrong(.open, .committed, .acq_rel, .acquire) != null) {
             self.task.cancel();
@@ -75,16 +80,16 @@ fn progress(raw: *anyopaque, phase: upgrade.Phase) void {
 }
 
 pub fn advance(self: *Self) !bool {
-    return self.advanceWith(work);
+    return self.advanceWith(workers);
 }
 
-fn advanceWith(self: *Self, worker: ClientTask.Run) !bool {
+fn advanceWith(self: *Self, given: Workers) !bool {
     std.debug.assert(self.life.started());
     if (self.life.finished()) return true;
     if (!self.task.completed()) return false;
     self.joinWorker();
     const installs = self.failure == null and if (self.checked) |*checked| upgrade_run.next(resumed(checked)) != .end else false;
-    self.run(self.life.step(.{ .joined = .{ .installs = installs } }), worker) catch {};
+    self.run(self.life.step(.{ .joined = .{ .installs = installs } }), given) catch {};
     return self.life.finished();
 }
 
@@ -103,11 +108,11 @@ fn finish(self: *Self) void {
 pub fn cancel(self: *Self) void {
     if (self.life.finished()) return;
     if (self.gate.cmpxchgStrong(.open, .cancelled, .acq_rel, .acquire)) |gate| if (gate == .committed) return;
-    self.run(self.life.step(.cancel), work) catch unreachable;
+    self.run(self.life.step(.cancel), workers) catch unreachable;
 }
 
 pub fn settle(self: *Self) void {
-    self.run(self.life.step(.settle), work) catch unreachable;
+    self.run(self.life.step(.settle), workers) catch unreachable;
 }
 
 pub fn reports(self: *const Self) bool {
@@ -446,23 +451,25 @@ test "completed check starts install automatically only when eligible and not ca
         .running_executable = "/synthetic/rui",
     };
     const Worker = struct {
-        fn run(raw: *anyopaque, _: *ClientTask) !void {
+        fn checks(_: *anyopaque, _: *ClientTask) !void {}
+        fn installs(raw: *anyopaque, _: *ClientTask) !void {
             const job: *Self = @ptrCast(@alignCast(raw));
-            if (job.life.operation() == .install) job.result = test_result;
+            job.result = test_result;
         }
+        const given: Workers = .init(.{ .check = checks, .install = installs });
     };
     for (0..3) |case| {
         var init: std.process.Init = undefined;
         init.io = std.testing.io;
         var job: Self = .{ .init = init, .life = .{ .stage = .{ .running = .check } }, .checked = check };
         if (case == 1) job.checked.?.selected = .absent;
-        try job.task.start(init.io, &job, Worker.run);
+        try job.task.start(init.io, &job, Worker.checks);
         while (!job.task.completed()) std.Thread.yield() catch {};
         if (case == 2) job.cancel();
-        const finished = try job.advanceWith(Worker.run);
+        const finished = try job.advanceWith(Worker.given);
         if (case == 0) {
             try std.testing.expect(!finished and job.life.operation() == .install);
-            while (!try job.advanceWith(Worker.run)) std.Thread.yield() catch {};
+            while (!try job.advanceWith(Worker.given)) std.Thread.yield() catch {};
             try std.testing.expect(job.result != null);
             try std.testing.expectEqual(Outcome.compatible, job.outcome);
         } else {
