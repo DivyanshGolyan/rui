@@ -336,10 +336,12 @@ def _closes_into_call(source, i):
         if c in ("\"", "'"):
             j = _literal_end(source, j)
             continue
-        if c == "`":
+        if c == "`" or (c == "}" and expected[-1:] == ["${"]):
+            if c == "}":
+                expected.pop()
             j, opened = _template_end(source, j + 1)
             if opened:
-                return False
+                expected.append("${")
             continue
         if source.startswith("=>", j):
             j += 2
@@ -350,11 +352,21 @@ def _closes_into_call(source, i):
             if not expected or expected.pop() != c:
                 return False
             if not expected:
-                return source[_after_trivia(source, j + 1):][:1] in ("(", "`")
+                return _can_follow_type_arguments(source, j + 1)
         elif c == ";" and "}" not in expected:
             return False
         j += 1
     return False
+
+
+def _can_follow_type_arguments(source, j):
+    at = _after_trivia(source, j)
+    follow = source[at:at + 1]
+    if follow in ("(", "`", ""):
+        return True
+    if follow in "<>+-":
+        return False
+    return "\n" in source[j:at] or not (follow.isalnum() or follow in "_$\"'[{")
 
 
 def _after_trivia(source, j):
