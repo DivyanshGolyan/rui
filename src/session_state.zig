@@ -35,7 +35,7 @@ pub const Event = union(enum) {
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
     input_admitted: struct { admission: u64 },
-    inputs_taken: struct { through: u64 },
+    inputs_taken: struct { through: u64, next: ?u64 },
 };
 
 pub fn proposed(operation: u64, call: bool) ?Event {
@@ -119,9 +119,7 @@ pub fn transition(state: State, event: Event) State {
             .{ .first = @min(queue.first, admitted.admission), .last = @max(queue.last, admitted.admission) }
         else
             .{ .first = admitted.admission, .last = admitted.admission },
-        .inputs_taken => |taken| if (next.queue) |queue| if (queue.last <= taken.through) {
-            next.queue = null;
-        },
+        .inputs_taken => |taken| next.queue = if (taken.next) |first| .{ .first = first, .last = if (next.queue) |queue| queue.last else first } else null,
     }
     return next;
 }
@@ -131,8 +129,9 @@ pub fn knows(state: State, event: Event) bool {
         .inputs_taken => |taken| taken,
         else => return true,
     };
-    const queue = state.queue orelse return true;
-    return queue.last <= taken.through or queue.first > taken.through;
+    const first = taken.next orelse return if (state.queue) |queue| queue.last <= taken.through else true;
+    const queue = state.queue orelse return false;
+    return taken.through < first and first <= queue.last;
 }
 
 pub fn openActions(state: ?State) ?bool {
@@ -156,7 +155,7 @@ pub const Claim = union(enum) {
 
     pub const Folded = struct { stored: State, state: State };
 
-    pub const Change = union(enum) { stated: Event, forget, check, derived: State };
+    pub const Change = union(enum) { stated: Event, check, derived: State };
 
     pub const Write = union(enum) { keep, set: State, derive };
 
@@ -176,7 +175,6 @@ pub const Claim = union(enum) {
                 .folded => |folded| .{ .checking = folded.stored },
                 else => claim,
             },
-            .forget => if (claim == .underived) .underived else .forgotten,
             .stated => |event| switch (claim) {
                 .unread => .unread_moved,
                 .folded => |folded| if (knows(folded.state, event)) .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } } else .forgotten,
@@ -476,6 +474,8 @@ test "a stop that selects the open Turn marks it selected" {
     try std.testing.expect(transition(openState(), .{ .turn_selected = .{ .turn = 5 } }).turn.?.facts.selected);
 }
 
+const disagreeing: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 1, .next = 2 } } };
+
 test "a claim folds what its writes state into the state it read, and derives a state it cannot fold" {
     const opened = openState();
     const stated: Claim.Change = .{ .stated = .turn_closed };
@@ -485,14 +485,14 @@ test "a claim folds what its writes state into the state it read, and derives a 
         .{ .claim = .of(false, null), .changes = &.{}, .write = .keep },
         .{ .claim = .of(false, null), .changes = &.{stated}, .write = .derive },
         .{ .claim = .of(true, null), .changes = &.{}, .write = .derive },
-        .{ .claim = .of(true, null), .changes = &.{ stated, .forget }, .write = .derive },
+        .{ .claim = .of(true, null), .changes = &.{ stated, disagreeing }, .write = .derive },
         .{ .claim = .of(true, opened), .changes = &.{}, .write = .keep },
         .{ .claim = .of(true, opened), .changes = &.{stated}, .write = .{ .set = .idle } },
         .{ .claim = .of(true, opened), .changes = &.{ stated, .{ .stated = .{ .turn_selected = .{ .turn = 7 } } } }, .write = .{ .set = .idle } },
         .{ .claim = .of(true, .idle), .changes = &.{.{ .stated = .turn_closed }}, .write = .keep },
-        .{ .claim = .of(true, opened), .changes = &.{.forget}, .write = .derive },
-        .{ .claim = .of(false, null), .changes = &.{ .forget, stated }, .write = .derive },
-        .{ .claim = .of(true, opened), .changes = &.{ .forget, derived }, .write = .{ .set = opened } },
+        .{ .claim = .of(true, opened), .changes = &.{disagreeing}, .write = .derive },
+        .{ .claim = .of(false, null), .changes = &.{ disagreeing, stated }, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{ disagreeing, derived }, .write = .{ .set = opened } },
         .{ .claim = .of(true, null), .changes = &.{ derived, stated }, .write = .{ .set = .idle } },
         .{ .claim = .of(true, opened), .changes = &.{.check}, .write = .derive },
         .{ .claim = .of(true, opened), .changes = &.{ .check, stated, derived }, .write = .keep },
@@ -526,7 +526,7 @@ test "a claim knows its Session's open Actions only once it holds a state" {
     const cases = [_]Case{
         .{ .claim = .of(false, null), .changes = &.{}, .open = null },
         .{ .claim = .of(true, null), .changes = &.{}, .open = null },
-        .{ .claim = .of(true, busy), .changes = &.{.forget}, .open = null },
+        .{ .claim = .of(true, busy), .changes = &.{disagreeing}, .open = null },
         .{ .claim = .of(true, busy), .changes = &.{.check}, .open = null },
         .{ .claim = .of(true, busy), .changes = &.{}, .open = true },
         .{ .claim = .of(true, busy), .changes = &.{answered}, .open = false },
@@ -540,19 +540,23 @@ test "a claim knows its Session's open Actions only once it holds a state" {
     }
 }
 
-test "input waits from its admission until a Turn binds it or a stop excludes it, and a partial take leaves the state unknown" {
+test "input waits from its admission until a Turn binds it or a stop excludes it, and a take names the input it leaves waiting" {
     const Step = struct { event: Event, queue: ?Queue, knows: bool = true };
     const steps = [_]Step{
-        .{ .event = .{ .inputs_taken = .{ .through = 4 } }, .queue = null },
+        .{ .event = .{ .inputs_taken = .{ .through = 4, .next = null } }, .queue = null },
         .{ .event = .{ .input_admitted = .{ .admission = 5 } }, .queue = .{ .first = 5, .last = 5 } },
         .{ .event = .{ .input_admitted = .{ .admission = 8 } }, .queue = .{ .first = 5, .last = 8 } },
-        .{ .event = .{ .inputs_taken = .{ .through = 4 } }, .queue = .{ .first = 5, .last = 8 } },
-        .{ .event = .{ .inputs_taken = .{ .through = 5 } }, .queue = .{ .first = 5, .last = 8 }, .knows = false },
-        .{ .event = .{ .inputs_taken = .{ .through = 7 } }, .queue = .{ .first = 5, .last = 8 }, .knows = false },
-        .{ .event = .{ .inputs_taken = .{ .through = 8 } }, .queue = null },
+        .{ .event = .{ .inputs_taken = .{ .through = 4, .next = 5 } }, .queue = .{ .first = 5, .last = 8 } },
+        .{ .event = .{ .inputs_taken = .{ .through = 5, .next = 8 } }, .queue = .{ .first = 8, .last = 8 } },
+        .{ .event = .{ .input_admitted = .{ .admission = 9 } }, .queue = .{ .first = 8, .last = 9 } },
+        .{ .event = .{ .inputs_taken = .{ .through = 8, .next = null } }, .queue = .{ .first = 8, .last = 9 }, .knows = false },
+        .{ .event = .{ .inputs_taken = .{ .through = 8, .next = 10 } }, .queue = .{ .first = 8, .last = 9 }, .knows = false },
+        .{ .event = .{ .inputs_taken = .{ .through = 8, .next = 8 } }, .queue = .{ .first = 8, .last = 9 }, .knows = false },
+        .{ .event = .{ .inputs_taken = .{ .through = 9, .next = null } }, .queue = null },
+        .{ .event = .{ .inputs_taken = .{ .through = 9, .next = 11 } }, .queue = null, .knows = false },
         .{ .event = .{ .input_admitted = .{ .admission = 12 } }, .queue = .{ .first = 12, .last = 12 } },
         .{ .event = .turn_closed, .queue = .{ .first = 12, .last = 12 } },
-        .{ .event = .{ .inputs_taken = .{ .through = 30 } }, .queue = null },
+        .{ .event = .{ .inputs_taken = .{ .through = 30, .next = null } }, .queue = null },
     };
     var state: State = .idle;
     for (steps) |step| {
@@ -563,13 +567,15 @@ test "input waits from its admission until a Turn binds it or a stop excludes it
     try std.testing.expectEqual(State.idle, state);
 }
 
-test "a claim forgets the state when a take leaves input it cannot name" {
+test "a claim forgets the state only when a take disagrees with the input it knows" {
     const waiting: State = .{ .queue = .{ .first = 5, .last = 8 } };
-    const partial: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 6 } } };
-    const whole: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 8 } } };
-    try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, waiting).after(partial).write());
-    try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, null).after(.{ .derived = waiting }).after(partial).write());
+    const partial: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 6, .next = 8 } } };
+    const whole: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 8, .next = null } } };
+    const unnamed: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 6, .next = null } } };
+    try std.testing.expectEqual(Claim.Write{ .set = .{ .queue = .{ .first = 8, .last = 8 } } }, Claim.of(true, waiting).after(partial).write());
+    try std.testing.expectEqual(Claim.Write{ .set = .{ .queue = .{ .first = 8, .last = 8 } } }, Claim.of(true, null).after(.{ .derived = waiting }).after(partial).write());
     try std.testing.expectEqual(Claim.Write{ .set = .idle }, Claim.of(true, waiting).after(whole).write());
+    try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, waiting).after(unnamed).write());
 }
 
 test "a Session's open Turn, model call and Action count come from its state" {
@@ -658,7 +664,8 @@ test "every event moves a Session's state as its row in this table says" {
         .{ .before = open, .event = .{ .continuation_recorded = .{ .turn = 5 } }, .after = open },
         .{ .before = open, .event = .{ .turn_selected = .{ .turn = 5 } }, .after = after.turn(after.selected) },
         .{ .before = .idle, .event = .{ .input_admitted = .{ .admission = 6 } }, .after = .{ .queue = .{ .first = 6, .last = 6 } } },
-        .{ .before = .{ .queue = .{ .first = 6, .last = 6 } }, .event = .{ .inputs_taken = .{ .through = 6 } }, .after = .idle },
+        .{ .before = .{ .queue = .{ .first = 6, .last = 6 } }, .event = .{ .inputs_taken = .{ .through = 6, .next = null } }, .after = .idle },
+        .{ .before = .{ .queue = .{ .first = 6, .last = 9 } }, .event = .{ .inputs_taken = .{ .through = 6, .next = 9 } }, .after = .{ .queue = .{ .first = 9, .last = 9 } } },
     };
     var seen: std.EnumSet(std.meta.Tag(Event)) = .empty;
     for (cases) |case| {

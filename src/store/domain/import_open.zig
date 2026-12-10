@@ -34,9 +34,10 @@ const kept_item = rsql.Read(.{
         ") AS start," ++
         coveredSql("count(*)", "") ++ " AS covered," ++
         coveredSql("max(m.admission_id)", "") ++ " AS cutoff," ++
-        coveredSql("count(*)", " JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref") ++ " AS skills",
+        coveredSql("count(*)", " JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref") ++ " AS skills," ++
+        model_admission.firstQueuedAfterSql("?1", coveredSql("max(m.admission_id)", "")) ++ " AS next",
     .Args = struct { session: []const u8, first_kept: u64, key: []const u8 },
-    .Row = struct { start: ?rsql.Positive, covered: u64, cutoff: ?rsql.Positive, skills: u64 },
+    .Row = struct { start: ?rsql.Positive, covered: u64, cutoff: ?rsql.Positive, skills: u64, next: ?rsql.Positive },
     .cardinality = .one,
 });
 
@@ -45,6 +46,7 @@ fn headCompaction(kept: *const kept_item.Row, own: u64) model_admission.Head {
     return .{
         .covered = kept.covered,
         .cutoff = if (kept.cutoff) |last| last.get() else null,
+        .next = if (kept.next) |next| next.get() else null,
         .skills = kept.skills,
         .floor = below(own + kept.covered + kept.skills),
     };

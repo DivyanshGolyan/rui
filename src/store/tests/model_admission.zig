@@ -1141,7 +1141,9 @@ test "the plain reads and the admission rule select what the scoped selection st
             for (found[4..7]) |each| for (each) |answer| try std.testing.expect(answer == null);
             try std.testing.expect(found[7][continuation] != null and found[7][message] == null);
             try std.testing.expect(found[8][message].?.selected == 1 and found[8][message].?.session_retry);
-            try std.testing.expect(found[9][message].?.selected == 2 and found[9][message].?.session_retry);
+            const left_waiting = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_first.session.slice()});
+            try std.testing.expectEqual(left_waiting, found[8][message].?.next_admission.?.get());
+            try std.testing.expect(found[9][message].?.selected == 2 and found[9][message].?.session_retry and found[9][message].?.next_admission == null);
             try std.testing.expect(found[10][message].?.selected == 1);
             try std.testing.expect(found[10][message].?.first_admission.get() > try store_testing.queryU64(&storage, "SELECT max(admission_cutoff) FROM command WHERE session_ref=?1", .{stopped.slice()}));
             for (found[11..]) |each| for (each) |answer| try std.testing.expect(answer == null);
