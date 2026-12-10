@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
@@ -958,7 +959,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const backend = self.backend;
     const offers_add = backend != null and backend.?.edit_connections != null;
     const offers_restart = backend != null and backend.?.restart_host != null;
-    const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
+    const notice = if (self.requests.detail != null) glyphs.text(self.panel.props.unicode, "Reading saved connection…") else if (self.requests.connection_edit) glyphs.text(self.panel.props.unicode, "Saving to Host settings…") else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
     const shown_notice = notice orelse if (offers_add or offers_restart) @as(?[]const u8, "") else null;
     const all = self.connection_rows.withTail(fields, .{
         .add = offers_add,
