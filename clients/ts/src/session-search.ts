@@ -70,6 +70,7 @@ export const maxPageBytes = 256 * 1024;
 export const maxHitsPerPage = 16;
 export const maxWitnessesPerHit = 8;
 export const maxSnippetBytes = 160;
+export const maxHighlightsPerSnippet = 8;
 export const maxSessionLabelBytes = 100;
 export const maxCursorBytes = 512;
 
@@ -93,13 +94,19 @@ function boundedText(value: unknown, max: number): value is string {
 }
 
 function excerpt(row: Record<string, unknown>) {
-	if (!boundedText(row.snippet, maxSnippetBytes) || !Array.isArray(row.highlights) || row.highlights.length !== 1) invalid();
-	const range = record(row.highlights[0]);
-	const offset = Number(decimal(range.offset));
-	const length = Number(decimal(range.length));
+	if (!boundedText(row.snippet, maxSnippetBytes) || !Array.isArray(row.highlights) ||
+		row.highlights.length < 1 || row.highlights.length > maxHighlightsPerSnippet) invalid();
 	const bytes = Buffer.from(row.snippet);
-	if (length === 0 || offset + length > bytes.length || !isUtf8(bytes.subarray(offset, offset + length))) invalid();
-	return { snippet: row.snippet, highlights: [{ offset, length }] };
+	let floor = 0;
+	const highlights = row.highlights.map(value => {
+		const range = record(value);
+		const offset = Number(decimal(range.offset));
+		const length = Number(decimal(range.length));
+		if (length === 0 || offset < floor || offset + length > bytes.length || !isUtf8(bytes.subarray(offset, offset + length))) invalid();
+		floor = offset + length;
+		return { offset, length };
+	});
+	return { snippet: row.snippet, highlights };
 }
 
 function toWitness(value: unknown): SessionSearchWitness {
@@ -121,8 +128,8 @@ function toHit(value: unknown): SessionSearchHit {
 	const witnesses = hit.witnesses.map(toWitness);
 	const first = witnesses[0]!;
 	const primary = excerpt(hit);
-	if (primary.snippet !== first.snippet || primary.highlights[0]!.offset !== first.highlights[0]!.offset ||
-		primary.highlights[0]!.length !== first.highlights[0]!.length) invalid();
+	if (primary.snippet !== first.snippet || primary.highlights.length !== first.highlights.length ||
+		primary.highlights.some((range, i) => range.offset !== first.highlights[i]!.offset || range.length !== first.highlights[i]!.length)) invalid();
 	return {
 		sessionId: hit.session, position, ordinal: decimal(hit.ordinal), kind: hit.kind,
 		sessionLabel: hit.session_label, archived: hit.archived, ...primary, witnesses,
