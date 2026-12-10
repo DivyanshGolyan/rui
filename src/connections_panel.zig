@@ -94,7 +94,7 @@ pub const Rows = struct {
             }
             switch (tail.host) {
                 .none => {},
-                .running => rows.add("", "{s}", .{if (unicode) "restarting the Host…" else "restarting the Host..."}),
+                .running => rows.add("", "{s}", .{glyphs.text(unicode, "restarting the Host…")}),
                 .done => |words| rows.add("", "{s}", .{words}),
             }
         }
@@ -113,7 +113,7 @@ pub const Rows = struct {
 pub fn checkText(check: Check, unicode: bool) ?[]const u8 {
     return switch (check) {
         .idle => null,
-        .checking => if (unicode) "checking access…" else "checking access...",
+        .checking => glyphs.text(unicode, "checking access…"),
         .done => |found| switch (found) {
             .reachable => "access ok",
             .unlisted => "no model list to check",

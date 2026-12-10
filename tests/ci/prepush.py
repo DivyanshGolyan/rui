@@ -66,7 +66,7 @@ SOURCE_POLICY = (
      (("test_previous_release_upgrade.py", "*"),)),
     (("tests/integration/upgrade_integration.py",), (("test_upgrade_fixture.py", "*"),)),
     (("src/*.zig", "tests/*.zig"), (("test_import_architecture.py", "*"),)),
-    (("src/*.zig",), (("test_provider_locality.py", "*"), ("test_content_owner.py", "*"), ("test_key_reads.py", "*"))),
+    (("src/*.zig",), (("test_provider_locality.py", "*"), ("test_content_owner.py", "*"), ("test_key_reads.py", "*"), ("test_display_locality.py", "*"))),
     (("src/*.zig", "tests/*.zig", "tests/integration/*.py", "tests/ci/test_*.py", "tests/ci/*_test.py"),
      (("test_flake_sources.py", "SleepOrderingTest.test_tree_matches_the_shrink_only_allowlist"),)),
     (PLATFORM_SCANNED, (("test_platform_boundary.py", "*"),)),

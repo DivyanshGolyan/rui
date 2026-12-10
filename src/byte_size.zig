@@ -13,6 +13,20 @@ pub fn text(bytes: u64, buffer: *[max_text_bytes]u8) []const u8 {
     return std.fmt.bufPrint(buffer, "{d} {s}", .{ rounded(bytes, scale, 1), units[unit] }) catch unreachable;
 }
 
+pub fn comptimeText(comptime bytes: u64) []const u8 {
+    const Shown = struct {
+        const value = blk: {
+            var buffer: [max_text_bytes]u8 = undefined;
+            const shown = text(bytes, &buffer);
+            var copy: [shown.len]u8 = undefined;
+            @memcpy(&copy, shown);
+            const final = copy;
+            break :blk final;
+        };
+    };
+    return &Shown.value;
+}
+
 fn rounded(bytes: u64, scale: u128, parts: u128) u128 {
     return (@as(u128, bytes) * parts + scale / 2) / scale;
 }
@@ -42,4 +56,5 @@ test "sizes count in 1024s, step up a unit before showing 1024, and keep one dec
     }) |case| {
         try std.testing.expectEqualStrings(case[1], text(case[0], &buffer));
     }
+    try std.testing.expectEqualStrings("366 MB", comptimeText(384_000_000));
 }

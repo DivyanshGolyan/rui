@@ -1,5 +1,6 @@
 const std = @import("std");
 const duration_text = @import("duration_text.zig");
+const marks = @import("marks.zig").marks;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Caps = @import("terminal.zig").Caps;
@@ -25,7 +26,8 @@ stops: [background_list.max_rows]struct { rect: Hover.Rect, action: u64 } = unde
 stop_count: usize = 0,
 
 pub fn stopWords(unicode: bool) []const u8 {
-    return if (unicode) "▪ stop" else "# stop";
+    const stopped = comptime marks.get(.stopped);
+    return if (unicode) stopped.unicode ++ " stop" else stopped.ascii ++ " stop";
 }
 
 pub fn frame(self: *Self, caps: Caps, now_s: u64, stopping: ToolsStopping) vxfw.Widget {
