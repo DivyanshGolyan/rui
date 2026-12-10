@@ -12,8 +12,6 @@ runs:
   steps:
     - name: Start MySQL 8.4 for the live dialect and settings-document checks
       if: ${{ inputs.mysql == 'true' }}
-      # In the background, so the pull and initialisation overlap the
-      # restore; "Wait for MySQL 8.4" collects the outcome.
       shell: bash
       run: |
         set -euo pipefail

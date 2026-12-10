@@ -1970,8 +1970,8 @@ fi
         edited = check[:job.start(1)] + "21" + check[job.end(1):]
         self.assertNotEqual(edited, check)
         self.assertTrue(cache(".github/workflows/check.yml", check, edited))
-        comment = re.search(r"(?m)^  cache_execution:\n(    #.*\n)", check)[1]
-        self.assertFalse(cache(".github/workflows/check.yml", check, check.replace(comment, comment.replace("#", "# Note:"), 1)))
+        self.assertIn("\n  cache_execution:\n", check)
+        self.assertFalse(cache(".github/workflows/check.yml", check, check.replace("\n  cache_execution:\n", "\n  cache_execution:\n    # Note.\n", 1)))
         actionlint = "key: rui-actionlint-1.7.7-linux-amd64"
         self.assertIn(actionlint, check)
         self.assertFalse(cache(".github/workflows/check.yml", check, check.replace(actionlint, actionlint + "-2")))
