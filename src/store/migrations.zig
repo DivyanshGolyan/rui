@@ -2111,6 +2111,7 @@ pub const steps = [_]Step{
             "CREATE INDEX conversation_entry_activity_user ON conversation_entry(session_ref,entry_kind,source_kind,session_position)",
             "CREATE INDEX conversation_entry_activity_assistant ON conversation_entry(session_ref,entry_kind,session_position)",
             "CREATE UNIQUE INDEX conversation_entry_ordinal ON conversation_entry(session_ref,entry_ordinal)",
+            "CREATE UNIQUE INDEX conversation_entry_item ON conversation_entry(source_operation_id,source_item_ordinal)",
             "CREATE INDEX conversation_entry_created_at ON conversation_entry(created_at)",
             "CREATE INDEX conversation_entry_updated_at ON conversation_entry(updated_at)",
         },
@@ -2129,6 +2130,7 @@ pub const steps = [_]Step{
             "PREPARE rui_fold FROM @rui_fold",
             "EXECUTE rui_fold",
             "CREATE UNIQUE INDEX conversation_entry_ordinal ON conversation_entry(session_ref,entry_ordinal)",
+            "CREATE UNIQUE INDEX conversation_entry_item ON conversation_entry(source_operation_id,source_item_ordinal)",
         },
     },
 };

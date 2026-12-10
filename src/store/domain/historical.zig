@@ -1249,11 +1249,11 @@ const output_boundary = rsql.Read(.{
 
 fn outputSourceColumns(comptime boundary: []const u8) []const u8 {
     return "source.operation_id,source.admission_position,source.output_item_count,source.purpose," ++
-        "(SELECT count(*)=source.output_item_count AND coalesce(min(item.item_ordinal)=0 AND max(item.item_ordinal)=count(*)-1 " ++
-        "AND min(item.session_position-item.item_ordinal)=max(item.session_position-item.item_ordinal) " ++
+        "(SELECT count(*)=source.output_item_count AND coalesce(min(item.source_item_ordinal)=0 AND max(item.source_item_ordinal)=count(*)-1 " ++
+        "AND min(item.session_position-item.source_item_ordinal)=max(item.session_position-item.source_item_ordinal) " ++
         "AND min(item.session_position)>source.admission_position AND max(item.session_position)<" ++ boundary ++ " " ++
-        "AND min(item.session_ref=source.session_ref AND item.attempt_ordinal=source.attempt_ordinal),1) " ++
-        "FROM model_output_item item WHERE item.operation_id=source.operation_id) AS complete ";
+        "AND min(item.session_ref=source.session_ref AND item.item_attempt_ordinal=source.attempt_ordinal AND item.entry_kind IN (3,6)),1) " ++
+        "FROM conversation_entry item @index(conversation_entry_item) WHERE item.source_operation_id=source.operation_id) AS complete ";
 }
 
 const output_source_order = "ORDER BY source.admission_position,source.operation_id LIMIT " ++ std.fmt.comptimePrint("{d}", .{output_source_page});

@@ -960,6 +960,7 @@ const written_indexes = [_]Index{
     .{ .name = "conversation_entry_activity_user", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "source_kind", "session_position" } },
     .{ .name = "conversation_entry_activity_assistant", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "session_position" } },
     .{ .name = "conversation_entry_ordinal", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_ordinal" }, .unique = true },
+    .{ .name = "conversation_entry_item", .table = "conversation_entry", .columns = &.{ "source_operation_id", "source_item_ordinal" }, .unique = true },
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
     .{ .name = "action_operation_app_due", .table = "action_operation", .columns = &.{ "app_wait_until", "action_id" } },
     .{ .name = "content_part_by_part", .table = "content_part", .columns = &.{"part_content_id"} },
