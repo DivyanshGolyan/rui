@@ -234,10 +234,14 @@ pub fn openStartupModel(self: *Self, selected: connection.Name) void {
 
 const unavailable_rows = [_]Panel.Field{.{ .label = "", .value = "unavailable: the Host cannot be read" }};
 
+pub fn show(self: *Self) !void {
+    try self.refresh();
+    if (self.backend) |backend| if (backend.check_updates) |check| check(backend.context);
+}
+
 pub fn refresh(self: *Self) !void {
     self.cancelEdit();
     self.readValues();
-    if (self.backend) |backend| if (backend.check_updates) |check| check(backend.context);
 }
 
 fn readValues(self: *Self) void {
@@ -1389,6 +1393,8 @@ test "opening Settings asks for an update check, and the Version row says what t
     backend.release = Fixture.release;
     backend.check_updates = Fixture.checkUpdates;
     var page: Self = .{ .backend = backend, .version = "0.60.0" };
+    try page.show();
+    try std.testing.expectEqual(@as(usize, 1), fixture.update_asks);
     try page.refresh();
     try std.testing.expectEqual(@as(usize, 1), fixture.update_asks);
     const cases = [_]struct { upgrade_status.Release, ?[]const u8 }{
