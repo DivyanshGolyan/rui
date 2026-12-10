@@ -134,6 +134,7 @@ class TypeScriptTest(LexTable):
         ("export const config = make<{\n  // inner\n  x: number;\n}> as unknown;\n", [(2, 2, "line", False, ("inner",), ())]),
         ("export const config = make<{\n  // inner\n  x: number;\n}> satisfies Function;\n", [(2, 2, "line", False, ("inner",), ())]),
         ("export const k = a < b > asc ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
+        ("export const c = enabled<{ +readonly [K in \"x\"]+?: number }>() ? {\n  // doc\n  x: 1,\n} : {};\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
         ("export const c = enabled<{ " + "".join(f"m{n}: 'x'; /* t */ " for n in range(150)) + "}>() ? {\n  // doc\n  x: 1,\n} : {};\n",
          [(1, 1, "block", True, ("t",), ())] * 150 + [(2, 2, "line", False, ("doc",), ("on_export",))]),
     )

@@ -351,7 +351,7 @@ def _closes_into_call(source, i):
         if source.startswith("=>", j):
             j += 2
             continue
-        if c in "+*/%!" or source.startswith(("&&", "||", "=="), j):
+        if c in "*/%!" or source.startswith(("&&", "||", "==", "++"), j):
             return False
         if c in closers:
             expected.append(closers[c])
