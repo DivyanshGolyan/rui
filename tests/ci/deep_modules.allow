@@ -86,7 +86,6 @@ shallow-module tool_record
 shell-decision HostLifecycle.activate 41
 shell-decision HostLifecycle.checkDraftConnection 23
 shell-decision HostLifecycle.observe 17
-shell-decision InputCapture.finishPart 14
 shell-decision Installation.inspectBuild 12
 shell-decision Installation.prepareWithReporter 16
 shell-decision Installation.publishWithReporter 13
@@ -109,7 +108,7 @@ shell-decision SessionFrontend.writeDeparture 15
 shell-decision SignIn.activateDrawn 27
 shell-decision SignIn.event 16
 shell-decision SignIn.settle 13
-shell-decision SignIn.work 17
+shell-decision SignIn.work 11
 shell-decision TestObservation.init 13
 shell-decision bash.Execution.serviceWithTime 70
 shell-decision chatgpt_plan_login.FakeCaller.display 12
@@ -121,10 +120,9 @@ shell-decision cli.configureCaptured 18
 shell-decision cli.host 16
 shell-root cli.main 72 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
 shell-decision cli.openExistingOverview 12
-shell-decision cli.prepareOverviewUsing 19
+shell-decision cli.prepareOverviewUsing 14
 shell-decision cli.runUpgrade 14
 shell-decision cli.saveApiKey 15
-shell-decision cli.selectedStore 13
 shell-decision cli.sessionCommandWithOutcome 32
 shell-decision cli.sessions 16
 shell-decision cli.setup 22
@@ -143,14 +141,11 @@ shell-decision failed_responses.exportRecord 16
 shell-decision failed_responses.retain 24
 shell-decision github_observation_fetch.Fixture.get 13
 shell-decision github_observation_fetch.fetchInternal 60
-shell-decision history_memo.Table.begin 15
 shell-decision host_endpoint.Held.dissolve 13
 shell-decision host_launch_transfer.Transfer.step 15
 shell-decision host_restart_all.restart 12
 shell-decision host_start.ConnectionTransaction.apply 21
 shell-decision host_start.ConnectionTransaction.guidedKey 15
-shell-decision host_start.evaluateDraftConnection 15
-shell-decision host_start.prepareDraftConnection 13
 shell-decision host_start.publishConnectionChange 12
 shell-decision host_start.resolveConnection 14
 shell-decision host_start.resolveProviders 11
@@ -162,12 +157,10 @@ shell-decision http/H1Session.send 13
 shell-decision http/H2Session.onFrameRecv 12
 shell-decision http/testing/Peer.pump 34
 shell-decision image_intake.Intake.step 15
-shell-decision installation_path.inspect 13
 shell-decision line_intake.Pool.service 16
 shell-decision mcp/Connection.step 25
-shell-decision mcp/Listing.advance 16
+shell-decision mcp/Listing.advance 12
 shell-decision mcp/Running.start 11
-shell-decision mcp/auth_refresh.refresh 16
 shell-decision mcp/sign_in_flow.run 27
 shell-decision mcp/stdio_process.Child.read 12
 shell-decision mcp/test_server.serveAll 20
@@ -175,18 +168,15 @@ shell-root model_adapter.Preparation.steps 65 resumable request preparation unde
 shell-decision oauth/loopback.wait 23
 shell-decision os/clipboard_image.readLinuxSources 11
 shell-decision os/system_path.read 17
-shell-decision output_decode.Grammar.complete 16
-shell-decision output_decode.classify 12
 shell-decision output_decode.interpret 14
 shell-decision platform.StoreLease.observe 12
-shell-decision platform.missingStoreDestination 15
+shell-decision platform.missingStoreDestination 14
 shell-decision preferences.saveWithSync 25
 shell-decision process_capture.helperWithClock 25
 shell-decision provider.Reactor.initWithProxy 11
 shell-decision provider.Reactor.nextCompletion 11
-shell-decision provider.Reactor.observe 20
+shell-decision provider.Reactor.observe 18
 shell-decision provider.Transfer.start 16
-shell-decision providers.Headers.initDevice 13
 shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 23
 shell-root server.serve 78 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
@@ -236,8 +226,8 @@ shell-decision store/domain/command.SubmitMessage.step 16
 shell-decision store/domain/command.observeCommand 20
 shell-decision store/domain/configuration.applyContent 15
 shell-decision store/domain/configuration.applyStep 15
-shell-decision store/domain/configuration.validateLane 24
-shell-decision store/domain/configuration.validateModel 14
+shell-decision store/domain/configuration.validateLane 20
+shell-decision store/domain/configuration.validateModel 13
 shell-decision store/domain/configuration.validateStep 16
 shell-decision store/domain/content.importRangeSlot 12
 shell-decision store/domain/history_floor.Preparation.step 15
@@ -245,7 +235,6 @@ shell-decision store/domain/model_admission.AdmitModel.step 33
 shell-decision store/domain/model_settlement.Batch.queueReads 12
 shell-decision store/domain/model_settlement.SettleSuccess.step 58
 shell-decision store/domain/reads.activityPage 14
-shell-decision store/domain/session_list_read.readSessionList 14
 shell-decision store/domain/skills.read 13
 shell-decision store/engine/Mysql.control 19
 shell-decision store/engine/Mysql.startPass 29

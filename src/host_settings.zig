@@ -543,12 +543,21 @@ pub fn unsetSample(setting: []const u8, saved: ?[]const u8) []const u8 {
     return if (pathLeaf(setting)) |leaf| leaf.sample_text else bytes;
 }
 
-pub fn supersededStoreKind(setting: []const u8, saved: std.json.Value, complete: std.json.Value) ?[]const u8 {
+pub const SupersededStore = struct {
+    kinds: *std.json.ObjectMap,
+    kind: []const u8,
+
+    pub fn drop(self: SupersededStore) void {
+        _ = self.kinds.swapRemove(self.kind);
+    }
+};
+
+pub fn supersededStoreKind(setting: []const u8, saved: *std.json.Value, complete: std.json.Value) ?SupersededStore {
     if (!std.mem.startsWith(u8, setting, "store.")) return null;
-    const selected = complete.object.get("store").?;
-    const old = saved.object.get("store") orelse return null;
-    if (old != .object) return null;
-    for (old.object.keys()) |kind| if (!selected.object.contains(kind)) return kind;
+    const selected = complete.object.get("store") orelse return null;
+    const old = saved.object.getPtr("store") orelse return null;
+    if (old.* != .object) return null;
+    for (old.object.keys()) |kind| if (!selected.object.contains(kind)) return .{ .kinds = &old.object, .kind = kind };
     return null;
 }
 
@@ -589,11 +598,16 @@ test "a store edit drops the first saved store kind the chosen store no longer h
         .{ .setting = "store.mysql.url", .saved = "{\"store\":null}", .complete = "{\"store\":{\"mysql\":{}}}", .want = null },
         .{ .setting = "store", .saved = "{\"store\":{\"sqlite\":{}}}", .complete = "{\"store\":{\"mysql\":{}}}", .want = null },
         .{ .setting = "execution.paused", .saved = "{\"store\":{\"sqlite\":{}}}", .complete = "{\"store\":{\"mysql\":{}}}", .want = null },
+        .{ .setting = "store.mysql.url", .saved = "{\"store\":{\"sqlite\":{}}}", .complete = "{}", .want = null },
     }) |row| {
-        const saved = try std.json.parseFromSliceLeaky(std.json.Value, gpa, row.saved, .{});
+        var saved = try std.json.parseFromSliceLeaky(std.json.Value, gpa, row.saved, .{});
         const complete = try std.json.parseFromSliceLeaky(std.json.Value, gpa, row.complete, .{});
-        const found = supersededStoreKind(row.setting, saved, complete);
-        if (row.want) |kind| try std.testing.expectEqualStrings(kind, found.?) else try std.testing.expectEqual(null, found);
+        const found = supersededStoreKind(row.setting, &saved, complete);
+        if (row.want) |kind| {
+            try std.testing.expectEqualStrings(kind, found.?.kind);
+            found.?.drop();
+            try std.testing.expect(!saved.object.get("store").?.object.contains(kind));
+        } else try std.testing.expectEqual(null, found);
     }
 }
 

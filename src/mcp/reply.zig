@@ -470,6 +470,24 @@ pub const ListPage = struct {
     tools: []const u8,
     next_cursor: ?[]const u8,
     ttl_ms: ?u64,
+
+    pub fn shortestTtl(self: ListPage, kept: ?u64) ?u64 {
+        const ttl = self.ttl_ms orelse return kept;
+        return @min(kept orelse ttl, ttl);
+    }
+
+    pub fn result(message: Message) ?[]const u8 {
+        return switch (message) {
+            .result => |found| found,
+            .rpc_error => null,
+            .notification, .progress => unreachable,
+        };
+    }
+
+    pub fn answerResult(answer: Answer) ?[]const u8 {
+        if (answer.extent != .complete) return null;
+        return result(readMessage(answer.bytes, answer.id) catch return null);
+    }
 };
 
 pub fn readList(result: []const u8) Invalid!ListPage {
@@ -794,6 +812,37 @@ test "a tools/list page lists its tools and leaves out invalid ones" {
     try std.testing.expectError(error.InvalidResult, readList("{}"));
     try std.testing.expectError(error.InvalidResult, readList("{\"tools\":[],\"nextCursor\":3}"));
     try std.testing.expectError(error.UnknownResultType, readList("{\"resultType\":\"partial\",\"tools\":[]}"));
+}
+
+test "a list page answer gives its result only when whole, readable and not an rpc error" {
+    const Row = struct { answer: Answer, result: ?[]const u8 };
+    for ([_]Row{
+        .{ .answer = .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}", .id = 2 }, .result = "{\"tools\":[]}" },
+        .{ .answer = .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}", .id = 2, .extent = .cut }, .result = null },
+        .{ .answer = .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"no\"}}", .id = 2 }, .result = null },
+        .{ .answer = .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}", .id = 2 }, .result = null },
+        .{ .answer = .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":", .id = 2 }, .result = null },
+        .{ .answer = .{ .bytes = "not json", .id = 2 }, .result = null },
+    }, 0..) |row, at| {
+        errdefer std.debug.print("row {d}\n", .{at});
+        const got = ListPage.answerResult(row.answer);
+        if (row.result) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expectEqual(null, got);
+    }
+}
+
+test "a listing keeps the shortest ttl any page gave" {
+    const Row = struct { kept: ?u64, page: ?u64, want: ?u64 };
+    for ([_]Row{
+        .{ .kept = null, .page = null, .want = null },
+        .{ .kept = null, .page = 50, .want = 50 },
+        .{ .kept = 40, .page = null, .want = 40 },
+        .{ .kept = 40, .page = 50, .want = 40 },
+        .{ .kept = 60, .page = 50, .want = 50 },
+        .{ .kept = 50, .page = 50, .want = 50 },
+    }) |row| {
+        const page: ListPage = .{ .tools = "[]", .next_cursor = null, .ttl_ms = row.page };
+        try std.testing.expectEqual(row.want, page.shortestTtl(row.kept));
+    }
 }
 
 test "EXR-70 a tools/list page's ttlMs counts only as a positive whole number of milliseconds" {

@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("posix");
+const private_mode = @import("private_mode.zig");
 const runtime_directory = @import("runtime_directory.zig");
 const host_settings = @import("host_settings.zig");
 const endpoint_name = @import("endpoint_name.zig");
@@ -148,7 +149,7 @@ fn privateDirectory(fd: std.posix.fd_t) !void {
     var stat: c.struct_stat = undefined;
     if (c.fstat(fd, &stat) != 0) return error.EndpointStatFailed;
     if (stat.st_mode & c.S_IFMT != c.S_IFDIR or stat.st_uid != c.geteuid()) return error.UnexpectedEndpointNode;
-    if (stat.st_mode & 0o077 != 0) return error.InsecureDirectoryPermissions;
+    if (!private_mode.keepsOthersOut(stat.st_mode)) return error.InsecureDirectoryPermissions;
 }
 
 fn namesDirectory(io: std.Io, directory: []const u8, fd: std.posix.fd_t) bool {
