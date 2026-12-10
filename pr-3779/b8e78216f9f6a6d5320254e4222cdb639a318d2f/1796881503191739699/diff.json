@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-signin",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-signin",
+        "size": "140x40",
+        "files": {
+          "png": "settings-signin@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8e78216f9f6a6d5320254e4222cdb639a318d2f",
+        "note": "App settings Sign-in: Sign-in takes the Settings dialog's place, a ruled card above the main screen faded to the thread colour",
+        "cells_sha256": "2eac7adaef364ef5a9059efe44c161276b8ea1d3315a5d12de52459d03588518"
+      }
+    },
+    {
+      "name": "settings-signin",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-signin",
+        "size": "46x30",
+        "files": {
+          "png": "settings-signin@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8e78216f9f6a6d5320254e4222cdb639a318d2f",
+        "note": "App settings Sign-in: Sign-in takes the Settings dialog's place, a ruled card above the main screen faded to the thread colour",
+        "cells_sha256": "a32a5c8b705e4e572ec5f32dd4d8955f0ae7792f8979ae2ce07a5f00e673e63d"
+      }
+    },
+    {
+      "name": "settings-connections-editor",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-editor",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-editor@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8e78216f9f6a6d5320254e4222cdb639a318d2f",
+        "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+        "cells_sha256": "9e45084e08a4610865b4ed2eb8b9b33fcc132c48314ae9e62b1fed0c7885983e"
+      }
+    },
+    {
+      "name": "settings-connections-editor",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-editor",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-editor@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8e78216f9f6a6d5320254e4222cdb639a318d2f",
+        "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+        "cells_sha256": "3438eaa10585f3a53206878a4d37e8e06bcfe33009f15fd77502c8b120effbaf"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
