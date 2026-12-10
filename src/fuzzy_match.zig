@@ -1,0 +1,169 @@
+const std = @import("std");
+
+pub const max_candidate_bytes = 256;
+pub const max_word_bytes = 32;
+
+pub const Marked = std.bit_set.StaticBitSet(max_candidate_bytes);
+
+pub const Hit = struct {
+    score: i32,
+    marked: Marked,
+
+    pub fn spans(self: *const Hit) Spans {
+        return .{ .marked = &self.marked };
+    }
+};
+
+pub const Span = struct { start: usize, len: usize };
+
+pub const Spans = struct {
+    marked: *const Marked,
+    at: usize = 0,
+
+    pub fn next(self: *Spans) ?Span {
+        while (self.at < max_candidate_bytes and !self.marked.isSet(self.at)) self.at += 1;
+        if (self.at == max_candidate_bytes) return null;
+        const start = self.at;
+        while (self.at < max_candidate_bytes and self.marked.isSet(self.at)) self.at += 1;
+        return .{ .start = start, .len = self.at - start };
+    }
+};
+
+const base = 16;
+const boundary_bonus = 8;
+const transition_bonus = 6;
+const run_bonus = 6;
+const gap_open = 3;
+const gap_extend = 1;
+const none = std.math.minInt(i32) / 2;
+
+fn wordByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte >= 128;
+}
+
+fn bonusAt(candidate: []const u8, at: usize) i32 {
+    if (at == 0) return boundary_bonus;
+    const before = candidate[at - 1];
+    const here = candidate[at];
+    if (!wordByte(before)) return boundary_bonus;
+    if (std.ascii.isLower(before) and std.ascii.isUpper(here)) return transition_bonus;
+    if (std.ascii.isDigit(before) != std.ascii.isDigit(here) and here < 128 and before < 128) return transition_bonus;
+    return 0;
+}
+
+pub fn match(query: []const u8, candidate_bytes: []const u8) ?Hit {
+    const candidate = candidate_bytes[0..@min(candidate_bytes.len, max_candidate_bytes)];
+    var hit: Hit = .{ .score = 0, .marked = .empty };
+    var words = std.mem.tokenizeAny(u8, query, " \t");
+    var any = false;
+    while (words.next()) |raw| {
+        var word: [max_word_bytes]u8 = undefined;
+        var len: usize = 0;
+        for (raw) |byte| if (wordByte(byte) and len < word.len) {
+            word[len] = std.ascii.toLower(byte);
+            len += 1;
+        };
+        if (len == 0) continue;
+        any = true;
+        hit.score += best(word[0..len], candidate, &hit.marked) orelse return null;
+    }
+    return if (any) hit else .{ .score = 0, .marked = .empty };
+}
+
+fn best(word: []const u8, candidate: []const u8, marked: *Marked) ?i32 {
+    const n = candidate.len;
+    if (word.len > n) return null;
+    var score: [max_word_bytes][max_candidate_bytes]i32 = undefined;
+    var from: [max_word_bytes][max_candidate_bytes]u16 = undefined;
+    for (word, 0..) |want, i| {
+        var gap: i32 = none;
+        var gap_from: u16 = 0;
+        for (0..n) |j| {
+            if (i > 0 and j > 1) {
+                const opened = score[i - 1][j - 2] - gap_open;
+                if (opened > gap - gap_extend) {
+                    gap = opened;
+                    gap_from = @intCast(j - 2);
+                } else gap -= gap_extend;
+            }
+            score[i][j] = none;
+            if (std.ascii.toLower(candidate[j]) != want) continue;
+            const own = base + bonusAt(candidate, j);
+            if (i == 0) {
+                score[i][j] = own;
+                from[i][j] = 0;
+                continue;
+            }
+            if (j == 0) continue;
+            const ran = if (score[i - 1][j - 1] > none) score[i - 1][j - 1] + run_bonus else none;
+            if (ran >= gap and ran > none) {
+                score[i][j] = own + ran;
+                from[i][j] = @intCast(j - 1);
+            } else if (gap > none / 2 and bonusAt(candidate, j) > 0) {
+                score[i][j] = own + gap;
+                from[i][j] = gap_from;
+            }
+        }
+    }
+    const last = word.len - 1;
+    var end: usize = 0;
+    var top: i32 = none;
+    for (0..n) |j| if (score[last][j] > top) {
+        top = score[last][j];
+        end = j;
+    };
+    if (top <= none) return null;
+    var i = last;
+    var j = end;
+    while (true) {
+        marked.set(j);
+        if (i == 0) break;
+        j = from[i][j];
+        i -= 1;
+    }
+    return top;
+}
+
+test "a query matches when each word's letters appear in order, case-blind, punctuation ignored, words in any order, and every jump lands on a word start" {
+    const Case = struct { query: []const u8, candidate: []const u8, marks: ?[]const []const u8 };
+    for ([_]Case{
+        .{ .query = "gpt61", .candidate = "gpt-6.1-terra", .marks = &.{ "gpt", "6", "1" } },
+        .{ .query = "sol 62", .candidate = "gpt-6.2-sol", .marks = &.{ "6", "2", "sol" } },
+        .{ .query = "6.2 SOL", .candidate = "gpt-6.2-sol", .marks = &.{ "6", "2", "sol" } },
+        .{ .query = "sol62", .candidate = "gpt-6.2-sol", .marks = null },
+        .{ .query = "terra", .candidate = "gpt-6.1-terra", .marks = &.{"terra"} },
+        .{ .query = "rt", .candidate = "reload-tools", .marks = &.{ "r", "t" } },
+        .{ .query = "rt", .candidate = "result", .marks = null },
+        .{ .query = "astra", .candidate = "auto/mistralai/mistral-medium", .marks = null },
+        .{ .query = "stral", .candidate = "auto/mistralai", .marks = &.{"stral"} },
+        .{ .query = "qwenmax", .candidate = "alibaba/qwen-max", .marks = &.{ "qwen", "max" } },
+        .{ .query = "xyz", .candidate = "reload-tools", .marks = null },
+        .{ .query = "", .candidate = "anything", .marks = &.{} },
+        .{ .query = " -. ", .candidate = "anything", .marks = &.{} },
+        .{ .query = "toolsx", .candidate = "tools", .marks = null },
+    }) |case| {
+        const found = match(case.query, case.candidate) orelse {
+            try std.testing.expect(case.marks == null);
+            continue;
+        };
+        var spans = found.spans();
+        for (case.marks.?) |want| {
+            const span = spans.next() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(want, case.candidate[span.start..][0..span.len]);
+        }
+        try std.testing.expect(spans.next() == null);
+    }
+}
+
+test "word starts and unbroken runs outscore scattered letters" {
+    const Case = struct { query: []const u8, better: []const u8, worse: []const u8 };
+    for ([_]Case{
+        .{ .query = "sol", .better = "gpt-6.1-sol", .worse = "console" },
+        .{ .query = "terra", .better = "gpt-6.1-terra", .worse = "subterranean" },
+        .{ .query = "gpt61", .better = "gpt-6.1-sol", .worse = "gpt-6-v1" },
+    }) |case| {
+        const better = match(case.query, case.better).?;
+        const worse = match(case.query, case.worse).?;
+        try std.testing.expect(better.score > worse.score);
+    }
+}

@@ -203,6 +203,7 @@ const cores = .{
     .{ "file_excerpt.zig", @import("file_excerpt.zig") },
     .{ "find_tools_words.zig", @import("find_tools_words.zig") },
     .{ "first_line.zig", @import("first_line.zig") },
+    .{ "fuzzy_match.zig", @import("fuzzy_match.zig") },
     .{ "github_discussion.zig", @import("github_discussion.zig") },
     .{ "github_discussion_compare.zig", @import("github_discussion_compare.zig") },
     .{ "github_observation.zig", @import("github_observation.zig") },
