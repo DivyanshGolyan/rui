@@ -170,7 +170,6 @@ pub const pending = .{
     "FileNotFound",
     "FixtureCredentialPathRequired",
     "HomeRequired",
-    "HostInstanceChanged",
     "HostInvocationFailed",
     "HostLaunchFailed",
     "HostModelUnavailable",

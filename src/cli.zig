@@ -26,6 +26,7 @@ const cli_args = @import("cli_args.zig");
 const cli_invocation = @import("cli_invocation.zig");
 const store_target = @import("store_target.zig");
 const configure_outcome = @import("configure_outcome.zig");
+const host_pause = @import("host_pause.zig");
 const configure_input = @import("configure_input.zig");
 const json_ascii = @import("json_ascii.zig");
 const client = @import("client.zig");
@@ -1328,20 +1329,11 @@ fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.Inst
         stderr.diagnostic("rui: pause reply unconfirmed ({s}); inspect this Store and retry only the same --instance target. Do not target a replacement implicitly.\n", .{@tagName(caller_error.of(@as(anyerror, err)))});
         return err;
     };
-    switch (outcome) {
-        .acknowledged => try reportPause(io, selected, paths.store_identity.slice(), &hex, product_defaults.host_shutdown_seconds * std.time.ns_per_s, drain_seconds != null),
-        .draining => |until_unix_ms| {
-            const now_ms: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).toMilliseconds()));
-            const left_ns = (until_unix_ms -| now_ms) *| std.time.ns_per_ms;
-            try reportPause(io, selected, paths.store_identity.slice(), &hex, left_ns +| product_defaults.host_shutdown_seconds * std.time.ns_per_s, true);
-        },
-        .instance_changed => {
-            stderr.diagnostic("rui: Host instance changed; replacement was not paused. Inspect rui host status before any new intent.\n", .{});
-            return error.HostInstanceChanged;
-        },
-        .unavailable => {
-            stderr.diagnostic("rui: Host pause unavailable; shutdown/completion unconfirmed. Inspect rui host status; do not switch the retry target.\n", .{});
-            return error.HostStopUnconfirmed;
+    switch (host_pause.land(outcome, std.Io.Clock.real.now(io).toMilliseconds(), drain_seconds != null, product_defaults.host_shutdown_seconds * std.time.ns_per_s)) {
+        .retiring => |retiring| try reportPause(io, selected, paths.store_identity.slice(), &hex, retiring.within_ns, retiring.drained),
+        .refused => |refusal| {
+            stderr.diagnostic("{s}", .{refusal.words});
+            return refusal.err;
         },
     }
 }
@@ -2644,8 +2636,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     var captured = try takeCapture(step, client.captureConfigure(io, input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;
-    const tells_person = replay == .generated and interactive;
-    var admitted: ?bool = null;
+    var telling: configure_outcome.Telling = .of(replay == .generated, interactive);
     var reply_buffer: client.ReplyBuffer = .{};
     const reply = blk: {
         defer captured.close(io);
@@ -2653,24 +2644,24 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
         break :blk takeReply(step, sender.sendCaptured(&captured, .{ .map = init.environ_map }, &reply_buffer), &captured);
     } catch |err| {
         if (observed) |outcome| outcome.* = configure_outcome.failed(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, if (step.*) |where| where.mayHaveReachedHost() else false);
-        if (tells_person and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
+        if (telling.failure(err, saved.key.slice())) |report| reportConfigurationFailure(report);
         return err;
     };
     if (observed) |outcome| outcome.* = configure_outcome.of(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, reply.answer);
-    if (tells_person) admitted = @import("mutation_answer.zig").admitted(reply.answer);
-    writeMutationReply(io, reply, if (tells_person) .interactive_configuration else .json, replay) catch |err| {
-        if (tells_person and err != error.CallerFailure) reportConfigurationFailure(err, admitted, saved.key.slice());
+    telling.heard(reply.answer);
+    writeMutationReply(io, reply, if (telling.toPerson()) .interactive_configuration else .json, replay) catch |err| {
+        if (telling.failure(err, saved.key.slice())) |report| reportConfigurationFailure(report);
         return err;
     };
-    if (tells_person) if (requester.cancellation) |token| if (token.stopped.load(.acquire)) {
-        stderr.diagnostic("rui: Configuration {s}; use rui request inspect {s} to inspect the same saved admission.\n", .{ configure_outcome.verdict(admitted.?), saved.key.slice() });
+    if (requester.cancellation) |token| if (telling.stopped(token.stopped.load(.acquire))) |verdict| {
+        stderr.diagnostic("rui: Configuration {s}; use rui request inspect {s} to inspect the same saved admission.\n", .{ verdict, saved.key.slice() });
     };
     return reply.isAccepted();
 }
 
-fn reportConfigurationFailure(err: anyerror, admitted: ?bool, key: []const u8) void {
-    if (admitted == null) recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
-    stderr.diagnostic("{f}", .{configure_outcome.FailureReport{ .admitted = admitted, .code = @tagName(caller_error.of(err)), .key = key }});
+fn reportConfigurationFailure(report: configure_outcome.FailureReport) void {
+    if (report.unconfirmed()) recordExit(caller_exit.forCode(.unconfirmed, .reply_unconfirmed));
+    stderr.diagnostic("{f}", .{report});
 }
 
 const StartMessage = struct {

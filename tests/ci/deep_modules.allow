@@ -93,8 +93,6 @@ shell-decision ModelLists.publishGeneration 12
 shell-root Overview.appEvent 77 the app tick; a fixed script of pumps, each feeding one core event
 shell-decision Overview.appNext 18
 shell-decision Overview.deliver 34
-shell-decision Overview.printFailure 11
-shell-decision Overview.restoreRelaunch 11
 shell-root Overview.run 73 terminal app startup and teardown; owns the screen, scratch and app lifetimes
 shell-decision Overview.sweepImages 11
 shell-decision SessionFrontend.afterInput 14
@@ -113,7 +111,7 @@ shell-decision chatgpt_plan_login.login 23
 shell-decision cli.LaunchFixture.observe 17
 shell-decision cli.LaunchFixture.read 30
 shell-decision cli.configure 13
-shell-decision cli.configureCaptured 18
+shell-decision cli.configureCaptured 13
 shell-decision cli.host 16
 shell-decision cli.login 12
 shell-root cli.main 72 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
@@ -126,7 +124,7 @@ shell-decision cli.sessions 16
 shell-decision cli.setup 22
 shell-decision client.Capture.writeConfiguration 12
 shell-decision client.Capture.writeInputFile 24
-shell-decision client.connectRequest 19
+shell-decision client.connectRequest 17
 shell-decision client.discoverUpgradeHosts 39
 shell-decision client.runCapture 25
 shell-decision client.writeMessageRequest 39

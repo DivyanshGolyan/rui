@@ -97,10 +97,65 @@ pub fn verdict(admission: ?bool) []const u8 {
     return if (accepted) "accepted; do not resubmit it" else "rejected";
 }
 
+pub const Telling = struct {
+    person: bool,
+    admitted: ?bool = null,
+
+    pub fn of(generated: bool, interactive: bool) Telling {
+        return .{ .person = generated and interactive };
+    }
+
+    pub fn toPerson(self: Telling) bool {
+        return self.person;
+    }
+
+    pub fn heard(self: *Telling, answer: Answer) void {
+        if (self.person) self.admitted = mutation_answer.admitted(answer);
+    }
+
+    pub fn failure(self: Telling, err: anyerror, key: []const u8) ?FailureReport {
+        if (!self.person or err == error.CallerFailure) return null;
+        return .{ .admitted = self.admitted, .code = @tagName(@import("caller_error.zig").of(err)), .key = key };
+    }
+
+    pub fn stopped(self: Telling, stop_requested: bool) ?[]const u8 {
+        if (!self.person or !stop_requested) return null;
+        return verdict(self.admitted);
+    }
+};
+
+test "an interactive configure the person generated tells them its failure, unless the caller already spoke, and the verdict when stopped" {
+    const key = "01234567-89ab-4cde-8012-0123456789ab";
+    const accepted: Answer = .{ .result = .{ .accepted = .model_interruption }, .replayed = false };
+    const rejected: Answer = .{ .result = .{ .rejected = .{} }, .replayed = false };
+    const unsettled: Answer = error.InvalidResponse;
+    const Row = struct { generated: bool, interactive: bool, answer: ?Answer, err: anyerror, stop: bool, report: ?FailureReport, stopped: ?[]const u8 };
+    for ([_]Row{
+        .{ .generated = false, .interactive = false, .answer = accepted, .err = error.IncompatibleHost, .stop = true, .report = null, .stopped = null },
+        .{ .generated = true, .interactive = false, .answer = accepted, .err = error.IncompatibleHost, .stop = true, .report = null, .stopped = null },
+        .{ .generated = false, .interactive = true, .answer = accepted, .err = error.IncompatibleHost, .stop = true, .report = null, .stopped = null },
+        .{ .generated = true, .interactive = true, .answer = null, .err = error.IncompatibleHost, .stop = false, .report = .{ .admitted = null, .code = "host_incompatible", .key = key }, .stopped = null },
+        .{ .generated = true, .interactive = true, .answer = null, .err = error.CallerFailure, .stop = true, .report = null, .stopped = "not confirmed; do not replace uncertain work" },
+        .{ .generated = true, .interactive = true, .answer = accepted, .err = error.IncompatibleHost, .stop = true, .report = .{ .admitted = true, .code = "host_incompatible", .key = key }, .stopped = "accepted; do not resubmit it" },
+        .{ .generated = true, .interactive = true, .answer = accepted, .err = error.CallerFailure, .stop = false, .report = null, .stopped = null },
+        .{ .generated = true, .interactive = true, .answer = rejected, .err = error.StoreAccessFailed, .stop = true, .report = .{ .admitted = false, .code = "store_unavailable", .key = key }, .stopped = "rejected" },
+        .{ .generated = true, .interactive = true, .answer = unsettled, .err = error.IncompatibleHost, .stop = true, .report = .{ .admitted = null, .code = "host_incompatible", .key = key }, .stopped = "not confirmed; do not replace uncertain work" },
+    }) |row| {
+        var telling: Telling = .of(row.generated, row.interactive);
+        if (row.answer) |answer| telling.heard(answer);
+        try std.testing.expectEqualDeep(row.report, telling.failure(row.err, key));
+        try std.testing.expectEqualDeep(row.stopped, telling.stopped(row.stop));
+    }
+}
+
 pub const FailureReport = struct {
     admitted: ?bool,
     code: []const u8,
     key: []const u8,
+
+    pub fn unconfirmed(self: FailureReport) bool {
+        return self.admitted == null;
+    }
 
     pub fn format(self: FailureReport, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("rui: Configuration {s} ({s}). ", .{ verdict(self.admitted), self.code });
