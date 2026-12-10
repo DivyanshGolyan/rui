@@ -597,6 +597,11 @@ pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []cons
     return error.TestUnexpectedResult;
 }
 
+pub fn reloadIdentities(storage: *Store) !void {
+    try store_core.reloadIdentitiesForTesting(storage);
+    try rederiveHeads(storage);
+}
+
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
     const edits = &storage.identities().hand_edits;
@@ -608,6 +613,9 @@ fn rederiveHeads(storage: *Store) !void {
     const arena = arena_state.allocator();
     const sessions = try tableRows(storage, arena, "session");
     const turns = try tableRows(storage, arena, "turn");
+    const admissions = try tableRows(storage, arena, "admission");
+    const input_ref_at = columnIndex(admissions.names, "session_ref");
+    const bound_at = columnIndex(admissions.names, "turn_id");
     const ref_at = columnIndex(sessions.names, "session_ref");
     const head_at = columnIndex(sessions.names, "head");
     const turn_ref_at = columnIndex(turns.names, "session_ref");
@@ -620,7 +628,10 @@ fn rederiveHeads(storage: *Store) !void {
         const open_turn = for (turns.rows) |turn| {
             if (turn[outcome_at] == null and std.mem.eql(u8, turn[turn_ref_at].?, ref)) break true;
         } else false;
-        if (!open_head and !open_turn) continue;
+        const waiting = for (admissions.rows) |input| {
+            if (input[bound_at] == null and std.mem.eql(u8, input[input_ref_at].?, ref)) break true;
+        } else false;
+        if (!open_head and !open_turn and !waiting) continue;
         try ids.append(arena, ref[0..change_ring.id_bytes].*);
         try stored.append(arena, row[head_at]);
     }

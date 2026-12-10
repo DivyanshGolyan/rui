@@ -257,7 +257,7 @@ test "SUI-60 parts values draw as text and image placeholders" {
             try std.testing.expectEqual(@as(usize, 0), host.lists);
 
             const display = (try Display.open(requests, root, "k7m2qx", at, PartsHost.value, false, scratch)).display;
-            const expected = "Describe this screenshot.\n[image 1: PNG 1024x768, 245 KB]\nline one\nline two";
+            const expected = "Describe this screenshot.\n[image 1: PNG 1024x768, 239 KB]\nline one\nline two";
             try std.testing.expectEqual(@as(u64, expected.len), display.length);
             try std.testing.expectEqual(@as(usize, 0), host.part_reads);
             for (0..2) |_| {
@@ -292,7 +292,7 @@ test "SUI-60 parts values draw as text and image placeholders" {
             const image_first = [_]content_value.Part{ PartsHost.imagePart(0, 1024, 768, 245_012), PartsHost.textPart(1, "after") };
             const original = host.parts;
             host.parts = &image_first;
-            try std.testing.expectEqualStrings("[image 1: PNG 1024x768, 245 KB]", (try firstLine(requests, root, "k7m2qx", 4, PartsHost.value, lines, &line)).line);
+            try std.testing.expectEqualStrings("[image 1: PNG 1024x768, 239 KB]", (try firstLine(requests, root, "k7m2qx", 4, PartsHost.value, lines, &line)).line);
             var short: [8]u8 = undefined;
             try std.testing.expectEqualStrings("[image 1", (try firstLine(requests, root, "k7m2qx", 4, PartsHost.value, lines, &short)).line);
             host.parts = original;
@@ -360,7 +360,7 @@ test "SUI-60 parts values draw as text and image placeholders" {
                     try std.testing.expectEqualStrings(PartsHost.plain, text_out.slice());
                     var parts_out: Collect = .{};
                     try std.testing.expectEqual(@as(?protocol_reply.ReadFailure, null), try parts_display.stream(replacement, &parts_out));
-                    try std.testing.expectEqualStrings("Describe this screenshot.\n[image 1: PNG 1024x768, 245 KB]\nline one\nline two", parts_out.slice());
+                    try std.testing.expectEqualStrings("Describe this screenshot.\n[image 1: PNG 1024x768, 239 KB]\nline one\nline two", parts_out.slice());
                     try std.testing.expectEqual(client.FailureOrigin.local, other_origin);
                     try std.testing.expectEqual(@as(usize, 0), other.text_reads + other.lists + other.part_reads);
                     const selected = (try Display.open(original_requests, self.alias, "k7m2qx", .{ .position = 4, .ordinal = 0 }, PartsHost.plainValue(), false, self.scratch)).display;

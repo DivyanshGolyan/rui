@@ -14,6 +14,8 @@ pub const Statement = *opaque {};
 pub const Control = @import("write_batch.zig").Control;
 
 pub const ControlError = Failure;
+pub const Marks = [schema.issued_identities.len]u64;
+pub const issued_identities = schema.issued_identities;
 
 pub const Failure = error{
     StoreConnectionLost,
@@ -40,6 +42,7 @@ pub const Failure = error{
     TooManyPositionClaims,
     ContentNotInserted,
     ColumnRuleRefused,
+    CheckFailedAfterCommit,
 };
 
 pub const ContentHost = struct {
@@ -87,6 +90,13 @@ pub const Engine = union(Kind) {
             .sqlite => |*s| .{ .sqlite = s.diagnostic() },
             .mysql => |*s| .{ .mysql = s.diagnostic() },
         };
+    }
+
+    pub inline fn trackIssued(e: *Engine, next: *const Marks) void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| s.trackIssued(next),
+        }
     }
 
     pub inline fn batches(e: *const Engine) bool {
@@ -140,11 +150,25 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn guard(e: *Engine, comptime at_most: bool, rows: u64, commit_may_ride: bool) bool {
+    pub inline fn commitSent(e: *const Engine) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.guard(at_most, rows, commit_may_ride),
+            .mysql => |*s| s.commitSent(),
         };
+    }
+
+    pub inline fn fenceAfterCommit(e: *Engine) Failure {
+        return switch (e.*) {
+            .sqlite => unreachable,
+            .mysql => |*s| s.fenceAfterCommit(),
+        };
+    }
+
+    pub inline fn keepCommitOut(e: *Engine) void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| s.keepCommitOut(),
+        }
     }
 
     pub inline fn appendCommit(e: *Engine) bool {

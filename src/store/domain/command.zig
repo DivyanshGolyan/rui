@@ -1781,6 +1781,7 @@ pub const StopSession = struct {
         const stop_position = try positions.take(1);
         const seq = try queueStop(r, key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = found.owed_cause != null, .action_cutoff = found.action_cutoff });
         if (selection.selected_turn_id) |turn| positions.event(.{ .turn_selected = .{ .turn = turn } });
+        positions.event(.{ .inputs_taken = .{ .through = selection.admission_cutoff } });
         if (t.input.archive) {
             r.write(clear_pin, .{ .session = head.* });
             archive_membership.archive(r, head.*, seq);
@@ -2112,7 +2113,11 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
                         .unpin => r.write(clear_pin, .{ .session = session }),
                     }
                 },
-                .session_retry => r.write(sourced_input.admit_retry, .{ .admission_id = try r.identity(.admission_id), .session = session, .key = key, .retry_turn_id = request.retry_offer }),
+                .session_retry => {
+                    const admission_id = try r.identity(.admission_id);
+                    r.write(sourced_input.admit_retry, .{ .admission_id = admission_id, .session = session, .key = key, .retry_turn_id = request.retry_offer });
+                    (try r.positions(session)).event(.{ .input_admitted = .{ .admission = admission_id } });
+                },
                 else => unreachable,
             }
         }

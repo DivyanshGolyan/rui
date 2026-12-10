@@ -93,7 +93,9 @@ pub const Final = struct {
 
 pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, content_id: u64) !u64 {
     const admission_id = try a.identity(.admission_id);
-    const position = try (try a.positions(target.*)).take(1);
+    const positions = try a.positions(target.*);
+    const position = try positions.take(1);
+    positions.event(.{ .input_admitted = .{ .admission = admission_id } });
     const source_kind = @backingInt(source.kind());
     switch (source) {
         .action_final => |final| a.write(admit_action_final, .{

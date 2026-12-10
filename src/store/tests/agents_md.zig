@@ -415,7 +415,7 @@ test "a content row a database team deleted keeps its identity when the Store re
             const before = try shared_fixtures.renderTestingRequest(&storage, projected, &before_buffer);
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
 
-            try store_core.reloadIdentitiesForTesting(&storage);
+            try store_testing.reloadIdentities(&storage);
             try submit(&storage, &tmp, session.slice(), .{ .key = "agents-reissue-later", .text = later, .capture = .{ .bound = .{} } });
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{content_id}));
 
