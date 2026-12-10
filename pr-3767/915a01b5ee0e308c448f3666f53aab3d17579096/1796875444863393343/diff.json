@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-working",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-working",
+        "size": "140x40",
+        "files": {
+          "png": "chat-working@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "13b-working: owns its slow Turn; leaves the retry transcript unchanged",
+        "cells_sha256": "f97c8876bfd1db7f831a47e4dfee0b96deb6ecb552d5647ecb820bd968519f85"
+      }
+    },
+    {
+      "name": "chat-working",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-working",
+        "size": "46x30",
+        "files": {
+          "png": "chat-working@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "13b-working: owns its slow Turn; leaves the retry transcript unchanged",
+        "cells_sha256": "a901d064788a8e621d1e0e2b46b2761ca1e0bdf79dd7b2ff9a96479422d3e1cf"
+      }
+    },
+    {
+      "name": "tools-group",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tools-group",
+        "size": "140x40",
+        "files": {
+          "png": "tools-group@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "A click on the running line opens its batch: every call of that batch, oldest first, above the tail row",
+        "cells_sha256": "78a9b3f2033d31b8294c8af4e594310f8d6e2cdf64e302b7a8e39b1eea4d6e10"
+      }
+    },
+    {
+      "name": "tools-group",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tools-group",
+        "size": "46x30",
+        "files": {
+          "png": "tools-group@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "A click on the running line opens its batch: every call of that batch, oldest first, above the tail row",
+        "cells_sha256": "efd81a44943633ea88b266d270336dd5e014ddf6d35b39e4d0f8d00bcacb4604"
+      }
+    },
+    {
+      "name": "background-list",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "140x40",
+        "files": {
+          "png": "background-list@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "d2ff803a4192450317209c5edba6946e729aa8fee58b618cefabe9fcad54a551"
+      }
+    },
+    {
+      "name": "background-list",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "46x30",
+        "files": {
+          "png": "background-list@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "1a88ff1ea42ca30d0f4680c3ff516686a8b2c9a65e62779b7ae5d733bf2e6952"
+      }
+    },
+    {
+      "name": "timer-approval",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "timer-approval",
+        "size": "140x40",
+        "files": {
+          "png": "timer-approval@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "The built-in timer asks for normal Action approval with its exact interval and reminder",
+        "cells_sha256": "7ee927c72c5b7c9758cdbbad6ce8f3bf62c6e807ed2c3c916e7b4f50380701f4"
+      }
+    },
+    {
+      "name": "timer-approval",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "timer-approval",
+        "size": "46x30",
+        "files": {
+          "png": "timer-approval@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "The built-in timer asks for normal Action approval with its exact interval and reminder",
+        "cells_sha256": "0ec684f1fbd442c709307ef3abb73c42b178975a717fd63e9773b39f007c9be7"
+      }
+    },
+    {
+      "name": "settings-connections-signed-in",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-in",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-signed-in@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "Settings Connections reference for a signed-in device-code connection: its account email, when its usage was read, and each window's part used, read from the fixture's usage endpoint",
+        "cells_sha256": "e640ddf7e60de86dae0008bd1d7f45b305093371323f69e30579c3d2b71c0e3a"
+      }
+    },
+    {
+      "name": "settings-connections-signed-in",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-in",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-signed-in@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "915a01b5ee0e308c448f3666f53aab3d17579096",
+        "note": "Settings Connections reference for a signed-in device-code connection: its account email, when its usage was read, and each window's part used, read from the fixture's usage endpoint",
+        "cells_sha256": "d3919288e654c258cc465f69d7c222a78347611d661727e3885f5368c865156f"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
