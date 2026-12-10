@@ -129,7 +129,9 @@ fn edit(self: *Self, field: Field, input: vxfw.Event, pasting: bool) Editor.KeyO
     return change;
 }
 
-fn back(self: *Self) void {
+pub fn back(self: *Self) void {
+    if (self.form.submitted or self.form.paste != .idle) return;
+    if (self.panel.choosing()) return self.panel.closeChoice();
     const form = self.before_removal orelse return self.cancel();
     self.before_removal = null;
     self.form = form;
@@ -170,7 +172,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press) {
         const key = input.key_press;
         if (key.matchExact(vaxis.Key.escape, .{}) or key.matchExact('g', .{ .ctrl = true })) {
-            if (self.panel.choosing()) self.panel.closeChoice() else self.back();
+            self.back();
             return ctx.consumeAndRedraw();
         }
         if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
