@@ -432,7 +432,7 @@ def main():
             output, errors = inspector.communicate(timeout=5)
             assert inspector.returncode == 0 and json.loads(output)["session"]["reference"] == session, (output, errors)
             inspector = None
-            assert host.wait(timeout=10) != 0
+            assert host.wait(timeout=10) == 0
             stop_process(host)
             diagnostics = None
             host = None
@@ -459,7 +459,7 @@ def main():
             notice = current_cli.stderr
             assert notice.startswith("rui: pause interrupts all work in this Store until a Host starts again. Retry only this exact target: rui host pause --store "), current_cli
             assert notice.endswith(f" --instance {newer}\n") and notice.count("\n") == 1, current_cli
-            assert replacement.wait(timeout=10) != 0
+            assert replacement.wait(timeout=10) == 0
             replacement.stdout.close()
             replacement.stderr.close()
             replacement = None
