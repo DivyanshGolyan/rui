@@ -110,7 +110,7 @@ pub const max_dot_bytes = max: {
 const duration_text = @import("duration_text.zig");
 const max_span_bytes = duration_text.max_two_bytes;
 const max_retry_seconds = std.math.divCeil(u64, std.math.maxInt(u64), ms_per_s) catch unreachable;
-pub const max_clock_bytes = " ".len + max_dot_bytes + @max(" ".len + max_span_bytes, std.fmt.count(" retry {d} in {d}s", .{ session_work.max_retried_attempt, max_retry_seconds }));
+pub const max_clock_bytes = " ".len + max_dot_bytes + @max(" ".len + max_span_bytes, std.fmt.count(" retry {d} in ", .{session_work.max_retried_attempt}) + max_span_bytes);
 
 pub const Form = enum { conversation, row };
 
@@ -122,10 +122,14 @@ pub fn clockText(buffer: *[max_clock_bytes]u8, clock: Clock, form: Form, script:
             var span: [max_span_bytes]u8 = undefined;
             break :elapsed std.fmt.bufPrint(buffer, " {s} {s}", .{ set.dot, duration_text.two(&span, seconds) }) catch unreachable;
         },
-        .retry => |retry| if (form == .row)
-            std.fmt.bufPrint(buffer, " {s} retry in {d}s", .{ set.dot, retry.seconds }) catch unreachable
-        else
-            std.fmt.bufPrint(buffer, " {s} retry {d} in {d}s", .{ set.dot, retry.attempt, retry.seconds }) catch unreachable,
+        .retry => |retry| retry: {
+            var span: [max_span_bytes]u8 = undefined;
+            const wait = duration_text.two(&span, retry.seconds);
+            break :retry if (form == .row)
+                std.fmt.bufPrint(buffer, " {s} retry in {s}", .{ set.dot, wait }) catch unreachable
+            else
+                std.fmt.bufPrint(buffer, " {s} retry {d} in {s}", .{ set.dot, retry.attempt, wait }) catch unreachable;
+        },
     };
 }
 
@@ -192,6 +196,7 @@ test "SUI-48 work line presents every work state" {
         .{ .state = .{ .working = .{ .since = test_now_s - 12, .compaction = true } }, .conversation = "◝ Compacting · 12s", .row = "Compacting", .ascii = "Compacting" },
         .{ .state = retry, .conversation = "◝ Rate limited · retry 2 in 18s", .row = "Rate limited · retry in 18s", .ascii = "Rate limited - retry in 18s", .tone = .attention },
         .{ .state = .{ .retrying = .{ .since = test_now_s, .due_at_ms = test_now_ms + 1, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_503"), .attempt = 1 } }, .conversation = "◝ Provider error · retry 1 in 1s", .row = "Provider error · retry in 1s", .ascii = "Provider error - retry in 1s", .tone = .attention },
+        .{ .state = .{ .retrying = .{ .since = test_now_s, .due_at_ms = test_now_ms + 125_000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_503"), .attempt = 3 } }, .conversation = "◝ Provider error · retry 3 in 2m 5s", .row = "Provider error · retry in 2m 5s", .ascii = "Provider error - retry in 2m 5s", .tone = .attention },
         .{ .state = .{ .bash = .{ .since = test_now_s - 42, .call = 1, .description = bounded(session_work.max_description_bytes, "Run zig build test-store"), .running = 1, .approvals = 0 } }, .conversation = "◝ Run zig build test-store · 42s", .row = "Run zig build test-store", .ascii = "Run zig build test-store" },
         .{ .state = .{ .bash = .{ .since = test_now_s - 72, .call = 0, .description = null, .running = 2, .approvals = 1 } }, .conversation = "◝ Running a command · 1m 12s", .row = "Running a command", .ascii = "Running a command" },
         .{ .state = .{ .approval = .{ .since = test_now_s - 3 * 3600 - 5 * 60 } }, .conversation = "● Needs approval · 3h 5m", .row = "Needs approval", .ascii = "Needs approval", .tone = .attention },
