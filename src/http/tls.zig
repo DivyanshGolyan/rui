@@ -69,7 +69,7 @@ pub fn handshake(ssl: *c.SSL) Progress {
     };
 }
 
-/// No selection is HTTP/1.1, the protocol every https origin speaks without ALPN.
+/// TLS: no ALPN selection is HTTP/1.1, the protocol every https origin speaks without ALPN.
 pub fn negotiated(ssl: *c.SSL) policy.Protocol {
     var selected: [*c]const u8 = null;
     var selected_len: c_uint = 0;

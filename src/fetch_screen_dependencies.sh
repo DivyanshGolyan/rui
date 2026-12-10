@@ -13,7 +13,7 @@ test -n "$ghostty"
 fetch "$packages/$ghostty/build.zig.zon" "$packages" uucode
 fetch "$packages/$ghostty/build.zig.zon" "$packages" aro
 fetch "$packages/$ghostty/pkg/translate-c/build.zig.zon" "$packages" translate_c
-# Zig 0.17.1's build maker crashes downloading these lazy packages.
+# Zig 0.17.1: the build maker crashes downloading these lazy packages.
 for dependency in wuffs highway; do
     fetch "$packages/$ghostty/pkg/$dependency/build.zig.zon" "$packages" "$dependency"
 done

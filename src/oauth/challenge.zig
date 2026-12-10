@@ -1,6 +1,3 @@
-//! Reads the Bearer challenge an OAuth-protected resource sends in
-//! `WWW-Authenticate` (RFC 6750 §3): where its metadata lives (RFC 9728 §5.1),
-//! the scope it asks for, and why it refused.
 const std = @import("std");
 
 pub const Refusal = enum { invalid_request, invalid_token, insufficient_scope, other };
@@ -19,9 +16,7 @@ const Found = struct {
 
 pub const Error = error{ Malformed, NoSpace };
 
-/// The first Bearer challenge in `value`, a field value or every field line of
-/// it joined by ", " (RFC 9110 §5.3), or null when none is Bearer.
-/// Quoted values are unescaped into `buffer`, which the result borrows.
+/// RFC 9110 §5.3: a field's lines joined by ", " are one field value.
 pub fn bearer(value: []const u8, buffer: []u8) Error!?Challenge {
     var reader: Reader = .{ .text = value, .out = buffer };
     reader.skipSeparators();

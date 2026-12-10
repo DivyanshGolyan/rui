@@ -225,8 +225,8 @@ pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []cons
     return "SELECT source_stop.command_key FROM command source_stop WHERE " ++ rules.render(sessionStop(action, operation));
 }
 
-/// The command probe names `command_action`: almost every command row leaves `action_id` null, so MySQL's statistics
-/// give that index one distinct value and cost a keyed probe the same as reading the whole table.
+/// MySQL: statistics give an index on a column that is almost always null one distinct value,
+/// and cost a keyed probe the same as a full scan unless the index is named.
 pub fn directStop(comptime action: []const u8) rules.Expr {
     return rules.of("(EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id={action}.action_id) OR " ++
         "EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id={action}.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL))", .{ .action = action });
@@ -289,8 +289,14 @@ fn laneSql(comptime lane: ready_set.Lane) []const u8 {
     };
 }
 
+const packed_call_sql = "action.action_id*2+(CASE WHEN arguments.content_id IS NULL THEN 1 ELSE 0 END)";
+
+pub fn unpackCall(packed_call: u64) ready_set.Action {
+    return .{ .key = packed_call >> 1, .gone = packed_call & 1 == 1 };
+}
+
 pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane) []const u8 {
-    return "(SELECT min(action.action_id*2+(CASE WHEN arguments.content_id IS NULL THEN 1 ELSE 0 END)) " ++ ready_call_from_sql ++
+    return "(SELECT min(" ++ packed_call_sql ++ ") " ++ ready_call_from_sql ++
         "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
 }
 

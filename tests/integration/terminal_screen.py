@@ -383,7 +383,7 @@ FENCE_BASE = 0xF0000
 FENCES = 0xFFFE
 
 
-# Esc as an unambiguous key: a bare ESC byte followed by the fence would read as Alt+fence.
+# Terminals: a bare ESC byte followed by another key reads as Alt with that key.
 ESCAPE = b"\x1b[27u"
 
 

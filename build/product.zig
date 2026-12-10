@@ -680,7 +680,7 @@ fn componentLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
             module.addCMacro("YAML_VERSION_MINOR", "2");
             module.addCMacro("YAML_VERSION_PATCH", "5");
             for ([_][]const u8{ "api.c", "reader.c", "scanner.c", "parser.c", "loader.c", "writer.c", "emitter.c", "dumper.c" }) |source| {
-                // api.c uses POSIX strdup, exposed only for the dependency sources.
+                // libyaml: api.c calls POSIX strdup, which -std=c99 hides without _POSIX_C_SOURCE.
                 module.addCSourceFile(.{ .file = yaml.path(b.fmt("src/{s}", .{source})), .flags = &.{ "-std=c99", "-D_POSIX_C_SOURCE=200809L" } });
             }
         },

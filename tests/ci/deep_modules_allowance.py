@@ -10,9 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = "tests/ci/deep_modules.allow"
 DIAGNOSTIC = "tests/ci/deep_modules/Diagnostic.zig"
 RULES = "tests/ci/deep_modules"
-# The code the lints measure.
 SOURCES = "src"
-# The file that holds each lint's rule. A file holding two rules rewrites both when it changes.
 RULE_FILES = {
     "ModuleCycle.zig": ("module-cycle",),
     "Tangle.zig": ("tangle",),
@@ -23,7 +21,6 @@ RULE_FILES = {
     "ShellDecision.zig": ("shell-decision", "shell-root"),
 }
 CIRCLES = ("tangle", "module-cycle")
-# Lints whose entries end with the finding's size; an allowed size may shrink but never grow.
 MEASURED = ("shell-decision", "shell-root")
 REASONED = ("shell-root",)
 
@@ -33,8 +30,6 @@ def finding(lint):
 
 
 def measured(text):
-    """Each measured entry's allowed size, by (lint, key). A file written before sizes were recorded has none; once
-    any measured entry carries one, every measured entry must (the same `[0-9]+` grammar the lint reads)."""
     found = {}
     seen = set()
     unsized = []
@@ -89,8 +84,6 @@ def lint_names(source):
 
 
 def growth(trusted, current, known=None, rewritten=frozenset()):
-    """Each lint whose allowance grew past trusted main. A lint the merge base lacks, or whose rule this
-    change rewrites, may take any count: its findings moved because the rule moved, not the code."""
     if trusted is None:
         return []
     before, after = sizes(trusted), sizes(current)
@@ -114,8 +107,6 @@ def growth(trusted, current, known=None, rewritten=frozenset()):
 
 
 def measure_growth(before, after, known=None, rewritten=frozenset()):
-    """A measured entry whose size grew past trusted main, and a measured lint whose total size grew.
-    A lint trusted main recorded without sizes compares by entry count alone."""
     failures = []
     for lint in MEASURED:
         if (known is not None and lint not in known) or lint in rewritten:
@@ -146,12 +137,10 @@ def known_lints(root, base):
 
 
 def code(source):
-    """A Zig source without its comment lines and spacing: what a rule does, not how it is described."""
     return [" ".join(line.split()) for line in source.splitlines() if line.strip() and not line.strip().startswith("//")]
 
 
 def rewritten_rules(root, base):
-    """The lints whose rule this change rewrites: those whose rule file's code changed since the merge base."""
     lints = set()
     for name, owned in RULE_FILES.items():
         path = f"{RULES}/{name}"
@@ -163,8 +152,6 @@ def rewritten_rules(root, base):
 
 
 def mixed(rewritten, sources):
-    """A change that rewrites a rule lets that lint's entries grow, so it may not also change the code the lint
-    measures: then every count it moves is the rule's doing, and code changes always meet the ratchet."""
     if not rewritten or not sources:
         return []
     shown = ", ".join(sources[:3]) + (f" and {len(sources) - 3} more" if len(sources) > 3 else "")

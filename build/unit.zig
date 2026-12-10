@@ -166,9 +166,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         const reaching = unit_runner != null and reach_dir != null;
         const compile = b.addTest(.{
             .name = definition.name,
-            // Zig 0.17.1's x86-64 backend crashes (SIGSEGV) on the Store root of a collect build,
-            // so that one compile takes LLVM; rsql_table.py reads only its exports. A collect build
-            // is Debug, whose default backend on x86-64 is that same backend, so it is named here.
+            // Zig 0.17.1: the x86-64 backend, Debug's default there, crashes (SIGSEGV) on this compile.
             .use_llvm = if (reaching) true else if (target.result.cpu.arch == .x86_64) collecting_store else null,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),

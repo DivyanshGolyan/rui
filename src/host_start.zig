@@ -1748,7 +1748,7 @@ test "Host start resolves environment private file and saved credential sources"
     var private = try tmp.dir.createDirPathOpen(std.testing.io, "private", .{ .permissions = .fromMode(0o700) });
     defer private.close(std.testing.io);
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    // APFS rejects malformed UTF-8 filenames, so the created file uses valid UTF-8.
+    // APFS: rejects malformed UTF-8 filenames.
     const path = try std.fmt.allocPrint(arena.allocator(), "{s}/private/openai.key", .{root[0..try tmp.dir.realPath(std.testing.io, &root)]});
     try api_key.install(path, "file-key");
     try assign(settings, arena.allocator(), "providers.openai.key", "null", &failure);

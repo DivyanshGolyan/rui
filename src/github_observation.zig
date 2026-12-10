@@ -31,7 +31,7 @@ fn digest(v: Value) Invalid!watch.Digest {
     _ = std.fmt.hexToBytes(&out, s) catch return error.InvalidResponse;
     return out;
 }
-// GitHub timestamps are UTC and fixed-width. The decimal form preserves order.
+// GitHub: timestamps are UTC and fixed-width.
 fn timestamp(v: Value) Invalid!i64 {
     const s = try string(v);
     if (s.len != 20 or s[4] != '-' or s[7] != '-' or s[10] != 'T' or s[13] != ':' or s[16] != ':' or s[19] != 'Z') return error.InvalidResponse;
@@ -299,10 +299,10 @@ pub fn reviews(root: Value, head: watch.Digest, out: *Reviews) !Page {
     const items = try array(root);
     for (items) |item| {
         const state = try string(try field(item, "state"));
-        // Pending reviews have no submission timestamp and carry no decision.
+        // GitHub: pending reviews have no submission timestamp and carry no decision.
         if (std.mem.eql(u8, state, "PENDING")) continue;
         const decision: watch.ReviewDecision = if (std.mem.eql(u8, state, "APPROVED")) .approved else if (std.mem.eql(u8, state, "CHANGES_REQUESTED")) .changes_requested else if (std.mem.eql(u8, state, "DISMISSED")) .dismissed else if (std.mem.eql(u8, state, "COMMENTED")) .comment else return error.InvalidResponse;
-        // GitHub reports a deleted account's review with a null user.
+        // GitHub: reports a deleted account's review with a null user.
         const user_value = try field(item, "user");
         var buf: [20]u8 = undefined;
         const user = if (user_value == .null) "ghost" else std.fmt.bufPrint(&buf, "{d}", .{try number(try field(user_value, "id"))}) catch unreachable;
@@ -357,7 +357,7 @@ test "a page that names a check or review already listed repeats it" {
         .{ .items = &.{ check.run(1), check.run(2) }, .start = 0, .repeats = false },
         .{ .items = &.{ check.run(1), check.run(1) }, .start = 0, .repeats = true },
         .{ .items = &.{ check.run(1), check.run(2), check.run(1) }, .start = 2, .repeats = true },
-        // A check run and a commit status may share an id.
+        // GitHub: a check run and a commit status may share an id.
         .{ .items = &.{ check.run(1), check.status(1) }, .start = 1, .repeats = false },
         .{ .items = &.{ check.status(1), check.status(1) }, .start = 1, .repeats = true },
         .{ .items = &.{ check.run(1), check.run(1), check.run(2) }, .start = 2, .repeats = false },

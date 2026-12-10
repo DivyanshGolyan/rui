@@ -155,7 +155,6 @@ pub const Tuning = struct {
     admitted_directory: ?[]const u8 = null,
     settings_digest: ?settings_handoff.Digest = null,
     home: ?[]const u8 = null,
-    /// Where the person's MCP sign-ins are kept; null when the Host has no such directory.
     mcp_sign_ins: ?[]const u8 = null,
     github_environment: ?*const std.process.Environ.Map = null,
     limits: Limits = .{},
@@ -272,9 +271,6 @@ pub const HookProgress = struct {
 
 pub const Phase = enum(u8) { open, fenced, ending, stopping };
 
-/// What a dispatch fence reports. `error.StoreFenced` only echoes a Store fence that another
-/// reader's own failure caused, so an echo that moved the phase first leaves that reader's
-/// failure its line: the operator always sees the cause, not just whichever thread came first.
 pub const FenceLine = enum { none, first, cause };
 
 pub fn fenceLine(previous: Phase, target: Phase, echo: bool, echo_fenced: bool) FenceLine {
@@ -313,11 +309,7 @@ pub const Lifecycle = struct {
     intake_wake: ?std.posix.fd_t = null,
     launch_mutex: std.Io.Mutex = .init,
     diagnostics: ?*HostDiagnostics = null,
-    /// Whether the fence that moved `phase` last was only a StoreFenced echo; guarded by `launch_mutex`.
     echo_fenced: bool = false,
-    /// The Store's redo flag (`Store.redoFlag`): set while the Store has given up a lost
-    /// connection's unsaved writes and the execution loop has not yet dropped what it built on
-    /// them. Nothing launches then, and a Store failure the loop meets is the redo's, not a fence.
     store_redo: ?*const std.atomic.Value(bool) = null,
 
     pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {

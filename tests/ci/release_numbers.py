@@ -137,9 +137,8 @@ def touches_mysql_migration(paths, contents):
     return any(path not in contents or code_changed(*contents[path]) for path in sources)
 
 
-# MySQL migration SQL, not the SQLite text beside it. A search of CHECK_CLAUSE by a needle with a quote character
-# never matches on MySQL 8.4, which stores each literal with a charset introducer (_utf8mb4'provider') and escapes its
-# quotes, so the generated DDL is NULL and PREPARE refuses it with 1064. PR CI runs SQLite only, so this reached Promote.
+# MySQL 8.4: CHECK_CLAUSE stores each literal with a charset introducer (_utf8mb4'provider') and escapes
+# its quotes, so a search of it by a needle with a quote character never matches.
 ZIG_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 ZIG_ESCAPES = {"n": "\n", "t": "\t", '"': '"', "\\": "\\"}
 SQL_TOKEN = re.compile(r"""
@@ -152,7 +151,7 @@ SQL_TOKEN = re.compile(r"""
 SEARCH_HAYSTACK = {"LOCATE": 1, "INSTR": 0, "POSITION": 1}
 CHECK_SEARCH_CALLS = set(SEARCH_HAYSTACK)
 CHECK_SEARCH_OPERATORS = {"LIKE", "REGEXP", "RLIKE", "="}
-# A backtick is a legitimate identifier quote: MySQL 8.4 writes column names in CHECK_CLAUSE with backticks.
+# MySQL 8.4: CHECK_CLAUSE writes column names with backticks, a legitimate identifier quote.
 QUOTES = set("'\"")
 
 
