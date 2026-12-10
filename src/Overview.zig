@@ -1541,7 +1541,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     });
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
-    self.app_new_session.present(self.caps, card, scene.search_lit);
+    self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
     const header_rows = [_]vxfw.Widget{ list_top_space.widget(), self.app_new_session.widget(), self.app_header.widget() };
     header.* = .{
