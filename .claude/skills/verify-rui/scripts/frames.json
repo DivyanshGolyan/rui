@@ -229,7 +229,10 @@
         {"mouse": {"at": "┄ 42 more lines", "do": "click"}},
         {"wait": "output line 32"}
       ],
-      "expect": ["▾ ✓ Run the long script", "┄ 11 more lines", "▾ Output", "output line 32", "┄ show less"]
+      "expect": ["▾ ✓ Run the long script", "┄ 11 more lines", "▾ Output", "output line 32", "┄ show less"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
     },
     {
       "name": "empty-answer-after-tools",
