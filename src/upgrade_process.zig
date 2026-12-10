@@ -2,7 +2,7 @@ const std = @import("std");
 const launch_transfer = @import("host_launch_transfer.zig");
 const client = @import("client.zig");
 const policy = @import("download_policy.zig");
-const child_capture = @import("child_capture.zig");
+const stderr_limit = 4096;
 
 pub fn check(cancellation: ?*const client.Cancellation) error{Cancelled}!void {
     if (cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
@@ -54,7 +54,7 @@ fn capture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, l
         .environ_map = context.environ_map,
         .cwd = context.cwd,
         .stdout_limit = .limited(limit),
-        .stderr_limit = .limited(child_capture.stderr_limit),
+        .stderr_limit = .limited(stderr_limit),
         .timeout = .{ .deadline = deadline },
     });
 }
@@ -73,19 +73,20 @@ fn captureInput(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
     defer stdout.deinit(allocator);
     var stderr_bytes: std.ArrayList(u8) = .empty;
     defer stderr_bytes.deinit(allocator);
-    var streams: child_capture.Streams = .{ .stdout_limit = limit };
+    var closed = [2]bool{ false, false };
     var buffers: [2][8192]u8 = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&buffers));
-    while (streams.pending(delivery.input >= 0)) {
+    while (delivery.input >= 0 or !closed[0] or !closed[1]) {
         if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
         const moved = delivery.step(.{}, .{
-            .{ .fd = streams.reader(0, child.stdout.?.handle), .buffer = &buffers[0] },
-            .{ .fd = streams.reader(1, child.stderr.?.handle), .buffer = &buffers[1] },
+            .{ .fd = if (closed[0]) -1 else child.stdout.?.handle, .buffer = &buffers[0] },
+            .{ .fd = if (closed[1]) -1 else child.stderr.?.handle, .buffer = &buffers[1] },
         }) catch return error.Unexpected;
-        try streams.take(.{ stdout.items.len, stderr_bytes.items.len }, moved.counts, moved.closed);
+        if (stdout.items.len + moved.counts[0] > limit or stderr_bytes.items.len + moved.counts[1] > stderr_limit) return error.StreamTooLong;
         try stdout.appendSlice(allocator, buffers[0][0..moved.counts[0]]);
         try stderr_bytes.appendSlice(allocator, buffers[1][0..moved.counts[1]]);
-        if (streams.idle(delivery.input >= 0, moved.progressed)) try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        for (0..2) |i| closed[i] = closed[i] or moved.closed[i];
+        if (!moved.progressed and (delivery.input >= 0 or !closed[0] or !closed[1])) try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
     const term = try child.wait(io);
     const captured_stdout = try stdout.toOwnedSlice(allocator);
@@ -310,6 +311,19 @@ test "upgrade process context is scoped to one invocation and closes stdin" {
     defer dispose(gpa, result);
     try std.testing.expect(result.term.success());
     try std.testing.expectEqualStrings("captured\xff:/\n", result.stdout);
+}
+
+test "upgrade process refuses input-fed output past either stream's limit and keeps output at the limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const fed: Context = .{ .input = "x" };
+    try std.testing.expectError(error.StreamTooLong, runIn(gpa, io, &.{ "/bin/sh", "-c", "cat >/dev/null; printf 01234567890" }, null, 10, .fromSeconds(5), fed));
+    try std.testing.expectError(error.StreamTooLong, runIn(gpa, io, &.{ "/bin/sh", "-c", "cat >/dev/null; head -c 4097 /dev/zero >&2" }, null, 10, .fromSeconds(5), fed));
+    const result = try runIn(gpa, io, &.{ "/bin/sh", "-c", "cat >/dev/null; printf 0123456789; head -c 4096 /dev/zero >&2" }, null, 10, .fromSeconds(5), fed);
+    defer dispose(gpa, result);
+    try std.testing.expect(result.term.success());
+    try std.testing.expectEqualStrings("0123456789", result.stdout);
+    try std.testing.expectEqual(@as(usize, 4096), result.stderr.len);
 }
 
 test "upgrade process download retry shares its deadline and retains IPv4 only for its run" {

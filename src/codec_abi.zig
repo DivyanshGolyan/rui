@@ -500,3 +500,9 @@ test "request headers keep each added token in order and clear empties them for 
     try std.testing.expectEqual(@as(u8, 9), headers.name(0));
     try std.testing.expectEqualStrings("ok", headers.value(0));
 }
+
+test "every codec reason names the error of the same words" {
+    try std.testing.expectEqual(error.ContradictoryProviderOutput, reasonError(.contradictory_provider_output));
+    try std.testing.expectEqual(error.JsonTooDeep, reasonError(.json_too_deep));
+    try std.testing.expectEqual(error.UnsupportedMessagePhase, reasonError(.unsupported_message_phase));
+}

@@ -8,7 +8,6 @@ const failure_report = @import("failure_report.zig");
 const json = @import("codecs/json.zig");
 const named_scratch = @import("named_scratch.zig");
 const outcome_code = @import("outcome_code.zig");
-const output_completion = @import("output_completion.zig");
 const output_format = @import("output_format.zig");
 const pages = @import("os/pages.zig");
 const protocol = @import("protocol.zig");
@@ -981,15 +980,13 @@ const Grammar = struct {
     }
 
     noinline fn complete(self: *Grammar, data: []const u8, completed: *const codec_abi.Completed) !void {
-        try output_completion.admit(.{
-            .purpose = self.operation,
-            .items = self.item_count,
-            .finals = self.answer.finals,
-            .answered = self.answer.ordinal != null,
-            .calls = self.call_count,
-            .compacted = self.compacted,
-            .check = completed.check,
-        });
+        if (self.item_count == 0) return error.MissingProviderOutputItems;
+        if (self.answer.finals > 1) return error.MultipleFinalAnswers;
+        switch (self.operation) {
+            .assistant_response => if (self.answer.ordinal == null and self.call_count == 0) return error.MissingAssistantAnswer,
+            .compaction => if (!self.compacted) return error.MissingCompactionItem,
+        }
+        if (completed.check) |reason| return reasonError(reason);
         _ = Decoded.of(data, completed.response_id, null, &self.evidence.response_id);
         if (completed.served_model) |model| _ = Decoded.of(data, model, null, &self.evidence.served_model);
         const metadata = self.metadata;
@@ -2169,6 +2166,20 @@ test "completion gate saves which requirement failed at the completed event" {
             rejection.format(case[0], &buffer),
         );
     }
+}
+
+test "completion gate refuses a response status only after the items it carries pass" {
+    const final = "{\"type\":\"message\",\"id\":\"f\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"b\"}]}";
+    const done = "data: {\"type\":\"response.output_item.done\",\"output_index\":";
+    const unfinished = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+    const cases = [_]struct { anyerror, []const u8 }{
+        .{ error.UnsupportedResponseStatus, done ++ "0,\"item\":" ++ final ++ "}\n\n" },
+        .{ error.MissingProviderOutputItems, ": keepalive\n\n" },
+        .{ error.MultipleFinalAnswers, done ++ "0,\"item\":" ++ final ++ "}\n\n" ++ done ++ "1,\"item\":" ++ final ++ "}\n\n" },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (cases) |case| try std.testing.expectError(case[0], validateTestingSse(&tmp, case[1] ++ unfinished, 4096));
 }
 
 test "provider completion treats null usage as absent and rejects malformed optional evidence" {
