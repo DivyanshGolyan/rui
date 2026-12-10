@@ -30,7 +30,7 @@ pub const Row = struct {
     target: Target,
     label: ?Label,
     snippet: Snippet,
-    highlight: struct { offset: u16, length: u16 } = .{ .offset = 0, .length = 0 },
+    highlights: @import("session_search.zig").Highlights = .{},
     kind: enum { user, assistant, call, label } = .user,
     archived: bool,
 };

@@ -35,6 +35,57 @@ pub const Terms = struct {
     }
 };
 
+pub fn matches(word: []const u8, token: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(word, token);
+}
+
+fn anyMatches(words: []const []const u8, token: []const u8) bool {
+    for (words) |word| if (matches(word, token)) return true;
+    return false;
+}
+
+pub const Excerpt = struct {
+    start: usize,
+    end: usize,
+    highlights: api.Highlights,
+};
+
+pub fn excerpt(body: []const u8, anchor: []const u8, words: []const []const u8) ?Excerpt {
+    var tokens = Tokens{ .text = body };
+    const at = while (tokens.next()) |token| {
+        if (matches(anchor, body[token.start..token.end])) break token;
+    } else return null;
+    var start = at.start -| 40;
+    while (start < at.start and (body[start] & 0xc0) == 0x80) start += 1;
+    var end = @min(body.len, start + api.max_snippet_bytes);
+    while (end > at.start and end < body.len and (body[end] & 0xc0) == 0x80) end -= 1;
+    var result: Excerpt = .{ .start = start, .end = end, .highlights = .{} };
+    var shown = Tokens{ .text = body[start..end] };
+    while (shown.next()) |token| {
+        const from = start + token.start;
+        const to = start + token.end;
+        const cut = (from == start and start > 0 and wordByte(body[start - 1])) or (to == end and end < body.len and wordByte(body[end]));
+        if (from != at.start and (cut or !anyMatches(words, body[from..to]))) continue;
+        if (result.highlights.count == api.max_highlights) break;
+        result.highlights.spans[result.highlights.count] = .{ .offset = @intCast(token.start), .length = @intCast(token.end - token.start) };
+        result.highlights.count += 1;
+    }
+    return result;
+}
+
+const Tokens = struct {
+    text: []const u8,
+    index: usize = 0,
+
+    fn next(self: *Tokens) ?struct { start: usize, end: usize } {
+        while (self.index < self.text.len and !wordByte(self.text[self.index])) self.index += 1;
+        if (self.index == self.text.len) return null;
+        const start = self.index;
+        while (self.index < self.text.len and wordByte(self.text[self.index])) self.index += 1;
+        return .{ .start = start, .end = self.index };
+    }
+};
+
 pub const Cursor = struct {
     start: api.Start,
     before: i64,
@@ -128,6 +179,34 @@ test "a query's words are its runs of letters, digits and non-ASCII bytes, at mo
         const expected = case.words.?;
         try std.testing.expectEqual(expected.len, terms.count);
         for (expected, terms.slice()) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+}
+
+test "an excerpt centres on the anchor word and marks every whole query word it shows, case-blind" {
+    const Mark = struct { []const u8, usize };
+    const Case = struct { body: []const u8, anchor: []const u8, words: []const []const u8, shown: ?[]const u8, marks: []const Mark = &.{} };
+    const long = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    for ([_]Case{
+        .{ .body = "Chief of Staff", .anchor = "chief", .words = &.{ "chief", "of", "staff" }, .shown = "Chief of Staff", .marks = &.{ .{ "Chief", 0 }, .{ "of", 6 }, .{ "Staff", 9 } } },
+        .{ .body = "staff meeting with the chief", .anchor = "staff", .words = &.{ "chief", "staff" }, .shown = "staff meeting with the chief", .marks = &.{ .{ "staff", 0 }, .{ "chief", 23 } } },
+        .{ .body = "proof of chiefs", .anchor = "of", .words = &.{ "of", "chief" }, .shown = "proof of chiefs", .marks = &.{.{ "of", 6 }} },
+        .{ .body = "no match here", .anchor = "chief", .words = &.{"chief"}, .shown = null },
+        .{ .body = "ab " ++ long ++ " of chief", .anchor = "chief", .words = &.{ "chief", "ab", "of" }, .shown = long[24..] ++ " of chief", .marks = &.{ .{ "of", 37 }, .{ "chief", 40 } } },
+        .{ .body = "chief " ++ long ++ long ++ long ++ " staff", .anchor = "chief", .words = &.{ "chief", "staff" }, .shown = ("chief " ++ long ++ long ++ long)[0..160], .marks = &.{.{ "chief", 0 }} },
+        .{ .body = "a a a a a a a a a a", .anchor = "a", .words = &.{"a"}, .shown = "a a a a a a a a a a", .marks = &.{ .{ "a", 0 }, .{ "a", 2 }, .{ "a", 4 }, .{ "a", 6 }, .{ "a", 8 }, .{ "a", 10 }, .{ "a", 12 }, .{ "a", 14 } } },
+    }) |case| {
+        const found = excerpt(case.body, case.anchor, case.words) orelse {
+            try std.testing.expect(case.shown == null);
+            continue;
+        };
+        const shown = case.body[found.start..found.end];
+        try std.testing.expectEqualStrings(case.shown.?, shown);
+        try std.testing.expect(found.highlights.sound(shown));
+        try std.testing.expectEqual(case.marks.len, found.highlights.count);
+        for (case.marks, found.highlights.slice()) |mark, span| {
+            try std.testing.expectEqual(mark[1], span.offset);
+            try std.testing.expect(std.ascii.eqlIgnoreCase(mark[0], shown[span.offset..][0..span.length]));
+        }
     }
 }
 
