@@ -393,7 +393,8 @@ class StreamHandler(socketserver.BaseRequestHandler):
 def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, **fields):
     if deadline is not None:
         deadline = min(deadline, time.monotonic() + timeout)
-    payload = json.dumps({"version": host_process.WIRE_VERSION, "kind": kind, "store": str(store.resolve()),
+    identity = store if isinstance(store, str) else str(store.resolve())
+    payload = json.dumps({"version": host_process.WIRE_VERSION, "kind": kind, "store": identity,
                           **fields}, separators=(",", ":")).encode()
     with os_semantics.unix_stream() as connection:
         def set_timeout():

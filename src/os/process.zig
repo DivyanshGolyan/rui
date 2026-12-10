@@ -8,7 +8,7 @@ pub fn signalGroup(pgid: std.posix.pid_t, signal: std.posix.SIG) GroupSignal {
     return .sent;
 }
 
-/// Darwin returns EPERM for kill(-pgid) when every member of the group is a
+/// Darwin: returns EPERM for kill(-pgid) when every member of the group is a
 /// zombie; Linux delivers to the zombies. Elsewhere EPERM is a real refusal.
 pub fn classifyGroupSignal(err: std.posix.KillError, tag: std.Target.Os.Tag) GroupSignal {
     return switch (err) {
@@ -26,8 +26,7 @@ test "group EPERM is a zombie group only on Darwin" {
     }
 }
 
-/// Return the free heap pages the allocator still holds to the kernel. glibc's
-/// malloc_trim covers every thread's arena, whichever thread calls it.
+/// glibc: malloc_trim covers every thread's arena, whichever thread calls it.
 pub fn releaseFreeHeap() void {
     if (os.glibc_malloc) _ = glibc.malloc_trim(0);
 }
@@ -36,10 +35,7 @@ const glibc = struct {
     extern "c" fn malloc_trim(pad: usize) c_int;
 };
 
-/// Darwin `rui host` replaces its image once with MallocMaxMagazines and
-/// MallocSpaceEfficient defaults, which libmalloc reads before main. Call it
-/// before acquiring Store custody; key presence prevents another exec, and
-/// explicit caller values (including empty values) always take precedence.
+/// libmalloc: reads MallocMaxMagazines and MallocSpaceEfficient before main.
 pub fn applyHostMallocDefaults(init: std.process.Init, args: []const []const u8) !void {
     if (os.tag != .macos) return;
     if (std.mem.eql(u8, init.environ_map.get("RUI_HOST_MALLOC_DEFAULTS") orelse "", "0")) return;

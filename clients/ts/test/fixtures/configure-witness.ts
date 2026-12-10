@@ -20,7 +20,7 @@ export async function configureWitness<Input extends { binary: string; settings:
 			process.stdout.write(result + "\n");
 		}
 	} finally {
-		await lines.next(); // EOF means Python restored the Host's socket.
+		await lines.next();
 		await rui.close();
 	}
 }

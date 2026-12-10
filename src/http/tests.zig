@@ -622,7 +622,7 @@ test "a peer allowing 100 streams gets a second connection for the 101st" {
 }
 
 test "HTTP/2 refuses an invalid response status and preserves the sibling's final status through trailers" {
-    // nghttp2 passes 600 through, rejects 101 while decoding, and rejects a missing status at the end of the head.
+    // nghttp2: passes 600 through, rejects 101 while decoding, and rejects a missing status at the end of the head.
     for ([_]?u16{ 600, 101, null }) |status| {
         const harness = try Harness.create(.{ .peer = .{ .on_request = hold } });
         defer harness.destroy();
@@ -935,9 +935,8 @@ test "a refused connection fails its streams as never sent" {
         .connect_timeout_ns = std.time.ns_per_s,
     });
     defer client.deinit();
-    // A port that was free a moment ago and has no listener now. A bound
-    // socket that never listens would hold the port, but Darwin drops SYNs
-    // to it instead of refusing them, so the connect would time out.
+    // Darwin: drops SYNs to a bound socket that never listens instead of refusing
+    // them.
     const peer = try Peer.start(std.testing.allocator, .{});
     var url_buffer: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "{s}", .{peer.url()});
@@ -1059,9 +1058,7 @@ test "https by name: the lookup runs, every address is tried, and the name is ve
     try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
 }
 
-/// A loopback listener whose accept queue is full, so a further connect to
-/// it is never answered: an address on a path that drops packets. The
-/// backlog is 1, not 0: macOS reads 0 as the system maximum.
+/// macOS: reads a listen backlog of 0 as the system maximum.
 const BlackHole = struct {
     listener: std.posix.fd_t,
     fillers: [16]std.posix.fd_t = @splat(-1),
@@ -1226,11 +1223,8 @@ test "https live: system trust verifies a public server" {
     try std.testing.expectEqual(http.Cause.complete, (try liveEnd(url)).cause);
 }
 
-// badssl.com's broken certificates, and an IP literal its certificate
-// does not name (badssl.com's address in October 2026), each refused
-// before any request byte. 1.1.1.1's certificate names that IP, so it
-// must verify. Only SecTrust checks revocation (with its revocation
-// policy), so revoked.badssl.com is asked on macOS alone.
+// SecTrust: only it checks revocation (with its revocation policy).
+// 1.1.1.1's certificate names that IP.
 test "https live: system trust refuses broken certificates and unnamed IPs" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
@@ -1511,9 +1505,8 @@ const TrustVariables = struct {
         if (setenv(name, try std.fmt.bufPrintSentinel(&value_z, "{s}", .{value}, 0), 1) != 0) return error.SetenvFailed;
     }
 
-    /// Empty, which trust reads as unset. `unsetenv` of a variable the
-    /// process started with would shift the environment array that std's
-    /// stderr setup later walks, and a failing test could not report.
+    /// Zig: `unsetenv` of a variable the process started with shifts the environment
+    /// array that std's stderr setup later walks.
     fn clear(name: [*:0]const u8) !void {
         try set(name, "");
     }
@@ -1806,9 +1799,9 @@ test "a 100,000-stream engine commits one step of its tables and grows by steps"
     defer harness.destroy();
     const engine = http.test_access.engineOf(&harness.client);
     try std.testing.expectEqual(@as(usize, 100_000), engine.connections.items.len);
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
-    try std.testing.expectEqual(@as(usize, 64), engine.views.committed);
-    try std.testing.expectEqual(@as(usize, 2 * 64 + 1), engine.pollfds.committed);
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
+    try std.testing.expectEqual(@as(usize, 64), engine.views.usable().len);
+    try std.testing.expectEqual(@as(usize, 2 * 64 + 1), engine.pollfds.usable().len);
 
     var stream: http.Stream = .idle;
     defer stream.deinit();
@@ -1816,7 +1809,7 @@ test "a 100,000-stream engine commits one step of its tables and grows by steps"
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntilPeerStreams(1);
     try std.testing.expectEqual(@as(u32, 1), engine.connections_len);
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
     harness.peer.respond(harness.peer.streams.items[0], 200, "ok");
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
@@ -1831,14 +1824,14 @@ test "opening more connections than one step keeps earlier connection pointers v
     try harness.launch(&streams[0], bytesRequest(harness.endpoint, "x", &sinks[0]));
     try harness.runUntilPeerStreams(1);
     const first = &engine.connections.usable()[0];
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
 
     for (streams[1..], sinks[1..]) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
     try harness.runUntilPeerStreams(65);
     try std.testing.expectEqual(@as(u32, 65), engine.connections_len);
-    try std.testing.expectEqual(@as(usize, 128), engine.connections.committed);
-    try std.testing.expectEqual(@as(usize, 128), engine.views.committed);
-    try std.testing.expectEqual(@as(usize, 2 * 128 + 1), engine.pollfds.committed);
+    try std.testing.expectEqual(@as(usize, 128), engine.connections.usable().len);
+    try std.testing.expectEqual(@as(usize, 128), engine.views.usable().len);
+    try std.testing.expectEqual(@as(usize, 2 * 128 + 1), engine.pollfds.usable().len);
     try std.testing.expectEqual(first, &engine.connections.usable()[0]);
 
     for (harness.peer.streams.items) |stream| harness.peer.respond(stream, 200, "ok");

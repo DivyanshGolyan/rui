@@ -25,7 +25,7 @@ const attempted_sql = std.fmt.comptimePrint("action.attempt_ordinal={d}", .{atte
 
 const hand_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,operation.turn_id,action.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",operation.turn_id,action.background_position IS NOT NULL AS background," ++
         rules.render(action.actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++

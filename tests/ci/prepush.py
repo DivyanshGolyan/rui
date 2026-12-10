@@ -657,10 +657,6 @@ def install_hook():
     print(f"Installed {hook}: each push runs python3 tests/ci/prepush.py --quick.")
 
 
-# Git runs a hook with these naming the pushing repository, and in a linked
-# worktree they outrank `git -C`: a check's scratch repository would commit
-# to the pushing branch. Every git this script starts finds its repository
-# from its directory.
 HOOK_REPOSITORY = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_PREFIX")
 
 

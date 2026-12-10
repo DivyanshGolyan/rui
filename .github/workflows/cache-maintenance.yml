@@ -2,7 +2,6 @@ name: Maintain shared build caches
 on:
   push:
     branches: [main]
-    # Refresh toolchain and native dependency caches when their inputs change.
     paths:
       - 'build.zig.zon'
       - 'build/*.patch'
@@ -18,12 +17,10 @@ on:
   workflow_dispatch:
     inputs:
       baseline_only:
-        # prune-caches.cjs rewarms an evicted baseline without the whole matrix.
         description: Warm only the native dependency baselines
         type: boolean
         default: false
   workflow_run:
-    # Pull request jobs and on-demand macOS qualification only restore caches.
     workflows: [Selected checks, Promote, Renderer contracts]
     branches: [main]
     types: [completed]
@@ -31,16 +28,13 @@ on:
 permissions:
   contents: read
 
-# Read-only everywhere; only the R2 put step gets the write key.
 env:
   R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
   R2_ACCESS_KEY_ID: ${{ secrets.R2_READ_ACCESS_KEY_ID }}
   R2_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_SECRET_ACCESS_KEY }}
 
 concurrency:
-  # Completion cleanups must not replace a pending push warmup.
   group: cache-maintenance-${{ github.event_name == 'workflow_run' && 'prune' || 'baseline' }}
-  # Finish cache saves; only superseded pending refreshes may be replaced.
   cancel-in-progress: false
 
 # Cache timeout accounting, not a setup deadline:
@@ -52,8 +46,6 @@ concurrency:
 jobs:
   prune:
     needs: [baseline, compiled, runner, stock_maker_arm, previous_release]
-    # Job completion includes explicit failure-safe saves. workflow_run
-    # skips warming but still reconciles snapshots from failed producers.
     if: ${{ always() && !github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -63,8 +55,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # workflow_run uses the default-branch SHA, never the producer's head.
-          # Do not restore its caches or download its artifacts in this job.
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Remove obsolete Rui cache snapshots
@@ -147,7 +137,6 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: bash .github/scripts/r2-cache.sh put '${{ steps.setup.outputs.r2-name }}'
-      # Selected checks' policy job restores this tarball from main.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: actionlint-cache
         if: ${{ runner.os == 'Linux' }}
@@ -169,15 +158,12 @@ jobs:
           path: ${{ runner.temp }}/actionlint
           key: ${{ steps.actionlint-cache.outputs.cache-primary-key }}
   compiled:
-    # Promote's required Linux producers publish these partitions. macOS can
-    # be on the release critical path, so it still prewarms on maintenance pushes.
     if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
         runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","macos-15"]' || '["macos-15"]') }}
         part: [compiled, compiled-unit]
-        # macOS builds every native gate in one producer part (check.yml macos_build).
         exclude:
           - runner: macos-15
             part: compiled-unit
@@ -217,10 +203,6 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
   runner:
-    # Test shards restore the build runner compiled for their CPU model, which
-    # saves them a median 89 s, and only main saves it. Each Linux slot lands
-    # on a random model of the pool and saves only a model still missing; six
-    # cover about three quarters of shards per build.zig, more over pushes.
     if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
@@ -247,7 +229,6 @@ jobs:
           path: ${{ steps.setup.outputs.maker-bundle }}
           if-no-files-found: error
           retention-days: 30
-      # Shards get packages from the producer artifact; this has none.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: zig-pkg
@@ -272,7 +253,6 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.fetch.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
   stock_maker_arm:
-    # Release ARM64 has no shared project build to warm.
     if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
@@ -298,7 +278,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
   previous_release:
-    # Only trusted main publishes this historical fixture executable.
     if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read

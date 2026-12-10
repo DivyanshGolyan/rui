@@ -408,7 +408,7 @@ class LauncherTest(unittest.TestCase):
                         else:
                             command = f"python3 -B tests/ci/store_shards.py run '{self.binary}' --timeout 1200"
                         log += f"error: process exited with code 1\nfailed command: {command}\n"
-                        # Hosted logs prefix every line with a timestamp.
+                        # GitHub: hosted logs prefix every line with a timestamp.
                         log = "\n".join("2026-11-16T20:00:00Z " + line for line in log.splitlines()) + "\n"
                         [cause] = report_issue.failure_causes(log, report_issue.fixtures())
                         self.assertEqual(cause.signature, f"zig test '{test}' {how}")
@@ -709,7 +709,7 @@ class CompilerShardTest(unittest.TestCase):
             source = root / f"{stem}.zig"
             source.write_text("\n".join("test " + json.dumps(name, ensure_ascii=False) + " {}" for name in current))
             (root / "partition.zig").write_text((ROOT / "src/unit_test_partition.zig").read_text())
-            (root / "options.zig").write_text(f"pub const root: usize = {root_index};")
+            (root / "options.zig").write_text(f"pub const root: usize = {root_index}; pub const reach_prefix = \"\";")
             generated = unit_test_runner.generate(stock, transformed)
             runner = root / "runner.zig"
             binary = root / "tests"

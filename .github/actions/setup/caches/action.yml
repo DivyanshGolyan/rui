@@ -98,12 +98,6 @@ runs:
         DEPS: ${{ hashFiles('build.zig.zon', 'screen-emulator/build.zig.zon', 'src/build_*') }}
         SOURCES: ${{ hashFiles('build.zig', 'build/**', 'src/**', 'tests/integration/**') }}
         CHECK_PART: ${{ inputs.check-part }}
-      # The '.' ends the part: part names use [a-z0-9-], so one part's prefix
-      # (compiled.) never starts another part's key (compiled-unit.).
-      # Restore order: this part at these dependencies, this part across a
-      # repin, then maintenance's v2 baseline at these dependencies, which
-      # seeds a part with no snapshot of its own yet. Baseline's seed is its own
-      # first prefix, so it is left empty, and actions/cache drops empty keys.
       run: |
         set -euo pipefail
         seed="${PREFIX}baseline.$DEPS-"
@@ -139,9 +133,6 @@ runs:
           echo "key=$CPU$BUILD"
           echo "prefix-cpu=$CPU"
         } >> "$GITHUB_OUTPUT"
-    # Restore for readers and writers alike. Only main's publishers capture
-    # missing exact keys for the explicit, failure-safe save after compilation.
-    # Build/test execution is side-effectful; caches contain no acceptance.
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: compiler-cache
       if: ${{ inputs.save-only != 'true' }}
@@ -162,7 +153,6 @@ runs:
           ${{ steps.build-keys.outputs.prefix-deps }}
           ${{ steps.build-keys.outputs.prefix-part }}
           ${{ steps.build-keys.outputs.prefix-seed }}
-    # GitHub evicts caches past the repository limit; R2 keeps the baseline.
     - name: Restore the baseline from R2 when GitHub has no snapshot
       id: r2-build
       if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && steps.build-cache.outputs.cache-matched-key == '' }}
@@ -171,8 +161,6 @@ runs:
       run: bash .github/scripts/r2-cache.sh get '${{ steps.build-keys.outputs.r2-name }}'
     - name: Check whether the main build snapshot already supplied these pins
       id: build-packages
-      # Writers also restore the standalone key so they can republish it if
-      # GitHub evicted it. A reader already has the matching pinned sources.
       if: ${{ inputs.publish-caches != 'true' && steps.build-cache.outputs.cache-matched-key != '' }}
       shell: bash
       env:
@@ -184,8 +172,6 @@ runs:
           || { [ -n "$BASELINE" ] && [[ "$MATCHED" == "$BASELINE"* ]]; }; }; then
           echo 'present=true' >> "$GITHUB_OUTPUT"
         fi
-    # Cold setups restore these too, as sources fetch_dependencies.sh re-hashes,
-    # so releases do not depend on upstream hosts' uptime.
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: packages-cache
       if: ${{ inputs.save-only != 'true' && (inputs.compiled != 'true' || inputs.packages-from-artifact != 'true') && steps.build-packages.outputs.present != 'true' }}
@@ -255,7 +241,6 @@ runs:
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: ${{ always() && inputs.save-only == 'true' && steps.save-keys.outputs.runner-key != '' }}
       with:
-        # The workspace's verified executables belong to the same-run artifact.
         path: ~/.cache/zig
         key: ${{ steps.save-keys.outputs.runner-key }}
     - uses: ./.github/actions/setup/screen-cache

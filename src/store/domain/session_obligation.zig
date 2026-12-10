@@ -25,8 +25,7 @@ pub fn firstChildSql(comptime parent: []const u8, comptime exclusion: []const u8
         exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
 }
 
-/// The admitted time of the Session's open Turn's first input. The generated-column conjunct keeps the one-open-Turn
-/// index on MySQL, where the index is partial.
+/// MySQL: a functional index is used only when the query repeats its expression.
 fn openTurnSql(comptime session: []const u8) []const u8 {
     return "(SELECT admitted_at FROM admission WHERE admission_id=(SELECT t.first_admission_id FROM turn t WHERE t.session_ref=" ++ session ++
         " AND t.outcome_code IS NULL AND (CASE WHEN t.outcome_code IS NULL THEN t.session_ref END)=" ++ session ++ "))";
@@ -196,14 +195,14 @@ fn refOf(value: ?Ref) ?obligation_rule.Ref {
     return bytes[0..session_id.bytes].*;
 }
 
-fn presentParent(comptime column: []const u8) []const u8 {
+fn parentUnlessGone(comptime column: []const u8) []const u8 {
     return "CASE WHEN " ++ session_link.present(column) ++ " THEN " ++ column ++ " END";
 }
 
 pub const Oracle = if (@import("builtin").is_test) struct {
     const path_sql = "WITH RECURSIVE obligation_walk(origin_ref,session_ref,parent_ref) AS (" ++
-        "SELECT origin.session_ref,origin.session_ref," ++ presentParent("origin.parent_ref") ++ " FROM session origin WHERE origin.session_ref IN (?1,?2,?3,?4) UNION " ++
-        "SELECT p.origin_ref,s.session_ref," ++ presentParent("s.parent_ref") ++ " FROM session s JOIN obligation_walk p ON s.session_ref=p.parent_ref)," ++
+        "SELECT origin.session_ref,origin.session_ref," ++ parentUnlessGone("origin.parent_ref") ++ " FROM session origin WHERE origin.session_ref IN (?1,?2,?3,?4) UNION " ++
+        "SELECT p.origin_ref,s.session_ref," ++ parentUnlessGone("s.parent_ref") ++ " FROM session s JOIN obligation_walk p ON s.session_ref=p.parent_ref)," ++
         "obligation_path(session_ref,parent_ref) AS (SELECT DISTINCT session_ref,parent_ref FROM obligation_walk) ";
     const projection_sql = path_sql[0 .. path_sql.len - 1] ++ "," ++
         "obligation_inputs(session_ref,since) AS (" ++
@@ -263,7 +262,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 
 test "one level's facts read names four Sessions by key and asks each table for one row" {
     const rendered = facts.sql;
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,s.parent_ref,s.obligation_since AS saved,"));
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref,s.obligation_since AS saved,"));
     try std.testing.expect(std.mem.endsWith(u8, rendered, "FROM session s WHERE s.session_ref IN (?1,?2,?3,?4)"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered, "RECURSIVE"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered, "GROUP BY"));

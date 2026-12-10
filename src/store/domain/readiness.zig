@@ -233,8 +233,7 @@ fn key(value: ?rsql.Positive) ?u64 {
 }
 
 fn call(value: ?rsql.Positive) ?ready_set.Action {
-    const packed_call = key(value) orelse return null;
-    return .{ .key = packed_call >> 1, .gone = packed_call & 1 == 1 };
+    return action_domain.unpackCall(key(value) orelse return null);
 }
 
 fn bucketOf(served: *const provider_route.Served, name: []const u8) ?ready_set.Bucket {

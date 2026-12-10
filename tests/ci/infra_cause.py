@@ -1,8 +1,3 @@
-"""The infrastructure verdict of a failed job: whether its failure was the runner's or the network's, not a check's.
-
-A leaf module: it imports nothing from tests/ci, so the issue filer (report_issue.py) and the
-failure-cause explainer (failure_cause.py, which imports the filer) can share it without a cycle.
-"""
 import re
 
 INFRA_STEPS = frozenset({

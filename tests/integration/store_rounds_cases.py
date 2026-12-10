@@ -22,14 +22,6 @@ OPERATIONS = 4
 IDLE_AFTER = 2
 IDLE_SECONDS = 5
 
-# Each commit spends one write round trip reading the obligation facts its writes changed, because the Host decides
-# `obligation_since` from them before it sends the UPDATE and COMMIT (#3493). That round trip replaced a recursive
-# UPDATE that MySQL took 10-18 ms to plan.
-# One agent's loop holds one Session's work at a time, so group commit (#3550) keeps no group open: each Access commits
-# with its writes and the dispatch survey rides that COMMIT, as before groups. Groups hold only while the loop has
-# another Session's work in custody, which this lane never has.
-# A later operation's statements, and how many of them make MySQL derive an answer (`derived`), are exact budgets that
-# only fall: the MySQL plan's end state is about 17 plain statements per model call and no derived ones.
 BUDGET = {
     "statements": 102,
     "derived_statements": 42,
@@ -114,7 +106,7 @@ class Relay:
 
 
 def statements(text):
-    """Splits one message into statements at semicolons outside quoted literals (NO_BACKSLASH_ESCAPES: '' escapes)."""
+    # MySQL (NO_BACKSLASH_ESCAPES): '' escapes a quote inside a literal.
     parts, start, quoted = [], 0, None
     for index, char in enumerate(text):
         if quoted:
@@ -130,9 +122,8 @@ def statements(text):
 
 
 def derived(statement):
-    """Whether a statement asks MySQL to work out an answer, outside the four loop shapes: a point or range SELECT, a
-    literal INSERT, an UPDATE by key. MySQL plans these by the statement, and they cost 0.5-5 ms where a plain one
-    costs 0.1-0.3 ms."""
+    # MySQL: statements beyond a point or range SELECT, a literal INSERT and an UPDATE by key are planned
+    # per statement and cost 0.5-5 ms where a plain one costs 0.1-0.3 ms.
     words = " ".join(statement.upper().split())
     for head in ("START TRANSACTION", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE SAVEPOINT", "SET ", "DO "):
         if words.startswith(head):
@@ -168,7 +159,6 @@ def run(rui, admin):
         return
     measure(rui, admin, socket, password, "Store round trips")
     name = f"rui-proxysql-{os.getpid()}"
-    # Docker opens both bind sources in the host mount namespace.
     config = tempfile.NamedTemporaryFile(dir=os.path.dirname(socket), prefix="rui-proxysql-", suffix=".cnf")
     proxy = mysql_server.proxy_socket_path(socket, name)
     try:

@@ -336,7 +336,7 @@ def ramp_runs(binary, root, raise_limit=raise_descriptor_limit, open_ramp=ramp):
 
 
 def measure(binary: Path) -> Readings:
-    # smaps counts a mapped page that is dirty in the page cache as dirty, so a
+    # procfs: smaps counts a mapped page that is dirty in the page cache as dirty, so a
     # binary just written or unpacked reads several MiB high until written back.
     descriptor = os.open(binary, os.O_RDONLY)
     try:

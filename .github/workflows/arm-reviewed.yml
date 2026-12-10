@@ -1,8 +1,4 @@
 name: Arm reviewed PRs
-# After each merge, arm auto-merge on open PRs into main whose latest review is clean (tests/ci/arm_reviewed.py),
-# chiefly stacked PRs that GitHub just retargeted to main. It arms with STATEMENT_TABLE_TOKEN, the owner's
-# fine-grained token (Contents and Pull requests write): a merge armed with github.token would start no
-# push workflows on main.
 on:
   push:
     branches: [main]

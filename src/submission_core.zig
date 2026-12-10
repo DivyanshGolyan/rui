@@ -1,6 +1,3 @@
-//! The chat screen's send of a message or decision: where it goes, what it carries, how far it got and what the
-//! Host made of it. SessionSubmission runs the send's I/O over this state. `Loan` is the draft's claim on the text
-//! being sent; the core carries it and never looks inside.
 const std = @import("std");
 const original_state = @import("submission_state.zig");
 const queue_lifecycle = @import("queue_lifecycle.zig");
@@ -10,7 +7,6 @@ const mutation_answer = @import("mutation_answer.zig");
 
 pub const FirstCreation = @import("chat_creation.zig").FirstCreation;
 
-/// The chat a send goes to: one the screen opened, the first chat this send creates, or the chat it created.
 pub const Destination = union(enum) { existing: []const u8, prospective, created: [session_id.bytes]u8 };
 
 pub fn Intent(comptime Loan: type) type {
@@ -21,7 +17,6 @@ pub fn Intent(comptime Loan: type) type {
         message_then_deny: struct { ticket: Loan, action: u64 },
         decision: @import("session_consent.zig").Decision,
 
-        /// The send that creates a chat from its draft, under the defaults revision it saw.
         pub fn first(loan: Loan, draft: FirstCreation, defaults_revision: ?u64) @This() {
             return .{ .first_message = .{ .ticket = loan, .creation = draft.under(defaults_revision) } };
         }
@@ -60,32 +55,22 @@ pub fn Core(comptime Loan: type) type {
 
         const Self = @This();
 
-        /// What the send shows and holds right now; `running` says the send worker is still out.
         pub const Facts = struct {
-            /// A submission or resend still runs.
             running: bool,
-            /// The send's capture reached the Host and no worker is out.
             published: bool,
             view: ?View,
-            /// The send failed in a way `/recover` may retry, under `key`.
             retryable: bool,
-            /// A plain message whose acceptance is unknown and no worker is out: shown as an unconfirmed send.
             unconfirmed: bool,
-            /// The draft loan still held for this send, while one is.
             held: ?Loan,
             message_key: ?[36]u8,
             last_key: ?[36]u8,
-            /// The admission number the Host gave the held message, once the queue saw it.
             admission: ?u64,
             probe: ?Probe,
             message_settled: bool,
-            /// The chat reference the send writes to: empty until a first send creates one.
             reference: []const u8,
             recovery: original_state.Recovery,
-            /// What the send knows of the queue, for `queueView`.
             queue: queue_lifecycle.State,
 
-            /// How the queue line shows this send beside the Host's queue.
             pub fn queueView(self: Facts, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
                 return queue_lifecycle.view(self.queue, queue, self.held != null, at_latest);
             }
@@ -134,43 +119,30 @@ pub fn Core(comptime Loan: type) type {
         }
 
         pub const Event = union(enum) {
-            /// `/recover`, optionally naming the key it expects: arms a retry when the send may be retried.
             recover: ?[]const u8,
             observe: queue_lifecycle.Event,
             settle: Settle,
-            /// Drop the settled message's loan.
             dispose,
-            /// Drop a send the Host rejected, or one never sent.
             discard,
-            /// Stop arming retries; the shell also stops the worker.
             quiesce,
-            /// The send is over: its intent and error go, and the shell closes its capture.
             retire,
-            /// A new send starts; `before` is the queue it was typed after.
             begin: struct { intent: Intent(Loan), before: ?queue_lifecycle.Queue },
             reserved: [36]u8,
-            /// The shell started the send worker.
             launched,
-            /// Starting failed: a first chat's draft goes back.
             abandon,
             joined: Joined,
         };
 
-        /// What the shell does after a step: give the draft loan back, close the capture, and what the queue saw.
         pub const Effect = struct {
             release: ?Loan = null,
             retired: bool = false,
             await_adoption: bool = false,
             stopped: bool = false,
-            /// A `settle` named the settled message.
             settled: bool = false,
-            /// Put this loan's text back in the draft (a first chat that was not created).
             restore: ?Loan = null,
-            /// How a `joined` send ended.
             end: End = .absent,
         };
 
-        /// Applies `event`; `running` says the send worker is out.
         pub fn step(self: *Self, event: Event, running: bool) error{ OriginalBindingMismatch, SubmissionUnresolved }!Effect {
             switch (event) {
                 .recover => |requested| {
@@ -343,7 +315,6 @@ pub const Created = struct {
     defaults_revision: ?u64 = null,
 };
 
-/// How a joined send ended, for the chat screen to report.
 pub const End = union(enum) {
     absent,
     accepted: struct { kind: original_state.Kind, confirmed: bool, admission: ?u64 = null, denies: ?u64 = null, created: ?Created = null },
@@ -355,31 +326,23 @@ pub const End = union(enum) {
     }
 };
 
-/// The Host's answer to a send, with the chat and Store it named.
 pub const Answered = struct { answer: mutation_answer.Answer, session: []const u8, store: protocol.Bounded(protocol.max_store_bytes) };
 
-/// What the shell saw when the send worker ended. `sealed` says a first chat's capture was sealed, so the chat may exist.
 pub const Joined = struct { result: anyerror!Answered, sealed: bool };
 
-/// What the Host said of a settled message it was asked about.
-/// What the Host said of the settled message the probe asked about.
 pub const Settle = struct { probe: Probe, verdict: Verdict };
 
-/// What the chat screen may ask of a send between its begin and its join.
 pub const Request = union(enum) {
     recover: ?[]const u8,
     observe: queue_lifecycle.Event,
     settle: Settle,
     dispose,
     discard,
-    /// Disarms a retry and asks the worker to stop, before an upgrade.
     quiesce,
-    /// Asks the worker to stop; the send ends at the next join.
     cancel,
 };
 
 pub const Verdict = enum { taken, queued, stopped, unverified, elsewhere };
-/// Where to look for a settled message the Host already accepted: its Store and key.
 pub const Probe = struct { store: protocol.Bounded(protocol.max_store_bytes), key: [36]u8 };
 
 test "an intent names its kind and the draft loan it carries" {

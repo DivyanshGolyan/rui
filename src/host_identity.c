@@ -312,7 +312,6 @@ int rui_process_retired(int pid, unsigned long long started, int *retired) {
     char state = 0;
     error = read_stat(directory, &current, &state);
     if (error == ENOENT || error == ESRCH) {
-        /* The process went away between opening its directory and reading it. */
         error = 0;
         *retired = 1;
     } else if (!error) {

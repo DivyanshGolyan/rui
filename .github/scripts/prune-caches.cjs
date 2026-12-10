@@ -26,9 +26,6 @@ module.exports = async function pruneCaches({github, context, core}) {
       continue;
     }
     if (group === null) continue;
-    // Each native tool identity keeps its own newest snapshot: while GitHub
-    // rolls out a runner image, jobs on either image restore only their own
-    // identity.
     const tools = toolIdentity(cache.key);
     const completeGroup = group.replace(/^partial\//, '');
     const legacy = (completeGroup === 'build/Linux-X64/compiled-unit' && cache.key.startsWith('rui-build-v2-'))
@@ -57,9 +54,6 @@ module.exports = async function pruneCaches({github, context, core}) {
       core.info(`Cache ${cache.id} was already removed`);
     }
   }
-  // GitHub evicts least-recently-used caches past the repository's limit, and only a push that
-  // changes build inputs warms the baseline again, so PRs compiled cold for 36 h on 6-7 Dec.
-  // A completed main run rewarms any platform whose baseline is gone.
   const missing = BASELINES.filter(group => !(group in bytes));
   if (missing.length && context.eventName === 'workflow_run') {
     const warming = await Promise.all(['queued', 'in_progress'].map(status => actions.listWorkflowRuns({
@@ -78,8 +72,6 @@ module.exports = async function pruneCaches({github, context, core}) {
 
 const BASELINES = ['build/Linux-X64/baseline', 'build/macOS-ARM64/baseline'];
 
-// The native tool identity that build and build-runner keys carry after the
-// compiler version (.github/actions/setup/caches/action.yml).
 function toolIdentity(key) {
   const match = /^rui-(?:build-v[2345]|runner-v[234])-(?:Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-([a-f0-9]{64})-/.exec(key);
   return match ? match[1] : null;
@@ -97,8 +89,6 @@ function mainGroup(key) {
   if (/^rui-build-v5-Linux-X64-0\.17\.[0-9]+-[a-f0-9]{64}-compiled-unit\.[a-f0-9]{64}-[a-f0-9]{64}$/.test(key)) {
     return 'build/Linux-X64/compiled-unit';
   }
-  // macOS compiled moved to v3 when it began compiling every part in one producer; the
-  // leftover v2 macOS snapshot maps to the same group through the reordered rule below.
   if (/^rui-build-v3-macOS-ARM64-0\.17\.[0-9]+-[a-f0-9]{64}-compiled\.[a-f0-9]{64}-[a-f0-9]{64}$/.test(key)) {
     return 'build/macOS-ARM64/compiled';
   }

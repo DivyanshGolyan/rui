@@ -330,7 +330,7 @@ fn reference(name: []const u8, scalar: *[4]u8) ?[]const u8 {
 const entities = @embedFile("markdown_entities.tsv");
 
 fn named(name: []const u8) ?[]const u8 {
-    // Semicolon-terminated names from WHATWG HTML entities.json, in ASCII order.
+    // WHATWG: semicolon-terminated names from HTML entities.json.
     if (std.mem.eql(u8, name, "NewLine")) return "\n";
     if (std.mem.eql(u8, name, "Tab")) return "\t";
     var remaining: []const u8 = entities;

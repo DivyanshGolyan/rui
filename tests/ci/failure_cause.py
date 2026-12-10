@@ -25,8 +25,7 @@ from report_issue import annotations, gh, job_log
 AGGREGATES = frozenset({"linux", "macos", "admission"})
 PROMOTE = "Promote"
 PROMOTE_EVENTS = frozenset({"workflow_dispatch", "schedule"})
-# The qualification tier's verdict fails whenever a tier did. GitHub names a
-# called workflow's jobs after each caller job ("qualify / selected / linux").
+# GitHub: a called workflow's jobs are named after each caller job ("qualify / selected / linux").
 PROMOTE_AGGREGATES = frozenset({"qualified"})
 SELF_HOSTED_LABEL = "rui-mac"
 PINNED = f"; it was routed to {SELF_HOSTED_LABEL}, whose job-started hook rejects an automatic rerun"

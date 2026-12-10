@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("unit_test_runner", ROOT / "tests/ci/unit_test_runner.py")
 runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
+REACH_ANCHORS = "".join(old + "\n" for old, _ in runner.REACH_EDITS)
 
 
 class GeneratedRunnerTest(unittest.TestCase):
@@ -22,7 +23,7 @@ class GeneratedRunnerTest(unittest.TestCase):
             runner.generate("pub fn main() void {}")
 
     def test_every_stock_reference_is_replaced_but_builtin_is_retained(self):
-        source = "const a = builtin.test_functions;\nconst b = builtin.test_functions.len;\npub fn main(init: std.process.Init.Minimal) void {}\n"
+        source = "const a = builtin.test_functions;\nconst b = builtin.test_functions.len;\npub fn main(init: std.process.Init.Minimal) void {}\n" + REACH_ANCHORS
         generated = runner.generate(source)
         self.assertTrue(generated.startswith("const a = unitTests();\nconst b = unitTests().len;\n"))
         self.assertEqual(generated.count("builtin.test_functions"), 1)
@@ -46,6 +47,16 @@ class GeneratedRunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runner changed"):
             runner.generate_filtered("pub fn main() void {}")
 
+    def test_reach_recording_wraps_every_terminal_test_and_fails_closed_when_an_anchor_moves(self):
+        stock = "const a = builtin.test_functions;\npub fn main(init: std.process.Init.Minimal) void {}\n" + REACH_ANCHORS
+        generated = runner.generate(stock)
+        self.assertIn("unitReachBegin();\n        if (test_fn.func())", generated)
+        self.assertIn("unitReachEnd(test_fn.name);\n        fuzz_count", generated)
+        for old, _ in runner.REACH_EDITS:
+            for edited in (stock.replace(old, ""), stock + old):
+                with self.subTest(anchor=old[:40]), self.assertRaisesRegex(ValueError, "per-test reach recording"):
+                    runner.generate(edited)
+
     def test_changed_stock_main_fails_closed(self):
         for source in ("pub fn main(other: NewInit) void { _ = builtin.test_functions; }",
                        "pub fn main () void { _ = builtin.test_functions; }",
@@ -56,7 +67,7 @@ class GeneratedRunnerTest(unittest.TestCase):
     def test_command_line_generator(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, output = Path(tmp, "stock runner.zig"), Path(tmp, "generated runner.zig")
-            source.write_text("const tests = builtin.test_functions;\npub fn main(init: std.process.Init.Minimal) void {}\n")
+            source.write_text("const tests = builtin.test_functions;\npub fn main(init: std.process.Init.Minimal) void {}\n" + REACH_ANCHORS)
             subprocess.run([sys.executable, str(ROOT / "tests/ci/unit_test_runner.py"), str(source), str(output)], check=True)
             self.assertEqual(output.read_text(), runner.generate(source.read_text()))
 

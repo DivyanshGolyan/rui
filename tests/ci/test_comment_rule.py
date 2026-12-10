@@ -10,7 +10,7 @@ import comment_lex as lex
 import comment_rule as rule
 import prepush
 
-FACTS = ("line_one", "module", "reads_doc", "sole_body", "on_export", "after_uses")
+FACTS = ("line_one", "module", "reads_doc", "sole_body", "after_uses")
 PATH_CLASSES = {
     "generated": rule.GENERATED[0],
     "ts_src": "clients/ts/src/x.ts",
@@ -75,9 +75,8 @@ ROWS = (
     Row(path="ts_test", language=("typescript",), form="line", shape=("ts_expect",), reason="directive"),
     Row(language=("yaml",), form="line", has=frozenset({"after_uses"}), shape=("yaml_tag",),
         reason="directive"),
-    Row(path="ts_src", form="doc", has=frozenset({"on_export"}), reason="api_doc"),
+    Row(path="ts_src", form="doc", reason="api_doc"),
     Row(shape=CONSTRAINT, reason="constraint"),
-    Row(path="ts_src", form="doc", reason="doc_not_exported"),
     Row(shape=("five_lines",), reason="too_long"),
     Row(shape=UNKNOWN, reason="unknown_subject"),
     Row(reason="untagged"),
@@ -156,7 +155,6 @@ class RefusedTable(unittest.TestCase):
         ("scripts/run.sh", "shell", "#!/bin/sh\n# shellcheck disable=SC2016\necho ok\n", []),
         ("scripts/run.sh", "shell", "# shellcheck disable=SC2086\necho ok\n", ["untagged"]),
         ("clients/ts/src/app.ts", "typescript", "/** Makes a thing. */\nexport function f() {}\n", []),
-        ("clients/ts/src/app.ts", "typescript", "/** Makes a thing. */\nconst a = 1;\n", ["doc_not_exported"]),
         ("clients/ts/src/app.ts", "typescript", "// prettier-ignore\nconst a = 1;\n", []),
         ("clients/ts/src/app.ts", "typescript", "// @ts-expect-error not a reason\n", ["untagged"]),
         ("clients/ts/test/a.test.ts", "typescript", "// @ts-expect-error not a reason\nconst a = 1;\n", []),
@@ -172,8 +170,6 @@ class RefusedTable(unittest.TestCase):
         ("clients/ts/src/app.ts", "typescript", "// prettier-ignore\n// Frobnitz: x\nconst a = 1;\n", ["unknown_subject"]),
         ("clients/ts/test/a.test.ts", "typescript", "// @ts-expect-error not a reason\n// prettier-ignore\nconst a = 1;\n", []),
         ("clients/ts/src/app.ts", "typescript", "// Linux: the kernel orders it.\n// prettier-ignore\nconst a = 1;\n", []),
-        ("clients/ts/src/app.ts", "typescript", "export function f() {\n  /** Inner. */\n  const a = 1;\n}\n", ["doc_not_exported"]),
-        ("clients/ts/src/app.ts", "typescript", "export type T = {\n  a: {\n    /** Inner. */\n    b: 1;\n  };\n};\n", ["doc_not_exported"]),
         ("clients/ts/src/app.ts", "typescript", "export type T = {\n  /** Outer. */\n  a: { b: 1 };\n};\n", []),
         ("clients/ts/src/app.ts", "typescript", "export class A\n  extends B {\n  /** Doc. */\n  m() {}\n}\n", []),
     )
@@ -211,7 +207,7 @@ class VerdictProduct(unittest.TestCase):
     def test_row_reasons_cover_every_reason(self):
         reasons = {row.reason for row in ROWS}
         self.assertEqual(reasons, {"generated", "read_docstring", "sole_docstring", "docstring", "directive",
-                                   "api_doc", "constraint", "doc_not_exported", "too_long",
+                                   "api_doc", "constraint", "too_long",
                                    "unknown_subject", "untagged"})
 
 

@@ -40,14 +40,14 @@ fn handleSql(comptime projection: []const u8, comptime extra: []const u8) []cons
 
 pub const live_by_handle = rsql.Read(.{
     .loop_debt = true,
-    .sql = handleSql("action.action_id,s.session_ref,s.workspace_key,s.next_position,s.head,action.background_position IS NOT NULL AS background,action.resolution_code IS NOT NULL AS resolved," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped", ""),
+    .sql = handleSql("action.action_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background,action.resolution_code IS NOT NULL AS resolved," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped", ""),
     .Args = struct { handle: []const u8 },
     .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead, background: bool, resolved: bool, stopped: bool },
     .cardinality = .optional,
 });
 
 pub const peer_by_handle = rsql.Read(.{
-    .sql = handleSql("s.session_ref,s.workspace_key,s.next_position,s.head", "AND action.resolution_code IS NULL AND NOT " ++ rules.render(actionStopped("action", "operation"))),
+    .sql = handleSql(rsql.session_head_columns, "AND action.resolution_code IS NULL AND NOT " ++ rules.render(actionStopped("action", "operation"))),
     .Args = struct { handle: []const u8 },
     .Row = struct { session: rsql.SessionHead },
     .cardinality = .optional,
@@ -226,8 +226,8 @@ pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []cons
     return "SELECT source_stop.command_key FROM command source_stop WHERE " ++ rules.render(sessionStop(action, operation));
 }
 
-/// The command probe names `command_action`: almost every command row leaves `action_id` null, so MySQL's statistics
-/// give that index one distinct value and cost a keyed probe the same as reading the whole table.
+/// MySQL: statistics give an index on a column that is almost always null one distinct value,
+/// and cost a keyed probe the same as a full scan unless the index is named.
 pub fn directStop(comptime action: []const u8) rules.Expr {
     return rules.of("(EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id={action}.action_id) OR " ++
         "EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id={action}.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL))", .{ .action = action });
@@ -290,8 +290,14 @@ fn laneSql(comptime lane: ready_set.Lane) []const u8 {
     };
 }
 
+const packed_call_sql = "action.action_id*2+(CASE WHEN arguments.content_id IS NULL THEN 1 ELSE 0 END)";
+
+pub fn unpackCall(packed_call: u64) ready_set.Action {
+    return .{ .key = packed_call >> 1, .gone = packed_call & 1 == 1 };
+}
+
 pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane) []const u8 {
-    return "(SELECT min(action.action_id*2+(CASE WHEN arguments.content_id IS NULL THEN 1 ELSE 0 END)) " ++ ready_call_from_sql ++
+    return "(SELECT min(" ++ packed_call_sql ++ ") " ++ ready_call_from_sql ++
         "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
 }
 
@@ -318,7 +324,7 @@ const ReadyActionRow = struct {
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,s.head,action.background_position IS NOT NULL AS background," ++
+        .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
             "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone " ++
             "FROM action_operation action" ++ from ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
@@ -757,7 +763,7 @@ pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bi
 
 pub const core_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,action.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
         rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(4) ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
@@ -826,7 +832,7 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
 
 const attempt_session = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64, parent_operation_id: u64 },
     .Row = struct { session: rsql.SessionHead },
@@ -923,7 +929,7 @@ pub fn messageAfterLaunch(a: anytype, binding: ActionAttemptBinding, cutoff: u64
 
 const settle_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,operation.turn_id,action.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",operation.turn_id,action.background_position IS NOT NULL AS background," ++
         attemptRunnerSql() ++ " AS runner," ++
         rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
@@ -1049,7 +1055,7 @@ const line_claims = rsql.Read(.{
 
 pub const held_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.app_restarts_left AS restarts_left FROM action_operation action " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.app_restarts_left AS restarts_left FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64 },
@@ -1207,7 +1213,7 @@ pub const RecoverUncertain = struct {
     }
 };
 
-const ready_facts_sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,s.head,action.background_position IS NOT NULL AS background,";
+const ready_facts_sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background,";
 const ready_facts_from_sql = "FROM action_operation action @index(action_operation_executable) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
     "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref ";
 const ReadyFacts = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool, timeout_override_ms: ?rsql.Positive };

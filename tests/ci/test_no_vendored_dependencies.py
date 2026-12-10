@@ -1,4 +1,3 @@
-"""Installed dependency trees never belong in git."""
 from pathlib import Path
 import subprocess
 import unittest

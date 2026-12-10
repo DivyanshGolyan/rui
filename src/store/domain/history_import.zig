@@ -111,7 +111,7 @@ pub const BeginAnswer = union(enum) {
 };
 
 const session_facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
         "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS has_input," ++
         "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
         "FROM session s WHERE s.session_ref=?1",
@@ -205,7 +205,7 @@ pub const SealAnswer = union(enum) {
 };
 
 const seal_facts = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position,head,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
         "FROM session WHERE import_id=?1",
     .Args = struct { import_id: u64 },
     .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool },

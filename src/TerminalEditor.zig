@@ -1,8 +1,7 @@
 const std = @import("std");
 const termios = @import("posix");
 
-// libc's termios is not the Linux kernel ABI used by std.posix.termios.
-// Keep the native type at this boundary, including speeds and all cc entries.
+// libc: its termios is not the Linux kernel ABI used by std.posix.termios.
 pub const Attributes = termios.struct_termios;
 
 pub fn getAttributes() std.posix.TermiosGetError!Attributes {
@@ -27,7 +26,7 @@ fn enterPromptMode() !Attributes {
     return original;
 }
 
-/// NOW would also leave Darwin's PENDIN set when re-entering canonical mode.
+/// Darwin: applying with NOW would also leave PENDIN set when re-entering canonical mode.
 fn leavePromptMode(original: Attributes) error{TerminalRestoreFailed}!void {
     setAttributes(.FLUSH, original) catch return error.TerminalRestoreFailed;
 }

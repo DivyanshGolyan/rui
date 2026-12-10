@@ -220,7 +220,7 @@ pub fn archiveState(a: anytype, session: []const u8) !session_archive.State {
     return archiveStateFromIntent(row);
 }
 
-// MySQL needs the leading index column in the correlated ORDER BY to stop at the first matching row.
+// MySQL: a correlated ORDER BY stops at the first matching row only when it leads with the index's first column.
 pub const first_admission_join = " LEFT JOIN admission first_pick ON first_pick.admission_id=" ++
     "(SELECT m.admission_id FROM admission m @index(admission_session_id) " ++
     "WHERE m.session_ref=session.session_ref AND m.source_kind IS NOT NULL ORDER BY m.session_ref,m.admission_id LIMIT 1)";

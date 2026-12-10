@@ -117,8 +117,7 @@ def alert(api, repo, main_sha, attempts=10, delay=6, sleep=time.sleep, *, preche
         print(f"Git verified {len(cleared)} clean merge(s) with {main_sha[:12]}")
     waiting = [pr["number"] for pr in pulls if pr["number"] not in cleared]
     alerted, failed = [], []
-    # GitHub recomputes merge candidates after each move of main. Issue the
-    # independent read calls together, then keep cancellation and comments ordered.
+    # GitHub: merge candidates are recomputed after each move of main.
     with ThreadPoolExecutor(max_workers=4) as pool:
         for attempt in range(attempts):
             unjudged = []

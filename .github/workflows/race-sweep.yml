@@ -1,7 +1,4 @@
 name: Race sweep
-# Shakes main for latent scheduling races (docs/verification/gates.md#race-sweep).
-# Promote's daily run starts it as its own run; also runnable by hand. One Linux
-# runner: starve the targets on two cores, then a few seeded syscall stalls.
 on:
   workflow_dispatch:
     inputs:
@@ -12,7 +9,6 @@ on:
         default: ''
 permissions:
   contents: read
-# The sweep reads main's caches and never publishes them.
 cache-mode: read
 concurrency:
   group: race-sweep
@@ -68,8 +64,6 @@ jobs:
           echo "::error::starve: $STARVED; stall: $STALLED. The step summary gives each reproduction command."
           exit 1
   report:
-    # Keeps one open race-sweep issue current. Apart from ci-red, so it never marks main red.
-    # Only a shaker's failure files; a setup or compile failure shows as the run's own red.
     needs: sweep
     if: ${{ failure() && needs.sweep.outputs.found == 'true' }}
     runs-on: ubuntu-24.04

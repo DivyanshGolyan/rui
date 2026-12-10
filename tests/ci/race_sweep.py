@@ -27,8 +27,7 @@ from typing import NamedTuple
 
 SYSCALLS = ("sendmsg", "write", "futex", "read")
 WHERE = ("enter", "exit")
-# strace counts each thread's calls separately, so when=N stalls the Nth call of
-# every thread that makes one; the known races sat within the first 160.
+# strace: counts each thread's calls separately, so when=N stalls the Nth call of every thread that makes one.
 MAX_CALL = 160
 DELAY_MS = 250
 HOGS = 8

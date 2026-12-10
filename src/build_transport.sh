@@ -53,8 +53,7 @@ openssl_prefix="$prefix"
 openssl_destdir=
 case "$target" in
     *-linux)
-        # OpenSSL records its module and engine paths in the static library.
-        # Stage the install separately so those paths do not name a build worker.
+        # OpenSSL: records its module and engine paths in the static library.
         openssl_prefix=/usr/lib/rui/transport
         openssl_destdir="$build_root/install"
         ;;
@@ -66,9 +65,8 @@ trap 'exit 1' HUP INT TERM
 mkdir -p "$openssl_build" "$nghttp2_build" "$prefix"
 : >"$log"
 
-# nghttp2's configure requires pkg-config even for --enable-lib-only, which
-# uses no package. This stand-in passes the version check and finds no
-# package, so the build is the same on every host, with or without pkg-config.
+# nghttp2 configure: requires pkg-config even for --enable-lib-only, which
+# uses no package.
 no_packages="$build_root/pkg-config"
 cat >"$no_packages" <<'SHIM'
 #!/bin/sh
@@ -112,7 +110,7 @@ export PATH
 unset PKG_CONFIG
 
 if [ -n "$openssl_destdir" ]; then
-    # OpenSSL's version record includes the compiler command and build date.
+    # OpenSSL: its version record includes the compiler command and build date.
     mkdir -p "$hidden_root/compiler"
     ln -s "$zig" "$hidden_root/compiler/zig"
     PATH="$hidden_root/compiler:$PATH"
@@ -151,7 +149,7 @@ fi
     CC="$cc" AR="$zig ar" RANLIB="$zig ranlib" PKG_CONFIG="$no_packages" \
     sh "$nghttp2_source/configure" --host="$host" \
         --prefix="$prefix" --enable-lib-only --disable-shared --enable-static || exit "$?"
-    # The pinned release includes generated Autotools files. Archive extraction
+    # Autotools: the pinned release includes generated Autotools files. Archive extraction
     # can reorder mtimes and spuriously request a local aclocal/automake.
     make -j4 ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true || exit "$?"
     make install ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true || exit "$?"

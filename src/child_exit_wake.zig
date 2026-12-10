@@ -8,8 +8,8 @@ pub const Wake = struct {
 var wake: std.atomic.Value(?*const Wake) = .init(null);
 var writing: std.atomic.Value(u32) = .init(0);
 
-/// Replaces any inherited SIGCHLD disposition, including SIG_IGN, which would
-/// let the kernel reap Bash leaders before Rui observes them.
+/// POSIX: an inherited SIGCHLD disposition of SIG_IGN lets the kernel reap children
+/// before they can be waited for.
 pub fn install() void {
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = handle },
@@ -37,8 +37,8 @@ pub fn detach(target: *const Wake) void {
     while (writing.load(.seq_cst) != 0) std.atomic.spinLoopHint();
 }
 
-/// Setting an Event is an atomic swap and, when a waiter sleeps, one futex
-/// wake: both are async-signal-safe.
+/// Zig: an atomic swap and a std.Thread futex wake are both async-signal-safe, and
+/// setting an Event is one swap plus, when a waiter sleeps, one wake.
 fn handle(_: std.posix.SIG) callconv(.c) void {
     _ = writing.fetchAdd(1, .seq_cst);
     defer _ = writing.fetchSub(1, .seq_cst);

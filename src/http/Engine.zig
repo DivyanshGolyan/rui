@@ -187,19 +187,15 @@ fn commitTables(
     pollfds: *Reserved(std.c.pollfd),
     count: usize,
 ) bool {
-    const target = @min(std.mem.alignForward(usize, count, growth_step), connections.items.len);
+    const target = @min(std.mem.alignForward(usize, count, growth_step), connections.capacity());
     connections.grow(target) catch return false;
     views.grow(target) catch return false;
     pollfds.grow(dial_policy.max_attempts * target + 1) catch return false;
     return true;
 }
 
-/// Allocator.alloc, create and free fill the memory with `undefined`
-/// (0xAA) in safe builds, which writes, and so makes resident, every page
-/// of a table sized for the worst case: 566 pages at 10,000 entries in
-/// the test below. The raw calls skip that fill. Whether untouched pages
-/// stay unbacked is then the allocator's: true of the page allocator and
-/// of libc malloc at these sizes.
+/// std.mem: Allocator.alloc, create and free fill memory with 0xAA in safe builds, which makes every page
+/// resident; the raw calls skip that fill. The page allocator and libc malloc leave untouched pages unbacked.
 fn allocUnwritten(allocator: std.mem.Allocator, comptime T: type, count: usize) error{OutOfMemory}![]T {
     const bytes = std.math.mul(usize, @sizeOf(T), count) catch return error.OutOfMemory;
     const memory = allocator.rawAlloc(bytes, .of(T), @returnAddress()) orelse return error.OutOfMemory;
@@ -516,7 +512,7 @@ fn freeConnection(self: *Engine) ?*Connection {
     for (self.active()) |*connection| {
         if (connection.available()) return connection;
     }
-    if (self.connections_len < self.connections.items.len and
+    if (self.connections_len < self.connections.capacity() and
         commitTables(&self.connections, &self.views, &self.pollfds, @as(usize, self.connections_len) + 1))
     {
         const connection = &self.connections.usable()[self.connections_len];

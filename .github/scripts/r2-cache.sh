@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Copies of the build cache baseline in Cloudflare R2, which never evicts.
-# GitHub evicts least-recently-used Actions caches past the repository limit,
-# and an evicted baseline left PR builds cold for 36 hours (6-7 Dec).
-# Usage: r2-cache.sh get|put NAME. Without credentials it does nothing.
 set -euo pipefail
 mode=$1 name=$2
 if [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ] || [ -z "${R2_ACCOUNT_ID:-}" ]; then
@@ -16,7 +12,6 @@ case "$mode" in
   get)
     archive="$RUNNER_TEMP/r2-get.tar.zst"
     if ! r2 --output "$archive" "$url"; then echo "No R2 copy of $name"; exit 0; fi
-    # Check the whole archive first so a bad download never leaves a half-written cache.
     zstd -tq "$archive"
     zstd -dc "$archive" | tar -xPf -
     rm -f "$archive"

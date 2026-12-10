@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkApiDocs } from "./check-api-docs.mjs";
 import { settingsKinds } from "./generate-settings.mjs";
 
 const directory = mkdtempSync(join(tmpdir(), "rui-wire-"));
@@ -19,7 +20,11 @@ if (settingsKinds(JSON.parse(readFileSync("../../openapi.json", "utf8"))) !== re
 	console.error("src/settings-kinds.ts is stale: run `npm run generate` in clients/ts");
 	process.exit(1);
 }
+const strayDocs = checkApiDocs();
+if (strayDocs.length) {
+	console.error(strayDocs.join("\n"));
+	process.exit(1);
+}
 execFileSync("npx", ["tsc", "-p", "."], { stdio: "inherit" });
-// The files that read pi-durable's own declarations, which `tsconfig.json` leaves out: that package
-// and its dependencies do not pass this client's `skipLibCheck: false` (#3117).
+// pi-durable (#3117): it and its dependencies fail `skipLibCheck: false`.
 execFileSync("npx", ["tsc", "-p", "tsconfig.pi-durable.json"], { stdio: "inherit" });
