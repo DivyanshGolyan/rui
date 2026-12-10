@@ -21,6 +21,7 @@ def generate(source, times=None, mysql_times=None):
         raise ValueError("Zig's test runner changed: review unit environment initialization")
     source = source.replace(signature,
                             "pub fn main(init: std.process.Init.Minimal) void {\n    unit_environ = init.environ;")
+    source = record_reach(source)
     timings = timing_source("unit_test_times", times) + timing_source("mysql_test_times", mysql_times)
     return source.replace(needle, "unitTests()").rstrip() + timings + r'''
 
@@ -97,6 +98,98 @@ fn unitTests() []const std.builtin.TestFn {
     return unit_tests.?;
 }
 '''
+
+
+REACH_EDITS = (
+    # A reach build is a fuzz build only for its edge counters: it takes no fuzzer cache and runs in the terminal.
+    ("    if (builtin.fuzz) {\n        const cache_dir", "    if (builtin.fuzz and unit_reach_prefix.len == 0) {\n        const cache_dir"),
+    ('    if (builtin.fuzz) @panic("fuzz test requires server");',
+     '    if (builtin.fuzz and unit_reach_prefix.len == 0) @panic("fuzz test requires server");'),
+    ("        is_fuzz_test = false;\n        if (test_fn.func()) |_| {\n            ok_count += 1;",
+     "        is_fuzz_test = false;\n        unitReachBegin();\n        if (test_fn.func()) |_| {\n            ok_count += 1;"),
+    ("        fuzz_count += @intFromBool(is_fuzz_test);\n    }",
+     "        unitReachEnd(test_fn.name);\n        fuzz_count += @intFromBool(is_fuzz_test);\n    }"),
+)
+
+
+def record_reach(source):
+    """With -Dtest-reach, each terminal-run test appends the edges it took to `<prefix><pid>.reach`:
+    the binary's path first, then per test its name and the indexes of its nonzero edge counters, each
+    length and index a little-endian u32. tests/ci/unit_reach.py reads it."""
+    for old, new in REACH_EDITS:
+        if source.count(old) != 1:
+            raise ValueError("Zig's test runner changed: review per-test reach recording")
+        source = source.replace(old, new)
+    return source + r"""
+const unit_reach_prefix = @import("unit_test_options").reach_prefix;
+const UnitReachSections = struct {
+    extern const __start___sancov_cntrs: u8;
+    extern const __stop___sancov_cntrs: u8;
+};
+var unit_reach_fd: c_int = -1;
+
+fn unitReachCounters() []volatile u8 {
+    @disableInstrumentation();
+    const start = @intFromPtr(&UnitReachSections.__start___sancov_cntrs);
+    const counters: [*]volatile u8 = @ptrFromInt(start);
+    return counters[0 .. @intFromPtr(&UnitReachSections.__stop___sancov_cntrs) - start];
+}
+
+fn unitReachWrite(bytes: []const u8) void {
+    @disableInstrumentation();
+    var rest = bytes;
+    while (rest.len != 0) {
+        const written = std.c.write(unit_reach_fd, rest.ptr, rest.len);
+        if (written <= 0) @panic("cannot write the test reach record");
+        rest = rest[@intCast(written)..];
+    }
+}
+
+fn unitReachU32(list: *std.ArrayList(u8), value: usize) void {
+    @disableInstrumentation();
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, @intCast(value), .little);
+    list.appendSlice(std.heap.page_allocator, &bytes) catch @panic("OOM");
+}
+
+fn unitReachBegin() void {
+    @disableInstrumentation();
+    if (comptime unit_reach_prefix.len == 0) return;
+    if (unit_reach_fd < 0) {
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}{d}.reach", .{ unit_reach_prefix, std.c.getpid() }, 0) catch @panic("test reach path too long");
+        unit_reach_fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
+        if (unit_reach_fd < 0) @panic("cannot create the test reach record");
+        var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const length = std.c.readlink("/proc/self/exe", &exe_buffer, exe_buffer.len);
+        if (length <= 0) @panic("cannot read the test binary's path");
+        var header: std.ArrayList(u8) = .empty;
+        defer header.deinit(std.heap.page_allocator);
+        unitReachU32(&header, @intCast(length));
+        header.appendSlice(std.heap.page_allocator, exe_buffer[0..@intCast(length)]) catch @panic("OOM");
+        unitReachWrite(header.items);
+    }
+    for (unitReachCounters()) |*counter| counter.* = 0;
+}
+
+fn unitReachEnd(name: []const u8) void {
+    @disableInstrumentation();
+    if (comptime unit_reach_prefix.len == 0) return;
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(std.heap.page_allocator);
+    unitReachU32(&record, name.len);
+    record.appendSlice(std.heap.page_allocator, name) catch @panic("OOM");
+    // Appending runs counted std code, so the edges are listed before the record grows.
+    var edges: std.ArrayList(u32) = .empty;
+    defer edges.deinit(std.heap.page_allocator);
+    for (unitReachCounters(), 0..) |counter, index| {
+        if (counter != 0) edges.append(std.heap.page_allocator, @intCast(index)) catch @panic("OOM");
+    }
+    unitReachU32(&record, edges.items.len);
+    for (edges.items) |edge| unitReachU32(&record, edge);
+    unitReachWrite(record.items);
+}
+"""
 
 
 def generate_filtered(source):

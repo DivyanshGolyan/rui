@@ -82,7 +82,9 @@ pub fn build(b: *std.Build) void {
 
     const test_filters = b.option([]const []const u8, "test-filter", "Run tests whose names contain this text (repeatable)") orelse &.{};
     if (ci.directory != null and test_filters.len != 0) @panic("CI artifacts contain unfiltered tests");
-    const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci, ci_mode);
+    const test_reach = b.option([]const u8, "test-reach", "Unit and Store tests run with edge counters, and each test process records what every test ran under this absolute directory (tests/ci/unit_reach.py)");
+    if (test_reach) |directory| if (!std.fs.path.isAbsolute(directory)) @panic("-Dtest-reach takes an absolute directory");
+    const units = unit_module.add(b, ci, target, pinned_transport, test_filters, test_reach, pr_ci, ci_mode);
     const ci_names = ci_module.nameTests(b, ci, target, optimize);
     if (test_filters.len == 0) {
         const logic = &b.top_level_steps.get("test-logic").?.step;

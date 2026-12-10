@@ -1,0 +1,189 @@
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import unit_reach
+import unit_test_runner
+
+
+def u32(value):
+    return struct.pack("<I", value)
+
+
+def recording(binary, tests):
+    data = u32(len(binary)) + binary.encode()
+    for name, edges in tests:
+        data += u32(len(name.encode())) + name.encode() + u32(len(edges)) + b"".join(map(u32, edges))
+    return data
+
+
+SOURCE = """const std = @import("std");
+
+const limit = 3;
+
+pub fn alpha() u32 {
+    return 1;
+}
+
+const Box = struct {
+    fn beta() u32 {
+        return 2;
+    }
+};
+
+test "alpha runs" {
+    _ = alpha();
+}
+"""
+
+
+class RecordingTest(unittest.TestCase):
+    def test_reads_binary_then_each_test_in_order(self):
+        data = recording("/bin/unit-store", [("store.a.test.one", [4, 0]), ("store.a.test.none", []), ("é.test.x", [7])])
+        self.assertEqual(unit_reach.read_recording(data),
+                         ("/bin/unit-store", [("store.a.test.one", [4, 0]), ("store.a.test.none", []), ("é.test.x", [7])]))
+
+    def test_a_cut_record_is_refused(self):
+        data = recording("/bin/unit-store", [("store.a.test.one", [4, 0])])
+        for cut in (2, 10, len(data) - 1):
+            with self.subTest(cut=cut), self.assertRaisesRegex(ValueError, "truncated"):
+                unit_reach.read_recording(data[:cut])
+
+
+class CollectTest(unittest.TestCase):
+    """Edges map to functions through the binary's pc table and addr2line; both are stood in for here."""
+
+    def collect(self, recordings, tables, located):
+        with tempfile.TemporaryDirectory() as directory:
+            root, recorded = Path(directory) / "repo", Path(directory) / "reach"
+            (root / "src").mkdir(parents=True)
+            (root / "src/a.zig").write_text(SOURCE)
+            recorded.mkdir()
+            for number, (binary, tests) in enumerate(recordings):
+                (recorded / f"unit-{number}.reach").write_bytes(recording(binary, tests))
+            where = {address: (str(root / path) if not path.startswith("/") else path, line)
+                     for address, (path, line) in located.items()}
+            with patch.object(unit_reach, "pc_table", lambda binary: tables[binary]), \
+                    patch.object(unit_reach, "locate", lambda binary, addresses: {a: where[a] for a in addresses if a in where}):
+                return unit_reach.collect(recorded, root)
+
+    def test_cases(self):
+        native = {0: ("src/a.zig", 6), 1: ("src/a.zig", 11), 2: ("src/a.zig", 3), 3: ("/usr/lib/zig/std.zig", 9),
+                  4: ("src/a.zig", 16), 5: ("src/gone.zig", 1)}
+        cases = {
+            "a function is the test indexes that ran it": (
+                [("/n", [("b.test.y", [0, 4]), ("a.test.x", [0])])], {"/n": [0, 1, 2, 3, 4, 5]}, native,
+                {"tests": ["a.test.x", "b.test.y"],
+                 "functions": {"src/a.zig": {"alpha": [0, 1], "test alpha runs": [1]}}}),
+            "a method keeps its container, and top-level code is the empty name": (
+                [("/n", [("a.test.x", [1, 2])])], {"/n": [0, 1, 2]}, native,
+                {"tests": ["a.test.x"], "functions": {"src/a.zig": {"": [0], "Box.beta": [0]}}}),
+            "std, a file no longer in src and an unlocated edge add nothing": (
+                [("/n", [("a.test.x", [3, 5, 6])])], {"/n": [0, 1, 2, 3, 4, 5, 6]}, native,
+                {"tests": ["a.test.x"], "functions": {}}),
+            "a test that took no edge is still a test": (
+                [("/n", [("a.test.x", [])])], {"/n": [0]}, native, {"tests": ["a.test.x"], "functions": {}}),
+            "each binary reads its own pc table": (
+                [("/n", [("a.test.x", [0])]), ("/s", [("store.test.y", [0])])],
+                {"/n": [0], "/s": [1]}, native,
+                {"tests": ["a.test.x", "store.test.y"], "functions": {"src/a.zig": {"Box.beta": [1], "alpha": [0]}}}),
+            "two shards of one binary join": (
+                [("/s", [("store.test.x", [0])]), ("/s", [("store.test.y", [0, 1])])], {"/s": [0, 1]}, native,
+                {"tests": ["store.test.x", "store.test.y"], "functions": {"src/a.zig": {"Box.beta": [1], "alpha": [0, 1]}}}),
+        }
+        for name, (recordings, tables, located, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.collect(recordings, tables, located), expected)
+
+    def test_an_edge_past_the_pc_table_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "names edge 2"):
+            self.collect([("/n", [("a.test.x", [2])])], {"/n": [0, 1]}, {})
+
+
+class LegEnvironmentTest(unittest.TestCase):
+    MYSQL = {"RUI_TEST_MYSQL_SOCKET": "/s", "RUI_TEST_MYSQL_ROOT_PASSWORD": "p", "RUI_TEST_MYSQL_RECORD": "/r"}
+
+    def test_cases(self):
+        cases = {
+            "sqlite drops MySQL and keeps other required engines": (
+                "sqlite", {**self.MYSQL, "RUI_TEST_REQUIRE_ENGINES": "sqlite,mysql", "PATH": "/bin"},
+                {"RUI_TEST_REQUIRE_ENGINES": "sqlite", "PATH": "/bin"}),
+            "sqlite with only MySQL required requires nothing": (
+                "sqlite", {**self.MYSQL, "RUI_TEST_REQUIRE_ENGINES": "mysql"}, {}),
+            "mysql requires MySQL": (
+                "mysql", {**self.MYSQL, "RUI_TEST_REQUIRE_ENGINES": "sqlite"},
+                {**self.MYSQL, "RUI_TEST_REQUIRE_ENGINES": "mysql,sqlite"}),
+            "mysql already required stays once": (
+                "mysql", {**self.MYSQL, "RUI_TEST_REQUIRE_ENGINES": "mysql"},
+                {**self.MYSQL, "RUI_TEST_REQUIRE_ENGINES": "mysql"}),
+        }
+        for name, (leg, environ, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(unit_reach.leg_environment(leg, environ), expected)
+
+    def test_mysql_without_a_server_stops(self):
+        with self.assertRaises(SystemExit):
+            unit_reach.leg_environment("mysql", {"RUI_TEST_MYSQL_SOCKET": "/s"})
+
+
+@unittest.skipUnless(shutil.which("zig") and shutil.which("addr2line") and os.environ.get("RUI_TEST_ZIG_REACH_PROBE") == "1",
+                     "set RUI_TEST_ZIG_REACH_PROBE=1 to compile and record a reach build")
+class CompiledReachTest(unittest.TestCase):
+    def test_each_test_records_only_what_it_ran(self):
+        zig = shutil.which("zig")
+        environment = subprocess.check_output([zig, "env"], text=True)
+        lib = json.loads(re.search(r'\.lib_dir = ("(?:[^"\\]|\\.)*")', environment)[1])
+        with tempfile.TemporaryDirectory(prefix="unit reach ") as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "reach").mkdir()
+            source = root / "src/probe.zig"
+            source.write_text("""const std = @import("std");
+
+noinline fn alpha(value: u32) u32 {
+    if (value > 3) return value * 2;
+    return value + 1;
+}
+
+noinline fn beta(value: u32) u32 {
+    if (value > 5) return value - 1;
+    return value * 3;
+}
+
+test "first" {
+    try std.testing.expect(alpha(std.testing.random_seed | 4) > 0);
+}
+
+test "second" {
+    try std.testing.expect(beta(std.testing.random_seed | 8) > 0);
+}
+""")
+            (root / "partition.zig").write_text((Path(__file__).resolve().parents[2] / "src/unit_test_partition.zig").read_text())
+            (root / "options.zig").write_text(f"pub const root: usize = 0;\npub const reach_prefix = {json.dumps(str(root / 'reach/unit-'))};\n")
+            runner = root / "runner.zig"
+            runner.write_text(unit_test_runner.generate((Path(lib) / "compiler/test_runner.zig").read_text()))
+            binary = root / "probe"
+            subprocess.run([zig, "test", "--test-no-exec", "-fllvm", "-ffuzz", "-OReleaseSafe", "-lc",
+                            "--test-runner", str(runner), "--dep", "unit_test_partition", "--dep", "unit_test_options",
+                            f"-Mroot={source}", f"-Munit_test_partition={root / 'partition.zig'}",
+                            f"-Munit_test_options={root / 'options.zig'}", f"-femit-bin={binary}"],
+                           check=True, capture_output=True, timeout=600)
+            subprocess.run([str(binary)], check=True, capture_output=True, timeout=60, cwd=root)
+            reach = unit_reach.collect(root / "reach", root)
+        self.assertEqual(reach["tests"], ["probe.test.first", "probe.test.second"])
+        ran = {name: {reach["tests"][index] for index in tests} for name, tests in reach["functions"]["src/probe.zig"].items()}
+        self.assertEqual(ran["alpha"], {"probe.test.first"})
+        self.assertEqual(ran["beta"], {"probe.test.second"})
+
+
+if __name__ == "__main__":
+    unittest.main()

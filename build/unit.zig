@@ -132,7 +132,7 @@ pub const Units = struct {
     run_os_tests: *std.Build.Step.Run,
 };
 
-pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pinned_transport: ?product.PinnedTransport, test_filters: []const []const u8, pr_ci: bool, ci_mode: bool) Units {
+pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pinned_transport: ?product.PinnedTransport, test_filters: []const []const u8, reach_dir: ?[]const u8, pr_ci: bool, ci_mode: bool) Units {
     const native_group = group(.native_pair);
     if (native_group.roots.len == 0) @panic("Native group must contain a unit root");
     const identities = b.allocator.alloc(UnitRoot.Id, if (test_filters.len == 0) unit_partition.roots.len else 1) catch @panic("OOM");
@@ -163,17 +163,20 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         const definition = root(identity);
         const partition = if (definition.filtered_only) unit_partition.roots[0] else std.meta.stringToEnum(unit_partition.Root, definition.partition.?) orelse @panic("Unknown unit registry partition");
         const collecting_store = identity == .store and product.rsqlCollect(b);
+        const reaching = unit_runner != null and reach_dir != null;
         const compile = b.addTest(.{
             .name = definition.name,
             // Zig 0.17.1's x86-64 backend crashes (SIGSEGV) on the Store root of a collect build,
             // so that one compile takes LLVM; rsql_table.py reads only its exports. A collect build
             // is Debug, whose default backend on x86-64 is that same backend, so it is named here.
-            .use_llvm = if (target.result.cpu.arch == .x86_64) collecting_store else null,
+            // Edge counters exist only in LLVM builds.
+            .use_llvm = if (reaching) true else if (target.result.cpu.arch == .x86_64) collecting_store else null,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),
                 .target = target,
                 .optimize = if (collecting_store or debug_macos_units) .Debug else .ReleaseSafe,
                 .strip = darwin.unitStrip(test_filters.len, target),
+                .fuzz = reaching,
             }),
             .filters = if (definition.filtered_only) test_filters else unit_filters[@backingInt(partition)],
             .test_runner = if (unit_runner) |path| .{ .path = path, .mode = .server } else filtered_runner,
@@ -182,6 +185,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         if (unit_runner != null) {
             const options = b.addOptions();
             options.addOption(usize, "root", @backingInt(partition));
+            options.addOption([]const u8, "reach_prefix", if (reaching) b.fmt("{s}/{s}-", .{ reach_dir.?, definition.name }) else "");
             compile.root_module.addOptions("unit_test_options", options);
             compile.root_module.addImport("unit_test_partition", b.createModule(.{
                 .root_source_file = b.path("src/unit_test_partition.zig"),
