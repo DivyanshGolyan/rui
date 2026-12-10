@@ -133,9 +133,7 @@ jobs:
           echo "daily=$daily" >> "$GITHUB_OUTPUT"
           echo "daily race sweep: $daily"
       - name: Check ruicode.com serves the client metadata document sign-in names
-        # MCP sign-in sends https://ruicode.com/oauth/client.json as its client id, and
-        # authorization servers fetch it without following redirects. A Cloudflare Worker
-        # serves a copy of src/oauth/client.json there; this fails when the copy drifts.
+        # OAuth Client ID Metadata Document draft: authorization servers fetch the client id URL without following redirects.
         run: |
           set -euo pipefail
           served=$(mktemp)
