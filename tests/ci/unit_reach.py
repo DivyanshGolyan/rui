@@ -24,6 +24,7 @@ import sys
 import tempfile
 
 import fixture_reach
+import unit_test_metadata
 from fixture_reach import LOCATION, OUTSIDE, changed_functions, enclosing, functions, pc_table
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
@@ -157,6 +158,9 @@ def run(directory, root, legs, environ):
         if any([run_root(binaries, target, leg_environment(leg, environ), root) for target in LEGS[leg]]):
             failed.append(leg)
         maps[leg] = collect(recorded, root)
+        inventory = {name for target in LEGS[leg]
+                     for name in unit_test_metadata.query(binaries / ROOTS[target][0], environ=leg_environment(leg, environ))}
+        maps[leg]["unrecorded"] = sorted(inventory - set(maps[leg]["tests"]))
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
     return {"commit": commit, "failed": failed, "legs": maps}
 
@@ -165,13 +169,28 @@ TEST_BLOCK = re.compile(r"^((?:\w+\.)*)test (.*)$")
 MAP = "unit-reach.json"
 
 
+ZIG_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|(.))")
+ZIG_SIMPLE = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"'}
+
+
+def zig_string(literal):
+    decoded, position = bytearray(), 0
+    for match in ZIG_ESCAPE.finditer(literal):
+        decoded += literal[position:match.start()].encode()
+        byte, code, simple = match.groups()
+        decoded += bytes([int(byte, 16)]) if byte else chr(int(code, 16)).encode() if code else ZIG_SIMPLE[simple].encode()
+        position = match.end()
+    return (decoded + literal[position:].encode()).decode("utf-8", "surrogateescape")
+
+
 def test_name(path, function):
     containers, name = TEST_BLOCK.match(function).groups()
-    return f"{path.removeprefix('src/').removesuffix('.zig').replace('/', '.')}.{containers}test.{name}"
+    return f"{path.removeprefix('src/').removesuffix('.zig').replace('/', '.')}.{containers}test.{zig_string(name)}"
 
 
 def select(changes, reach, importers):
     legs = {leg: (recorded["tests"], recorded["functions"]) for leg, recorded in reach["legs"].items()}
+    unrecorded = {leg: set(recorded.get("unrecorded", ())) for leg, recorded in reach["legs"].items()}
     chosen = {leg: set() for leg in ("sqlite", "mysql")}
     edited, new_tests = set(), set()
 
@@ -207,9 +226,15 @@ def select(changes, reach, importers):
                 for owner in [path, *sorted(importers.get(path, ()))]:
                     chosen[leg] |= ran(leg, owner, tests_in(leg, owner))
         edited |= {(path, name) for name in names - fresh if name != OUTSIDE and not TEST_BLOCK.match(name)}
+        for leg in legs:
+            chosen[leg] |= unrecorded[leg]
+    if "mysql" not in legs:
+        chosen["mysql"] |= {name for name in chosen["sqlite"] if name.startswith("store.")}
     chosen["sqlite"] |= new_tests | chosen["mysql"]
     chosen["mysql"] |= {name for name in new_tests if name.startswith("store.")}
-    untested = sorted((path, name) for path, name in edited if not any(ran(leg, path, [name]) for leg in legs))
+    complete = not any(unrecorded.values())
+    untested = sorted((path, name) for path, name in edited
+                      if complete and not any(ran(leg, path, [name]) for leg in legs))
     return {"sqlite": sorted(chosen["sqlite"]), "mysql": sorted(chosen["mysql"]), "untested": untested}
 
 

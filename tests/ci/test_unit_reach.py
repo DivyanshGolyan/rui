@@ -175,9 +175,41 @@ class SelectTest(unittest.TestCase):
                 self.assertEqual(unit_reach.select(changes, REACH, IMPORTERS),
                                  {"sqlite": sqlite, "mysql": mysql, "untested": untested})
 
+    def test_incomplete_maps(self):
+        def leg(tests, functions, unrecorded=()):
+            return {"tests": tests, "functions": functions, "unrecorded": list(unrecorded)}
+
+        lonely = {"src/a.zig": (A_ZIG, A_ZIG.replace("return 4;", "return 7;"), A_ZIG)}
+        alpha = {"src/a.zig": (A_ZIG, A_ZIG.replace("return 1;", "return 5;"), A_ZIG)}
+        embedded = {"src/q.sql": (None, None, None)}
+        sqlite_leg = REACH["legs"]["sqlite"]
+        cases = {
+            "a fully recorded map names an untested function": (
+                {"sqlite": sqlite_leg}, lonely, [], [], [("src/a.zig", "lonely")]),
+            "tests a leg never recorded run for any Zig edit, and nothing reads as untested": (
+                {"sqlite": leg(sqlite_leg["tests"], sqlite_leg["functions"], ["c.test.crashed"])}, lonely,
+                ["c.test.crashed"], [], []),
+            "a leg that recorded nothing runs its whole inventory": (
+                {"sqlite": leg([], {}, ["a.test.alpha runs", "store.s.test.x"])}, alpha,
+                ["a.test.alpha runs", "store.s.test.x"], ["store.s.test.x"], []),
+            "without a mysql leg the chosen Store tests run on MySQL too": (
+                {"sqlite": sqlite_leg}, {"src/a.zig": (A_ZIG, A_ZIG.replace("return 2;", "return 6;"), A_ZIG)},
+                ["b.test.calls beta", "store.s.test.x"], ["store.s.test.x"], []),
+            "an unrecorded test does not run for a non-Zig edit": (
+                {"sqlite": leg(sqlite_leg["tests"], sqlite_leg["functions"], ["c.test.crashed"])}, embedded,
+                ["store.s.test.x"], ["store.s.test.x"], []),
+        }
+        for name, (legs, changes, sqlite, mysql, untested) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(unit_reach.select(changes, {"legs": legs}, IMPORTERS),
+                                 {"sqlite": sqlite, "mysql": mysql, "untested": untested})
+
     def test_names(self):
         for path, function, expected in (("src/a.zig", "test x y", "a.test.x y"),
-                                          ("src/store/tests/s.zig", "Outer.Inner.test the test", "store.tests.s.Outer.Inner.test.the test")):
+                                          ("src/store/tests/s.zig", "Outer.Inner.test the test", "store.tests.s.Outer.Inner.test.the test"),
+                                          ("src/a.zig", 'test its \\"Chat name\\" under it', 'a.test.its "Chat name" under it'),
+                                          ("src/a.zig", "Box.test a \\\\ b \\n \\t \\' end", "a.Box.test.a \\ b \n \t ' end"),
+                                          ("src/a.zig", "test \\x41\\u{1F600} \\xc3\\xa9", "a.test.A\U0001F600 é")):
             with self.subTest(function):
                 self.assertEqual(unit_reach.test_name(path, function), expected)
 
