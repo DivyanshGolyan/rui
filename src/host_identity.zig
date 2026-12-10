@@ -19,30 +19,12 @@ pub const Snapshot = struct {
     storage: []u8,
     entries: [][]const u8,
 
-    pub fn sameProcess(self: *const Snapshot, other: *const Snapshot) bool {
-        return self.pid == other.pid and self.started == other.started;
-    }
-
     pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.entries);
         @import("secret_value.zig").wipeAndFree(allocator, self.storage, .fromByteUnits(@alignOf(u8)), @returnAddress());
         self.* = undefined;
     }
 };
-
-test "a snapshot names the same process only when its pid and its start both match" {
-    const Row = struct { pid: c_int, started: u64, want: bool };
-    for ([_]Row{
-        .{ .pid = 41, .started = 7, .want = true },
-        .{ .pid = 42, .started = 7, .want = false },
-        .{ .pid = 41, .started = 8, .want = false },
-        .{ .pid = 42, .started = 8, .want = false },
-    }) |row| {
-        const stopped: Snapshot = .{ .pid = 41, .started = 7, .executable = "", .argv = &.{}, .environment = &.{}, .storage = &.{}, .entries = &.{} };
-        const seen: Snapshot = .{ .pid = row.pid, .started = row.started, .executable = "/other", .argv = &.{}, .environment = &.{}, .storage = &.{}, .entries = &.{} };
-        try std.testing.expectEqual(row.want, seen.sameProcess(&stopped));
-    }
-}
 
 pub fn generation(pid: c_int) !u64 {
     var started: c_ulonglong = 0;
