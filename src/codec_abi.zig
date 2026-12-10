@@ -363,7 +363,7 @@ pub const OutputItem = struct {
     answer_phase: Phase,
     omit_reasoning_text: bool,
     whole: Range,
-    id: Range,
+    id: ?Range,
     call: [3]Range,
     members: Cursor,
 };
