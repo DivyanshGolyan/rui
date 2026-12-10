@@ -5933,7 +5933,7 @@
     },
     {
       "name": "settings-connections-editor-formats",
-      "note": "Request format's choices list the three request shapes a new endpoint can speak.",
+      "note": "Request format's choices list the four request shapes a new endpoint can speak.",
       "open": "Fix retry deadline",
       "needs": ["start", "keys", "settings-connections"],
       "steps": [
@@ -5945,9 +5945,9 @@
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Add custom endpoint"},
         {"mouse": {"at": "Open Responses", "do": "click"}},
-        {"wait": "Anthropic Messages"}
+        {"wait": "OpenAI Chat Completions"}
       ],
-      "expect": ["Add custom endpoint", "Open Responses", "OpenAI Responses", "Anthropic Messages"],
+      "expect": ["Add custom endpoint", "Open Responses", "OpenAI Responses", "Anthropic Messages", "OpenAI Chat Completions"],
       "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {

@@ -441,8 +441,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 }
 
 fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, choice: Cursor.Open, targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
-    const left = floating_left;
-    const right: u16 = @intCast(@min(@as(usize, value_column) + try self.widestLabel(ctx, choice.list.labels) + 1, surface.size.width -| 1));
+    const widest = try self.widestLabel(ctx, choice.list.labels);
+    const text: u16 = @intCast(std.math.clamp(@as(usize, surface.size.width) -| 2 -| widest, value_column - floating_left + 1, value_column));
+    const left = text - (value_column - floating_left);
+    const right: u16 = @intCast(@min(@as(usize, text) + widest + 1, surface.size.width -| 1));
     if (right <= left + 2) return;
     const rule = (self.props.style.rule orelse Rule.cell(self.props.unicode, .vertical, .{})).style;
     var edge = rule;
@@ -455,8 +457,8 @@ fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, c
         for (left + 1..right) |col| surface.writeCell(@intCast(col), row, .{ .style = cell_style });
         surface.writeCell(left, row, Rule.cell(self.props.unicode, .vertical, edge));
         surface.writeCell(right, row, Rule.cell(self.props.unicode, .vertical, edge));
-        self.drawMark(ctx, surface, choice.list.current.has(at), value_column - 2, row, cell_style, right);
-        _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), value_column, row, cell_style, right);
+        self.drawMark(ctx, surface, choice.list.current.has(at), text - 2, row, cell_style, right);
+        _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), text, row, cell_style, right);
         try targets.append(.{ .row = row, .start = left, .end = right + 1, .index = at, .choice = true });
     }
     if (self.visible(first + choice.list.labels.len)) |row| {
@@ -1980,6 +1982,31 @@ test "Panel floating list covers the rows below without moving them, keeps the p
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 0, .col = 3 } });
     try std.testing.expect(!panel.choosing());
     try std.testing.expectEqual(@as(?usize, null), fixture.picked);
+}
+
+test "Panel floating list moves left so its widest label shows whole, and stays at the value column when it fits" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = .{};
+    const fields: []const Field = &.{ .{ .label = "Pick", .value = "A" }, .{ .label = "Later", .value = "x" }, .{ .label = "Last", .value = "y" } };
+    const Case = struct { width: u16, labels: []const []const u8, text: u16 };
+    for ([_]Case{
+        .{ .width = 46, .labels = &.{ "A", "B" }, .text = value_column },
+        .{ .width = 46, .labels = &.{ "A", "Twenty-four columns wide" }, .text = value_column },
+        .{ .width = 40, .labels = &.{ "A", "Twenty-four columns wide" }, .text = 40 - 2 - 24 },
+        .{ .width = 30, .labels = &.{ "A", "Twenty-four columns wide" }, .text = value_column - floating_left + 1 },
+    }) |case| {
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = case.width, .height = 20 }, .cell_size = .{} };
+        var panel: Self = .{ .props = .{ .show_title = false, .top_rule = false, .overlay_choices = true, .reserve_rows = 5, .status = "Status", .action_gap = 1, .fields = fields, .actions = &.{"Save"}, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow } };
+        panel.openChoice(case.labels, 0);
+        const open = try panel.widget().draw(draw_ctx);
+        const wide = case.labels[1];
+        const shown = @min(wide.len, open.size.width -| 1 -| case.text);
+        for (wide[0..shown], 0..) |byte, at| try std.testing.expectEqual(byte, open.readCell(@intCast(case.text + at), 2).char.grapheme[0]);
+        try std.testing.expectEqualStrings("✓", open.readCell(case.text - 2, 1).char.grapheme);
+        try std.testing.expectEqualStrings("│", open.readCell(case.text - (value_column - floating_left), 1).char.grapheme);
+        if (case.text + wide.len < open.size.width) try std.testing.expectEqual(wide.len, shown);
+    }
 }
 
 test "KeyList buttons sit on their rows, apart at the right end, a click presses a live one and never an idle one, and the focused one is underlined" {
