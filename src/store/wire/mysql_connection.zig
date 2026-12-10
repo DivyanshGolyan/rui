@@ -101,6 +101,7 @@ pub const Connection = struct {
     stream_left: ?usize,
     batch_limit: usize,
     settings: []const u8,
+    // MySQL: a pool keeps one server connection for an open transaction, so the next message may skip the settings.
     in_transaction: bool,
     head: usize,
     settings_due: bool,

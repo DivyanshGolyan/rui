@@ -30,6 +30,7 @@ LOCATION = re.compile(r"^(.*):(\d+)(?: \(discriminator \d+\))?$")
 
 
 def functions(source):
+    # Zig: zig fmt closes a declaration at indent k with `}` and a split signature with `)` at the same indent.
     spans, open_, pending = [], [], None
     for number, line in enumerate(source.splitlines(), 1):
         indent = len(line) - len(line.lstrip(" "))

@@ -62,6 +62,7 @@ pub const State = struct {
     armed: bool = false,
     rerunnable: bool = false,
     replaced: bool = false,
+    // MySQL: a group holds the undo and row locks of everything it wrote until COMMIT, so its bytes are bounded.
     group_bytes: u64 = 0,
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
     testing_drop: if (is_test) enum { none, before_commit, after_commit, next_pass } else void = if (is_test) .none else {},
