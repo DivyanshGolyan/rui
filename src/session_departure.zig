@@ -40,7 +40,7 @@ pub const Presence = union(enum) {
     }
 };
 
-pub const ReadPhase = enum { activity, fill, inspection, permission, tool, recall, hint };
+pub const ReadPhase = @import("read_phase.zig").ReadPhase;
 pub const Mode = enum { active, inspection, final_exit };
 pub const ReadEnd = union(enum) {
     absent,

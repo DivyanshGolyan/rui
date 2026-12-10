@@ -304,7 +304,79 @@ fn readWorkflowAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secre
 const Request = union(enum) {
     get: ?[]const u8,
     graphql: []const u8,
+
+    const max_validator_bytes = 8192;
+
+    const Plan = struct {
+        method: http.Method,
+        fields: [5]http.Field,
+        count: usize,
+        body: []const u8,
+
+        fn sent(self: *const Plan) []const http.Field {
+            return self.fields[0..self.count];
+        }
+    };
+
+    fn plan(self: Request, auth: []const u8) error{InvalidValidator}!Plan {
+        var result: Plan = .{ .method = .get, .fields = undefined, .count = 4, .body = "" };
+        result.fields[0] = .{ .name = "authorization", .value = auth, .sensitive = true };
+        result.fields[1] = .{ .name = "accept", .value = "application/vnd.github+json" };
+        result.fields[2] = .{ .name = "user-agent", .value = "rui-pr-watcher" };
+        result.fields[3] = .{ .name = "x-github-api-version", .value = "2022-11-28" };
+        switch (self) {
+            .get => |etag| if (etag) |value| {
+                if (value.len > max_validator_bytes) return error.InvalidValidator;
+                for (value) |c| if (c < 32 or c == 127) return error.InvalidValidator;
+                result.fields[4] = .{ .name = "if-none-match", .value = value };
+                result.count = 5;
+            },
+            .graphql => |body| {
+                result.method = .post;
+                result.body = body;
+                result.fields[4] = .{ .name = "content-type", .value = "application/json" };
+                result.count = 5;
+            },
+        }
+        return result;
+    }
 };
+
+test "a GitHub request sends its fixed fields, a GET its validator only when it is short printable text, and a GraphQL read posts its body as JSON" {
+    const Row = struct { request: Request, method: http.Method, extra: ?http.Field, body: []const u8 };
+    const long: [Request.max_validator_bytes]u8 = @splat('a');
+    const rows = [_]Row{
+        .{ .request = .{ .get = null }, .method = .get, .extra = null, .body = "" },
+        .{ .request = .{ .get = "\"v1\"" }, .method = .get, .extra = .{ .name = "if-none-match", .value = "\"v1\"" }, .body = "" },
+        .{ .request = .{ .get = "W/\"x y~\"" }, .method = .get, .extra = .{ .name = "if-none-match", .value = "W/\"x y~\"" }, .body = "" },
+        .{ .request = .{ .get = "" }, .method = .get, .extra = .{ .name = "if-none-match", .value = "" }, .body = "" },
+        .{ .request = .{ .get = &long }, .method = .get, .extra = .{ .name = "if-none-match", .value = &long }, .body = "" },
+        .{ .request = .{ .graphql = "{\"query\":\"q\"}" }, .method = .post, .extra = .{ .name = "content-type", .value = "application/json" }, .body = "{\"query\":\"q\"}" },
+        .{ .request = .{ .graphql = "" }, .method = .post, .extra = .{ .name = "content-type", .value = "application/json" }, .body = "" },
+    };
+    for (&rows) |*row| {
+        const planned = try row.request.plan("Bearer t");
+        const sent = planned.sent();
+        try std.testing.expectEqual(row.method, planned.method);
+        try std.testing.expectEqualStrings(row.body, planned.body);
+        try std.testing.expectEqual(@as(usize, if (row.extra == null) 4 else 5), sent.len);
+        try std.testing.expectEqualStrings("authorization", sent[0].name);
+        try std.testing.expectEqualStrings("Bearer t", sent[0].value);
+        try std.testing.expect(sent[0].sensitive);
+        try std.testing.expectEqualStrings("application/vnd.github+json", sent[1].value);
+        try std.testing.expectEqualStrings("rui-pr-watcher", sent[2].value);
+        try std.testing.expectEqualStrings("2022-11-28", sent[3].value);
+        for (sent[1..]) |field| try std.testing.expect(!field.sensitive);
+        if (row.extra) |extra| {
+            try std.testing.expectEqualStrings(extra.name, sent[4].name);
+            try std.testing.expectEqualStrings(extra.value, sent[4].value);
+        }
+    }
+    const too_long: [Request.max_validator_bytes + 1]u8 = @splat('a');
+    for ([_][]const u8{ &too_long, "\"v\x00\"", "\"v\x1f\"", "\"v\x7f\"", "\"v\n\"", "\t" }) |refused| {
+        try std.testing.expectError(error.InvalidValidator, (Request{ .get = refused }).plan("Bearer t"));
+    }
+}
 
 fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin: []const u8, suffix: []const u8, request: Request, deadline: Deadline, cancel: Cancel, proxy: ?http.Proxy) !Response {
     const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, suffix });
@@ -319,36 +391,13 @@ fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin:
     try client.init(allocator, io, .{ .stream_capacity = 1, .inactivity_ns = 30 * std.time.ns_per_s, .connect_timeout_ns = 10 * std.time.ns_per_s, .proxy = proxy });
     defer client.deinit();
     const target = try client.addEndpoint(url);
-    var fields: [5]http.Field = undefined;
-    fields[0] = .{ .name = "authorization", .value = auth, .sensitive = true };
-    fields[1] = .{ .name = "accept", .value = "application/vnd.github+json" };
-    fields[2] = .{ .name = "user-agent", .value = "rui-pr-watcher" };
-    fields[3] = .{ .name = "x-github-api-version", .value = "2022-11-28" };
-    var count: usize = 4;
-    switch (request) {
-        .get => |etag| if (etag) |value| {
-            if (value.len > 8192) return error.InvalidValidator;
-            for (value) |c| if (c < 32 or c == 127) return error.InvalidValidator;
-            fields[count] = .{ .name = "if-none-match", .value = value };
-            count += 1;
-        },
-        .graphql => {
-            fields[count] = .{ .name = "content-type", .value = "application/json" };
-            count += 1;
-        },
-    }
+    const planned = try request.plan(auth);
     var stream: http.Stream = .idle;
     try client.prepare(&stream, .{
         .endpoint = target,
-        .method = switch (request) {
-            .get => .get,
-            .graphql => .post,
-        },
-        .fields = fields[0..count],
-        .body = .{ .bytes = switch (request) {
-            .get => "",
-            .graphql => |body| body,
-        } },
+        .method = planned.method,
+        .fields = planned.sent(),
+        .body = .{ .bytes = planned.body },
         .sink = .{ .buffer = response.body },
     });
     defer {

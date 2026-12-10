@@ -867,28 +867,6 @@ pub fn configurePosix(b: *std.Build, module: *std.Build.Module) void {
     );
 }
 
-pub fn addSqliteShell(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Compile {
-    const sqlite = b.dependency("sqlite", .{});
-    const executable = b.addExecutable(.{
-        .name = "rui-qualification-sqlite3",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    configureSqlite(b, executable, optimize, true);
-    sqliteMacros(executable.root_module);
-    executable.root_module.addCSourceFile(.{
-        .file = sqlite.path("shell.c"),
-        .flags = &.{"-std=gnu99"},
-    });
-    return executable;
-}
-
 fn configureOpenApi(b: *std.Build, compile: *std.Build.Step.Compile) void {
     compile.root_module.addAnonymousImport("openapi.json", .{ .root_source_file = b.path("openapi.json") });
     compile.root_module.addAnonymousImport("rejections.ts", .{ .root_source_file = b.path("clients/ts/src/rejections.ts") });

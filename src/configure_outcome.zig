@@ -2,9 +2,24 @@ const std = @import("std");
 
 const Store = @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes);
 const Choice = @import("chat_choice.zig").Choice;
+const TerminalText = @import("TerminalText.zig");
 pub const EffortEdit = @import("preference_document.zig").EffortEdit;
 
-pub const Intent = struct { text: []const u8, remember: ?Remember = null };
+pub const Intent = struct {
+    text: []const u8,
+    remember: ?Remember = null,
+
+    pub const unlabelled = "configuration (see the saved request)";
+
+    pub fn words(buffer: []u8, head: []const u8, value: []const u8) []const u8 {
+        var out = std.Io.Writer.fixed(buffer);
+        out.writeAll(head) catch return unlabelled;
+        var safe: TerminalText = .{ .mode = .line };
+        safe.feed(&out, value) catch return unlabelled;
+        safe.finish(&out) catch return unlabelled;
+        return out.buffered();
+    }
+};
 
 pub const Original = struct {
     key: [36]u8,
@@ -93,6 +108,25 @@ pub const FailureReport = struct {
         try writer.print("Use rui request inspect {s} to inspect the same saved request.\n", .{self.key});
     }
 };
+
+test "a configure intent reads as its head and its value made safe on one line, or as the saved request when it does not fit" {
+    const Row = struct { size: usize, head: []const u8, value: []const u8, want: []const u8 };
+    for ([_]Row{
+        .{ .size = 64, .head = "", .value = "/model gpt-5.5", .want = "/model gpt-5.5" },
+        .{ .size = 64, .head = "model: ", .value = "gpt-5.5", .want = "model: gpt-5.5" },
+        .{ .size = 64, .head = "label: ", .value = "Fix \x1b[31m\"tests\"\n", .want = "label: Fix \\x1b[31m\\\"tests\\\"\\n" },
+        .{ .size = 64, .head = "", .value = "", .want = "" },
+        .{ .size = 6, .head = "", .value = "abcdef", .want = "abcdef" },
+        .{ .size = 6, .head = "", .value = "abcdefg", .want = Intent.unlabelled },
+        .{ .size = 6, .head = "model: ", .value = "", .want = Intent.unlabelled },
+        .{ .size = 6, .head = "", .value = "abcd\x1b", .want = Intent.unlabelled },
+        .{ .size = 6, .head = "", .value = "abcde\xc3", .want = Intent.unlabelled },
+        .{ .size = 9, .head = "", .value = "abcde\xc3", .want = "abcde\\xc3" },
+    }) |row| {
+        var buffer: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(row.want, Intent.words(buffer[0..row.size], row.head, row.value));
+    }
+}
 
 test "SUI-135 configure failure retains the original key exactly when the outcome is uncertain" {
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
