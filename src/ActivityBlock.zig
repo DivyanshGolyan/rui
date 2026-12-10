@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const session_view = @import("session_view.zig");
@@ -36,6 +37,7 @@ pub const View = struct {
     local_queued: ?queued_line.Waiting = null,
     queued_note: ?Say = null,
     method: vaxis.gwidth.Method = .unicode,
+    script: glyphs.Script = .unicode,
     styles: Styles = .{},
     open_group: activity_group.OpenGroup = .{},
     on_group: ?Handler = null,
@@ -212,9 +214,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const row = index - skip;
             const buffer = try ctx.arena.create([session_view.Live.line_bytes]u8);
             const words = self.view.live.line(at, buffer, "") catch unreachable;
-            const running = if (at == call) if (self.view.work) |work| work_line.clockText(clock, work.clock, .conversation, .unicode) else "" else "";
+            const running = if (at == call) if (self.view.work) |work| work_line.clockText(clock, work.clock, .conversation, self.view.script) else "" else "";
             const look = self.style(self.view.live.style(at));
-            self.printFitted(surface, row, 0, fitWords(words, running, width, self.view.method), look, width);
+            self.printFitted(surface, row, 0, work_line.fitWords(words, running, width, self.view.script, self.view.method), look, width);
         }
         self.call_hit = .{ .rows = kept.group.rows -| @as(usize, skip), .operation = operation };
     }
@@ -222,7 +224,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         defer index += 1;
         if (index >= skip) {
             const row = index - skip;
-            const fitted = work_line.fit(clock, line, width, self.view.method);
+            const fitted = work_line.fit(clock, line, width, self.view.script, self.view.method);
             const words = switch (line.tone) {
                 .normal => self.view.styles.normal,
                 .quiet => self.view.styles.quiet,
@@ -264,7 +266,7 @@ fn drawBubble(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, w
     const width = surface.size.width;
     const room = ConversationViewport.box(width, ConversationViewport.bubble_text_width).text.width;
     const buffer = try ctx.arena.create([queued_line.bubble_capacity]u8);
-    const text = queued_line.bubbleText(buffer, waiting.line, waiting.count, room, self.view.method);
+    const text = queued_line.bubbleText(buffer, waiting.line, waiting.count, room, self.view.script, self.view.method);
     const document = try ctx.arena.create(BubbleDocument);
     document.* = .{ .width_method = self.view.method };
     fill(document, text) catch return;
@@ -291,24 +293,10 @@ fn fill(document: *BubbleDocument, text: []const u8) !void {
     try document.prepare();
 }
 
-const Fitted = struct { words: []const u8, cut: bool, clock: []const u8 };
-
 fn printFitted(self: *const Self, surface: vxfw.Surface, row: u16, column: u16, fitted: anytype, words: vaxis.Style, width: u16) void {
-    var at = Chip.print(surface, self.view.method, column, row, fitted.words, words, width);
-    if (fitted.cut) at = Chip.print(surface, self.view.method, at, row, session_line.ellipsis, words, width);
+    var at = Chip.print(surface, self.view.method, column, row, fitted.words.kept, words, width);
+    at = Chip.print(surface, self.view.method, at, row, fitted.words.mark, words, width);
     _ = Chip.print(surface, self.view.method, at, row, fitted.clock, self.view.styles.quiet, width);
-}
-
-fn fitWords(words: []const u8, clock: []const u8, width: u16, method: vaxis.gwidth.Method) Fitted {
-    const words_cells = session_line.cells(words, method);
-    const clock_cells = session_line.cells(clock, method);
-    if (words_cells + clock_cells <= width) return .{ .words = words, .cut = false, .clock = clock };
-    const ellipsis = session_line.cells(session_line.ellipsis, method);
-    const kept_clock = if (clock_cells + ellipsis + 4 <= width) clock else "";
-    const room = width -| session_line.cells(kept_clock, method);
-    if (words_cells <= room) return .{ .words = words, .cut = false, .clock = kept_clock };
-    const kept = session_line.fit(words, room -| ellipsis, method);
-    return .{ .words = words[0..kept.len], .cut = room >= ellipsis, .clock = kept_clock };
 }
 
 fn style(self: *const Self, value: session_view.Style) vaxis.Style {

@@ -1,5 +1,7 @@
 const std = @import("std");
 const session_line = @import("session_line.zig");
+const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const TerminalText = @import("TerminalText.zig");
 const marks = @import("marks.zig");
@@ -360,19 +362,20 @@ test "SUI-174 the facts row's room holds the widest model, effort and archive ba
     @memset(&model, 'm');
     const facts: session_line.Facts = .{ .model = &model, .effort = .high };
     for (std.enums.values(protocol.SessionArchiveState)) |state| {
-        const row = factsRow(&buffer, facts, state.badge(), 1 << 20, .unicode);
+        const row = factsRow(&buffer, facts, state.badge(), 1 << 20, .unicode, .unicode);
         try std.testing.expect(row.len <= facts_bytes);
         if (state.badge()) |words| try std.testing.expect(std.mem.endsWith(u8, row, words));
     }
 }
 
-pub fn factsRow(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?[]const u8, width: usize, method: Method) []const u8 {
-    return factsSpans(buffer, facts, badge, width, method).text;
+pub fn factsRow(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?[]const u8, width: usize, script: glyphs.Script, method: Method) []const u8 {
+    return factsSpans(buffer, facts, badge, width, script, method).text;
 }
 
-pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?[]const u8, width: usize, method: Method) FooterSpans {
+pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?[]const u8, width: usize, script: glyphs.Script, method: Method) FooterSpans {
     var result: FooterSpans = .{};
-    const separator = session_line.cells(session_line.separator, method);
+    const between = session_line.separator;
+    const separator = session_line.cells(between, method);
     const tail = if (badge) |text| separator + session_line.cells(text, method) else 0;
     const room = width -| tail;
     const parts: [3]?[]const u8 = if (facts) |value| .{
@@ -392,10 +395,11 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
         var shown = text;
         if (session_line.cells(text, method) > available) {
             if (index == 1) {
-                const mark = session_line.cells(session_line.ellipsis, method);
-                if (available < mark) continue;
-                const prefix = text[0..session_line.fit(text, available - mark, method).len];
-                shown = std.fmt.bufPrint(&model_buffer, "{s}{s}", .{ prefix, session_line.ellipsis }) catch unreachable;
+                const cut = text_cut.fit(text, available, .head, script, method);
+                if (cut.kept.len == 0) continue;
+                var model = std.Io.Writer.fixed(&model_buffer);
+                cut.write(&model) catch unreachable;
+                shown = model.buffered();
             } else continue;
         }
         if (shown.len == 0) continue;
@@ -407,7 +411,7 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
     for (kept, 0..) |part, index| if (part) |text| {
         if (out.end != 0) {
             const start = out.end;
-            out.writeAll(session_line.separator) catch unreachable;
+            out.writeAll(between) catch unreachable;
             result.append(buffer[start..out.end], null);
         }
         const start = out.end;
@@ -421,8 +425,8 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
     };
     if (badge) |text| {
         const start = out.end;
-        if (out.end != 0) out.writeAll(session_line.separator) catch unreachable;
-        out.writeAll(text[0..session_line.fit(text, width -| session_line.cells(out.buffered(), method), method).len]) catch unreachable;
+        if (out.end != 0) out.writeAll(between) catch unreachable;
+        text_cut.fit(text, width -| session_line.cells(out.buffered(), method), .head, script, method).write(&out) catch unreachable;
         result.append(buffer[start..out.end], null);
     }
     result.text = out.buffered();
@@ -431,12 +435,12 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
 
 test "the facts row ends with the archive badge, which stays when the row is short" {
     var buffer: [facts_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("", factsRow(&buffer, null, null, 78, .unicode));
-    try std.testing.expectEqualStrings("Archived · /unarchive", factsRow(&buffer, null, "Archived · /unarchive", 78, .unicode));
+    try std.testing.expectEqualStrings("", factsRow(&buffer, null, null, 78, .unicode, .unicode));
+    try std.testing.expectEqualStrings("Archived · /unarchive", factsRow(&buffer, null, "Archived · /unarchive", 78, .unicode, .unicode));
     const facts: session_line.Facts = .{ .model = "gpt-6.1-sol" };
-    const wide = factsRow(&buffer, facts, "Archived · /unarchive", 78, .unicode);
+    const wide = factsRow(&buffer, facts, "Archived · /unarchive", 78, .unicode, .unicode);
     try std.testing.expectEqualStrings("gpt-6.1-sol · Archived · /unarchive", wide);
-    const short = factsRow(&buffer, facts, "Archived · /unarchive", 30, .unicode);
+    const short = factsRow(&buffer, facts, "Archived · /unarchive", 30, .unicode, .unicode);
     try std.testing.expect(std.mem.endsWith(u8, short, " · Archived · /unarchive"));
     try std.testing.expect(session_line.cells(short, .unicode) <= 30);
 }
@@ -444,15 +448,15 @@ test "the facts row ends with the archive badge, which stays when the row is sho
 test "a short facts row preserves editable words and never carries context" {
     var buffer: [facts_bytes]u8 = undefined;
     const facts: session_line.Facts = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(100) };
-    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, facts, null, 140, .unicode));
-    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, facts, null, 19, .unicode));
-    try std.testing.expectEqualStrings("gpt-6.1-… · high", factsRow(&buffer, facts, null, 16, .unicode));
-    try std.testing.expectEqualStrings("gpt-6.1-sol · high · Archived", factsRow(&buffer, facts, "Archived", 30, .unicode));
+    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, facts, null, 140, .unicode, .unicode));
+    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, facts, null, 19, .unicode, .unicode));
+    try std.testing.expectEqualStrings("gpt-6.1-… · high", factsRow(&buffer, facts, null, 16, .unicode, .unicode));
+    try std.testing.expectEqualStrings("gpt-6.1-sol · high · Archived", factsRow(&buffer, facts, "Archived", 30, .unicode, .unicode));
     const pressed: session_line.Facts = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(40) };
-    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, pressed, null, 140, .unicode));
-    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, pressed, null, 30, .unicode));
+    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, pressed, null, 140, .unicode, .unicode));
+    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, pressed, null, 30, .unicode, .unicode));
     for (0..141) |width| {
-        const fitted = factsSpans(&buffer, facts, null, width, .unicode);
+        const fitted = factsSpans(&buffer, facts, null, width, .unicode, .unicode);
         try std.testing.expect(session_line.cells(fitted.text, .unicode) <= width);
         if (width >= 16) {
             try std.testing.expect(std.mem.endsWith(u8, fitted.text, "high"));
@@ -667,7 +671,7 @@ test "footer spans identify only whole model and effort words across widths effo
     for ([_]usize{ 140, 46 }) |width| for ([_]?session_line.ReasoningEffort{ null, .low, .xhigh }) |effort| {
         var buffer: [facts_bytes]u8 = undefined;
         const facts: session_line.Facts = .{ .model = "model", .effort = effort, .context = session_line.Context.atLeft(62) };
-        const fitted = factsSpans(&buffer, facts, null, width, .unicode);
+        const fitted = factsSpans(&buffer, facts, null, width, .unicode, .unicode);
         var expected: [facts_bytes]u8 = undefined;
         const want = try std.fmt.bufPrint(&expected, "model{s}{s}", .{ if (effort != null) " · " else "", if (effort) |value| @tagName(value) else "" });
         try std.testing.expectEqualStrings(want, fitted.text);
@@ -695,7 +699,7 @@ test "footer spans identify only whole model and effort words across widths effo
     };
     for (0..40) |width| {
         var buffer: [facts_bytes]u8 = undefined;
-        const fitted = factsSpans(&buffer, .{ .model = "model", .effort = .low }, null, width, .unicode);
+        const fitted = factsSpans(&buffer, .{ .model = "model", .effort = .low }, null, width, .unicode, .unicode);
         for (fitted.spans[0..fitted.len]) |span| if (span.field) |field| {
             if (field == .effort) try std.testing.expectEqualStrings("low", span.text) else {
                 try std.testing.expect(std.mem.eql(u8, span.text, "model") or std.mem.endsWith(u8, span.text, session_line.ellipsis));
@@ -802,7 +806,7 @@ test "empty chat facts fit model and effort on the left; the folder moves to the
     try std.testing.expectEqualStrings("~/code/rui", factsRight(&right_buffer, facts).?);
     for ([_]usize{ 33, 46, 140 }) |width| {
         var buffer: [facts_bytes]u8 = undefined;
-        const shown = factsSpans(&buffer, facts, null, width, .unicode);
+        const shown = factsSpans(&buffer, facts, null, width, .unicode, .unicode);
         try std.testing.expectEqualStrings("gpt-6.1-sol · low", shown.text);
         var model: usize = 0;
         var effort: usize = 0;
@@ -818,7 +822,7 @@ test "empty chat facts fit model and effort on the left; the folder moves to the
     }
     for (0..47) |width| {
         var buffer: [facts_bytes]u8 = undefined;
-        const shown = factsSpans(&buffer, facts, null, width, .unicode);
+        const shown = factsSpans(&buffer, facts, null, width, .unicode, .unicode);
         try std.testing.expect(session_line.cells(shown.text, .unicode) <= width);
     }
 }
@@ -827,7 +831,7 @@ test "footer facts domain keeps model and effort left and the context threshold 
     for ([_]usize{ 46, 140 }) |width| for ([_]u8{ 49, 50, 51 }) |used| {
         var buffer: [facts_bytes]u8 = undefined;
         const facts: session_line.Facts = .{ .model = "model", .effort = .high, .context = session_line.Context.atLeft(100 - used) };
-        const shown = factsSpans(&buffer, facts, null, width, .unicode);
+        const shown = factsSpans(&buffer, facts, null, width, .unicode, .unicode);
         try std.testing.expectEqualStrings("model · high", shown.text);
         var right_buffer: [facts_right_bytes]u8 = undefined;
         const right = factsRight(&right_buffer, facts);
