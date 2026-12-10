@@ -2591,6 +2591,13 @@ test "the import-ordinal step adds one nullable column and leaves every saved mo
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal=0"));
 }
 
+fn stepStartingWith(comptime first: []const u8) usize {
+    for (migrations, 0..) |candidate, index| {
+        if (candidate.sqlite.len != 0 and std.mem.startsWith(u8, candidate.sqlite[0], first)) return index;
+    }
+    @compileError("no migration step starts with " ++ first);
+}
+
 test "the session_state step gives every saved Session one row with its position, open Turn and open Actions" {
     var raw: ?*c.sqlite3 = null;
     defer _ = c.sqlite3_close(raw);
@@ -2599,9 +2606,7 @@ test "the session_state step gives every saved Session one row with its position
     try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
-    const at = comptime for (migrations, 0..) |candidate, index| {
-        if (candidate.sqlite.len != 0 and std.mem.startsWith(u8, candidate.sqlite[0], "CREATE TABLE session_state(")) break index;
-    } else unreachable;
+    const at = comptime stepStartingWith("CREATE TABLE session_state(");
     const step = migrations[at];
     for (migrations[0..at]) |earlier| try applySqliteStep(database, earlier);
     const sessions = try sqlite.pragmaInt(database, "SELECT count(*) FROM session");
@@ -2625,10 +2630,11 @@ test "the detail step keeps an idle head as an idle detail and leaves every othe
     try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
-    for (migrations[0 .. migrations.len - 1]) |earlier| try applySqliteStep(database, earlier);
+    const at = comptime stepStartingWith("ALTER TABLE session_state ADD COLUMN detail");
+    for (migrations[0..at]) |earlier| try applySqliteStep(database, earlier);
     try sqlite.exec(database, "UPDATE session SET head=X'030000' WHERE session_ref='d8mv7p'");
     try sqlite.exec(database, "UPDATE session SET head=X'0301000000000000000000' WHERE session_ref='brhkcj'");
-    try applySqliteStep(database, migrations[migrations.len - 1]);
+    try applySqliteStep(database, migrations[at]);
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE session_ref='d8mv7p' AND detail='{\"v\":1}'"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE detail IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_table_info('session') WHERE name='head'"));
