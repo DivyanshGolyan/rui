@@ -20,6 +20,7 @@ const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const cli_value = @import("../../cli_value.zig");
 const command_replay = @import("../command_replay.zig");
+const configure_gate = @import("../configure_gate.zig");
 const mutation_answer = @import("../../mutation_answer.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
 const provider_name = @import("../../provider_name.zig");
@@ -1301,18 +1302,25 @@ pub const Configure = struct {
             .rejected => |code| return t.done(.{ .rejected = .{ .replayed = true, .code = code, .missing = try savedMissing(saved) } }),
         }
         const importing = if (t.target) |target| target.importing else false;
-        if (!history_import_domain.Step.admits(t.input.import_step, command.key.slice(), importing, t.import_next.fits)) {
-            if (t.input.import_step != null) return t.done(.{ .rejected = .{ .replayed = false, .code = .session_importing } });
-            return t.refuse(r, .session_importing, null);
+        const preset: ?configuration_admission.Rejection = if (t.input.preset) |decision| if (decision.rejection) |code| switch (code) {
+            inline else => |tag| @field(configuration_admission.Rejection, @tagName(tag)),
+        } else null else null;
+        switch (configure_gate.of(.{
+            .import_step = t.input.import_step != null,
+            .import_admitted = history_import_domain.Step.admits(t.input.import_step, command.key.slice(), importing, t.import_next.fits),
+            .preset = preset,
+            .require_model = command.require_model,
+            .serves_provider = reads.servesProvider(t.input.served, &command.configuration),
+            .reload_skills = command.reload_skills,
+        })) {
+            .importing_unsaved => return t.done(.{ .rejected = .{ .replayed = false, .code = .session_importing } }),
+            .refuse => |code| return t.refuse(r, code, null),
+            .reload => return t.startReload(r),
+            .validate => {
+                t.later = .{ .saved = undefined };
+                return t.validate(r, null);
+            },
         }
-        if (t.input.preset) |decision| if (decision.rejection) |code| switch (code) {
-            inline else => |tag| return t.refuse(r, @field(configuration_admission.Rejection, @tagName(tag)), null),
-        };
-        if (command.require_model and !reads.servesProvider(t.input.served, &command.configuration))
-            return t.refuse(r, .model_capability_unavailable, null);
-        if (command.reload_skills) return t.startReload(r);
-        t.later = .{ .saved = undefined };
-        return t.validate(r, null);
     }
 
     fn finishReplay(t: *Configure) !transition.Next(Configure) {
@@ -2766,14 +2774,14 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
         .message => {
             observation.kind = .{ .message = null };
             if (!command.accepted) return;
-            observation.kind.message = try acceptedMessage(command.target.slice(), command.primary_content_id, &message);
-            const row = &message.?;
-            const queue = observation.kind.message.?.queue.?;
-            if (row.has_recovery) try readRecovery(a, key, &observation.kind.message.?.recovery);
-            switch (queue.state) {
-                .queued, .processing => observation.kind.message.?.work = try readMessageWork(a, &work, command.target.slice(), row.created_at.get(), queue.state),
+            const accepted = try acceptedMessage(command.target.slice(), command.primary_content_id, &message);
+            var found: MessageObservation = .{ .content = accepted.content, .queue = accepted.queue, .admitted_at = accepted.row.admitted_at.get() };
+            if (accepted.row.has_recovery) try readRecovery(a, key, &found.recovery);
+            switch (accepted.queue.state) {
+                .queued, .processing => found.work = try readMessageWork(a, &work, command.target.slice(), accepted.row.created_at.get(), accepted.queue.state),
                 else => {},
             }
+            observation.kind.message = found;
         },
         .session_stop => {
             observation.kind = .{ .session_stop = null };
@@ -2834,7 +2842,13 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
     }
 }
 
-fn acceptedMessage(target: []const u8, content_id: ?i64, message: *const message_observation.Result) !MessageObservation {
+const AcceptedMessageRead = struct {
+    content: content_value.Available,
+    queue: AcceptedMessageQueue,
+    row: *const message_observation.Row,
+};
+
+fn acceptedMessage(target: []const u8, content_id: ?i64, message: *const message_observation.Result) !AcceptedMessageRead {
     const row = if (message.*) |*found| found else return error.CorruptStore;
     const id = content_id orelse return error.CorruptStore;
     if (!row.session_ref.eql(target) or row.content_id.get() != id) return error.CorruptStore;
@@ -2842,7 +2856,7 @@ fn acceptedMessage(target: []const u8, content_id: ?i64, message: *const message
     return .{
         .content = try content_parts.publicAvailable(try content_domain.Field.of(row, "input"), .{ .message = queue.admission_id }),
         .queue = queue,
-        .admitted_at = row.admitted_at.get(),
+        .row = row,
     };
 }
 
@@ -2916,14 +2930,14 @@ test "an accepted Message observes its admission only when the row names its com
             try std.testing.expectEqual(Want.corrupt, case.want);
             continue;
         };
-        try std.testing.expectEqual(@as(u64, 13), got.admitted_at);
-        try std.testing.expectEqual(@as(u64, 3), got.queue.?.admission_id);
+        try std.testing.expectEqual(@as(u64, 13), got.row.admitted_at.get());
+        try std.testing.expectEqual(@as(u64, 3), got.queue.admission_id);
         try std.testing.expectEqualDeep(case.input, got.content);
         switch (case.want) {
             .corrupt => return error.TestExpectedError,
-            .queued => try std.testing.expect(got.queue.?.state == .queued),
-            .excluded => try std.testing.expectEqualStrings("session_stopped", got.queue.?.state.excluded.code.slice()),
-            .processing => try std.testing.expectEqual(@as(u64, 4), got.queue.?.state.processing.turn_id),
+            .queued => try std.testing.expect(got.queue.state == .queued),
+            .excluded => try std.testing.expectEqualStrings("session_stopped", got.queue.state.excluded.code.slice()),
+            .processing => try std.testing.expectEqual(@as(u64, 4), got.queue.state.processing.turn_id),
         }
     }
 }
