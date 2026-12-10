@@ -227,15 +227,14 @@ pub const State = struct {
 
     pub fn controls(self: State) []const Control {
         return switch (self.page) {
-            .account => &.{ .chatgpt, .api_key, .close },
-            .method => &.{ .browser, .device, .reuse, .back },
-            .api => &.{ .base, .key, .model, .connect, .back },
-            .browser => &.{ .link, .callback, .open_page, .copy_url, .switch_method, .back },
-            .device => &.{ .link, .copy_code, .open_page, .switch_method, .back },
-            .stopping, .saving => &.{.back},
-            .failed => &.{ .retry, .back },
-            .pending => &.{ .pause_command, .start_command, .recheck, .back, .close },
-            .connected => &.{.close},
+            .account => &.{ .chatgpt, .api_key },
+            .method => &.{ .browser, .device, .reuse },
+            .api => &.{ .base, .key, .model, .connect },
+            .browser => &.{ .link, .callback, .open_page, .copy_url, .switch_method },
+            .device => &.{ .link, .copy_code, .open_page, .switch_method },
+            .stopping, .saving, .connected => &.{},
+            .failed => &.{.retry},
+            .pending => &.{ .pause_command, .start_command, .recheck, .close },
         };
     }
 
@@ -262,6 +261,7 @@ pub const State = struct {
         switch (input) {
             .move => |forward| {
                 const controls_ = self.controls();
+                if (controls_.len == 0) return .none;
                 const at = std.mem.indexOfScalar(Control, controls_, self.focus) orelse 0;
                 self.focus = controls_[if (forward) (at + 1) % controls_.len else (at + controls_.len - 1) % controls_.len];
                 return .none;
@@ -390,7 +390,7 @@ test "SUI-6 Sign-in controls reject stale pages and attempts for every action" {
     const actions = [_]Action{ .{ .choose = .api_key }, .{ .method = .device }, .{ .reuse = .chatgpt }, .{ .field = .key }, .connect, .callback, .{ .copy = code }, .{ .copy_url = "https://example.invalid/?a=1&b=2" }, .{ .open = "https://example.invalid/" }, .{ .command = "synthetic" }, .recheck, .retry, .switch_method, .back, .close };
     for (pages_) |page| {
         var state: State = .{ .page = page, .attempt = 7 };
-        state.focus = state.controls()[0];
+        if (state.controls().len > 0) state.focus = state.controls()[0];
         const first = state.focus;
         for (0..state.controls().len) |_| _ = state.step(.{ .move = true });
         try std.testing.expectEqual(first, state.focus);
