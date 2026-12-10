@@ -136,7 +136,14 @@ pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
     };
 }
 
-pub const Summaries = struct { count: usize = 0, last: ?usize = null };
+pub const Summaries = struct { count: usize = 0, first: ?usize = null, last: ?usize = null };
+
+pub const mark_glyphs = [_][]const u8{ "┄", "▸", "▾" };
+
+fn markStart(bytes: []const u8) bool {
+    for (mark_glyphs) |glyph| if (std.mem.startsWith(u8, bytes, glyph)) return true;
+    return false;
+}
 
 const LinkEvent = union(enum) { open, close: struct { empty: bool }, reset };
 
@@ -1106,11 +1113,13 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var result: Summaries = .{};
             var index = from;
             const end = @min(to, bytes.len);
-            while (std.mem.indexOfPos(u8, bytes[0..end], index, "┄")) |found| : (index = found + 1) {
-                if (self.styles[found] & run != run) continue;
-                if (found != 0 and self.styles[found - 1] & run == run) continue;
+            while (index < end) : (index += 1) {
+                if (self.styles[index] & run != run) continue;
+                if (index != 0 and self.styles[index - 1] & run == run) continue;
+                if (!markStart(bytes[index..end])) continue;
+                if (result.first == null) result.first = index;
                 result.count += 1;
-                result.last = found;
+                result.last = index;
             }
             return result;
         }

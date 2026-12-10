@@ -598,6 +598,12 @@ def fixture_main(args):
             elif user_text and "huge tool output" in user_text:
                 kind = "huge-tool-output"
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "seq -f 'output line %04g' 1 3000", "Print three thousand lines")])
+            elif user_text and "tool parts specimen" in user_text:
+                kind = "tool-parts"
+                script = "\n".join(f"echo step {i:02d}" for i in range(1, 13)) + "\nprintf 'output line %02d\\n' " + " ".join(str(i) for i in range(1, 33))
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    bash(f"c{n}a", "ls", "List project files"),
+                    bash(f"c{n}b", script, "Run the long script")])
             elif user_text and "long tool output" in user_text:
                 kind = "long-tool-output"
                 command = "printf 'output line %02d\\n' " + " ".join(str(n) for n in range(1, 33))
