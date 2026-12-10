@@ -313,12 +313,19 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.hover.targets = &.{};
     const limit = ctx.max.size();
     if (!self.validate()) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = limit.width, .height = 0 });
+    var places: std.array_list.Managed(step.Place) = .init(ctx.arena);
+    for (0..self.menu.entries.len) |at| if (step.place(self.context(), self.menu.entries, at)) |found| try places.append(found);
+    std.mem.sort(step.Place, places.items, {}, struct {
+        fn lessThan(_: void, left: step.Place, right: step.Place) bool {
+            return left.before(right);
+        }
+    }.lessThan);
     var indices: std.array_list.Managed(usize) = .init(ctx.arena);
     var selected_row: usize = 0;
-    for (self.menu.entries, 0..) |entry, at| if (self.row(entry) != null) {
-        if (self.state.focus.selected() == at) selected_row = indices.items.len;
-        try indices.append(at);
-    };
+    for (places.items) |found| {
+        if (self.state.focus.selected() == found.at) selected_row = indices.items.len;
+        try indices.append(found.at);
+    }
     const size: vxfw.Size = .{ .width = limit.width, .height = @intCast(@min(limit.height, indices.items.len)) };
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.ground });
