@@ -3359,9 +3359,9 @@ test "an open tool row shows its input and its output as parts, each whole when 
     };
     const cases = [_]struct { open: bool, parts: tool_fold.Parts, shows: []const []const u8, hides: []const []const u8 }{
         .{ .open = false, .parts = .{}, .shows = &.{"✓ Print nine lines\n"}, .hides = &.{ "Input", "Output" } },
-        .{ .open = true, .parts = .{}, .shows = &.{ "✓ Print nine lines\n", "  Input\n  cmd: seq 1 9\n", "▸ Output\n  1\n  2\n┄ 7 more lines\n" }, .hides = &.{ "  3\n", "show less" } },
-        .{ .open = true, .parts = .{ .output = true }, .shows = &.{ "▾ Output\n  1\n", "  9\n┄ show less\n" }, .hides = &.{"more lines"} },
-        .{ .open = true, .parts = .{ .input = true }, .shows = &.{ "  Input\n  cmd: seq 1 9\n", "▸ Output\n" }, .hides = &.{"show less"} },
+        .{ .open = true, .parts = .{}, .shows = &.{ "✓ Print nine lines\n", "  Input\n  cmd: seq 1 9\n", "  Output\n  1\n  2\n┄ 7 more lines\n" }, .hides = &.{ "  3\n", "show less" } },
+        .{ .open = true, .parts = .{ .output = true }, .shows = &.{ "  Output\n  1\n", "  9\n┄ show less\n" }, .hides = &.{"more lines"} },
+        .{ .open = true, .parts = .{ .input = true }, .shows = &.{ "  Input\n  cmd: seq 1 9\n", "  Output\n" }, .hides = &.{"show less"} },
     };
     for (cases) |case| {
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
@@ -3382,7 +3382,7 @@ test "an open tool row shows its input and its output as parts, each whole when 
     }
 }
 
-test "every mark an open tool row draws opens its own part: labels and more-lines rows, in every part state" {
+test "every more-lines row an open tool draws opens its own part, its labels open nothing, in every part state" {
     const input = "{\"cmd\":\"echo 01\\necho 02\\necho 03\\necho 04\\necho 05\\necho 06\\necho 07\\necho 08\\necho 09\\necho 10\\necho 11\\necho 12\\necho 13\\necho 14\"}";
     const output = "01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n15\n16\n";
     const Ref = struct {
@@ -3424,7 +3424,7 @@ test "every mark an open tool row draws opens its own part: labels and more-line
             const side = document.partSide(start) orelse continue;
             const words = text[start..document.lineEnd(start)];
             errdefer std.debug.print("parts={} line \"{s}\"\n", .{ parts, words });
-            const marked = std.mem.indexOf(u8, words, "more lines") != null or std.mem.indexOf(u8, words, "show less") != null or std.mem.endsWith(u8, words, "Input") or std.mem.endsWith(u8, words, "Output");
+            const marked = std.mem.indexOf(u8, words, "more lines") != null or std.mem.indexOf(u8, words, "show less") != null;
             const hit = window.messageAt(.{ .key = key, .offset = start });
             if (!marked) {
                 try std.testing.expect(hit == null);
@@ -3433,11 +3433,11 @@ test "every mark an open tool row draws opens its own part: labels and more-line
             try std.testing.expectEqual(side, hit.?.part.?);
             opened[@backingInt(side)] += 1;
         }
-        try std.testing.expectEqual([2]usize{ 2, 2 }, opened);
+        try std.testing.expectEqual([2]usize{ 1, 1 }, opened);
     }
 }
 
-test "an open tool part cut at the row limit keeps its label's mark, which closes it in place" {
+test "an open tool part past the row limit stays within the row" {
     const input = "{\"cmd\":\"seq\"}";
     const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 4096);
     defer std.testing.allocator.free(output);
@@ -3464,7 +3464,6 @@ test "an open tool part cut at the row limit keeps its label's mark, which close
     try host.read(&job);
     const row = job.result.rows[1];
     try std.testing.expect(row.length <= feed_window.row_capacity);
-    try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) }, .part = .output }, row.collapsed_targets[row.collapsed_count - 1]);
 }
 
 test "peer activity joins settled work through the feed scan" {
