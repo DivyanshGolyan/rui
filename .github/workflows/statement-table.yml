@@ -50,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$GH_TOKEN" ]; then
-            echo "::error::STATEMENT_TABLE_TOKEN is missing; see this workflow's header" >&2
+            echo "::error::STATEMENT_TABLE_TOKEN is missing: add a fine-grained token with Contents, Pull requests and Workflows write; github.token pushes start no workflows" >&2
             exit 1
           fi
           python3 -B tests/ci/rsql_table.py generate --zig "$(command -v zig)"
