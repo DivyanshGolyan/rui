@@ -136,12 +136,6 @@ pub fn groupAround(entries: Rows, index: usize) ?Group {
     return .{ .first = first, .last = last, .count = count, .seconds = entries.row(last).at -| base };
 }
 
-pub fn span(seconds: u64, buffer: *[8]u8) []const u8 {
-    if (seconds < 60) return std.fmt.bufPrint(buffer, "{d}s", .{seconds}) catch unreachable;
-    if (seconds < 3600) return std.fmt.bufPrint(buffer, "{d}m", .{seconds / 60}) catch unreachable;
-    return std.fmt.bufPrint(buffer, "{d}h", .{@min(seconds / 3600, 9_999_999)}) catch unreachable;
-}
-
 pub fn Folds(comptime Key: type) type {
     return struct {
         const Self = @This();
@@ -229,16 +223,6 @@ test "tool fold skips placeholder rows inside a run and measures a top-edge grou
     try std.testing.expectEqual(@as(usize, 3), group.last);
     try std.testing.expectEqual(@as(u32, 3), group.count);
     try std.testing.expectEqual(@as(u64, 40), group.seconds);
-}
-
-test "tool fold span uses one unit at each boundary" {
-    var buffer: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("0s", span(0, &buffer));
-    try std.testing.expectEqualStrings("59s", span(59, &buffer));
-    try std.testing.expectEqualStrings("1m", span(60, &buffer));
-    try std.testing.expectEqualStrings("59m", span(3599, &buffer));
-    try std.testing.expectEqualStrings("1h", span(3600, &buffer));
-    try std.testing.expectEqualStrings("9999999h", span(std.math.maxInt(u64), &buffer));
 }
 
 test "tool fold open set toggles keys and refuses an open past capacity" {

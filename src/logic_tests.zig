@@ -180,6 +180,7 @@ const cores = .{
     .{ "draft_layout.zig", @import("draft_layout.zig") },
     .{ "draft_loan.zig", @import("draft_loan.zig") },
     .{ "draft_recall.zig", @import("draft_recall.zig") },
+    .{ "duration_text.zig", @import("duration_text.zig") },
     .{ "endpoint_name.zig", @import("endpoint_name.zig") },
     .{ "endpoint_value.zig", @import("endpoint_value.zig") },
     .{ "entry_text.zig", @import("entry_text.zig") },
