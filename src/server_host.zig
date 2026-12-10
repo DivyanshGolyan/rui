@@ -283,12 +283,31 @@ pub fn fenceLine(previous: Phase, target: Phase, echo: bool, echo_fenced: bool) 
     return .none;
 }
 
+pub fn intakeEnding(failure: ?anyerror, asked: bool) anyerror!void {
+    if (failure) |err| return err;
+    if (!asked) return error.EffectAwareShutdown;
+}
+
+test "a Host that was asked to stop ends cleanly unless intake failed, and a fenced Host ends effect-aware" {
+    const Row = struct { failure: ?anyerror, asked: bool, want: anyerror!void };
+    const rows = [_]Row{
+        .{ .failure = null, .asked = true, .want = {} },
+        .{ .failure = null, .asked = false, .want = error.EffectAwareShutdown },
+        .{ .failure = error.IntakePollFailed, .asked = true, .want = error.IntakePollFailed },
+        .{ .failure = error.IntakePollFailed, .asked = false, .want = error.IntakePollFailed },
+    };
+    for (rows) |row| {
+        if (row.want) |_| try intakeEnding(row.failure, row.asked) else |want| try std.testing.expectError(want, intakeEnding(row.failure, row.asked));
+    }
+}
+
 pub const Lifecycle = struct {
     io: std.Io,
     lease: *platform.StoreLease,
     phase: std.atomic.Value(Phase) = .init(.open),
     controls_changed: std.atomic.Value(bool) = .init(false),
     turns_paused: std.atomic.Value(bool) = .init(false),
+    stop_asked: std.atomic.Value(bool) = .init(false),
     drain_until_ns: std.atomic.Value(u64) = .init(0),
     dispatch_wake: std.Io.Event = .unset,
     intake_wake: ?std.posix.fd_t = null,
@@ -357,6 +376,10 @@ pub const Lifecycle = struct {
         return if (until == 0) null else until;
     }
 
+    pub fn endsAsAsked(self: *const Lifecycle) bool {
+        return self.stop_asked.load(.acquire);
+    }
+
     pub fn stopAsked(self: *Lifecycle) bool {
         return self.askStop(.immediate) == .stop_now;
     }
@@ -376,6 +399,7 @@ pub const Lifecycle = struct {
             switch (answer) {
                 .already_stopping => {},
                 .stop_now => {
+                    self.stop_asked.store(true, .release);
                     self.phase.store(.stopping, .release);
                     self.recordStop(if (current == null) .asked else .superseded);
                 },
@@ -394,6 +418,7 @@ pub const Lifecycle = struct {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
         if (@backingInt(self.phase.load(.monotonic)) >= @backingInt(Phase.stopping)) return false;
+        self.stop_asked.store(true, .release);
         self.phase.store(.stopping, .release);
         self.recordStop(host_drain.Record.of(outcome));
         return true;
@@ -1537,6 +1562,7 @@ test "SH-129 a StoreFenced echo that fences first still leaves the cause its lin
     try std.testing.expectEqual(FenceLine.cause, lifecycle.fence(.stopping, "result observation", error.ResultReadFailed));
     try std.testing.expectEqual(FenceLine.none, lifecycle.fence(.stopping, "result observation", error.ResultReadFailed));
     try std.testing.expect(lifecycle.stopping());
+    try std.testing.expect(!lifecycle.endsAsAsked());
 }
 
 test "SH-125 an effect launch runs only while open, is refused in every other phase, and releases its lock after a failed launch" {

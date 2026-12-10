@@ -163,7 +163,7 @@ def mixed_effect_drain(provider_first):
             else:
                 signalled.close()
             diagnostics.wait("cleanup_completed", action=action["action"], timeout=3)
-            assert host.wait(timeout=10) == 1, host.returncode
+            assert host.wait(timeout=10) == 0, host.returncode
             assert events.read_text().count("TERM\n") == 1, "Bash was not signalled exactly once"
             assert not provider_release.is_set(), "the peer released the provider before Host exit"
             stop_process(host)
