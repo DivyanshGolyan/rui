@@ -207,9 +207,8 @@ fn hasColumn(comptime table: Table, comptime name: []const u8) bool {
     return false;
 }
 
-/// SQLite writes an unbounded payload as a zeroblob its writer then fills in place. That holds only while no column after
-/// it stores bytes in the row: a stamp would make SQLite build the whole blob in memory. Such a table keeps its stamps on
-/// MySQL, where the payload lives in content_chunk.
+/// SQLite: a zeroblob is filled in place only while no later column in the row stores bytes;
+/// otherwise SQLite builds the whole blob in memory.
 fn streamsPayload(comptime table: Table) bool {
     for (table.columns) |column| {
         if (column.engines == .sqlite and column.type == .bytes and column.type.bytes == null) return true;
@@ -405,6 +404,18 @@ const written_tables = blk: {
                 references("app_lane", "session", session_reference),
                 references("pin_command_key", "command", command_reference),
             },
+        },
+        .{
+            .name = "session_state",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = .{ .min = 6, .max = 6 } } },
+                .{ .name = "state_version", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "next_position", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "open_turn_id", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "open_call_id", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "open_action_count", .type = .int, .range = .{ .min = 0 } },
+            },
+            .primary_key = &.{"session_ref"},
         },
         .{
             .name = "command",

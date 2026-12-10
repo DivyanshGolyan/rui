@@ -927,7 +927,7 @@ test "a migration preserves a previous backup and sidecars that occupy the publi
     const io = std.testing.io;
     const backup_name = "store.backup";
     const baseline = store_schema.migration_baseline;
-    // Header from SQLite's interrupted legacy backup of a new file. Replay truncates the database to zero pages.
+    // SQLite: replaying the hot journal of an interrupted backup of a new file truncates the database to zero pages.
     const hot_journal = "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7\x00\x00\x00\x00\x13\x35\xc1\x8c" ++
         "\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x10\x00" ++ @as([512 - 28]u8, @splat(0));
     const cases = [_]struct { suffix: []const u8, contents: ?[]const u8, previous_backup: bool }{

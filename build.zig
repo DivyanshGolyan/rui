@@ -28,10 +28,7 @@ pub fn build(b: *std.Build) void {
         @panic("The fast PR artifact is qualified only for x86_64 Linux");
     if (ci_mode and (!target.query.eql(ci_query) or optimize != .debug))
         @panic("CI artifacts require the native platform, baseline CPU and default optimization");
-    // Host tools (generators, translate-c) run on the build host. CI builds them for the same baseline CPU as
-    // the products so their cache snapshots are reusable across runners; local builds keep the host's native
-    // CPU. The check above makes CI's target the native platform with the baseline CPU. Dependencies share
-    // graph.host, so this must come before any b.dependency call.
+    // Zig: dependencies share b.graph.host.
     if (ci_mode) b.graph.host = target;
     product.addTranslationContract(b);
     const ci_cpu = std.json.Stringify.valueAlloc(b.allocator, .{
@@ -82,7 +79,9 @@ pub fn build(b: *std.Build) void {
 
     const test_filters = b.option([]const []const u8, "test-filter", "Run tests whose names contain this text (repeatable)") orelse &.{};
     if (ci.directory != null and test_filters.len != 0) @panic("CI artifacts contain unfiltered tests");
-    const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci, ci_mode);
+    const test_reach = b.option([]const u8, "test-reach", "Unit and Store tests run with edge counters, and each test process records what every test ran under this absolute directory (tests/ci/unit_reach.py)");
+    if (test_reach) |directory| if (!std.fs.path.isAbsolute(directory)) @panic("-Dtest-reach takes an absolute directory");
+    const units = unit_module.add(b, ci, target, pinned_transport, test_filters, test_reach, pr_ci, ci_mode);
     const ci_names = ci_module.nameTests(b, ci, target, optimize);
     if (test_filters.len == 0) {
         const logic = &b.top_level_steps.get("test-logic").?.step;

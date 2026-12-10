@@ -10,6 +10,7 @@ const session_id = @import("../session_id.zig");
 const action_domain = @import("domain/action.zig");
 const change_ring = @import("../change_ring.zig");
 const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const wire_request = @import("../wire_request.zig");
 const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
@@ -646,6 +647,42 @@ fn rederiveHeads(storage: *Store) !void {
             try writeHeadForTesting(storage, id, bytes.slice());
         }
     }
+    try syncStates(storage, arena);
+}
+
+fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
+    const sessions = try tableRows(storage, arena, "session");
+    const states = try tableRows(storage, arena, "session_state");
+    const ref_at = columnIndex(sessions.names, "session_ref");
+    const head_at = columnIndex(sessions.names, "head");
+    const next_at = columnIndex(sessions.names, "next_position");
+    const state_ref_at = columnIndex(states.names, "session_ref");
+    const kept_names = [_][]const u8{ "next_position", "open_turn_id", "open_call_id", "open_action_count" };
+    var kept_at: [kept_names.len]usize = undefined;
+    for (kept_names, &kept_at) |name, *at| at.* = columnIndex(states.names, name);
+    for (sessions.rows) |row| {
+        const ref = row[ref_at].?;
+        const head = session_head.encoding.decode(row[head_at] orelse continue) orelse continue;
+        const open = session_state.openOf(head);
+        const next = try std.fmt.parseInt(u64, row[next_at].?, 10);
+        const want = [kept_names.len]u64{ next, open.turn_id, open.call_id, open.action_count };
+        const found = for (states.rows) |state| {
+            if (std.mem.eql(u8, state[state_ref_at].?, ref)) break state;
+        } else null;
+        if (found) |state| {
+            const same = for (kept_at, want) |at, value| {
+                if (try std.fmt.parseInt(u64, state[at].?, 10) != value) break false;
+            } else true;
+            if (same) continue;
+            try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,next_position=?1,open_turn_id=?2,open_call_id=?3,open_action_count=?4 WHERE session_ref=?5", .{ want[0], want[1], want[2], want[3], ref });
+        } else {
+            try rawExec(storage, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) VALUES(?5,1,?1,?2,?3,?4)", .{ want[0], want[1], want[2], want[3], ref });
+        }
+    }
+}
+
+fn rawExec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
+    if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
 }
 
 pub fn setLoadedToolsForTesting(storage: *Store, session: []const u8, source: []const u8) !void {
@@ -678,6 +715,8 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
         "instructions_updated,tool_set_id,permission_mode,effort_source_revision) " ++
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1',s.model,s.instructions_content_id," ++
         "0,s.tool_set_id,s.permission_mode,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
+    try sqlite.exec(database, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) " ++
+        "SELECT s.session_ref,1,s.next_position,0,0,0 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
 }
 
 pub fn sqliteExec(database: *sqlite.c.sqlite3, sql: [:0]const u8, args: anytype) !void {

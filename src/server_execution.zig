@@ -421,21 +421,15 @@ test "MRF-12 an HTTP refusal and a streamed refusal are one outcome; an unrelate
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
 }
 
-test "MRF-14 a completion that never decoded its output records no evidence, so a remembered refusal survives acquisition failure, retained cleanup and schema rejection; accepted output clears it" {
+test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a remembered refusal; accepted output clears it" {
     var usage: ConnectionUsage = .init(std.testing.io);
     const codex = provider_route.nameOf(.codex);
     var model: model_refusals.Model = .{};
     try model.set("gpt-6.1-sol");
     usage.begin(codex, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
-    const undecoded_paths = [_]ModelOutcome{
-        .none,
-        .none,
-        .none,
-        .none,
-        .unrelated,
-    };
-    for (undecoded_paths) |outcome| {
+    const no_evidence = [_]ModelOutcome{ .none, .unrelated };
+    for (no_evidence) |outcome| {
         usage.refuseModel(codex, "gpt-6.1-sol", 4);
         noteModelOutcome(&usage, routed, model, outcome);
         try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));

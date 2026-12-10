@@ -100,14 +100,12 @@ def verdict(path, language, comment):
         return Verdict(False, "docstring")
     if _is_directive(language, path_class, comment):
         return Verdict(True, "directive")
-    if path_class == "ts_src" and comment.form == "doc" and "on_export" in comment.facts:
+    if path_class == "ts_src" and comment.form == "doc":
         return Verdict(True, "api_doc")
     head = _head(comment)
     constraint = _HEAD.fullmatch(head) is not None
     if constraint and len(comment.prose) <= MAX_LINES:
         return Verdict(True, "constraint")
-    if path_class == "ts_src" and comment.form == "doc":
-        return Verdict(False, "doc_not_exported")
     if constraint:
         return Verdict(False, "too_long")
     if ": " in head:

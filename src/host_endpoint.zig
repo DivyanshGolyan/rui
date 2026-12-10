@@ -1,15 +1,5 @@
-//! Sole owner of a Host's endpoint: the interface directory D and the
-//! `rui.sock` inside it. A Host serves from `D/rui.sock` while it holds an
-//! exclusive flock on D itself, as the inode D's path names, from before it
-//! touches the socket until after it unlinks it. D is the lock, so an endpoint
-//! holds no regular file for an OS temp cleaner to age (#2128): macOS
-//! clean-tmps and tmp_cleaner delete only regular files and empty old
-//! directories, and systemd-tmpfiles spares live sockets and, from v242,
-//! locked directories. A Host of the previous release still locks
-//! `D/rui.lock`; the one-release check in `lockVerified` keeps its socket
-//! safe, and `legacy_lock_name` goes with that check.
-//! So only the holder of D's lock unlinks a Host socket, and whoever can hold
-//! it (a starting Host, the upgrade census) may remove a dead endpoint.
+//! macOS, systemd-tmpfiles (#2128): macOS temp cleaners delete only regular files and empty old
+//! directories; systemd-tmpfiles spares live sockets and, from v242, locked directories.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("posix");
@@ -22,7 +12,7 @@ pub const socket_name = host_settings.socket_name;
 
 const legacy_lock_name = "rui.lock";
 
-/// Bounded so `D/rui.sock` fits Darwin's 104-byte `sun_path`.
+/// Darwin: `sun_path` is 104 bytes.
 pub const Path = endpoint_name.Path;
 
 pub const Interface = union(enum) {
@@ -266,8 +256,7 @@ fn afterRefusal(serving: bool, now: i96, until: i96) enum { in_use, retry } {
     return if (serving or now >= until) .in_use else .retry;
 }
 
-/// Nonblocking, as Linux blocks a connect to a full accept queue, and a full
-/// queue has a Host listening behind it all the same.
+/// Linux: blocks a connect to a full accept queue.
 fn answers(interface: *const Interface) bool {
     var address: std.c.sockaddr.un = .{ .path = @splat(0) };
     const named = std.fmt.bufPrint(&address.path, "{s}/{s}", .{ interface.path(), socket_name }) catch return false;
@@ -766,19 +755,18 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
 }
 
 const Cleaner = enum {
-    /// Apple 110.clean-tmps (crontabs-54) and tmp_cleaner (macOS 14+, reported):
-    /// `-type f` with every timestamp old, and `-type d -empty` with mtime old.
-    /// Locks are ignored (E1, E3).
+    /// macOS clean-tmps and tmp_cleaner (14+): `-type f` with every timestamp old,
+    /// and `-type d -empty` with mtime old. Locks are ignored (E1, E3).
     darwin_find,
     /// systemd-tmpfiles before v242: ages everything except live sockets, and
     /// ignores locks (E9, E11).
     tmpfiles_pre242,
-    /// v242 to v253: also skips a directory it cannot LOCK_EX, and everything below it (E9, E10).
+    /// systemd-tmpfiles v242 to v253: also skips a directory it cannot LOCK_EX, and everything below it (E9, E10).
     tmpfiles_242,
-    /// v254 and later: also skips a non-directory it cannot LOCK_EX (E10).
+    /// systemd-tmpfiles v254 and later: also skips a non-directory it cannot LOCK_EX (E10).
     tmpfiles_254,
 
-    /// The age a pass removes at: periodic's default for /tmp (E2) and systemd's (E7).
+    /// macOS, systemd-tmpfiles: a pass removes at periodic's default age for /tmp (E2) and systemd's (E7).
     fn ageNs(cleaner: Cleaner) i96 {
         const days: i96 = switch (cleaner) {
             .darwin_find => 3,
@@ -863,7 +851,7 @@ fn applyCleaner(io: std.Io, cleaner: Cleaner, directory: []const u8) !bool {
     return true;
 }
 
-/// Its ctime is set to now by the kernel, which is why the model reads only atime and mtime.
+/// POSIX: the kernel sets ctime to now.
 fn backdate(fd: std.posix.fd_t) !void {
     const epoch = [2]c.timespec{ .{ .tv_sec = 0, .tv_nsec = 0 }, .{ .tv_sec = 0, .tv_nsec = 0 } };
     if (c.futimens(fd, &epoch) != 0) return error.BackdateFailed;

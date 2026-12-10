@@ -21,7 +21,6 @@ import zipfile
 ARTIFACT = "pr-results"
 LOOKBACK = 10
 SHA = re.compile(r"[0-9a-f]{40}")
-# The plan job has no git identity; commit-tree needs one.
 IDENTITY = {"GIT_AUTHOR_NAME": "rui-ci", "GIT_AUTHOR_EMAIL": "rui-ci@invalid",
             "GIT_COMMITTER_NAME": "rui-ci", "GIT_COMMITTER_EMAIL": "rui-ci@invalid"}
 

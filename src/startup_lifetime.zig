@@ -39,9 +39,7 @@ pub const StopSignals = struct {
         std.c._errno().* = saved;
     }
 
-    /// Coalesced: a full nonblocking socket is already readable. Never raises
-    /// SIGPIPE: MSG_NOSIGNAL on Linux, SO_NOSIGPIPE set by `Intake.init` on
-    /// Darwin.
+    /// POSIX: a full nonblocking socket is already readable.
     fn hint(fd: std.posix.fd_t) void {
         _ = std.c.send(fd, "x", 1, socket_os.send_flags);
     }

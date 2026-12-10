@@ -7,7 +7,7 @@ const rsql = @import("rsql.zig");
 const session_head = @import("../session_head.zig");
 const isBlob = rsql.isBlob;
 
-/// MySQL's `binary` character set: a column of bytes, not text. Numbers
+/// MySQL: character set 63 is `binary`, a column of bytes, not text. Numbers
 /// carry it too, so a column of bytes is a string type with it.
 const binary_charset = 63;
 
@@ -19,8 +19,8 @@ pub const Kind = enum(u8) {
 
 pub fn kindOf(column: mysql.Column) Kind {
     return switch (column.type) {
-        // A DECIMAL is what MySQL's SUM of integers returns; its digits
-        // still parse only when it has no fraction.
+        // MySQL: SUM of integers returns a DECIMAL; its digits
+        // parse as an integer only when it has no fraction.
         .tiny, .short, .long, .longlong, .int24, .decimal, .newdecimal => .integer,
         .varchar, .var_string, .string, .tiny_blob, .medium_blob, .long_blob, .blob => if (column.charset == binary_charset) .bytes else .other,
         else => .other,

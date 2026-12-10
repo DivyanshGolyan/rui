@@ -983,7 +983,7 @@ pub const steps = [_]Step{
             "UPDATE turn SET outcome_content_id=NULL WHERE outcome_code<>'completed' AND outcome_content_id IS NOT NULL",
         },
     },
-    // MySQL keeps its strict form until its own step; `DO 0` because a step with no statement sends MySQL an empty query (error 1065).
+    // MySQL: an empty query is error 1065.
     .{
         .sqlite = &.{
             "ALTER TABLE store_meta RENAME TO store_meta_before_100",
@@ -2069,5 +2069,22 @@ pub const steps = [_]Step{
             "ALTER TABLE session ADD COLUMN head BLOB CHECK(head IS NULL OR length(head) BETWEEN 2 AND 255)",
         },
         .mysql = &.{},
+    },
+    .{
+        .sqlite = &.{
+            "CREATE TABLE session_state(\n session_ref TEXT PRIMARY KEY NOT NULL CHECK(length(CAST(session_ref AS BLOB))=6),\n state_version INTEGER NOT NULL CHECK(state_version>0),\n next_position INTEGER NOT NULL CHECK(next_position>0),\n open_turn_id INTEGER NOT NULL CHECK(open_turn_id>=0),\n open_call_id INTEGER NOT NULL CHECK(open_call_id>=0),\n open_action_count INTEGER NOT NULL CHECK(open_action_count>=0)\n) STRICT",
+            "ALTER TABLE session_state ADD COLUMN created_at INTEGER",
+            "ALTER TABLE session_state ADD COLUMN updated_at INTEGER",
+            "CREATE INDEX session_state_created_at ON session_state(created_at)",
+            "CREATE INDEX session_state_updated_at ON session_state(updated_at)",
+            "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) SELECT s.session_ref,1,s.next_position,COALESCE((SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL),0),COALESCE((SELECT m.operation_id FROM turn t JOIN model_call m ON m.operation_id=t.operation_id WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL AND m.resolution_code IS NULL),0),(SELECT count(*) FROM action_operation a WHERE a.session_ref=s.session_ref AND a.resolution_code IS NULL) FROM session s",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_state(\n session_ref VARCHAR(6) NOT NULL,\n state_version BIGINT NOT NULL,\n next_position BIGINT NOT NULL,\n open_turn_id BIGINT NOT NULL,\n open_call_id BIGINT NOT NULL,\n open_action_count BIGINT NOT NULL,\n PRIMARY KEY(session_ref)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "ALTER TABLE session_state ADD COLUMN created_at BIGINT AFTER open_action_count, ADD COLUMN updated_at BIGINT AFTER created_at",
+            "CREATE INDEX session_state_created_at ON session_state(created_at)",
+            "CREATE INDEX session_state_updated_at ON session_state(updated_at)",
+            "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) SELECT s.session_ref,1,s.next_position,COALESCE((SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL),0),COALESCE((SELECT m.operation_id FROM turn t JOIN model_call m ON m.operation_id=t.operation_id WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL AND m.resolution_code IS NULL),0),(SELECT count(*) FROM action_operation a WHERE a.session_ref=s.session_ref AND a.resolution_code IS NULL) FROM session s",
+        },
     },
 };

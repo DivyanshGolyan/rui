@@ -54,9 +54,8 @@ fn containsId(ids: []const []const u8, id: []const u8) bool {
     return false;
 }
 
-// OpenAI images and vision guide, checked 2026-11-18:
-// https://developers.openai.com/api/docs/guides/images-vision.md
-// These rules apply to auto detail on the API route only.
+// OpenAI images and vision guide, checked 2026-11-18: these rules apply to auto detail
+// on the API route only. https://developers.openai.com/api/docs/guides/images-vision.md
 pub const ImageCostRule = enum { astra_auto, gpt41_auto };
 pub fn imageCostRule(provider: []const u8, model: []const u8) ?ImageCostRule {
     if (!std.mem.eql(u8, provider, "openai")) return null;
