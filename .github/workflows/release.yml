@@ -1,9 +1,4 @@
 name: Release
-# Only a green promotion (promote.yml) calls this, with the main SHA it qualified
-# and the version Release build (release-build.yml) planned and built for it,
-# in that promotion's run or in the earlier promotion run that qualified the SHA.
-# It publishes the archives that build recorded and the tiers tested; it never rebuilds.
-# Recover a failed publication by rerunning that promotion's failed jobs.
 on:
   workflow_call:
     inputs:
@@ -28,11 +23,9 @@ on:
 permissions:
   contents: read
 
-# Publication builds nothing and restores no caches.
 cache-mode: read
 
 concurrency:
-  # Serialize publication.
   group: release
   cancel-in-progress: false
 
@@ -40,7 +33,6 @@ jobs:
   publish:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
-    # Publication only: the Host memory table comes from the promotion's qualification tier.
     timeout-minutes: 10
     permissions:
       contents: write
