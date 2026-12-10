@@ -250,10 +250,6 @@ clients/ts/src/client.ts e8a0d07d8db9
 clients/ts/src/client.ts ea145cec7f31
 clients/ts/src/client.ts fb65c4ea68e3
 clients/ts/src/client.ts ff566dfbd6bd
-clients/ts/src/feed.ts 3c7081fd0a58
-clients/ts/src/feed.ts 4c39e3a71df8
-clients/ts/src/feed.ts 6df3dbcc04ed
-clients/ts/src/feed.ts db8cca5f04a5
 clients/ts/src/pi-durable/cli.ts 81812d05a656
 clients/ts/src/sessions.ts 033ec1369d3e
 clients/ts/src/settings.ts 7617c43d81d7
@@ -1011,7 +1007,6 @@ tests/ci/test_verify_rui_map.py d0e67e6bba79
 tests/ci/test_verify_rui_seed_fixture.py cd0b6ee26d5b
 tests/ci/test_zig_maker_cache.py 17e476f34c6b
 tests/ci/unit_test_metadata.py 36747011956a
-tests/ci/unit_test_names.py 16ce12abb9b0
 tests/ci/zig_cache_restat.c 29ad3a78f5f0
 tests/ci/zig_cache_restat.c a2911246c985
 tests/ci/zig_maker_cache.py 4d20f10b35a5

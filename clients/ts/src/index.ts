@@ -21,7 +21,7 @@ export {
 	type WriteOptions,
 	type ToolReloadOutcome,
 } from "./sessions.ts";
-export { FEED_KINDS, INLINE_TEXT_BYTES, type FeedEntry, type FeedKind, type ListActivityOptions, type WatchOptions, type SearchActivityOptions, type ActivitySearchEntry } from "./feed.ts";
+export { FEED_KINDS, INLINE_TEXT_BYTES, type EntryText, type FeedEntry, type FeedKind, type ListActivityOptions, type WatchOptions, type SearchActivityOptions, type ActivitySearchEntry } from "./feed.ts";
 
 export type { AvailableContent, ContentValue, PartOwner, Part } from "./parts.ts";
 
