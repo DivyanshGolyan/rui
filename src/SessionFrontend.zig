@@ -1,4 +1,5 @@
 const std = @import("std");
+const more_lines = @import("more_lines.zig");
 const Caps = @import("terminal.zig").Caps;
 const activity_facts = @import("activity_facts.zig");
 const connection_names = @import("connection_names.zig");
@@ -4036,7 +4037,7 @@ fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document,
     var count: usize = 0;
     var at: usize = 0;
     while (at < document.length and count < row.collapsed_count) : (at += 1) {
-        if (document.collapsed(at, @min(at + "┄".len, document.length)).last == at) {
+        if (document.collapsed(at, @min(at + more_lines.mark.len, document.length)).last == at) {
             targets[count] = .{ .offset = at, .target = row.collapsed_targets[count] };
             count += 1;
         }
@@ -4852,7 +4853,7 @@ test "App Session request overflow opens in place with a continuation click" {
         const before = try held.shown();
         if (typing) try std.testing.expect(std.mem.indexOf(u8, before, "kept draft") != null);
         try std.testing.expect(std.mem.indexOf(u8, before, "shift+") == null);
-        const expected = if (case.size.height.? == 30) "… 14 more lines" else "… 4 more lines";
+        const expected = if (case.size.height.? == 30) "┄ 14 more lines" else "┄ 4 more lines";
         try std.testing.expect(std.mem.indexOf(u8, before, expected) != null);
         try std.testing.expect(std.mem.indexOf(u8, before, "row 039") == null);
         try std.testing.expectEqual(.action, held.screen.view);
