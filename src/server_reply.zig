@@ -4,6 +4,7 @@ const socket_os = os.socket;
 const command_spec = @import("command_spec.zig");
 const TestObservation = @import("TestObservation.zig");
 const protocol = @import("protocol.zig");
+const reply_send = @import("reply_send.zig");
 const host_reply = @import("host_reply.zig");
 const store_module = @import("store.zig");
 const server_host = @import("server_host.zig");
@@ -95,11 +96,12 @@ pub const Reply = struct {
     }
 
     pub fn next(self: *Reply, now: i128) Next {
-        if (self.body == .none or now >= self.deadline()) return .retire;
+        if (self.body == .none) return .retire;
+        const send = reply_send.next(self.cursor(), now >= self.deadline()) catch return .retire;
         if (!(self.deliveryReady() catch false)) {
             return .{ .wait = @min(self.deadline(), if (self.gate != null) now + 20 * std.time.ns_per_ms else self.not_before_ns) };
         }
-        if (self.needsFill()) return .fill;
+        if (send == .fill) return .fill;
         return .{ .write = self.deadline() };
     }
 
@@ -221,32 +223,45 @@ pub const Reply = struct {
         return self.absolute_deadline orelse self.inactivity_deadline;
     }
 
-    fn needsFill(self: *const Reply) bool {
-        return self.header_sent == self.header_length and self.offset != self.end and
-            self.body != .json and self.window_sent == self.window_length;
+    fn cursor(self: *const Reply) reply_send.Cursor {
+        return .{
+            .body = switch (self.body) {
+                .none => .none,
+                .json => .json,
+                .report, .content => .windowed,
+            },
+            .header_sent = self.header_sent,
+            .header_length = self.header_length,
+            .offset = self.offset,
+            .end = self.end,
+            .window_sent = self.window_sent,
+            .window_length = self.window_length,
+            .absolute_deadline = self.absolute_deadline != null,
+        };
     }
 
     fn sendAvailable(self: *Reply, fd: std.posix.fd_t) !bool {
-        if (self.body == .none) return true;
-        if (std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds >= self.deadline())
-            return if (self.absolute_deadline != null) error.ExchangeDeadlineExceeded else error.TransferInactive;
-        if (self.header_sent < self.header_length) {
-            self.header_sent += try self.write(fd, self.header[self.header_sent..self.header_length]);
-            return false;
-        }
-        if (self.offset == self.end) return true;
-        if (self.body == .json) {
-            const from: usize = @intCast(self.offset);
-            const end = @min(self.body.json.len, from + protocol.content_window_bytes);
-            self.offset += try self.write(fd, self.body.json[from..end]);
-        } else {
-            if (self.window_sent == self.window_length) {
+        const past_deadline = std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds >= self.deadline();
+        switch (try reply_send.next(self.cursor(), past_deadline)) {
+            .complete => return true,
+            .header => {
+                self.header_sent += try self.write(fd, self.header[self.header_sent..self.header_length]);
+                return false;
+            },
+            .fill => {
                 try self.fill();
                 return false;
-            }
-            const count = try self.write(fd, self.window[self.window_sent..self.window_length]);
-            self.window_sent += count;
-            self.offset += count;
+            },
+            .json => {
+                const from: usize = @intCast(self.offset);
+                const end = @min(self.body.json.len, from + protocol.content_window_bytes);
+                self.offset += try self.write(fd, self.body.json[from..end]);
+            },
+            .window => {
+                const count = try self.write(fd, self.window[self.window_sent..self.window_length]);
+                self.window_sent += count;
+                self.offset += count;
+            },
         }
         return self.offset == self.end;
     }
@@ -269,7 +284,7 @@ pub const Reply = struct {
         self.renew();
         while (true) {
             wire_request.pollExchange(self.io, fd, std.posix.POLL.OUT, self.deadline()) catch |err|
-                return if (err == error.ExchangeDeadlineExceeded and self.absolute_deadline == null) error.TransferInactive else err;
+                return if (err == error.ExchangeDeadlineExceeded) reply_send.expired(self.absolute_deadline != null) else err;
             if (try self.advance(fd)) return;
         }
     }

@@ -89,7 +89,6 @@ shell-decision HostLifecycle.observe 17
 shell-decision Installation.inspectBuild 12
 shell-decision Installation.prepareWithReporter 16
 shell-decision Installation.publishWithReporter 13
-shell-decision ModelLists.publishGeneration 12
 shell-root Overview.appEvent 77 the app tick; a fixed script of pumps, each feeding one core event
 shell-decision Overview.appNext 18
 shell-decision Overview.deliver 34
@@ -162,18 +161,15 @@ shell-decision mcp/Connection.step 25
 shell-decision mcp/Listing.advance 12
 shell-decision mcp/Running.start 11
 shell-decision mcp/sign_in_flow.run 27
-shell-decision mcp/stdio_process.Child.read 12
 shell-decision mcp/test_server.serveAll 20
 shell-root model_adapter.Preparation.steps 65 resumable request preparation under a byte and item budget
 shell-decision oauth/loopback.wait 23
 shell-decision os/clipboard_image.readLinuxSources 11
 shell-decision os/system_path.read 17
 shell-decision output_decode.interpret 14
-shell-decision platform.StoreLease.observe 12
 shell-decision platform.missingStoreDestination 14
 shell-decision preferences.saveWithSync 25
 shell-decision process_capture.helperWithClock 25
-shell-decision provider.Reactor.initWithProxy 11
 shell-decision provider.Reactor.nextCompletion 11
 shell-decision provider.Reactor.observe 18
 shell-decision provider.Transfer.start 16
@@ -184,7 +180,7 @@ shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
 shell-decision server_execution.NativeTurn.reconcileControls 21
 shell-root server_execution.advanceBash 52 Bash tick over slots and the ready set; lifecycle rules live in BashLifecycle
-shell-decision server_execution.advanceModelPreparation 32
+shell-decision server_execution.advanceModelPreparation 12
 shell-root server_execution.executionMain 70 execution thread scope; acquires and releases workers, call regions and budgets in order
 shell-decision server_execution.interpretTransfer 12
 shell-decision server_execution.launchPreparedRequest 14
@@ -202,7 +198,7 @@ shell-decision server_mcp_relist.Relist.startup 14
 shell-decision server_mcp_tasks.Tasks.service 25
 shell-decision server_read_image.Calls.admit 18
 shell-decision server_replies.Replies.prepareConfigure 17
-shell-decision server_reply.Reply.advance 22
+shell-decision server_reply.Reply.advance 16
 shell-decision server_timer.Calls.admit 13
 shell-decision session_reads.copyAnswer 14
 shell-decision session_reads.scanAt 30

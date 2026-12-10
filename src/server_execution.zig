@@ -15,6 +15,7 @@ const action_attempt = @import("action_attempt.zig");
 const bash = @import("bash.zig");
 const codecs = @import("codecs.zig");
 const execution = @import("execution.zig");
+const credential_queue = @import("credential_queue.zig");
 const failure_class = @import("failure_class.zig");
 const DispatchCapacity = @import("execution.zig").DispatchCapacity;
 const execution_turn = @import("execution_turn.zig");
@@ -896,7 +897,7 @@ const ListingWork = struct {
     generation: ?u64 = null,
     usage_epoch: u64 = 0,
     usage_account: provider.AccountEmail = .{},
-    auth: enum { none, waiting, requested } = .none,
+    auth: credential_queue.ListingClaim = .none,
 };
 
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
@@ -3098,46 +3099,37 @@ fn advanceModelPreparation(
 }
 
 fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, request: *provider.PreparedRequest, listings: *listing_slot.ListingArray(ListingWork)) bool {
-    inline for (.{ .model_authenticating, .model_refreshing }) |kind| {
-        var walk = run.slots.each(kind);
-        while (walk.next()) |slot| switch (slot.*) {
-            .model_authenticating => |*active| if (active.requested) return advanceAuthentication(run, reactor, slot, request),
-            .model_refreshing => |*active| if (active.requested) return advanceRefresh(run, slot),
-            else => unreachable,
-        };
-    }
-    for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| {
-        if (work.auth == .requested) return advanceListingAuthentication(run, reactor, worker, kind, work);
-    }
-    if (!worker.idle()) return false;
-    if (run.slots.first(.model_authenticating)) |slot| {
-        const active = &slot.model_authenticating;
-        if (active.cancelled) {
-            request.deinit(run.shared.io, run.scratch_budget.?);
-            finishCustodyNow(run, slot);
-        } else {
-            active.requested = true;
+    var queue: credential_queue.Queue = .{};
+    var authenticating = run.slots.each(.model_authenticating);
+    while (authenticating.next()) |slot| queue.offerAuthentication(run.slots.indexOf(slot), .{ .requested = slot.model_authenticating.requested, .cancelled = slot.model_authenticating.cancelled });
+    var refreshing = run.slots.each(.model_refreshing);
+    while (refreshing.next()) |slot| queue.offerRefresh(run.slots.indexOf(slot), .{ .requested = slot.model_refreshing.requested, .cancelled = slot.model_refreshing.cancelled });
+    for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| queue.offerListing(kind, work.auth);
+    switch (queue.step(worker.idle())) {
+        .wait => return false,
+        .take_authentication => |index| return advanceAuthentication(run, reactor, run.slots.at(index), request),
+        .take_refresh => |index| return advanceRefresh(run, run.slots.at(index)),
+        .take_listing => |kind| return advanceListingAuthentication(run, reactor, worker, kind, listings.getPtr(kind)),
+        .request_sign_in => |index| {
+            run.slots.at(index).model_authenticating.requested = true;
             worker.request(run.settings.providers.get(request.provider).?.credential.signIn().?);
-        }
-        return true;
-    }
-    if (run.slots.first(.model_refreshing)) |slot| {
-        const active = &slot.model_refreshing;
-        if (active.cancelled) {
-            finishCustodyNow(run, slot);
-        } else {
+        },
+        .request_refresh => |index| {
+            const active = &run.slots.at(index).model_refreshing;
             active.requested = true;
             worker.requestRefresh(active.refresh);
-        }
-        return true;
+        },
+        .request_listing_sign_in => |kind| {
+            listings.getPtr(kind).auth = .requested;
+            worker.request(slotConnection(run, kind).?.served.credential.signIn().?);
+        },
+        .abandon_authentication => |index| {
+            request.deinit(run.shared.io, run.scratch_budget.?);
+            finishCustodyNow(run, run.slots.at(index));
+        },
+        .abandon_refresh => |index| finishCustodyNow(run, run.slots.at(index)),
     }
-    for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| {
-        if (work.auth != .waiting) continue;
-        work.auth = .requested;
-        worker.request(slotConnection(run, kind).?.served.credential.signIn().?);
-        return true;
-    }
-    return false;
+    return true;
 }
 
 noinline fn advanceListingAuthentication(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, kind: listing_slot.ListingSlot, work: *ListingWork) bool {
