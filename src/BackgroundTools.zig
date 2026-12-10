@@ -1,4 +1,5 @@
 const std = @import("std");
+const duration_text = @import("duration_text.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Caps = @import("terminal.zig").Caps;
@@ -6,7 +7,6 @@ const background_list = @import("background_list.zig");
 const lit = @import("widgets/lit.zig");
 const Hover = @import("widgets/Hover.zig");
 const RowInset = @import("widgets/RowInset.zig");
-const tool_fold = @import("tool_fold.zig");
 const widget_style = @import("widget_style.zig");
 const ToolsStopping = @import("overview_view.zig").ToolsStopping;
 const Self = @This();
@@ -76,8 +76,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const faint = if (look == .cursor) selected_quiet else quiet;
         if (look == .cursor) @memset(surface.buffer[@as(usize, y) * width ..][0..width], .{ .style = ink });
         const line = window.child(.{ .x_off = @intCast(bounds.start), .y_off = y, .width = bounds.width(), .height = 1 });
-        var age_buffer: [8]u8 = undefined;
-        const age = try ctx.arena.dupe(u8, tool_fold.span(self.now_s -| row.since, &age_buffer));
+        var age_buffer: [duration_text.max_one_bytes]u8 = undefined;
+        const age = try ctx.arena.dupe(u8, duration_text.one(&age_buffer, self.now_s -| row.since));
         const is_stopping = std.mem.indexOfScalar(u64, self.stopping.slice(), row.action) != null;
         const stop = if (self.on_stop == null) "" else if (is_stopping) "stopping" else stopWords(self.caps.unicode);
         const right_width = line.gwidth(age) + (if (stop.len == 0) 0 else stop_gap + line.gwidth(stop));

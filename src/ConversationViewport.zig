@@ -1336,14 +1336,14 @@ test "an Action's wrapped description, command and stdin rows carry a wrap mark,
             var spoofs: usize = 0;
             for (0..drawn.rows) |index| {
                 const row = test_screen.row(@intCast(index), &storage);
-                if (std.mem.indexOf(u8, row, "Time limit: 1 min") == null and std.mem.indexOf(u8, row, "stdin:") == null) continue;
+                if (std.mem.indexOf(u8, row, "Time limit: 1m") == null and std.mem.indexOf(u8, row, "stdin:") == null) continue;
                 spoofs += 1;
                 try std.testing.expect(std.mem.startsWith(u8, row, if (quotes) "  ┆ " else "    "));
             }
             try std.testing.expectEqual(@as(usize, 2), spoofs);
             if (from.offset == 0) try std.testing.expectEqualStrings(if (quotes) "┆ $ rm -rf x" else "  $ rm -rf x", test_screen.row(1, &storage));
             var field = false;
-            for (0..drawn.rows) |index| field = field or std.mem.eql(u8, test_screen.row(@intCast(index), &storage), "  Time limit: 5 s");
+            for (0..drawn.rows) |index| field = field or std.mem.eql(u8, test_screen.row(@intCast(index), &storage), "  Time limit: 5s");
             try std.testing.expect(field);
         }
     }

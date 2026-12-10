@@ -1,4 +1,5 @@
 const std = @import("std");
+const duration_text = @import("duration_text.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const session_archive = @import("session_archive.zig");
 const session_class = @import("session_class.zig");
@@ -4987,13 +4988,8 @@ const Age = union(enum) {
     elapsed: u64,
     remaining: u64,
 
-    const Unit = struct { seconds: u64, suffix: u8 };
-
-    fn unit(duration: u64) Unit {
-        for ([_]Unit{ .{ .seconds = 86400, .suffix = 'd' }, .{ .seconds = 3600, .suffix = 'h' } }) |value| {
-            if (duration >= value.seconds) return value;
-        }
-        return .{ .seconds = 60, .suffix = 'm' };
+    fn unit(duration: u64) duration_text.Unit {
+        return duration_text.largest(@max(duration, 60));
     }
 
     fn seconds(self: Age, now_ms: u64) u64 {
@@ -5009,16 +5005,15 @@ const Age = union(enum) {
             .elapsed => "now",
             .remaining => "under a minute",
         };
-        const value = unit(duration);
-        return std.fmt.bufPrint(buffer, "{d}{c}", .{ @min(duration / value.seconds, 999), value.suffix }) catch unreachable;
+        return duration_text.one(buffer[0..duration_text.max_one_bytes], duration);
     }
 
     fn nextAt(self: Age, now_ms: u64) ?u64 {
         const duration = self.seconds(now_ms);
         const value = unit(duration);
         return switch (self) {
-            .elapsed => |since| if (duration / value.seconds >= 999) null else (since +| ((duration / value.seconds +| 1) *| value.seconds)) *| 1000,
-            .remaining => |until| if (duration < 60) until *| 1000 else (until -| (@min(duration / value.seconds, 999) * value.seconds - 1)) *| 1000,
+            .elapsed => |since| if (duration / value.seconds >= duration_text.max_count) null else (since +| ((duration / value.seconds +| 1) *| value.seconds)) *| 1000,
+            .remaining => |until| if (duration < 60) until *| 1000 else (until -| (@min(duration / value.seconds, duration_text.max_count) * value.seconds - 1)) *| 1000,
         };
     }
 };

@@ -101,17 +101,14 @@ fn escaped(buffer: *[max_words_bytes]u8, text: []const u8) []const u8 {
 }
 
 const ms_per_s = 1000;
-const s_per_min = 60;
-const s_per_hour = 60 * s_per_min;
 
 pub const max_dot_bytes = max: {
     var bytes = 0;
     for (glyphs.values) |set| bytes = @max(bytes, set.dot.len);
     break :max bytes;
 };
-const max_span_hours = 99_999;
-const max_span_seconds = max_span_hours * s_per_hour + s_per_hour - 1;
-const max_span_bytes = std.fmt.count("{d}h {d}m", .{ max_span_hours, 59 });
+const duration_text = @import("duration_text.zig");
+const max_span_bytes = duration_text.max_two_bytes;
 const max_retry_seconds = std.math.divCeil(u64, std.math.maxInt(u64), ms_per_s) catch unreachable;
 pub const max_clock_bytes = " ".len + max_dot_bytes + @max(" ".len + max_span_bytes, std.fmt.count(" retry {d} in {d}s", .{ session_work.max_retried_attempt, max_retry_seconds }));
 
@@ -123,20 +120,13 @@ pub fn clockText(buffer: *[max_clock_bytes]u8, clock: Clock, form: Form, script:
         .ellipsis => set.ellipsis,
         .elapsed => |seconds| if (form == .row) "" else elapsed: {
             var span: [max_span_bytes]u8 = undefined;
-            break :elapsed std.fmt.bufPrint(buffer, " {s} {s}", .{ set.dot, spanText(&span, seconds) }) catch unreachable;
+            break :elapsed std.fmt.bufPrint(buffer, " {s} {s}", .{ set.dot, duration_text.two(&span, seconds) }) catch unreachable;
         },
         .retry => |retry| if (form == .row)
             std.fmt.bufPrint(buffer, " {s} retry in {d}s", .{ set.dot, retry.seconds }) catch unreachable
         else
             std.fmt.bufPrint(buffer, " {s} retry {d} in {d}s", .{ set.dot, retry.attempt, retry.seconds }) catch unreachable,
     };
-}
-
-fn spanText(buffer: *[max_span_bytes]u8, total: u64) []const u8 {
-    const seconds = @min(total, max_span_seconds);
-    if (seconds < s_per_min) return std.fmt.bufPrint(buffer, "{d}s", .{seconds}) catch unreachable;
-    if (seconds < s_per_hour) return std.fmt.bufPrint(buffer, "{d}m {d}s", .{ seconds / s_per_min, seconds % s_per_min }) catch unreachable;
-    return std.fmt.bufPrint(buffer, "{d}h {d}m", .{ seconds / s_per_hour, seconds % s_per_hour / s_per_min }) catch unreachable;
 }
 
 pub const Fitted = struct {
@@ -253,11 +243,7 @@ test "a retry counts down whole seconds to its due time and never shows zero bef
     }
 }
 
-test "a running span is seconds, then minutes and seconds, then hours and minutes up to its cap" {
-    var buffer: [max_span_bytes]u8 = undefined;
-    for ([_]struct { u64, []const u8 }{ .{ 0, "0s" }, .{ 59, "59s" }, .{ 60, "1m 0s" }, .{ 3599, "59m 59s" }, .{ 3600, "1h 0m" }, .{ 86_400 * 3 + 61, "72h 1m" }, .{ 99_999 * 3600 + 59 * 60, "99999h 59m" }, .{ 100_000 * 3600, "99999h 59m" }, .{ std.math.maxInt(u64), "99999h 59m" } }) |case| {
-        try std.testing.expectEqualStrings(case[1], spanText(&buffer, case[0]));
-    }
+test "the clock budget fits the widest running span and the widest retry" {
     var clock: [max_clock_bytes]u8 = undefined;
     const widest_retry = clockText(&clock, .{ .retry = .{ .attempt = session_work.max_retried_attempt, .seconds = max_retry_seconds } }, .conversation, .unicode).len;
     const widest_span = clockText(&clock, .{ .elapsed = std.math.maxInt(u64) }, .conversation, .unicode).len;
