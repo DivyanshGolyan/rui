@@ -38,14 +38,19 @@ const PASSES_API = new Set([
 	ts.SyntaxKind.NonNullExpression, ts.SyntaxKind.ClassExpression,
 ]);
 
+function passesApi(expression, child) {
+	if (ts.isArrowFunction(expression) || ts.isFunctionExpression(expression)) return child !== expression.body;
+	return PASSES_API.has(expression.kind);
+}
+
 function onExportedApi(token) {
 	let target = token;
 	while (target.parent && !DOCUMENTED.has(target.kind) && target.parent.getStart() === token.getStart()) target = target.parent;
 	if (!DOCUMENTED.has(target.kind)) return false;
 	for (let at = target; at.parent; at = at.parent) {
 		if (ts.isSourceFile(at.parent)) return exported(at);
-		if (ts.isModuleBlock(at.parent) && !exported(at)) return false;
-		if (ts.isBlock(at.parent) || ts.isExpression(at.parent) && !PASSES_API.has(at.parent.kind)) return false;
+		if (ts.isModuleBlock(at.parent) && !exported(at) && !(at.parent.flags & ts.NodeFlags.Ambient)) return false;
+		if (ts.isBlock(at.parent) || ts.isExpression(at.parent) && !passesApi(at.parent, at)) return false;
 	}
 	return false;
 }
