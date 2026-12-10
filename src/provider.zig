@@ -12,6 +12,7 @@ const provider_route = @import("provider_route.zig");
 const host_headers = @import("host_headers.zig");
 const attempt = @import("attempt.zig");
 const transport_policy = @import("transport_policy.zig");
+const reactor_limits = @import("reactor_limits.zig");
 const codec_abi = @import("codec_abi.zig");
 const codecs = @import("codecs.zig");
 const pages = @import("os/pages.zig");
@@ -357,11 +358,12 @@ pub const Reactor = struct {
     }
 
     fn initWithProxy(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options, proxy: ?http.Proxy) !void {
-        if (options.inactivity_seconds <= 0) return error.InvalidTransportTimeout;
-        const interval_ns = std.math.mul(u64, @intCast(options.inactivity_seconds), std.time.ns_per_s) catch
-            return error.InvalidTransportTimeout;
-        if (options.ca_file) |path| if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null)
-            return error.InvalidProviderCaFile;
+        const limits = try reactor_limits.of(.{
+            .inactivity_seconds = options.inactivity_seconds,
+            .ca_file = options.ca_file,
+            .capacity = options.capacity,
+            .listing_urls = &options.listing_urls.values,
+        });
         self.* = .{
             .client = undefined,
             .endpoints = .{},
@@ -375,14 +377,10 @@ pub const Reactor = struct {
             .listings = .initFill(null),
             .wake = options.wake,
         };
-        var streams = options.capacity;
-        for (options.listing_urls.values) |url| {
-            streams = std.math.add(usize, streams, @intFromBool(url != null)) catch return error.TransportCapacityTooLarge;
-        }
         try self.client.init(allocator, io, .{
-            .stream_capacity = std.math.cast(u32, streams) orelse return error.TransportCapacityTooLarge,
-            .inactivity_ns = interval_ns,
-            .connect_timeout_ns = interval_ns,
+            .stream_capacity = limits.stream_capacity,
+            .inactivity_ns = limits.inactivity_ns,
+            .connect_timeout_ns = limits.inactivity_ns,
             .trust = if (options.ca_file) |path| .{ .ca_file = path } else .system,
             .proxy = proxy,
         });

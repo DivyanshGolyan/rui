@@ -34,7 +34,7 @@ BUDGET = {
     "statements": 102,
     "derived_statements": 42,
     "first_commits": 4,
-    "first_write_round_trips": 11,
+    "first_write_round_trips": 10,
     "commits": 3,
     "write_round_trips": 8,
     "round_trips": 24,

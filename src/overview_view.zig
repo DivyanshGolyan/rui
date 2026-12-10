@@ -1,4 +1,5 @@
 const std = @import("std");
+const duration_text = @import("duration_text.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const session_archive = @import("session_archive.zig");
 const session_class = @import("session_class.zig");
@@ -4648,7 +4649,7 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
         const show_badge = badge_width + 3 <= available;
         const room = available -| (if (show_badge) badge_width else 0);
         const used = if (row.kind == .label)
-            try putMarked(&built, arena, caps, 3, row.snippet.slice(), room, row.highlight, .strong)
+            try putMarked(&built, arena, caps, 3, row.snippet.slice(), room, &row.highlights, .strong)
         else
             try built.put(3, name, room, .{ .colour = .strong });
         if (show_badge) _ = try built.put(3 + used, badge, badge_width, .{ .colour = .quiet });
@@ -4661,20 +4662,25 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
             .label => "Chat name",
         };
         column += try built.put(column, kind, width -| column -| 1, .{ .colour = .quiet });
-        if (row.kind != .label) _ = try putMarked(&built, arena, caps, column, row.snippet.slice(), width -| column -| 1, row.highlight, .ink);
+        if (row.kind != .label) _ = try putMarked(&built, arena, caps, column, row.snippet.slice(), width -| column -| 1, &row.highlights, .ink);
     }
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .target = .{ .search_result = .{ .generation = search.generation, .target = row.target } } };
 }
 
-fn putMarked(built: *Spans, arena: Allocator, caps: Caps, column: usize, text: []const u8, room: usize, highlight: @FieldType(@import("overview_search.zig").Row, "highlight"), colour: @FieldType(Style, "colour")) error{OutOfMemory}!usize {
-    const mark: ?ByteSpan = .{ .start = highlight.offset, .len = highlight.length };
-    const excerpt = try fittedMarked(arena, caps, text, room, .head, mark);
-    const span = excerpt.span orelse return built.put(column, excerpt.piece.bytes, excerpt.piece.cells, .{ .colour = colour });
-    const before = excerpt.piece.bytes[0..span.start];
-    const matched = excerpt.piece.bytes[span.start..][0..span.len];
-    const after = excerpt.piece.bytes[span.start + span.len ..];
-    var used = try built.put(column, before, built.measure(before), .{ .colour = colour });
-    used += try built.put(column + used, matched, built.measure(matched), .{ .colour = .strong, .bold = true });
+fn putMarked(built: *Spans, arena: Allocator, caps: Caps, column: usize, text: []const u8, room: usize, highlights: *const @import("session_search.zig").Highlights, colour: @FieldType(Style, "colour")) error{OutOfMemory}!usize {
+    const piece = (try fittedMarked(arena, caps, text, room, .head, null)).piece;
+    var used: usize = 0;
+    var at: usize = 0;
+    for (highlights.slice()) |highlight| {
+        const span = (try fittedMarked(arena, caps, text, room, .head, .{ .start = highlight.offset, .len = highlight.length })).span orelse continue;
+        if (span.start < at) continue;
+        const before = piece.bytes[at..span.start];
+        const matched = piece.bytes[span.start..][0..span.len];
+        used += try built.put(column + used, before, built.measure(before), .{ .colour = colour });
+        used += try built.put(column + used, matched, built.measure(matched), .{ .colour = .strong, .bold = true });
+        at = span.start + span.len;
+    }
+    const after = piece.bytes[at..];
     used += try built.put(column + used, after, built.measure(after), .{ .colour = colour });
     return used;
 }
@@ -4987,13 +4993,8 @@ const Age = union(enum) {
     elapsed: u64,
     remaining: u64,
 
-    const Unit = struct { seconds: u64, suffix: u8 };
-
-    fn unit(duration: u64) Unit {
-        for ([_]Unit{ .{ .seconds = 86400, .suffix = 'd' }, .{ .seconds = 3600, .suffix = 'h' } }) |value| {
-            if (duration >= value.seconds) return value;
-        }
-        return .{ .seconds = 60, .suffix = 'm' };
+    fn unit(duration: u64) duration_text.Unit {
+        return duration_text.largest(@max(duration, 60));
     }
 
     fn seconds(self: Age, now_ms: u64) u64 {
@@ -5009,16 +5010,15 @@ const Age = union(enum) {
             .elapsed => "now",
             .remaining => "under a minute",
         };
-        const value = unit(duration);
-        return std.fmt.bufPrint(buffer, "{d}{c}", .{ @min(duration / value.seconds, 999), value.suffix }) catch unreachable;
+        return duration_text.one(buffer[0..duration_text.max_one_bytes], duration);
     }
 
     fn nextAt(self: Age, now_ms: u64) ?u64 {
         const duration = self.seconds(now_ms);
         const value = unit(duration);
         return switch (self) {
-            .elapsed => |since| if (duration / value.seconds >= 999) null else (since +| ((duration / value.seconds +| 1) *| value.seconds)) *| 1000,
-            .remaining => |until| if (duration < 60) until *| 1000 else (until -| (@min(duration / value.seconds, 999) * value.seconds - 1)) *| 1000,
+            .elapsed => |since| if (duration / value.seconds >= duration_text.max_count) null else (since +| ((duration / value.seconds +| 1) *| value.seconds)) *| 1000,
+            .remaining => |until| if (duration < 60) until *| 1000 else (until -| (@min(duration / value.seconds, duration_text.max_count) * value.seconds - 1)) *| 1000,
         };
     }
 };
@@ -12737,6 +12737,45 @@ test "overview search renders result lines and search control" {
     _ = search.step(.{ .answered = .{ .work = empty, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } });
     const empty_line = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
     try std.testing.expect((try styleOf(empty_line.segments, "No matching chats")).colour == .quiet);
+}
+
+test "a search result bolds every query word its excerpt shows, and only those, at any width" {
+    const search_module = @import("overview_search.zig");
+    const Case = struct { width: u16, kind: @FieldType(search_module.Row, "kind"), bold: []const []const u8 };
+    for ([_]Case{
+        .{ .width = 40, .kind = .label, .bold = &.{ "Chief", "of", "Staff" } },
+        .{ .width = 14, .kind = .label, .bold = &.{ "Chief", "of" } },
+        .{ .width = 60, .kind = .user, .bold = &.{ "Chief", "of", "Staff" } },
+    }) |case| {
+        var state: State = undefined;
+        try testInit(&state, .{ .home = "/h" });
+        defer testRelease(&state);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var search: search_module.Search = .{};
+        state.search = &search;
+        _ = search.step(.{ .open = false });
+        _ = search.step(.{ .typed = .{ .text = "chief of staff", .cursor = 14 } });
+        const work = search.step(.take_work).work.?;
+        const row: search_module.Row = .{
+            .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 },
+            .label = try search_module.Label.from("Chief of Staff"),
+            .snippet = try search_module.Snippet.from("Chief of Staff"),
+            .highlights = .of(&.{ .{ .offset = 0, .length = 5 }, .{ .offset = 6, .length = 2 }, .{ .offset = 9, .length = 5 } }),
+            .kind = case.kind,
+            .archived = false,
+        };
+        _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
+        const line = (try Lines.at(arena.allocator(), &state, @intFromBool(case.kind != .label), case.width, .{}, 0)).?;
+        var bold: [8][]const u8 = undefined;
+        var count: usize = 0;
+        for (line.segments) |segment| if (segment.style.bold) {
+            bold[count] = segment.text;
+            count += 1;
+        };
+        try std.testing.expectEqual(case.bold.len, count);
+        for (case.bold, bold[0..count]) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 test "a new chat opens on the given defaults, else the first served connection, else none" {

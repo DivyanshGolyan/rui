@@ -53,23 +53,39 @@ pub const StoreLease = struct {
     store_dir: std.Io.Dir,
     lock_file: ?std.Io.File,
 
-    pub const Observation = union(enum) { owned: Paths, unowned, access_failure };
+    pub const Observation = union(enum) {
+        owned: Paths,
+        unowned,
+        access_failure,
+
+        pub const Probe = union(enum) {
+            opening: anyerror,
+            host_socket: struct { occupancy: host_endpoint.Occupancy, paths: Paths },
+            shared_lock: struct { errno: std.posix.E, paths: Paths },
+        };
+
+        pub fn of(probe: Probe) Observation {
+            return switch (probe) {
+                .opening => |err| if (err == error.FileNotFound) .unowned else .access_failure,
+                .host_socket => |socket| switch (socket.occupancy) {
+                    .held => .{ .owned = socket.paths },
+                    .free, .absent => .unowned,
+                    .unusable => .access_failure,
+                },
+                .shared_lock => |lock| switch (lock.errno) {
+                    .SUCCESS => .unowned,
+                    .AGAIN => .{ .owned = lock.paths },
+                    else => .access_failure,
+                },
+            };
+        }
+    };
 
     pub fn observe(io: std.Io, supplied_path: []const u8) Observation {
         const selection = resolveClientSelection(supplied_path);
-        const paths = selection.paths(io) catch |err| return switch (err) {
-            error.FileNotFound => .unowned,
-            else => .access_failure,
-        };
-        if (paths.kind == .mysql) return switch (host_endpoint.occupancy(io, paths.runtimeHint().?)) {
-            .held => .{ .owned = paths },
-            .free, .absent => .unowned,
-            .unusable => .access_failure,
-        };
-        var store_dir = std.Io.Dir.cwd().openDir(io, paths.store_identity.slice(), .{}) catch |err| return switch (err) {
-            error.FileNotFound => .unowned,
-            else => .access_failure,
-        };
+        const paths = selection.paths(io) catch |err| return .of(.{ .opening = err });
+        if (paths.kind == .mysql) return .of(.{ .host_socket = .{ .occupancy = host_endpoint.occupancy(io, paths.runtimeHint().?), .paths = paths } });
+        var store_dir = std.Io.Dir.cwd().openDir(io, paths.store_identity.slice(), .{}) catch |err| return .of(.{ .opening = err });
         defer store_dir.close(io);
         validatePrivateDirectory(store_dir, io) catch return .access_failure;
         const fd = std.posix.openat(store_dir.handle, "host.lock", .{
@@ -77,19 +93,12 @@ pub const StoreLease = struct {
             .NONBLOCK = true,
             .NOFOLLOW = true,
             .CLOEXEC = true,
-        }, 0) catch |err| return switch (err) {
-            error.FileNotFound => .unowned,
-            else => .access_failure,
-        };
+        }, 0) catch |err| return .of(.{ .opening = err });
         const lock_file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
         defer lock_file.close(io);
         const stat = lock_file.stat(io) catch return .access_failure;
         if (stat.kind != .file) return .access_failure;
-        return switch (std.posix.errno(std.posix.system.flock(fd, std.posix.LOCK.SH | std.posix.LOCK.NB))) {
-            .SUCCESS => .unowned,
-            .AGAIN => .{ .owned = paths },
-            else => .access_failure,
-        };
+        return .of(.{ .shared_lock = .{ .errno = std.posix.errno(std.posix.system.flock(fd, std.posix.LOCK.SH | std.posix.LOCK.NB)), .paths = paths } });
     }
 
     pub noinline fn acquire(io: std.Io, supplied_path: []const u8) !StoreLease {
@@ -524,6 +533,26 @@ test "Store paths canonicalize aliases to one socket" {
     const two = try pathsFromOpenStore(second, std.testing.io);
     try std.testing.expectEqualStrings(one.store_identity.slice(), two.store_identity.slice());
     try std.testing.expectEqualStrings(one.socket.slice(), two.socket.slice());
+}
+
+test "a Store lease probe reads as owned only while a Host holds the socket or the lock, as unowned when nothing is there, and otherwise as an access failure" {
+    var paths: Paths = .{};
+    try paths.store_identity.set("/stores/one");
+    const Observation = StoreLease.Observation;
+    const Row = struct { probe: Observation.Probe, seen: Observation };
+    for ([_]Row{
+        .{ .probe = .{ .opening = error.FileNotFound }, .seen = .unowned },
+        .{ .probe = .{ .opening = error.AccessDenied }, .seen = .access_failure },
+        .{ .probe = .{ .opening = error.NotDir }, .seen = .access_failure },
+        .{ .probe = .{ .host_socket = .{ .occupancy = .held, .paths = paths } }, .seen = .{ .owned = paths } },
+        .{ .probe = .{ .host_socket = .{ .occupancy = .free, .paths = paths } }, .seen = .unowned },
+        .{ .probe = .{ .host_socket = .{ .occupancy = .absent, .paths = paths } }, .seen = .unowned },
+        .{ .probe = .{ .host_socket = .{ .occupancy = .unusable, .paths = paths } }, .seen = .access_failure },
+        .{ .probe = .{ .shared_lock = .{ .errno = .SUCCESS, .paths = paths } }, .seen = .unowned },
+        .{ .probe = .{ .shared_lock = .{ .errno = .AGAIN, .paths = paths } }, .seen = .{ .owned = paths } },
+        .{ .probe = .{ .shared_lock = .{ .errno = .BADF, .paths = paths } }, .seen = .access_failure },
+        .{ .probe = .{ .shared_lock = .{ .errno = .INTR, .paths = paths } }, .seen = .access_failure },
+    }) |row| try std.testing.expectEqualDeep(row.seen, Observation.of(row.probe));
 }
 
 test "Store lease observation owns probe mechanics and releases every descriptor" {

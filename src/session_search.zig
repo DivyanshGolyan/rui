@@ -66,12 +66,47 @@ pub const Highlight = struct {
     length: u16,
 };
 
+pub const max_highlights = max_terms;
+
+pub const Highlights = struct {
+    spans: [max_highlights]Highlight = undefined,
+    count: u8 = 0,
+
+    pub fn slice(self: *const Highlights) []const Highlight {
+        return self.spans[0..self.count];
+    }
+
+    pub fn of(spans: []const Highlight) Highlights {
+        var result: Highlights = .{ .count = @intCast(spans.len) };
+        @memcpy(result.spans[0..spans.len], spans);
+        return result;
+    }
+
+    pub fn eql(self: *const Highlights, other: *const Highlights) bool {
+        if (self.count != other.count) return false;
+        for (self.slice(), other.slice()) |a, b| if (a.offset != b.offset or a.length != b.length) return false;
+        return true;
+    }
+
+    pub fn sound(self: *const Highlights, snippet: []const u8) bool {
+        if (self.count == 0) return false;
+        var floor: usize = 0;
+        for (self.slice()) |span| {
+            const end = @as(usize, span.offset) + span.length;
+            if (span.length == 0 or span.offset < floor or end > snippet.len or snippet[span.offset] & 0xc0 == 0x80 or
+                (end < snippet.len and snippet[end] & 0xc0 == 0x80)) return false;
+            floor = end;
+        }
+        return true;
+    }
+};
+
 pub const Witness = struct {
     field: Field,
     part: ?u32 = null,
     byte_offset: u64,
     snippet: Bounded(max_snippet_bytes),
-    highlights: [1]Highlight,
+    highlights: Highlights,
 };
 
 pub const Hit = struct {
@@ -99,6 +134,25 @@ pub const Page = struct {
         self.catching_up = false;
     }
 };
+
+test "highlights are sound only when nonempty, ascending, disjoint, inside the snippet and on character edges" {
+    const Case = struct { spans: []const Highlight, sound: bool };
+    for ([_]Case{
+        .{ .spans = &.{.{ .offset = 0, .length = 5 }}, .sound = true },
+        .{ .spans = &.{ .{ .offset = 0, .length = 5 }, .{ .offset = 9, .length = 5 } }, .sound = true },
+        .{ .spans = &.{ .{ .offset = 0, .length = 5 }, .{ .offset = 5, .length = 1 } }, .sound = true },
+        .{ .spans = &.{}, .sound = false },
+        .{ .spans = &.{.{ .offset = 0, .length = 0 }}, .sound = false },
+        .{ .spans = &.{ .{ .offset = 9, .length = 5 }, .{ .offset = 0, .length = 5 } }, .sound = false },
+        .{ .spans = &.{ .{ .offset = 0, .length = 5 }, .{ .offset = 4, .length = 2 } }, .sound = false },
+        .{ .spans = &.{.{ .offset = 15, .length = 4 }}, .sound = false },
+        .{ .spans = &.{.{ .offset = 16, .length = 1 }}, .sound = false },
+        .{ .spans = &.{.{ .offset = 15, .length = 1 }}, .sound = false },
+    }) |case| {
+        const highlights = Highlights.of(case.spans);
+        try std.testing.expectEqual(case.sound, highlights.sound("chief of staff \u{e9}"));
+    }
+}
 
 test "a search admits a hit only of a kind it asked for, in the archive state it asked for" {
     const Row = struct { kinds: Kinds, archive: Archive, kind: Kind, archived: bool, admits: bool };
