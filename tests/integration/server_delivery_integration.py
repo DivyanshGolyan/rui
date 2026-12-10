@@ -218,7 +218,7 @@ def main():
             with (store / "host.lock").open("rb") as lease:
                 assert not os_semantics.try_lock(lease), "lease released before unread borrowers drained"
             assert host.poll() is None, "acknowledgement is not completed drain"
-            assert host.wait(timeout=75) == 1
+            assert host.wait(timeout=75) == 0
             elapsed = time.monotonic() - started
             assert 55 <= elapsed < 75, elapsed
             peers.finish(started + 75)

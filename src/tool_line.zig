@@ -6,6 +6,7 @@ const session_id = @import("session_id.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const tool_proposal = @import("tool_proposal.zig");
 const utf8_validation = @import("utf8_validation.zig");
+const first_line = @import("first_line.zig");
 
 pub const max_bytes = tool_presentation.max_description_bytes;
 pub const Description = Bounded(max_bytes);
@@ -182,18 +183,9 @@ fn compose(out: *Description, comptime literals: []const []const u8, values: []c
     var writer = std.Io.Writer.fixed(&out.bytes);
     inline for (literals, 0..) |literal, index| {
         writer.writeAll(literal) catch unreachable;
-        if (index < values.len) writeCut(&writer, values[index], widths[@min(index, widths.len - 1)]);
+        if (index < values.len) first_line.write(&writer, values[index], widths[@min(index, widths.len - 1)]) catch unreachable;
     }
     out.len = writer.end;
-}
-
-fn writeCut(writer: *std.Io.Writer, text: []const u8, width: usize) void {
-    if (text.len <= width) return writer.writeAll(text) catch unreachable;
-    const ellipsis = "…";
-    var end = utf8_validation.scalarStart(text, width -| ellipsis.len);
-    while (end > 0 and text[end - 1] == ' ') end -= 1;
-    writer.writeAll(text[0..end]) catch unreachable;
-    writer.writeAll(ellipsis) catch unreachable;
 }
 
 test "TPR-4 a web search call's description says what it did, on one line, within the bound" {

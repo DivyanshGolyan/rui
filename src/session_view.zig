@@ -282,7 +282,7 @@ pub fn UserBody(comptime Sink: type) type {
             const cut = if (self.line_bytes <= preview_bytes) kept.len else graphemeCut(kept, preview_bytes);
             try self.escaped.feed(kept[0..cut]);
             try self.escaped.finish();
-            if (cut != kept.len) try self.output().feed(Mark.reset ++ Mark.summary ++ "…" ++ Mark.reset ++ Mark.body);
+            if (cut != kept.len) try self.output().feed(Mark.reset ++ Mark.summary ++ @import("first_line.zig").ellipsis ++ Mark.reset ++ Mark.body);
         }
     };
 }

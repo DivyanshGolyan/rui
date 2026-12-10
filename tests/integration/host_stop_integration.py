@@ -163,7 +163,7 @@ def mixed_effect_drain(provider_first):
             else:
                 signalled.close()
             diagnostics.wait("cleanup_completed", action=action["action"], timeout=3)
-            assert host.wait(timeout=10) == 1, host.returncode
+            assert host.wait(timeout=10) == 0, host.returncode
             assert events.read_text().count("TERM\n") == 1, "Bash was not signalled exactly once"
             assert not provider_release.is_set(), "the peer released the provider before Host exit"
             stop_process(host)
@@ -432,7 +432,7 @@ def main():
             output, errors = inspector.communicate(timeout=5)
             assert inspector.returncode == 0 and json.loads(output)["session"]["reference"] == session, (output, errors)
             inspector = None
-            assert host.wait(timeout=10) != 0
+            assert host.wait(timeout=10) == 0
             stop_process(host)
             diagnostics = None
             host = None
@@ -459,7 +459,7 @@ def main():
             notice = current_cli.stderr
             assert notice.startswith("rui: pause interrupts all work in this Store until a Host starts again. Retry only this exact target: rui host pause --store "), current_cli
             assert notice.endswith(f" --instance {newer}\n") and notice.count("\n") == 1, current_cli
-            assert replacement.wait(timeout=10) != 0
+            assert replacement.wait(timeout=10) == 0
             replacement.stdout.close()
             replacement.stderr.close()
             replacement = None

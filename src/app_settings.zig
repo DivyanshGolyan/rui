@@ -37,7 +37,8 @@ pub const Backend = struct {
     save_state: *const fn (*anyopaque) SaveState,
     upgrade: *const fn (*anyopaque) anyerror!void,
     run: *const fn (*anyopaque) ?upgrade_status.Run,
-    available: ?*const fn (*anyopaque) ?upgrade_status.Version = null,
+    release: ?*const fn (*anyopaque) upgrade_status.Release = null,
+    check_updates: ?*const fn (*anyopaque) void = null,
     caps: *const fn (*anyopaque) Caps,
     memory: ?*const fn (*anyopaque) ?view.Memory = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
@@ -248,6 +249,11 @@ pub fn openStartupModel(self: *Self, selected: connection.Name) void {
 
 const unavailable_rows = [_]Panel.Field{.{ .label = "", .value = "unavailable: the Host cannot be read" }};
 
+pub fn show(self: *Self) !void {
+    try self.refresh();
+    if (self.backend) |backend| if (backend.check_updates) |check| check(backend.context);
+}
+
 pub fn refresh(self: *Self) !void {
     self.cancelEdit();
     self.readValues();
@@ -304,8 +310,8 @@ fn tail(self: *Self, row: Row) ?[]const u8 {
     if (self.failures.get(row)) |failure| return failure;
     if (row != .version) return null;
     const backend = self.backend orelse return null;
-    const available = if (backend.available) |read| read(backend.context) else null;
-    return upgrade_status.versionTail(backend.run(backend.context), available, &self.upgrade_buffer);
+    const release: upgrade_status.Release = if (backend.release) |read| read(backend.context) else .{};
+    return upgrade_status.versionTail(backend.run(backend.context), release, &self.upgrade_buffer);
 }
 
 fn bind(self: *Self) void {
@@ -1032,9 +1038,19 @@ const Fixture = struct {
     startup_provider: ?connection.Name = null,
     startup_model: protocol.Bounded(capability.max_model_bytes) = .{},
     status: ?upgrade_status.Run = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 60, .patch = 0 } }, .outcome = .unchanged } },
+    release_shown: upgrade_status.Release = .{},
+    update_asks: usize = 0,
 
     fn backend(self: *Fixture) Backend {
         return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .restart_host = restartHost, .restart_of = restartOf, .seconds = seconds };
+    }
+    fn release(raw: *anyopaque) upgrade_status.Release {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        return self.release_shown;
+    }
+    fn checkUpdates(raw: *anyopaque) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.update_asks += 1;
     }
     fn requestDetail(raw: *anyopaque, request: DetailRequest) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1387,6 +1403,29 @@ test "App settings and nested Keys share Composer input lines and preserve the d
             try std.testing.expectEqualStrings("retained draft", editor.text());
             try std.testing.expectEqual(@as(usize, 4), editor.cursor());
         }
+    }
+}
+
+test "opening Settings asks for an update check, and the Version row says what the release read found" {
+    var fixture: Fixture = .{ .status = null };
+    var backend = fixture.backend();
+    backend.release = Fixture.release;
+    backend.check_updates = Fixture.checkUpdates;
+    var page: Self = .{ .backend = backend, .version = "0.60.0" };
+    try page.show();
+    try std.testing.expectEqual(@as(usize, 1), fixture.update_asks);
+    try page.refresh();
+    try std.testing.expectEqual(@as(usize, 1), fixture.update_asks);
+    const cases = [_]struct { upgrade_status.Release, ?[]const u8 }{
+        .{ .{}, null },
+        .{ .{ .reading = true }, " · checking for updates…" },
+        .{ .{ .latest = .current }, " · up to date" },
+        .{ .{ .latest = .{ .newer = .{ .schema = 61, .patch = 0 } } }, " · update to 0.61.0" },
+        .{ .{ .latest = .failed }, " · couldn't check for updates" },
+    };
+    for (cases) |case| {
+        fixture.release_shown = case[0];
+        if (case[1]) |words| try std.testing.expectEqualStrings(words, page.tail(.version).?) else try std.testing.expectEqual(null, page.tail(.version));
     }
 }
 

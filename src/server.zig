@@ -681,7 +681,7 @@ const Intake = struct {
                 .exchanges = self.exchanges.items.len,
                 .lines = self.lines.count,
             })) {
-                .finish => return failure orelse error.EffectAwareShutdown,
+                .finish => return server_host.intakeEnding(failure, self.lifecycle.endsAsAsked()),
                 .accept => try self.acceptBurst(listener, &accept_retry_at, &failure),
                 .again => {},
             }

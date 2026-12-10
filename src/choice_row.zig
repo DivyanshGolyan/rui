@@ -38,7 +38,7 @@ fn labelStyle(control: lit.Control, style: vaxis.Style, hover: vaxis.Style) vaxi
 test "SUI-247 Allow once and Deny show the keyboard with an underline and the pointer with the hover tint, together or apart" {
     const hovers = [_]vaxis.Style{ .{ .ul_style = .single }, .{ .bg = .{ .index = 5 } } };
     const styles = [_]vaxis.Style{ .{}, .{ .fg = .{ .rgb = .{ 20, 40, 60 } }, .bg = .{ .rgb = .{ 80, 100, 120 } } } };
-    const facts = [_]lit.Control{ .{}, .{ .cursor = true }, .{ .hovered = true }, .{ .cursor = true, .hovered = true } };
+    const facts = [_]lit.Control{ .{}, .{ .cursor = .enter }, .{ .cursor = .kept }, .{ .hovered = true }, .{ .cursor = .enter, .hovered = true }, .{ .cursor = .kept, .hovered = true } };
     for ([_]u16{ 0, 2 }) |start| for (facts) |first| for (facts) |second| for (styles) |style| for (hovers) |hover| {
         const row = segments(.{ "Allow once", "Deny" }, .{ first, second }, style, hover);
         var bytes: [64]u8 = undefined;
@@ -52,12 +52,12 @@ test "SUI-247 Allow once and Deny show the keyboard with an underline and the po
                 try std.testing.expectEqual(style, segment.style);
                 continue;
             };
-            if (!control.cursor and !control.hovered) {
+            if (control.cursor != .enter and !control.hovered) {
                 try std.testing.expectEqual(style, segment.style);
                 continue;
             }
             const want_bg = if (control.hovered) hover.bg else style.bg;
-            const want_ul: vaxis.Style.Underline = if (control.cursor) .single else if (control.hovered) hover.ul_style else style.ul_style;
+            const want_ul: vaxis.Style.Underline = if (control.cursor == .enter) .single else if (control.hovered) hover.ul_style else style.ul_style;
             try std.testing.expectEqual(want_bg, segment.style.bg);
             try std.testing.expectEqual(want_ul, segment.style.ul_style);
         }

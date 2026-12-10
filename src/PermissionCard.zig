@@ -137,8 +137,8 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
         }
         self.hover.targets = targets;
         const controls: [2]lit.Control = .{
-            .{ .cursor = self.consent.highlight == .allow_once, .hovered = self.hover.contains(targets[0]) },
-            .{ .cursor = self.consent.highlight == .deny, .hovered = self.hover.contains(targets[1]) },
+            .{ .cursor = lit.cursor(self.consent.highlight == .allow_once, self.look.lit), .hovered = self.hover.contains(targets[0]) },
+            .{ .cursor = lit.cursor(self.consent.highlight == .deny, self.look.lit), .hovered = self.hover.contains(targets[1]) },
         };
         const choices = input_choice.segments(labels, controls, self.look.style, self.look.hover_style);
         _ = window.child(.{ .x_off = self.choice_column, .width = self.choice_width, .y_off = self.choice_row.?, .height = 1 }).print(&choices, .{ .wrap = .none });
@@ -160,6 +160,7 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     var consent: Consent = .{};
     const body: vxfw.Text = .{ .text = "$ zig build test\nsecond line\nthird line" };
     var card: Self = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    card.present(.{}, true);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
@@ -378,7 +379,7 @@ test "SUI-236 a permission card draws its box with its caps' styles and signals 
         if (!keyboard) try expectSui235Colour(depth, shown.readCell(0, 2).style.fg, .{ 75, 83, 117 });
         if (depth == .none) {
             try std.testing.expect(!shown.readCell(3, 3).style.reverse);
-            try std.testing.expectEqual(vaxis.Style.Underline.single, shown.readCell(3, 3).style.ul_style);
+            try std.testing.expectEqual(if (keyboard) vaxis.Style.Underline.single else .off, shown.readCell(3, 3).style.ul_style);
         } else {
             try expectSui235Colour(depth, shown.readCell(3, 3).style.bg, .{ 27, 33, 54 });
         }

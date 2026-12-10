@@ -18,7 +18,6 @@ pub const ReasoningEffort = model_capability.ReasoningEffort;
 pub const max_line_bytes = first_line.max_line_bytes;
 
 pub const separator = " · ";
-pub const ellipsis = first_line.ellipsis;
 pub const stop_hint = "ctrl+x stop";
 
 pub const Name = struct { text: []const u8, hint: bool };
@@ -44,13 +43,13 @@ pub fn plain(comptime limit: usize, bytes: []const u8) Bounded(limit) {
         const shown = piece.buffered();
         if (value.len + shown.len > limit) {
             value.len = room;
-            @memcpy(value.bytes[room..][0..ellipsis.len], ellipsis);
-            value.len += ellipsis.len;
+            @memcpy(value.bytes[room..][0..first_line.ellipsis.len], first_line.ellipsis);
+            value.len += first_line.ellipsis.len;
             return value;
         }
         for (shown, value.bytes[value.len..][0..shown.len]) |from, *to| to.* = if (from == '\n' or from == '\t') ' ' else from;
         value.len += shown.len;
-        if (value.len + ellipsis.len <= limit) room = value.len;
+        if (value.len + first_line.ellipsis.len <= limit) room = value.len;
     }
     return value;
 }
@@ -344,9 +343,9 @@ test "a long line keeps whole code points and ends in an ellipsis" {
     for (0..200) |at| @memcpy(line[at * 2 ..][0..2], "é");
     const kept = cut(max_line_bytes, &line);
     try std.testing.expect(std.unicode.utf8ValidateSlice(kept.slice()));
-    try std.testing.expect(std.mem.endsWith(u8, kept.slice(), ellipsis));
+    try std.testing.expect(std.mem.endsWith(u8, kept.slice(), first_line.ellipsis));
     try std.testing.expect(kept.len <= max_line_bytes);
-    try std.testing.expect(!std.mem.endsWith(u8, cut(max_line_bytes, line[0..max_line_bytes]).slice(), ellipsis));
+    try std.testing.expect(!std.mem.endsWith(u8, cut(max_line_bytes, line[0..max_line_bytes]).slice(), first_line.ellipsis));
 }
 
 fn leftOf(trigger: u64, pressure: u64) u8 {

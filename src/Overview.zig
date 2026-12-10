@@ -1156,11 +1156,10 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
 }
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
-    const available = self.release_watch.poll(self.init, self.animationMs());
-    if (!std.meta.eql(available, self.state.availableUpgrade())) {
-        _ = try self.event(.{ .available_upgrade = available });
-        ctx.redraw = true;
-    }
+    const release = self.release_watch.poll(self.init, self.animationMs());
+    if (!release.replaces(self.state.release(), self.root.input.settingsOpen())) return;
+    _ = try self.event(.{ .release = release });
+    ctx.redraw = true;
 }
 
 fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -1543,7 +1542,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     });
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
-    self.app_new_session.present(self.caps, card, scene.search_lit);
+    self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
     const header_rows = [_]vxfw.Widget{ list_top_space.widget(), self.app_new_session.widget(), self.app_header.widget() };
     header.* = .{
@@ -1724,8 +1723,12 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn run(raw: *anyopaque) ?upgrade_status.Run {
             return owner(raw).state.upgradeRun();
         }
-        fn available(raw: *anyopaque) ?upgrade_status.Version {
-            return owner(raw).state.availableUpgrade();
+        fn release(raw: *anyopaque) upgrade_status.Release {
+            return owner(raw).state.release();
+        }
+        fn checkUpdates(raw: *anyopaque) void {
+            const overview = owner(raw);
+            overview.release_watch.ask(overview.animationMs());
         }
         fn signIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             try owner(raw).openSignIn(ctx);
@@ -1790,7 +1793,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -3939,7 +3942,7 @@ fn sidebarUpgradeStates() !void {
     };
     for ([_]u16{ 46, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 26, 30, 40 }) |height| for (runs) |active_run| for ([_]bool{ false, true }) |notice| {
         overview.state.upgrade.run = active_run;
-        overview.state.upgrade.available = version;
+        overview.state.upgrade.release = .{ .latest = .{ .newer = version } };
         overview.state.notice = if (notice) .{ .colour = .quiet, .len = "Copied 3 lines".len } else null;
         if (overview.state.notice) |*said| @memcpy(said.bytes[0..said.len], "Copied 3 lines");
         var shown = try rig.shown(width, height);
