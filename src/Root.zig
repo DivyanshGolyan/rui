@@ -202,7 +202,7 @@ pub fn focusInput(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
-    try self.settings_page.refresh();
+    try self.settings_page.show();
     self.closeMainPresentation();
     try self.navigate(ctx, .open_settings);
 }
@@ -244,21 +244,14 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
     var frame = self.focus_frame;
     frame.markModal(if (self.focusOwner()) |owner| if (owner.modal) |modal| modal(owner.context) else frame.isModal() else false);
     if (!self.input.settingsOpen()) return .{ .session_open = session_open, .wide = app_input.sideBySide(self.size.width), .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
-    const page = &self.settings_page;
-    return .{ .session_open = session_open, .settings = .{
-        .reference_open = page.referenceShown(),
-        .choice_open = page.hasChoice(),
-        .takes_key = if (key) |pressed| page.takesKey(pressed) else false,
-        .takes_paste = page.takesPaste(),
-        .upgrade_takes_escape = page.upgradeTakesEscape() or page.editingConnection(),
-    } };
+    return .{ .session_open = session_open, .settings = self.settings_page.inputFacts(key) };
 }
 
 fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, routed: ?vxfw.Event) !void {
     switch (effects.page) {
         .keep => {},
         .close_reference => self.closeSettingsReference(),
-        .cancel_choice => self.settings_page.cancelChoice(),
+        .back => self.settings_page.back(),
         .reset => {
             self.closePresentations();
             self.closeSettingsReference();

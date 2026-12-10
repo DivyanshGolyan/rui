@@ -1,9 +1,10 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const utf8_validation = @import("utf8_validation.zig");
 
 pub const max_line_bytes = 256;
-pub const ellipsis = "…";
+pub const ellipsis = glyphs.get(.unicode).ellipsis;
 
 pub fn firstLine(bytes: []const u8) []const u8 {
     const end = std.mem.indexOfAny(u8, bytes, "\r\n") orelse bytes.len;
@@ -21,14 +22,17 @@ pub fn firstTextLine(bytes: []const u8) []const u8 {
 
 pub fn cut(comptime limit: usize, bytes: []const u8) Bounded(limit) {
     var value: Bounded(limit) = .{};
-    const kept = if (bytes.len <= limit) bytes.len else utf8_validation.scalarStart(bytes, limit - ellipsis.len);
-    @memcpy(value.bytes[0..kept], bytes[0..kept]);
-    value.len = kept;
-    if (kept < bytes.len) {
-        @memcpy(value.bytes[kept..][0..ellipsis.len], ellipsis);
-        value.len += ellipsis.len;
-    }
+    var out = std.Io.Writer.fixed(&value.bytes);
+    write(&out, bytes, limit) catch unreachable;
+    value.len = out.end;
     return value;
+}
+
+pub fn write(out: *std.Io.Writer, bytes: []const u8, limit: usize) std.Io.Writer.Error!void {
+    if (bytes.len <= limit) return out.writeAll(bytes);
+    var kept = utf8_validation.scalarStart(bytes, limit -| ellipsis.len);
+    while (kept > 0 and bytes[kept - 1] == ' ') kept -= 1;
+    try out.print("{s}{s}", .{ bytes[0..kept], ellipsis });
 }
 
 test "firstTextLine skips blank lines and never ends in a partial character" {

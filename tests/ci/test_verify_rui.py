@@ -54,6 +54,14 @@ def host_cli(state):
     return rui_cmd
 
 
+def hidden_serve_options():
+    grammar = (SCRIPT.parents[4] / "src/serve_grammar.zig").read_text()
+    names = re.findall(r'hidden(?:Number|Value|Flag)\("([a-z-]+)"', grammar)
+    names += re.findall(r'\.name = "([a-z-]+)"[^}]*\.hidden = true', grammar)
+    assert "test-call-ceiling" in names and "fault" in names, names
+    return {f"--{name}" for name in names}
+
+
 def real_spawn(argv, **kwargs):
     return subprocess.Popen(argv, **kwargs)
 
@@ -133,14 +141,16 @@ class VerifyRuiTest(unittest.TestCase):
                 with self.subTest(restartable=restartable), patch("subprocess.Popen", start):
                     state["serving"] = False
                     launch(run, restartable=restartable, processes=host_processes(real_spawn))
-                expected = ["/candidate/rui", "host", "serve", "--store", str(run.store),
-                            "--test-call-ceiling", "8", "--set", "providers={}",
+                expected = ["/candidate/rui", "host", "serve", "--store", str(run.store), "--set", "providers={}",
                             "--set", "providers.codex.endpoint=http://127.0.0.1:1234/responses",
                             "--set", "providers.codex.unauthenticated=true"]
                 if not restartable:
-                    expected += ["--test-retry-waits-ms", "50,100,150"]
+                    expected += ["--test-call-ceiling", "8", "--test-retry-waits-ms", "50,100,150"]
                 self.assertEqual(captured["argv"], expected)
                 self.assertEqual(captured["env"]["HOST_ONLY"], "secret")
+                if restartable:
+                    self.assertFalse({option.split("=")[0] for option in captured["argv"]} & hidden_serve_options(),
+                                     "Upgrade refuses to restart a Host launched with a hidden serve option")
 
     def test_image_consent_fixture_emits_one_typed_image_call_then_summary(self):
         from host_process import wait_for

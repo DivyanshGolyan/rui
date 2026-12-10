@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Memory = @import("process_memory.zig").Memory;
 const display_text = @import("display_text.zig");
 const byte_size = @import("byte_size.zig");
@@ -24,7 +25,7 @@ fn choices(arena: std.mem.Allocator, memory: ?Memory, unicode: bool) error{OutOf
     const rui = try std.fmt.allocPrint(arena, "rui {s}", .{byte_size.text(live.rui, &buffer)});
     const bytes = live.tools orelse return .{ rui, "", "" };
     const tools = try std.fmt.allocPrint(arena, "tools {s}", .{byte_size.text(bytes, &buffer)});
-    return .{ try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ rui, if (unicode) "·" else ".", tools }), rui, "" };
+    return .{ try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ rui, glyphs.of(unicode).dot, tools }), rui, "" };
 }
 
 test "live memory text covers absent tools rounding and the GiB boundary" {
@@ -50,7 +51,7 @@ test "live memory text covers absent tools rounding and the GiB boundary" {
         try std.testing.expectEqualStrings("", text[2]);
     }
     const ascii = try choices(arena.allocator(), .{ .rui = 38 * mib, .tools = 120 * mib }, false);
-    try std.testing.expectEqualStrings("rui 38 MB . tools 120 MB", ascii[0]);
+    try std.testing.expectEqualStrings("rui 38 MB - tools 120 MB", ascii[0]);
     try std.testing.expectEqualStrings("rui 38 MB", ascii[1]);
 }
 
@@ -62,7 +63,7 @@ test "memory fits its widest form: full, then rui alone, then nothing, at every 
         .{ .memory = null, .unicode = true, .full = "", .rui = "" },
         .{ .memory = .{ .rui = 38 * mib, .tools = null }, .unicode = true, .full = "rui 38 MB", .rui = "rui 38 MB" },
         .{ .memory = .{ .rui = 38 * mib, .tools = 120 * mib }, .unicode = true, .full = "rui 38 MB · tools 120 MB", .rui = "rui 38 MB" },
-        .{ .memory = .{ .rui = 38 * mib, .tools = 120 * mib }, .unicode = false, .full = "rui 38 MB . tools 120 MB", .rui = "rui 38 MB" },
+        .{ .memory = .{ .rui = 38 * mib, .tools = 120 * mib }, .unicode = false, .full = "rui 38 MB - tools 120 MB", .rui = "rui 38 MB" },
     };
     for (cases) |case| for (0..40) |width| {
         const columns: u16 = @intCast(width);

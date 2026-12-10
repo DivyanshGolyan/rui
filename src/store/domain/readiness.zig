@@ -328,10 +328,10 @@ pub const Ready = struct {
             .entries => |entries| entries,
         };
         var sessions: Collector = .{ .room = &ready.reading.sessions, .actions = &ready.reading.actions };
-        while (newer.next()) |visit| if (!sessions.add(&visit.session, visit.actions, .older)) return null;
+        while (newer.next()) |visit| if (visit.moved and !sessions.add(&visit.session, visit.actions, .older)) return null;
         if (touched) |commit| {
             if (commit.everything) return null;
-            for (commit.entries[0..commit.count]) |*entry| if (!sessions.add(&entry.session, entry.actions, .newest)) return null;
+            for (commit.entries[0..commit.count]) |*entry| if (entry.moved and !sessions.add(&entry.session, entry.actions, .newest)) return null;
         }
         return sessions.room[0..sessions.len];
     }
@@ -668,21 +668,23 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
-test "a batch reads Actions unless every Session's newest head shows none open" {
+test "a batch reads only Sessions a write moved, and their Actions unless every Session's newest head shows none open" {
     var ring: change_ring.Ring = .{};
     var earlier: change_ring.Touched = .{};
-    earlier.add(.{ .session = "000001".*, .workspace = 1 });
-    earlier.add(.{ .session = "000002".*, .workspace = 1 });
-    earlier.add(.{ .session = "000004".*, .workspace = 1 });
+    earlier.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
+    earlier.add(.{ .session = "000002".*, .workspace = 1, .moved = true });
+    earlier.add(.{ .session = "000004".*, .workspace = 1, .moved = true });
+    earlier.add(.{ .session = "000005".*, .workspace = 1 });
     earlier.know(&"000004".*, true);
     ring.record(1, &earlier);
     var later: change_ring.Touched = .{};
-    later.add(.{ .session = "000004".*, .workspace = 1 });
+    later.add(.{ .session = "000004".*, .workspace = 1, .moved = true });
     later.know(&"000004".*, false);
     ring.record(2, &later);
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = "000001".*, .workspace = 1 });
-    touched.add(.{ .session = "000003".*, .workspace = 1 });
+    touched.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
+    touched.add(.{ .session = "000003".*, .workspace = 1, .moved = true });
+    touched.add(.{ .session = "000006".*, .workspace = 1 });
     touched.know(&"000001".*, false);
     touched.know(&"000003".*, false);
     var ready: Ready = .{ .through = 0 };
@@ -698,6 +700,7 @@ test "a batch reads Actions unless every Session's newest head shows none open" 
     for (expected) |session| for (sessions, known) |*id, actions| if (std.mem.eql(u8, id, &session.id)) {
         try std.testing.expectEqual(session.actions, actions);
     };
+    for (sessions) |*id| try std.testing.expect(!std.mem.eql(u8, id, "000005") and !std.mem.eql(u8, id, "000006"));
     try std.testing.expect(mayHaveActions(known));
     try std.testing.expect(!mayHaveActions(&.{ .none, .none }));
     try std.testing.expect(!mayHaveActions(&.{}));

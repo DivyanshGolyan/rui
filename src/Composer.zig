@@ -1,4 +1,6 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -261,7 +263,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .screen = &screen,
     };
     const label_storage = try ctx.arena.create([64]u8);
-    const label = layout.label(label_storage, shown.hidden_above, shown.hidden_below, if (self.ascii) .{ .up = "^", .down = "v", .dot = "-" } else .{ .up = "↑", .down = "↓", .dot = "·" });
+    const label = layout.label(label_storage, shown.hidden_above, shown.hidden_below, if (self.ascii) .{ .up = "^", .down = "v", .dot = glyphs.of(false).dot } else .{ .up = "↑", .down = "↓", .dot = glyphs.of(true).dot });
     const label_cells = vaxis.gwidth.gwidth(label, self.method);
     const marker_drawn = if (!boxed) null else if (self.marker) |marker| try marker.draw(ctx.withConstraints(.{}, .{ .width = inner -| 2, .height = 1 })) else null;
     const marker_column: ?usize = if (marker_drawn) |drawn| if (drawn.size.width == 0) null else layout.labelColumn(drawn.size.width + 2, inner) else null;
@@ -282,7 +284,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const right_end: usize = width - 2;
         const room = right_end -| first_free;
         if (room >= 4) {
-            const title_text = try titleText(ctx.arena, self.title, room, self.method);
+            const title_text = try titleText(ctx.arena, self.title, room, .of(!self.ascii), self.method);
             const title_cells = vaxis.gwidth.gwidth(title_text, self.method);
             _ = window.child(.{ .x_off = @intCast(right_end - title_cells), .height = 1 }).printSegment(.{ .text = title_text, .style = self.legend }, .{ .wrap = .none });
         }
@@ -397,11 +399,9 @@ fn tileWidth(thumbnail: ?vaxis.Image, number: usize, cell: vxfw.Size) u16 {
 
 const max_tiles = @import("composer_thumbnails.zig").max_tiles;
 
-fn titleText(arena: std.mem.Allocator, title: []const u8, room: usize, method: vaxis.gwidth.Method) std.mem.Allocator.Error![]const u8 {
+fn titleText(arena: std.mem.Allocator, title: []const u8, room: usize, script: glyphs.Script, method: vaxis.gwidth.Method) std.mem.Allocator.Error![]const u8 {
     const padded = try std.fmt.allocPrint(arena, " {s} ", .{title});
-    if (session_line.cells(padded, method) <= room) return padded;
-    const cut = session_line.fit(padded, room - session_line.cells(session_line.ellipsis, method), method);
-    return std.fmt.allocPrint(arena, "{s}{s}", .{ padded[0..cut.len], session_line.ellipsis });
+    return text_cut.fit(padded, room, .head, script, method).text(arena);
 }
 
 fn caretViewport() !void {
@@ -835,7 +835,7 @@ test "the composer is a closed line box on the page ground: rounded corners, the
                 const expected = try std.mem.concat(allocator, u8, &.{ top_left, try repeated(allocator, horizontal, width - 3 - full.len), full, horizontal, top_right });
                 try std.testing.expectEqualStrings(expected, top);
             } else {
-                const expected = try std.mem.concat(allocator, u8, &.{ top_left, horizontal, full[0 .. width - 5], session_line.ellipsis, horizontal, top_right });
+                const expected = try std.mem.concat(allocator, u8, &.{ top_left, horizontal, full[0 .. width - 4 - @as(usize, if (unicode) 1 else 3)], glyphs.of(unicode).ellipsis, horizontal, top_right });
                 try std.testing.expectEqualStrings(expected, top);
             }
         }

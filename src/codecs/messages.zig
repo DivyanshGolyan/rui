@@ -72,7 +72,6 @@ pub const Stream = struct {
 };
 
 pub fn begin(operation: codec_abi.Operation) Stream {
-    std.debug.assert(operation == .assistant_response);
     return .{ .operation = operation };
 }
 
@@ -85,7 +84,9 @@ pub fn finish(stream: *const Stream) ?Reason {
 }
 
 pub const compacts = false;
-pub const summarizes = false;
+pub const summarizes = true;
+
+const no_calls_in_words = ",{\"type\":\"text\",\"text\":\"" ++ codec_abi.summary_without_calls ++ "\"}";
 
 pub fn declaresTools() bool {
     return false;
@@ -132,7 +133,6 @@ pub const Encoder = struct {
     carry: Carry,
     effort: ?codec_abi.Effort = null,
     effort_seen: bool = false,
-    summarize: bool = false,
     item: enum(u8) { none, reasoning, message, call } = .none,
     member: bool = false,
     digits: [10]u8 = undefined,
@@ -297,8 +297,7 @@ pub const Encoder = struct {
                 self.ensure(.user, out);
                 out.literal("{\"type\":\"text\",\"text\":\"");
                 out.content(0, .json_string_v1);
-                out.literal("\"}");
-                self.summarize = true;
+                out.literal("\"}" ++ no_calls_in_words);
             },
             .tools_start => {
                 if (self.carry.messages != .comma) return error.Declined;
@@ -339,7 +338,7 @@ pub const Encoder = struct {
                     out.literal("}}");
                 }
             },
-            .request_end => out.literal(if (self.summarize) ",\"tool_choice\":{\"type\":\"none\"}}" else "}"),
+            .request_end => out.literal("}"),
         }
     }
 
@@ -942,9 +941,8 @@ pub const InterpretScratch = struct {
 const Verdict = @FieldType(codec_abi.Event, "what");
 
 pub fn interpretEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8) codec_abi.Event {
-    _ = stream;
     var at: codec_abi.At = .{ .stage = .event, .output_index = null };
-    const what = verdict(scratch, data, &at) catch |err| return .{ .at = at, .what = .{ .failed = .{
+    const what = verdict(stream.operation, scratch, data, &at) catch |err| return .{ .at = at, .what = .{ .failed = .{
         .reason = reasonOf(err),
         .refusal = null,
         .report = .{ .code = null, .message = null },
@@ -952,7 +950,7 @@ pub fn interpretEvent(stream: *Stream, scratch: *InterpretScratch, data: []const
     return .{ .at = at, .what = what };
 }
 
-fn verdict(scratch: *InterpretScratch, data: []const u8, at: *codec_abi.At) anyerror!Verdict {
+fn verdict(operation: codec_abi.Operation, scratch: *InterpretScratch, data: []const u8, at: *codec_abi.At) anyerror!Verdict {
     scratch.scan = .{};
     try scratch.reader.read(data, &scratch.scan);
     const scan = &scratch.scan;
@@ -972,6 +970,7 @@ fn verdict(scratch: *InterpretScratch, data: []const u8, at: *codec_abi.At) anye
         .text => item(data, .message, @splat(zero_range)),
         .thinking, .redacted_thinking => item(data, .reasoning, @splat(zero_range)),
         .tool_use => blk: {
+            if (operation == .compaction) return reasonError(.unsupported_provider_output);
             const name = try contents(scan, .name);
             const id = try contents(scan, .id);
             const arguments = try contents(scan, .input_json);
@@ -1185,6 +1184,21 @@ test "MSG-10 a block's fragments never exceed the raw events it came from" {
         };
     }
     try std.testing.expect(fragment_bytes <= raw_bytes);
+}
+
+test "MSG-18 a Host summary stream keeps its text and refuses a tool call, which an answer accepts" {
+    const call = "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input_json\":\"{}\"}";
+    const text = "{\"type\":\"text\",\"text\":\"the summary\"}";
+    for ([_]codec_abi.Operation{ .assistant_response, .compaction }) |operation| {
+        var stream = begin(operation);
+        var scratch: InterpretScratch = .{};
+        try std.testing.expect(interpretEvent(&stream, &scratch, text).what == .item);
+        const event = interpretEvent(&stream, &scratch, call);
+        switch (operation) {
+            .assistant_response => try std.testing.expect(event.what == .item),
+            .compaction => try std.testing.expectEqual(Reason.unsupported_provider_output, event.what.failed.reason),
+        }
+    }
 }
 
 const Step = struct {

@@ -5,7 +5,7 @@ const utf8_validation = @import("utf8_validation.zig");
 
 pub const max_part_bytes = outcome_code.max_report_part_bytes;
 pub const max_stored_bytes = outcome_code.max_report_bytes;
-pub const cut_mark = "…";
+pub const cut_mark = @import("first_line.zig").ellipsis;
 
 comptime {
     std.debug.assert(outcome_code.max_report_bytes == 2 * max_part_bytes + ": ".len + 2 * cut_mark.len);

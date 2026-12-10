@@ -1,4 +1,6 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -122,7 +124,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const shown = switch (frame) {
         .ranked => |shown| shown,
         .waiting => {
-            const text = if (self.caps.unicode) "Loading skills…" else "Loading skills...";
+            const text = glyphs.text(self.caps.unicode, "Loading skills…");
             _ = body.child(.{ .x_off = @intCast(bounds.start), .width = bounds.width(), .height = 1 }).printSegment(.{ .text = text, .style = self.quiet }, .{ .wrap = .none });
             return surface;
         },
@@ -145,7 +147,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (look == .cursor or look == .hover) @memset(surface.buffer[start..][0..rect.width], .{ .style = ink.style });
         const line = body.child(.{ .x_off = @intCast(bounds.start), .y_off = @intCast(index - first), .width = bounds.width(), .height = 1 });
         const name_width = line.gwidth(entry.shown);
-        const name = if (name_width <= bounds.width()) entry.shown else clipName(line, entry.shown);
+        const name = try text_cut.fit(entry.shown, bounds.width(), .head, .of(self.caps.unicode), self.caps.width).text(ctx.arena);
         printMarked(line, name, entry.matches.name, ink.style, ink.matched);
         const column = @max(description_column, @as(usize, name_width) + description_gap);
         if (entry.description.len != 0 and column < bounds.width()) {
@@ -176,17 +178,6 @@ fn descriptionColumn(list: *const commands.List, width: u16, method: vaxis.gwidt
     if (widest == 0) return 0;
     const preferred = list.column orelse widest;
     return @max(shortest, @min(preferred, width -| preferred));
-}
-
-fn clipName(line: vaxis.Window, name: []const u8) []const u8 {
-    var room = line.width;
-    var clusters = vaxis.unicode.graphemeIterator(name);
-    while (clusters.next()) |cluster| {
-        const cells = line.gwidth(cluster.bytes(name));
-        if (cells > room) return name[0..cluster.start];
-        room -= cells;
-    }
-    return name;
 }
 
 fn printMarked(line: vaxis.Window, text: []const u8, span: ?commands.Span, plain: vaxis.Style, strong: vaxis.Style) void {
@@ -436,15 +427,16 @@ test "Palette description clipping ends with the list row ellipsis at every widt
                     const room = width -| 4 -| column;
                     if (room == 0) continue;
                     const clipped = description.len > room;
-                    const kept = @min(description.len, room - @intFromBool(clipped));
+                    const mark_cells: usize = if (!clipped) 0 else if (unicode) 1 else @min(3, room);
+                    const kept = @min(description.len, room - mark_cells);
                     for (description[0..kept], 0..) |byte, index| {
                         const cell = surface.readCell(@intCast(column + 2 + index), @intCast(row));
                         try std.testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
                         try std.testing.expect(!cell.style.dim);
                         try std.testing.expectEqual(if (row == selected) widget_style.of(palette.caps, .{ .background = .selection }) else palette.style, cell.style);
                     }
-                    if (clipped) {
-                        const cell = surface.readCell(@intCast(width - 3), @intCast(row));
+                    for (0..mark_cells) |at| {
+                        const cell = surface.readCell(@intCast(column + 2 + kept + at), @intCast(row));
                         try std.testing.expectEqualStrings(if (unicode) "…" else ".", cell.char.grapheme);
                         try std.testing.expect(!cell.style.dim);
                         try std.testing.expectEqual(if (row == selected) widget_style.of(palette.caps, .{ .background = .selection }) else palette.style, cell.style);
@@ -464,8 +456,8 @@ test "Palette description fitting keeps whole wide and combining clusters" {
         .{ .text = "e\u{301}clair", .room = 5, .expected = "e\u{301}cla…", .query = "e", .bold = true },
         .{ .text = "e\u{301}clair", .room = 1, .expected = "…", .query = "e" },
         .{ .text = "abcd e", .room = 4, .expected = "abc…", .query = "e" },
-        .{ .text = "archive this chat", .room = 8, .expected = "archive.", .unicode = false },
-        .{ .text = "界abcd", .room = 3, .expected = "?a.", .unicode = false },
+        .{ .text = "archive this chat", .room = 8, .expected = "archi...", .unicode = false },
+        .{ .text = "界abcd", .room = 3, .expected = "...", .unicode = false },
         .{ .text = "", .room = 1, .expected = "" },
     };
     for (std.enums.values(vaxis.gwidth.Method)) |method| {
@@ -539,7 +531,10 @@ test "Palette panel keeps every selected row visible across tiny bounds budgets 
                         try std.testing.expectEqual(vaxis.Color.default, cell.style.fg);
                         try std.testing.expectEqual(vaxis.Color.default, cell.style.bg);
                     }
-                    if (width - 2 * inset >= 5) try std.testing.expectEqualStrings("/", surface.readCell(inset + 2, @intCast(row)).char.grapheme);
+                    if (width - 2 * inset >= 5) {
+                        const first = surface.readCell(inset + 2, @intCast(row)).char.grapheme;
+                        try std.testing.expect(std.mem.eql(u8, "/", first) or std.mem.eql(u8, if (unicode) "…" else ".", first));
+                    }
                     for (0..surface.size.height) |panel_row| for (0..width) |col| {
                         const cell = surface.readCell(@intCast(col), @intCast(panel_row));
                         const expected_style = if (panel_row == row) widget_style.of(caps, .{ .background = .selection }) else palette.style;

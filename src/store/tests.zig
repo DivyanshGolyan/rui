@@ -111,6 +111,7 @@ const output_metadata_record_bytes = output_format.output_metadata_record_bytes;
 test {
     _ = @import("creator_tests.zig");
     _ = @import("domain/configuration.zig");
+    _ = @import("domain/session_facts.zig");
     _ = @import("domain/session_obligation.zig");
     _ = @import("domain/session_link.zig");
     _ = @import("rsql.zig");
