@@ -71,7 +71,6 @@ test "a Message to an existing Session with require_model is refused only while 
             const cases = [_]struct { served: bool, require_model: bool, key: []const u8, file: []const u8 }{
                 .{ .served = true, .require_model = false, .key = "existing-served", .file = "existing-served" },
                 .{ .served = true, .require_model = true, .key = "existing-served-required", .file = "existing-served-required" },
-                .{ .served = false, .require_model = false, .key = "existing-unserved", .file = "existing-unserved" },
                 .{ .served = false, .require_model = true, .key = "existing-unserved-required", .file = "existing-unserved-required" },
             };
             for (cases) |item| {

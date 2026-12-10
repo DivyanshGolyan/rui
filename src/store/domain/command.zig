@@ -260,7 +260,6 @@ pub const MessageReads = struct {
     digest: [32]u8,
     saved: saved_command.Result = undefined,
     text: content_domain.Import,
-    bound: skills_domain.Bound = .{},
 };
 
 fn readMessage(a: anytype, command: *const content_custody.MessageCommand, reads: *MessageReads) void {
@@ -438,33 +437,36 @@ pub const SubmitMessage = struct {
                 return .{ .round = .replay };
             },
         }
-        if (t.input.import_step) |own| {
-            const importing = if (t.target) |target| target.importing else false;
-            if (command.configuration != null or !history_import_domain.Step.admits(own, command.key.slice(), importing, t.import_next.fits))
-                return t.done(t.rejectedReply(.session_importing, false));
-        }
-        if (command.configuration != null) return t.decideCreation(r);
         const session = command.session.slice();
-        const target = t.target;
-        if (target != null and !t.selected_found.get()) return error.CorruptStore;
-        const rejection = message_admission.Rejection.of(.{
-            .valid_reference = session_id.valid(session),
-            .require_model = command.require_model,
-            .target = if (target) |found| .{
-                .archiving = found.archive_state == .archiving,
-                .importing_admitted = history_import_domain.Step.admits(t.input.import_step, command.key.slice(), found.importing, t.import_next.fits),
+        const target: ?message_admission.Target = if (t.target) |*found| target: {
+            if (!t.selected_found.get()) return error.CorruptStore;
+            t.head = found.session;
+            break :target .{
+                .archive = found.archive_state,
                 .served = found.served,
-            } else null,
-        });
-        if (rejection) |code| return t.refuse(r, code, null);
-        if (t.input.captured) |captured| switch (captured.*) {
-            .failed => |failed| return t.refuse(r, failed.skill.rejection(), failed.skill.bytes),
-            .bound => |bound| message.bound = bound,
-        };
-        if (!t.input.served.allowsModel(t.model_selection.provider.slice(), t.model_selection.model.slice())) return t.refuse(r, .model_not_allowed, null);
-        if (target.?.archive_state == .archived) archive_membership.restore(r, target.?.session);
-        t.head = target.?.session;
-        return t.admit(r, null);
+                .model_allowed = t.input.served.allowsModel(t.model_selection.provider.slice(), t.model_selection.model.slice()),
+            };
+        } else null;
+        const into: message_admission.Into = if (command.configuration) |*configuration| .{
+            .creation = .{ .serves_provider = t.creation.servesProvider(t.input.served, configuration) },
+        } else .{ .existing = .{
+            .import_admitted = history_import_domain.Step.admits(t.input.import_step, command.key.slice(), if (t.target) |found| found.importing else false, t.import_next.fits),
+            .target = target,
+            .skill = skillRefusal(t.input.captured),
+        } };
+        switch (message_admission.gate(.{ .session = session, .import_step = t.input.import_step != null, .require_model = command.require_model, .into = into })) {
+            .importing_unsaved => return t.done(t.rejectedReply(.session_importing, false)),
+            .refuse => |refusal| return t.refuse(r, refusal.code, refusal.diagnostic),
+            .create => {
+                t.later = .{ .saved = undefined };
+                return (try t.validate(r, null)).?;
+            },
+            .restore_and_admit => {
+                archive_membership.restore(r, t.head);
+                return t.admit(r, null);
+            },
+            .admit => return t.admit(r, null),
+        }
     }
 
     noinline fn replayed(t: *SubmitMessage) !transition.Next(SubmitMessage) {
@@ -530,19 +532,6 @@ pub const SubmitMessage = struct {
         return .{ .done = {} };
     }
 
-    fn decideCreation(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
-        const command = t.input.command;
-        const creation = t.creation;
-        const rejection = message_admission.Rejection.of(.{
-            .valid_reference = command.session.len == 0,
-            .require_model = command.require_model,
-            .target = .{ .served = creation.servesProvider(t.input.served, &command.configuration.?) },
-        });
-        if (rejection) |code| return t.refuse(r, code, null);
-        t.later = .{ .saved = undefined };
-        return (try t.validate(r, null)).?;
-    }
-
     fn request(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) configuration_domain.Request {
         return .{
             .declarations = r.declarationArena(),
@@ -571,10 +560,7 @@ pub const SubmitMessage = struct {
     }
 
     noinline fn applyValidated(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
-        if (t.input.captured) |captured| switch (captured.*) {
-            .failed => |failed| return t.refuse(r, failed.skill.rejection(), failed.skill.bytes),
-            .bound => |bound| t.reads().bound = bound,
-        };
+        if (skillRefusal(t.input.captured)) |refusal| return t.refuse(r, refusal.code, refusal.diagnostic);
         return t.apply(r, null);
     }
 
@@ -651,7 +637,7 @@ pub const SubmitMessage = struct {
         try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
         const admission_id = try sourced_input.queue(r, &t.head, .{ .person = command.key.slice() }, text_id);
         if (t.input.import_step) |own| own.queueAdvance(r, t.head, .{ .operation = null });
-        t.later = .{ .skills = .of(admission_id, &t.head, &message.bound) };
+        t.later = .{ .skills = .of(admission_id, &t.head, boundOf(t.input.captured)) };
         t.admission_id = admission_id;
         return t.saveSkills(r);
     }
@@ -698,6 +684,19 @@ fn boundOf(captured: ?*const skills_domain.MessageCapture) *const skills_domain.
         .bound => |*bound| bound,
         .failed => |*failed| &failed.bound,
     };
+}
+
+fn failedSkill(captured: ?*const skills_domain.MessageCapture) ?skills_domain.MessageFailure {
+    const value = captured orelse return null;
+    return switch (value.*) {
+        .failed => |failed| failed.skill,
+        .bound => null,
+    };
+}
+
+fn skillRefusal(captured: ?*const skills_domain.MessageCapture) ?message_admission.Refusal {
+    const failure = failedSkill(captured) orelse return null;
+    return .{ .code = failure.rejection(), .diagnostic = failure.bytes };
 }
 
 pub const AgentDelivery = enum {
@@ -775,10 +774,7 @@ pub const DeliverAgentMessage = struct {
     fn decide(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage)) !transition.Next(DeliverAgentMessage) {
         if (t.facts.?.stopped) return .{ .done = .stopped };
         const target = t.input.target;
-        const unreadable: ?skills_domain.MessageFailure = if (t.input.captured) |value| switch (value.*) {
-            .failed => |failed| failed.skill,
-            .bound => null,
-        } else null;
+        const unreadable = failedSkill(t.input.captured);
         t.delivered = t.receiver != null and t.receiver.?.archive_state != .archiving and !t.receiver.?.importing and t.saved == null and unreadable == null;
         t.result = if (t.receiver == null)
             std.fmt.bufPrint(&t.result_buffer, "No Session {s} in this Store; nothing was sent.", .{target}) catch unreachable
