@@ -258,19 +258,14 @@ const CallRegions = struct {
     bash_work: Reserved(BashWork) = .{ .items = &.{} },
     bash_places: Reserved(bash_paths.Places) = .{ .items = &.{} },
     memos: Reserved(model_adapter.HistoryMemos.Entry) = .{ .items = &.{} },
-    turn_states: [connection.max_served]Reserved(turn_states_module.TurnStates.Entry) = @splat(.{ .items = &.{} }),
-    served: usize = 0,
 
-    fn reserve(calls: usize, served: usize) !CallRegions {
-        std.debug.assert(served <= connection.max_served);
+    fn reserve(calls: usize) !CallRegions {
         var regions: CallRegions = .{};
         errdefer regions.release();
         regions.slots = try .reserve(calls);
         regions.bash_work = try .reserve(calls);
         regions.bash_places = try .reserve(calls);
         regions.memos = try .reserve(calls);
-        for (regions.turn_states[0..served]) |*region| region.* = try .reserve(calls);
-        regions.served = served;
         return regions;
     }
 
@@ -279,7 +274,6 @@ const CallRegions = struct {
         self.bash_work.release();
         self.bash_places.release();
         self.memos.release();
-        for (&self.turn_states) |*region| region.release();
     }
 };
 
@@ -287,18 +281,16 @@ fn coverNextCall(run: *Run) bool {
     run.custody.growWhenFull() catch return false;
     if (run.calls.slots.items.len == 0) return true;
     const wanted = run.custody.grown();
-    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len, run.history_memos.entries.len, run.turn_states.capacity())) return true;
+    run.turn_states.grow(wanted) catch return false;
+    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len, run.history_memos.entries.len)) return true;
     run.calls.slots.grow(wanted) catch return false;
     run.calls.bash_work.grow(wanted) catch return false;
     run.calls.bash_places.grow(wanted) catch return false;
     run.calls.memos.grow(wanted) catch return false;
-    const turn_states = run.calls.turn_states[0..run.calls.served];
-    for (turn_states) |*region| region.grow(wanted) catch return false;
     run.slots.extend(run.calls.slots.usable());
     run.bash_work = run.calls.bash_work.usable();
     run.bash_places = run.calls.bash_places.usable();
     run.history_memos.extend(run.calls.memos.usable());
-    for (turn_states, 0..) |*region, index| run.turn_states.extend(index, region.usable());
     return true;
 }
 
@@ -933,7 +925,7 @@ fn withAuthWorkers(run: *Run, workspace: *Workspace) void {
 
 fn withCallRegions(run: *Run, workspace: *Workspace) void {
     const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
-    run.calls = CallRegions.reserve(run.custody.capacity(), served_names.len) catch |err| {
+    run.calls = CallRegions.reserve(run.custody.capacity()) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
     };
@@ -949,9 +941,11 @@ fn withCallRegions(run: *Run, workspace: *Workspace) void {
         set.close();
         run.bash_ready = null;
     };
-    run.turn_states.init(served_names, run.shared.usage);
+    run.turn_states.init(served_names, run.shared.usage, run.custody.capacity()) catch |err| {
+        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
+        return;
+    };
     defer run.turn_states.deinit();
-    for (run.calls.turn_states[0..run.calls.served], 0..) |*region, index| run.turn_states.extend(index, region.usable());
     run.history_memos = .of(run.calls.memos.usable(), run.shared.lease.paths.scratch.slice());
     defer run.history_memos.deinit(run.shared.io);
     const budget = run.shared.retention.sharedBudget().narrowed(
@@ -1815,9 +1809,9 @@ test "call state covers every token custody hands out as both grow, after a part
     defer custody.deinit();
     var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = &custody };
     const names = [_]connection.Name{connection.Name.parse("work").?};
-    run.calls = try .reserve(custody.capacity(), names.len);
+    run.calls = try .reserve(custody.capacity());
     defer run.calls.release();
-    run.turn_states.init(&names, null);
+    try run.turn_states.init(&names, null, custody.capacity());
     defer run.turn_states.deinit();
     run.slots = .init(run.calls.slots.usable());
     run.history_memos = .of(run.calls.memos.usable(), "");
