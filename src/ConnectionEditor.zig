@@ -46,6 +46,7 @@ label: Editor = undefined,
 url: Editor = undefined,
 source: Editor = undefined,
 label_kept_outside_editor: bool = false,
+before_removal: ?form_core.State = null,
 issue: ?[]const u8 = null,
 failure: ?Failure = null,
 
@@ -129,6 +130,15 @@ fn edit(self: *Self, field: Field, input: vxfw.Event, pasting: bool) Editor.KeyO
     return change;
 }
 
+fn back(self: *Self) void {
+    const form = self.before_removal orelse return self.cancel();
+    self.before_removal = null;
+    self.form = form;
+    self.issue = null;
+    self.failure = null;
+    self.panel.place(self.fields.len + 1 + @as(usize, @intFromBool(self.backend.check != null)));
+}
+
 fn cancel(self: *Self) void {
     self.updateCheck(.invalidate);
     self.wipeSource();
@@ -161,7 +171,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press) {
         const key = input.key_press;
         if (key.matchExact(vaxis.Key.escape, .{}) or key.matchExact('g', .{ .ctrl = true })) {
-            if (self.panel.choosing()) self.panel.closeChoice() else self.cancel();
+            if (self.panel.choosing()) self.panel.closeChoice() else self.back();
             return ctx.consumeAndRedraw();
         }
         if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
@@ -203,7 +213,7 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
         self.panel.openChoice(&RequestFormat.labels, @backingInt(format));
     } else if (index >= self.fields.len) {
         const at = index - self.fields.len;
-        if (self.form.screen == .remove) return if (at == 0) self.cancel() else self.perform(.save);
+        if (self.form.screen == .remove) return if (at == 0) self.back() else self.perform(.save);
         if (at == 0) return self.perform(.save);
         if (self.backend.check != null and at == 1) return self.perform(.check);
         if (self.form.screen == .edit) self.confirmRemoval();
@@ -235,7 +245,7 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !voi
 fn confirmRemoval(self: *Self) void {
     const target = self.form.screen.edit.target;
     self.updateCheck(.invalidate);
-    self.wipeSource();
+    self.before_removal = self.form;
     self.form = .opened(.{ .remove = target });
     self.issue = null;
     self.failure = null;
@@ -746,6 +756,27 @@ test "Connection editor removes only after confirmation and carries the displaye
     try drive.key(vaxis.Key.tab);
     try drive.key(vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+}
+
+test "Esc or Cancel on the removal question goes back to the edit form it came from, which keeps what was typed; opened on its own, it closes" {
+    const target = try testTarget();
+    for ([_]u21{ vaxis.Key.escape, vaxis.Key.enter }) |leave| {
+        var fixture: TestBackend = .{ .want = .{ .remove = target.revision } };
+        var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+        defer drive.deinit();
+        _ = try drive.frame(46, 30);
+        try drive.send(.{ .key_press = .{ .codepoint = '2', .text = "2" } });
+        try drive.row("Remove");
+        try std.testing.expectEqualStrings("Remove connection?", drive.editor.title());
+        _ = try drive.frame(46, 30);
+        try drive.key(leave);
+        try std.testing.expectEqualStrings("Edit connection", drive.editor.title());
+        try std.testing.expectEqual(@as(usize, 0), fixture.cancelled);
+        try std.testing.expectEqualStrings("Gateway2", drive.editor.label.text());
+        _ = try drive.frame(46, 30);
+        try drive.key(vaxis.Key.escape);
+        try std.testing.expectEqual(@as(usize, 1), fixture.cancelled);
+    }
 }
 
 test "Connection editor keeps a refused replacement paste from saving the old value" {

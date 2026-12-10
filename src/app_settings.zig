@@ -2193,6 +2193,70 @@ test "a signed-in connection's own dialog offers Remove, which asks first and re
     try std.testing.expect(fixture.removed.?.name.eql(saved.name));
 }
 
+test "Esc goes back exactly one level from every connection dialog: the question to the form or window it came from, either to the list" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    const frame: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+    var page: Self = .{ .backend = backend };
+    defer page.closeReference();
+    const edge: host_settings.SavedConnection = .{ .name = connection.Name.parse("edge").?, .label = try .from("Gateway"), .revision = @splat(42), .credential = .keyless };
+    const chatgpt: host_settings.SavedConnection = .{ .name = connection.Name.parse("chatgpt").?, .label = try .from("ChatGPT"), .revision = @splat(7), .credential = .sign_in };
+    var snapshot: host_settings.SavedConnections = .{ .len = 2 };
+    snapshot.entries[0] = chatgpt;
+    snapshot.entries[1] = edge;
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    page.updateConnections(.{ .saved = snapshot });
+    _ = try page.widget().draw(frame);
+    try std.testing.expectEqual(Page.connections, page.shownPage());
+
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.connection, page.shownPage());
+    _ = try page.widget().draw(frame);
+    const info = &page.connection_info.?;
+    info.panel.place(info.fields.len + 1);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqual(Page.connection, page.shownPage());
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqual(Page.connections, page.shownPage());
+
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.down);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.enter);
+    page.updateConnections(.{ .detail = .{ .request = fixture.requested_detail.?, .result = .{ .found = .{
+        .name = edge.name,
+        .label = edge.label.slice(),
+        .base_url = "http://localhost:8700/v1",
+        .responses_path = try .from(connection.Family.responses.defaultPath()),
+        .dialect = .@"open-responses/1",
+        .revision = edge.revision,
+        .credential = .keyless,
+    } } } });
+    const editor = page.connection_editor.?;
+    try std.testing.expectEqualStrings("Edit connection", page.edgeLabels().title);
+    _ = try page.widget().draw(frame);
+    editor.panel.place(editor.fields.len + editor.panel.props.actions.len - 1);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqualStrings("Edit connection", page.edgeLabels().title);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqual(Page.connections, page.shownPage());
+    try std.testing.expectEqual(null, fixture.removed);
+}
+
 test "Connection draft Test settlement preserves the current form ticket" {
     var page: Self = .{ .requests = .{ .check = 2 } };
     page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .{ .listing = .available } } } });
