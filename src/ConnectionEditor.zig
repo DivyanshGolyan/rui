@@ -202,9 +202,10 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
         self.panel.openChoice(&RequestFormat.labels, @backingInt(format));
     } else if (index >= self.fields.len) {
         const at = index - self.fields.len;
-        const cancel_index: usize = if (self.form.screen == .remove) 0 else if (self.backend.check != null) 2 else 1;
-        if (self.form.screen == .edit and at == cancel_index + 1) return self.confirmRemoval();
-        if (at == cancel_index) self.cancel() else try self.perform(if (self.form.screen != .remove and at == 1) .check else .save);
+        if (self.form.screen == .remove) return if (at == 0) self.cancel() else self.perform(.save);
+        if (at == 0) return self.perform(.save);
+        if (self.backend.check != null and at == 1) return self.perform(.check);
+        if (self.form.screen == .edit) self.confirmRemoval();
     }
 }
 
@@ -394,8 +395,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var count: usize = 0;
     for ([_]?[]const u8{
         if (removing) "Cancel" else save_label,
-        if (removing) "Remove connection" else if (offers_check) test_label else "Cancel",
-        if (offers_check) "Cancel" else null,
+        if (removing) "Remove connection" else if (offers_check) test_label else null,
         if (offers_remove) "Remove" else null,
     }) |word| if (word) |shown| {
         self.action_words[count] = shown;
