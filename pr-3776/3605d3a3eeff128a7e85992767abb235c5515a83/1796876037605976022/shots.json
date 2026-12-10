@@ -1,0 +1,28 @@
+[
+  {
+    "name": "search-names",
+    "size": "140x40",
+    "files": {
+      "png": "search-names@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3605d3a3eeff128a7e85992767abb235c5515a83",
+    "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+    "cells_sha256": "32fddb4c7c54ce8dcd9addad54d0dc7f9dc8ef4f995d9b81058d1610359d82f1"
+  },
+  {
+    "name": "search-names",
+    "size": "46x30",
+    "files": {
+      "png": "search-names@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3605d3a3eeff128a7e85992767abb235c5515a83",
+    "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+    "cells_sha256": "d1dd63784d748e5c88095975a9a38846f6c1c2841ebddc3a9abdf6c656cda4f7"
+  }
+]
