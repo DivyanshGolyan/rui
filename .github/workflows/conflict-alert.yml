@@ -2,7 +2,6 @@ name: Conflict alert
 on:
   push:
     branches: [main]
-  # Re-check open PRs by hand.
   workflow_dispatch:
 permissions:
   actions: write

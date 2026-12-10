@@ -1,4 +1,3 @@
-"""The settings fixture compares decoded failures without losing stderr framing."""
 import json
 from pathlib import Path
 import sys

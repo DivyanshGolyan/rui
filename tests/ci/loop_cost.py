@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Measure what one model call costs the Host loop, and the MySQL server, at many agents.
+
+    loop_cost.py measure --rui BIN --engine sqlite --out run.json
+    loop_cost.py measure --rui BIN --engine mysql --mysql-url URL --mysql-sql CMD --out run.json
+    loop_cost.py compare --base a.json [b.json] --head c.json [d.json]
+
+Every agent runs TURNS turns of CALLS_PER_TURN model calls; each call but the last asks for a
+Bash tool that sleeps TOOL_SLEEP seconds. The fake model streams ~430 B of text in 4-byte
+deltas, first token after 2.4 s, 34 tokens/s, the shape of the owner's Store in Nov-Dec 2026.
+
+The loop is the Host thread that used the most CPU; it is the thread every call passes
+through. MySQL server cost comes from performance_schema (statement CPU, read before and
+after the run, for this run's database only). --mysql-sql names a command that reads SQL
+on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
+
+Run on an otherwise idle Linux machine with 4 or more CPUs: the Host gets the lower half of
+the CPUs and this script the upper half. Compare base and head on the same machine only.
+"""
+import argparse
+import concurrent.futures
+import contextlib
+import json
+import os
+import secrets
+import shlex
+import shutil
+import socketserver
+import ssl
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import NamedTuple
+from urllib.parse import urlsplit, urlunsplit
+
+ROOT = Path(__file__).resolve().parents[2]
+
+TOLERANCE = 0.10
+GATED = ("loop_ms_per_call", "server_cpu_ms_per_call")
+CALLS_PER_TURN = 4
+TOOL_SLEEP_S = 2
+REPLY_TEXT_BYTES = 430
+DELTA_BYTES = 4
+FIRST_TOKEN_S = 2.4
+TOKENS_PER_S = 34
+STREAMS_PER_CONNECTION = 100
+QUIET_S = 2.0
+CLIENTS = 32
+
+REPLY_TEXT = ("Reviewed the module and updated the failing case; the assertion now covers the boundary path. "
+              * 5)[:REPLY_TEXT_BYTES]
+TOOL_OUTPUT = "test result: ok. 148 passed; 0 failed; 3 ignored; finished in 21.38s" * 5
+TOOL_COMMAND = f"sleep {TOOL_SLEEP_S}; printf '%s' '{TOOL_OUTPUT}'"
+AGENT_MARK = b"re-run the affected tests for agent-"
+
+
+def user_text(agent, turn):
+    return (f"Turn {turn}: re-run the affected tests for agent-{agent} and summarize any failures "
+            f"along with the modules they belong to.")
+
+
+class Request(NamedTuple):
+    agent: int | None
+    last_call: bool
+
+
+def classify(body: bytes) -> Request:
+    at = body.rfind(AGENT_MARK)
+    if at < 0:
+        return Request(None, False)
+    digits = body[at + len(AGENT_MARK):at + len(AGENT_MARK) + 12]
+    agent = int(digits[:len(digits) - len(digits.lstrip(b"0123456789"))] or b"-1")
+    return Request(agent, body.count(b'"function_call_output"', at) >= CALLS_PER_TURN - 1)
+
+
+def sse_events(response_id, with_tool):
+    message = {"type": "message", "id": f"{response_id}-m", "status": "completed", "role": "assistant",
+               "phase": "commentary" if with_tool else "final_answer",
+               "content": [{"type": "output_text", "text": REPLY_TEXT, "annotations": []}]}
+    payloads = [{"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": message["id"]}}]
+    payloads += [{"type": "response.output_text.delta", "sequence_number": k, "output_index": 0, "item_id": message["id"],
+                  "content_index": 0, "delta": REPLY_TEXT[k:k + DELTA_BYTES], "logprobs": []}
+                 for k in range(0, len(REPLY_TEXT), DELTA_BYTES)]
+    payloads.append({"type": "response.output_item.done", "output_index": 0, "item": message})
+    output = [message]
+    if with_tool:
+        call = {"type": "function_call", "id": f"{response_id}-c", "status": "completed", "name": "bash",
+                "call_id": f"{response_id}-call",
+                "arguments": json.dumps({"cmd": TOOL_COMMAND, "timeout_ms": None, "description": "Run tests"},
+                                        separators=(",", ":"))}
+        payloads += [{"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": call["id"]}},
+                     {"type": "response.output_item.done", "output_index": 1, "item": call}]
+        output.append(call)
+    payloads.append({"type": "response.completed", "response": {
+        "id": response_id, "status": "completed", "model": "model-a-served", "output": output,
+        "usage": {"input_tokens": 7, "output_tokens": 11, "total_tokens": 18}}})
+    return [b"data: " + json.dumps(p, separators=(",", ":")).encode() + b"\n\n" for p in payloads] + [b"data: [DONE]\n\n"]
+
+
+def due_events(sent_at, now, count):
+    if now < sent_at + FIRST_TOKEN_S:
+        return 0
+    return min(count, int((now - sent_at - FIRST_TOKEN_S) * TOKENS_PER_S) + 1)
+
+
+def loop_thread(threads: dict) -> tuple[str, float]:
+    tid = max(threads, key=lambda t: threads[t])
+    return tid, threads[tid]
+
+
+def per_call(run: dict) -> dict:
+    calls = run["calls"]
+    row = {"calls": calls, "elapsed_s": round(run["elapsed_s"], 1),
+           "calls_per_s": round(calls / run["elapsed_s"], 1),
+           "loop_ms_per_call": round(run["loop_cpu_s"] * 1000 / calls, 3),
+           "host_ms_per_call": round(run["host_cpu_s"] * 1000 / calls, 3)}
+    if run.get("server") is not None:
+        server = run["server"]
+        row |= {"server_cpu_ms_per_call": round(server["cpu_ms"] / calls, 3),
+                "server_wait_ms_per_call": round(server["wait_ms"] / calls, 3),
+                "statements_per_call": round(server["statements"] / calls, 1)}
+    return row
+
+
+def server_delta(before: dict, after: dict) -> dict:
+    # MySQL: performance_schema digest totals are cumulative since the server started.
+    return {k: after[k] - before[k] for k in ("statements", "cpu_ms", "wait_ms")}
+
+
+def digest_totals(text: str) -> dict:
+    statements, cpu_ps, wait_ps = (int(v) if v not in ("", "NULL") else 0 for v in text.strip().split("\t"))
+    return {"statements": statements, "cpu_ms": cpu_ps / 1e9, "wait_ms": wait_ps / 1e9}
+
+
+def workload(run: dict) -> tuple:
+    return run["engine"], run["agents"], run["turns"]
+
+
+class Comparison(NamedTuple):
+    lines: list
+    regressed: list
+
+
+def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
+    workloads = {workload(r) for r in base + head}
+    if len(workloads) != 1:
+        raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads)}")
+    rows = [per_call(r) for r in base], [per_call(r) for r in head]
+    lines = [(f"{base[0]['engine']}, {base[0]['agents']} agents x {base[0]['turns']} turns, "
+             f"{len(base)} base and {len(head)} head runs (medians)"),
+             f"{'measure':<26}{'base':>10}{'head':>10}{'change':>9}"]
+    regressed = []
+    for key in rows[0][0]:
+        if key not in rows[1][0]:
+            continue
+        b, h = (statistics.median(row[key] for row in side) for side in rows)
+        change = (h - b) / b if b else 0.0
+        flag = ""
+        if key in GATED and change > tolerance:
+            regressed.append(key)
+            flag = "  regressed"
+        lines.append(f"{key:<26}{b:>10g}{h:>10g}{change:>+8.1%}{flag}")
+    return Comparison(lines, regressed)
+
+
+class Model(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 1024
+
+    def __init__(self, tls):
+        super().__init__(("127.0.0.1", 0), Stream)
+        self.tls = tls
+        self.lock = threading.Lock()
+        self.calls = 0
+        self.turn_done = {}
+
+    def get_request(self):
+        sock, address = super().get_request()
+        return self.tls.wrap_socket(sock, server_side=True), address
+
+    def answered(self, agent):
+        with self.lock:
+            done = self.turn_done.get(agent)
+        if done is not None:
+            done.set()
+
+
+class Stream(socketserver.BaseRequestHandler):
+    def handle(self):
+        import h2.config
+        import h2.connection
+        import h2.events
+        import h2.settings
+        server, sock = self.server, self.request
+        conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
+        conn.initiate_connection()
+        conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: STREAMS_PER_CONNECTION})
+        sock.sendall(conn.data_to_send())
+        bodies, pending = {}, {}
+        while True:
+            now, wake = time.monotonic(), None
+            for stream_id, response in list(pending.items()):
+                events, sent, unsent, request, started = response
+                due = due_events(started, now, len(events))
+                unsent += b"".join(events[sent:due])
+                if due < len(events):
+                    at = started + FIRST_TOKEN_S + due / TOKENS_PER_S
+                    wake = at if wake is None else min(wake, at)
+                while unsent:
+                    k = min(len(unsent), conn.local_flow_control_window(stream_id), conn.max_outbound_frame_size)
+                    if k <= 0:
+                        break
+                    conn.send_data(stream_id, unsent[:k])
+                    unsent = unsent[k:]
+                response[1], response[2] = due, unsent
+                if not unsent and due == len(events):
+                    conn.end_stream(stream_id)
+                    del pending[stream_id]
+                    if request.last_call and request.agent is not None:
+                        server.answered(request.agent)
+            if out := conn.data_to_send():
+                sock.sendall(out)
+            sock.settimeout(None if wake is None else max(0.001, wake - time.monotonic()))
+            try:
+                data = sock.recv(65536)
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            if not data:
+                return
+            for event in conn.receive_data(data):
+                if isinstance(event, h2.events.RequestReceived):
+                    bodies[event.stream_id] = bytearray()
+                elif isinstance(event, h2.events.DataReceived):
+                    bodies.setdefault(event.stream_id, bytearray()).extend(event.data)
+                    conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                elif isinstance(event, h2.events.StreamEnded):
+                    request = classify(bytes(bodies.pop(event.stream_id)))
+                    with server.lock:
+                        server.calls += 1
+                        response_id = f"r{server.calls}"
+                    conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "text/event-stream"),
+                                                        ("x-request-id", response_id), ("openai-model", "model-a-served")])
+                    pending[event.stream_id] = [sse_events(response_id, not request.last_call), 0, b"", request,
+                                                time.monotonic()]
+
+
+def model_tls(root):
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", root / "key.pem",
+                    "-out", root / "cert.pem", "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost"], capture_output=True, check=True)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(root / "cert.pem", root / "key.pem")
+    tls.set_alpn_protocols(["h2"])
+    return tls
+
+
+def thread_cpu_s(pid) -> dict:
+    ticks = os.sysconf("SC_CLK_TCK")
+    threads = {}
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            fields = Path(f"/proc/{pid}/task/{tid}/stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        threads[tid] = (int(fields[11]) + int(fields[12])) / ticks
+    return threads
+
+
+def drain(stream, path):
+    with open(path, "wb") as sink:
+        shutil.copyfileobj(stream, sink)
+
+
+def quiet(pid):
+    import host_process
+    used = []
+
+    def settled():
+        used.append(sum(thread_cpu_s(pid).values()))
+        return len(used) > 1 and used[-1] - used[-2] < 0.02
+
+    host_process.wait_for(settled, "the Host to stop using CPU after the last turn", timeout=600, interval=QUIET_S)
+
+
+class Mysql:
+    def __init__(self, url, sql_command):
+        self.command = shlex.split(sql_command)
+        self.database = "rui_loop_cost_" + secrets.token_hex(4)
+        parts = urlsplit(url)
+        self.url = urlunsplit(parts._replace(path="/" + self.database))
+
+    def sql(self, text):
+        return subprocess.run(self.command, input=text, text=True, capture_output=True, check=True, timeout=120).stdout
+
+    def create(self, rui):
+        ddl = subprocess.run([rui, "store", "schema", "--engine", "mysql"], text=True, capture_output=True,
+                             check=True, timeout=60).stdout
+        self.sql(f"CREATE DATABASE {self.database} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;"
+                 f"USE {self.database};{ddl}")
+        self.sql("UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME='events_statements_cpu';")
+
+    def totals(self):
+        return digest_totals(self.sql(
+            "SELECT IFNULL(SUM(COUNT_STAR),0), IFNULL(SUM(SUM_CPU_TIME),0), IFNULL(SUM(SUM_TIMER_WAIT),0) "
+            f"FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='{self.database}';"))
+
+    def top(self, count=15):
+        rows = self.sql(
+            "SELECT COUNT_STAR, ROUND(SUM_CPU_TIME/1e9,1), LEFT(DIGEST_TEXT,160) "
+            f"FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='{self.database}' "
+            f"ORDER BY SUM_CPU_TIME DESC LIMIT {count};")
+        return [dict(zip(("count", "cpu_ms", "statement"), line.split("\t"))) for line in rows.splitlines()]
+
+    def drop(self):
+        self.sql(f"DROP DATABASE IF EXISTS {self.database};")
+
+
+def cpu_halves():
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) < 4:
+        raise SystemExit(f"loop_cost needs 4 or more CPUs to keep the Host apart from the workload; this has {len(cpus)}")
+    return set(cpus[:len(cpus) // 2]), set(cpus[len(cpus) // 2:])
+
+
+def measure(rui, engine, agents, turns, cpus, mysql=None):
+    sys.path.insert(0, str(ROOT / "tests/integration"))
+    sys.argv = [sys.argv[0], str(rui)]
+    import h2_fixture
+    import host_process
+
+    with contextlib.ExitStack() as cleanup:
+        root = Path(tempfile.mkdtemp(prefix="rui-loop-cost-"))
+        cleanup.callback(shutil.rmtree, root, ignore_errors=True)
+        store = root / "store"
+        store.mkdir(mode=0o700)
+        host_cpus, workload_cpus = cpus
+        model = Model(model_tls(root))
+        cleanup.callback(model.server_close)
+        env = dict(os.environ)
+        if mysql is not None:
+            cleanup.callback(mysql.drop)
+            mysql.create(rui)
+            env["RUI_LOOP_COST_MYSQL_URL"] = mysql.url
+            subprocess.run([rui, "host", "set", "--store", store, "store.mysql.url", "env:RUI_LOOP_COST_MYSQL_URL"],
+                           capture_output=True, check=True, timeout=30)
+        args = [rui, "host", "serve", "--store", store, "--set", "providers={}",
+                "--set", f"providers.codex.endpoint=https://localhost:{model.server_address[1]}/responses",
+                "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={root / 'cert.pem'}"]
+        os.sched_setaffinity(0, host_cpus)
+        try:
+            host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
+                                                           timeout=60)
+        finally:
+            os.sched_setaffinity(0, workload_cpus)
+        cleanup.callback(host_process.stop_process, host, timeout=120)
+        for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
+            threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        cleanup.callback(model.shutdown)
+        configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
+        clients = threading.Semaphore(CLIENTS)
+
+        def ask(kind, **fields):
+            with clients:
+                answer = h2_fixture.closed_host_request(ready["socket"], ready["store"], kind, timeout=120, **fields)
+            assert answer["answer"]["status"] == "accepted", answer
+            return answer["answer"]
+
+        def agent(index):
+            done = threading.Event()
+            with model.lock:
+                model.turn_done[index] = done
+            session = ask("configure", key=f"c{index}", session="", configuration=configuration)["session"]
+            for turn in range(turns):
+                done.clear()
+                ask("message", key=f"m{index}-{turn}", session=session,
+                    text={"state": "value", "value": user_text(index, turn)})
+                if not done.wait(600):
+                    raise AssertionError(f"agent {index} turn {turn} was never answered")
+
+        before_threads = thread_cpu_s(host.pid)
+        before_server = mysql.totals() if mysql else None
+        started = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(agents) as pool:
+            for future in [pool.submit(agent, i) for i in range(agents)]:
+                future.result()
+        quiet(host.pid)
+        elapsed = time.monotonic() - started
+        after_threads = thread_cpu_s(host.pid)
+        used = {tid: after_threads[tid] - before_threads.get(tid, 0.0) for tid in after_threads}
+        tid, loop_cpu = loop_thread(used)
+        run = {"engine": engine, "agents": agents, "turns": turns, "rui": str(rui), "calls": model.calls,
+               "elapsed_s": elapsed, "loop_cpu_s": loop_cpu, "host_cpu_s": sum(used.values()),
+               "loop_tid_rank": sorted(after_threads, key=int).index(tid)}
+        expected = agents * turns * CALLS_PER_TURN
+        assert model.calls == expected, f"{model.calls} model calls, expected {expected}"
+        if mysql:
+            run["server"] = server_delta(before_server, mysql.totals())
+            run["top_statements"] = mysql.top()
+        return run
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("measure")
+    run.add_argument("--rui", required=True, type=Path)
+    run.add_argument("--engine", choices=("sqlite", "mysql"), required=True)
+    run.add_argument("--agents", type=int, default=1000)
+    run.add_argument("--turns", type=int, default=2)
+    run.add_argument("--mysql-url", help="Store URL without a database, e.g. mysql://root:pw@host:3306/?ssl-ca=ca.pem")
+    run.add_argument("--mysql-sql", help="command that runs SQL from stdin and prints tab-separated rows")
+    run.add_argument("--out", required=True, type=Path)
+    judge = commands.add_parser("compare")
+    judge.add_argument("--base", nargs="+", required=True, type=Path)
+    judge.add_argument("--head", nargs="+", required=True, type=Path)
+    opts = parser.parse_args(argv)
+    if opts.command == "measure":
+        mysql = None
+        if opts.engine == "mysql":
+            if not (opts.mysql_url and opts.mysql_sql):
+                parser.error("--engine mysql needs --mysql-url and --mysql-sql")
+            mysql = Mysql(opts.mysql_url, opts.mysql_sql)
+        result = measure(opts.rui.resolve(), opts.engine, opts.agents, opts.turns, cpu_halves(), mysql)
+        opts.out.write_text(json.dumps(result, indent=1) + "\n")
+        print(json.dumps(per_call(result)))
+        return 0
+    comparison = compare([json.loads(p.read_text()) for p in opts.base], [json.loads(p.read_text()) for p in opts.head])
+    print("\n".join(comparison.lines))
+    if comparison.regressed:
+        print(f"Loop cost regressed more than {TOLERANCE:.0%}: {', '.join(comparison.regressed)}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

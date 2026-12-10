@@ -748,7 +748,6 @@ class UsageHandler(ManagedHandler):
 
 
 def usage_journey():
-    """A device-code connection's usage comes from ChatGPT's usage endpoint when the Host's usage is read, with no model call."""
     state = pathlib.Path(tempfile.mkdtemp(prefix="rui-codex-usage.")).resolve()
     private = state / "private"
     private.mkdir(mode=0o700)

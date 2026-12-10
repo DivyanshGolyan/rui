@@ -1,10 +1,8 @@
 name: Admission notice
 on:
-  # Name a failed admission's reasons on the PR.
   workflow_run:
     workflows: [Selected checks]
     types: [completed]
-  # A body edit reruns a failed admission, which reads the live body. Runs main's code only.
   pull_request_target:
     types: [edited]
 permissions:

@@ -1,4 +1,3 @@
-"""Verify the shared runtime handoff's trust and dependency boundaries."""
 import json
 import os
 from pathlib import Path

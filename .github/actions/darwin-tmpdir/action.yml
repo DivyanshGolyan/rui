@@ -3,9 +3,6 @@ description: Point TMPDIR at a long path reached through a /var symlink, as macO
 runs:
   using: composite
   steps:
-    # macOS's TMPDIR is /var/folders/XX/<30>/T/ through a symlink to
-    # /private/var. Linux's short real /tmp hid that class three times
-    # (#579, #724, #755); here it fails on Linux first.
     - shell: bash
       run: |
         set -euo pipefail

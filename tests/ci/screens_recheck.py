@@ -12,7 +12,6 @@ PLAN_SCREEN_CHECK = "Require named screens before starting Linux"
 
 
 def current_run(api, repo, pr):
-    """The newest check.yml run of `pr`'s head from its own branch and repository, or None."""
     head_repo = (pr["head"].get("repo") or {}).get("full_name")
     if head_repo is None:
         return None

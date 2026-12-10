@@ -1,4 +1,3 @@
-"""Run with Python and h2 installed: python3 -m unittest discover -s tests/qualification/linux-memory."""
 import json
 from pathlib import Path
 import tempfile

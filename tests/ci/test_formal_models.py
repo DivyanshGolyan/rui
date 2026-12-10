@@ -1,5 +1,3 @@
-"""Run tests/formal/check.py: every TLA+ model holds its rules, each known
-finding still breaks and each mutation is caught."""
 from pathlib import Path
 import sys
 import unittest

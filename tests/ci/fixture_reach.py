@@ -30,9 +30,7 @@ LOCATION = re.compile(r"^(.*):(\d+)(?: \(discriminator \d+\))?$")
 
 
 def functions(source):
-    """Each function's (first line, last line, qualified name), lines counted from 1. Relies on zig fmt:
-    a declaration at indent k ends at the next line at indent k that starts with `}`, and a signature split over
-    lines ends at the line at indent k that starts with `)`."""
+    # Zig: zig fmt closes a declaration at indent k with `}` and a split signature with `)` at the same indent.
     spans, open_, pending = [], [], None
     for number, line in enumerate(source.splitlines(), 1):
         indent = len(line) - len(line.lstrip(" "))
@@ -67,13 +65,11 @@ def functions(source):
 
 
 def enclosing(spans, line):
-    """The innermost function holding `line`, or None for a line outside every function."""
     held = [span for span in spans if span[0] <= line <= span[1]]
     return max(held, key=lambda span: span[0])[2] if held else None
 
 
 def pc_table(binary):
-    """The binary's `__sancov_pcs1` section: the address of each edge counter, in counter order."""
     sections = subprocess.run(["readelf", "-S", "-W", str(binary)], capture_output=True, text=True, check=True).stdout
     match = re.search(r"\s__sancov_pcs1\s+PROGBITS\s+[0-9a-f]+\s+([0-9a-f]+)\s+([0-9a-f]+)", sections)
     if match is None:
@@ -85,7 +81,6 @@ def pc_table(binary):
 
 
 def addresses(paths, table):
-    """The addresses of the edges any recording took; a recording holds one counter byte per edge."""
     taken = set()
     for path in paths:
         counters = Path(path).read_bytes()
@@ -96,7 +91,6 @@ def addresses(paths, table):
 
 
 def recordings(directory):
-    """{binary name: [.pcs paths]}; src/fixture_reach.zig names each file `<binary>-<pid>.pcs`."""
     found = {}
     for path in sorted(Path(directory).glob("*.pcs")):
         found.setdefault(path.stem.rsplit("-", 1)[0], []).append(path)
@@ -104,7 +98,6 @@ def recordings(directory):
 
 
 def lines(binary, pcs):
-    """{absolute source path: {line}} for the addresses, read with addr2line."""
     if not pcs:
         return {}
     result = subprocess.run(["addr2line", "-e", str(binary)], input="\n".join(map(hex, pcs)),
@@ -117,7 +110,6 @@ def lines(binary, pcs):
 
 
 def reach(root, located):
-    """{repository path: [function names]} for the lines under root/src."""
     root = Path(root).resolve()
     reached, cache = {}, {}
     for path, numbers in located.items():
@@ -134,7 +126,6 @@ def reach(root, located):
 
 
 def collect(directory, binaries, root):
-    """The reach of one fixture run: every recording read against the binary that wrote it."""
     located = {}
     for name, paths in recordings(directory).items():
         binary = Path(binaries) / name
@@ -144,8 +135,6 @@ def collect(directory, binaries, root):
 
 
 def run(targets, directory, root):
-    """Builds the reach binaries, then runs each fixture alone and collects what it ran. A failing fixture
-    still ran what it ran, so its reach counts; the failure is listed beside it."""
     directory, recorded = Path(directory), Path(directory) / "pcs"
     zig = ["zig", "build", f"-Dfixture-reach={recorded}"]
     subprocess.run([*zig, "fixture-reach-binaries", "--prefix", str(directory / "bin")], cwd=root, check=True)
@@ -166,8 +155,6 @@ OUTSIDE = ""
 
 
 def changed_functions(before, after):
-    """The names of the functions a change edits; OUTSIDE when it edits code outside every function. A
-    function only added changes nothing until a caller changes, so it is left out."""
     old, new = (before or "").splitlines(), (after or "").splitlines()
     old_spans, new_spans = functions(before or ""), functions(after or "")
     old_names = {name for _, _, name in old_spans}
@@ -194,9 +181,6 @@ def changed_functions(before, after):
 
 
 def needs(paths, contents, reach):
-    """One set per edited function some fixture ran: the fixtures that ran it, from `reach`'s map, for changed
-    src/*.zig files whose before and after text `contents` holds. A change outside every function needs one
-    fixture that ran anything in the file."""
     found = []
     for path in paths:
         if not (path.startswith("src/") and path.endswith(".zig")) or path not in contents:
@@ -211,8 +195,6 @@ def needs(paths, contents, reach):
 
 
 def cover(needs, chosen, reach):
-    """The fewest more fixtures that, with `chosen`, run every needed function: Promote runs the rest, so a PR
-    proves only that its edited code runs. Ties go to the fixture that runs least, the most specific one."""
     size = {fixture: sum(map(len, files.values())) for fixture, files in (reach["fixtures"] or {}).items()}
     open_needs, picked = [need for need in needs if need and not need & set(chosen)], set()
     while open_needs:

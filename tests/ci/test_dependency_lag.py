@@ -41,8 +41,6 @@ SQLITE_PAGE = "download sqlite-amalgamation-3530400.zip and sqlite-amalgamation-
 
 
 class FakeGitHub:
-    """Routes the REST paths run() uses to in-memory state and records every write."""
-
     def __init__(self, releases=None, tags=None, issues=(), failing=()):
         self.releases = releases or {}
         self.tags = tags or {}

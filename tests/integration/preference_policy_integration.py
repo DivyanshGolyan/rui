@@ -1,8 +1,3 @@
-"""Native production-owner privacy checks; no CLI or provider traffic.
-
-Run through zig build preference-policy-integration. Directory-sync failures
-are tested beside the owner in src/preferences.zig using the real filesystem.
-"""
 from contextlib import contextmanager
 import json
 import os

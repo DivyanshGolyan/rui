@@ -1,5 +1,3 @@
-"""Restore immutable build inputs from completed trusted main maintenance."""
-
 import os
 from pathlib import Path
 import re
@@ -22,7 +20,6 @@ def published_by_maintenance(jobs, created, publisher_jobs, step_name):
 
 
 def restore(name, destination, *, max_archive, publisher_jobs, step_name, unpack):
-    """Materialize one exact artifact from a completed trusted maintenance job."""
     repository = os.environ["GITHUB_REPOSITORY"]
     repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
     root = f"repos/{repository}/actions"

@@ -138,7 +138,7 @@ def start(request, sources):
             try:
                 os.write(gate_write, b"+")
             except BrokenPipeError:
-                pass  # The job was killed at the gate; its exit reaches the caller as a status.
+                pass
     finally:
         os.close(gate_write)
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
@@ -158,7 +158,6 @@ def start(request, sources):
 
 
 def hand_over(pid):
-    """Make the held job its own foreground group; only the leader moves it, and only while it waits at the gate."""
     step("setpgid", os.setpgid, pid, pid)
     terminal = step("open /dev/tty", os.open, "/dev/tty", os.O_RDWR | os.O_CLOEXEC)
     try:

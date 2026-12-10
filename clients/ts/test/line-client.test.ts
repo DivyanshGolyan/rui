@@ -32,7 +32,7 @@ async function keysWithin(watch: AsyncIterator<unknown>, count: number, what: st
 
 async function releaseAndRead(rui: Rui, watch: AsyncIterator<unknown>, count: number, what: string, ms = 3000): Promise<string[]> {
 	const pulse = setInterval(() => {
-		if (rui.pid !== undefined) try { process.kill(rui.pid, "SIGUSR1"); } catch { /* the Host is restarting */ }
+		if (rui.pid !== undefined) try { process.kill(rui.pid, "SIGUSR1"); } catch { }
 	}, 50);
 	try {
 		return await keysWithin(watch, count, what, ms);

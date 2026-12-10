@@ -26,8 +26,6 @@ runs:
     - uses: ./.github/actions/setup
       if: ${{ steps.caller-bootstrap.outputs.needed == 'true' }}
       with:
-        # Install only the existing pinned compiler: no build/package caches,
-        # selected fixture dependencies or native compilation in policy.
         targets: '[]'
         compiled: 'true'
         cold: 'true'

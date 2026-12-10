@@ -1,6 +1,5 @@
 name: Dependency lag
 on:
-  # Promote calls this on its first Monday run (#1893); also runnable by hand.
   workflow_dispatch:
   workflow_call:
 permissions:

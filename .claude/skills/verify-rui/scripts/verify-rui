@@ -265,12 +265,7 @@ def cmd_build(args):
         shutil.copy2(actor_source / "zig-out/bin/rui-upgrade-release-fixture", actor)
         record["upgrade_actor"] = {"binary": str(actor), "sha256": sha256(actor), "sha": sha, "tree": tree}
     def finish(record):
-        # Every successful pinned exit lands here. The binaries, screen library and upgrade actor now live in the
-        # build directory; the pinned checkout's compile cache and outputs (about 0.8 GB per commit) only fill the
-        # disk. The checkout stays, because recipes are read from it. A current-checkout build is the person's own.
         if not here:
-            # The recorded source is the checkout every compile for this build ran in, the first build and any later
-            # upgrade actor alike, even when this call named another clean checkout of the same commit.
             compiled_in = pathlib.Path(record["source"])
             for scratch in (compiled_in / ".zig-cache", compiled_in / "zig-out"):
                 if not scratch.exists():
@@ -278,7 +273,6 @@ def cmd_build(args):
                 try:
                     shutil.rmtree(scratch)
                 except OSError as error:
-                    # The copied build is complete and usable; only the disk saving is lost, so say so and go on.
                     print(f"verify-rui: warning: could not remove build scratch {scratch}: {error}; delete it by hand",
                           file=sys.stderr)
         manifest.write_text(json.dumps(record, indent=1) + "\n")
@@ -508,7 +502,6 @@ def fixture_main(args):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
-            # A signed-in connection's usage read (ChatGPT's usage endpoint beside its responses path).
             body = json.dumps(fixture_usage(int(time.time())) if self.path.endswith("/wham/usage") else {"verify_rui_fixture": run.meta["id"]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -650,7 +643,6 @@ def fixture_main(args):
                 kind = "long-bash"
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "sleep 8; echo slept", "Sleep eight seconds")])
             elif user_text and "provider drops" in user_text:
-                # The socket closes before any response byte: the Host's cause is a dropped connection.
                 (bodies / f"request-{n:04d}.json").write_bytes(body)
                 append_jsonl(log, {"t_ns": received, "n": n, "path": self.path, "kind": "dropped", "user_text": user_text})
                 self.close_connection = True
@@ -921,8 +913,6 @@ def tap_main(args):
 
 
 DEFAULT_SERVE = ("codex",)
-# What the fixture answers a signed-in connection's usage read: all of the 5-hour window and 47% of the weekly window
-# used, resetting a little more than 2 hours and 3 days from the read.
 def fixture_usage(now):
     return {"plan_type": "plus", "rate_limit": {
         "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_at": now + 2 * 3600 + 7 * 60 + 30},
@@ -970,7 +960,6 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
     provider_sets = []
     for provider in serve:
         if signed_in and provider == "codex":
-            # Signed in with the fixture's device-code credential, at a path whose usage endpoint the fixture answers.
             provider_sets += ["--set", f"providers.codex.endpoint={run.meta['fixture_url'].replace('/responses', '/backend-api/codex/responses')}"]
             continue
         provider_sets += ["--set", f"providers.{provider}.endpoint={run.meta['fixture_url']}",
@@ -1232,7 +1221,6 @@ def accessibility():
 
 
 def clipboard_screenshot(width=240, height=150):
-    """A deterministic PNG that reads as a window screenshot: a title bar, coloured lines of text and a button."""
     rows = []
     for y in range(height):
         row = bytearray([0])
@@ -1259,7 +1247,6 @@ def clipboard_screenshot(width=240, height=150):
 
 
 def fake_clipboard_image(run, name):
-    """A Wayland clipboard that always holds a small screenshot-like PNG, so Ctrl-V attaches an image without a desktop."""
     directory = run.scratch / "clipboard" / name
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     picture = directory / "screenshot.png"
@@ -1449,7 +1436,6 @@ def composer_ready(screen, cursor):
 
 
 def composer_row(screen, cursor):
-    """The composer's text on the cursor's row, from the box's left edge, or None off the composer."""
     box = composer_box(screen)
     return None if box is None else box.row(cursor[1])
 
@@ -2126,7 +2112,7 @@ def cells_render(frame):
         for cell, group in itertools.groupby(row, key=lambda c: c._replace(data="")):
             group = tuple(group)
             text = "".join(c.data for c in group)
-            if not text:  # A wide grapheme's spacer tail is not another glyph.
+            if not text:
                 continue
             fg, bg = frame.colors(cell)
             ansi_fg, ansi_bg = frame.colors(cell._replace(reverse=False))
@@ -2182,7 +2168,6 @@ def cells_render(frame):
 def cells_page(body, frame):
     cursor = (f'<i id=c style="left:{frame.cursor.x}ch;top:{frame.cursor.y * 1.35}em"></i>'
               if frame.visible else "")
-    # Kitty graphics placements, drawn over their cells the way the terminal scales them: c columns by r rows.
     images = "".join(
         f'<img alt="" src="data:image/png;base64,{html.escape(image.png)}" style="left:{image.x}ch;top:{image.y * 1.35:g}em'
         + (f";width:{image.columns}ch" if image.columns else "") + (f";height:{image.rows * 1.35:g}em" if image.rows else "") + '">'
@@ -2372,12 +2357,10 @@ def cast_entries(entries):
 
 
 def needs_closure(needed, needs):
-    """The states reachable through `needs`, given each earlier state's own closure."""
     return set(needs).union(*(needed[need] for need in needs))
 
 
 def chosen_sizes(override, state_sizes, pinned):
-    """A run's --sizes picks among a state's own sizes, in the state's order (its first is where it launches); a state that names its sizes is never drawn at one it left out."""
     if override is None:
         return state_sizes
     if not pinned:
@@ -2401,8 +2384,6 @@ def validate_scenario(data, sizes=None):
     normalized_states = []
     states = data.get("states")
     require(isinstance(states, list) and bool(states), "states must be a nonempty list")
-    # Labels are unique across the scenario, but a state sees only its own cast's and those of the states it needs,
-    # because each selected state runs in a fresh Store.
     names, labels, owned, needed = set(), set(), {}, {}
     for state in states:
         require(isinstance(state, dict), "state must be an object")
@@ -2797,7 +2778,6 @@ def seed_cast(run, entries, *, ordered=False):
             run._cast_settled_at = time.monotonic()
 
 
-# Raw Store SQL, which the Store's own statement checks never see; tests prepare each against the current schema.
 DELETED_CONTENT_SQL = types.SimpleNamespace(
     messages="SELECT admission_id,content_id FROM admission WHERE session_ref=? AND source_kind IS NOT NULL ORDER BY admission_id",
     answers="SELECT t.outcome_content_id FROM admission m JOIN turn t ON t.first_admission_id=m.admission_id "
@@ -2810,11 +2790,6 @@ DELETED_CONTENT_SQL = types.SimpleNamespace(
 
 
 def delete_message_content(run, sid, positions, answers=(), results=()):
-    """Delete the content rows of a Session's Messages, and of the answers and tool results of the Turns
-    they started, straight from the Store, as a database team would.
-
-    The cast settles each Message before the next, so Message n starts its own Turn.
-    The Host holds the SQLite file exclusively, so it is paused for the delete and started again."""
     stop_host(run)
     try:
         delete_stopped_content(run, sid, positions, answers, results)
@@ -2991,7 +2966,6 @@ class FrameTerminal:
             if isinstance(step["at"], list):
                 col, row = step["at"]
             elif step["at"] == "chat footer end":
-                # Same cell as human_cli_fixture.info_click: the rstripped footer width minus 3 (the closing corner is its last cell).
                 row = frame.lines - 1
                 ends = [x for x, cell in enumerate(frame.cells[row]) if cell.data.strip()]
                 if not ends:
@@ -3057,7 +3031,6 @@ def frame_split_row(line, column=None):
                 return split_pane_row(line, frame_cell_width(left))
         elif char in "┼┤+":
             left, right = line[:index], line[index + 1:]
-            # An ASCII composer box's rule also ends in +; a sidebar junction sits on the pane column or leads on.
             if char == "+" and not right and frame_cell_width(left) != PANE_COLUMN:
                 continue
             if left and any(set(left) <= {glyph} for glyph in RULE_GLYPHS):
@@ -3360,7 +3333,6 @@ def frame_row_failure(state, plain):
 
 
 def frame_marker_cells(frame, text, compatible=False, *, draft=False):
-    # With draft, only the cursor's row: the composer row the user is typing on, not a list drawn above it.
     for row in (frame.cells[frame.cursor.y:frame.cursor.y + 1] if draft else frame.cells):
         plain = "".join(cell.data for cell in row)
         markers = (text, *sorted(frame_wording(text) - {text})) if compatible else (text,)
@@ -3804,9 +3776,6 @@ def shots_fixture_env(clock_path):
 
 
 def recipe_source(sha, scenario):
-    """Where a capture's recipe comes from. A capture pinned to a commit reads the recipe that commit carries, like a
-    comparison does, so a newer or dirty checkout cannot change what a PR's screens show; an explicit scenario or a
-    working-tree build reads the given or local file."""
     if scenario:
         return "file", pathlib.Path(scenario)
     if re.fullmatch(r"[0-9a-f]{40}", sha or ""):
@@ -3815,7 +3784,6 @@ def recipe_source(sha, scenario):
 
 
 def needed_states(states, selected):
-    """The selected states and every state their `needs` reach: these are driven, the rest only seeded."""
     needs = {state["name"]: state.get("needs", []) for state in states}
     driven, pending = set(), list(selected)
     while pending:
@@ -3827,8 +3795,6 @@ def needed_states(states, selected):
 
 
 def frame_state(args, run, build, out, state, records, *, capture, shot_clock=None):
-    """Drive one state in `run`. A captured state appends its records; a state only needed by a later one is driven
-    the same way and saves nothing. Returns whether anything failed."""
     failed = False
     timing = getattr(args, "timing", False)
     state_started = time.monotonic_ns()
@@ -3988,8 +3954,6 @@ def frame_state(args, run, build, out, state, records, *, capture, shot_clock=No
 
 @contextlib.contextmanager
 def frame_run(args, scenario, chain):
-    """A fresh run (synthetic HOME, Store, fixture provider and Host) for one selected state and the states it needs,
-    so no other state's chats, archives or Host changes reach its picture."""
     clock_dir = shot_clock = None
     fixture_env = {}
     if getattr(args, "shots_fixture", False):
@@ -4042,8 +4006,6 @@ def frame_run(args, scenario, chain):
 
 
 def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
-    """Each selected state runs in its own fresh run, so states split across child `frames` runs, and their outputs
-    merge into one directory. Upgrade states share one child: an Upgrade is global to the user."""
     order = [state["name"] for state in scenario["states"] if state["name"] in selected]
     groups = [[] for _ in range(jobs)]
     for name in (name for name in order if scenario_state(scenario, name).get("upgrade")):
@@ -4128,7 +4090,7 @@ def run_frames(args):
     by_name = {state["name"]: state for state in scenario["states"]}
     jobs = min(getattr(args, "jobs", None) or 1, len(selected))
     if getattr(args, "comparison_side", None) or getattr(args, "shots_fixture", False) or getattr(args, "timing", False):
-        jobs = 1  # child processes carry only the command-line options
+        jobs = 1
     if jobs > 1:
         return frames_in_parallel(args, scenario, selected, jobs)
     out = (pathlib.Path(args.out) if args.out else
@@ -4258,8 +4220,6 @@ def revision_scenario(sha, sizes):
 
 
 def ordered_needs(data):
-    """A recipe from before `needs` relied on scenario order, so each of its states needs every earlier ordinary
-    state, as the shared run drove them."""
     states = data.get("states") if isinstance(data, dict) else None
     if isinstance(states, list) and all(isinstance(state, dict) and "needs" not in state for state in states):
         data = {**data, "states": [{**state, "needs": [earlier.get("name") for earlier in states[:index]
@@ -4306,7 +4266,6 @@ def cmd_frames(args):
         out.mkdir(parents=True, exist_ok=True)
         failed = False
         for side, sha in (("before", base), ("after", head)):
-            # One side runs in this process: parallel children would not carry the comparison side.
             child = argparse.Namespace(**{**vars(args), "sha": sha, "out": str(out / side), "before": None, "jobs": 1})
             child.comparison_side = side
             child.scenario = str(before_path if side == "before" else after_path)
@@ -4632,7 +4591,6 @@ SCREEN_MEDIA_TYPES = {".png": "image/png", ".gif": "image/gif", ".mp4": "video/m
 
 
 def upload_screens(media, prefix, files):
-    """PUT each file under PREFIX in the rui-screens R2 bucket, whose public URL is MEDIA; returns that folder's URL."""
     account, key, secret = (os.environ.get(name, "") for name in
                             ("R2_ACCOUNT_ID", "R2_SCREENS_ACCESS_KEY_ID", "R2_SCREENS_SECRET_ACCESS_KEY"))
     if not (re.fullmatch(r"[0-9a-f]{32}", account) and key and secret):
@@ -4642,7 +4600,6 @@ def upload_screens(media, prefix, files):
         if kind is None:
             raise ValueError(f"no media type for {name}")
         url = f"https://{account}.r2.cloudflarestorage.com/rui-screens/{prefix}/{quote(name)}"
-        # The key pair goes in on stdin, never on the command line.
         result = subprocess.run(["curl", "--fail", "--silent", "--show-error", "--retry", "3", "--config", "-",
                                  "--aws-sigv4", "aws:amz:auto:s3", "-H", f"Content-Type: {kind}",
                                  "--upload-file", str(source), url],
@@ -4674,7 +4631,6 @@ def cmd_publish(args):
             raise ValueError("capture HEAD does not match PR head")
 
         gen = str(time.time_ns())
-        # With a public media store, images go there and stay; pr-screens then carries only the manifests.
         media = os.environ.get("RUI_SCREENS_MEDIA_URL", "").rstrip("/")
         meta = {"head": head, "base": base}
         if media:
