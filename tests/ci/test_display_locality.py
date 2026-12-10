@@ -13,9 +13,10 @@ class DisplayLocalityTest(unittest.TestCase):
                        'const c = "3 more lines";\n'
                        'const d = if (caps.unicode) "Loading…" else "Loading...";\n'
                        'const e = if (self.ascii) "-" else " · ";\n'
-                       'const f = "Esc returns once Ctrl-R retries";\n')
+                       'const f = "Saving to Host settings...";\n'
+                       'const g = "Esc returns once Ctrl-R retries";\n')
         hits = [name for name, _, pattern in RULES for _ in pattern.finditer(code)]
-        self.assertEqual(hits, [RULES[0][0], RULES[1][0], RULES[2][0], RULES[2][0], RULES[3][0]])
+        self.assertEqual(hits, [RULES[0][0], RULES[1][0], RULES[2][0], RULES[2][0], RULES[3][0], RULES[3][0], RULES[4][0]])
 
     def test_tests_and_test_helpers_may_spell_what_people_see(self):
         code = shipped('test "x" {\n    _ = "3 more lines";\n}\n'
