@@ -1496,14 +1496,45 @@ fn writeRetainedHostNotice(writer: *std.Io.Writer, selector: []const u8, retaine
     try writer.writeByte('\n');
 }
 
-fn loginProvider(name: []const u8, device_code: bool) ?protocol.Provider {
-    const named = std.meta.stringToEnum(protocol.Provider, name) orelse return null;
-    return switch (named) {
-        .chatgpt => if (device_code) .codex else .chatgpt,
-        .codex => .codex,
-        .openai => if (device_code) null else .openai,
-    };
-}
+const LoginRefusal = union(enum) {
+    unknown,
+    no_terminal_sign_in: protocol.Provider,
+    key_has_no_name,
+    invalid_name,
+    fixture_needs_browser,
+};
+
+const LoginRoute = union(enum) {
+    refused: LoginRefusal,
+    api_key,
+    browser: struct { record: credential_location.Record, fixture: ?[]const u8 },
+    device: credential_location.Record,
+
+    fn provider(name: []const u8, device_code: bool) ?protocol.Provider {
+        const named = std.meta.stringToEnum(protocol.Provider, name) orelse return null;
+        return switch (named) {
+            .chatgpt => if (device_code) .codex else .chatgpt,
+            .codex => .codex,
+            .openai => if (device_code) null else .openai,
+        };
+    }
+
+    fn of(name: []const u8, device_code: bool, connection_name: ?[]const u8, fixture: ?[]const u8) LoginRoute {
+        const chosen = provider(name, device_code) orelse return .{ .refused = .unknown };
+        if (chosen.facts().login == null) return .{ .refused = .{ .no_terminal_sign_in = chosen } };
+        const record: credential_location.Record = if (connection_name) |given| named: {
+            if (chosen.facts().credential == .api_key) return .{ .refused = .key_has_no_name };
+            if (!@import("connection.zig").signInName(given)) return .{ .refused = .invalid_name };
+            break :named .{ .connection = given };
+        } else .{ .provider = chosen };
+        if (fixture) |endpoint| return if (chosen == .chatgpt) .{ .browser = .{ .record = record, .fixture = endpoint } } else .{ .refused = .fixture_needs_browser };
+        return switch (chosen) {
+            .openai => .api_key,
+            .codex => .{ .device = record },
+            .chatgpt => .{ .browser = .{ .record = record, .fixture = null } },
+        };
+    }
+};
 
 test "auth login reads its provider and --device-code as one of the two ways into ChatGPT, or a key" {
     for ([_]struct { []const u8, bool, ?protocol.Provider }{
@@ -1515,32 +1546,70 @@ test "auth login reads its provider and --device-code as one of the two ways int
         .{ "openai", true, null },
         .{ "ChatGPT", false, null },
         .{ "claude", true, null },
-    }) |case| try std.testing.expectEqual(case[2], loginProvider(case[0], case[1]));
+    }) |case| try std.testing.expectEqual(case[2], LoginRoute.provider(case[0], case[1]));
+}
+
+test "auth login routes a key to its own save, a sign-in to the browser or a device code under its provider or a valid connection name, and a fixture only to the browser" {
+    const Row = struct { name: []const u8, device_code: bool = false, connection: ?[]const u8 = null, fixture: ?[]const u8 = null, want: LoginRoute };
+    const rows = [_]Row{
+        .{ .name = "claude", .want = .{ .refused = .unknown } },
+        .{ .name = "openai", .device_code = true, .want = .{ .refused = .unknown } },
+        .{ .name = "openai", .want = .api_key },
+        .{ .name = "openai", .connection = "work", .want = .{ .refused = .key_has_no_name } },
+        .{ .name = "openai", .connection = "Bad Name", .want = .{ .refused = .key_has_no_name } },
+        .{ .name = "openai", .fixture = "http://127.0.0.1:1", .want = .{ .refused = .fixture_needs_browser } },
+        .{ .name = "chatgpt", .want = .{ .browser = .{ .record = .{ .provider = .chatgpt }, .fixture = null } } },
+        .{ .name = "chatgpt", .connection = "work", .want = .{ .browser = .{ .record = .{ .connection = "work" }, .fixture = null } } },
+        .{ .name = "chatgpt", .fixture = "http://127.0.0.1:1", .want = .{ .browser = .{ .record = .{ .provider = .chatgpt }, .fixture = "http://127.0.0.1:1" } } },
+        .{ .name = "chatgpt", .connection = "work", .fixture = "http://127.0.0.1:1", .want = .{ .browser = .{ .record = .{ .connection = "work" }, .fixture = "http://127.0.0.1:1" } } },
+        .{ .name = "chatgpt", .connection = "Work", .want = .{ .refused = .invalid_name } },
+        .{ .name = "chatgpt", .connection = "", .want = .{ .refused = .invalid_name } },
+        .{ .name = "chatgpt", .connection = "chatgpt", .want = .{ .refused = .invalid_name } },
+        .{ .name = "chatgpt", .connection = "codex", .fixture = "http://127.0.0.1:1", .want = .{ .refused = .invalid_name } },
+        .{ .name = "chatgpt", .device_code = true, .want = .{ .device = .{ .provider = .codex } } },
+        .{ .name = "codex", .want = .{ .device = .{ .provider = .codex } } },
+        .{ .name = "codex", .connection = "work", .want = .{ .device = .{ .connection = "work" } } },
+        .{ .name = "codex", .fixture = "http://127.0.0.1:1", .want = .{ .refused = .fixture_needs_browser } },
+        .{ .name = "chatgpt", .device_code = true, .connection = "work", .fixture = "http://127.0.0.1:1", .want = .{ .refused = .fixture_needs_browser } },
+    };
+    for (&rows) |*row| {
+        const got = LoginRoute.of(row.name, row.device_code, row.connection, row.fixture);
+        try std.testing.expectEqual(std.meta.activeTag(row.want), std.meta.activeTag(got));
+        switch (row.want) {
+            .refused => |refusal| try std.testing.expectEqual(refusal, got.refused),
+            .api_key => {},
+            .browser => |browser| {
+                try expectLoginRecord(browser.record, got.browser.record);
+                if (browser.fixture) |want| try std.testing.expectEqualStrings(want, got.browser.fixture.?) else try std.testing.expectEqual(null, got.browser.fixture);
+            },
+            .device => |record| try expectLoginRecord(record, got.device),
+        }
+    }
+}
+
+fn expectLoginRecord(want: credential_location.Record, got: credential_location.Record) !void {
+    try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        .provider => |named| try std.testing.expectEqual(named, got.provider),
+        .connection => |name| try std.testing.expectEqualStrings(name, got.connection),
+    }
 }
 
 fn login(init: std.process.Init, name: []const u8, device_code: bool, connection_name: ?[]const u8, fixture_endpoint: ?[]const u8, comptime exchange: anytype) !void {
-    const provider = loginProvider(name, device_code) orelse return usage();
-    if (provider.facts().login == null) {
-        stderr.diagnostic("rui auth login: {s} has no terminal sign-in yet; nothing was changed.\n", .{provider.facts().shown});
-        return usage();
-    }
-    const record: credential_location.Record = if (connection_name) |given| named: {
-        if (provider == .openai) {
-            stderr.diagnostic("rui auth login: --connection keeps a ChatGPT sign-in under its own name; an API key has none. Nothing was changed.\n", .{});
+    const record = switch (LoginRoute.of(name, device_code, connection_name, fixture_endpoint)) {
+        .refused => |refusal| {
+            switch (refusal) {
+                .unknown, .fixture_needs_browser => {},
+                .no_terminal_sign_in => |provider| stderr.diagnostic("rui auth login: {s} has no terminal sign-in yet; nothing was changed.\n", .{provider.facts().shown}),
+                .key_has_no_name => stderr.diagnostic("rui auth login: --connection keeps a ChatGPT sign-in under its own name; an API key has none. Nothing was changed.\n", .{}),
+                .invalid_name => stderr.diagnostic("rui auth login: --connection names an account: a lowercase letter then lowercase letters, digits and '-', at most {d} bytes, and not codex or chatgpt. Nothing was changed.\n", .{@import("connection.zig").max_name_bytes}),
+            }
             return usage();
-        }
-        if (!@import("connection.zig").signInName(given)) {
-            stderr.diagnostic("rui auth login: --connection names an account: a lowercase letter then lowercase letters, digits and '-', at most {d} bytes, and not codex or chatgpt. Nothing was changed.\n", .{@import("connection.zig").max_name_bytes});
-            return usage();
-        }
-        break :named .{ .connection = given };
-    } else .{ .provider = provider };
-    if (fixture_endpoint) |fixture| return if (provider == .chatgpt) planLogin(init, record, fixture) else usage();
-    switch (provider) {
-        .openai => return saveApiKey(init),
-        .codex => {},
-        .chatgpt => return planLogin(init, record, null),
-    }
+        },
+        .api_key => return saveApiKey(init),
+        .browser => |browser| return planLogin(init, browser.record, browser.fixture),
+        .device => |record| record,
+    };
     var interrupt = LoginInterrupt.init();
     defer interrupt.deinit();
     provider_login.codex(init, record, exchange, struct {
