@@ -257,6 +257,7 @@ pub fn execWithoutForeignKeys(storage: *Store, comptime sql: []const u8, args: a
 }
 
 fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptime disable_foreign_keys: bool) !void {
+    storage.links().forget();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
@@ -314,6 +315,7 @@ pub fn storeRawExec(storage: *Store, sql: []const u8) !void {
 }
 
 pub fn rawExec(storage: *Store, sql: []const u8) !void {
+    storage.links().forget();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     for (databases.items) |*entry| {
@@ -1581,6 +1583,7 @@ test "store.mysql live a write saves in its one message whether or not the batch
     var carried: [2]bool = .{ false, false };
     var room: usize = 32;
     while (room <= 32768) : (room *= 2) {
+        storage.links().forget();
         const before = queries.*;
         try storage.queue().write(insertWithRoom, .{ &storage, id, room });
         try std.testing.expectEqual(before + 1, queries.*);
@@ -1612,6 +1615,7 @@ test "store.mysql live a held write keeps its message whole whether or not the b
     var carried: [2]bool = .{ false, false };
     var room: usize = 32;
     while (room <= 32768) : (room *= 2) {
+        storage.links().forget();
         const before = queries.*;
         try storage.queue().write(insertWithRoom, .{ &storage, id, room });
         try std.testing.expectEqual(before + 1, queries.*);

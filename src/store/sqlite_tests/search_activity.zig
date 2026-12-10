@@ -675,8 +675,9 @@ fn expectCorpusDescription(storage: *Store, hit: *const @import("../../session_s
     try std.testing.expectEqual(@as(@TypeOf(witness.field), .description), witness.field);
     try std.testing.expectEqual(@as(?u32, null), witness.part);
     try std.testing.expectEqualStrings(witness.snippet.slice(), description.slice()[@intCast(witness.byte_offset)..][0..witness.snippet.len]);
-    const range = witness.highlights[0];
-    try std.testing.expect(std.ascii.eqlIgnoreCase(expected_word, witness.snippet.slice()[range.offset..][0..range.length]));
+    for (witness.highlights.slice()) |range| {
+        if (std.ascii.eqlIgnoreCase(expected_word, witness.snippet.slice()[range.offset..][0..range.length])) break;
+    } else return error.TestUnexpectedResult;
 }
 
 test "corpus search reads current linked call descriptions across label edits and older pages" {
@@ -810,8 +811,7 @@ test "corpus search lists every Session whose label holds every word ahead of Ac
     try std.testing.expectEqual(@as(u8, 2), name.witness_count);
     try std.testing.expectEqual(api.Field.label, name.witnesses[0].field);
     try std.testing.expectEqualStrings("Schema cleanup", name.witnesses[0].snippet.slice());
-    try std.testing.expectEqual(@as(u16, 7), name.witnesses[0].highlights[0].offset);
-    try std.testing.expectEqual(@as(u16, 7), name.witnesses[0].highlights[0].length);
+    try std.testing.expectEqualSlices(api.Highlight, &.{ .{ .offset = 0, .length = 6 }, .{ .offset = 7, .length = 7 } }, name.witnesses[0].highlights.slice());
     const activity = try arena.create(protocol.ActivityFacts);
     try storage.activityPage(&.{ .session = named, .direction = .backward, .limit = 1 }, activity);
     try std.testing.expectEqual(activity.items[0].position, name.position);

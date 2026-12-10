@@ -10,7 +10,7 @@ The frame states and the journey below own each sub-feature.
 
 Open a chat and click the chat footer outside its controls. Use Up/Down and Enter on fields, or click them. Esc closes an open choice first, then info. Clicking the chat's model or effort word opens that choice directly; see [Model choice](./model-choice.md).
 
-For an unresolved or rejected submission, the footer offers a clickable **details** control that opens the separate repair page; an environment-too-large refusal also offers clickable **details**. Scroll it with the keys or wheel; Esc returns to the chat.
+For an unresolved or rejected submission, the footer offers a clickable **details** control that opens the separate repair page; an environment-too-large refusal also offers clickable **details**. Scroll it with the keys or wheel; esc returns to the chat.
 
 ## Driving it with verify-rui
 

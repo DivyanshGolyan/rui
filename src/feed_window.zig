@@ -1,4 +1,5 @@
 const std = @import("std");
+const more_lines = @import("more_lines.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const tool_fold = @import("tool_fold.zig");
 const vaxis = @import("vaxis");
@@ -1230,7 +1231,8 @@ pub const Window = struct {
         const hidden_bytes = bytes[head..];
         const hidden = std.mem.count(u8, hidden_bytes, "\n") + @intFromBool(hidden_bytes.len != 0 and hidden_bytes[hidden_bytes.len - 1] != '\n');
         var result: Plan = .{ .head = head, .length = undefined };
-        const marker = std.fmt.bufPrint(&result.marker, "{s}┄ {d} more line{s}\n", .{ if (head != 0 and bytes[head - 1] == '\n') "" else "\n", hidden, if (hidden == 1) "" else "s" }) catch unreachable;
+        var line: [more_lines.max_marker_bytes]u8 = undefined;
+        const marker = std.fmt.bufPrint(&result.marker, "{s}{s}\n", .{ if (head != 0 and bytes[head - 1] == '\n') "" else "\n", more_lines.marker(&line, hidden) }) catch unreachable;
         result.marker_length = marker.len;
         result.length = head + marker.len;
         return result;
