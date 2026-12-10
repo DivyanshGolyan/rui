@@ -100,7 +100,7 @@ pub fn childBlock(arena: std.mem.Allocator, base: ?Value, facts: HostFacts, iden
             if (std.mem.startsWith(u8, entry, "PATH=")) {
                 path = entry["PATH=".len..];
             } else if (!std.mem.startsWith(u8, entry, "BASH_ENV=")) {
-                // Noninteractive Bash would source this file before the approved command.
+                // Bash: a noninteractive shell sources the file BASH_ENV names before its command.
                 block[length] = entry.ptr;
                 length += 1;
             }

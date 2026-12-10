@@ -140,12 +140,11 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     return .{ .database = database.? };
 }
 
-/// Each WAL checkpoint costs the execution loop two syncs, and the next commit a third.
-/// Checkpointing every 16,384 frames (64 MB of pages) instead of SQLite's 1,000 pays them 16 times less often.
-pub const checkpoint_frames = 16384;
-/// A restart keeps the WAL file at the size one checkpoint interval fills, plus a quarter for the
-/// transaction that crosses it, so the file stops growing and its appends change no size metadata.
-pub const wal_size_limit = (checkpoint_frames + checkpoint_frames / 4) * (4096 + 24) + 32;
+pub const checkpoint_frames = 64 * 1024 * 1024 / page_bytes;
+pub const wal_size_limit = (checkpoint_frames + checkpoint_frames / 4) * (page_bytes + wal_frame_header_bytes) + wal_header_bytes;
+const page_bytes = 4096;
+const wal_frame_header_bytes = 24;
+const wal_header_bytes = 32;
 
 pub fn abandon(self: *const Sqlite) void {
     _ = c.sqlite3_close(self.database);
@@ -155,7 +154,7 @@ pub fn abandon(self: *const Sqlite) void {
 pub fn serve(self: *Sqlite, served: *provider_route.Served, gate: *const @import("../../connection_pause.zig").Gate) error{StoreOpenFailed}!void {
     if (c.sqlite3_create_function_v2(self.database, "rui_served", 1, c.SQLITE_UTF8 | c.SQLITE_DETERMINISTIC, served, sqlite.servedFunction, null, null, null) != c.SQLITE_OK)
         return error.StoreOpenFailed;
-    // Not SQLITE_DETERMINISTIC: a pause changes the answer for the same name between calls.
+    // SQLite: a SQLITE_DETERMINISTIC function may be answered once per statement; a pause changes rui_admits' answer mid-statement.
     if (c.sqlite3_create_function_v2(self.database, "rui_admits", 1, c.SQLITE_UTF8, @constCast(gate), sqlite.admitsFunction, null, null, null) != c.SQLITE_OK)
         return error.StoreOpenFailed;
 }
@@ -314,14 +313,13 @@ pub fn openSink(self: *Sqlite, content_id: u64, length: u64) Failure!ContentSink
     return .{ .blob = blob.? };
 }
 
-/// Moves whenever this connection or another commits.
 pub fn dataVersion(self: *Sqlite) Failure!u32 {
     var version: u32 = 0;
     if (c.sqlite3_file_control(self.database, "main", c.SQLITE_FCNTL_DATA_VERSION, &version) != c.SQLITE_OK) return error.StatementFailed;
     return version;
 }
 
-/// Syncs the WAL through SQLite itself, which also syncs the directory entry of a new WAL once.
+// SQLite: syncing the WAL through its own file also syncs a new WAL's directory entry once.
 pub fn syncWal(self: *Sqlite) Failure!void {
     var file: ?*c.sqlite3_file = null;
     if (c.sqlite3_file_control(self.database, "main", c.SQLITE_FCNTL_JOURNAL_POINTER, @ptrCast(&file)) != c.SQLITE_OK) return error.StatementFailed;
@@ -538,7 +536,6 @@ const Corpus = struct {
         out.reset(.ready);
         out.catching_up = ready.catching_up;
         const words = ready.terms.slice();
-        // Label matches come first and page like Activity; Activity starts once every label match is listed.
         if (cursor.labels_before != 0) try labelled(db, words, &cursor, out);
         if (cursor.labels_before != 0) {
             out.next = .{};
@@ -740,9 +737,6 @@ const Corpus = struct {
         return true;
     }
 
-    /// Lists Sessions whose current label holds every word, newest Session first, from
-    /// `cursor.labels_before` until the page is full; sets it to 0 once none are left.
-    /// Labels are few and short, so this reads them rather than index them.
     fn labelled(db: *c.sqlite3, words: []const search_cursor.Term, cursor: *CursorState, out: *api.Page) !void {
         const stmt = try sqlite.prepare(db, "SELECT session_ref,label,next_position-1,archive_seq IS NOT NULL,created_seq FROM session WHERE label IS NOT NULL AND next_position>1 AND created_seq<?1 ORDER BY created_seq DESC");
         defer _ = c.sqlite3_finalize(stmt);
@@ -774,7 +768,6 @@ const Corpus = struct {
             try sqlite.readText(stmt, 1, &hit.session_label.?);
             out.count += 1;
         }
-        // A full page leaves its last Session as the bound; an empty next page then ends the labels.
         if (!try row(stmt)) cursor.labels_before = 0;
     }
 

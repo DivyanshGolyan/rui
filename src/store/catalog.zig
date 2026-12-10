@@ -10,7 +10,7 @@ const prefix_seal = @import("../prefix_seal.zig");
 const retry_policy = @import("../retry_policy.zig");
 const turn_policy = @import("../turn_policy.zig");
 const history_import = @import("../history_import_limits.zig");
-const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const r = @import("rules/rule.zig");
 
 pub const Dialect = enum { sqlite, mysql };
@@ -207,9 +207,8 @@ fn hasColumn(comptime table: Table, comptime name: []const u8) bool {
     return false;
 }
 
-/// SQLite writes an unbounded payload as a zeroblob its writer then fills in place. That holds only while no column after
-/// it stores bytes in the row: a stamp would make SQLite build the whole blob in memory. Such a table keeps its stamps on
-/// MySQL, where the payload lives in content_chunk.
+/// SQLite: a zeroblob is filled in place only while no later column in the row stores bytes;
+/// otherwise SQLite builds the whole blob in memory.
 fn streamsPayload(comptime table: Table) bool {
     for (table.columns) |column| {
         if (column.engines == .sqlite and column.type == .bytes and column.type.bytes == null) return true;
@@ -383,7 +382,6 @@ const written_tables = blk: {
                 .{ .name = "import_dropped_reasoning", .type = .int, .nullable = true, .range = .{ .min = 0 } },
                 .{ .name = "import_begun_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "import_sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-                .{ .name = "head", .type = .{ .bytes = .{ .min = 2, .max = session_head.encoding.room } }, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
             .uniques = &.{ &.{"created_seq"}, &.{"import_id"}, &.{ "import_source_system", "import_source_id" } },
@@ -405,6 +403,19 @@ const written_tables = blk: {
                 references("app_lane", "session", session_reference),
                 references("pin_command_key", "command", command_reference),
             },
+        },
+        .{
+            .name = "session_state",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = .{ .min = 6, .max = 6 } } },
+                .{ .name = "state_version", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "next_position", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "open_turn_id", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "open_call_id", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "open_action_count", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "detail", .type = .{ .text = .{ .min = 7, .max = session_state.detail.max_bytes } }, .nullable = true, .after_stamps = true },
+            },
+            .primary_key = &.{"session_ref"},
         },
         .{
             .name = "command",

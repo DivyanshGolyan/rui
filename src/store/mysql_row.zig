@@ -4,10 +4,10 @@ const Bounded = @import("../bounded.zig").Bounded;
 const isBounded = @import("../bounded.zig").isBounded;
 const mysql = @import("wire/mysql.zig");
 const rsql = @import("rsql.zig");
-const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const isBlob = rsql.isBlob;
 
-/// MySQL's `binary` character set: a column of bytes, not text. Numbers
+/// MySQL: character set 63 is `binary`, a column of bytes, not text. Numbers
 /// carry it too, so a column of bytes is a string type with it.
 const binary_charset = 63;
 
@@ -19,8 +19,8 @@ pub const Kind = enum(u8) {
 
 pub fn kindOf(column: mysql.Column) Kind {
     return switch (column.type) {
-        // A DECIMAL is what MySQL's SUM of integers returns; its digits
-        // still parse only when it has no fraction.
+        // MySQL: SUM of integers returns a DECIMAL; its digits
+        // parse as an integer only when it has no fraction.
         .tiny, .short, .long, .longlong, .int24, .decimal, .newdecimal => .integer,
         .varchar, .var_string, .string, .tiny_blob, .medium_blob, .long_blob, .blob => if (column.charset == binary_charset) .bytes else .other,
         else => .other,
@@ -124,7 +124,7 @@ fn readText(len: ?u32, source: anytype, destination: []u8) ![]const u8 {
     return destination[0..n];
 }
 
-fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, out: *rsql.SessionHead) !?session_head.Head {
+fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, out: *rsql.SessionHead) !?session_state.State {
     const Ref = @FieldType(rsql.SessionHead, "ref");
     var ref: Ref = undefined;
     if ((try readText(try nextValue(source), source, &ref)).len != ref.len) return error.CorruptStore;
@@ -134,12 +134,12 @@ fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, 
     return readState(kinds[3], try nextValue(source), source);
 }
 
-fn readState(kind: Kind, len: ?u32, source: anytype) !?session_head.Head {
+fn readState(kind: Kind, len: ?u32, source: anytype) !?session_state.State {
     const n = len orelse return null;
-    var bytes: [session_head.encoding.max_bytes]u8 = undefined;
-    if (kind != .bytes or n > bytes.len) return error.CorruptStore;
+    var bytes: [session_state.detail.max_bytes]u8 = undefined;
+    if (kind != .other or n > bytes.len) return error.CorruptStore;
     try readBytes(source, bytes[0..n]);
-    return session_head.encoding.decode(bytes[0..n]);
+    return session_state.detail.decode(bytes[0..n]);
 }
 
 fn maxTagBytes(comptime Enum: type) usize {
@@ -275,9 +275,9 @@ test "a row decodes each field type, its values streamed in pieces" {
     };
     const events = [_]mysql.Event{
         integer_column, integer_column, integer_column, text_column,    bytes_column, text_column, integer_column, integer_column,
-        bytes_column,   text_column,    bytes_column,   integer_column, text_column,  text_column, text_column,
+        text_column,    text_column,    bytes_column,   integer_column, text_column,  text_column, text_column,
     } ++ testValue("9223372036854775807") ++ testValue("0") ++ testValue("1") ++ testValue("closed_for_good") ++ testValue("\x00\xff\x10") ++
-        testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue(&session_head.encoding.idle_bytes) ++ testValue("é!") ++ testValue("") ++
+        testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue(session_state.detail.idle_text) ++ testValue("é!") ++ testValue("") ++
         [_]mysql.Event{ .{ .value = null }, .{ .value = null } } ++ testValue("ok") ++ testValue("in place");
     var target: Bounded(16) = .{ .len = 0 };
     var row: Row = undefined;

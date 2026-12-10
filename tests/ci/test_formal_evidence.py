@@ -1,5 +1,3 @@
-"""The Promote policy worker's evidence carrier and its fresh-run boundary."""
-
 from contextlib import chdir, redirect_stdout
 import hashlib
 from io import StringIO

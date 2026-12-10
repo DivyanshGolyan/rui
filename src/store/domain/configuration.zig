@@ -36,7 +36,7 @@ const app_tools = @import("../../tool_record.zig").app_tools;
 const skills_domain = @import("skills.zig");
 const history_import_domain = @import("history_import.zig");
 const rsql = @import("../rsql.zig");
-const session_head = @import("../../session_head.zig");
+const session_state = @import("../../session_state.zig");
 const store_access = @import("../access.zig");
 const Faults = store_core.Faults;
 const StoredAnswer = command_domain.StoredAnswer;
@@ -198,8 +198,7 @@ pub fn effortChoiceRevisionSql(comptime revision: []const u8) []const u8 {
     return "(SELECT intent.effort_source_revision FROM session_revision intent WHERE intent.session_ref=" ++ revision ++ ".session_ref AND intent.revision=" ++ revision ++ ".revision)";
 }
 
-/// Seeks the Session's refusals by `session_revision_refusal`: the unary plus keeps the planner off the primary key, whose
-/// revision range would walk every earlier revision.
+/// SQLite: a unary plus keeps a column from constraining an index.
 fn hasEffortRefusalSql(comptime revision: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ revision ++ ".session_ref AND refusal.refused_position IS NOT NULL AND +refusal.revision<=" ++ revision ++ ".revision)";
 }
@@ -607,8 +606,8 @@ const creation_facts = rsql.Read(.{
 
 const insert_session = rsql.Write(.{
     .sql = "INSERT INTO session(session_ref,workspace,model,instructions_content_id,tool_set_id,permission_mode,output_schema_content_id,revision,next_position," ++
-        "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id,head) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20,?21)",
+        "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20)",
     .Args = struct {
         session: rsql.SessionHead,
         workspace: []const u8,
@@ -630,7 +629,6 @@ const insert_session = rsql.Write(.{
         creator: ?Bounded(session_id.bytes),
         lane: ?Bounded(session_id.bytes),
         app_tool_set_id: ?u64,
-        head: rsql.Bytes,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -662,9 +660,15 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .creator = if (creator) |reference| Bounded(session_id.bytes).from(reference) catch unreachable else null,
         .lane = lane,
         .app_tool_set_id = next.app_tool_set_id,
-        .head = .{ .bytes = &session_head.encoding.idle_bytes },
     });
+    a.write(insert_state, .{ .session = head, .detail = session_state.detail.idle_text });
 }
+
+const insert_state = rsql.Write(.{
+    .sql = "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) VALUES(@session(?1),1,1,0,0,0,?2)",
+    .Args = struct { session: rsql.SessionHead, detail: []const u8 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
 
 const compaction_choice = rsql.Read(.{
     .sql = "SELECT compaction_default_derived AS default_derived FROM session WHERE session_ref=?1",

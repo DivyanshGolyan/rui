@@ -1,5 +1,5 @@
 const connection = @import("../../connection.zig");
-const session_head = @import("../../session_head.zig");
+const session_state = @import("../../session_state.zig");
 const std = @import("std");
 const required_settings = @import("../../required_settings.zig");
 const model_attempt = @import("model_attempt.zig");
@@ -828,7 +828,7 @@ fn childEndingKey(buffer: *[idempotency_key.max_bytes]u8, turn_id: u64) []const 
 
 const owed_ending_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT child.session_ref,child.workspace_key,child.next_position,child.head,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("child") ++ ",e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
         action_domain.ending_stop_sql ++ " FROM session_link e JOIN turn t ON t.turn_id=e.source_id " ++
         "JOIN session child ON child.session_ref=t.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++ "WHERE e.source_id=?1 AND e.message_delivered=0 AND " ++ session_link.forwardPresent("e"),
     .Args = struct { turn_id: u64 },
@@ -1524,7 +1524,7 @@ pub const ResolveCoreCall = struct {
 
 const stop_target = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT session_ref,workspace_key,next_position,head,(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=1) AS in_flight," ++
@@ -1581,8 +1581,7 @@ const settle_owed_stop = rsql.Write(.{
 const cancel_chunk = 13;
 
 const cancel_actions = blk: {
-    // Each Write tokenizes its text several times (stamping, @now, the stamp check) even when the statement table
-    // serves it, and the count of backward branches is shared by every Write this block makes.
+    // Zig: the comptime branch quota counts every backward branch in the block, across every call it makes.
     @setEvalBranchQuota(cancel_chunk * 200_000);
     var writes: [cancel_chunk]type = undefined;
     for (&writes, 1..) |*write, n| write.* = rsql.Write(.{
@@ -1642,7 +1641,7 @@ const CancelChunk = struct {
             answered.counts[@intFromBool(background)] += 1;
         }
 
-        fn event(answered: *const Answered, background: bool) session_head.Event {
+        fn event(answered: *const Answered, background: bool) session_state.Event {
             return .{ .call_answered = .{ .operation = answered.operation, .background = background, .count = answered.counts[@intFromBool(background)] } };
         }
     };
@@ -2037,7 +2036,7 @@ pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) 
 }
 
 const retry_target = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, retry_offer: ?rsql.Positive },
     .cardinality = .optional,
@@ -2186,7 +2185,7 @@ const selected_model = rsql.Read(.{
 
 const target_session = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT session_ref,workspace_key,next_position,head,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
         history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
@@ -2353,7 +2352,7 @@ pub const InterruptModel = struct {
 };
 
 const decision_action = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_code IS NULL OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_code IS NULL OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id," ++
         "EXISTS(SELECT 1 FROM session_link f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=a.action_id AND f.position IS NOT NULL) AS forwarded " ++
         "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",

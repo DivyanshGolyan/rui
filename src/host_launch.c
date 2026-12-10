@@ -40,7 +40,6 @@ static int kernel_descriptor_ceiling(rlim_t *ceiling) {
 }
 #endif
 
-/* The most descriptors this process may hold: the platform ceiling, capped by the hard limit when finite. */
 static int descriptor_ceiling(const struct rlimit *limit, rlim_t *ceiling) {
     rlim_t top = RLIM_INFINITY;
 #if defined(__APPLE__)
@@ -75,7 +74,6 @@ int rui_raise_descriptor_limit(size_t required) {
     return setrlimit(RLIMIT_NOFILE, &limit) == 0 ? 0 : errno;
 }
 
-/* The most descriptors this process may ever hold, for sizing reserved per-call tables. */
 int rui_descriptor_ceiling(size_t *ceiling) {
     struct rlimit limit;
     if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return errno;
@@ -221,7 +219,6 @@ long rui_write_launch_input(int fd, const unsigned char *data, size_t length) {
     }
     result = pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (failure) return -(long)failure;
-    /* A successful write has already transferred bytes even if restoring the mask fails. */
     return count > 0 || result == 0 ? (long)count : -(long)result;
 }
 

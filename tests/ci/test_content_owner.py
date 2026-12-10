@@ -1,11 +1,3 @@
-"""Only the content owner names the `content` table (#2371).
-
-A database team may delete any content row, so every read of one must answer `Available | Unavailable`. Readers that join
-`content` themselves each had to learn that rule, one fix at a time; src/store/domain/content.zig owns it instead
-(`Field.columns`, `Field.textColumns`, `Field.join`, `content_parts.publicAvailable`). Production SQL elsewhere that names
-the table, or reads its bytes through `@payload`, is held to the shrink-only CONTENT_READERS ratchet below.
-"""
-
 from pathlib import Path
 import re
 import shutil
@@ -49,11 +41,6 @@ def is_test_file(name):
 
 
 def readings(source):
-    """Counts the places production code's SQL names the content table or reads its bytes.
-
-    String literals joined by `++`, and the lines of one multi-line string, read as one SQL text, so splitting
-    "JOIN " ++ "content" across literals or lines still counts. Any other operand reads as a space.
-    """
     tokens = []
     line = 1
     for match in TOKEN.finditer(source):

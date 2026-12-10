@@ -745,7 +745,7 @@ const HeaderContext = struct {
 
     fn field(self: *HeaderContext, names: *const codec_abi.ObservedHeaders, turn_state_sink: ?TurnStateSink, name: []const u8, raw: []const u8, now_seconds: i64) error{ InvalidValue, OutOfMemory }!void {
         const value = std.mem.trim(u8, raw, " \t");
-        // h2 delivers field names lowercase (RFC 9113 8.2.1, enforced by nghttp2).
+        // RFC 9113 8.2.1: field names are lowercase, and nghttp2 enforces it.
         if (std.mem.eql(u8, name, "retry-after")) {
             if (transport_policy.parseRetryAfter(value, now_seconds)) |constraint| switch (constraint) {
                 .delay_ms => |delay| {

@@ -718,7 +718,7 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn listKey(input: vxfw.Event, delivery: app_input.Effects.Delivery) view.Input {
     if (delivery.list_origin and delivery.under == .main and !delivery.pasted and input == .key_press) {
-        // Ghostty can send Option-arrows as the same word-motion keys used by the composer.
+        // Ghostty: can send Option-arrows as word-motion keys.
         const alias: ?keymap.Key = switch (keypress.classify(input.key_press)) {
             .edit => |edit| switch (edit) {
                 .word_left => .alt_left,

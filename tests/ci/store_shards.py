@@ -316,10 +316,10 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
         return run_scoped_engines(binary, arguments, timeout, *split, output)
     started = time.monotonic()
     record = environ.get(live_engines.MYSQL_RECORD)
-    scoped = bool(environ.get("RUI_UNIT_ONLY"))
+    scoped = bool(environ.get("RUI_UNIT_ONLY") or environ.get("RUI_UNIT_NAMES"))
     scoped_mysql = scoped and mode == "run" and bool(environ.get(live_engines.MYSQL_SOCKET))
     count = 1 if scoped else SHARD_COUNT if mode in ("run", "native") else 1
-    if scoped_mysql:
+    if scoped and mode in ("run", "native"):
         inventory_env = dict(environ, RUI_UNIT_SHARD="0/1")
         inventory_env.pop("RUI_UNIT_EXCLUSIVE", None)
         selected = metadata.query(binary, timeout=min(30, timeout), environ=inventory_env)
@@ -435,8 +435,7 @@ def select_workspace(mode, environ, hosted, scratch=RAM_SCRATCH):
 
 
 def run_in_workspace(binary, arguments, timeout, mode, environ, output, scratch):
-    # Zig std.testing.tmpDir uses the child working directory. The hosted
-    # SQLite-only root is self-contained there and keeps its real sync calls.
+    # std.testing: tmpDir uses the child working directory.
     workspace = nullcontext()
     try:
         if scratch is not None:

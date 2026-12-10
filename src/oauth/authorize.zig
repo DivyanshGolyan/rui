@@ -1,7 +1,3 @@
-//! The browser half of an OAuth authorization-code grant with PKCE (RFC 6749 §4.1,
-//! RFC 7636) and a loopback redirect (RFC 8252 §7.3): the attempt's secrets, the
-//! redirect address, the callback's query, and the pages the listener answers with.
-//! Each sign-in (ChatGPT, MCP servers) decides which parameters it sends and checks.
 const std = @import("std");
 const url_value = @import("url");
 
@@ -18,7 +14,7 @@ pub fn secret(random: *const [secret_bytes]u8) Secret {
 const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const challenge_len = std.base64.url_safe_no_pad.Encoder.calcSize(Sha256.digest_length);
 
-/// The S256 code challenge of `verifier` (RFC 7636 §4.2).
+/// RFC 7636 §4.2: the S256 code challenge is BASE64URL(SHA256(verifier)).
 pub fn s256(verifier: []const u8) [challenge_len]u8 {
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(verifier, &digest, .{});
@@ -59,7 +55,6 @@ pub const Query = struct {
     state: ?[]const u8 = null,
     client_id: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
-    /// The issuer that answered (RFC 9207); each sign-in decides whether it checks it.
     iss: ?[]const u8 = null,
 };
 

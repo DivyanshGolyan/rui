@@ -410,7 +410,7 @@ class SeedFixtureTest(unittest.TestCase):
                 self.assertIsNone(run.frame_suspended_host)
                 self.assertIsNone(run._shot_suspended)
                 self.assertEqual(clock.path.read_text(), '2026-01-01 12:00:00\n')
-                resume(run)  # Cleanup after explicit resume must not recover twice.
+                resume(run)
             self.assertEqual(events, [(('request', 'list'), '2026-01-01 12:00:00'),
                                       ('resume', '2026-01-01 11:59:59'),
                                       (('request', 'recover'), '2026-01-01 11:59:59'),

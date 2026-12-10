@@ -13,7 +13,6 @@ const limit = 10;
 
 const main_text = "const shell = @import(\"shell.zig\");\npub fn run() void {\n    shell.go();\n}\n";
 
-/// Eleven decisions, one past the limit.
 const eleven =
     \\    if (n == 1) return 1;
     \\    if (n == 2) return 2;
@@ -28,7 +27,6 @@ const eleven =
     \\    if (n == 11) return 11;
 ;
 
-/// Ten decisions, at the limit.
 const ten =
     \\    if (n == 1) return 1;
     \\    if (n == 2) return 2;
@@ -42,14 +40,12 @@ const ten =
     \\    if (n == 10) return 10;
 ;
 
-/// Six decisions: two functions of six together pass the limit.
 const six = eleven[0 .. 6 * "    if (n == 1) return 1;\n".len];
 
 fn found(arena: Allocator, shell: []const u8) ![]const Diagnostic.Diagnostic {
     return foundWith(arena, shell, "pub fn touch(n: u8) void {\n    _ = n;\n}\n");
 }
 
-/// Findings over `src/shell.zig` and a second file, `src/other.zig`, that the shell may import.
 fn foundWith(arena: Allocator, shell: []const u8, other: []const u8) ![]const Diagnostic.Diagnostic {
     const loaded = try Fixture.load(arena, &.{
         .{ .path = "src/main.zig", .text = main_text },
@@ -84,25 +80,16 @@ test "a function past the limit is flagged only when it does I/O, directly or th
     try expectKeys(arena.allocator(), &.{ "shell.builtinCall", "shell.calls", "shell.direct", "shell.posix", "shell.sqlite" }, "const std = @import(\"std\");\n" ++
         "const c = @import(\"sqlite\");\n" ++
         "pub fn go() void {}\n" ++
-        // `io` value in the parameters.
         "pub fn direct(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ eleven ++ "\n    return 0;\n}\n" ++
-        // At the limit: not flagged.
         "pub fn atLimit(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ ten ++ "\n    return 0;\n}\n" ++
-        // No I/O at all: a core-like function, not flagged.
         "pub fn pure(n: u8) u8 {\n" ++ eleven ++ "\n    return 0;\n}\n" ++
-        // I/O through a first-party call.
         "fn write(io: std.Io) void {\n    _ = io;\n}\n" ++
         "pub fn calls(n: u8) u8 {\n    write(undefined);\n" ++ eleven ++ "\n    return 0;\n}\n" ++
-        // `@call` calls the function it names.
         "pub fn builtinCall(n: u8) u8 {\n    @call(.auto, write, .{undefined});\n" ++ eleven ++ "\n    return 0;\n}\n" ++
-        // Naming an I/O function as a value (a handler, a callback) does not run it: not flagged.
         "const Handler = struct { on: *const fn (std.Io) void };\n" ++
         "pub fn names(n: u8) u8 {\n    const handler: Handler = .{ .on = write };\n    _ = handler;\n" ++ eleven ++ "\n    return 0;\n}\n" ++
-        // An operating-system namespace.
         "pub fn posix(n: u8) u8 {\n    _ = std.posix.getpid();\n" ++ eleven ++ "\n    return 0;\n}\n" ++
-        // A C function.
         "pub fn sqlite(n: u8) u8 {\n    _ = c.step();\n" ++ eleven ++ "\n    return 0;\n}\n" ++
-        // Plain values from std.Io and std.fs.path are not I/O.
         "pub fn values(w: *std.Io.Writer, n: u8) u8 {\n    _ = w;\n    _ = std.fs.path.isAbsolute(\"/\");\n    _ = std.Io.net.Ip4Address.parse(\"1.2.3.4\", 0);\n    _ = std.time.ns_per_ms;\n" ++ eleven ++ "\n    return 0;\n}\n");
 }
 
@@ -119,14 +106,12 @@ test "try, unreachable and passing an error on decide nothing; a switch counts o
     try expectKeys(arena.allocator(), &.{"shell.handles"}, "const std = @import(\"std\");\n" ++
         "pub fn go() void {}\n" ++
         "fn get(io: std.Io) !?u8 {\n    _ = io;\n    return 1;\n}\n" ++
-        // Nine ifs, then nothing that decides: stays at the limit.
         "pub fn plumbs(io: std.Io, n: u8) !u8 {\n" ++ ten["    if (n == 1) return 1;\n".len..] ++
         "\n    const a = (try get(io)) orelse unreachable;\n" ++
         "    const b = get(io) catch unreachable;\n" ++
         "    const d = get(io) catch |err| return err;\n" ++
         "    _ = .{ a, b, d };\n" ++
         "    return switch (n) {\n        0 => 0,\n        1 => 1,\n        2 => 2,\n        else => 3,\n    };\n}\n" ++
-        // The same nine ifs, then two handled failures: past the limit.
         "pub fn handles(io: std.Io, n: u8) !u8 {\n" ++ ten["    if (n == 1) return 1;\n".len..] ++
         "\n    const a = (try get(io)) orelse 0;\n" ++
         "    const b = get(io) catch |err| if (err == error.Overflow) 1 else 2;\n" ++
@@ -140,13 +125,11 @@ test "a catch that only names the failure as its own fact decides nothing; a fal
         "pub fn go() void {}\n" ++
         "fn get(io: std.Io) !u8 {\n    _ = io;\n    return 1;\n}\n" ++
         "fn fallback() u8 {\n    return 0;\n}\n";
-    // Ten ifs, then failures named by enum literals: stays at the limit.
     try expectKeys(arena.allocator(), &.{}, head ++
         "pub fn names(io: std.Io, n: u8) !u8 {\n" ++ ten ++
         "\n    const a = get(io) catch .unreadable;\n" ++
         "    const b = get(io) catch .failed;\n" ++
         "    _ = .{ a, b };\n    return 0;\n}\n");
-    // Ten ifs, then one handler of each other shape: each passes the limit.
     const handlers = [_][]const u8{ "null", "false", "true", "0", "\"none\"", "'x'", "fallback()", "|err| @intFromError(err)", "|err| if (err == error.Overflow) 1 else 2", "(.unreadable)", "undefined" };
     for (handlers) |handler| {
         errdefer std.debug.print("handler: {s}\n", .{handler});
@@ -163,7 +146,6 @@ test "a comptime if, a while (true) and a handler that passes errors on or names
         "pub fn go() void {}\n" ++
         "fn get(io: std.Io) !u8 {\n    _ = io;\n    return 1;\n}\n" ++
         "fn other() void {}\n";
-    // Each shape after ten ifs: a free one keeps the function at the limit, a counted one passes it.
     const Case = struct { shape: []const u8, counts: bool };
     const cases = [_]Case{
         .{ .shape = "if (comptime builtin.os.tag == .linux) other() else other();", .counts = false },
@@ -175,11 +157,9 @@ test "a comptime if, a while (true) and a handler that passes errors on or names
         .{ .shape = "const a = get(io) catch |err| if (err == error.OutOfMemory or err == error.Canceled) return err else .unreadable;\n    _ = a;", .counts = false },
         .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => return err,\n        else => .unreadable,\n    };\n    _ = a;", .counts = false },
         .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => .unreadable,\n        else => .unreadable,\n    };\n    _ = a;", .counts = false },
-        // A runtime condition, a loop that tests, and a runtime if inside a comptime one.
         .{ .shape = "if (n == 0) other();", .counts = true },
         .{ .shape = "while (n == 0) { break; }", .counts = true },
         .{ .shape = "if (comptime builtin.os.tag == .linux) { if (n == 0) other(); }", .counts = true },
-        // Fallback values, a call, two different facts, another error returned, a condition that asks more.
         .{ .shape = "const a = if (get(io)) |v| v else |err| false;\n    _ = .{ a, err };", .counts = true },
         .{ .shape = "const a = if (get(io)) |v| v else |err| if (err == error.OutOfMemory) return err else null;\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| if (err == error.Canceled) .cancelled else .unavailable;\n    _ = a;", .counts = true },
@@ -188,10 +168,8 @@ test "a comptime if, a while (true) and a handler that passes errors on or names
         .{ .shape = "const last = get(io);\n    const a = get(io) catch |err| if (last == error.OutOfMemory) return err else .unreadable;\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => return err,\n        else => blk: {\n            other();\n            break :blk .unreadable;\n        },\n    };\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| if (err == error.OutOfMemory) return err;\n    _ = a;", .counts = true },
-        // Only the free part is free: a decision inside the loop, or in the success branch, still counts.
         .{ .shape = "while (true) { if (n == 0) break; }", .counts = true },
         .{ .shape = "const a = if (get(io)) |v| (if (n == 0) v else 0) else |err| .unreadable;\n    _ = a;", .counts = true },
-        // A switch over something else, or prongs that are no plain errors.
         .{ .shape = "const a = get(io) catch |err| switch (n) {\n        0 => return err,\n        else => .unreadable,\n    };\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => |e| return e,\n        else => .unreadable,\n    };\n    _ = a;", .counts = true },
         .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => return err,\n        else => if (n == 0) .unreadable else .unreadable,\n    };\n    _ = a;", .counts = true },
@@ -239,14 +217,12 @@ test "an I/O helper that only one I/O function in its file calls counts toward t
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const io_fn = "pub fn go() void {}\nconst std = @import(\"std\");\n";
-    // Split in two, then in three: the decisions still add up on the caller, and no helper is flagged alone.
     try expectKeys(arena.allocator(), &.{ "shell.chain", "shell.split" }, io_fn ++
         "fn part(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n" ++
         "pub fn split(io: std.Io, n: u8) u8 {\n    _ = part(io, n);\n" ++ six ++ "\n    return 0;\n}\n" ++
         "fn leaf(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six[0 .. 4 * "    if (n == 1) return 1;\n".len] ++ "\n    return 0;\n}\n" ++
         "fn middle(io: std.Io, n: u8) u8 {\n    _ = leaf(io, n);\n" ++ six[0 .. 4 * "    if (n == 1) return 1;\n".len] ++ "\n    return 0;\n}\n" ++
         "pub fn chain(io: std.Io, n: u8) u8 {\n    _ = middle(io, n);\n" ++ six[0 .. 4 * "    if (n == 1) return 1;\n".len] ++ "\n    return 0;\n}\n");
-    // A helper two functions call, a helper with no I/O, and the handlers of a switch stand on their own.
     try expectKeys(arena.allocator(), &.{}, io_fn ++
         "fn shared(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n" ++
         "pub fn first(io: std.Io, n: u8) u8 {\n    _ = shared(io, n);\n" ++ six ++ "\n    return 0;\n}\n" ++
@@ -295,24 +271,19 @@ test "folding over the rest of the call shapes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const head = "pub fn go() void {}\nconst std = @import(\"std\");\n";
-    // Helpers that only call each other: the first stands and carries both.
     try expectKeys(arena.allocator(), &.{"shell.ping"}, head ++
         "fn ping(io: std.Io, n: u8) u8 {\n    _ = pong(io, n);\n" ++ six ++ "\n    return 0;\n}\n" ++
         "fn pong(io: std.Io, n: u8) u8 {\n    _ = ping(io, n);\n" ++ six ++ "\n    return 0;\n}\n");
-    // A function that calls itself is its own count.
     try expectKeys(arena.allocator(), &.{"shell.again"}, head ++
         "pub fn again(io: std.Io, n: u8) u8 {\n    _ = again(io, n);\n" ++ eleven ++ "\n    return 0;\n}\n");
-    // A method's helper method folds into it, through `self.`.
     try expectKeys(arena.allocator(), &.{"shell.Job.run"}, head ++
         "pub const Job = struct {\n    io: std.Io,\n" ++
         "    fn part(self: *Job, n: u8) u8 {\n        _ = self.io;\n" ++ six ++ "\n        return 0;\n    }\n" ++
         "    pub fn run(self: *Job, n: u8) u8 {\n        _ = self.part(n);\n" ++ six ++ "\n        return 0;\n    }\n};\n");
-    // A function also named as a value stands alone.
     try expectKeys(arena.allocator(), &.{}, head ++
         "fn handler(io: std.Io, n: u8) u8 {\n    _ = io;\n" ++ six ++ "\n    return 0;\n}\n" ++
         "pub const table = [_]*const fn (std.Io, u8) u8{handler};\n" ++
         "pub fn caller(io: std.Io, n: u8) u8 {\n    _ = handler(io, n);\n" ++ six ++ "\n    return 0;\n}\n");
-    // A prong that does more than hand the case on is no dispatch: its callee folds into the switch.
     try expectKeys(arena.allocator(), &.{"shell.block"}, head ++
         "fn step(io: std.Io, n: u8) !void {\n    _ = io;\n" ++ six ++ "\n}\n" ++
         "pub fn block(io: std.Io, n: u8) !void {\n" ++ six ++ "\n    switch (n) {\n        0 => {\n            try step(io, n);\n        },\n        else => {},\n    }\n}\n");

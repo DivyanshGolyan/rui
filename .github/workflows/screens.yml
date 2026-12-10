@@ -1,7 +1,4 @@
 name: Screens
-# Captures the frames states a ready PR's `Screens:` line names, on every push, beside the tests:
-# one runner builds the head, captures each state in its own fresh run and publishes them through
-# verify-rui publish, whose screens-comment.yml posts the comment admission reads.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
@@ -11,7 +8,6 @@ permissions:
   pull-requests: read
   actions: write
 
-# Captures restore main's build caches and never publish them.
 cache-mode: read
 
 jobs:
@@ -19,7 +15,6 @@ jobs:
     if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'edited' || github.event.changes.body != null) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # On the job, so an event whose job is skipped (a title edit) never cancels a running capture.
     concurrency:
       group: screens-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -85,7 +80,6 @@ jobs:
         if: ${{ steps.select.outputs.states != '' }}
         env:
           STATES: ${{ steps.select.outputs.states }}
-          # The runner is a fresh single-use account with no other Rui Hosts.
           VERIFY_RUI_UPGRADE_FIXTURE_USER: runner
         run: |
           set -euo pipefail
@@ -94,11 +88,9 @@ jobs:
           .claude/skills/verify-rui/scripts/verify-rui frames "$HEAD_SHA" --only "$STATES" \
             --sizes 140x40,46x30 --jobs "$(nproc)" --out "$out"
       - name: Publish the screens
-        # Only a capture where every named state passed is published, so a failed state leaves admission red.
         if: ${{ steps.select.outputs.states != '' }}
         env:
           OUT: ${{ steps.frames.outputs.out }}
-          # Images go to the public rui-screens R2 bucket and are kept for good; pr-screens holds the manifests.
           RUI_SCREENS_MEDIA_URL: ${{ vars.RUI_SCREENS_MEDIA_URL }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_SCREENS_ACCESS_KEY_ID: ${{ secrets.R2_SCREENS_ACCESS_KEY_ID }}

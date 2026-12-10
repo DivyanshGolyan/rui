@@ -120,7 +120,7 @@ class CheckpointTests(unittest.TestCase):
                     (root / "h" / "manifest").write_bytes(b"warm from prior arm")
                     (root / "b" / "builtin.zig").write_bytes(b"rewritten builtin")
                     (root / "new-namespace").mkdir()
-                # Zig atomically rewrites this known direct-hash generated input.
+                # Zig: this known direct-hash generated input is rewritten atomically.
                 generated = fixture.mutable / "dependencies.zig"
                 replacement = generated.with_suffix(".tmp")
                 replacement.write_bytes(b"rewritten generated input")

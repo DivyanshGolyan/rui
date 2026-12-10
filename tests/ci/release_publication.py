@@ -158,7 +158,7 @@ def _guard_target(version, sha, record):
         raise SystemExit(f"v{version} tag points to {tag_sha}, not {sha}")
     if record is not None:
         if record["draft"]:
-            # Draft releases need not create their tag until they become public.
+            # GitHub: a draft release need not create its tag until it becomes public.
             if record.get("target_commitish") != sha:
                 raise SystemExit(f"v{version} draft target is not immutable SHA {sha}")
         elif tag_sha is None:

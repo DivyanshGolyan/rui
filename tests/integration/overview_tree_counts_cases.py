@@ -30,7 +30,6 @@ def wait_state(w, session, kind):
 
 
 def cases():
-    """SUI-121 a listing delta re-sends a creator whose descendant count changed, counting archived ones only on request."""
     model = "gpt-6-luna"
     middle_task, leaf_task, sibling_task = "Middle branch", "Leaf behind middle", "Visible sibling"
 

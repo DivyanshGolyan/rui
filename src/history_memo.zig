@@ -4,6 +4,7 @@ const protocol = @import("protocol.zig");
 const named_scratch = @import("named_scratch.zig");
 const codecs = @import("codecs.zig");
 const replay_binding = @import("replay_binding.zig");
+const Reserved = @import("os").reserved.Reserved;
 
 pub const default_byte_limit: u64 = 1024 * 1024 * 1024;
 
@@ -145,7 +146,7 @@ pub const Table = struct {
         }
 
         pub fn eql(self: SessionAdapter, session: []const u8, slot: u32) bool {
-            const same = self.table.entries[slot].memo.?.key.session.eql(session);
+            const same = self.table.entries()[slot].memo.?.key.session.eql(session);
             if (builtin.is_test) {
                 if (same) self.table.touches += 1;
             }
@@ -153,7 +154,7 @@ pub const Table = struct {
         }
     };
 
-    entries: []Entry = &.{},
+    region: Reserved(Entry) = .empty,
     byte_limit: u64 = default_byte_limit,
     scratch_path: []const u8 = "",
     bytes: u64 = 0,
@@ -164,18 +165,29 @@ pub const Table = struct {
     index: std.HashMapUnmanaged(u32, void, SessionContext, std.hash_map.default_max_load_percentage) = .{},
     touches: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
-    pub fn of(entries: []Entry, scratch_path: []const u8) Table {
-        var table: Table = .{ .scratch_path = scratch_path };
-        table.extend(entries);
+    pub fn reserve(calls: usize, scratch_path: []const u8) !Table {
+        return .{ .region = try .reserve(calls), .scratch_path = scratch_path };
+    }
+
+    pub fn of(given: []Entry, scratch_path: []const u8) Table {
+        var table: Table = .{ .region = .fixed(given), .scratch_path = scratch_path };
+        table.admit(0);
         return table;
     }
 
-    pub fn extend(self: *Table, entries: []Entry) void {
-        const old = self.entries.len;
-        std.debug.assert(entries.len >= old);
-        self.entries = entries;
-        for (old..entries.len) |slot| {
-            entries[slot] = .{};
+    pub fn grow(self: *Table, count: usize) !void {
+        const old = self.entries().len;
+        try self.region.grow(count);
+        self.admit(old);
+    }
+
+    pub fn entries(self: *const Table) []Entry {
+        return self.region.usable();
+    }
+
+    fn admit(self: *Table, from: usize) void {
+        for (self.entries()[from..], from..) |*entry, slot| {
+            entry.* = .{};
             self.attach(.free, @intCast(slot));
         }
     }
@@ -186,7 +198,7 @@ pub const Table = struct {
 
     pub fn held(self: *Table, session: []const u8) ?Memo {
         const slot = self.sessionSlot(session) orelse return null;
-        return self.entries[slot].memo.?;
+        return self.entries()[slot].memo.?;
     }
 
     pub fn open(self: *Table, io: std.Io, memo: *const Memo) ?std.Io.File {
@@ -212,10 +224,10 @@ pub const Table = struct {
     pub fn begin(self: *Table, io: std.Io, next: Memo, span_start: u64, prefix: ?*const Prefix) ?Write {
         self.sweepStranded(io);
         const current = self.sessionSlot(next.key.session.slice());
-        const held_memo: ?*const Memo = if (current) |slot| &self.entries[slot].memo.? else null;
+        const held_memo: ?*const Memo = if (current) |slot| &self.entries()[slot].memo.? else null;
         if (prefix) |value| std.debug.assert(held_memo != null and held_memo.?.identical(&value.memo));
         const resumed: Resume = .from(held_memo, prefix);
-        if (self.entries.len == 0) return null;
+        if (self.entries().len == 0) return null;
         if (next.length > self.byte_limit) {
             if (current) |stale| _ = self.drop(io, stale);
             return null;
@@ -223,7 +235,7 @@ pub const Table = struct {
         const slot = current orelse self.free.head orelse self.stranded.head orelse self.lru.head orelse return null;
         self.unhold(slot);
         self.park(.writing, slot);
-        const old = self.entries[slot].file_bytes;
+        const old = self.entries()[slot].file_bytes;
         const peak = @max(old, next.length);
         while (self.bytes - old + peak > self.byte_limit) {
             const victim = self.lru.head orelse {
@@ -231,13 +243,13 @@ pub const Table = struct {
                 return null;
             };
             _ = self.drop(io, victim);
-            if (self.entries[victim].file_bytes != 0) {
+            if (self.entries()[victim].file_bytes != 0) {
                 _ = self.drop(io, slot);
                 return null;
             }
         }
         self.bytes = self.bytes - old + peak;
-        self.entries[slot].file_bytes = peak;
+        self.entries()[slot].file_bytes = peak;
         var write: Write = .{
             .slot = slot,
             .file = undefined,
@@ -272,14 +284,14 @@ pub const Table = struct {
         std.debug.assert(write.done());
         write.file.close(io);
         const slot = write.slot;
-        std.debug.assert(self.entries[slot].place == .writing and self.entries[slot].memo == null);
-        const ctx: SessionContext = .{ .entries = self.entries };
+        std.debug.assert(self.entries()[slot].place == .writing and self.entries()[slot].memo == null);
+        const ctx: SessionContext = .{ .entries = self.entries() };
         self.index.ensureUnusedCapacityContext(std.heap.c_allocator, 1, ctx) catch {
             _ = self.drop(io, slot);
             return;
         };
         self.bytes -= write.peak - write.memo.length;
-        const entry = &self.entries[slot];
+        const entry = &self.entries()[slot];
         entry.file_bytes = write.memo.length;
         entry.memo = write.memo;
         entry.memo.?.digest = write.hasher.final();
@@ -297,6 +309,7 @@ pub const Table = struct {
         while (self.lru.head) |slot| _ = self.drop(io, slot);
         self.sweepStranded(io);
         self.index.deinit(std.heap.c_allocator);
+        self.region.release();
         self.* = .{};
     }
 
@@ -304,14 +317,14 @@ pub const Table = struct {
 
     fn slotOf(self: *Table, memo: *const Memo) ?u32 {
         const slot = self.sessionSlot(memo.key.session.slice()) orelse return null;
-        return if (self.entries[slot].memo.?.identical(memo)) slot else null;
+        return if (self.entries()[slot].memo.?.identical(memo)) slot else null;
     }
 
     fn sweepStranded(self: *Table, io: std.Io) void {
         const last = self.stranded.tail orelse return;
         var cursor = self.stranded.head;
         while (cursor) |slot| {
-            const next = self.entries[slot].links.next;
+            const next = self.entries()[slot].links.next;
             _ = self.drop(io, slot);
             if (slot == last) break;
             cursor = next;
@@ -319,11 +332,11 @@ pub const Table = struct {
     }
 
     fn unhold(self: *Table, slot: u32) void {
-        if (self.entries[slot].place == .held) {
-            const ctx: SessionContext = .{ .entries = self.entries };
+        if (self.entries()[slot].place == .held) {
+            const ctx: SessionContext = .{ .entries = self.entries() };
             std.debug.assert(self.index.removeContext(slot, ctx));
         }
-        self.entries[slot].memo = null;
+        self.entries()[slot].memo = null;
     }
 
     fn park(self: *Table, place: Place, slot: u32) void {
@@ -333,18 +346,18 @@ pub const Table = struct {
 
     fn attach(self: *Table, place: Place, slot: u32) void {
         const list = self.listOf(place);
-        const entry = &self.entries[slot];
+        const entry = &self.entries()[slot];
         entry.place = place;
         entry.links = .{ .prev = list.tail, .next = null };
-        if (list.tail) |tail| self.entries[tail].links.next = slot else list.head = slot;
+        if (list.tail) |tail| self.entries()[tail].links.next = slot else list.head = slot;
         list.tail = slot;
     }
 
     fn detach(self: *Table, slot: u32) void {
-        const entry = &self.entries[slot];
+        const entry = &self.entries()[slot];
         const list = self.listOf(entry.place);
-        if (entry.links.prev) |prev| self.entries[prev].links.next = entry.links.next else list.head = entry.links.next;
-        if (entry.links.next) |next| self.entries[next].links.prev = entry.links.prev else list.tail = entry.links.prev;
+        if (entry.links.prev) |prev| self.entries()[prev].links.next = entry.links.next else list.head = entry.links.next;
+        if (entry.links.next) |next| self.entries()[next].links.prev = entry.links.prev else list.tail = entry.links.prev;
         entry.links = .{};
     }
 
@@ -382,7 +395,7 @@ pub const Table = struct {
 
     fn drop(self: *Table, io: std.Io, slot: u32) ?std.Io.File {
         self.unhold(slot);
-        const entry = &self.entries[slot];
+        const entry = &self.entries()[slot];
         if (entry.file_bytes != 0) {
             var path_buffer: [path_capacity]u8 = undefined;
             const file_path = self.filePath(&path_buffer, slot) catch {
@@ -631,7 +644,7 @@ test "a write in progress keeps its slot while other Preparations begin, sweep a
     try std.testing.expect(third.slot != first.slot);
     try std.testing.expectEqual(@as(?u32, null), table.sessionSlot("b"));
     table.abandon(std.testing.io, &third);
-    try std.testing.expectEqual(Table.Place.writing, table.entries[first.slot].place);
+    try std.testing.expectEqual(Table.Place.writing, table.entries()[first.slot].place);
     var window: [8]u8 = undefined;
     while (!first.done()) _ = try table.writeChunk(std.testing.io, &first, request, 3, &window);
     table.commit(std.testing.io, &first);
@@ -646,12 +659,12 @@ test "memo slots grow past the first size and keep held Sessions findable" {
     const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
     defer request.close(std.testing.io);
     try request.writePositionalAll(std.testing.io, "abcd", 0);
-    var all: [70]Table.Entry = @splat(.{});
-    var table = Table.of(all[0..2], root);
+    var table = try Table.reserve(70, root);
     defer table.deinit(std.testing.io);
+    try table.grow(2);
     try testKeep(&table, try testMemo("a", "m", null, 2, 1), request, 0, null);
     try testKeep(&table, try testMemo("b", "m", null, 2, 1), request, 1, null);
-    table.extend(&all);
+    try table.grow(70);
     for (0..68) |index| {
         var name_buffer: [16]u8 = undefined;
         const session = try std.fmt.bufPrint(&name_buffer, "s{d}", .{index});

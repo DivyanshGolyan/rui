@@ -232,22 +232,15 @@ def _clike(source, *, raw_strings, regexes, templates):
     spans = []
     stack = []
     last = ""
-    exported = body = declared = False
-    nest = 0
     i, n = 0, len(source)
     while i < n:
         c = source[i]
         if c.isspace():
             i += 1
-            continue
-        if (i == 0 or source[i - 1] == "\n") and not source.startswith(("//", "/*"), i):
-            if _word(source, i) == "export":
-                exported, body, declared, nest = True, False, False, 0
-        if source.startswith("//", i):
+        elif source.startswith("//", i):
             end = source.find("\n", i)
             end = n if end < 0 else end
-            facts = _export_facts(source, end, stack)
-            spans.append(_Span(i, end, "line", (source[i + 2:end].strip(),), facts, "line//"))
+            spans.append(_Span(i, end, "line", (source[i + 2:end].strip(),), frozenset(), "line//"))
             i = end
         elif source.startswith("/*", i):
             end = source.find("*/", i + 2)
@@ -256,47 +249,29 @@ def _clike(source, *, raw_strings, regexes, templates):
             end += 2
             text = source[i:end]
             doc = text.startswith("/**") and text != "/**/"
-            width = 3 if doc else 2
-            facts = _export_facts(source, end, stack)
-            spans.append(_Span(i, end, "doc" if doc else "block", _block_prose(text, width), facts, None))
+            spans.append(_Span(i, end, "doc" if doc else "block", _block_prose(text, 3 if doc else 2), frozenset(), None))
             i = end
         elif c in "\"'" or (c == "`" and raw_strings):
             i = _literal_end(source, i)
             last = "v"
-        elif c == "`" and templates:
+        elif (c == "`" and templates) or (c == "}" and stack[-1:] == ["template"]):
+            if c == "}":
+                stack.pop()
             i, opened = _template_end(source, i + 1)
             if opened:
-                stack.append(("template", False))
-            last = "{" if opened else "v"
-        elif c == "}" and stack and stack[-1][0] == "template":
-            stack.pop()
-            i, opened = _template_end(source, i + 1)
-            if opened:
-                stack.append(("template", False))
+                stack.append("template")
             last = "{" if opened else "v"
         elif c == "/" and regexes and (last == "" or last in REGEX_PREV or last in REGEX_WORDS):
             i = _regex_end(source, i + 1)
             last = "v"
         elif c.isalnum() or c in "_$":
             last = _word(source, i)
-            if last == "function" and not declared:
-                body = True
             i += len(last)
         else:
-            if c in "([":
-                nest += 1
-            elif c in ")]":
-                nest = max(nest - 1, 0)
-            elif c == "{":
-                top = not stack and not nest
-                stack.append(("{", top and not declared and exported and not body))
-                declared = declared or top
+            if c == "{":
+                stack.append("{")
             elif c == "}" and stack:
                 stack.pop()
-            elif c == ";" and not stack and not nest:
-                exported = body = declared = False
-            elif c == "=" and source.startswith("=>", i) and not declared:
-                body = True
             last = c
             i += 1
     return spans
@@ -486,30 +461,6 @@ SCANNERS = {
     "shell": _shell,
     "yaml": _yaml,
 }
-
-
-def _export_facts(source, end, stack):
-    k = _next_code(source, end)
-    head = source[source.rfind("\n", 0, k) + 1:k]
-    starts_export = not head.strip() and _word(source, k) == "export"
-    member = len(stack) == 1 and stack[0][1]
-    return frozenset({"on_export"}) if starts_export or member else frozenset()
-
-
-def _next_code(source, i):
-    n = len(source)
-    while i < n:
-        if source[i].isspace():
-            i += 1
-        elif source.startswith("//", i):
-            end = source.find("\n", i)
-            i = n if end < 0 else end
-        elif source.startswith("/*", i):
-            end = source.find("*/", i + 2)
-            i = n if end < 0 else end + 2
-        else:
-            break
-    return i
 
 
 def _word(source, i):

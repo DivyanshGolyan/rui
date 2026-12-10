@@ -80,7 +80,7 @@ export interface ListActivityOptions extends WatchOptions {
 type CamelKey<Key extends string> = Key extends `${infer Head}_${infer Tail}` ? `${Head}${Capitalize<CamelKey<Tail>>}` : Key;
 type CamelRow<Payload> = { [Key in keyof Payload as Key extends "session" ? "sessionId" : Key extends string ? CamelKey<Key> : Key]: Payload[Key] };
 
-type EntryText = {
+export type EntryText = {
 	/** The row's text, when this kind carries it and it fits inline. */
 	text?: string;
 	/** Text exceeds 16 KiB: use `session.readContent(entry)`. */

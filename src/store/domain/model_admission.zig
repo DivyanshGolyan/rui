@@ -993,10 +993,12 @@ const within_pressure = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
 
+const parts_corrected_history_sql = "(" ++ historyBytesSql("@session(?1)", "?2", "coalesce(sum(c.byte_length),0)") ++ "-?6+?7)";
+
 const within_compound_pressure = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", "(" ++ historyBytesSql("@session(?1)", "?2", "coalesce(sum(c.byte_length),0)") ++ "-?6+?7)", null, null) ++ "<?5",
+        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", parts_corrected_history_sql, null, null) ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });

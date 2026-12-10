@@ -8,7 +8,7 @@ pub const Stage = union(enum) {
     finished: Operation,
 };
 
-pub const Effect = enum { none, start_check, start_install, cancel_worker, finish, abandon };
+pub const Effect = union(enum) { none, start: Operation, cancel_worker, finish, abandon };
 
 pub const Lifecycle = struct {
     stage: Stage = .idle,
@@ -27,7 +27,7 @@ pub const Lifecycle = struct {
             .begin => {
                 std.debug.assert(self.stage == .idle);
                 self.stage = if (self.cancelling) .{ .finished = .check } else .{ .running = .check };
-                return if (self.cancelling) .finish else .start_check;
+                return if (self.cancelling) .finish else .{ .start = .check };
             },
             .start_failed => {
                 self.stage = .{ .finished = self.operation() };
@@ -37,7 +37,7 @@ pub const Lifecycle = struct {
                 std.debug.assert(self.stage == .running);
                 const installs = self.stage.running == .check and joined.installs and !self.cancelling;
                 self.stage = if (installs) .{ .running = .install } else .{ .finished = self.operation() };
-                return if (installs) .start_install else .finish;
+                return if (installs) .{ .start = .install } else .finish;
             },
             .cancel => {
                 if (self.stage == .finished) return .none;
@@ -90,7 +90,7 @@ test "an Upgrade run's lifecycle over every stage, stop and event" {
                 try std.testing.expectEqual(Effect.finish, effect);
                 try std.testing.expectEqual(Stage{ .finished = .check }, life.stage);
             } else {
-                try std.testing.expectEqual(Effect.start_check, effect);
+                try std.testing.expectEqual(Effect{ .start = .check }, effect);
                 try std.testing.expectEqual(Stage{ .running = .check }, life.stage);
             },
             .start_failed => {
@@ -98,7 +98,7 @@ test "an Upgrade run's lifecycle over every stage, stop and event" {
                 try std.testing.expectEqual(Stage{ .finished = before.operation() }, life.stage);
             },
             .joined => |joined| if (stage.running == .check and joined.installs and !cancelling) {
-                try std.testing.expectEqual(Effect.start_install, effect);
+                try std.testing.expectEqual(Effect{ .start = .install }, effect);
                 try std.testing.expectEqual(Stage{ .running = .install }, life.stage);
             } else {
                 try std.testing.expectEqual(Effect.finish, effect);
@@ -106,7 +106,7 @@ test "an Upgrade run's lifecycle over every stage, stop and event" {
             },
             .cancel => {
                 try std.testing.expectEqual(stage != .finished or cancelling, life.cancelling);
-                try std.testing.expectEqual(if (stage == .running) Effect.cancel_worker else Effect.none, effect);
+                try std.testing.expectEqual(@as(Effect, if (stage == .running) .cancel_worker else .none), effect);
                 try std.testing.expectEqual(stage, life.stage);
             },
             .settle => if (stage == .running) {

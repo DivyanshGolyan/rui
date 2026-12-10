@@ -87,7 +87,6 @@ fn use(storage: *Store) !void {
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{database(storage)}));
 }
 
-/// Claim the pooled database for the test directory at `path`, creating or emptying it as needed.
 pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -136,8 +135,6 @@ pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
     return fresh_name;
 }
 
-/// Copy a committed, current-schema fixture into an independent pooled database
-/// for the test directory `tmp`, and return that database's name.
 pub fn forkCurrent(source: *Store, tmp: *std.testing.TmpDir, io: std.Io) ![40]u8 {
     var path_buffer: [protocol.max_store_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(io, &path_buffer);
@@ -196,7 +193,6 @@ pub fn installBuiltFixture(io: std.Io, name: []const u8) !void {
     try installFixture(name);
 }
 
-/// The MySQL target that opens the pooled database `name` as the conformance user.
 pub fn target(name: []const u8) !Target {
     const config = (try dialect.rootConfig()).?;
     return .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } };
@@ -250,8 +246,6 @@ pub fn exec(storage: *Store, comptime sql: []const u8, args: anytype) !void {
 }
 
 pub fn execWithoutForeignKeys(storage: *Store, comptime sql: []const u8, args: anytype) !void {
-    // The fixture grammar excludes schema and session changes. A pooled reset
-    // can remove these rows without recreating the schema and its triggers.
     _ = comptime rsql.fixtureTemplate(sql);
     return execFixture(storage, sql, args, true);
 }
@@ -295,7 +289,6 @@ fn readU64(source: *wire.Connection) !u64 {
     return result orelse error.QueryFailed;
 }
 
-/// The engine-side touch oracle (`engine/Mysql.zig`) queries through this root connection under this lock.
 pub fn touchOracle() @import("Store.zig").TestingOracle {
     return .{ .lock = lockRoot, .unlock = unlockRoot, .connection = connection };
 }
@@ -464,9 +457,6 @@ pub fn plan(storage: *Store, comptime sql: []const u8, args: anytype, out: []u8)
     return text;
 }
 
-/// Reads every plan row into `out`, each ended by a newline. EXPLAIN FORMAT=TREE sends the whole tree as one value of any
-/// length, so the value streams straight into `out`; the result is always drained, so a refused or oversized plan
-/// leaves the connection ready for the next statement.
 fn readPlan(source: *wire.Connection, out: []u8) ![]const u8 {
     var length: usize = 0;
     var failure: ?anyerror = null;
@@ -564,7 +554,6 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
     const name_buffer = try acquireDatabase(path[0..try tmp.dir.realPath(io, &path)], io);
     const name = std.mem.sliceTo(&name_buffer, 0);
     try std.testing.expect(!std.mem.eql(u8, name, database(&source)));
-    // The store row insert succeeds, then the already occupied content keys refuse the copy.
     var sql: [256]u8 = undefined;
     {
         mutex.lockUncancelable(io);
@@ -725,7 +714,6 @@ fn refusesMetadata(name: []const u8, selector: []const u8, expected: anyerror) !
     try expectLockFree(name);
 }
 
-/// Sets whether the current database's store row CHECKs are enforced, so a test can write what a plain-form Store takes.
 fn storeChecks(comptime enforced: bool) []const u8 {
     return "SET @rui_checks=(SELECT CONCAT('ALTER TABLE store ',GROUP_CONCAT(CONCAT('ALTER CHECK `',CONSTRAINT_NAME,'` " ++
         (if (enforced) "ENFORCED" else "NOT ENFORCED") ++ "'))) FROM information_schema.TABLE_CONSTRAINTS " ++
@@ -795,7 +783,6 @@ test "store.mysql live store row failures precede ownership writes" {
     defer mutex.unlock(std.testing.io);
     var buffer: [512]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
-    // A plain-form Store, as production creates, has no CHECK to stop these values.
     try run("CREATE TEMPORARY TABLE store_saved AS SELECT * FROM store;" ++ comptime storeChecks(false));
     const cases = .{
         .{ "UPDATE store SET format=1", error.StoreSchemaBehind },
@@ -833,7 +820,6 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     defer mutex.unlock(std.testing.io);
     var buffer: [128]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
-    // A database team deletes the store row (#2371); the next open writes it again.
     try run("DELETE FROM store;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
     {
         defer run("DROP TRIGGER refuse_owner_update") catch @panic("cannot restore ownership updates");
@@ -1028,8 +1014,6 @@ fn storeHistoryReads(storage: *Store) !HistoryReads {
     defer mutex.unlock(std.testing.io);
     const observer = try connection();
     var buffer: [512]u8 = undefined;
-    // These are the two tables whose history grows between samples. The
-    // separate fixture connection observes them without reading Store rows.
     try observer.query(try std.fmt.bufPrint(
         &buffer,
         "SELECT COALESCE(SUM(CASE WHEN OBJECT_NAME='turn' THEN COUNT_READ END),0) AS turns," ++
@@ -1086,7 +1070,6 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             const before = try storeHistoryReads(&storage);
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
             cost.* = (try storeHistoryReads(&storage)).since(before);
-            // Both counters must observe a real scan of their full history.
             const scan_before = try storeHistoryReads(&storage);
             try rawExec(&storage, "SELECT SUM(turn_id) FROM turn FORCE INDEX(PRIMARY);" ++
                 "SELECT SUM(admission_id) FROM admission FORCE INDEX(PRIMARY)");
@@ -1578,7 +1561,6 @@ test "store.mysql live a lone write's message carries the dispatch survey the Ho
     storage.queue().release();
     for (threads) |thread| thread.join();
     for (writers) |writer| try writer.result;
-    // A batch of other threads' writes carries the survey on its COMMIT too, so dispatch sends nothing.
     before = queries.*;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expectEqual(before, queries.*);
@@ -1627,8 +1609,6 @@ test "store.mysql live a held write keeps its message whole whether or not the b
     defer storage.close() catch unreachable;
     const queries = &storage.engine.mysql.state.connection.queries;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    // The execution loop defers its commits, so every write below joins one open group: the first
-    // opens it, and each later one writes under its own savepoint.
     const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
     var id: u64 = 9000950;
@@ -1651,7 +1631,6 @@ test "store.mysql live a held write keeps its message whole whether or not the b
     try std.testing.expect(carried[0] and carried[1]);
     try storage.closeGroup();
     try std.testing.expect(!storage.engine.inTransaction());
-    // Every held write landed whole with the group's COMMIT, whether its survey rode or was cut.
     try std.testing.expectEqual(id - 9000950, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id>=?1", .{9000950}));
 }
 

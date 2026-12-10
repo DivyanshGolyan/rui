@@ -1830,8 +1830,7 @@ test "Store failure diagnostics retain stage and error without changing replies 
             };
             try std.testing.expect(reply == .infrastructure_failure);
             try std.testing.expect(storage.isFenced());
-            try std.testing.expectEqual(.none, storage.batch);
-            try std.testing.expect(!storage.savepoint);
+            try std.testing.expect(storage.batch == .none);
             try std.testing.expectEqual(@as(usize, 0), storage.identities().admitted_len);
             try std.testing.expectEqual(@as(u64, 0), storage.identities().second);
             try std.testing.expect(!storage.engine.inTransaction());

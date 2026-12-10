@@ -7,7 +7,7 @@ const model_capability = @import("../model_capability.zig");
 const provider_name = @import("../provider_name.zig");
 const rsql = @import("rsql.zig");
 const sqlite_cell = @import("sqlite_cell.zig");
-const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const store_schema = @import("schema.zig");
 const change_ring = @import("../change_ring.zig");
 pub const c = @import("sqlite");
@@ -164,8 +164,9 @@ pub fn dbConfig(database: *c.sqlite3, operation: c_int, value: c_int) !void {
 }
 
 pub const touch_oracle_tables = .{
-    "session",    "session_revision", "admission",          "turn",              "command",
-    "model_call", "action_operation", "conversation_entry", "model_output_item", "context_capture",
+    "session",       "session_revision", "admission",          "turn",              "command",
+    "model_call",    "action_operation", "conversation_entry", "model_output_item", "context_capture",
+    "session_state",
 };
 
 pub fn createTouchOracleForTesting(database: *c.sqlite3) !void {
@@ -400,7 +401,7 @@ pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row, head
         var cells: [sqlite_cell.width(Field)]sqlite_cell.Cell = undefined;
         for (&cells, 0..) |*cell, offset| cell.* = try readCell(statement, column + @as(c_int, @intCast(offset)));
         try sqlite_cell.decode(Field, &cells, &@field(row, name));
-        if (Field == rsql.SessionHead) rsql.HeadsRead.recordInto(heads, &@field(row, name).ref, session_head.encoding.decode(columnBytes(statement, column + 3)));
+        if (Field == rsql.SessionHead) rsql.HeadsRead.recordInto(heads, &@field(row, name).ref, session_state.detail.decode(columnBytes(statement, column + 3)));
         column += cells.len;
     }
 }

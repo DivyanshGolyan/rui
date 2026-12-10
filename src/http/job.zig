@@ -20,8 +20,8 @@ pub fn Job(comptime Work: type) type {
                 return null;
             };
             self.* = .{ .mutex = .{}, .references = 2, .state = .running, .waker = waker, .work = work };
-            // The libc default stack: glibc sizes it around static TLS, which a
-            // fixed small size would not. Only the pages the work touches count.
+            // glibc: sizes the libc default stack around static TLS. Only the pages
+            // a thread touches are resident.
             var thread: std.c.pthread_t = undefined;
             if (std.c.pthread_create(&thread, null, run, self) != .SUCCESS) {
                 self.free();

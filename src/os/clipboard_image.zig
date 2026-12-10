@@ -46,8 +46,7 @@ fn validImage(bytes: []const u8) bool {
     return true;
 }
 
-/// Clipboards a Linux process can read, from its environment. Under WSL the Windows clipboard is the user's
-/// clipboard: WSLg hands its images to Wayland only as BMP, and Windows Terminal keeps Ctrl+V for text.
+/// WSLg: hands Windows clipboard images to Wayland only as BMP, and Windows Terminal keeps Ctrl+V for text.
 const Sources = struct {
     windows: bool,
     wayland: bool,
@@ -65,7 +64,7 @@ const Sources = struct {
         return self.windows or self.wayland or self.x11;
     }
 
-    /// A cold powershell.exe start from WSL takes over a second.
+    /// WSL: a cold powershell.exe start takes over a second.
     fn deadline(self: Sources) std.Io.Duration {
         return .fromMilliseconds(if (self.windows) 5000 else 1000);
     }

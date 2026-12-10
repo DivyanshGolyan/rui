@@ -77,8 +77,6 @@ class RepositoryTest(unittest.TestCase):
 
 
 class GitHub:
-    """REST collections and immutable resources have independent visibility."""
-
     def __init__(self):
         self.records = {}
         self.files = {}

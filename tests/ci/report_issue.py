@@ -58,20 +58,20 @@ STATE = re.compile(r"<!-- ci-signature: (\{.*?\}) -->")
 STAMP = re.compile(r"^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ", re.M)
 FIXTURE = re.compile(r'^\s*run_case \S+ (\S+) [^\n]*?"\$directory/(?!host_process\.py")([^"]+)"', re.M)
 RECORD = re.compile(r"^([a-z0-9-]+) (passed|failed): exit=\d+.*$", re.M)
-# Zig prints "failed command:" for any step with stderr, passing or not; only an
-# exit or signal line before it marks the step failed. A standalone gate names
-# its script there.
+# Zig: "failed command:" follows any step with stderr, passing or not; only an exit or signal line
+# before it marks the step failed.
 COMMAND = re.compile(r"^error: process (?:exited with code \d+|terminated with signal \w+)(?: \(expected exited with code 0\))?\n"
                      r"failed command: (.+)$", re.M)
 SCRIPT = re.compile(r"tests/integration/[\w./-]+\.py")
 LAUNCHER = "tests/integration/host_process.py"
 LAUNCHED = re.compile(r"tests/integration/host_process\.py (\S+) (?:\w+=\S+ )*(?:env )?(?:\w+=\S+ )*(\S+)")
-# A node:test failure of its own (assertion, timeout, hook, cancellation); a parent suite reports only subtestsFailed.
+# Node: node:test reports a failure of its own (assertion, timeout, hook, cancellation);
+# a parent suite reports only subtestsFailed.
 NODE_FAIL = re.compile(r"^( *)not ok \d+ - (.+)\n(?:\1  .*\n)*?\1  location: '[^']*?((?:clients|tests)/[\w./-]+?):\d+:\d+'\n"
                        r"(?:\1  .*\n)*?\1  failureType: '(?!subtestsFailed')", re.M)
 FAILED_COMMAND = re.compile(r"^failed command: (.+)$", re.M)
 ZIG_CRASH = re.compile(r"^error: '(.+)' (terminated with signal \w+|failed(?: \([\w.]+\))?)", re.M)
-# A failing assertion can print its diagnostics between the test's name and its
+# Zig: a failing assertion can print its diagnostics between the test's name and its
 # FAIL record; the record never lies past the next numbered test.
 ZIG_FAIL = re.compile(r"^\d+/\d+ (\S[^\n]*?)\.\.\.(?:(?!\n\d+/\d+ ).)*?FAIL \((\w+)\)$", re.M | re.S)
 UNITTEST = re.compile(r"^(?:ERROR|FAIL): \w+ \(([\w.]+)\)[^\n]*\n-{70}\n(.*?)(?=^[=-]{70}$|\Z)", re.M | re.S)
@@ -86,7 +86,7 @@ PROMOTION_LINE = re.compile(rf"^(?:{re.escape(SUSPECT_PREFIX)}|{re.escape(BISECT
                             re.M)
 UNPARSED_TAIL_LINES = 40
 STEP_EXIT = "##[error]Process completed with exit code"
-# GitHub refuses an issue body over 65536 characters, so a detail keeps lines and total length well under it.
+# GitHub: an issue body over 65536 characters is refused.
 DETAIL_LINE_WIDTH = 400
 DETAIL_CHARS = 30000
 TRUNCATED = "... (truncated; the run's log has the rest)"
@@ -109,7 +109,7 @@ def gh(*args):
     try:
         return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
     except subprocess.CalledProcessError as error:
-        # Older gh releases print escaped output without this newer opt-in.
+        # gh: older releases print escaped output without the newer --allow-escape-sequences opt-in.
         if "--allow-escape-sequences" not in args or "unknown flag: --allow-escape-sequences" not in (error.stderr or ""):
             raise
         return subprocess.run(["gh", *(arg for arg in args if arg != "--allow-escape-sequences")],
@@ -504,7 +504,7 @@ def escape_class(job, cause, owners, cases):
 
 
 def unparsed_cause(log, workflow, job):
-    # A timed-out job marks the step it stopped in cancelled, not failed.
+    # GitHub: a timed-out job marks the step it stopped in cancelled, not failed.
     failed = failed_steps(job) or [step["name"] for step in job.get("steps") or ()
                                    if step.get("conclusion") == "cancelled"]
     where = (f"failed at step{'s' if len(failed) > 1 else ''} " + ", ".join(f"'{name}'" for name in failed)

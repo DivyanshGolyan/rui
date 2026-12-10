@@ -58,7 +58,7 @@ The code is the documentation. Say it with a name, a type, a test or a lint, not
 `tests/ci/comments.py` refuses every comment except these.
 
 1. **Directive.** A line a tool reads: a shebang on line 1; `// zig fmt: off` and `on`; `# noqa:` naming only style codes; `# shellcheck disable=` naming only style codes; `//go:build`, `//go:embed`, `//go:generate`; `// prettier-ignore`; `// @ts-expect-error` in a `clients/ts/test/*.test.ts` type test; a `# v1.2.3` tag after a pinned `uses:` in a workflow.
-2. **npm API doc.** A `/** */` comment directly above an exported declaration in `clients/ts/src`, or above a member of one.
+2. **npm API doc.** A `/** */` comment directly above an exported declaration in `clients/ts/src`, or above a member of one. `npm run check` in `clients/ts` places every `/** */` there with TypeScript's parser, so a constraint note in that directory uses `//`.
 3. **Docstring that code needs.** A Python module docstring in a file that reads `__doc__`, and a docstring that is the only statement of its body.
 4. **Constraint note.** A fact about something outside Rui that Rui cannot change and the code below must obey: an operating system, a protocol, a vendor service, a dependency, the Zig compiler or standard library. Its first line starts with the subject, then an optional qualifier (version, section, issue), then a colon and the fact. It is at most 4 lines.
 

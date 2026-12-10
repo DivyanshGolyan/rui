@@ -21,8 +21,8 @@ HASH = r"[0-9a-f]{32}"
 ALLOWED = {
     "b": re.compile(rf"b/{HASH}/builtin\.zig"),
     "h": re.compile(rf"h/(?:{HASH}|timestamp)"),
-    # The command driver links compiler_rt, a sub-compilation with its own
-    # manifest. A manifest without its output is a cache hit for a missing file.
+    # Zig: the command driver links compiler_rt, a sub-compilation with its own manifest, and a manifest
+    # without its output is a cache hit for a missing file.
     "o": re.compile(rf"o/{HASH}/(?:maker|libcompiler_rt\.a)"),
 }
 COUNTS = {"b": 2, "h": 3, "o": 2}

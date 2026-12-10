@@ -2,12 +2,12 @@ const std = @import("std");
 const readiness_rule = @import("readiness_rule.zig");
 const turn_policy = @import("turn_policy.zig");
 
-pub const Head = struct {
+pub const State = struct {
     turn: ?Turn = null,
     open_actions: u64 = 0,
     queue: ?Queue = null,
 
-    pub const idle: Head = .{};
+    pub const idle: State = .{};
 };
 
 pub const Queue = struct { first: u64, last: u64 };
@@ -42,8 +42,8 @@ pub fn proposed(operation: u64, call: bool) ?Event {
     return if (call) .{ .call_proposed = .{ .operation = operation } } else null;
 }
 
-pub fn transition(head: Head, event: Event) Head {
-    var next = head;
+pub fn transition(state: State, event: Event) State {
+    var next = state;
     switch (event) {
         .turn_opened => |opened| next.turn = .{
             .id = opened.turn,
@@ -126,21 +126,21 @@ pub fn transition(head: Head, event: Event) Head {
     return next;
 }
 
-pub fn knows(head: Head, event: Event) bool {
+pub fn knows(state: State, event: Event) bool {
     const taken = switch (event) {
         .inputs_taken => |taken| taken,
         else => return true,
     };
-    const queue = head.queue orelse return true;
+    const queue = state.queue orelse return true;
     return queue.last <= taken.through or queue.first > taken.through;
 }
 
-pub fn openActions(head: ?Head) ?bool {
-    return if (head) |known| known.open_actions != 0 else null;
+pub fn openActions(state: ?State) ?bool {
+    return if (state) |known| known.open_actions != 0 else null;
 }
 
-fn currentOf(head: *Head, operation: u64) ?*readiness_rule.Current {
-    const turn = if (head.turn) |*turn| turn else return null;
+fn currentOf(state: *State, operation: u64) ?*readiness_rule.Current {
+    const turn = if (state.turn) |*turn| turn else return null;
     if (turn.facts.operation != operation) return null;
     return if (turn.facts.current) |*current| current else null;
 }
@@ -151,26 +151,26 @@ pub const Claim = union(enum) {
     underived,
     folded: Folded,
     forgotten,
-    derived: Head,
-    checking: Head,
+    derived: State,
+    checking: State,
 
-    pub const Folded = struct { stored: Head, state: Head };
+    pub const Folded = struct { stored: State, state: State };
 
-    pub const Change = union(enum) { stated: Event, forget, check, derived: Head };
+    pub const Change = union(enum) { stated: Event, forget, check, derived: State };
 
-    pub const Write = union(enum) { keep, set: Head, derive };
+    pub const Write = union(enum) { keep, set: State, derive };
 
-    pub fn of(read: bool, stored: ?Head) Claim {
+    pub fn of(read: bool, stored: ?State) Claim {
         if (!read) return .unread;
-        const head = stored orelse return .underived;
-        return .{ .folded = .{ .stored = head, .state = head } };
+        const state = stored orelse return .underived;
+        return .{ .folded = .{ .stored = state, .state = state } };
     }
 
     pub fn after(claim: Claim, change: Change) Claim {
         return switch (change) {
-            .derived => |head| switch (claim) {
-                .checking => |stored| .{ .folded = .{ .stored = stored, .state = head } },
-                else => .{ .derived = head },
+            .derived => |state| switch (claim) {
+                .checking => |stored| .{ .folded = .{ .stored = stored, .state = state } },
+                else => .{ .derived = state },
             },
             .check => switch (claim) {
                 .folded => |folded| .{ .checking = folded.stored },
@@ -180,7 +180,7 @@ pub const Claim = union(enum) {
             .stated => |event| switch (claim) {
                 .unread => .unread_moved,
                 .folded => |folded| if (knows(folded.state, event)) .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } } else .forgotten,
-                .derived => |head| if (knows(head, event)) .{ .derived = transition(head, event) } else .forgotten,
+                .derived => |state| if (knows(state, event)) .{ .derived = transition(state, event) } else .forgotten,
                 .unread_moved, .underived, .forgotten, .checking => claim,
             },
         };
@@ -198,7 +198,7 @@ pub const Claim = union(enum) {
     pub fn openActions(claim: Claim) ?bool {
         return switch (claim) {
             .folded => |folded| folded.state.open_actions != 0,
-            .derived => |head| head.open_actions != 0,
+            .derived => |state| state.open_actions != 0,
             .unread, .unread_moved, .underived, .forgotten, .checking => null,
         };
     }
@@ -208,25 +208,23 @@ pub const Claim = union(enum) {
             .unread => .keep,
             .unread_moved, .underived, .forgotten, .checking => .derive,
             .folded => |folded| if (std.meta.eql(folded.state, folded.stored)) .keep else .{ .set = folded.state },
-            .derived => |head| .{ .set = head },
+            .derived => |state| .{ .set = state },
         };
     }
 };
 
-pub const encoding = struct {
-    pub const version: u8 = 3;
-    pub const max_bytes = header + turn_bytes + 8 + 16;
-    pub const room = 255;
-    pub const idle_bytes = [header]u8{ version, 0, 0 };
-    const header = 3;
-    const turn_bytes = 1 + 10 * 8;
+pub const Open = struct {
+    turn_id: u64,
+    call_id: u64,
+    action_count: u64,
 
-    comptime {
-        std.debug.assert(max_bytes <= room);
-    }
+    pub const none: Open = .{ .turn_id = 0, .call_id = 0, .action_count = 0 };
+};
 
-    const Flag = enum(u3) { open, continues, selected, retry_start, responded, current, retry_due };
-    const Extra = enum(u3) { actions, queue };
+pub const detail = struct {
+    pub const version = 1;
+    pub const max_bytes = 768;
+    pub const idle_text = "{\"v\":1}";
 
     pub const Bytes = struct {
         buffer: [max_bytes]u8 = undefined,
@@ -235,160 +233,146 @@ pub const encoding = struct {
         pub fn slice(bytes: *const Bytes) []const u8 {
             return bytes.buffer[0..bytes.len];
         }
-
-        fn number(bytes: *Bytes, value: u64) void {
-            std.mem.writeInt(u64, bytes.buffer[bytes.len..][0..8], value, .little);
-            bytes.len += 8;
-        }
     };
 
-    pub fn encode(head: Head) Bytes {
+    pub fn encode(state: State) Bytes {
         var out: Bytes = .{};
-        out.buffer[0..header].* = idle_bytes;
-        out.len = header;
-        if (head.turn) |turn| encodeTurn(turn, &out);
-        if (head.open_actions != 0) {
-            out.buffer[2] |= extra(.actions);
-            out.number(head.open_actions);
-        }
-        if (head.queue) |queue| {
-            out.buffer[2] |= extra(.queue);
-            out.number(queue.first);
-            out.number(queue.last);
-        }
+        var writer: std.Io.Writer = .fixed(&out.buffer);
+        write(state, &writer) catch unreachable;
+        out.len = writer.end;
         return out;
     }
 
-    fn encodeTurn(turn: Turn, out: *Bytes) void {
-        const facts = turn.facts;
-        var flags: u8 = bit(.open);
-        if (facts.continues) flags |= bit(.continues);
-        if (facts.selected) flags |= bit(.selected);
-        if (facts.retry_start) flags |= bit(.retry_start);
-        if (facts.responded) flags |= bit(.responded);
-        const current = facts.current orelse readiness_rule.Current{ .own = true, .resolution = .unresolved, .retry_due_at_ms = null, .attempt_ordinal = 0, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 };
-        if (facts.current != null) flags |= bit(.current);
-        if (current.retry_due_at_ms != null) flags |= bit(.retry_due);
-        out.buffer[1] = flags;
-        out.buffer[header] = resolutionByte(current.resolution);
-        out.len = header + 1;
-        const numbers = [_]u64{ turn.id, turn.first_admission, turn.input_cutoff, facts.operation, current.retry_due_at_ms orelse 0, current.attempt_ordinal, current.proposals, current.calls, current.unanswered, current.unbound };
-        for (numbers) |number| out.number(number);
-    }
-
-    pub fn decode(bytes: []const u8) ?Head {
-        if (bytes.len < header or bytes[0] != version) return null;
-        const flags = bytes[1];
-        const extras = bytes[2];
-        const open = flags & bit(.open) != 0;
-        if (flags & 0x80 != 0 or (!open and flags != 0)) return null;
-        if (extras & ~(extra(.actions) | extra(.queue)) != 0) return null;
-        const actions = extras & extra(.actions) != 0;
-        const queued = extras & extra(.queue) != 0;
-        const turn_end: usize = header + @as(usize, if (open) turn_bytes else 0);
-        if (bytes.len != turn_end + @as(usize, if (actions) 8 else 0) + @as(usize, if (queued) 16 else 0)) return null;
-        var head: Head = .idle;
-        if (open) head.turn = decodeTurn(flags, bytes[header..turn_end][0..turn_bytes]) orelse return null;
-        var at = turn_end;
-        if (actions) {
-            head.open_actions = std.mem.readInt(u64, bytes[at..][0..8], .little);
-            if (head.open_actions == 0) return null;
-            at += 8;
-        }
-        if (queued) {
-            const first = std.mem.readInt(u64, bytes[at..][0..8], .little);
-            const last = std.mem.readInt(u64, bytes[at + 8 ..][0..8], .little);
-            if (first == 0 or first > last) return null;
-            head.queue = .{ .first = first, .last = last };
-        }
-        return head;
-    }
-
-    fn decodeTurn(flags: u8, bytes: *const [turn_bytes]u8) ?Turn {
-        const resolution = resolutionOf(bytes[0]) orelse return null;
-        var numbers: [10]u64 = undefined;
-        for (&numbers, 0..) |*number, index| number.* = std.mem.readInt(u64, bytes[1 + index * 8 ..][0..8], .little);
-        const has = struct {
-            fn flag(all: u8, comptime which: Flag) bool {
-                return all & bit(which) != 0;
+    fn write(state: State, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{\"v\":{d}", .{version});
+        if (state.open_actions != 0) try w.print(",\"open_actions\":{d}", .{state.open_actions});
+        if (state.queue) |queue| try w.print(",\"queue\":{{\"first\":{d},\"last\":{d}}}", .{ queue.first, queue.last });
+        if (state.turn) |turn| {
+            const facts = turn.facts;
+            try w.print(",\"turn\":{{\"id\":{d},\"first_admission\":{d},\"input_cutoff\":{d},\"operation\":{d},\"continues\":{},\"selected\":{},\"retry_start\":{},\"responded\":{}", .{
+                turn.id, turn.first_admission, turn.input_cutoff, facts.operation, facts.continues, facts.selected, facts.retry_start, facts.responded,
+            });
+            if (facts.current) |current| {
+                try w.print(",\"current\":{{\"resolution\":\"{s}\"", .{resolutionName(current.resolution)});
+                if (current.retry_due_at_ms) |due| try w.print(",\"retry_due_at_ms\":{d}", .{due});
+                try w.print(",\"attempt\":{d},\"proposals\":{d},\"calls\":{d},\"unanswered\":{d},\"unbound\":{d}}}", .{
+                    current.attempt_ordinal, current.proposals, current.calls, current.unanswered, current.unbound,
+                });
             }
-        }.flag;
-        return .{
-            .id = numbers[0],
-            .first_admission = numbers[1],
-            .input_cutoff = numbers[2],
+            try w.writeAll("}");
+        }
+        try w.writeAll("}");
+    }
+
+    const Stored = struct {
+        v: u64,
+        open_actions: u64 = 0,
+        queue: ?struct { first: u64, last: u64 } = null,
+        turn: ?struct {
+            id: u64,
+            first_admission: u64,
+            input_cutoff: u64,
+            operation: u64,
+            continues: bool,
+            selected: bool,
+            retry_start: bool,
+            responded: bool,
+            current: ?struct {
+                resolution: []const u8,
+                retry_due_at_ms: ?u64 = null,
+                attempt: u64,
+                proposals: u64,
+                calls: u64,
+                unanswered: u64,
+                unbound: u64,
+            } = null,
+        } = null,
+    };
+
+    pub fn decode(text: []const u8) ?State {
+        if (text.len > max_bytes) return null;
+        var scratch: [2 * max_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+        const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
+        if (stored.v != version) return null;
+        var state: State = .{ .open_actions = stored.open_actions };
+        if (stored.queue) |queue| {
+            if (queue.first == 0 or queue.first > queue.last) return null;
+            state.queue = .{ .first = queue.first, .last = queue.last };
+        }
+        if (stored.turn) |turn| state.turn = .{
+            .id = turn.id,
+            .first_admission = turn.first_admission,
+            .input_cutoff = turn.input_cutoff,
             .facts = .{
-                .operation = numbers[3],
-                .continues = has(flags, .continues),
-                .selected = has(flags, .selected),
-                .retry_start = has(flags, .retry_start),
-                .responded = has(flags, .responded),
-                .current = if (has(flags, .current)) .{
+                .operation = turn.operation,
+                .continues = turn.continues,
+                .selected = turn.selected,
+                .retry_start = turn.retry_start,
+                .responded = turn.responded,
+                .current = if (turn.current) |current| .{
                     .own = true,
-                    .resolution = resolution,
-                    .retry_due_at_ms = if (has(flags, .retry_due)) numbers[4] else null,
-                    .attempt_ordinal = numbers[5],
-                    .proposals = numbers[6],
-                    .calls = numbers[7],
-                    .unanswered = numbers[8],
-                    .unbound = numbers[9],
+                    .resolution = resolutionOf(current.resolution) orelse return null,
+                    .retry_due_at_ms = current.retry_due_at_ms,
+                    .attempt_ordinal = current.attempt,
+                    .proposals = current.proposals,
+                    .calls = current.calls,
+                    .unanswered = current.unanswered,
+                    .unbound = current.unbound,
                 } else null,
             },
         };
+        return state;
     }
 
-    fn bit(comptime flag: Flag) u8 {
-        return @as(u8, 1) << @backingInt(flag);
-    }
-
-    fn extra(comptime which: Extra) u8 {
-        return @as(u8, 1) << @backingInt(which);
-    }
-
-    fn resolutionByte(resolution: readiness_rule.Resolution) u8 {
+    fn resolutionName(resolution: readiness_rule.Resolution) []const u8 {
         return switch (resolution) {
-            .unresolved => 0,
-            .resolved => |code| if (code) |known| 2 + @as(u8, @backingInt(known)) else 1,
+            .unresolved => "unresolved",
+            .resolved => |code| if (code) |known| @tagName(known) else "other",
         };
     }
 
-    fn resolutionOf(byte: u8) ?readiness_rule.Resolution {
-        return switch (byte) {
-            0 => .unresolved,
-            1 => .{ .resolved = null },
-            else => if (byte - 2 < std.enums.values(turn_policy.Resolution).len) .{ .resolved = @fromBackingInt(@intCast(byte - 2)) } else null,
-        };
+    fn resolutionOf(name: []const u8) ?readiness_rule.Resolution {
+        if (std.mem.eql(u8, name, "unresolved")) return .unresolved;
+        if (std.mem.eql(u8, name, "other")) return .{ .resolved = null };
+        return .{ .resolved = turn_policy.Resolution.parse(name) orelse return null };
     }
 };
 
-fn openHead() Head {
+pub fn openOf(state: State) Open {
+    const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions };
+    const calling = if (turn.facts.current) |current| current.resolution == .unresolved else false;
+    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions };
+}
+
+fn openState() State {
     return transition(
-        transition(Head.idle, .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = false } }),
+        transition(State.idle, .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = false } }),
         .{ .operation_opened = .{ .turn = 5, .operation = 40, .response = true } },
     );
 }
 
-fn currentFacts(head: Head) readiness_rule.Current {
-    return head.turn.?.facts.current.?;
+fn currentFacts(state: State) readiness_rule.Current {
+    return state.turn.?.facts.current.?;
 }
 
 test "a Turn opens on its Operation, which starts unresolved at its first attempt once its row is written" {
-    const named = transition(Head.idle, .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = true } });
+    const named = transition(State.idle, .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = true } });
     try std.testing.expectEqual(@as(?readiness_rule.Current, null), named.turn.?.facts.current);
     try std.testing.expect(named.turn.?.facts.retry_start);
-    const head = openHead();
-    const current = currentFacts(head);
+    const state = openState();
+    const current = currentFacts(state);
     try std.testing.expect(current.resolution == .unresolved);
     try std.testing.expectEqual(@as(?u64, 0), current.retry_due_at_ms);
     try std.testing.expectEqual(@as(u64, 1), current.attempt_ordinal);
-    try std.testing.expect(head.turn.?.facts.responded);
+    try std.testing.expect(state.turn.?.facts.responded);
     const compaction = transition(named, .{ .operation_opened = .{ .turn = 5, .operation = 40, .response = false } });
     try std.testing.expect(!compaction.turn.?.facts.responded);
-    try std.testing.expectEqual(@as(?Turn, null), transition(head, .turn_closed).turn);
+    try std.testing.expectEqual(@as(?Turn, null), transition(state, .turn_closed).turn);
 }
 
-test "Turn and Operation events for another Turn or another Operation leave the head as it was" {
-    const head = openHead();
+test "Turn and Operation events for another Turn or another Operation leave the state as it was" {
+    const state = openState();
     const others = [_]Event{
         .{ .operation_opened = .{ .turn = 6, .operation = 40, .response = true } },
         .{ .attempt_started = .{ .operation = 41, .attempt_ordinal = 2 } },
@@ -400,19 +384,19 @@ test "Turn and Operation events for another Turn or another Operation leave the 
         .{ .continuation_recorded = .{ .turn = 6 } },
         .{ .turn_selected = .{ .turn = 6 } },
     };
-    for (others) |event| try std.testing.expectEqual(head, transition(head, event));
-    for (others) |event| try std.testing.expectEqual(Head.idle, transition(Head.idle, event));
+    for (others) |event| try std.testing.expectEqual(state, transition(state, event));
+    for (others) |event| try std.testing.expectEqual(State.idle, transition(State.idle, event));
 }
 
 test "attempts, retries and resolutions move the current Operation" {
-    var head = transition(openHead(), .{ .retry_scheduled = .{ .operation = 40, .due_at_ms = 900 } });
-    try std.testing.expectEqual(@as(?u64, 900), currentFacts(head).retry_due_at_ms);
-    head = transition(head, .{ .attempt_started = .{ .operation = 40, .attempt_ordinal = 2 } });
-    try std.testing.expectEqual(@as(?u64, 0), currentFacts(head).retry_due_at_ms);
-    try std.testing.expectEqual(@as(u64, 2), currentFacts(head).attempt_ordinal);
-    head = transition(head, .{ .resolved = .{ .operation = 40, .code = null } });
-    try std.testing.expectEqual(@as(?u64, null), currentFacts(head).retry_due_at_ms);
-    try std.testing.expectEqual(readiness_rule.Resolution{ .resolved = null }, currentFacts(head).resolution);
+    var state = transition(openState(), .{ .retry_scheduled = .{ .operation = 40, .due_at_ms = 900 } });
+    try std.testing.expectEqual(@as(?u64, 900), currentFacts(state).retry_due_at_ms);
+    state = transition(state, .{ .attempt_started = .{ .operation = 40, .attempt_ordinal = 2 } });
+    try std.testing.expectEqual(@as(?u64, 0), currentFacts(state).retry_due_at_ms);
+    try std.testing.expectEqual(@as(u64, 2), currentFacts(state).attempt_ordinal);
+    state = transition(state, .{ .resolved = .{ .operation = 40, .code = null } });
+    try std.testing.expectEqual(@as(?u64, null), currentFacts(state).retry_due_at_ms);
+    try std.testing.expectEqual(readiness_rule.Resolution{ .resolved = null }, currentFacts(state).resolution);
 }
 
 test "proposed calls count until each is rejected, or bound and answered in the foreground" {
@@ -430,10 +414,10 @@ test "proposed calls count until each is rejected, or bound and answered in the 
         .{ .event = .{ .call_answered = .{ .operation = 40, .background = true, .count = 2 } }, .proposals = 4, .calls = 2, .unanswered = 2, .unbound = 2 },
         .{ .event = .{ .call_answered = .{ .operation = 40, .background = false, .count = 2 } }, .proposals = 4, .calls = 2, .unanswered = 0, .unbound = 2 },
     };
-    var head = openHead();
+    var state = openState();
     for (steps) |step| {
-        head = transition(head, step.event);
-        const current = currentFacts(head);
+        state = transition(state, step.event);
+        const current = currentFacts(state);
         try std.testing.expectEqual(step.proposals, current.proposals);
         try std.testing.expectEqual(step.calls, current.calls);
         try std.testing.expectEqual(step.unanswered, current.unanswered);
@@ -457,13 +441,13 @@ test "a Session counts its Actions from binding to resolution, through the Turn'
         .{ .event = .{ .call_answered = .{ .operation = 40, .background = true } }, .open_actions = 0, .unanswered = null },
         .{ .event = .{ .call_answered = .{ .operation = 40, .background = true, .count = 2 } }, .open_actions = 0, .unanswered = null },
     };
-    var head = openHead();
+    var state = openState();
     for (steps) |step| {
-        head = transition(head, step.event);
-        try std.testing.expectEqual(step.open_actions, head.open_actions);
-        try std.testing.expectEqual(step.unanswered, if (head.turn) |turn| turn.facts.current.?.unanswered else null);
+        state = transition(state, step.event);
+        try std.testing.expectEqual(step.open_actions, state.open_actions);
+        try std.testing.expectEqual(step.unanswered, if (state.turn) |turn| turn.facts.current.?.unanswered else null);
     }
-    try std.testing.expectEqual(Head.idle, head);
+    try std.testing.expectEqual(State.idle, state);
 }
 
 test "a continuation is recorded only when the current Operation continues without input, and a new Operation clears it" {
@@ -477,7 +461,7 @@ test "a continuation is recorded only when the current Operation continues witho
         .{ .code = null, .continues = false },
     };
     for (cases) |case| {
-        const resolved = transition(openHead(), .{ .resolved = .{ .operation = 40, .code = case.code } });
+        const resolved = transition(openState(), .{ .resolved = .{ .operation = 40, .code = case.code } });
         const recorded = transition(resolved, .{ .continuation_recorded = .{ .turn = 5 } });
         try std.testing.expectEqual(case.continues, recorded.turn.?.facts.continues);
         const moved = transition(recorded, .{ .turn_continued = .{ .input_cutoff = 9, .operation = 41 } });
@@ -485,15 +469,15 @@ test "a continuation is recorded only when the current Operation continues witho
         try std.testing.expectEqual(@as(?readiness_rule.Current, null), moved.turn.?.facts.current);
         try std.testing.expectEqual(@as(u64, 9), moved.turn.?.input_cutoff);
     }
-    try std.testing.expect(!transition(openHead(), .{ .continuation_recorded = .{ .turn = 5 } }).turn.?.facts.continues);
+    try std.testing.expect(!transition(openState(), .{ .continuation_recorded = .{ .turn = 5 } }).turn.?.facts.continues);
 }
 
 test "a stop that selects the open Turn marks it selected" {
-    try std.testing.expect(transition(openHead(), .{ .turn_selected = .{ .turn = 5 } }).turn.?.facts.selected);
+    try std.testing.expect(transition(openState(), .{ .turn_selected = .{ .turn = 5 } }).turn.?.facts.selected);
 }
 
-test "a claim folds what its writes state into the head it read, and derives a head it cannot fold" {
-    const opened = openHead();
+test "a claim folds what its writes state into the state it read, and derives a state it cannot fold" {
+    const opened = openState();
     const stated: Claim.Change = .{ .stated = .turn_closed };
     const derived: Claim.Change = .{ .derived = opened };
     const Case = struct { claim: Claim, changes: []const Claim.Change, write: Claim.Write };
@@ -535,8 +519,8 @@ test "a claim folds what its writes state into the head it read, and derives a h
     }
 }
 
-test "a claim knows its Session's open Actions only once it holds a head" {
-    const busy: Head = .{ .open_actions = 2 };
+test "a claim knows its Session's open Actions only once it holds a state" {
+    const busy: State = .{ .open_actions = 2 };
     const answered: Claim.Change = .{ .stated = .{ .call_answered = .{ .operation = 1, .background = true, .count = 2 } } };
     const Case = struct { claim: Claim, changes: []const Claim.Change, open: ?bool };
     const cases = [_]Case{
@@ -556,49 +540,7 @@ test "a claim knows its Session's open Actions only once it holds a head" {
     }
 }
 
-test "every head survives its encoding, and bytes of another version or shape are not a head" {
-    var heads = [_]Head{ Head.idle, openHead(), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = .tool_proposals } }), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = null } }), .{ .open_actions = 3 }, openHead(), .{ .queue = .{ .first = 7, .last = 7 } }, openHead() };
-    heads[1].turn.?.facts.continues = true;
-    heads[1].turn.?.facts.selected = true;
-    heads[2].turn.?.facts.current = null;
-    heads[5].open_actions = std.math.maxInt(u64);
-    heads[7].open_actions = 2;
-    heads[7].queue = .{ .first = 9, .last = std.math.maxInt(u64) };
-    for (heads) |head| {
-        const bytes = encoding.encode(head);
-        try std.testing.expectEqual(@as(?Head, head), encoding.decode(bytes.slice()));
-    }
-    try std.testing.expectEqualSlices(u8, &encoding.idle_bytes, encoding.encode(Head.idle).slice());
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{}));
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ 0, 0 }));
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ encoding.version, 1 }));
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ encoding.version, 2 }));
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ 1, 0 }));
-    var no_actions = encoding.encode(.{ .open_actions = 1 });
-    no_actions.buffer[2] = 0;
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(no_actions.slice()));
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(no_actions.slice()[0..9]));
-    const rejected = [_]struct { at: usize, byte: u8 }{
-        .{ .at = 1, .byte = 0x81 },
-        .{ .at = 2, .byte = 0x84 },
-        .{ .at = 3, .byte = 200 },
-    };
-    for (rejected) |change| {
-        var bad = encoding.encode(openHead());
-        bad.buffer[change.at] = change.byte;
-        try std.testing.expectEqual(@as(?Head, null), encoding.decode(bad.slice()));
-    }
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ encoding.version, 2, 0 }));
-    const queues = [_]Queue{ .{ .first = 0, .last = 3 }, .{ .first = 4, .last = 3 } };
-    for (queues) |queue| {
-        var unordered = encoding.encode(.{ .queue = .{ .first = 1, .last = 1 } });
-        std.mem.writeInt(u64, unordered.buffer[3..11], queue.first, .little);
-        std.mem.writeInt(u64, unordered.buffer[11..19], queue.last, .little);
-        try std.testing.expectEqual(@as(?Head, null), encoding.decode(unordered.slice()));
-    }
-}
-
-test "input waits from its admission until a Turn binds it or a stop excludes it, and a partial take leaves the head unknown" {
+test "input waits from its admission until a Turn binds it or a stop excludes it, and a partial take leaves the state unknown" {
     const Step = struct { event: Event, queue: ?Queue, knows: bool = true };
     const steps = [_]Step{
         .{ .event = .{ .inputs_taken = .{ .through = 4 } }, .queue = null },
@@ -612,20 +554,155 @@ test "input waits from its admission until a Turn binds it or a stop excludes it
         .{ .event = .turn_closed, .queue = .{ .first = 12, .last = 12 } },
         .{ .event = .{ .inputs_taken = .{ .through = 30 } }, .queue = null },
     };
-    var head: Head = .idle;
+    var state: State = .idle;
     for (steps) |step| {
-        try std.testing.expectEqual(step.knows, knows(head, step.event));
-        if (step.knows) head = transition(head, step.event);
-        try std.testing.expectEqual(step.queue, head.queue);
+        try std.testing.expectEqual(step.knows, knows(state, step.event));
+        if (step.knows) state = transition(state, step.event);
+        try std.testing.expectEqual(step.queue, state.queue);
     }
-    try std.testing.expectEqual(Head.idle, head);
+    try std.testing.expectEqual(State.idle, state);
 }
 
-test "a claim forgets the head when a take leaves input it cannot name" {
-    const waiting: Head = .{ .queue = .{ .first = 5, .last = 8 } };
+test "a claim forgets the state when a take leaves input it cannot name" {
+    const waiting: State = .{ .queue = .{ .first = 5, .last = 8 } };
     const partial: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 6 } } };
     const whole: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 8 } } };
     try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, waiting).after(partial).write());
     try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, null).after(.{ .derived = waiting }).after(partial).write());
     try std.testing.expectEqual(Claim.Write{ .set = .idle }, Claim.of(true, waiting).after(whole).write());
+}
+
+test "a Session's open Turn, model call and Action count come from its state" {
+    const unresolved: readiness_rule.Current = .{ .own = true, .resolution = .unresolved, .retry_due_at_ms = 0, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 };
+    var resolved = unresolved;
+    resolved.resolution = .{ .resolved = .answer };
+    const turn = struct {
+        fn of(current: ?readiness_rule.Current) Turn {
+            return .{ .id = 7, .first_admission = 3, .input_cutoff = 4, .facts = .{ .operation = 11, .continues = false, .selected = false, .retry_start = false, .responded = false, .current = current } };
+        }
+    }.of;
+    const cases = [_]struct { state: State, open: Open }{
+        .{ .state = .idle, .open = .none },
+        .{ .state = .{ .open_actions = 2 }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 2 } },
+        .{ .state = .{ .turn = turn(null) }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
+        .{ .state = .{ .turn = turn(unresolved), .open_actions = 1 }, .open = .{ .turn_id = 7, .call_id = 11, .action_count = 1 } },
+        .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.open, openOf(case.state));
+}
+
+test "every event moves a Session's state as its row in this table says" {
+    const open = openState();
+    const opened_turn: Turn = .{ .id = 5, .first_admission = 3, .input_cutoff = 4, .facts = .{ .operation = 40, .continues = false, .selected = false, .retry_start = true, .responded = false, .current = null } };
+    const Case = struct { before: State, event: Event, after: State };
+    const after = struct {
+        fn turn(change: fn (*Turn) void) State {
+            var state = openState();
+            change(&state.turn.?);
+            return state;
+        }
+        fn current(change: fn (*readiness_rule.Current) void) State {
+            var state = openState();
+            change(&state.turn.?.facts.current.?);
+            return state;
+        }
+        fn continued(turn_state: *Turn) void {
+            turn_state.input_cutoff = 9;
+            turn_state.facts.operation = 41;
+            turn_state.facts.current = null;
+        }
+        fn selected(turn_state: *Turn) void {
+            turn_state.facts.selected = true;
+        }
+        fn attempted(current_call: *readiness_rule.Current) void {
+            current_call.attempt_ordinal = 2;
+        }
+        fn retrying(current_call: *readiness_rule.Current) void {
+            current_call.retry_due_at_ms = 900;
+        }
+        fn resolved(current_call: *readiness_rule.Current) void {
+            current_call.resolution = .{ .resolved = .interrupted };
+            current_call.retry_due_at_ms = null;
+        }
+        fn proposed(current_call: *readiness_rule.Current) void {
+            current_call.proposals = 1;
+            current_call.unanswered = 1;
+            current_call.unbound = 1;
+        }
+        fn recorded(current_call: *readiness_rule.Current) void {
+            current_call.calls = 1;
+        }
+        fn bound() State {
+            var state = openState();
+            state.open_actions = 1;
+            return state;
+        }
+    };
+    const cases = [_]Case{
+        .{ .before = .idle, .event = .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = true } }, .after = .{ .turn = opened_turn } },
+        .{ .before = open, .event = .{ .turn_continued = .{ .input_cutoff = 9, .operation = 41 } }, .after = after.turn(after.continued) },
+        .{ .before = open, .event = .turn_closed, .after = .idle },
+        .{ .before = .{ .turn = opened_turn }, .event = .{ .operation_opened = .{ .turn = 5, .operation = 40, .response = true } }, .after = blk: {
+            var state = open;
+            state.turn.?.facts.retry_start = true;
+            break :blk state;
+        } },
+        .{ .before = open, .event = .{ .attempt_started = .{ .operation = 40, .attempt_ordinal = 2 } }, .after = after.current(after.attempted) },
+        .{ .before = open, .event = .{ .retry_scheduled = .{ .operation = 40, .due_at_ms = 900 } }, .after = after.current(after.retrying) },
+        .{ .before = open, .event = .{ .resolved = .{ .operation = 40, .code = .interrupted } }, .after = after.current(after.resolved) },
+        .{ .before = open, .event = .{ .call_proposed = .{ .operation = 40 } }, .after = after.current(after.proposed) },
+        .{ .before = open, .event = .{ .call_recorded = .{ .operation = 40, .rejected = false } }, .after = after.current(after.recorded) },
+        .{ .before = open, .event = .{ .call_bound = .{ .operation = 40 } }, .after = after.bound() },
+        .{ .before = after.bound(), .event = .{ .call_answered = .{ .operation = 40, .background = true } }, .after = open },
+        .{ .before = open, .event = .{ .call_backgrounded = .{ .operation = 40 } }, .after = open },
+        .{ .before = open, .event = .{ .continuation_recorded = .{ .turn = 5 } }, .after = open },
+        .{ .before = open, .event = .{ .turn_selected = .{ .turn = 5 } }, .after = after.turn(after.selected) },
+        .{ .before = .idle, .event = .{ .input_admitted = .{ .admission = 6 } }, .after = .{ .queue = .{ .first = 6, .last = 6 } } },
+        .{ .before = .{ .queue = .{ .first = 6, .last = 6 } }, .event = .{ .inputs_taken = .{ .through = 6 } }, .after = .idle },
+    };
+    var seen: std.EnumSet(std.meta.Tag(Event)) = .empty;
+    for (cases) |case| {
+        seen.insert(case.event);
+        try std.testing.expectEqual(case.after, transition(case.before, case.event));
+    }
+    try std.testing.expect(seen.eql(.full));
+}
+
+test "every state survives its detail, and text of another version or shape is not a state" {
+    var states = [_]State{ .idle, openState(), transition(openState(), .{ .resolved = .{ .operation = 40, .code = .tool_proposals } }), transition(openState(), .{ .resolved = .{ .operation = 40, .code = null } }), .{ .open_actions = 3 }, openState(), .{ .queue = .{ .first = 7, .last = 7 } }, openState() };
+    states[1].turn.?.facts.continues = true;
+    states[1].turn.?.facts.selected = true;
+    states[2].turn.?.facts.current = null;
+    states[5].open_actions = std.math.maxInt(u64);
+    states[5].turn.?.facts.current.?.retry_due_at_ms = null;
+    states[7].open_actions = 2;
+    states[7].queue = .{ .first = 9, .last = std.math.maxInt(u64) };
+    states[7].turn.?.facts.current.?.retry_due_at_ms = 1_800_000_000_000;
+    for (states) |state| {
+        const text = detail.encode(state);
+        try std.testing.expectEqual(@as(?State, state), detail.decode(text.slice()));
+    }
+    try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
+    const most = std.math.maxInt(u64);
+    const widest: State = .{ .open_actions = most, .queue = .{ .first = most, .last = most }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .facts = .{
+        .operation = most,
+        .continues = false,
+        .selected = false,
+        .retry_start = false,
+        .responded = false,
+        .current = .{ .own = true, .resolution = .{ .resolved = .context_overflow }, .retry_due_at_ms = most, .attempt_ordinal = most, .proposals = most, .calls = most, .unanswered = most, .unbound = most },
+    } } };
+    try std.testing.expectEqual(@as(?State, widest), detail.decode(detail.encode(widest).slice()));
+    const refused = [_][]const u8{
+        "",
+        "{}",
+        "{\"v\":2}",
+        "{\"v\":1,\"extra\":1}",
+        "{\"v\":1,\"queue\":{\"first\":0,\"last\":3}}",
+        "{\"v\":1,\"queue\":{\"first\":4,\"last\":3}}",
+        "{\"v\":1,\"open_actions\":-1}",
+        "{\"v\":1,\"turn\":{\"id\":5}}",
+        "{\"v\":1,\"turn\":{\"id\":5,\"first_admission\":3,\"input_cutoff\":4,\"operation\":40,\"continues\":false,\"selected\":false,\"retry_start\":false,\"responded\":false,\"current\":{\"resolution\":\"shrug\",\"attempt\":1,\"proposals\":0,\"calls\":0,\"unanswered\":0,\"unbound\":0}}}",
+    };
+    for (refused) |text| try std.testing.expectEqual(@as(?State, null), detail.decode(text));
 }

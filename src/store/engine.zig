@@ -134,8 +134,6 @@ pub const Engine = union(Kind) {
         }
     }
 
-    /// The statement bytes the open transaction has sent, which bound a group that outlives a
-    /// drain. Zero on an engine that does not batch: it holds no group to bound.
     pub inline fn groupBytes(e: *const Engine) u64 {
         return switch (e.*) {
             .sqlite => 0,
@@ -305,7 +303,6 @@ pub const Engine = union(Kind) {
         };
     }
 
-    /// Moves whenever the WAL may hold bytes a sync has not covered; MySQL has nothing to sync.
     pub inline fn dataVersion(e: *Engine) Failure!u32 {
         return switch (e.*) {
             .sqlite => |*s| s.dataVersion(),
@@ -313,7 +310,6 @@ pub const Engine = union(Kind) {
         };
     }
 
-    /// A descriptor of its own on the WAL, for syncing it from another thread; MySQL has none.
     pub inline fn walForSyncing(e: *Engine) ?std.posix.fd_t {
         return switch (e.*) {
             .sqlite => |*s| s.openWal() catch null,
@@ -349,7 +345,6 @@ pub const Engine = union(Kind) {
         };
     }
 
-    /// What the server refused in the current transaction, for a failure log; SQLite keeps none.
     pub fn lastError(e: *const Engine) Mysql.ServerErrorText {
         return switch (e.*) {
             .sqlite => .{},

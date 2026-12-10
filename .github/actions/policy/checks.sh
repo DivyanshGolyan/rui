@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
-# The policy checks, in one owner for both callers: the policy job runs them in the
-# foreground through action.yml; check.yml's single PR job runs them beside its compile.
-# Every check runs, concurrently, even after another fails, so one run reports every policy failure.
-# Input: SKIPS, the JSON list of policy self-checks whose inputs are unchanged.
-# Needs the job's infrastructure steps first: pinned packages, Node, the pinned workflow linter.
 set -uo pipefail
 logs=$(mktemp -d "${RUNNER_TEMP:-/tmp}/policy-checks.XXXXXX")
 names=()
 pids=()
 
-# Starts one check in the background with its own log; report waits for every check and
-# prints the logs in the order the checks were started.
 check() {
   local index=${#names[@]}
   names+=("$1")
@@ -49,9 +42,7 @@ report() {
 workflows() (
   set -euo pipefail
   for workflow in .github/workflows/*.yml; do
-    # 1.7.7 predates GitHub's server-enforced cache policy key; test_selection owns which workflows set it.
     ignores=(-ignore '^unexpected key "cache-mode" for "workflow" section\.')
-    # 1.7.7 predates GitHub's bounded concurrency queue option.
     if [ "$workflow" = .github/workflows/screens-comment.yml ]; then
       ignores+=(-ignore '^unexpected key "queue" for "concurrency" section\.')
     fi
@@ -66,7 +57,6 @@ check "Check the deep-modules allowance does not grow past trusted main" python3
 check "Check per-call loop debt does not grow past trusted main" python3 -B tests/ci/loop_debt.py
 check "Check comments and the shrink-only allowance" python3 -B tests/ci/comments.py
 check "Run tests/ci, less self-checks whose inputs are unchanged" python3 -B tests/ci/policy_suite.py --skips "$SKIPS"
-# ruff is pinned in tests/ci/requirements.txt, which the pre-push hook installs too.
 check "Reject undefined fixture names before native builds" python3 -m ruff check --select F821 tests
 check "Check the TypeScript client's generated wire types and type-check it" python3 -B tests/ci/typescript_policy.py
 check "Validate workflows with pinned-linter compatibility exceptions" workflows

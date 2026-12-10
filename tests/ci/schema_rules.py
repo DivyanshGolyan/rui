@@ -19,10 +19,8 @@ CREATE = re.compile(r"CREATE TABLE (\w+)\s*\(", re.IGNORECASE)
 INSERT = re.compile(r"INSERT INTO (\w+)\s*\(([^)]*)\)\s*SELECT", re.IGNORECASE)
 COLUMN_LINE = re.compile(r"^\s*(\w+)\s+\w+", re.MULTILINE)
 NOT_COLUMNS = {"check", "foreign", "primary", "unique", "constraint", "key", "index"}
-# What forces MySQL 8.4 to copy a table instead of changing it in place when a step also adds a column to it:
-# measured live on 8.4.13 (2,000,000 rows), an inline or separate CHECK refuses ALGORITHM=INSTANT (error 1845, a
-# 7.67 s copy against 0.10 s without) and a foreign key refuses it too (error 1846); a key or index is never instant
-# and MODIFY changes a column's definition.
+# MySQL 8.4.13: a CHECK refuses ALGORITHM=INSTANT (error 1845) and so does a foreign key (error 1846);
+# a key or index is never instant, and MODIFY changes a column's definition, so each forces a table copy.
 COPY_FORCING = re.compile(r"\bADD\s+(?:CHECK|FOREIGN KEY|UNIQUE|INDEX|KEY|CONSTRAINT)\b|\bCHECK\s*\(|\bREFERENCES\b"
                           r"|\bMODIFY\b|\bCHANGE\b", re.IGNORECASE)
 
