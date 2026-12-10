@@ -155,7 +155,7 @@ fn display(shown: flow.Shown) !void {
             \\{s}
             \\
             \\If the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.
-            \\Waiting for the browser (Ctrl+C cancels)...
+            \\Waiting for the browser (ctrl+c cancels)...
             \\
         , .{link}),
         .stray_paste => |port| std.debug.print("rui: that is not the address the browser ended on. Paste the whole address, which starts with http://127.0.0.1:{d}/auth/callback\n", .{port}),

@@ -543,7 +543,7 @@ const PlanShown = struct {
                 \\
                 \\If the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.
                 \\If the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.
-                \\Waiting for the browser (Ctrl+C cancels)...
+                \\Waiting for the browser (ctrl+c cancels)...
                 \\
             , .{link}),
             .stray_paste => |port| try writer.print("rui: that is not the address the browser ended on. Paste the whole address, which starts with http://127.0.0.1:{d}/auth/callback\n", .{port}),
@@ -572,7 +572,7 @@ const PlanShown = struct {
 
 test "the terminal shows each plan sign-in value in the words the login printed before it took a display" {
     for ([_]struct { chatgpt_plan_login.Shown, []const u8 }{
-        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:\n\nhttps://example.test/x\n\nIf the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.\nWaiting for the browser (Ctrl+C cancels)...\n" },
+        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:\n\nhttps://example.test/x\n\nIf the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.\nWaiting for the browser (ctrl+c cancels)...\n" },
         .{ .{ .stray_paste = 1455 }, "rui: that is not the address the browser ended on. Paste the whole address, which starts with http://127.0.0.1:1455/auth/callback\n" },
         .{ .{ .failed = .{ .invalid_host_id = "/h/host-id" } }, "rui: /h/host-id does not hold a host id Rui wrote; move it aside and sign in again.\n" },
         .{ .{ .failed = .{ .refused = "access_denied" } }, "rui: ChatGPT did not grant the sign-in (access_denied). Nothing was saved.\n" },
@@ -1701,7 +1701,7 @@ test "a login's default receipt says what changed and, when nothing did, how to 
 
 const device_login_guidance =
     \\The code signs Rui in to your ChatGPT account. Never share it.
-    \\If the page says device code login is off, press Ctrl+C here. Turn on device
+    \\If the page says device code login is off, press ctrl+c here. Turn on device
     \\code authorization for Codex in your ChatGPT security settings, or ask your
     \\workspace admin to allow it. Then run
     \\
