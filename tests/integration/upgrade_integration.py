@@ -1873,7 +1873,9 @@ def first_click_watch_cases(root, binary, releases):
                                 screen.until(lookup.entered.is_set, "explicit check held at latest release")
                                 if columns == 140:
                                     screen.contains("checking for updates")
+                                screen.close_settings()
                                 screen.send("\x1b")
+                                click(screen, "Settings", left_only=True)
                                 screen.contains("cancelled")
                                 assert fixture.sums_path not in fixture.requests[before_requests:], fixture.requests
                                 assert not archive.entered.is_set()
