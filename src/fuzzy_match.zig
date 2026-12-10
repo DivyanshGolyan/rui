@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub const max_candidate_bytes = 256;
-pub const max_word_bytes = 32;
+pub const max_word_bytes = 64;
 
 pub const Marked = std.bit_set.StaticBitSet(max_candidate_bytes);
 
@@ -58,7 +58,8 @@ pub fn match(query: []const u8, candidate_bytes: []const u8) ?Hit {
     while (words.next()) |raw| {
         var word: [max_word_bytes]u8 = undefined;
         var len: usize = 0;
-        for (raw) |byte| if (wordByte(byte) and len < word.len) {
+        for (raw) |byte| if (wordByte(byte)) {
+            if (len == word.len) return null;
             word[len] = std.ascii.toLower(byte);
             len += 1;
         };
@@ -96,11 +97,12 @@ fn best(word: []const u8, candidate: []const u8, marked: *Marked) ?i32 {
             }
             if (j == 0) continue;
             const ran = if (before[j - 1] > none) before[j - 1] + run_bonus else none;
-            if (ran >= gap and ran > none) {
+            const jumped = if (gap > none / 2 and bonusAt(candidate, j) > 0) gap else none;
+            if (ran > none and ran >= jumped) {
                 score[j] = own + ran;
                 from[i][j] = @intCast(j - 1);
-            } else if (gap > none / 2 and bonusAt(candidate, j) > 0) {
-                score[j] = own + gap;
+            } else if (jumped > none) {
+                score[j] = own + jumped;
                 from[i][j] = gap_from;
             }
         }
@@ -143,6 +145,8 @@ test "a query matches when each word's letters appear in order, case-blind, punc
         .{ .query = "  ", .candidate = "anything", .marks = &.{} },
         .{ .query = " -. ", .candidate = "any-thing.", .marks = null },
         .{ .query = "any -", .candidate = "any-thing", .marks = null },
+        .{ .query = "aabb", .candidate = "aAAAbb", .marks = &.{"AAbb"} },
+        .{ .query = "ab", .candidate = "xaXbab", .marks = &.{"ab"} },
         .{ .query = "toolsx", .candidate = "tools", .marks = null },
     }) |case| {
         const found = match(case.query, case.candidate) orelse {
@@ -156,6 +160,19 @@ test "a query matches when each word's letters appear in order, case-blind, punc
         }
         try std.testing.expect(spans.next() == null);
     }
+}
+
+test "a query word matches in full up to the longest skill name, and a longer word matches nothing rather than a prefix" {
+    const a65: [65]u8 = @splat('a');
+    var b65 = a65;
+    b65[32] = 'b';
+    try std.testing.expect(match(a65[0..32], a65[0..32]) != null);
+    try std.testing.expect(match(b65[0..33], a65[0..32]) == null);
+    try std.testing.expect(match(b65[0..33], b65[0..33]) != null);
+    try std.testing.expect(match(a65[0..64], a65[0..64]) != null);
+    try std.testing.expect(match(b65[0..64], a65[0..64]) == null);
+    try std.testing.expect(match(&a65, &a65) == null);
+    try std.testing.expect(match("deepseekv4flash0731", "cloudflare/@cf/deepseek-ai/deepseek-v4-pro-0813") == null);
 }
 
 test "word starts and unbroken runs outscore scattered letters" {
