@@ -2,6 +2,7 @@
 
 Toolchain: Zig 0.17.1 and Python 3; Python CI tools and their tests live in tests/ci.
 Build: `zig build`. Portable unit tests: `zig build test-logic-only -Dtest-filter=<test name text>`; the rest: `zig build test-native`.
+The unit and Store tests that ran the functions your change edits: `python3 tests/ci/unit_reach.py touched`.
 Python tests: `python3 -m pytest -q tests/ci/<file>`.
 Before finishing: `python3 tests/ci/prepush.py`.
 Put tests beside the code they test, in the existing style.

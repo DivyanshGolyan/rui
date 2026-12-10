@@ -316,10 +316,10 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
         return run_scoped_engines(binary, arguments, timeout, *split, output)
     started = time.monotonic()
     record = environ.get(live_engines.MYSQL_RECORD)
-    scoped = bool(environ.get("RUI_UNIT_ONLY"))
+    scoped = bool(environ.get("RUI_UNIT_ONLY") or environ.get("RUI_UNIT_NAMES"))
     scoped_mysql = scoped and mode == "run" and bool(environ.get(live_engines.MYSQL_SOCKET))
     count = 1 if scoped else SHARD_COUNT if mode in ("run", "native") else 1
-    if scoped_mysql:
+    if scoped and mode in ("run", "native"):
         inventory_env = dict(environ, RUI_UNIT_SHARD="0/1")
         inventory_env.pop("RUI_UNIT_EXCLUSIVE", None)
         selected = metadata.query(binary, timeout=min(30, timeout), environ=inventory_env)
