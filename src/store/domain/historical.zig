@@ -207,6 +207,7 @@ pub const RequestPage = struct {
         resumed,
     } = .none,
     tool_group_scan_after: u64 = 0,
+    tool_group_rewind_floor: u64 = 0,
     tool_group_source_cursor: u64 = 0,
     next_tool_group: ?HistoricalEntry = null,
     next_tool_group_source_id: ?u64 = null,
@@ -1371,8 +1372,9 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
         if (from_cursor and view.tool_group_scan_after == after_position) view.read_ahead = .none else dropReadAhead(view);
     }
     var scan_tool_groups = !view.tool_group_initialized;
-    if (view.tool_group_initialized and after_position < view.tool_group_scan_after) {
-        view.entries_end = 0;
+    const rewound = view.tool_group_initialized and after_position < view.tool_group_scan_after;
+    if (rewound) view.entries_end = 0;
+    if (rewound and after_position < view.tool_group_rewind_floor) {
         view.tool_group_source_cursor = 0;
         view.group_scan = .{};
         view.page.?.groups_end = 0;
@@ -1389,6 +1391,7 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     }
     if (scan_tool_groups) {
         view.tool_group_initialized = false;
+        view.tool_group_rewind_floor = after_position;
         if (try readNextHistoricalToolGroup(a, view, after_position)) |group| {
             view.tool_group_source_cursor = group.source_operation_id;
             if (group.position > after_position) {
