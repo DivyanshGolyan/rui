@@ -1997,8 +1997,7 @@ pub const Store = struct {
         self.identities().survey.kept = .none;
         self.identities().survey.asked = asked;
         self.identities().survey.capacity = capacity;
-        if (survey.kept == .ready and survey.asked == asked and std.meta.eql(survey.capacity.workInput(), capacity.workInput()) and !self.isFenced())
-            return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
+        if (survey.answers(asked, capacity, self.isFenced())) |work| return work;
         const entry = try enter(self, .none);
         defer entry.release();
         var access: store_access.Access(.survey, error{}) = .open(&entry);
@@ -3255,7 +3254,40 @@ const Survey = packed struct(u16) {
     retry_waiting: bool = false,
     capacity: action_domain.Capacity = .{ .free_credit = .none, .mcp_open = false },
     _: u1 = 0,
+
+    fn answers(survey: Survey, asked: @FieldType(Survey, "asked"), capacity: action_domain.Capacity, fenced: bool) ?DispatchWork {
+        if (survey.kept != .ready or survey.asked != asked or fenced) return null;
+        if (!std.meta.eql(survey.capacity.workInput(), capacity.workInput())) return null;
+        return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
+    }
 };
+
+test "a kept survey answers dispatch again only when it is ready, was asked the same way with the same work capacity, and the Store is not fenced" {
+    const one: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
+    const kept: Survey = .{ .asked = .running, .kept = .ready, .core = true, .retry_waiting = true, .capacity = one };
+    const work: DispatchWork = .{ .core = true, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = true };
+    var fresh = kept;
+    fresh.kept = .fresh;
+    var unkept = kept;
+    unkept.kept = .none;
+    var never = kept;
+    never.asked = .never;
+    var broke = kept;
+    broke.capacity = .{ .free_credit = .none, .mcp_open = true };
+    const Row = struct { survey: Survey, asked: @FieldType(Survey, "asked") = .running, capacity: action_domain.Capacity = one, fenced: bool = false, want: ?DispatchWork };
+    for ([_]Row{
+        .{ .survey = kept, .want = work },
+        .{ .survey = broke, .capacity = .{ .free_credit = .none, .mcp_open = false, .bash_open = false }, .want = work },
+        .{ .survey = kept, .capacity = .{ .free_credit = .multiple, .mcp_open = true }, .want = null },
+        .{ .survey = kept, .capacity = .{ .free_credit = .one, .mcp_open = false }, .want = null },
+        .{ .survey = kept, .capacity = .{ .free_credit = .one, .mcp_open = true, .bash_open = false }, .want = null },
+        .{ .survey = kept, .asked = .paused, .want = null },
+        .{ .survey = kept, .fenced = true, .want = null },
+        .{ .survey = fresh, .want = null },
+        .{ .survey = unkept, .want = null },
+        .{ .survey = never, .want = null },
+    }) |row| try std.testing.expectEqual(row.want, row.survey.answers(row.asked, row.capacity, row.fenced));
+}
 
 const Admitted = struct {
     callback: union(enum) { message: Store.MessageCommitted, creation: Store.CreationCommitted },
