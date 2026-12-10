@@ -17,6 +17,8 @@ pub const Carry = struct {
     open: Open = .none,
     part_comma: bool = false,
     tools_open: bool = false,
+    effort: ?codec_abi.Effort = null,
+    effort_seen: bool = false,
 };
 
 pub fn initial(starting_effort: ?codec_abi.Effort) Carry {
@@ -26,8 +28,6 @@ pub fn initial(starting_effort: ?codec_abi.Effort) Carry {
 
 pub const Encoder = struct {
     carry: Carry,
-    effort: ?codec_abi.Effort = null,
-    effort_seen: bool = false,
     item: enum(u8) { none, reasoning, message, call } = .none,
 
     pub fn encodeItem(self: *Encoder, header: *const codec_abi.ItemHeader, out: *codec_abi.Pieces) error{Declined}!void {
@@ -140,12 +140,12 @@ pub const Encoder = struct {
                 out.literal("\"}}");
             },
             .operation => |effort| {
-                self.effort = effort;
-                self.effort_seen = true;
+                self.carry.effort = effort;
+                self.carry.effort_seen = true;
             },
             .effort_update => |effort| {
-                self.effort = effort;
-                self.effort_seen = true;
+                self.carry.effort = effort;
+                self.carry.effort_seen = true;
             },
             .declare_open, .declared_tool, .declare_close, .compaction_trigger, .web_search => return error.Declined,
             .history_start => if (self.carry.messages == .unopened) {
@@ -177,12 +177,12 @@ pub const Encoder = struct {
                 out.literal("}}");
             },
             .text_format => {
-                if (!self.effort_seen) return error.Declined;
+                if (!self.carry.effort_seen) return error.Declined;
                 if (self.carry.tools_open) {
                     out.literal("]");
                     self.carry.tools_open = false;
                 }
-                if (self.effort) |effort| out.literal(effortField(effort));
+                if (self.carry.effort) |effort| out.literal(effortField(effort));
                 if (header.has(0)) {
                     out.literal(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"rui_output\",\"strict\":true,\"schema\":");
                     out.content(0, .verbatim);
@@ -295,7 +295,6 @@ fn expectEncoding(steps: []const Step, expected: []const u8) !void {
 
 const request_steps = [_]Step{
     step(settingsItem(), 0b1, .{ "m1", "", "" }),
-    step(.{ .operation = .high }, 0, no_strings),
     step(.{ .message = .instruction }, 0b1, .{ "be brief", "", "" }),
     step(.history_start, 0, no_strings),
     step(.{ .message = .user }, 0b1, .{ "hi", "", "" }),
@@ -316,6 +315,7 @@ const request_steps = [_]Step{
     step(.output_close, 0, no_strings),
     step(.{ .message = .instruction }, 0b1, .{ "now terse", "", "" }),
     step(.history_end, 0, no_strings),
+    step(.{ .operation = .high }, 0, no_strings),
     step(.tools_start, 0, no_strings),
     step(.tool, 0b111, .{ "lookup", "Look up", "{\"type\":\"object\"}" }),
     step(.text_format, 0b1, .{ "{\"type\":\"object\"}", "", "" }),
@@ -350,7 +350,7 @@ test "CC-2 resuming at an item boundary writes what an uninterrupted encoding wr
         try encodeSteps(&first, request_steps[0..cut], &first_out);
         if (first.item != .none) continue;
         checked += 1;
-        var second: Encoder = .{ .carry = first.carry, .effort = first.effort, .effort_seen = first.effort_seen };
+        var second: Encoder = .{ .carry = first.carry };
         var rest_buffer: [4096]u8 = undefined;
         var rest: std.Io.Writer = .fixed(&rest_buffer);
         try encodeSteps(&second, request_steps[cut..], &rest);
