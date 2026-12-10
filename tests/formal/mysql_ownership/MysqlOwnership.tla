@@ -28,7 +28,7 @@
 (*                                                                         *)
 (* A group that outlives the drain that opened it holds Accesses whose     *)
 (* callers have returned, so the queue can no longer replay them: the      *)
-(* Store disarms rerun (`armRerun` with `group_outlived`). A group lost    *)
+(* Store disarms rerun (`armRerun` with `outlived`). A group lost          *)
 (* with nothing saved is given up instead (`rewind`): the Host reconnects, *)
 (* checks the owner row still reads what it last saw, and redoes the       *)
 (* group's work from the Store, so its Accesses are written again. A       *)
@@ -79,7 +79,7 @@ VARIABLES
     batch,      \* the next Access this Host writes
     gfrom,      \* first Access in the Host's open transaction, None when none is
     gto,        \* last Access whose writes the Host put in it, None when none is
-    outlived,   \* Store.group_outlived: it outlived the drain that opened it
+    outlived,   \* write_batch.outlived(Store.batch): it outlived the drain that opened it
     rerun,      \* its writes are on their second run, so no longer armed
     outcome,    \* [Hosts -> [access -> what the Host told its caller]]
     losses
@@ -215,7 +215,7 @@ HostWrote(h) ==
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
                    conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
-(* `write_batch.holds` and `group_outlived`: the drain that wrote the        *)
+(* `write_batch.finish` holding the group: the drain that wrote the          *)
 (* transaction's last Access ended with it still open, so that Access has    *)
 (* answered its caller and the queue can no longer replay the transaction.  *)
 HostHolds(h) ==
