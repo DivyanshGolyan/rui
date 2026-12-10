@@ -225,8 +225,8 @@ pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []cons
     return "SELECT source_stop.command_key FROM command source_stop WHERE " ++ rules.render(sessionStop(action, operation));
 }
 
-/// The command probe names `command_action`: almost every command row leaves `action_id` null, so MySQL's statistics
-/// give that index one distinct value and cost a keyed probe the same as reading the whole table.
+/// MySQL: statistics give `command_action` one distinct value, since almost every command row leaves `action_id` null,
+/// and cost a keyed probe the same as a full scan unless the index is named.
 pub fn directStop(comptime action: []const u8) rules.Expr {
     return rules.of("(EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id={action}.action_id) OR " ++
         "EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id={action}.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL))", .{ .action = action });

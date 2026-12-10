@@ -198,8 +198,8 @@ pub fn effortChoiceRevisionSql(comptime revision: []const u8) []const u8 {
     return "(SELECT intent.effort_source_revision FROM session_revision intent WHERE intent.session_ref=" ++ revision ++ ".session_ref AND intent.revision=" ++ revision ++ ".revision)";
 }
 
-/// Seeks the Session's refusals by `session_revision_refusal`: the unary plus keeps the planner off the primary key, whose
-/// revision range would walk every earlier revision.
+/// SQLite: a unary plus keeps a column from constraining an index, so the planner seeks `session_revision_refusal`
+/// instead of walking every earlier revision in the primary key.
 fn hasEffortRefusalSql(comptime revision: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ revision ++ ".session_ref AND refusal.refused_position IS NOT NULL AND +refusal.revision<=" ++ revision ++ ".revision)";
 }

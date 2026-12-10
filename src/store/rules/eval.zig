@@ -27,9 +27,8 @@ pub const Table = struct {
 
 pub const World = struct { tables: []const Table = &.{} };
 
-/// `TypeMismatch`: an integer compared with a text. SQLite and MySQL answer that differently (a number against a string coerces on MySQL),
-/// so a rule that does it is refused rather than answered one engine's way. `ScalarRows`: a scalar subquery without an ORDER BY
-/// matched two rows, and SQL would give either one's value.
+/// SQLite, MySQL: they compare an integer with a text differently (MySQL coerces), hence `TypeMismatch`; a scalar
+/// subquery without an ORDER BY that matches two rows may give either value, hence `ScalarRows`.
 pub const Error = error{ UnknownColumn, UnknownTable, ScopeTooDeep, MismatchedRow, BadCall, TypeMismatch, UnboundParameter, ScalarRows };
 
 const max_frames = 16;
@@ -239,9 +238,8 @@ const Sink = struct {
                     sink.best = scope;
                     return false;
                 };
-                // A second matched row is refused unless LIMIT 1 and an ORDER BY pick one: MySQL errors on a multi-row scalar
-                // subquery without LIMIT 1 where SQLite answers, and the row an unordered LIMIT 1 gives is unspecified. Rows tied
-                // on the ORDER BY may come in either order, so the walk refuses only a winning tie whose rows give different values.
+                // MySQL: a multi-row scalar subquery without LIMIT 1 is an error where SQLite answers, and the row an
+                // unordered LIMIT 1 gives is unspecified.
                 if (!sink.limit or sink.order.len == 0) return error.ScalarRows;
                 switch (try orderRows(sink.order, scope, current)) {
                     .lt => {
@@ -308,7 +306,7 @@ fn orderRows(order: []const rule.Order, candidate: Scope, best: Scope) Error!std
     return .eq;
 }
 
-/// NULL sorts first, as it does on SQLite and MySQL ascending; an integer and a text do not order, so they are refused.
+/// SQLite, MySQL: NULL sorts first ascending.
 fn valueOrder(left: Value, right: Value) Error!std.math.Order {
     if (left == .null or right == .null) return std.math.order(@intFromBool(left != .null), @intFromBool(right != .null));
     return switch (left) {
