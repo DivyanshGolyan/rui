@@ -447,14 +447,15 @@ pub const SubmitMessage = struct {
                 .model_allowed = t.input.served.allowsModel(t.model_selection.provider.slice(), t.model_selection.model.slice()),
             };
         } else null;
-        const into: message_admission.Into = if (command.configuration) |*configuration| .{
-            .creation = .{ .import_step = t.input.import_step != null, .serves_provider = t.creation.servesProvider(t.input.served, configuration) },
-        } else .{ .existing = .{
-            .import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), if (t.target) |found| found.importing else false, t.import_next.fits),
-            .target = target,
-            .skill = skillRefusal(t.input.captured),
-        } };
-        switch (message_admission.gate(.{ .session = session, .require_model = command.require_model, .into = into })) {
+        const into: message_admission.Into, const importing = if (command.configuration) |*configuration| .{
+            .{ .creation = .{ .serves_provider = t.creation.servesProvider(t.input.served, configuration) } },
+            false,
+        } else .{
+            .{ .existing = .{ .target = target, .skill = skillRefusal(t.input.captured) } },
+            if (t.target) |found| found.importing else false,
+        };
+        const import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), importing, t.import_next.fits);
+        switch (message_admission.gate(.{ .session = session, .require_model = command.require_model, .import = import, .into = into })) {
             .importing_unsaved => return t.done(t.rejectedReply(.session_importing, false)),
             .refuse => |refusal| return t.refuse(r, refusal.code, refusal.diagnostic),
             .create => {
@@ -776,7 +777,7 @@ pub const DeliverAgentMessage = struct {
         if (t.facts.?.stopped) return .{ .done = .stopped };
         const target = t.input.target;
         const found: ?message_admission.Target = if (t.receiver) |*receiver| .{ .archive = receiver.archive_state, .served = receiver.served } else null;
-        t.reach = message_admission.reach(target, history_import_domain.Step.hold(null, t.key, if (t.receiver) |*receiver| receiver.importing else false, false), found);
+        t.reach = message_admission.reach(target, history_import_domain.Step.hold(null, t.key, if (t.receiver) |*receiver| receiver.importing else false, false) == .refused, found);
         t.result = switch (t.reach) {
             .refuse => |code| switch (code) {
                 .invalid_session_reference, .unknown_session => std.fmt.bufPrint(&t.result_buffer, "No Session {s} in this Store; nothing was sent.", .{target}) catch unreachable,
