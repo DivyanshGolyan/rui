@@ -7,6 +7,7 @@ const platform = @import("platform.zig");
 const host_endpoint = @import("host_endpoint.zig");
 const upgrade_discovery = @import("upgrade_discovery.zig");
 const protocol = @import("protocol.zig");
+const request_record = @import("request_record.zig");
 const line_wire = @import("line_wire.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const content_value = @import("content_value.zig");
@@ -2363,20 +2364,7 @@ pub fn inspectCapturedRequest(io: std.Io, directory: []const u8, handle: []const
     return .{ .identity = identity, .paths = try resolveCapturedPaths(io, identity.store.slice(), null, routing) };
 }
 
-pub fn validRequestHandle(handle: []const u8) bool {
-    if (handle.len != 36) return false;
-    for (handle, 0..) |byte, index| {
-        if (index == 8 or index == 13 or index == 18 or index == 23) {
-            if (byte != '-') return false;
-        } else if (!std.ascii.isHex(byte) or std.ascii.isUpper(byte)) return false;
-    }
-    return true;
-}
-
-fn requestPath(directory: []const u8, handle: []const u8, buffer: []u8) ![]const u8 {
-    if (!validRequestHandle(handle)) return error.InvalidRequestHandle;
-    return std.fmt.bufPrint(buffer, "{s}/{s}.json", .{ directory, handle });
-}
+const requestPath = request_record.path;
 
 pub const SavedRecord = union(enum) {
     generated: struct { directory: []const u8, handle: []const u8 },
@@ -2870,7 +2858,7 @@ const Capture = struct {
         });
         errdefer parent.close(io);
         const stat = try parent.stat(io);
-        if (stat.permissions.toMode() & 0o077 != 0) return error.InsecureRecordDirectory;
+        try request_record.privateDirectory(stat.permissions.toMode());
         var lock_buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
         const lock_name = try std.fmt.bufPrint(&lock_buffer, ".{s}.capture.lock", .{final_name});
         const lock_file = parent.createFile(io, lock_name, .{
@@ -4880,7 +4868,7 @@ fn checkCreatingConfigureCapture() !void {
             defer captured.close(io);
             break :blk try captured.file.readPositionalAll(io, &bytes, 0);
         };
-        try std.testing.expect(validRequestHandle(saved.key.slice()));
+        try std.testing.expect(request_record.valid(saved.key.slice()));
         try std.testing.expectEqualStrings("", saved.session.slice());
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes[0..count], .{});
         defer parsed.deinit();
@@ -5022,7 +5010,7 @@ test "capture returns original identity before send and preserves empty explicit
     const descriptor = generated.file.handle;
     {
         defer generated.close(io);
-        try std.testing.expect(validRequestHandle(saved.key.slice()));
+        try std.testing.expect(request_record.valid(saved.key.slice()));
         try std.testing.expectEqual(@as(u8, '4'), saved.key.slice()[14]);
         try std.testing.expect(std.mem.indexOfScalar(u8, "89ab", saved.key.slice()[19]) != null);
         try std.testing.expectEqualStrings(root, saved.store.slice());
