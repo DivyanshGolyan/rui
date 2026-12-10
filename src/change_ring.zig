@@ -10,6 +10,7 @@ pub const Touched = struct {
     entries: [max]Entry = undefined,
     count: u8 = 0,
     everything: bool = false,
+    all_moved: bool = false,
 
     pub fn needsEntry(self: *Touched, id: []const u8) bool {
         if (self.everything or self.contains(id)) return false;
@@ -23,6 +24,7 @@ pub const Touched = struct {
     pub fn add(self: *Touched, entry: Entry) void {
         std.debug.assert(self.count < max and !self.contains(&entry.session));
         self.entries[self.count] = entry;
+        if (self.all_moved) self.entries[self.count].moved = true;
         self.count += 1;
     }
 
@@ -42,6 +44,21 @@ pub const Touched = struct {
         };
     }
 
+    pub fn movedAll(self: *Touched) void {
+        self.all_moved = true;
+        for (self.entries[0..self.count]) |*entry| entry.moved = true;
+    }
+
+    pub fn moved(self: *Touched, id: *const Id) void {
+        self.movedWhen(id, true);
+    }
+
+    pub fn movedWhen(self: *Touched, id: *const Id, moves: bool) void {
+        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) {
+            entry.moved = entry.moved or moves;
+        };
+    }
+
     pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return entry.actions;
         return .unknown;
@@ -50,13 +67,14 @@ pub const Touched = struct {
 
 pub const Actions = enum { unknown, none, some };
 
-pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown };
+pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown, moved: bool = false };
 
 pub const Ring = struct {
     generations: [capacity]u64 = @splat(0),
     sessions: [capacity]Id = undefined,
     workspaces: [capacity]u64 = undefined,
     actions: [capacity]Actions = undefined,
+    moved: [capacity]bool = undefined,
     next: usize = 0,
     len: usize = 0,
     forgotten_through: u64 = 0,
@@ -74,11 +92,12 @@ pub const Ring = struct {
         generations: *const [capacity]u64,
         sessions: *const [capacity]Id,
         actions: ?*const [capacity]Actions,
+        moved: ?*const [capacity]bool,
         after: u64,
         left: usize,
         index: usize,
 
-        pub const Visit = struct { session: Id, generation: u64, actions: Actions };
+        pub const Visit = struct { session: Id, generation: u64, actions: Actions, moved: bool };
 
         pub fn next(self: *Newer) ?Visit {
             if (self.left == 0) return null;
@@ -90,17 +109,18 @@ pub const Ring = struct {
                 return null;
             }
             const actions = if (self.actions) |marks| marks[self.index] else .unknown;
-            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions };
+            const moved = if (self.moved) |marks| marks[self.index] else true;
+            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions, .moved = moved };
         }
     };
 
     pub fn walk(self: *const Ring, after: u64) Walk {
-        return walkOf(self, &self.actions, after);
+        return walkOf(self, &self.actions, &self.moved, after);
     }
 
-    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, after: u64) Walk {
+    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, moved: ?*const [capacity]bool, after: u64) Walk {
         if (after < fields.forgotten_through) return .forgotten;
-        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .after = after, .left = fields.len, .index = fields.next } };
+        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .moved = moved, .after = after, .left = fields.len, .index = fields.next } };
     }
 
     pub const View = struct {
@@ -121,7 +141,7 @@ pub const Ring = struct {
         }
 
         pub fn walk(self: *const View, after: u64) Walk {
-            return walkOf(self, null, after);
+            return walkOf(self, null, null, after);
         }
     };
 
@@ -133,6 +153,7 @@ pub const Ring = struct {
         self.sessions[self.next] = entry.session;
         self.workspaces[self.next] = entry.workspace;
         self.actions[self.next] = entry.actions;
+        self.moved[self.next] = entry.moved;
         self.next = (self.next + 1) % capacity;
     }
 
@@ -313,22 +334,37 @@ test "a touched Session's open Actions are known only once a head states them, a
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000003".*));
 }
 
-test "a ring walk carries each entry's open-Action mark, newest first, and a client view carries none" {
+test "a ring walk carries each entry's open-Action and moved marks, newest first, and a client view carries none" {
     var ring: Ring = .{};
     var first = touchedOf(1, &.{"000001"});
     first.know(&"000001".*, true);
+    first.moved(&"000001".*);
     ring.record(1, &first);
     var second = touchedOf(1, &.{"000001"});
     second.know(&"000001".*, false);
+    second.moved(&"000002".*);
     ring.record(2, &second);
     var entries = ring.walk(0).entries;
-    try std.testing.expectEqual(Actions.none, entries.next().?.actions);
-    try std.testing.expectEqual(Actions.some, entries.next().?.actions);
+    const newest = entries.next().?;
+    try std.testing.expectEqual(Actions.none, newest.actions);
+    try std.testing.expect(!newest.moved);
+    const oldest = entries.next().?;
+    try std.testing.expectEqual(Actions.some, oldest.actions);
+    try std.testing.expect(oldest.moved);
     try std.testing.expectEqual(@as(?Ring.Newer.Visit, null), entries.next());
     var view: Ring.View = .{};
     view.capture(&ring);
     var seen = view.walk(0).entries;
-    try std.testing.expectEqual(Actions.unknown, seen.next().?.actions);
+    const viewed = seen.next().?;
+    try std.testing.expectEqual(Actions.unknown, viewed.actions);
+    try std.testing.expect(viewed.moved);
+}
+
+test "a write that moves readiness without naming its Session moves every Session the commit touches, before and after it" {
+    var touched = touchedOf(1, &.{"000001"});
+    touched.movedAll();
+    touched.add(.{ .session = "000002".*, .workspace = 1 });
+    for (touched.entries[0..touched.count]) |entry| try std.testing.expect(entry.moved);
 }
 
 test "touching too many Sessions, or a non-Session, touches everything" {

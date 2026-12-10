@@ -371,7 +371,11 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             }
             const moves = comptime obligation.moves(S.sql);
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
-            inline for (S.session_fields) |field| a.touch(@field(args, field), moves);
+            if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.store.touched.movedAll();
+            inline for (S.session_fields) |field| {
+                a.touch(@field(args, field), moves);
+                if (comptime session_facts.movesReadiness(S.sql)) a.store.touched.moved(&@field(args, field).ref);
+            }
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
 
@@ -541,7 +545,10 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 _ = a.queueStatement(advance, &args, runWrite(advance), .{ .none = {} });
             };
             rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
-            for (a.claims[0..a.claimed]) |*claim| a.store.touched.know(&claim.head.ref, claim.claim.openActions());
+            for (a.claims[0..a.claimed]) |*claim| {
+                a.store.touched.know(&claim.head.ref, claim.claim.openActions());
+                a.store.touched.movedWhen(&claim.head.ref, claim.claim.write() != .keep);
+            }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
