@@ -1583,6 +1583,7 @@ test "store.mysql live a write saves in its one message whether or not the batch
     var carried: [2]bool = .{ false, false };
     var room: usize = 32;
     while (room <= 32768) : (room *= 2) {
+        storage.links().forget();
         const before = queries.*;
         try storage.queue().write(insertWithRoom, .{ &storage, id, room });
         try std.testing.expectEqual(before + 1, queries.*);
@@ -1614,6 +1615,7 @@ test "store.mysql live a held write keeps its message whole whether or not the b
     var carried: [2]bool = .{ false, false };
     var room: usize = 32;
     while (room <= 32768) : (room *= 2) {
+        storage.links().forget();
         const before = queries.*;
         try storage.queue().write(insertWithRoom, .{ &storage, id, room });
         try std.testing.expectEqual(before + 1, queries.*);
