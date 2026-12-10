@@ -109,7 +109,7 @@ shell-decision SessionFrontend.writeDeparture 15
 shell-decision SignIn.activateDrawn 27
 shell-decision SignIn.event 16
 shell-decision SignIn.settle 13
-shell-decision SignIn.work 17
+shell-decision SignIn.work 11
 shell-decision TestObservation.init 13
 shell-decision bash.Execution.serviceWithTime 70
 shell-decision chatgpt_plan_login.FakeCaller.display 12
@@ -122,10 +122,9 @@ shell-decision cli.host 16
 shell-decision cli.login 12
 shell-root cli.main 72 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
 shell-decision cli.openExistingOverview 12
-shell-decision cli.prepareOverviewUsing 19
+shell-decision cli.prepareOverviewUsing 14
 shell-decision cli.runUpgrade 14
 shell-decision cli.saveApiKey 15
-shell-decision cli.selectedStore 13
 shell-decision cli.sessionCommandWithOutcome 32
 shell-decision cli.sessions 16
 shell-decision cli.setup 22
@@ -152,8 +151,6 @@ shell-decision host_launch_transfer.Transfer.step 15
 shell-decision host_restart_all.restart 14
 shell-decision host_start.ConnectionTransaction.apply 21
 shell-decision host_start.ConnectionTransaction.guidedKey 15
-shell-decision host_start.evaluateDraftConnection 15
-shell-decision host_start.prepareDraftConnection 13
 shell-decision host_start.publishConnectionChange 12
 shell-decision host_start.resolveConnection 14
 shell-decision host_start.resolveProviders 11
@@ -165,7 +162,6 @@ shell-decision http/H1Session.send 13
 shell-decision http/H2Session.onFrameRecv 12
 shell-decision http/testing/Peer.pump 34
 shell-decision image_intake.Intake.step 15
-shell-decision installation_path.inspect 13
 shell-decision line_intake.Pool.service 16
 shell-decision mcp/Connection.step 25
 shell-decision mcp/Listing.advance 12

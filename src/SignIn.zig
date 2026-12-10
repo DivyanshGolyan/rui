@@ -202,7 +202,7 @@ fn pasted(buffer: []u8) ?usize {
 fn work(raw: *anyopaque, _: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     current = self;
-    self.run.outcome = if (self.runAttempt()) |published| .{ .published = published } else |err| if (err == error.LoginInterrupted and cancelled()) .cancelled else .{ .failed = .{ .cause = err } };
+    self.run.outcome = .ended(self.runAttempt(), cancelled());
 }
 fn launchSummary(self: *const Self) ?@import("host_facts.zig").Launch {
     const outcome = self.run.outcome orelse return null;
@@ -240,13 +240,9 @@ fn runAttempt(self: *Self) !Published {
 fn activatePublished(self: *Self, connection: ?host_start.ConnectionSave) Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
-    if (connection) |saved_| switch (saved_) {
-        .uncertain, .failed => return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection },
-        .saved => {},
-    };
-    const defaults: anyerror!void = if (frozen.provider == .openai) {} else preferences.saveProviderAfterLogin(init_.environ_map.get("HOME") orelse "", frozen.provider);
-    const intended = if (connection) |*value| &value.saved else if (frozen.provider == .openai) self.run.savedConnection() else null;
-    return .{ .defaults = defaults, .activation = self.activate.?(init_, frozen.intent, intended), .connection = connection };
+    const plan = self.run.activationPlan(&connection, frozen.provider) orelse return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection };
+    const defaults: anyerror!void = if (plan.save_defaults) preferences.saveProviderAfterLogin(init_.environ_map.get("HOME") orelse "", frozen.provider) else {};
+    return .{ .defaults = defaults, .activation = self.activate.?(init_, frozen.intent, plan.intended), .connection = connection };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
     std.debug.assert(self.task.thread == null);
