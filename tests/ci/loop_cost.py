@@ -19,6 +19,7 @@ the CPUs and this script the upper half. Compare base and head on the same machi
 """
 import argparse
 import concurrent.futures
+import contextlib
 import json
 import os
 import secrets
@@ -323,20 +324,23 @@ def cpu_halves():
     return set(cpus[:len(cpus) // 2]), set(cpus[len(cpus) // 2:])
 
 
-def measure(rui, engine, agents, turns, mysql=None):
+def measure(rui, engine, agents, turns, cpus, mysql=None):
     sys.path.insert(0, str(ROOT / "tests/integration"))
     sys.argv = [sys.argv[0], str(rui)]
     import h2_fixture
     import host_process
 
-    root = Path(tempfile.mkdtemp(prefix="rui-loop-cost-"))
-    store = root / "store"
-    store.mkdir(mode=0o700)
-    host_cpus, workload_cpus = cpu_halves()
-    model = Model(model_tls(root))
-    env = dict(os.environ)
-    try:
+    with contextlib.ExitStack() as cleanup:
+        root = Path(tempfile.mkdtemp(prefix="rui-loop-cost-"))
+        cleanup.callback(shutil.rmtree, root, ignore_errors=True)
+        store = root / "store"
+        store.mkdir(mode=0o700)
+        host_cpus, workload_cpus = cpus
+        model = Model(model_tls(root))
+        cleanup.callback(model.server_close)
+        env = dict(os.environ)
         if mysql is not None:
+            cleanup.callback(mysql.drop)
             mysql.create(rui)
             env["RUI_LOOP_COST_MYSQL_URL"] = mysql.url
             subprocess.run([rui, "host", "set", "--store", store, "store.mysql.url", "env:RUI_LOOP_COST_MYSQL_URL"],
@@ -345,61 +349,57 @@ def measure(rui, engine, agents, turns, mysql=None):
                 "--set", f"providers.codex.endpoint=https://localhost:{model.server_address[1]}/responses",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={root / 'cert.pem'}"]
         os.sched_setaffinity(0, host_cpus)
-        host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"}, timeout=60)
-        os.sched_setaffinity(0, workload_cpus)
+        try:
+            host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
+                                                           timeout=60)
+        finally:
+            os.sched_setaffinity(0, workload_cpus)
+        cleanup.callback(host_process.stop_process, host, timeout=120)
         for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
             threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        try:
-            configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
-            clients = threading.Semaphore(CLIENTS)
+        cleanup.callback(model.shutdown)
+        configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
+        clients = threading.Semaphore(CLIENTS)
 
-            def ask(kind, **fields):
-                with clients:
-                    answer = h2_fixture.closed_host_request(ready["socket"], ready["store"], kind, timeout=120, **fields)
-                assert answer["answer"]["status"] == "accepted", answer
-                return answer["answer"]
+        def ask(kind, **fields):
+            with clients:
+                answer = h2_fixture.closed_host_request(ready["socket"], ready["store"], kind, timeout=120, **fields)
+            assert answer["answer"]["status"] == "accepted", answer
+            return answer["answer"]
 
-            def agent(index):
-                done = threading.Event()
-                with model.lock:
-                    model.turn_done[index] = done
-                session = ask("configure", key=f"c{index}", session="", configuration=configuration)["session"]
-                for turn in range(turns):
-                    done.clear()
-                    ask("message", key=f"m{index}-{turn}", session=session,
-                        text={"state": "value", "value": user_text(index, turn)})
-                    if not done.wait(600):
-                        raise AssertionError(f"agent {index} turn {turn} was never answered")
+        def agent(index):
+            done = threading.Event()
+            with model.lock:
+                model.turn_done[index] = done
+            session = ask("configure", key=f"c{index}", session="", configuration=configuration)["session"]
+            for turn in range(turns):
+                done.clear()
+                ask("message", key=f"m{index}-{turn}", session=session,
+                    text={"state": "value", "value": user_text(index, turn)})
+                if not done.wait(600):
+                    raise AssertionError(f"agent {index} turn {turn} was never answered")
 
-            before_threads = thread_cpu_s(host.pid)
-            before_server = mysql.totals() if mysql else None
-            started = time.monotonic()
-            with concurrent.futures.ThreadPoolExecutor(agents) as pool:
-                for future in [pool.submit(agent, i) for i in range(agents)]:
-                    future.result()
-            quiet(host.pid)
-            elapsed = time.monotonic() - started
-            after_threads = thread_cpu_s(host.pid)
-            used = {tid: after_threads[tid] - before_threads.get(tid, 0.0) for tid in after_threads}
-            tid, loop_cpu = loop_thread(used)
-            run = {"engine": engine, "agents": agents, "turns": turns, "rui": str(rui), "calls": model.calls,
-                   "elapsed_s": elapsed, "loop_cpu_s": loop_cpu, "host_cpu_s": sum(used.values()),
-                   "loop_tid_rank": sorted(after_threads, key=int).index(tid)}
-            expected = agents * turns * CALLS_PER_TURN
-            assert model.calls == expected, f"{model.calls} model calls, expected {expected}"
-            if mysql:
-                run["server"] = server_delta(before_server, mysql.totals())
-                run["top_statements"] = mysql.top()
-            return run
-        finally:
-            host_process.stop_process(host, timeout=120)
-    finally:
-        model.shutdown()
-        model.server_close()
-        if mysql is not None:
-            mysql.drop()
-        shutil.rmtree(root, ignore_errors=True)
+        before_threads = thread_cpu_s(host.pid)
+        before_server = mysql.totals() if mysql else None
+        started = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(agents) as pool:
+            for future in [pool.submit(agent, i) for i in range(agents)]:
+                future.result()
+        quiet(host.pid)
+        elapsed = time.monotonic() - started
+        after_threads = thread_cpu_s(host.pid)
+        used = {tid: after_threads[tid] - before_threads.get(tid, 0.0) for tid in after_threads}
+        tid, loop_cpu = loop_thread(used)
+        run = {"engine": engine, "agents": agents, "turns": turns, "rui": str(rui), "calls": model.calls,
+               "elapsed_s": elapsed, "loop_cpu_s": loop_cpu, "host_cpu_s": sum(used.values()),
+               "loop_tid_rank": sorted(after_threads, key=int).index(tid)}
+        expected = agents * turns * CALLS_PER_TURN
+        assert model.calls == expected, f"{model.calls} model calls, expected {expected}"
+        if mysql:
+            run["server"] = server_delta(before_server, mysql.totals())
+            run["top_statements"] = mysql.top()
+        return run
 
 
 def main(argv=None):
@@ -423,7 +423,7 @@ def main(argv=None):
             if not (opts.mysql_url and opts.mysql_sql):
                 parser.error("--engine mysql needs --mysql-url and --mysql-sql")
             mysql = Mysql(opts.mysql_url, opts.mysql_sql)
-        result = measure(opts.rui.resolve(), opts.engine, opts.agents, opts.turns, mysql)
+        result = measure(opts.rui.resolve(), opts.engine, opts.agents, opts.turns, cpu_halves(), mysql)
         opts.out.write_text(json.dumps(result, indent=1) + "\n")
         print(json.dumps(per_call(result)))
         return 0

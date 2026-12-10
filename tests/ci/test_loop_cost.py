@@ -1,5 +1,9 @@
 import json
+import os
+import tempfile
+import threading
 import unittest
+from pathlib import Path
 
 import loop_cost
 
@@ -78,6 +82,48 @@ class CostTest(unittest.TestCase):
     def test_compare_refuses_mixed_engines(self):
         with self.assertRaises(ValueError):
             loop_cost.compare([run("sqlite")], [run("mysql")])
+
+
+class FailingMysql:
+    url = "mysql://unused/rui_loop_cost_x"
+
+    def __init__(self):
+        self.dropped = False
+
+    def create(self, rui):
+        raise RuntimeError("database refused")
+
+    def drop(self):
+        self.dropped = True
+
+
+class SetupFailureTest(unittest.TestCase):
+    def measure(self, rui, mysql=None):
+        before = set(Path(tempfile.gettempdir()).glob("rui-loop-cost-*"))
+        every = os.sched_getaffinity(0)
+        refused = []
+
+        def attempt():
+            try:
+                loop_cost.measure(Path(rui), "mysql" if mysql else "sqlite", 1, 1, (every, every), mysql)
+            except RuntimeError as error:
+                refused.append(error)
+
+        thread = threading.Thread(target=attempt, daemon=True)
+        thread.start()
+        thread.join(60)
+        self.assertFalse(thread.is_alive(), "measure hung after a setup failure")
+        self.assertEqual(set(Path(tempfile.gettempdir()).glob("rui-loop-cost-*")), before)
+        self.assertEqual(len(refused), 1)
+        return refused[0]
+
+    def test_a_refused_database_is_reported_and_dropped(self):
+        mysql = FailingMysql()
+        self.assertIsInstance(self.measure("/bin/false", mysql), RuntimeError)
+        self.assertTrue(mysql.dropped)
+
+    def test_a_host_that_never_starts_is_reported(self):
+        self.measure("/bin/false")
 
 
 if __name__ == "__main__":
