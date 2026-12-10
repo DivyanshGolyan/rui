@@ -128,6 +128,7 @@ const cores = .{
     .{ "chat_panel.zig", @import("chat_panel.zig") },
     .{ "chat_status.zig", @import("chat_status.zig") },
     .{ "chatgpt_plan_wire.zig", @import("chatgpt_plan_wire.zig") },
+    .{ "child_capture.zig", @import("child_capture.zig") },
     .{ "citation_marker.zig", @import("citation_marker.zig") },
     .{ "cli_args.zig", @import("cli_args.zig") },
     .{ "cli_grammar.zig", @import("cli_grammar.zig") },
