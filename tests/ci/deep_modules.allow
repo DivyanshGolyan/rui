@@ -83,7 +83,7 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
-shell-decision HostLifecycle.activate 41
+shell-decision HostLifecycle.activate 38
 shell-decision HostLifecycle.checkDraftConnection 23
 shell-decision HostLifecycle.observe 17
 shell-decision Installation.inspectBuild 12
@@ -134,7 +134,7 @@ shell-decision draft_image_store.Store.open 11
 shell-decision failed_responses.exportRecord 16
 shell-decision failed_responses.retain 24
 shell-decision github_observation_fetch.Fixture.get 13
-shell-decision github_observation_fetch.fetchInternal 60
+shell-decision github_observation_fetch.fetchInternal 56
 shell-decision host_endpoint.Held.dissolve 13
 shell-decision host_launch_transfer.Transfer.step 15
 shell-decision host_restart_all.restart 12
