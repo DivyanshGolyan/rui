@@ -77,7 +77,7 @@ pub const Walk = struct {
 
 const floor_facts = rsql.Read(.{
     .sql = "SELECT current.session_ref,current.admission_position,current.history_floor,current.history_level,base.history_floor AS base_floor,coalesce(base.admission_position,0) AS frontier," ++
-        "coalesce((SELECT min(first.session_position) FROM conversation_entry first " ++
+        "coalesce((SELECT min(first.session_position) FROM conversation_entry first @index(conversation_entry_activity_assistant) " ++
         "WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) AS first_message," ++
         "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host FROM model_call current " ++
         "JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
@@ -128,7 +128,7 @@ pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length
 const units = rsql.Read(.{
     .sql = "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM context_capture skill " ++
         content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_call current " ++
-        "JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
+        "JOIN conversation_entry e @index(conversation_entry_activity_assistant) ON e.session_ref=current.session_ref " ++
         content_domain.Field.join("input", "e.content_id") ++
         "WHERE current.operation_id=?1 AND e.session_position<?2 AND e.session_position>?3 AND e.entry_kind=1 AND e.session_position!=?4 UNION ALL " ++
         "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++ "WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
@@ -374,8 +374,8 @@ pub const Preparation = struct {
 
 const dropped_entries = rsql.Read(.{
     .sql = "SELECT count(*) AS dropped FROM model_call current " ++
-        "JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
-        "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<=?3 AND e.entry_kind NOT IN (2,5,6) AND e.session_position!=?4 " ++
+        "JOIN conversation_entry e @index(conversation_entry_activity_assistant) ON e.session_ref=current.session_ref " ++
+        "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<=?3 AND e.entry_kind IN (1,3,4) AND e.session_position!=?4 " ++
         "AND NOT " ++ firstMessageSkillSql("e", "?4"),
     .Args = struct { operation: u64, above: u64, floor: u64, first_message: u64 },
     .Row = struct { dropped: u64 },

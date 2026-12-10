@@ -364,7 +364,7 @@ test "historical accepted output selection work excludes failed Operation popula
 test "replay answers part damage as a damaged Session and fences only content damage" {
     for ([_][:0]const u8{
         "DELETE FROM model_output_part WHERE part_ordinal=1",
-        "UPDATE model_output_item SET part_count=part_count+1 WHERE item_kind=2",
+        "UPDATE conversation_entry SET item_part_count=item_part_count+1 WHERE item_kind=2",
         "UPDATE model_output_part SET part_array=2,part_kind=3,text_length=NULL,text_content_id=extras_content_id WHERE part_ordinal=0",
         "UPDATE model_output_part SET text_length=text_length+1 WHERE part_ordinal=0",
         "UPDATE model_output_part SET text_length=text_length-1 WHERE part_ordinal=1",

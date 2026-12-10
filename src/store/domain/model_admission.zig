@@ -419,7 +419,7 @@ fn latestUsageSql(comptime session: []const u8, comptime request: replay_wire.Si
 }
 
 fn historyBytesSql(comptime session: []const u8, comptime usage_position: []const u8, comptime aggregate: []const u8) []const u8 {
-    return "(SELECT " ++ aggregate ++ " FROM conversation_entry e " ++ content_domain.Field.joinStored("c", "e.content_id") ++
+    return "(SELECT " ++ aggregate ++ " FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++ content_domain.Field.joinStored("c", "e.content_id") ++
         "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
