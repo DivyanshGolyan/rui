@@ -28,7 +28,6 @@ pub fn text(unicode: bool, comptime words: []const u8) []const u8 {
     return if (unicode) words else comptime ascii(words);
 }
 
-/// How `script` spells one Unicode glyph that glyphs owns, or null when glyphs doesn't own it.
 pub fn spell(glyph: []const u8, script: Script) ?[]const u8 {
     const from = table.get(.unicode);
     const to = table.get(script);
@@ -37,7 +36,6 @@ pub fn spell(glyph: []const u8, script: Script) ?[]const u8 {
     return null;
 }
 
-/// Words written with the Unicode dot and ellipsis, spelled for `script`; for words a core wrote without knowing the terminal.
 pub fn project(out: *std.Io.Writer, words: []const u8, script: Script) std.Io.Writer.Error!void {
     if (script == .unicode) return out.writeAll(words);
     const from = table.get(.unicode);

@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const terminal = @import("terminal.zig");
 const Caps = terminal.Caps;
 const provider_route = @import("provider_route.zig");

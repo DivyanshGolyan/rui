@@ -1,6 +1,6 @@
 const std = @import("std");
 const session_line = @import("session_line.zig");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const TerminalText = @import("TerminalText.zig");

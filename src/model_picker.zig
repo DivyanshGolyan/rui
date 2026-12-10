@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const connection_names = @import("connection_names.zig");
 const catalog = @import("model_catalog.zig");
 const product_defaults = @import("product_defaults.zig");

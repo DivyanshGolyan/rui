@@ -9,7 +9,7 @@ const cell_line = @import("cell_line.zig");
 const RowInset = @import("RowInset.zig");
 const Rule = @import("Rule.zig");
 const lit = @import("lit.zig");
-const glyphs = @import("../glyphs.zig");
+const glyphs = @import("glyphs.zig");
 
 pub const value_column: u16 = 19;
 

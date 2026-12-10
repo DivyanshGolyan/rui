@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyph_set = @import("glyphs.zig");
+const glyph_set = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const duration_text = @import("duration_text.zig");
 const configure_outcome = @import("configure_outcome.zig");

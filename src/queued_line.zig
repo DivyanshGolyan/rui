@@ -2,7 +2,7 @@ const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
 const session_line = @import("session_line.zig");
 const display_text = @import("display_text.zig");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const unicode = @import("terminal_unicode");
 
