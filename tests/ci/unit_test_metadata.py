@@ -1,4 +1,3 @@
-"""Bounded reader for the installed Zig runner's test metadata protocol."""
 from pathlib import Path
 import struct
 import subprocess

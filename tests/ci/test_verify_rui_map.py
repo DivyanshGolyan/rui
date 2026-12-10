@@ -1,4 +1,3 @@
-"""Keep named TUI frames owned by linked, consistently shaped feature recipes."""
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
@@ -13,7 +12,6 @@ HEADINGS = ["Sub-features", "How to get to it (user POV)",
 
 
 def map_errors(states, features, readme):
-    """Validate the frame-to-feature map, retaining every occurrence for diagnostics."""
     errors = []
     counts = Counter(states)
     repeated = sorted(name for name, count in counts.items() if count > 1)

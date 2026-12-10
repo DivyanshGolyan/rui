@@ -1,4 +1,3 @@
-"""Settings document helpers shared by the SQLite and MySQL fixtures."""
 import codecs
 import http.server
 import json
@@ -39,13 +38,11 @@ def post(path, route, request, extra=b"", expected_status=200):
 
 
 def output(process, timeout=20):
-    """What the Host wrote, within `timeout`, after its stdin closes."""
     host_process.close_stdin(process)
     return process.communicate(timeout=timeout)
 
 
 def offered_tool_names(store):
-    """The tool names the Host offers: the Host tool set its Store saved last, read as the Host wrote it."""
     with sqlite3.connect(f"file:{pathlib.Path(store) / 'rui.sqlite3'}?mode=ro", uri=True) as database:
         return {name for (name,) in database.execute(
             "SELECT tool.name FROM store host JOIN tool_set_member member ON member.tool_set_id=host.host_tool_set_id "
@@ -85,7 +82,6 @@ def refusal(process, forbidden=(), *, expected_exit=1):
 
 
 def mcp_server(names):
-    """A loopback MCP server whose tools/list names `names`."""
     tools = [{"name": name, "inputSchema": {"type": "object"}} for name in names]
 
     class Handler(http.server.BaseHTTPRequestHandler):

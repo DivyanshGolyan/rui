@@ -1,4 +1,3 @@
-"""Streaming provider disconnect accounting covers the whole response."""
 import errno
 import os
 from pathlib import Path

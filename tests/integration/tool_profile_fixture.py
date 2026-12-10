@@ -1,4 +1,3 @@
-"""Run the same public tool-profile journeys against SQLite and supplied MySQL."""
 from contextlib import contextmanager, nullcontext
 from functools import partial
 import json

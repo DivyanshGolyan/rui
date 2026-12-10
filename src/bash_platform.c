@@ -64,9 +64,6 @@ int rui_bash_observe(pid_t pid, struct rui_bash_observation *observation) {
     return 1;
 }
 
-/* A descriptor that turns readable once `pid` exits, so a running command's exit wakes only its
- * own poll entry. Linux: a pidfd (close-on-exec by default). Darwin: a kqueue watching NOTE_EXIT;
- * a leader already gone answers -ESRCH. Returns the descriptor or -errno. */
 int rui_bash_exit_watch(pid_t pid) {
 #ifdef __APPLE__
     int watch = kqueue();
@@ -94,11 +91,6 @@ int rui_bash_exit_watch(pid_t pid) {
 #endif
 }
 
-/* One descriptor that answers, without blocking, which registered descriptors are readable, so
- * a loop pass touches only running commands that have something to read or an exited leader.
- * Linux: epoll, level-triggered. Darwin: kqueue with EVFILT_READ (an exit watch is itself a
- * kqueue, which reads as ready once its NOTE_EXIT fires). Closing a registered descriptor
- * drops its registration on both. Returns the descriptor or -errno. */
 int rui_bash_ready_set(void) {
 #ifdef __APPLE__
     int set = kqueue();
@@ -115,7 +107,6 @@ int rui_bash_ready_set(void) {
 #endif
 }
 
-/* Registers `fd` so `rui_bash_ready_take` reports `token` while it is readable. 0 or -errno. */
 int rui_bash_ready_watch(int set, int fd, uint32_t token) {
 #ifdef __APPLE__
     struct kevent change;
@@ -134,8 +125,6 @@ int rui_bash_ready_watch(int set, int fd, uint32_t token) {
 #endif
 }
 
-/* Fills `tokens` with up to `capacity` tokens of readable descriptors, one per readable
- * descriptor, without waiting. Returns the count or -errno. */
 int rui_bash_ready_take(int set, uint32_t *tokens, int capacity) {
     enum { batch = 64 };
     int taken = 0;
@@ -230,14 +219,10 @@ static int darwin_group_holds_only(pid_t pgid, pid_t leader) {
 }
 #endif
 
-/* alone[i] is 1 when group pgids[i] holds no process other than leaders[i]. Linux reads /proc
- * once for the whole batch; Darwin asks proc_listpids once per group. Every answer is 0 when
- * /proc cannot be read. */
 int rui_bash_groups_alone(const pid_t *pgids, const pid_t *leaders, size_t count, uint8_t *alone) {
     for (size_t i = 0; i < count; i++) alone[i] = 0;
 #ifdef __APPLE__
     for (size_t i = 0; i < count; i++) {
-        /* A failed probe leaves only its own group not alone, as the single probe did. */
         int holds = darwin_group_holds_only(pgids[i], leaders[i]);
         alone[i] = holds == 1 ? 1 : 0;
     }

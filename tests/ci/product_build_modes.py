@@ -1,4 +1,3 @@
-"""Verify configured product artifacts without compiling or running them."""
 from pathlib import Path
 import shutil
 import subprocess

@@ -1,5 +1,3 @@
-"""Control helpers that several fixtures share: the Host launch, Session commands
-and observation, raw socket requests and the streaming model endpoint."""
 import http.server
 import json
 import pathlib
@@ -259,7 +257,6 @@ def open_partial(socket_path, route, *, complete_headers=True):
 
 
 def environment_header(route):
-    """A Message carries a client environment; these raw ones carry none."""
     return b"X-Rui-Environment-Bytes: 0\r\n" if route == "/v1/message" else b""
 
 
@@ -299,7 +296,6 @@ def inspect_execution(store, session, *, timeout=15):
 
 
 def assert_intake_progress(socket_path, store, peers=None):
-    """Both Store observation and protected discovery progress beside borrowers."""
     for kind, route in (("observe_command", "/v1/observe-command"),
                         ("host_info", "/v1/host-info")):
         request = {"version": host_process.WIRE_VERSION, "kind": kind, "store": str(store)}

@@ -1,4 +1,3 @@
-"""Observe Configure from a TypeScript client against its real Host."""
 import json
 import os
 import pathlib
