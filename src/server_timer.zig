@@ -1,5 +1,6 @@
 const std = @import("std");
 const action_attempt = @import("action_attempt.zig");
+const result_fault = @import("result_fault.zig");
 const store = @import("store.zig");
 const tool_record = @import("tool_record.zig");
 const Lifecycle = @import("server_host.zig").Lifecycle;
@@ -102,10 +103,12 @@ pub const Calls = struct {
         defer if (!installed) active.destroy(allocator);
         active.controls_seen = parts.store.controlGeneration();
         prepare(active, parts.store, io) catch |err| {
-            switch (err) {
-                error.HostDispatchSuppressed => {},
-                error.SupersededByControl => _ = active.settle(.cancelled, tool_record.Runner.timer.stoppedText(false, "")),
-                else => _ = active.attempt.settle(.{ .failure = .{ .phase = "timer start", .fault = .{ .store = err } } }),
+            const fault: result_fault.Failure = .{ .store = err };
+            switch (result_fault.settlement(parts.store.isFenced(), fault, .fences_host)) {
+                .fence, .uncertain, .failed => _ = active.attempt.settle(.{ .fence = .{ .phase = "timer start", .fault = fault } }),
+                .unsettled => {},
+                .stopped => _ = active.settle(.cancelled, tool_record.Runner.timer.stoppedText(false, "")),
+                .storage_full => _ = active.settle(.storage_failed, result_fault.storage_failed_text),
             }
             return .admitted;
         };

@@ -45,6 +45,8 @@ const server_host = @import("server_host.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
 const usage_fetch = @import("usage_fetch.zig");
+const listing_start = @import("listing_start.zig");
+const lifecycle_measurement = @import("lifecycle_measurement.zig");
 const UsageAsks = @import("UsageAsks.zig");
 const model_refusals = @import("model_refusals.zig");
 const execution_owner = @import("execution_owner.zig");
@@ -811,15 +813,6 @@ fn checkSharedPreparation(
     }
 }
 
-const LifecycleMeasurement = struct {
-    last_service_at: ?std.Io.Clock.Timestamp = null,
-    next_trace_at: ?std.Io.Clock.Timestamp = null,
-    maximum_gap_ns: u64 = 0,
-    wait_since_service_ns: u64 = 0,
-};
-
-const lifecycle_trace_interval_ms = 100;
-
 const Workspace = struct {
     model_preparation: model_adapter.Preparation,
     model_admission: store_module.ModelAdmissionPreparation,
@@ -896,7 +889,7 @@ const ListingWork = struct {
     generation: ?u64 = null,
     usage_epoch: u64 = 0,
     usage_account: provider.AccountEmail = .{},
-    auth: enum { none, waiting, requested } = .none,
+    auth: listing_start.Auth = .none,
 };
 
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
@@ -1102,7 +1095,7 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
 
 fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, github_pr_watches: *server_github_pr_watch.Calls, timers: *server_timer.Calls, attempts: action_attempt.Parts) void {
     workspace.turn_state = .{ .capacity_was_full = run.calls.slots.items.len == 0 };
-    var measurement: LifecycleMeasurement = .{};
+    var measurement: lifecycle_measurement.Measurement = .{};
     var heap_release: HeapRelease = .{};
     var drain: host_drain.Watch = .{};
     const index_corpus = run.shared.store.kind() == .sqlite;
@@ -1143,25 +1136,15 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
     traceStop(run, &measurement);
 }
 
-fn traceStop(run: *Run, measurement: *LifecycleMeasurement) void {
-    const stopped_at = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
-    if (measurement.last_service_at) |last| {
-        run.shared.probes.traceServiceBoundary(
-            @intCast(last.raw.nanoseconds),
-            @intCast(stopped_at.raw.nanoseconds),
-            measurement.wait_since_service_ns,
-        );
-        measurement.maximum_gap_ns = @max(
-            measurement.maximum_gap_ns,
-            @as(u64, @intCast(last.durationTo(stopped_at).raw.nanoseconds)),
-        );
-    }
-    run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
+fn traceStop(run: *Run, measurement: *lifecycle_measurement.Measurement) void {
+    const stop = measurement.stopped(std.Io.Clock.Timestamp.now(run.shared.io, .awake));
+    if (stop.boundary) |boundary| run.shared.probes.traceServiceBoundary(boundary.start_ns, boundary.end_ns, boundary.wait_ns);
+    run.shared.probes.traceLifecycleService(stop.lifecycle_gap_ns);
 }
 
 const WaitEnd = enum { waited, again, stop };
 
-fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus_pending: bool, heap_release: *HeapRelease, measurement: *LifecycleMeasurement) WaitEnd {
+fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus_pending: bool, heap_release: *HeapRelease, measurement: *lifecycle_measurement.Measurement) WaitEnd {
     run.shared.store.requestSyncForLines() catch |err| {
         run.shared.lifecycle.fenceDispatch("live line settlement", err);
         return .stop;
@@ -1176,7 +1159,7 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Ca
     };
     awaitDispatchWake(run, @intCast(@min(drain_wait_ms, kind_ms, relistWaitMs(run))));
     const wait_finished = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
-    measurement.wait_since_service_ns += @intCast(wait_started.durationTo(wait_finished).raw.nanoseconds);
+    measurement.waited(wait_started, wait_finished);
     return .waited;
 }
 
@@ -1213,7 +1196,7 @@ const NativeTurn = struct {
     run: *Run,
     reactor: ?*provider.Reactor,
     workspace: *Workspace,
-    measurement: *LifecycleMeasurement,
+    measurement: *lifecycle_measurement.Measurement,
     mcp: *server_mcp.Calls,
     watches: ?*server_github_pr_watch.Calls = null,
     timers: ?*server_timer.Calls = null,
@@ -1231,28 +1214,9 @@ const NativeTurn = struct {
             startListings(self.run, self.reactor, &self.workspace.listings, catalog);
         }
         if (self.run.shared.usage_asks.take()) startUsageReads(self.run, self.reactor, &self.workspace.listings);
-        const observed = self.now();
-        if (self.measurement.last_service_at) |last| {
-            self.run.shared.probes.traceServiceBoundary(
-                @intCast(last.raw.nanoseconds),
-                @intCast(observed.raw.nanoseconds),
-                self.measurement.wait_since_service_ns,
-            );
-            self.measurement.maximum_gap_ns = @max(
-                self.measurement.maximum_gap_ns,
-                @as(u64, @intCast(last.durationTo(observed).raw.nanoseconds)),
-            );
-        }
-        self.measurement.last_service_at = observed;
-        self.measurement.wait_since_service_ns = 0;
-        const trace_due = if (self.measurement.next_trace_at) |deadline| deadline.compare(.lte, observed) else true;
-        if (trace_due) {
-            self.run.shared.probes.traceLifecycleService(self.measurement.maximum_gap_ns);
-            self.measurement.next_trace_at = observed.addDuration(.{
-                .raw = .fromMilliseconds(lifecycle_trace_interval_ms),
-                .clock = .awake,
-            });
-        }
+        const service = self.measurement.serviced(self.now());
+        if (service.boundary) |boundary| self.run.shared.probes.traceServiceBoundary(boundary.start_ns, boundary.end_ns, boundary.wait_ns);
+        if (service.lifecycle_gap_ns) |gap| self.run.shared.probes.traceLifecycleService(gap);
     }
 
     pub fn consumeControlHint(self: *NativeTurn) bool {
@@ -1645,7 +1609,7 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
             }
             continue;
         };
-        if (active.listings.get(kind) != null or work.auth != .none) continue;
+        if (!(listing_start.Slot{ .in_flight = active.listings.get(kind) != null, .auth = work.auth }).idle()) continue;
         if (run.settings.providers.listed(kind)) |found| {
             work.generation = run.shared.model_lists.startRefresh(found.name) orelse continue;
         }
@@ -1682,13 +1646,16 @@ noinline fn startUsageReads(run: *Run, reactor: ?*provider.Reactor, works: *list
     for (listing_slot.ListingSlot.all) |kind| {
         const found = usageRead(run.settings.providers, kind) orelse continue;
         const work = works.getPtr(kind);
-        if (active.listings.get(kind) != null or work.auth != .none) continue;
-        if (active.listing_endpoints.get(kind) == null or !usage_fetch.stale(run.shared.usage.fact(found.name).reading, now)) continue;
-        if (found.served.credential.leased()) {
-            work.auth = .waiting;
-            continue;
+        switch (listing_start.usageRead(.{
+            .slot = .{ .in_flight = active.listings.get(kind) != null, .auth = work.auth },
+            .endpoint_known = active.listing_endpoints.get(kind) != null,
+            .stale = usage_fetch.stale(run.shared.usage.fact(found.name).reading, now),
+            .leased = found.served.credential.leased(),
+        })) {
+            .skip => {},
+            .wait_for_lease => work.auth = .waiting,
+            .start => startLeasedListing(run, active, kind, work, null),
         }
-        startLeasedListing(run, active, kind, work, null);
     }
 }
 
@@ -5282,7 +5249,7 @@ test "compound admission preflight releases transient custody and cancels its re
             workspace.model_preparation.cancel();
             finishCustodyNow(&run, run.slots.at(0));
         };
-        var measurement: LifecycleMeasurement = .{};
+        var measurement: lifecycle_measurement.Measurement = .{};
         var mcp: server_mcp.Calls = .{};
         var native = NativeTurn{
             .run = &run,

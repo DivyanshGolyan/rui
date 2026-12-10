@@ -188,11 +188,11 @@ fn settleBinding(parts: Parts, labels: Labels, binding: store.ActionAttemptBindi
     return switch (resolution) {
         .text => |text| deliver(parts, binding, custody, text.code, .{ .text = text.text }, &.{}, null, labels.failure),
         .result => |result| deliver(parts, binding, custody, result.code, result.value, result.agents_md, result.retained, labels.result),
-        .failure => |failure| switch (result_fault.classify(failure.fault)) {
+        .failure => |failure| switch (result_fault.settlement(false, failure.fault, .fences_host)) {
             .storage_full => deliver(parts, binding, custody, .storage_failed, .{ .text = result_fault.storage_failed_text }, &.{}, null, labels.failure),
-            .suppressed => .lost,
+            .unsettled => .lost,
             .uncertain => fenceAt(parts, failure.phase, failure.fault),
-            .rejected, .superseded => unreachable,
+            .fence, .stopped, .failed => unreachable,
         },
         .fence => |fence| fenceAt(parts, fence.phase, fence.fault),
     };

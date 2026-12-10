@@ -33,6 +33,34 @@ pub fn classify(failure: Failure) Fault {
     };
 }
 
+pub const Unproven = enum { fails_call, fences_host };
+
+pub const Settlement = union(enum) {
+    fence,
+    unsettled,
+    stopped,
+    storage_full,
+    failed: anyerror,
+    uncertain,
+};
+
+pub fn settlement(store_fenced: bool, failure: Failure, unproven: Unproven) Settlement {
+    if (store_fenced) return .fence;
+    const err = switch (failure) {
+        inline else => |value| value,
+    };
+    return switch (classify(failure)) {
+        .suppressed => .unsettled,
+        .superseded => .stopped,
+        .storage_full => .storage_full,
+        .rejected => .{ .failed = err },
+        .uncertain => switch (unproven) {
+            .fails_call => .{ .failed = err },
+            .fences_host => .uncertain,
+        },
+    };
+}
+
 test "media, capacity and control errors across origins" {
     inline for (@typeInfo(media.Error).error_set.error_names.?) |name| {
         const err = @field(anyerror, name);
@@ -54,4 +82,28 @@ test "media, capacity and control errors across origins" {
         try std.testing.expectEqual(case[1], classify(.{ .store = case[0] }));
     }
     try std.testing.expectEqual(Fault.uncertain, classify(.{ .capture = error.UnexpectedFault }));
+}
+
+test "a failed start settles by the Store's fence, then the fault's class, then the tool's reading of an unproven fault" {
+    const Row = struct { fenced: bool, failure: Failure, unproven: Unproven, want: Settlement };
+    const rows = [_]Row{
+        .{ .fenced = true, .failure = .{ .store = error.InputOutput }, .unproven = .fails_call, .want = .fence },
+        .{ .fenced = true, .failure = .{ .store = error.SupersededByControl }, .unproven = .fails_call, .want = .fence },
+        .{ .fenced = true, .failure = .{ .store = error.HostDispatchSuppressed }, .unproven = .fences_host, .want = .fence },
+        .{ .fenced = true, .failure = .{ .capture = error.ScratchCapacityExceeded }, .unproven = .fences_host, .want = .fence },
+        .{ .fenced = false, .failure = .{ .store = error.HostDispatchSuppressed }, .unproven = .fails_call, .want = .unsettled },
+        .{ .fenced = false, .failure = .{ .capture = error.HostDispatchSuppressed }, .unproven = .fences_host, .want = .unsettled },
+        .{ .fenced = false, .failure = .{ .store = error.SupersededByControl }, .unproven = .fails_call, .want = .stopped },
+        .{ .fenced = false, .failure = .{ .source = error.SupersededByControl }, .unproven = .fences_host, .want = .stopped },
+        .{ .fenced = false, .failure = .{ .capture = error.ScratchCapacityExceeded }, .unproven = .fails_call, .want = .storage_full },
+        .{ .fenced = false, .failure = .{ .capture = error.ScratchCapacityExceeded }, .unproven = .fences_host, .want = .storage_full },
+        .{ .fenced = false, .failure = .{ .source = error.FileNotFound }, .unproven = .fails_call, .want = .{ .failed = error.FileNotFound } },
+        .{ .fenced = false, .failure = .{ .source = error.FileNotFound }, .unproven = .fences_host, .want = .{ .failed = error.FileNotFound } },
+        .{ .fenced = false, .failure = .{ .capture = error.InvalidBase64 }, .unproven = .fences_host, .want = .{ .failed = error.InvalidBase64 } },
+        .{ .fenced = false, .failure = .{ .store = error.InputOutput }, .unproven = .fails_call, .want = .{ .failed = error.InputOutput } },
+        .{ .fenced = false, .failure = .{ .capture = error.UnexpectedFault }, .unproven = .fails_call, .want = .{ .failed = error.UnexpectedFault } },
+        .{ .fenced = false, .failure = .{ .store = error.InputOutput }, .unproven = .fences_host, .want = .uncertain },
+        .{ .fenced = false, .failure = .{ .capture = error.UnexpectedFault }, .unproven = .fences_host, .want = .uncertain },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.want, settlement(row.fenced, row.failure, row.unproven));
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const store = @import("store.zig");
 const tool_result = @import("tool_result.zig");
 const action_attempt = @import("action_attempt.zig");
+const result_fault = @import("result_fault.zig");
 const server_host = @import("server_host.zig");
 const tool_record = @import("tool_record.zig");
 const watch = @import("github_pr_watch.zig");
@@ -315,15 +316,16 @@ const Active = struct {
     }
 
     fn failStart(self: *Active, err: anyerror) void {
-        if (self.store.isFenced()) {
-            _ = self.attempt.settle(.{ .fence = .{ .phase = "pull request watch start", .fault = .{ .store = err } } });
-        } else if (err == error.HostDispatchSuppressed) {
-            return;
-        } else if (err == error.SupersededByControl) {
-            self.settleText(.cancelled, tool_record.Runner.github_pr_watch.stoppedText(false, ""));
-        } else {
-            var buffer: [128]u8 = undefined;
-            self.settleText(.failed, std.fmt.bufPrint(&buffer, "Pull request watch failed to start: {s}.", .{@errorName(err)}) catch unreachable);
+        const fault: result_fault.Failure = .{ .store = err };
+        switch (result_fault.settlement(self.store.isFenced(), fault, .fails_call)) {
+            .fence, .uncertain => _ = self.attempt.settle(.{ .fence = .{ .phase = "pull request watch start", .fault = fault } }),
+            .unsettled => {},
+            .stopped => self.settleText(.cancelled, tool_record.Runner.github_pr_watch.stoppedText(false, "")),
+            .storage_full => self.settleText(.storage_failed, result_fault.storage_failed_text),
+            .failed => |failed| {
+                var buffer: [128]u8 = undefined;
+                self.settleText(.failed, std.fmt.bufPrint(&buffer, "Pull request watch failed to start: {s}.", .{@errorName(failed)}) catch unreachable);
+            },
         }
     }
 

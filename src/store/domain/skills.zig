@@ -13,6 +13,7 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 const action_domain = @import("action.zig");
 const agents_md = @import("agents_md.zig");
+const skill_catalog_head = @import("../../skill_catalog_head.zig");
 
 pub const Initial = union(enum) {
     ready: struct { encoded: []const u8, instruction: ?[]const u8 },
@@ -137,16 +138,13 @@ pub const Reading = struct {
             return .{ .round = .latest };
         };
         if (at == .latest) {
-            if (!reading.found.get()) return error.SessionNotFound;
             const row = &reading.row;
-            const field = try content.Field.maybe(row, "catalog") orelse return .{ .read = .{ .entries = &.{} } };
-            if (!row.source_consistent) return error.CorruptStore;
-            const text = switch (try content_parts.publicAvailable(field, null)) {
-                .value => |value| value.identity(),
-                .unavailable => return .{ .read = .{ .entries = &.{} } },
-            };
-            if (text.length > catalog.max_catalog_bytes) return error.CorruptStore;
-            reading.bytes = try std.heap.c_allocator.alloc(u8, @intCast(text.length));
+            const field = try content.Field.maybe(row, "catalog");
+            const length = try skill_catalog_head.catalogLength(.{
+                .session_found = reading.found.get(),
+                .catalog = if (field) |value| .{ .source_consistent = row.source_consistent, .available = try content_parts.publicAvailable(value, null) } else null,
+            }) orelse return .{ .read = .{ .entries = &.{} } };
+            reading.bytes = try std.heap.c_allocator.alloc(u8, @intCast(length));
         }
         return reading.nextWindow(a);
     }

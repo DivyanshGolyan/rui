@@ -240,12 +240,13 @@ fn settle(active: *Active, code: store.ActionResolutionCode, text: []const u8) v
 }
 
 fn preparationFailed(active: *Active, err: anyerror) void {
-    if (active.store.isFenced()) {
-        _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP input", .fault = .{ .store = err } } });
-    } else if (err == error.SupersededByControl) {
-        settleStop(active, false);
-    } else {
-        settle(active, .spawn_failed, "Failed, not run: the Host could not prepare this MCP call.");
+    const fault: result_fault.Failure = .{ .store = err };
+    switch (result_fault.settlement(active.store.isFenced(), fault, .fails_call)) {
+        .fence, .uncertain => _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP input", .fault = fault } }),
+        .unsettled => {},
+        .stopped => settleStop(active, false),
+        .storage_full => settle(active, .storage_failed, result_fault.storage_failed_text),
+        .failed => settle(active, .spawn_failed, "Failed, not run: the Host could not prepare this MCP call."),
     }
 }
 

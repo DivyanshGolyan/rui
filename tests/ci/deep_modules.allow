@@ -194,7 +194,6 @@ shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 23
 shell-root server.serve 78 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
-shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
 shell-decision server_execution.NativeTurn.reconcileControls 21
 shell-root server_execution.advanceBash 52 Bash tick over slots and the ready set; lifecycle rules live in BashLifecycle
 shell-decision server_execution.advanceModelPreparation 32
@@ -204,11 +203,11 @@ shell-decision server_execution.launchPreparedRequest 14
 shell-decision server_execution.runMessageAgent 11
 shell-decision server_execution.runStartAgent 15
 shell-decision server_execution.serviceOneCompletion 19
-shell-decision server_execution.startListings 15
+shell-decision server_execution.startListings 14
 shell-decision server_github_pr_watch.Worker.run 23
 shell-decision server_host.Probes.renderSqliteDiagnosticTrace 33
 shell-decision server_import.Importer.landAssistant 16
-shell-decision server_mcp.Calls.admit 19
+shell-decision server_mcp.Calls.admit 18
 shell-decision server_mcp.Calls.service 14
 shell-decision server_mcp_relist.Relist.service 19
 shell-decision server_mcp_relist.Relist.startup 14
@@ -249,7 +248,6 @@ shell-decision store/domain/model_settlement.Batch.queueReads 12
 shell-decision store/domain/model_settlement.SettleSuccess.step 58
 shell-decision store/domain/reads.activityPage 14
 shell-decision store/domain/session_list_read.readSessionList 14
-shell-decision store/domain/skills.read 13
 shell-decision store/engine/Mysql.control 19
 shell-decision store/engine/Mysql.startPass 29
 shell-decision store/engine/Sqlite.Corpus.Indexer.content 12
