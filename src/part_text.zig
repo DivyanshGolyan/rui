@@ -7,7 +7,7 @@ pub const separator = "\n";
 pub const first_image = "[Image 1]";
 pub const Labels = enum { compact, detailed, hidden };
 
-pub const max_placeholder_bytes = "[image ".len + 10 + ": ".len + "JPEG".len + " ".len + 10 + "x".len + 10 + ", ".len + 24 + "]".len;
+pub const max_placeholder_bytes = "[image ".len + 10 + ": ".len + "JPEG".len + " ".len + 10 + "x".len + 10 + ", ".len + byte_size.max_text_bytes + "]".len;
 
 pub fn placeholder(number: u32, image: input_parts.Image, bytes: u64, out: *[max_placeholder_bytes]u8) []const u8 {
     return displayPlaceholder(.detailed, number, image, bytes, out);
@@ -23,12 +23,12 @@ pub fn compactLabel(number: u32, out: []u8) []const u8 {
 pub fn displayPlaceholder(labels: Labels, number: u32, image: input_parts.Image, bytes: u64, out: *[max_placeholder_bytes]u8) []const u8 {
     if (labels == .hidden) return out[0..0];
     if (labels == .compact) return compactLabel(number, out);
-    var size: [24]u8 = undefined;
+    var size: [byte_size.max_text_bytes]u8 = undefined;
     const format = switch (image.media.format) {
         .png => "PNG",
         .jpeg => "JPEG",
     };
-    return std.fmt.bufPrint(out, "[image {d}: {s} {d}x{d}, {s}]", .{ number, format, image.media.width, image.media.height, byte_size.kilobytes(bytes, &size) }) catch unreachable;
+    return std.fmt.bufPrint(out, "[image {d}: {s} {d}x{d}, {s}]", .{ number, format, image.media.width, image.media.height, byte_size.text(bytes, &size) }) catch unreachable;
 }
 
 pub const Range = struct { start: u64, length: u64 };
@@ -174,8 +174,8 @@ const Collect = struct {
 };
 
 test "hidden labels write and count no image part" {
-    const png = imagePart(0, .png, 2, 3, "shot.png", 1000);
-    const jpeg = imagePart(0, .jpeg, 5, 7, null, 9950);
+    const png = imagePart(0, .png, 2, 3, "shot.png", 1024);
+    const jpeg = imagePart(0, .jpeg, 5, 7, null, 10 * 1024);
     const Case = struct { parts: []const content_value.Part, texts: []const []const u8, display: []const u8 };
     const cases = [_]Case{
         .{ .parts = &.{ textPart(0, "ab"), withOrdinal(png, 1), textPart(2, "cd") }, .texts = &.{ "ab", "", "cd" }, .display = "ab\ncd" },
@@ -202,7 +202,7 @@ test "hidden labels write and count no image part" {
 }
 
 test "hasImage is true only when a part is an image" {
-    const png = imagePart(0, .png, 2, 3, "shot.png", 1000);
+    const png = imagePart(0, .png, 2, 3, "shot.png", 1024);
     var with: Fixture = .{ .parts = &.{ textPart(0, "ab"), withOrdinal(png, 1) }, .texts = &.{ "ab", "" } };
     try std.testing.expect(try hasImage(&with));
     var without: Fixture = .{ .parts = &.{textPart(0, "ab")}, .texts = &.{"ab"} };
@@ -218,18 +218,18 @@ test "SUI-59 parts display layout" {
     comptime std.debug.assert(long_name.len == input_parts.max_name_bytes);
     const max = std.math.maxInt(u32);
     for ([_]struct { u32, content_value.Part, []const u8 }{
-        .{ 1, imagePart(0, .png, 1, 1, null, 999), "[image 1: PNG 1x1, 1.0 KB]" },
-        .{ 2, imagePart(0, .jpeg, max, 1, "a", 1000), "[image 2: JPEG 4294967295x1, 1.0 KB]" },
-        .{ 3, imagePart(0, .png, 1, max, long_name, 9950), "[image 3: PNG 1x4294967295, 10 KB]" },
-        .{ 1500, imagePart(0, .png, 1024, 768, "cat.png", 245_012), "[image 1500: PNG 1024x768, 245 KB]" },
-        .{ max, imagePart(0, .jpeg, max, max, long_name, std.math.maxInt(u64)), "[image 4294967295: JPEG 4294967295x4294967295, 18446744073709551 KB]" },
+        .{ 1, imagePart(0, .png, 1, 1, null, 999), "[image 1: PNG 1x1, 999 B]" },
+        .{ 2, imagePart(0, .jpeg, max, 1, "a", 1024), "[image 2: JPEG 4294967295x1, 1.0 KB]" },
+        .{ 3, imagePart(0, .png, 1, max, long_name, 1_500_000), "[image 3: PNG 1x4294967295, 1.4 MB]" },
+        .{ 1500, imagePart(0, .png, 1024, 768, "cat.png", 245_012), "[image 1500: PNG 1024x768, 239 KB]" },
+        .{ max, imagePart(0, .jpeg, max, max, long_name, std.math.maxInt(u64)), "[image 4294967295: JPEG 4294967295x4294967295, 16 EB]" },
     }) |case| {
         var out: [max_placeholder_bytes]u8 = undefined;
         try std.testing.expectEqualStrings(case[2], placeholder(case[0], case[1].kind.image, case[1].reference.length, &out));
     }
 
-    const png = imagePart(0, .png, 2, 3, "shot.png", 1000);
-    const jpeg = imagePart(0, .jpeg, 5, 7, null, 9950);
+    const png = imagePart(0, .png, 2, 3, "shot.png", 1024);
+    const jpeg = imagePart(0, .jpeg, 5, 7, null, 10 * 1024);
     const Case = struct { parts: []const content_value.Part, texts: []const []const u8, display: []const u8 };
     const cases = [_]Case{
         .{ .parts = &.{textPart(0, "ab")}, .texts = &.{"ab"}, .display = "ab" },
