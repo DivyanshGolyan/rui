@@ -560,9 +560,9 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +\\d+(?:\\.\\d+)? (?:MB|GB) *$"
+        "^[╰+][─-]+ Settings [─-]+ \\d+(?:\\.\\d+)? (?:B|KB|MB|GB) *[╯+]? *$"
       ],
-      "expect_sidebar_rule": true,
+      "expect_sidebar_rule": false,
       "comparison": {
         "before": {
           "expect": [
@@ -603,9 +603,9 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +Update to {available_version} *$"
+        "^[╰+][─-]+ Settings [─-]+ Update to {available_version} *[╯+]? *$"
       ],
-      "expect_sidebar_rule": true,
+      "expect_sidebar_rule": false,
       "comparison": {
         "before": {
           "expect": [
@@ -646,9 +646,9 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +Updating(?:…|\\.\\.\\.) *$"
+        "^[╰+][─-]+ Settings [─-]+ Updating(?:…|\\.\\.\\.) *[╯+]? *$"
       ],
-      "expect_sidebar_rule": true,
+      "expect_sidebar_rule": false,
       "comparison": {
         "before": {
           "expect": [
@@ -692,9 +692,9 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +Update failed *$"
+        "^[╰+][─-]+ Settings [─-]+ Update failed *[╯+]? *$"
       ],
-      "expect_sidebar_rule": true,
+      "expect_sidebar_rule": false,
       "comparison": {
         "before": {
           "expect": [
@@ -803,9 +803,9 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +\\d+(?:\\.\\d+)? (?:MB|GB) *$"
+        "^[╰+][─-]+ Settings [─-]+ \\d+(?:\\.\\d+)? (?:B|KB|MB|GB) *[╯+]? *$"
       ],
-      "expect_sidebar_rule": true,
+      "expect_sidebar_rule": false,
       "comparison": {
         "before": {
           "expect": [
@@ -846,9 +846,9 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +Update to {available_version} *$"
+        "^[╰+][─-]+ Settings [─-]+ Update to {available_version} *[╯+]? *$"
       ],
-      "expect_sidebar_rule": true,
+      "expect_sidebar_rule": false,
       "comparison": {
         "before": {
           "expect": [
@@ -889,9 +889,9 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +Updating(?:…|\\.\\.\\.) *$"
+        "^[╰+][─-]+ Settings [─-]+ Updating(?:…|\\.\\.\\.) *[╯+]? *$"
       ],
-      "expect_sidebar_rule": true,
+      "expect_sidebar_rule": false,
       "comparison": {
         "before": {
           "expect": [
@@ -935,9 +935,9 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +Update failed *$"
+        "^[╰+][─-]+ Settings [─-]+ Update failed *[╯+]? *$"
       ],
-      "expect_sidebar_rule": true,
+      "expect_sidebar_rule": false,
       "comparison": {
         "before": {
           "expect": [
