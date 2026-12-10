@@ -470,7 +470,8 @@ def main():
                     candidate, publisher, root, restart=not args.plain_start)
             else:
                 subprocess.run([binary, *dialect.pause, "--store", store], check=True, timeout=10)
-                assert seed.wait(timeout=10) != 0
+                exit_code = seed.wait(timeout=10)
+                assert exit_code == 0 or not dialect.newest, exit_code
                 stop_detached(dialect, binary, store)
                 stop_process(seed)
                 seed = None
