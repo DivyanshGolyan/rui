@@ -231,6 +231,7 @@ test {
     _ = @import("Overview.zig");
     _ = @import("command_wait.zig");
     _ = @import("session_reads.zig");
+    _ = @import("session_read_values.zig");
     _ = @import("feed_pieces.zig");
     _ = @import("SessionScreen.zig");
     _ = @import("session_view.zig");

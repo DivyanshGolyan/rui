@@ -25,9 +25,73 @@ const Event = union(enum) {
         stage: @FieldType(@FieldType(HostLifecycle.ActivationOutcome, "refused"), "stage"),
         failure_line: []const u8,
     },
-    failure: enum { cancelled, unconfirmed },
+    failure: Failure,
     done,
+
+    const Failure = enum {
+        cancelled,
+        unconfirmed,
+
+        fn of(err: anyerror) Failure {
+            return if (err == error.Cancelled) .cancelled else .unconfirmed;
+        }
+
+        fn cause(self: Failure) anyerror {
+            return switch (self) {
+                .cancelled => error.Cancelled,
+                .unconfirmed => error.HostRestartUnconfirmed,
+            };
+        }
+    };
+
+    const Refusal = @FieldType(HostLifecycle.ActivationOutcome, "refused");
+
+    const Crossing = union(enum) {
+        unfinished,
+        entry,
+        refused: Refusal,
+
+        fn of(entry: host_restart_report.Entry) Crossing {
+            return switch (entry.state) {
+                .observed => .unfinished,
+                .outcome => |outcome| if (outcome == .refused) .{ .refused = outcome.refused } else .entry,
+                .failed => .entry,
+            };
+        }
+    };
 };
+
+test "a coordinator entry crosses as an entry only when it is settled and not refused, a refusal crosses as its own event, and an unfinished observation never crosses" {
+    const refusal: Event.Refusal = .{ .stage = .starting, .failure = .init(.store_locked, "locked") };
+    const Row = struct { state: @FieldType(host_restart_report.Entry, "state"), want: std.meta.Tag(Event.Crossing) };
+    const rows = [_]Row{
+        .{ .state = .{ .observed = std.mem.zeroes(@FieldType(@FieldType(host_restart_report.Entry, "state"), "observed")) }, .want = .unfinished },
+        .{ .state = .{ .outcome = .{ .refused = refusal } }, .want = .refused },
+        .{ .state = .{ .outcome = .not_needed }, .want = .entry },
+        .{ .state = .{ .outcome = .cancelled }, .want = .entry },
+        .{ .state = .{ .outcome = .{ .client_incompatible = 7 } }, .want = .entry },
+        .{ .state = .{ .failed = .of(.observation, error.ConnectionRefused) }, .want = .entry },
+    };
+    for (&rows) |*row| {
+        const crossing = Event.Crossing.of(.{ .socket = "/socket", .state = row.state });
+        try std.testing.expectEqual(row.want, std.meta.activeTag(crossing));
+        if (row.want == .refused) try std.testing.expectEqual(refusal.stage, crossing.refused.stage);
+    }
+}
+
+test "a coordinator failure crosses as cancelled only for a cancellation and reads back as the cause the caller reports" {
+    const Row = struct { cause: anyerror, failure: Event.Failure, read: anyerror };
+    for ([_]Row{
+        .{ .cause = error.Cancelled, .failure = .cancelled, .read = error.Cancelled },
+        .{ .cause = error.HostRestartUnconfirmed, .failure = .unconfirmed, .read = error.HostRestartUnconfirmed },
+        .{ .cause = error.OutOfMemory, .failure = .unconfirmed, .read = error.HostRestartUnconfirmed },
+        .{ .cause = error.HomeUnavailable, .failure = .unconfirmed, .read = error.HostRestartUnconfirmed },
+    }) |row| {
+        const failure: Event.Failure = .of(row.cause);
+        try std.testing.expectEqual(row.failure, failure);
+        try std.testing.expectEqual(row.read, failure.cause());
+    }
+}
 
 fn submit(init: std.process.Init, task: Task, stdout: std.process.SpawnOptions.StdIo, stderr_policy: std.process.SpawnOptions.StdIo) !std.process.Child {
     const executable = try @import("self_executable.zig").path(init.io);
@@ -115,12 +179,9 @@ fn readEvents(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, progr
         switch (parsed.value) {
             .progress => |stage| if (progress) |value| value.report(value.context, stage),
             .version => |version| result.version = version,
-            .failure => |failure| result.failure = switch (failure) {
-                .cancelled => error.Cancelled,
-                .unconfirmed => error.HostRestartUnconfirmed,
-            },
+            .failure => |failure| result.failure = failure.cause(),
             .entry => |entry| {
-                if (entry.state == .observed or (entry.state == .outcome and entry.state.outcome == .refused)) return error.InvalidCoordinatorEvent;
+                if (Event.Crossing.of(entry) != .entry) return error.InvalidCoordinatorEvent;
                 try receiveEntry(allocator, &entries, entry);
             },
             .refused => |refusal| {
@@ -154,22 +215,18 @@ fn receiveEntry(allocator: std.mem.Allocator, entries: *std.ArrayList(host_resta
 
 fn writeEvent(value: Event, writer: *std.Io.Writer) !void {
     var line: [@import("start_report.zig").max_line_bytes]u8 = undefined;
-    var encoded = value;
-    if (encoded == .entry) {
-        if (encoded.entry.state == .observed) return error.InvalidCoordinatorEvent;
-        if (encoded.entry.state == .outcome and encoded.entry.state.outcome == .refused) {
-            const entry = encoded.entry;
-            const refusal = entry.state.outcome.refused;
-            encoded = .{ .refused = .{
-                .socket = entry.socket,
-                .directory = entry.directory,
-                .store = entry.store,
-                .pid = entry.pid,
-                .stage = refusal.stage,
-                .failure_line = @import("start_report.zig").line(&refusal.failure, &line),
-            } };
-        }
-    }
+    const encoded: Event = if (value == .entry) switch (Event.Crossing.of(value.entry)) {
+        .unfinished => return error.InvalidCoordinatorEvent,
+        .entry => value,
+        .refused => |refusal| .{ .refused = .{
+            .socket = value.entry.socket,
+            .directory = value.entry.directory,
+            .store = value.entry.store,
+            .pid = value.entry.pid,
+            .stage = refusal.stage,
+            .failure_line = @import("start_report.zig").line(&refusal.failure, &line),
+        } },
+    } else value;
     try std.json.Stringify.value(encoded, .{}, writer);
 }
 
@@ -214,7 +271,7 @@ pub fn runWith(init: std.process.Init, allocator: std.mem.Allocator, restart_ste
     for (batch.entries) |entry| event(init, .{ .entry = entry });
     if (batch.failure) |err| {
         stderr.diagnostic("Host restart could not finish ({s})\n", .{@errorName(err)});
-        event(init, .{ .failure = if (err == error.Cancelled) .cancelled else .unconfirmed });
+        event(init, .{ .failure = .of(err) });
     }
     event(init, .done);
 }

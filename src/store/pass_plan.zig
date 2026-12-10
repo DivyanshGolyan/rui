@@ -21,6 +21,15 @@ pub fn verdict(expect: Expect, changed: u64, stated: u64) Verdict {
         .counted => if (changed == stated) .ok else .otherwise,
     };
 }
+pub const Outcome = enum { ok, refuse, corrupt, fence };
+pub fn writeOutcome(v: Verdict, commit_ran: bool) Outcome {
+    if (v == .ok) return .ok;
+    if (commit_ran) return .fence;
+    return if (v == .corrupt) .corrupt else .refuse;
+}
+pub fn ridesCommit(refuses: bool) bool {
+    return !refuses;
+}
 pub const Class = enum { none, ordinary, fencing };
 pub const Source = enum { statement, finish, reset };
 pub fn fences(err: anyerror) bool {
@@ -95,7 +104,20 @@ test "SH-96 a write must change the rows it states, and a fencing failure outran
     try std.testing.expect(fences(error.StoreConnectionLost));
     try std.testing.expect(fences(error.CommitOutcomeUnknown));
     try std.testing.expect(fences(error.OwnershipLost));
+    try std.testing.expect(fences(error.CheckFailedAfterCommit));
     try std.testing.expect(!fences(error.StatementFailed));
+}
+
+test "a wrong row count refuses or reads as corrupt before COMMIT runs, and fences once it has" {
+    const verdicts = [_]Verdict{ .ok, .otherwise, .corrupt };
+    const before = [_]Outcome{ .ok, .refuse, .corrupt };
+    const after = [_]Outcome{ .ok, .fence, .fence };
+    for (verdicts, before, after) |v, not_ran, ran| {
+        try std.testing.expectEqual(not_ran, writeOutcome(v, false));
+        try std.testing.expectEqual(ran, writeOutcome(v, true));
+    }
+    try std.testing.expect(ridesCommit(false));
+    try std.testing.expect(!ridesCommit(true));
 }
 
 test "a settled COMMIT clears its unknown outcome, and a failure to settle replaces the batch's failure" {

@@ -152,11 +152,25 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn checkFailed(e: *Engine) bool {
+    pub inline fn commitSent(e: *const Engine) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.checkFailed(),
+            .mysql => |*s| s.commitSent(),
         };
+    }
+
+    pub inline fn fenceAfterCommit(e: *Engine) Failure {
+        return switch (e.*) {
+            .sqlite => unreachable,
+            .mysql => |*s| s.fenceAfterCommit(),
+        };
+    }
+
+    pub inline fn keepCommitOut(e: *Engine) void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| s.keepCommitOut(),
+        }
     }
 
     pub inline fn appendCommit(e: *Engine, marks: ?*const Marks) bool {

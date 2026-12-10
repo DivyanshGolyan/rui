@@ -63,6 +63,7 @@ const session_keys = @import("session_keys.zig");
 const tui_keys = @import("tui_keys.zig");
 const stderr = @import("stderr.zig");
 const TerminalText = @import("TerminalText.zig");
+const configure_outcome = @import("configure_outcome.zig");
 const session_action = @import("session_action.zig");
 const session_upgrade = @import("session_upgrade.zig");
 const Self = @This();
@@ -265,7 +266,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     if (phase == .inspection and self.inspection.kind() == .requests) if (self.lender.configure_keys) |keys| {
         job.request.configure_count = keys(self.lender.context, &job.request.configure_keys);
     };
-    if (phase == .activity or phase == .permission) {
+    if (phase.readsFeed()) {
         const status = self.panel.statusRead();
         job.request.open_status = status.owed;
         job.request.watch_status = self.statusShown();
@@ -273,8 +274,6 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         job.env.status_shown = status.shown;
         job.env.status_taken = status.taking;
         job.env.status_actions = self.files.actions[status.slot];
-    }
-    if (phase == .activity or phase == .permission) {
         job.request.feed_read = self.reading.opening.feedRead(phase == .activity);
         job.request.feed_page = FeedPolicy.request(job.request.feed_read, self.feedState());
     }
@@ -664,18 +663,15 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
 }
 
 fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
-    var out = std.Io.Writer.fixed(buffer);
     const value: []const u8 = switch (edit) {
         .effort => |effort| if (effort) |value| @tagName(value) else "model default",
         .permission => |permission| @tagName(permission),
         .model, .label => |text| text,
         .tools => return "tools (see the saved request)",
     };
-    out.print("{s}: ", .{@tagName(edit)}) catch return "configuration (see the saved request)";
-    var safe: TerminalText = .{ .mode = .line };
-    safe.feed(&out, value) catch return "configuration (see the saved request)";
-    safe.finish(&out) catch return "configuration (see the saved request)";
-    return out.buffered();
+    return switch (edit) {
+        inline else => |_, tag| configure_outcome.Intent.words(buffer, @tagName(tag) ++ ": ", value),
+    };
 }
 
 fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overview_view.IntentAdmission {
@@ -694,10 +690,6 @@ fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Com
 
 fn configureJob(self: *const Self) bool {
     return self.job.request.info != null or self.job.request.info_slash;
-}
-
-fn settleConfigure(self: *Self) !void {
-    return self.finishConfigure(self.job.result.configure);
 }
 
 fn infoBackend(self: *Self) ChatInfo.Backend {
@@ -2202,17 +2194,9 @@ pub fn stop(self: *Self) void {
 fn settle(self: *Self, restored: anyerror!void) Settled {
     var skills_error = self.dropSkills();
     const reader = self.joinReader().end;
-    if (self.panel.saveEffect() == .configure) {
-        if (reader != .absent and self.job.request.phase == .inspection and self.configureJob()) {
-            self.settleConfigure() catch |err| {
-                if (skills_error == null) skills_error = err;
-            };
-        } else {
-            self.finishConfigure(.{}) catch |err| {
-                if (skills_error == null) skills_error = err;
-            };
-        }
-    }
+    self.finishConfigure(if (reader != .absent and self.job.request.phase.readsConfigure(self.configureJob())) self.job.result.configure else .{}) catch |err| {
+        if (skills_error == null) skills_error = err;
+    };
     self.settleConfigureObservations(reader) catch |err| {
         if (skills_error == null) skills_error = err;
     };
@@ -3700,10 +3684,7 @@ fn runLine(self: *Self) !void {
     };
     if (line.configure) |configure| {
         var bytes: [1024]u8 = undefined;
-        var out = std.Io.Writer.fixed(&bytes);
-        var safe: TerminalText = .{ .mode = .line };
-        const intent = if (safe.feed(&out, text)) |_| if (safe.finish(&out)) |_| out.buffered() else |_| "configuration (see the saved request)" else |_| "configuration (see the saved request)";
-        if (try self.reserveConfigure(intent, configure.remember) != .admitted) {
+        if (try self.reserveConfigure(configure_outcome.Intent.words(&bytes, "", text), configure.remember) != .admitted) {
             self.notice.update(.{ .post = Say.attention("Configure not admitted; use /requests or exit for details.") });
             return;
         }
@@ -3884,7 +3865,7 @@ fn settleReader(self: *Self) !void {
     if (plan.abandon_recall) self.input.abandonStep();
     switch (plan.panel) {
         .none => {},
-        .configure => try self.settleConfigure(),
+        .configure => try self.finishConfigure(self.job.result.configure),
         .copied => |ok| self.toPanel(.{ .save = .{ .worker_done = .{ .kind = .copy, .ok = ok } } }),
     }
     try self.settleConfigureObservations(end);

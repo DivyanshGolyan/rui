@@ -33,7 +33,7 @@ The `store` row owns a MySQL Store: open raises its `epoch`, and every write tra
 `GET_LOCK` only refuses a second Host on the same database early.
 One MySQL server must be the one writer: multi-primary topologies, where `GET_LOCK` is local to a member, are unsupported.
 Every message sets its own session settings and relies on none left by an earlier one.
-Row counts are checked inside the message, so COMMIT never saves past a wrong count.
+Row counts are checked as results are read, and the server runs no check of its own besides the fence. A write whose wrong count is a refusal its caller handles never shares its message with COMMIT, so the refusal saves nothing. A write whose wrong count means a corrupt Store may share it; if COMMIT already ran, the Store fences and the save stands.
 A failed post-commit survey read fences, and the commit stands.
 While the execution loop holds more than one Session's work, its Accesses share one transaction across the passes that keep finding work, at most 16 (so a lost transaction loses at most 16 model responses), and a launch's durability ticket waits for that transaction's COMMIT: no model request, tool launch or client reply happens before the facts it depends on commit.
 A connection lost with writes unsaved, outside a rerun the queue can still make, reconnects instead of fencing when the owner row is unchanged: the unsaved transaction is given up, the loop drops every launch and preparation it built on it, and dispatch redoes that work from the Store, at least once, so a model call may be sent again; an owner row that moved still fences.
