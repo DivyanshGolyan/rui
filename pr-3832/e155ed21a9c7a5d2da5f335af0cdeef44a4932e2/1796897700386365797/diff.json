@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-model-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-model-filter",
+        "size": "140x40",
+        "files": {
+          "png": "settings-model-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e155ed21a9c7a5d2da5f335af0cdeef44a4932e2",
+        "note": "Filter the shared settings Model choice by typing sol",
+        "cells_sha256": "9311108359853d461b5653f41b2701de3b92dbb1890dd55f26bee53709efc517"
+      }
+    },
+    {
+      "name": "settings-model-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-model-filter",
+        "size": "46x30",
+        "files": {
+          "png": "settings-model-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e155ed21a9c7a5d2da5f335af0cdeef44a4932e2",
+        "note": "Filter the shared settings Model choice by typing sol",
+        "cells_sha256": "96da626ebf506679b709f0ed0d4cec5ebba96c6f7059778fae5da40ae44911dd"
+      }
+    },
+    {
+      "name": "model-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-filter",
+        "size": "140x40",
+        "files": {
+          "png": "model-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e155ed21a9c7a5d2da5f335af0cdeef44a4932e2",
+        "note": "App settings Model inline value filtered by ter; no separate Filter row",
+        "cells_sha256": "58c2b748642ca341ed6ef828fc4bd1f3e4a5b1968221c4b612a18b059a4658a1"
+      }
+    },
+    {
+      "name": "model-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-filter",
+        "size": "46x30",
+        "files": {
+          "png": "model-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e155ed21a9c7a5d2da5f335af0cdeef44a4932e2",
+        "note": "App settings Model inline value filtered by ter; no separate Filter row",
+        "cells_sha256": "25b359838f606f84510d8ea1b3ad5e8b0094a4557cc0fe031c2ac3e0c14f1bf1"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
