@@ -225,11 +225,12 @@
         {"mouse": {"at": "✓ 2 steps", "do": "click"}},
         {"wait": "Run the long script"},
         {"mouse": {"at": "› ✓ Run the long script", "do": "click"}},
-        {"wait": "42 more lines"},
-        {"mouse": {"at": "┄ 42 more lines", "do": "click"}},
-        {"wait": "output line 32"}
+        {"wait": "16 more lines"},
+        {"mouse": {"at": "┄ 16 more lines", "do": "click"}},
+        {"wait": "tail 5"}
       ],
-      "expect": ["▾ ✓ Run the long script", "┄ 11 more lines", "▾ Output", "output line 32", "┄ show less"],
+      "sizes": ["140x40"],
+      "expect": ["▾ ✓ Run the long script", "┄ 12 more lines", "▾ Output", "tail 5", "┄ show less"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
