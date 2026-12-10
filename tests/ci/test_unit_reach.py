@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import unit_reach
@@ -59,54 +58,49 @@ class RecordingTest(unittest.TestCase):
                 unit_reach.read_recording(data[:cut])
 
 
-class CollectTest(unittest.TestCase):
-    """Edges map to functions through the binary's pc table and addr2line; both are stood in for here."""
-
-    def collect(self, recordings, tables, located):
-        with tempfile.TemporaryDirectory() as directory:
-            root, recorded = Path(directory) / "repo", Path(directory) / "reach"
-            (root / "src").mkdir(parents=True)
-            (root / "src/a.zig").write_text(SOURCE)
-            recorded.mkdir()
-            for number, (binary, tests) in enumerate(recordings):
-                (recorded / f"unit-{number}.reach").write_bytes(recording(binary, tests))
-            where = {address: (str(root / path) if not path.startswith("/") else path, line)
-                     for address, (path, line) in located.items()}
-            with patch.object(unit_reach, "pc_table", lambda binary: tables[binary]), \
-                    patch.object(unit_reach, "locate", lambda binary, addresses: {a: where[a] for a in addresses if a in where}):
-                return unit_reach.collect(recorded, root)
-
+class InvertTest(unittest.TestCase):
     def test_cases(self):
-        native = {0: ("src/a.zig", 6), 1: ("src/a.zig", 11), 2: ("src/a.zig", 3), 3: ("/usr/lib/zig/std.zig", 9),
-                  4: ("src/a.zig", 16), 5: ("src/gone.zig", 1)}
+        a, beta, top = ("src/a.zig", "alpha"), ("src/a.zig", "Box.beta"), ("src/a.zig", "")
         cases = {
-            "a function is the test indexes that ran it": (
-                [("/n", [("b.test.y", [0, 4]), ("a.test.x", [0])])], {"/n": [0, 1, 2, 3, 4, 5]}, native,
-                {"tests": ["a.test.x", "b.test.y"],
-                 "functions": {"src/a.zig": {"alpha": [0, 1], "test alpha runs": [1]}}}),
-            "a method keeps its container, and top-level code is the empty name": (
-                [("/n", [("a.test.x", [1, 2])])], {"/n": [0, 1, 2]}, native,
-                {"tests": ["a.test.x"], "functions": {"src/a.zig": {"": [0], "Box.beta": [0]}}}),
-            "std, a file no longer in src and an unlocated edge add nothing": (
-                [("/n", [("a.test.x", [3, 5, 6])])], {"/n": [0, 1, 2, 3, 4, 5, 6]}, native,
-                {"tests": ["a.test.x"], "functions": {}}),
-            "a test that took no edge is still a test": (
-                [("/n", [("a.test.x", [])])], {"/n": [0]}, native, {"tests": ["a.test.x"], "functions": {}}),
-            "each binary reads its own pc table": (
-                [("/n", [("a.test.x", [0])]), ("/s", [("store.test.y", [0])])],
-                {"/n": [0], "/s": [1]}, native,
+            "a function is the indexes of the tests that ran it": (
+                [("/n", [("b.test.y", [0, 1]), ("a.test.x", [0])])], {"/n": {0: a, 1: beta}},
+                {"tests": ["a.test.x", "b.test.y"], "functions": {"src/a.zig": {"Box.beta": [1], "alpha": [0, 1]}}}),
+            "edges with no owner add nothing, and a test that ran none is still a test": (
+                [("/n", [("a.test.x", [5]), ("a.test.y", [])])], {"/n": {0: a}},
+                {"tests": ["a.test.x", "a.test.y"], "functions": {}}),
+            "two edges of one function count the test once": (
+                [("/n", [("a.test.x", [0, 1, 2])])], {"/n": {0: a, 1: a, 2: top}},
+                {"tests": ["a.test.x"], "functions": {"src/a.zig": {"": [0], "alpha": [0]}}}),
+            "each binary reads its own owners": (
+                [("/n", [("a.test.x", [0])]), ("/s", [("store.test.y", [0])])], {"/n": {0: a}, "/s": {0: beta}},
                 {"tests": ["a.test.x", "store.test.y"], "functions": {"src/a.zig": {"Box.beta": [1], "alpha": [0]}}}),
             "two shards of one binary join": (
-                [("/s", [("store.test.x", [0])]), ("/s", [("store.test.y", [0, 1])])], {"/s": [0, 1]}, native,
+                [("/s", [("store.test.x", [0])]), ("/s", [("store.test.y", [0, 1])])], {"/s": {0: a, 1: beta}},
                 {"tests": ["store.test.x", "store.test.y"], "functions": {"src/a.zig": {"Box.beta": [1], "alpha": [0, 1]}}}),
         }
-        for name, (recordings, tables, located, expected) in cases.items():
+        for name, (recordings, owners, expected) in cases.items():
             with self.subTest(name):
-                self.assertEqual(self.collect(recordings, tables, located), expected)
+                self.assertEqual(unit_reach.invert(recordings, owners), expected)
 
-    def test_an_edge_past_the_pc_table_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "names edge 2"):
-            self.collect([("/n", [("a.test.x", [2])])], {"/n": [0, 1]}, {})
+
+class FunctionsTest(unittest.TestCase):
+    def test_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src/a.zig").write_text(SOURCE)
+            function_of = unit_reach.Functions(root)
+            cases = {
+                "a function": (root / "src/a.zig", 6, ("src/a.zig", "alpha")),
+                "a method keeps its container": (root / "src/a.zig", 11, ("src/a.zig", "Box.beta")),
+                "a test block": (root / "src/a.zig", 16, ("src/a.zig", "test alpha runs")),
+                "top-level code is the empty name": (root / "src/a.zig", 3, ("src/a.zig", "")),
+                "a file no longer in src": (root / "src/gone.zig", 1, None),
+                "a path outside the repository": (Path("/usr/lib/zig/std/std.zig"), 9, None),
+            }
+            for name, (path, line, expected) in cases.items():
+                with self.subTest(name):
+                    self.assertEqual(function_of(str(path), line), expected)
 
 
 A_ZIG = SOURCE + """

@@ -34,7 +34,6 @@ LEGS = {"sqlite": ("test-native", "test-store"), "mysql": ("test-store",)}
 
 
 def read_recording(data):
-    """(binary path, [(test name, [edge index])]) from one `.reach` file's bytes."""
     position = 0
 
     def take(size):
@@ -57,7 +56,6 @@ def read_recording(data):
 
 
 def locate(binary, addresses):
-    """{address: (absolute source path, line)} read with addr2line, one answer per address."""
     if not addresses:
         return {}
     answer = subprocess.run(["addr2line", "-e", str(binary)], input="\n".join(map(hex, addresses)),
@@ -69,7 +67,6 @@ def locate(binary, addresses):
 
 
 class Functions:
-    """(repository path, function name) of a source line under root/src, or None outside src/*.zig."""
 
     def __init__(self, root):
         self.root, self.spans, self.known = Path(root).resolve(), {}, {}
@@ -91,23 +88,13 @@ class Functions:
         return relative, enclosing(self.spans[relative], line) or ""
 
 
-def collect(directory, root):
-    """One leg's map from its recordings: the tests, and for each function the indexes of the tests that ran it."""
-    recordings = [read_recording(path.read_bytes()) for path in sorted(Path(directory).glob("*.reach"))]
+def invert(recordings, owners):
     names = sorted({name for _, tests in recordings for name, _ in tests})
     index = {name: number for number, name in enumerate(names)}
-    function_of = Functions(root)
     reached = {}
-    for binary in sorted({binary for binary, _ in recordings}):
-        tests = [test for path, recorded in recordings if path == binary for test in recorded]
-        table = pc_table(binary)
-        edges = sorted({edge for _, taken in tests for edge in taken})
-        if edges and edges[-1] >= len(table):
-            raise ValueError(f"{binary} has {len(table)} edges; a recording names edge {edges[-1]}")
-        located = locate(binary, sorted({table[edge] for edge in edges}))
-        owner = {edge: function_of(*located[table[edge]]) for edge in edges if table[edge] in located}
+    for binary, tests in recordings:
         for name, taken in tests:
-            for function in {owner[edge] for edge in taken if owner.get(edge)}:
+            for function in {owners[binary][edge] for edge in taken if edge in owners[binary]}:
                 reached.setdefault(function, set()).add(index[name])
     functions_map = {}
     for (path, name), tests in sorted(reached.items()):
@@ -115,8 +102,25 @@ def collect(directory, root):
     return {"tests": names, "functions": functions_map}
 
 
+def edge_owners(binary, edges, function_of):
+    table = pc_table(binary)
+    if edges and max(edges) >= len(table):
+        raise ValueError(f"{binary} has {len(table)} edges; a recording names edge {max(edges)}")
+    located = locate(binary, sorted({table[edge] for edge in edges}))
+    owners = {edge: function_of(*located[table[edge]]) for edge in edges if table[edge] in located}
+    return {edge: owner for edge, owner in owners.items() if owner}
+
+
+def collect(directory, root):
+    recordings = [read_recording(path.read_bytes()) for path in sorted(Path(directory).glob("*.reach"))]
+    function_of = Functions(root)
+    owners = {binary: edge_owners(binary, sorted({edge for path, tests in recordings if path == binary
+                                                  for _, taken in tests for edge in taken}), function_of)
+              for binary in {binary for binary, _ in recordings}}
+    return invert(recordings, owners)
+
+
 def leg_environment(leg, environ):
-    """The environment a leg's tests see: SQLite only for "sqlite", MySQL required for "mysql"."""
     mysql = live_engines.ENGINES["mysql"]
     if leg == "mysql":
         if not all(environ.get(name) for name in mysql[:2]):
@@ -129,8 +133,6 @@ def leg_environment(leg, environ):
 
 
 def run(directory, root, legs, environ):
-    """Runs each leg on the reach build and collects it. A failing test still ran what it ran, so the leg's map
-    stands; the leg is listed as failed beside it."""
     recorded = Path(directory) / "reach"
     maps, failed = {}, []
     for leg in legs:
@@ -150,17 +152,11 @@ MAP = "unit-reach.json"
 
 
 def test_name(path, function):
-    """The runner's name for the test block `function` of src file `path`: its module path, containers, `test`, name."""
     containers, name = TEST_BLOCK.match(function).groups()
     return f"{path.removeprefix('src/').removesuffix('.zig').replace('/', '.')}.{containers}test.{name}"
 
 
 def select(changes, reach, importers):
-    """The tests a change needs, from `changes` ({path: (text before or None, text after or None)}), the map and
-    `importers` ({path: the Zig files that import or embed it}). Per leg, every test that ran an edited function;
-    an edit outside every function counts as one to each function in its file. A function new since the map runs
-    the tests in its own file and its importers' files; a new test block runs by name. Returns the test names for
-    "sqlite" and "mysql", and "untested": the edited (path, function) pairs no recorded test ran."""
     legs = {leg: (recorded["tests"], recorded["functions"]) for leg, recorded in reach["legs"].items()}
     chosen = {leg: set() for leg in ("sqlite", "mysql")}
     edited, new_tests = set(), set()
@@ -203,7 +199,6 @@ def select(changes, reach, importers):
 
 
 def importers_of(graph):
-    """{path: the Zig files that import or embed it} from select_tests' import graph."""
     found = {}
     for source, imported in graph.every.items():
         for path in imported:
@@ -216,7 +211,6 @@ def git(*arguments, root=ROOT):
 
 
 def working_changes(base, root=ROOT):
-    """{path: (text at base, working tree text)} for every tracked path the working tree changes against base."""
     changes = {}
     for path in git("diff", "--no-renames", "--name-only", base, root=root).splitlines():
         shown = subprocess.run(["git", "show", f"{base}:{path}"], cwd=root, capture_output=True, text=True)
@@ -232,7 +226,6 @@ def roots(names):
 
 
 def run_named(names, environ, root=ROOT):
-    """Runs exactly `names` through the unit roots that hold them (RUI_UNIT_NAMES, tests/ci/unit_test_runner.py)."""
     with tempfile.NamedTemporaryFile("w", prefix="rui-touched-", suffix=".txt") as listed:
         listed.write("".join(name + "\n" for name in names))
         listed.flush()

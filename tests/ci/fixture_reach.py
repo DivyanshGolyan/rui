@@ -223,7 +223,6 @@ def cover(needs, chosen, reach):
 
 
 def fetch(repository, out, member="fixture-reach.json"):
-    """Downloads `member` of main's newest fixture-reach artifact; False when there is none to read."""
     found = json.loads(subprocess.run(
         ["gh", "api", f"repos/{repository}/actions/workflows/fixture-reach.yml/runs?branch=main&status=success&per_page=1"],
         capture_output=True, text=True, check=True).stdout)["workflow_runs"]
@@ -250,9 +249,6 @@ CACHE_SECONDS = 24 * 3600
 
 
 def load(path=None, repository="DivyanshGolyan/rui", member="fixture-reach.json"):
-    """Main's reach map, for every reader of which fixture runs a source: the file at `path` (CI fetched it),
-    else a copy fetched at most a day ago into the user's cache. UNKNOWN when there is none: readers then
-    treat every fixture as running every source. `member` names the unit test map instead (tests/ci/unit_reach.py)."""
     if path is not None:
         return json.loads(Path(path).read_text()) if Path(path).is_file() else UNKNOWN
     cached = CACHE / member

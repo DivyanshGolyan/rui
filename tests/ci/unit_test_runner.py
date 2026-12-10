@@ -118,7 +118,6 @@ fn unitTests() []const std.builtin.TestFn {
 
 
 REACH_EDITS = (
-    # A reach build is a fuzz build only for its edge counters: it takes no fuzzer cache and runs in the terminal.
     ("    if (builtin.fuzz) {\n        const cache_dir", "    if (builtin.fuzz and unit_reach_prefix.len == 0) {\n        const cache_dir"),
     ('    if (builtin.fuzz) @panic("fuzz test requires server");',
      '    if (builtin.fuzz and unit_reach_prefix.len == 0) @panic("fuzz test requires server");'),
@@ -130,9 +129,6 @@ REACH_EDITS = (
 
 
 def record_reach(source):
-    """With -Dtest-reach, each terminal-run test appends the edges it took to `<prefix><pid>.reach`:
-    the binary's path first, then per test its name and the indexes of its nonzero edge counters, each
-    length and index a little-endian u32. tests/ci/unit_reach.py reads it."""
     for old, new in REACH_EDITS:
         if source.count(old) != 1:
             raise ValueError("Zig's test runner changed: review per-test reach recording")
