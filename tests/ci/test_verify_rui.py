@@ -68,22 +68,15 @@ def committed(text, columns=100, lines=20):
     return Frame(columns, lines, Cursor(2, 3), False, rows, "121933", "d4cebf", "d4cebf")
 
 
-def sidebar_rows(label, layout):
-    layouts = {
-        "chat": ("─" * 40 + "┼" + "─" * 99, "│ gpt-6.1-sol · low"),
-        "settings": ("─" * 40 + "┤" + " " * 99, "│ Notifications"),
-        "ascii-chat": ("-" * 40 + "+" + "-" * 99, "| gpt-6.1-sol . low"),
-        "ascii-settings": ("-" * 40 + "+" + " " * 99, "| Notifications"),
-        "overview": ("─" * 46, ""),
-        "wide-overview": ("─" * 140, ""),
-        "ascii-overview": ("-" * 46, ""),
-        "ascii-wide-overview": ("-" * 140, ""),
-    }
-    rule, right = layouts[layout]
-    row = "     Settings  " + label
-    if right:
-        row = row.ljust(40) + right
-    return rule + "\n" + row
+def sidebar_card(label, layout):
+    ascii = layout.startswith("ascii")
+    corner, edge, side = ("+", "-", "|") if ascii else ("╰", "─", "│")
+    body = side + " " * 38 + side
+    bottom = (corner + edge * 4 + " Settings " + edge * (22 - len(label)) + " " + label + " " + ("+" if ascii else "╯"))
+    if layout.endswith("chat"):
+        top = "+" + "-" * 20 + "+" if ascii else "╭" + "─" * 20 + "╮"
+        body, bottom = body + "         " + top, bottom + "         " + corner + edge * 20
+    return body + "\n" + bottom
 
 
 class VerifyRuiTest(unittest.TestCase):
@@ -1632,7 +1625,7 @@ while True:
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
         self.assertIn({"mouse": {"at": "› ✓ List project files", "do": "click"}}, states["tool-open-two"]["steps"])
-        self.assertIn("▸ Output", states["tool-open-long"]["expect"])
+        self.assertIn("  Output", states["tool-open-long"]["expect"])
         self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
@@ -3545,7 +3538,7 @@ class UpgradeFramesTest(unittest.TestCase):
             for size in state["sizes"]:
                 layout = "chat" if size[0] == 140 else "overview"
                 suffix = "│ actual chat" if size[0] == 140 else ""
-                rows = sidebar_rows(reason, layout) + "\n"
+                rows = sidebar_card(reason, layout) + "\n"
                 screens = [rows + "Reading this chat…", rows + "Host paused", rows]
                 observed = []
                 def wait(predicate, _description, **_kwargs):
@@ -3562,7 +3555,7 @@ class UpgradeFramesTest(unittest.TestCase):
                     self.assertIsNone(self.helper["frame_row_failure"](state, rows))
                     self.assertIsNotNone(self.helper["frame_row_failure"](state, rows.replace(reason, "7 MB  " + reason)))
                     self.assertIsNotNone(self.helper["frame_row_failure"](state, rows.replace(reason, reason + ": Couldn't reach GitHub")))
-                    self.assertIsNotNone(self.helper["frame_row_failure"](state, rows.split("\n", 1)[1]))
+                    self.assertIsNotNone(self.helper["frame_row_failure"](state, rows.replace("╰", " ", 1)))
 
     def test_chat_readiness_requires_settled_composer_and_footer_in_chat_pane(self):
         ready = self.helper["frame_chat_ready"]
@@ -3792,33 +3785,27 @@ class UpgradeFramesTest(unittest.TestCase):
             reveal(None, terminal, {"upgrade": "chat"})
             self.assertEqual(events, [])
 
-    def test_shared_sidebar_row_requires_divider_and_bounds_controls_before_chat_content(self):
+    def test_sidebar_settings_row_sits_in_the_card_border_with_only_its_value(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         row_failure = self.helper["frame_row_failure"]
         for state in (entry for entry in scenario["states"] if entry.get("upgrade") not in (None, "chat") and entry["name"] != "settings-available"):
-            patterns = [pattern.replace("{available_version}", r"0\.99\.99999") for pattern in state["expect_sidebar_regex"]]
-            oracle = {"expect_sidebar_regex": patterns, "expect_sidebar_rule": True}
+            oracle = {"expect_sidebar_regex": [pattern.replace("{available_version}", r"0\.99\.99999") for pattern in state["expect_sidebar_regex"]],
+                      "expect_sidebar_rule": state["expect_sidebar_rule"]}
             label = {"current": "", "available": "Update to 0.99.99999", "updating": "Updating…", "failure": "Update failed"}[state["upgrade"]]
-            for layout in ("chat", "settings", "ascii-chat", "ascii-settings", "overview", "wide-overview", "ascii-overview", "ascii-wide-overview"):
+            for layout in ("chat", "ascii-chat", "overview", "ascii-overview"):
                 rendered = "Updating..." if layout.startswith("ascii") and label == "Updating…" else label
-                rows = sidebar_rows(rendered or "7 MB", layout)
-                rule, row = rows.split("\n")
+                screen = sidebar_card(rendered or "8.3 MB", layout)
                 with self.subTest(theme=state["theme"], kind=state["upgrade"], layout=layout):
                     self.assertIn("{upgrade_version}", state["absent"])
-                    self.assertIsNone(row_failure(oracle, rows))
-                    if rendered:
-                        self.assertIsNotNone(row_failure(oracle, rows.replace(rendered, "7 MB  " + rendered, 1)))
-                    for wrong in (row, rule + "\n" + row.replace("Settings  ", "Settings\n"),
-                                  rule + "\n" + row.replace("Settings  ", "Settings  rui "),
-                                  rule + "\n" + row.replace("Settings  ", "Settings  tools 120 MB "),
-                                  rule + "\n" + row.replace("Settings  ", "Settings  0.78.10000 ")):
+                    self.assertIsNone(row_failure(oracle, screen))
+                    for wrong in (screen.replace("Settings", "Settings rui", 1), screen.replace(" Settings ", " ", 1),
+                                  screen.replace(rendered or "8.3 MB", "0.78.10000", 1),
+                                  screen.replace("\n+", "\n|", 1).replace("\n╰", "\n│", 1)):
                         self.assertIsNotNone(row_failure(oracle, wrong))
-                    if label:
-                        self.assertIsNotNone(row_failure(oracle, rule + "\n Settings 7 MB │ " + label))
-                    if layout == "chat":
-                        self.assertIsNotNone(row_failure(oracle, rows.replace("┼", "│", 1)))
+                    if rendered:
+                        self.assertIsNotNone(row_failure(oracle, screen.replace(rendered, "7 MB " + rendered, 1)))
                     if state["upgrade"] == "available":
-                        self.assertIsNotNone(row_failure(oracle, rows.replace("0.99.99999", "0x99x99999")))
+                        self.assertIsNotNone(row_failure(oracle, screen.replace("0.99.99999", "0x99x99999")))
         current = next(state for state in scenario["states"] if state["name"] == "sidebar-current")
         before = {"expect_sidebar_regex": [pattern.replace("{upgrade_version}", r"0\.78\.10000") for pattern in current["comparison"]["before"]["expect_sidebar_regex"]]}
         self.assertIsNone(row_failure(before, "─" * 35 + "┼" + "─" * 20 + "\n" + " Settings rui 7 MB 0.78.10000".ljust(35) + "│ What shall we work on?"))
@@ -3846,11 +3833,11 @@ class UpgradeFramesTest(unittest.TestCase):
         state = next(state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
                      if state["name"] == "sidebar-failure")
         row_failure = self.helper["frame_row_failure"]
-        self.assertIsNone(row_failure(state, "─" * 40 + "\n     Settings   Update failed"))
-        for row in ("Settings\n38 MB Update failed", "Settings 38 MB Update failed", "Settings Update failed: Couldn't reach GitHub",
-                    "Settings 38 MB │ Update failed"):
+        self.assertIsNone(row_failure(state, sidebar_card("Update failed", "overview")))
+        for row in ("╰─ Settings\n38 MB Update failed", "╰─ Settings ─ 38 MB Update failed", "╰─ Settings ─ Update failed: Couldn't reach GitHub",
+                    "╰─ Settings ─ 38 MB │ Update failed"):
             with self.subTest(row=row):
-                self.assertIsNotNone(row_failure(state, "─" * 40 + "\n" + row))
+                self.assertIsNotNone(row_failure(state, row))
 
     def test_native_retry_journey_waits_for_archive_gate_before_release_and_settings(self):
         journey = self.helper["frame_upgrade_journey"]
@@ -3872,11 +3859,11 @@ class UpgradeFramesTest(unittest.TestCase):
                 if specimen["name"] == "retry-completed":
                     self.assertEqual(specimen["expect"], ["Settings"])
                     self.assertIn("0.70.10000", specimen["absent"])
-                    for layout in ("chat", "settings", "ascii-chat", "ascii-settings", "overview", "wide-overview", "ascii-overview", "ascii-wide-overview"):
+                    for layout in ("chat", "ascii-chat", "overview", "ascii-overview"):
                         with self.subTest(retry_completed=layout):
-                            rows = sidebar_rows("7 MB", layout)
+                            rows = sidebar_card("7 MB", layout)
                             self.assertIsNone(self.helper["frame_row_failure"](specimen, rows))
-                            self.assertIsNotNone(self.helper["frame_row_failure"](specimen, rows.replace("Settings  7 MB", "Settings  0.70.10000")))
+                            self.assertIsNotNone(self.helper["frame_row_failure"](specimen, rows.replace("7 MB", "0.70.10000")))
                     self.assertIsNotNone(self.helper["frame_row_failure"](specimen, "Settings\n7 MB 0.70.10000"))
                 return {"ok": True}
             with patch.dict(journey.__globals__, {"frame_ready": lambda *_args: None, "frame_capture": capture,

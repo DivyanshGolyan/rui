@@ -190,9 +190,9 @@ shell-decision server_replies.Replies.replyMessage 12
 shell-decision server_reply.Reply.advance 12
 shell-decision server_timer.Calls.admit 12
 shell-decision session_reads.copyAnswer 14
-shell-decision session_reads.scanAt 30
+shell-decision session_reads.scanAt 28
 shell-decision session_skills.eachReference 25
-shell-decision session_view.renderWith 39
+shell-decision session_view.renderWith 38
 shell-decision skills.discoverWithScratch 18
 shell-decision store/Store.Entry.release 12
 shell-decision store/Store.Store.admitModelAttemptHeld 18
