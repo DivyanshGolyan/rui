@@ -408,7 +408,7 @@ class LauncherTest(unittest.TestCase):
                         else:
                             command = f"python3 -B tests/ci/store_shards.py run '{self.binary}' --timeout 1200"
                         log += f"error: process exited with code 1\nfailed command: {command}\n"
-                        # Hosted logs prefix every line with a timestamp.
+                        # GitHub: hosted logs prefix every line with a timestamp.
                         log = "\n".join("2026-11-16T20:00:00Z " + line for line in log.splitlines()) + "\n"
                         [cause] = report_issue.failure_causes(log, report_issue.fixtures())
                         self.assertEqual(cause.signature, f"zig test '{test}' {how}")

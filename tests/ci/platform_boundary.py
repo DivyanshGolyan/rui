@@ -28,9 +28,7 @@ MAC_PATHS = (
     "src/host_coordinator.zig", "src/host_endpoint.zig", "src/host_restart_all.zig", "src/host_start.zig", "src/host_identity.zig",
     "src/upgrade.zig", "src/upgrade_process.zig", "src/self_executable.zig",
     "tests/integration/os_semantics.py",
-    # The PTY launcher exists for Darwin's rules: a session leader's exit
-    # revokes the terminal, and hangup and EOF differ. The restoration cases
-    # embed the C interposer, which handles Darwin's tty queue.
+    # Darwin: a session leader's exit revokes the terminal, and hangup and EOF differ.
     "tests/integration/terminal_process.py", "tests/integration/terminal_leader.py",
     "tests/integration/terminal_restoration_cases.py",
     "src/*.c", "src/*.h", "src/*.inc", "src/*.patch", "src/*.sh", "tests/integration/*.c",
@@ -41,24 +39,17 @@ MAC_PATHS = (
 
 SCANNED = ("src/*.zig", "tests/integration/*.zig", "tests/integration/*.py", "tests/integration/*.sh", "clients/ts/test/*.ts")
 
-# Process table observation and Store lease release on process exit also differ
-# across kernels. Consumers of the retirement observation belong to Mac paths.
-# Darwin differs on these: shutdown of a closed or listening socket returns
-# ENOTCONN, a full backlog refuses connect, kill(-pgid) of a zombie group is
-# EPERM (so only a negative pid counts), and descriptor limits have a
-# separate kernel ceiling. getpeername can return EINVAL after a reset on
-# Darwin; the socket owner rereads SO_ERROR (#1106).
+# Darwin: shutdown of a closed or listening socket returns ENOTCONN, a full backlog refuses connect,
+# kill(-pgid) of a zombie group is EPERM, descriptor limits have a separate kernel ceiling, and
+# getpeername can return EINVAL after a reset (#1106).
 DIVERGENT_SYSCALLS = ("shutdown", "kill", "listen", "setrlimit", "getpeername", "flock")
 SYSCALL_NAMESPACES = ("c", "posix", "system")
 PYTHON_PLATFORM = (("sys", "platform"), ("platform", "system"), ("os", "uname"))
 
-# A Host trusts OpenSSL's store on Linux, which these variables extend, and
-# Apple SecTrust on Darwin, which ignores them (#990, #997). A fixture that
-# trusts its CA through them passes only on Linux, so outside Mac paths a
-# fixture names neither: it hands the CA over explicitly (--set network.caFile=PATH,
-# the settings document's network.caFile), or asks os_semantics for system trust.
+# OpenSSL, SecTrust (#990, #997): a Host trusts OpenSSL's store on Linux, which these variables extend,
+# and SecTrust on Darwin, which ignores them.
 TRUST_VARIABLE = re.compile(r"\bSSL_CERT_(?:FILE|DIR)\b")
-# Python 3.12 splits f-strings into parts; earlier versions keep them whole.
+# CPython 3.12: f-strings split into parts; earlier versions keep them whole.
 STRING_TOKENS = (tokenize.NAME, tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING))
 TS_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 
@@ -229,9 +220,8 @@ def unlistened_binds(source):
     return found
 
 
-# On Darwin std.process.executablePath re-resolves the launch path, usually the
-# ~/.local/bin/rui symlink an upgrade repoints, on every call; Linux reads the
-# running file. Every self-launch reads src/self_executable.zig's startup pin.
+# std.process (Darwin): executablePath re-resolves the launch path, often the ~/.local/bin/rui symlink an
+# upgrade repoints, on every call; on Linux it reads the running file.
 SELF_EXECUTABLE_OWNER = "src/self_executable.zig"
 SELF_EXECUTABLE_EXEMPT = ("src/signal_stack_probe.zig",)
 

@@ -12,13 +12,11 @@ const Sources = @import("Sources.zig");
 const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 
-/// The most decisions a function that does I/O may make.
 pub const most_decisions = 40;
 
-/// `std` namespaces that reach the operating system.
+/// Zig: these `std` namespaces reach the operating system.
 const system = [_][]const u8{ "std.posix", "std.os", "std.c", "std.process", "std.Thread", "std.net", "std.time", "std.fs", "std.Io" };
 
-/// Plain values inside those namespaces, which cores may use too (src/core_boundary.zig).
 const values = [_][]const u8{
     "std.Io.Writer",               "std.Io.Reader",               "std.Io.Timestamp",          "std.Io.Clock.Timestamp",
     "std.Io.Duration",             "std.Io.Limit",                "std.Io.Dir.max_path_bytes", "std.Io.net.HostName.max_len",
@@ -27,7 +25,6 @@ const values = [_][]const u8{
     "std.time.epoch",
 };
 
-/// Why a function counts as doing I/O: what it names itself, or the first-party function it calls.
 const Reason = union(enum) { names: []const u8, calls: ItemId };
 
 pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, test_functions: []const bool, scope: ?NodeId, limit: usize) Allocator.Error![]const Diagnostic.Diagnostic {
@@ -52,14 +49,8 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     return found.items;
 }
 
-/// Each I/O function's single-use I/O helpers: a function that does I/O and that exactly one other
-/// production function in its own file calls (and so does I/O too) is part of that caller. Splitting a shell into
-/// helpers only it calls moves no decision out of the shell, so the helpers' decisions count as the
-/// caller's, and a helper is not reported on its own.
 const Helpers = struct {
-    /// The caller a function folds into, or null when it stands on its own.
     into: []?ItemId,
-    /// The helpers that fold into each function.
     of: []std.ArrayList(ItemId),
 };
 
@@ -71,8 +62,6 @@ fn foldedHelpers(arena: Allocator, sources: *const Sources, items: *const Items.
         const holder = @backingInt(reference.holder);
         const callee = @backingInt(reference.item);
         if (holder == callee or test_functions[holder]) continue;
-        // A function named as a value (a handler table, a callback) or handed a case by a dispatch is an
-        // operation of its own, whoever else calls it.
         if (items.get(reference.holder).kind != .function or !calls(sources, reference) or dispatches(sources, reference)) {
             callers[callee] = .many;
             continue;
@@ -103,8 +92,6 @@ fn foldedHelpers(arena: Allocator, sources: *const Sources, items: *const Items.
     return helpers;
 }
 
-/// Helpers that only call each other, with no caller outside the circle, would all fold away and none
-/// be reported: the circle's lowest function stands on its own and the others fold into it.
 fn breakCycles(into: []?ItemId) void {
     for (into, 0..) |_, start| {
         var at: usize = start;
@@ -122,7 +109,6 @@ fn breakCycles(into: []?ItemId) void {
     }
 }
 
-/// A function's decisions with those of every helper folded into it, listing the helpers in `folded`.
 fn total(arena: Allocator, helpers: *const Helpers, own: []const usize, function: ItemId, folded: *std.ArrayList(ItemId)) Allocator.Error!usize {
     var count = own[@backingInt(function)];
     for (helpers.of[@backingInt(function)].items) |helper| {
@@ -133,7 +119,6 @@ fn total(arena: Allocator, helpers: *const Helpers, own: []const usize, function
     return count;
 }
 
-/// Each function's reason for doing I/O, or null when it does none that this tool can see.
 fn doesIo(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]?Reason {
     const reasons = try arena.alloc(?Reason, items.list.len);
     for (items.list, reasons) |item, *slot| {
@@ -157,19 +142,15 @@ fn doesIo(arena: Allocator, sources: *const Sources, items: *const Items.Items, 
     return reasons;
 }
 
-/// Whether `reference` calls its function: naming a function as a value (a widget's handler, a
-/// callback) does not run it, so it carries no I/O to the function that names it.
 fn calls(sources: *const Sources, reference: References.Reference) bool {
     const ast = &sources.files[@backingInt(reference.file)].ast;
     const at = reference.token;
     if (at + 1 < ast.tokens.len and ast.tokenTag(at + 1) == .l_paren) return true;
-    // `@call(.modifier, f, args)` calls `f` too.
+    // Zig: `@call(.modifier, f, args)` calls `f`.
     return at >= 5 and ast.tokenTag(at - 1) == .comma and ast.tokenTag(at - 3) == .period and
         ast.tokenTag(at - 4) == .l_paren and ast.tokenTag(at - 5) == .builtin and std.mem.eql(u8, ast.tokenSlice(at - 5), "@call");
 }
 
-/// Whether `reference` is the whole of a switch prong (`.tag => |x| try handler(...)`): a dispatch hands
-/// each case to its own handler, which stands on its own rather than folding into the dispatcher.
 fn dispatches(sources: *const Sources, reference: References.Reference) bool {
     const ast = &sources.files[@backingInt(reference.file)].ast;
     var at = reference.token;
@@ -184,7 +165,6 @@ fn dispatches(sources: *const Sources, reference: References.Reference) bool {
     return false;
 }
 
-/// Whether the file declares `c` as something other than a Zig file: a translated C module.
 fn bindsC(ast: *const Ast, items: *const Items.Items, file: Sources.FileId) bool {
     const found = Items.lookup(items, items.files[@backingInt(file)], "c") orelse return false;
     const decl = ast.fullVarDecl(items.get(found).decl) orelse return false;
@@ -192,9 +172,6 @@ fn bindsC(ast: *const Ast, items: *const Items.Items, file: Sources.FileId) bool
     return std.mem.indexOf(u8, ast.getNodeSource(init), ".zig\"") == null;
 }
 
-/// The first thing in `decl`'s text that does I/O: an `io` value, a `std` namespace that reaches
-/// the operating system, a non-value `std.Io` declaration, or, when the file binds `c` to a
-/// translated C module, a call to a C function (`c.name(`).
 pub fn namesIo(ast: *const Ast, decl: Ast.Node.Index, binds_c: bool) ?[]const u8 {
     const last = ast.lastToken(decl);
     var token = ast.firstToken(decl);
@@ -215,7 +192,6 @@ pub fn namesIo(ast: *const Ast, decl: Ast.Node.Index, binds_c: bool) ?[]const u8
     return null;
 }
 
-/// The dotted name that starts at `token`, such as `std.Io.Dir.cwd`, cut to fit `buffer`.
 fn dotted(ast: *const Ast, token: Ast.TokenIndex, last: Ast.TokenIndex, buffer: []u8) []const u8 {
     var len: usize = 0;
     var at = token;
@@ -239,7 +215,6 @@ fn startsWithAny(list: []const []const u8, text: []const u8) bool {
     return false;
 }
 
-/// The decisions among a function's body nodes.
 pub fn decisions(arena: Allocator, function: Function, nodes: []const Ast.Node.Index) Allocator.Error!usize {
     const ast = function.ast;
     var free: std.ArrayList(Ast.Node.Index) = .empty;
@@ -430,7 +405,6 @@ fn freeRegion(function: Function, node: Ast.Node.Index) ?Ast.Node.Index {
     }
 }
 
-/// Whether `node` lies inside one of the `regions`, by the tokens each spans.
 fn insideAny(ast: *const Ast, node: Ast.Node.Index, regions: []const Ast.Node.Index) bool {
     const first = ast.firstToken(node);
     const last = ast.lastToken(node);
@@ -440,20 +414,16 @@ fn insideAny(ast: *const Ast, node: Ast.Node.Index, regions: []const Ast.Node.In
     return false;
 }
 
-/// `while (true)`: the loop picks nothing; whatever ends it counts where it does.
 fn forever(ast: *const Ast, node: Ast.Node.Index) bool {
     const cond = ast.fullWhile(node).?.ast.cond_expr;
     return ast.nodeTag(cond) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(cond)), "true");
 }
 
-/// A handler whose every outcome passes the captured error on or names one and the same enum literal, and
-/// names at least one: the failure becomes that fact, and the errors it passes on are not handled here.
 fn handlesAsFact(ast: *const Ast, handler: Ast.Node.Index, capture: []const u8) bool {
     var fact: ?[]const u8 = null;
     return outcomes(ast, handler, capture, &fact) and fact != null;
 }
 
-/// Whether each outcome of `node` returns `capture` or is the enum literal `fact` (set by the first one).
 fn outcomes(ast: *const Ast, node: Ast.Node.Index, capture: []const u8, fact: *?[]const u8) bool {
     switch (ast.nodeTag(node)) {
         .enum_literal => {
@@ -487,7 +457,6 @@ fn outcomes(ast: *const Ast, node: Ast.Node.Index, capture: []const u8, fact: *?
     }
 }
 
-/// A condition that only asks which error was caught: `err == error.X`, joined by `or`.
 fn asksWhich(ast: *const Ast, node: Ast.Node.Index, capture: []const u8) bool {
     switch (ast.nodeTag(node)) {
         .bool_or => {
@@ -510,7 +479,6 @@ fn isUnreachable(ast: *const Ast, node: Ast.Node.Index) bool {
     return ast.nodeTag(node) == .unreachable_literal;
 }
 
-/// `catch unreachable`, or `catch |e| return e`: the error is not handled here.
 fn passesOn(ast: *const Ast, node: Ast.Node.Index) bool {
     const handler = ast.nodeData(node).node_and_node[1];
     if (isUnreachable(ast, handler)) return true;

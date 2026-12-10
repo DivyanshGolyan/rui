@@ -646,7 +646,8 @@ class TestHTTPServer(http.server.ThreadingHTTPServer):
     def finish_request(self, request, client_address):
         if not isinstance(request, ssl.SSLSocket) and _opens_with_h2_preface(request):
             if not self.h2c:
-                # Like a gateway: an HTTP/1 status line, since BaseHTTPRequestHandler sends a bare body for "HTTP/2.0".
+                # CPython: BaseHTTPRequestHandler sends a bare body for "HTTP/2.0", so this answers with an
+                # HTTP/1.1 status line, as a gateway does.
                 request.recv(4096)
                 request.sendall(b"HTTP/1.1 505 HTTP Version Not Supported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 return

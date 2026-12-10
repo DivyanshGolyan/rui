@@ -1053,7 +1053,7 @@ test('prune retains newest partial per build or CPU prefix independently of comp
 test('existing job timeout budgets rise only in a job that absorbs the budgets it replaces', () => {
   const directory = `${__dirname}/../../.github/workflows`;
   const absorbed = {
-    'check.yml': {macos_build: 120, macos_suites: 105 /* the three former suite rows at 35 each */},
+    'check.yml': {macos_build: 120, macos_suites: 105},
   };
   for (const [file, expected] of [
     ['cache-maintenance.yml', {baseline: '30', runner: '15', previous_release: '45'}],

@@ -1098,8 +1098,8 @@ def consent_boundary_cases(state):
 
 
 def read_until(master, marker, timeout):
-    """PTY bytes up to and including `marker`. A PTY hands over a child's output in chunks even after the
-    child exits, so one ready read can hold only the first of them."""
+    # POSIX: a PTY hands over a child's output in chunks even after the child exits, so one ready read
+    # can hold only the first of them.
     shown, deadline = b"", time.monotonic() + timeout
     while marker not in shown:
         left = deadline - time.monotonic()

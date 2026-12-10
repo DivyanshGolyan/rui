@@ -170,8 +170,8 @@ def configure_refresh_case():
                     assert re.search(r"│\s+gpt-5\.5\s+│", filtered) is not None, filtered
                 os.write(master, b"\x1b[A\r" if field == "effort" else b"\r")
                 try:
-                    # wait_for drains the terminal: a bare Event wait leaves the TUI's frames unread, and once the PTY
-                    # buffer fills (a few KB on macOS) the TUI blocks writing a frame and never reads the keys.
+                    # macOS: the PTY buffer holds a few KB; once it fills the TUI blocks writing a frame and never
+                    # reads the keys, so wait_for drains the terminal.
                     fixture.wait_for(captured.is_set, "accepted Current request", timeout=10)
                 except WaitTimeout:
                     shown = chrome.frame(master, b"", lambda frame: True, timeout=5)

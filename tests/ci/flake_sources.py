@@ -379,7 +379,7 @@ def sleep_details(text, language, test_only=False):
                     offenses[name or "<module>"] += 1
                 visit(child, child_name)
 
-        # Python normalizes non-ASCII identifiers before producing the AST.
+        # CPython: non-ASCII identifiers are normalized before the AST is produced.
         if "sleep" in text or not text.isascii():
             visit(tree, None)
     elif language == "ts":

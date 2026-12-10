@@ -53,7 +53,7 @@ _rui_configure_path() {
     _rui_add_path "$_rui_rc" "$_rui_line"
 }
 
-# Bash login on macOS reads only the first existing startup file.
+# Bash: a login shell, as macOS starts one, reads only the first existing startup file.
 _rui_profile() {
     case ${SHELL##*/} in
         zsh) printf '%s/.zshrc' "${ZDOTDIR:-$HOME}" ;;
@@ -92,7 +92,7 @@ _rui_target() {
 _rui_label() {
     _rui_v=
     if [ -n "$1" ] && [ -x "$1" ]; then
-        # </dev/null: under curl | sh, a probe must never read the script.
+        # curl: under `curl | sh` the script is the shell's stdin, so a probe reads </dev/null instead.
         _rui_v=$("$1" --version </dev/null 2>/dev/null) || _rui_v=
     fi
     case $_rui_v in

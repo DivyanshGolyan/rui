@@ -32,9 +32,8 @@ PRODUCTS = frozenset(("rui-release-safe-check", "rui-release-small-check",
                       "rui-debug-check", "rui-upgrade-release-fixture", "rui-pr-check"))
 ELF = struct.Struct("<16sHHIQQQIHHHHHH")
 HEADER = struct.Struct("<QQq16sB")
-# Access time given to every restored manifest before compilation (1970-01-02).
-# Zig reads a manifest whenever its step checks for a hit; Linux moves an atime
-# older than a day on the next read under relatime and strictatime alike.
+# Linux: relatime and strictatime alike move an atime older than a day on the next read, and Zig
+# reads a manifest whenever its step checks for a hit, so restored manifests start at 1970-01-02.
 UNREAD_NS = 86_400 * 10**9
 MARK = "rui-cache-mark.json"
 COMPACTED_PREFIX = re.compile(
@@ -98,9 +97,7 @@ def manifests(roots):
                 raise SnapshotError(f"unknown manifest entry: {path}")
             raw = path.read_bytes()
             contents[path] = raw
-            # Cache.Manifest.checkLocked treats size zero as never finalized,
-            # not a complete hit. Keep the placeholder, but it owns no inputs
-            # or outputs. Nonempty malformed streams still block the audit.
+            # std.Build Cache.Manifest.checkLocked: size zero means never finalized, not a complete hit.
             if not raw:
                 unfinalized.append(str(path))
                 continue
@@ -290,8 +287,7 @@ def protected_outputs(local, prefixes, manifest_roots, *, external_release=False
 
 
 def protected_units(local, prefix, manifest_roots):
-    # Installed unit names include the source root. The compiler cache uses
-    # the unadorned test binary names, so use the actual executable identity.
+    # Zig: the compiler cache uses the unadorned test binary names, not the installed unit names.
     real_namespace(prefix)
     installed = {path for path in prefix.iterdir() if path.name != "ci-cpu.json"}
     if not installed or any(not native_cli(path) for path in installed):

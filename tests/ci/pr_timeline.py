@@ -217,8 +217,7 @@ def activity_page(path):
 
 
 def activities(repo, ref, read_page=activity_page):
-    # The activity endpoint ignores page=N. Follow its REST after cursor by
-    # hand instead; treating the repeated first page as history overcounts.
+    # GitHub: the activity endpoint ignores page=N, so follow its REST after cursor by hand.
     path = f"repos/{repo}/activity?" + urlencode({"ref": "refs/heads/" + ref, "per_page": 100})
     seen = set()
     while path:

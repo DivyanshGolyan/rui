@@ -116,10 +116,8 @@ class SocketTest(unittest.TestCase):
         writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         client = None
         try:
-            # Fill the buffer before PauseClient starts its reader thread. O_NONBLOCK is the
-            # only portable way to make send() refuse a full buffer (Darwin's sosend ignores
-            # MSG_DONTWAIT when waiting for space, so it blocked forever), and no reader can
-            # see the non-blocking mode yet, so it cannot read an empty result as EOF.
+            # Darwin: sosend ignores MSG_DONTWAIT when waiting for space, so only O_NONBLOCK makes send()
+            # refuse a full buffer.
             writer.setblocking(False)
             try:
                 while True:
