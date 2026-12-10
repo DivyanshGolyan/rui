@@ -2,11 +2,13 @@ const std = @import("std");
 const codec_abi = @import("codec_abi.zig");
 const codecs = @import("codecs.zig");
 const connection = @import("connection.zig");
+const error_response = @import("error_response.zig");
 const execution = @import("execution.zig");
 const failure_report = @import("failure_report.zig");
 const json = @import("codecs/json.zig");
 const named_scratch = @import("named_scratch.zig");
 const outcome_code = @import("outcome_code.zig");
+const output_completion = @import("output_completion.zig");
 const output_format = @import("output_format.zig");
 const pages = @import("os/pages.zig");
 const protocol = @import("protocol.zig");
@@ -29,21 +31,9 @@ pub const ProviderFailure = struct {
     }
 };
 
-fn configuredRefusal(rules: []const connection.RefusalRule, status: u16, bytes: []const u8) ?execution.ErrorResponse {
-    for (rules) |rule| {
-        if (rule.status != status or std.mem.indexOf(u8, bytes, rule.body_contains) == null) continue;
-        return switch (rule.means) {
-            .sign_in_required => .{ .credential = .sign_in_required },
-            .key_rejected => .{ .credential = .key_rejected },
-            .refused_for_access => .{ .refusal = .model_unavailable },
-        };
-    }
-    return null;
-}
-
 pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, body: std.Io.File, length: u64, status: u16, rules: []const connection.RefusalRule, failure: *ProviderFailure) execution.ErrorResponse {
     failure.clear();
-    if (status < 400 or status >= 600) return .ordinary;
+    if (!error_response.errorStatus(status)) return .ordinary;
     const bytes = pages.mapReadOnly(io, body, length) catch |err| return .{ .unreadable = switch (err) {
         error.FileShorter => error.ShortSealedRead,
         else => err,
@@ -52,17 +42,15 @@ pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, bod
     const found = &decode.found;
     codecs.classify(codec, &decode.classify, bytes, found);
     readReport(&failure.report, bytes, found.report);
-    failure.refusal = found.refusal;
-    if (configuredRefusal(rules, status, bytes)) |configured| {
-        if (configured == .refusal) failure.refusal = configured.refusal;
-        return configured;
-    }
-    if (codecs.effortChangeRefused(codec, &decode.classify, status, bytes)) return .effort_change_refused;
-    if (status == 429) if (found.refusal) |refusal| if (transport_policy.Quota.admits(refusal)) {
-        return .{ .quota = .{ .refusal = refusal, .resets_at = found.resets_at } };
-    };
-    if (found.context_overflow) return .context_overflow;
-    return if (failure.refusal) |refusal| .{ .refusal = refusal } else .ordinary;
+    const verdict = error_response.judge(.{
+        .status = status,
+        .bytes = bytes,
+        .rules = rules,
+        .effort_change_refused = codecs.effortChangeRefused(codec, &decode.classify, status, bytes),
+        .found = found,
+    });
+    failure.refusal = verdict.refusal;
+    return verdict.response;
 }
 
 pub fn errorReport(codec: protocol.Codec, scratch: *codecs.ClassifyScratch, bytes: []const u8, report: *failure_report.Report) void {
@@ -990,11 +978,15 @@ const Grammar = struct {
     }
 
     noinline fn complete(self: *Grammar, data: []const u8, completed: *const codec_abi.Completed) !void {
-        if (self.item_count == 0) return error.MissingProviderOutputItems;
-        if (self.answer.finals > 1) return error.MultipleFinalAnswers;
-        if (self.operation == .assistant_response and self.answer.ordinal == null and self.call_count == 0) return error.MissingAssistantAnswer;
-        if (self.operation == .compaction and !self.compacted) return error.MissingCompactionItem;
-        if (completed.check) |reason| return reasonError(reason);
+        try output_completion.admit(.{
+            .purpose = self.operation,
+            .items = self.item_count,
+            .finals = self.answer.finals,
+            .answered = self.answer.ordinal != null,
+            .calls = self.call_count,
+            .compacted = self.compacted,
+            .check = completed.check,
+        });
         _ = Decoded.of(data, completed.response_id, null, &self.evidence.response_id);
         if (completed.served_model) |model| _ = Decoded.of(data, model, null, &self.evidence.served_model);
         const metadata = self.metadata;
@@ -1036,12 +1028,7 @@ const Grammar = struct {
     }
 };
 
-fn reasonError(reason: codec_abi.Reason) anyerror {
-    @setEvalBranchQuota(100_000);
-    return switch (reason) {
-        inline else => |known| @field(anyerror, codec_abi.reasonName(known)),
-    };
-}
+const reasonError = codec_abi.reasonError;
 
 const pinned: protocol.Codec = .@"openai-responses/1";
 

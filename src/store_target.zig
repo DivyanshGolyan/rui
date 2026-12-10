@@ -57,6 +57,45 @@ pub fn chosen(explicit: ?[]const u8, env_store: ?[]const u8, saved: ?SavedStore)
     }
 }
 
+pub const Requirement = struct {
+    must_exist: bool,
+    resource: ?[]const u8,
+    operation: ?[]const u8,
+
+    pub fn checksPath(self: Requirement) bool {
+        return self.must_exist or !self.hostCommand() or !std.mem.eql(u8, self.operation orelse "", "status");
+    }
+
+    pub fn refuses(self: Requirement, err: anyerror) bool {
+        return err != error.FileNotFound or self.must_exist or !self.hostCommand();
+    }
+
+    fn hostCommand(self: Requirement) bool {
+        return std.mem.eql(u8, self.resource orelse "", "host");
+    }
+};
+
+test "a Host command may name a Store that does not exist yet, and host status reads it unchecked, unless the Store must exist" {
+    const Row = struct { requirement: Requirement, checks: bool, refuses_missing: bool };
+    for ([_]Row{
+        .{ .requirement = .{ .must_exist = false, .resource = "host", .operation = "status" }, .checks = false, .refuses_missing = false },
+        .{ .requirement = .{ .must_exist = true, .resource = "host", .operation = "status" }, .checks = true, .refuses_missing = true },
+        .{ .requirement = .{ .must_exist = false, .resource = "host", .operation = "start" }, .checks = true, .refuses_missing = false },
+        .{ .requirement = .{ .must_exist = false, .resource = "host", .operation = "serve" }, .checks = true, .refuses_missing = false },
+        .{ .requirement = .{ .must_exist = false, .resource = "host", .operation = "pause" }, .checks = true, .refuses_missing = false },
+        .{ .requirement = .{ .must_exist = false, .resource = "host", .operation = null }, .checks = true, .refuses_missing = false },
+        .{ .requirement = .{ .must_exist = true, .resource = "host", .operation = "start" }, .checks = true, .refuses_missing = true },
+        .{ .requirement = .{ .must_exist = false, .resource = "session", .operation = "status" }, .checks = true, .refuses_missing = true },
+        .{ .requirement = .{ .must_exist = false, .resource = "session", .operation = "list" }, .checks = true, .refuses_missing = true },
+        .{ .requirement = .{ .must_exist = false, .resource = null, .operation = "status" }, .checks = true, .refuses_missing = true },
+        .{ .requirement = .{ .must_exist = false, .resource = "hosts", .operation = "status" }, .checks = true, .refuses_missing = true },
+    }) |row| {
+        try std.testing.expectEqual(row.checks, row.requirement.checksPath());
+        try std.testing.expectEqual(row.refuses_missing, row.requirement.refuses(error.FileNotFound));
+        for ([_]anyerror{ error.AccessDenied, error.NotDir, error.InvalidStorePath }) |other| try std.testing.expect(row.requirement.refuses(other));
+    }
+}
+
 test "Store target resolution retains path semantics without an explicit runtime hint" {
     for ([_][]const u8{ "/sqlite/store", "relative-store", "0123456789abcdef0123456789abcdeF", "", "0123456789abcdef0123456789abcdef" }) |selector| {
         try std.testing.expectEqual(.sqlite, resolveKind(selector, null));

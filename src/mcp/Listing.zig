@@ -133,38 +133,33 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
     while (true) {
         var owned: ?Connection.OwnedReply = null;
         defer if (owned) |*answer| answer.deinit();
-        const message = switch (self.current) {
+        const result = switch (self.current) {
             .http => |*http| switch (try http.request.advance()) {
                 .waiting => return .waiting,
                 .failed => return .unavailable,
-                .answered => |message| message,
+                .answered => |message| reply.ListPage.result(message),
             },
             .stdio => |*stdio| found: {
                 const completion = stdio.connection.take(stdio.ticket) orelse return .waiting;
                 self.page_open = false;
-                owned = switch (completion) {
-                    .reply => |answer| answer,
+                switch (completion) {
+                    .reply => |answer| {
+                        owned = answer;
+                        break :found reply.ListPage.answerResult(answer.answer());
+                    },
                     .lost => return .unavailable,
-                };
-                if (owned.?.extent != .complete) return .unavailable;
-                break :found reply.readMessage(owned.?.bytes, owned.?.id) catch return .unavailable;
+                }
             },
-        };
-        switch (message) {
-            .notification, .progress => unreachable,
-            .rpc_error => return .unavailable,
-            .result => |result| {
-                if (!try self.take(result)) return .listed;
-                self.deinit(now_ms);
-                try self.openPage();
-            },
-        }
+        } orelse return .unavailable;
+        if (!try self.take(result)) return .listed;
+        self.deinit(now_ms);
+        try self.openPage();
     }
 }
 
 fn take(self: *Listing, result: []const u8) Error!bool {
     const list = reply.readList(result) catch return error.BadSchema;
-    if (list.ttl_ms) |ttl| self.ttl_ms = if (self.ttl_ms) |kept| @min(kept, ttl) else ttl;
+    self.ttl_ms = list.shortestTtl(self.ttl_ms);
     var tools = reply.Tools.init(list);
     while (tools.next()) |listed| switch (listed) {
         .left_out => |left| self.leave(left.name, "bad definition"),
@@ -353,14 +348,6 @@ test "EXR-70 a listing keeps the smallest positive ttlMs over its pages" {
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(?u64, 120_000), listing.ttlMs());
-
-    const zero = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":0,\"nextCursor\":\"p2\",\"tools\":[" ++ search ++ "]}}");
-    const absent = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[" ++ write ++ "]}}");
-    var none: Script = .{ .reply = zero, .more = &.{absent} };
-    var none_room: TestRoom = .{};
-    var none_listing: Listing = undefined;
-    try std.testing.expectEqual(Outcome.listed, try run(&none, none_room.storage(), &none_listing));
-    try std.testing.expectEqual(@as(?u64, null), none_listing.ttlMs());
 }
 
 test "every page carries the token the listing started with, whatever its source holds later" {

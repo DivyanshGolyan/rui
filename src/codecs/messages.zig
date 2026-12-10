@@ -586,15 +586,7 @@ const Scan = struct {
     }
 };
 
-fn reasonError(reason: Reason) anyerror {
-    @setEvalBranchQuota(100_000);
-    return switch (reason) {
-        inline else => |known| blk: {
-            const name = comptime codec_abi.reasonName(known);
-            break :blk @field(anyerror, name);
-        },
-    };
-}
+const reasonError = codec_abi.reasonError;
 
 fn reasonOf(err: anyerror) Reason {
     @setEvalBranchQuota(100_000);
