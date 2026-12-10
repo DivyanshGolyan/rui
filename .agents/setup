@@ -3,7 +3,6 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 zig_version=0.17.1
-go_version=1.27.1
 local_bin="$HOME/.local/bin"
 local_opt="$HOME/.local/opt"
 
@@ -131,47 +130,6 @@ install_zig() (
     printf 'Zig %s installed; extraction/install took %ss.\n' "$zig_version" "$((SECONDS - started))"
 )
 
-install_go() (
-    if [[ -x "$local_bin/go" ]] && [[ "$($local_bin/go version)" == "go version go$go_version "* ]]; then
-        printf 'Go %s already installed.\n' "$go_version"
-        return
-    fi
-
-    local archive_arch checksum
-    case "$(uname -m)" in
-        x86_64)
-            archive_arch=amd64
-            checksum=63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445
-            ;;
-        aarch64 | arm64)
-            archive_arch=arm64
-            checksum=3450b45a3f9ee8568792736a5c5e70a1f2e9b36c35a8f74958c03e51d7d92bec
-            ;;
-        *)
-            printf 'Unsupported Linux architecture for Go: %s\n' "$(uname -m)" >&2
-            return 1
-            ;;
-    esac
-
-    local temporary archive destination started
-    temporary="$(mktemp -d)"
-    trap 'rm -rf "$temporary"' EXIT
-    archive="$temporary/go.tar.gz"
-    destination="$local_opt/go-$go_version"
-    download_verified \
-        "https://go.dev/dl/go$go_version.linux-$archive_arch.tar.gz" \
-        "$checksum" \
-        "$archive"
-    started=$SECONDS
-    printf 'Extracting Go %s\n' "$go_version"
-    tar -xzf "$archive" -C "$temporary"
-    rm -rf "$destination"
-    mv "$temporary/go" "$destination"
-    ln -sfn "$destination/bin/go" "$local_bin/go"
-    ln -sfn "$destination/bin/gofmt" "$local_bin/gofmt"
-    printf 'Go %s installed; extraction/install took %ss.\n' "$go_version" "$((SECONDS - started))"
-)
-
 install_python312() {
     local found
     if found=$(python3 "$repo_root/tests/ci/fixture_user.py" --python); then
@@ -222,9 +180,6 @@ zig build --build-file "$(mktemp -u)/build.zig" --help >/dev/null 2>&1 &
 runner_pid=$!
 trap 'kill "$runner_pid" 2>/dev/null || true' EXIT
 
-step 'Installing pinned Go'
-install_go
-
 step 'Fetching pinned Zig dependencies'
 started=$SECONDS
 # Orbs authenticate gh without exporting GH_TOKEN. With a token, fetch_dependencies.sh
@@ -234,11 +189,6 @@ bash "$repo_root/src/fetch_screen_dependencies.sh"
 wait "$runner_pid" || true
 trap - EXIT
 printf 'Zig dependency graph ready in %ss.\n' "$((SECONDS - started))"
-
-step 'Fetching pinned Go measurement dependencies'
-started=$SECONDS
-GOTOOLCHAIN=local go -C "$repo_root/tests/qualification" mod download
-printf 'Go measurement dependencies ready in %ss.\n' "$((SECONDS - started))"
 
 step 'Installing Python 3.12'
 install_python312
@@ -254,4 +204,3 @@ printf 'Pre-push checks ready in %ss.\n' "$((SECONDS - started))"
 
 step 'Orb setup complete'
 zig version
-go version

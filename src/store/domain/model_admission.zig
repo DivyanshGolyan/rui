@@ -12,6 +12,8 @@ const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
 const output_format = @import("../../output_format.zig");
 const retry_policy = @import("../../retry_policy.zig");
+const previous_turn = @import("../../previous_turn.zig");
+const pressure_limit = @import("../../pressure_limit.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
@@ -326,7 +328,7 @@ pub const CompactionRead = struct {
         read.stage = switch (read.stage) {
             .latest => stage: {
                 const latest = read.latest orelse break :stage .done;
-                if (asksNextInput(latest.purpose == 1, latest.active)) break :stage .first;
+                if (previous_turn.asksNextInput(latest.purpose == 1, latest.active)) break :stage .first;
                 break :stage try read.weigh(null);
             },
             .first => try read.weigh(read.first.first),
@@ -354,30 +356,21 @@ pub const CompactionRead = struct {
     fn weigh(read: *CompactionRead, next_first: ?u64) !@TypeOf(read.stage) {
         const latest = read.latest.?;
         const resolution: []const u8 = if (latest.resolution_code) |*code| code.slice() else "";
-        read.facts.previous = previousTurn(latest.purpose == 1, resolution, latest.active, latest.first_admission_id.get(), next_first, replaysBase(latest.purpose == 1 and latest.host, replay_wire.bindingOf(replay_wire.wireOf(latest.provider, latest.codec), latest.model.slice()), replay_wire.bindingOf(read.wire, read.model)));
+        read.facts.previous = try previous_turn.of(.{
+            .has_operation = true,
+            .first_admission = latest.first_admission_id.get(),
+            .compaction = latest.purpose == 1,
+            .host = latest.host,
+            .resolution = resolution,
+            .active = latest.active,
+            .producer = replay_wire.bindingOf(replay_wire.wireOf(latest.provider, latest.codec), latest.model.slice()),
+        }, next_first, replay_wire.bindingOf(read.wire, read.model));
         if (turn_policy.forcedPurpose(read.facts.previous, read.facts.trigger, read.facts.compacts) != null) return .done;
         const context = if (read.context_found.get()) &read.context else return error.CorruptStore;
         read.bytes_args = try takeContext(&read.facts, context, replay_wire.bindingOf(read.wire, read.model), read.session) orelse return .done;
         return .bytes;
     }
 };
-
-fn asksNextInput(compaction: bool, active: bool) bool {
-    return compaction and !active;
-}
-
-fn previousTurn(compaction: bool, resolution: []const u8, active: bool, latest_first: u64, next_first: ?u64, same_model: bool) turn_policy.Previous {
-    return .{
-        .purpose = if (compaction and same_model) .compaction else .assistant_response,
-        .context_overflow = same_model and turn_policy.Resolution.parse(resolution) == .context_overflow,
-        .turn_active = active,
-        .same_input_prefix = same_model and asksNextInput(compaction, active) and next_first.? == latest_first,
-    };
-}
-
-fn replaysBase(host_summary: bool, producer: replay_binding.Binding, request: replay_binding.Binding) bool {
-    return replay_recipe.Base.replays(if (host_summary) .host else .provider, producer, request);
-}
 
 fn currentRecipe(context: anytype, request: replay_binding.Binding) error{CorruptStore}!replay_recipe.Recipe {
     return replay_recipe.Recipe.select(request, if (context.base_position) |position| .{
@@ -915,27 +908,6 @@ pub const PartsPressure = struct {
         }
     };
 };
-
-const Prepared = union(enum) {
-    compact,
-    parts: u64,
-
-    fn of(adjusted: ?u64) Prepared {
-        const limit = adjusted orelse return .compact;
-        return .{ .parts = @min(limit, std.math.maxInt(i64)) };
-    }
-};
-
-test "a ready preparation still over the band compacts, and one inside it guards parts at the adjusted limit capped to i64" {
-    const Row = struct { adjusted: ?u64, want: Prepared };
-    for ([_]Row{
-        .{ .adjusted = null, .want = .compact },
-        .{ .adjusted = 0, .want = .{ .parts = 0 } },
-        .{ .adjusted = 4096, .want = .{ .parts = 4096 } },
-        .{ .adjusted = std.math.maxInt(i64), .want = .{ .parts = std.math.maxInt(i64) } },
-        .{ .adjusted = std.math.maxInt(u64), .want = .{ .parts = std.math.maxInt(i64) } },
-    }) |row| try std.testing.expectEqual(row.want, Prepared.of(row.adjusted));
-}
 
 pub const AdmissionPreparation = struct {
     kind: ?ModelAdmissionKind = null,
@@ -1507,12 +1479,16 @@ pub const AdmitModel = struct {
             .output_reservation = policy.output_reservation,
         };
         if (facts.latest_turn != null) {
-            if (facts.latest_operation == null) return error.CorruptStore;
-            const latest_first = facts.latest_first orelse return error.CorruptStore;
-            const resolution: []const u8 = if (facts.latest_resolution) |*code| code.slice() else "";
             const request = replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice());
-            const latest_producer = try replay_wire.optionalBinding(facts.latest_provider, facts.latest_codec, if (facts.latest_model) |*model| model.slice() else null);
-            compaction.previous = previousTurn(facts.latest_compaction orelse return error.CorruptStore, resolution, facts.latest_active, latest_first.get(), first_admission, replaysBase((facts.latest_compaction orelse false) and facts.latest_host, latest_producer, request));
+            compaction.previous = try previous_turn.of(.{
+                .has_operation = facts.latest_operation != null,
+                .first_admission = if (facts.latest_first) |first| first.get() else null,
+                .compaction = facts.latest_compaction,
+                .host = facts.latest_host,
+                .resolution = if (facts.latest_resolution) |*code| code.slice() else "",
+                .active = facts.latest_active,
+                .producer = try replay_wire.optionalBinding(facts.latest_provider, facts.latest_codec, if (facts.latest_model) |*model| model.slice() else null),
+            }, first_admission, request);
         }
         var purpose = turn_policy.nextPurpose(compaction);
         var weighed: ?PressureGuard = null;
@@ -1530,7 +1506,7 @@ pub const AdmitModel = struct {
                     selection.selected = prepared.selection.selected;
                     selection.skills = prepared.selection.skills;
                     prepared.read.total.apply(&compaction, facts.provider, facts.model.slice());
-                    switch (Prepared.of(turn_policy.compactingBytes(compaction))) {
+                    switch (pressure_limit.Prepared.of(turn_policy.compactingBytes(compaction))) {
                         .compact => purpose = .compaction,
                         .parts => |limit| weighed = .{ .parts = .{
                             .session = facts.session,
@@ -1552,7 +1528,7 @@ pub const AdmitModel = struct {
                         .covered = coverage.covered,
                         .frontier = coverage.frontier,
                         .results = coverage.results,
-                        .limit = @min(limit, std.math.maxInt(i64)),
+                        .limit = limit,
                         .cutoff = selection.cutoff.get(),
                     } };
                 },
@@ -1708,6 +1684,7 @@ pub const DispatchSurvey = struct {
     }
 
     pub fn conclude(survey: *const DispatchSurvey, reader: anytype, kept: Kept) !DispatchWork {
+        survey.actions.settle(reader.store.links());
         if (survey.whole) |*check| try check.settle(reader);
         return survey.work(kept);
     }

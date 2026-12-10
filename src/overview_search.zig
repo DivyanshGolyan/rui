@@ -30,7 +30,7 @@ pub const Row = struct {
     target: Target,
     label: ?Label,
     snippet: Snippet,
-    highlight: struct { offset: u16, length: u16 } = .{ .offset = 0, .length = 0 },
+    highlights: @import("session_search.zig").Highlights = .{},
     kind: enum { user, assistant, call, label } = .user,
     archived: bool,
 };
@@ -104,6 +104,7 @@ pub const Search = struct {
     selected: ?usize = null,
     next: ?Cursor = null,
     phase: Phase = .idle,
+    stale: bool = false,
     catching_up: bool = false,
     work: ?Work = null,
     pending: ?Work = null,
@@ -145,6 +146,7 @@ pub const Search = struct {
                 self.opened = false;
                 self.query = .{};
                 self.cursor = 0;
+                self.generation +%= 1;
                 self.reset();
                 self.phase = .idle;
                 self.work = null;
@@ -197,6 +199,7 @@ pub const Search = struct {
                 if (answered.upgrading) return self.step(.interrupted);
                 if (!self.opened or answered.work.generation != self.generation) return effect;
                 if (answered.answer != .restart and !self.inFlight()) return effect;
+                if (answered.answer != .restart and self.stale) self.reset();
                 switch (answered.answer) {
                     .restart => self.phase = self.begin(),
                     .ready => |page| {
@@ -278,7 +281,7 @@ pub const Search = struct {
     }
 
     fn reset(self: *Search) void {
-        self.generation +%= 1;
+        self.stale = false;
         self.count = 0;
         self.seen_count = 0;
         self.limited = false;
@@ -288,12 +291,17 @@ pub const Search = struct {
     }
 
     fn begin(self: *Search) Phase {
-        self.reset();
+        self.generation +%= 1;
+        self.next = null;
         self.target = null;
         self.pending = null;
         if (std.mem.trim(u8, self.query.slice(), " \t\r\n").len == 0) {
+            self.reset();
             self.work = null;
             return .idle;
+        }
+        if (self.count == 0) self.reset() else {
+            self.stale = true;
         }
         self.work = .{ .generation = self.generation, .request = .{ .start = self.query } };
         return .loading;
@@ -432,6 +440,42 @@ test "overview search says searching until the Host has nothing more, for every 
     }
 }
 
+test "typing keeps the last query's rows on screen until the new query's first answer replaces them" {
+    const old: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("chief"), .archived = false };
+    const new: Row = .{ .target = .{ .session = "bbbbbb".*, .position = 2, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("chief of"), .archived = false };
+    const Case = struct { typed: []const u8, answer: ?Answer, status: Status, shown: []const Row };
+    for ([_]Case{
+        .{ .typed = "chief o", .answer = null, .status = .loading, .shown = &.{old} },
+        .{ .typed = "chief o", .answer = .restart, .status = .loading, .shown = &.{old} },
+        .{ .typed = "chief o", .answer = .{ .ready = .{ .rows = &.{new}, .next = null, .catching_up = false } }, .status = .ready, .shown = &.{new} },
+        .{ .typed = "chief o", .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } }, .status = .ready, .shown = &.{} },
+        .{ .typed = "chief o", .answer = .{ .ready = .{ .rows = &.{}, .next = try Cursor.from("more"), .catching_up = false } }, .status = .loading, .shown = &.{} },
+        .{ .typed = "chief o", .answer = .building, .status = .building, .shown = &.{} },
+        .{ .typed = "chief o", .answer = .failed, .status = .failed, .shown = &.{} },
+        .{ .typed = "chief o", .answer = .unsupported, .status = .unsupported, .shown = &.{} },
+        .{ .typed = " ", .answer = null, .status = .idle, .shown = &.{} },
+    }) |case| {
+        var search: Search = .{};
+        _ = search.step(.{ .open = false });
+        _ = search.step(typedAll("chief"));
+        const first = search.step(.take_work).work.?;
+        _ = search.step(.{ .answered = .{ .work = first, .answer = .{ .ready = .{ .rows = &.{old}, .next = try Cursor.from("older"), .catching_up = false } } } });
+        _ = search.step(.{ .typed = .{ .text = case.typed, .cursor = case.typed.len } });
+        const work = search.step(.take_work).work;
+        try std.testing.expectEqual(case.status != .idle, work != null);
+        if (case.answer) |answer| try std.testing.expect(search.step(.{ .answered = .{ .work = work.?, .answer = answer } }).accepted);
+        const shown = search.presentation().?;
+        try std.testing.expectEqual(case.status, shown.status);
+        try std.testing.expectEqual(case.shown.len, shown.rows.len);
+        for (case.shown, shown.rows) |want, got| try std.testing.expectEqual(want.target, got.target);
+        try std.testing.expectEqual(@as(?usize, if (case.shown.len == 0) null else 0), shown.selected);
+        if (case.answer == null) {
+            _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
+            try std.testing.expect(search.step(.take_work).work == null);
+        }
+    }
+}
+
 test "each worker answer settles a search only while its work is current, and an upgrade asks again" {
     const answers = [_]Answer{ .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } }, .building, .unsupported, .failed, .restart };
     const settled = [_]Status{ .ready, .building, .unsupported, .failed, .loading };
@@ -514,7 +558,11 @@ test "overview search keeps distinct sessions across evicted pages and caps resu
     _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
     try std.testing.expect(search.step(.take_work).work == null);
     _ = search.step(.{ .key = .refresh });
+    try std.testing.expect(search.presentation().?.limited);
+    const refreshed = search.step(.take_work).work.?;
+    try std.testing.expect(search.step(.{ .answered = .{ .work = refreshed, .answer = .{ .ready = .{ .rows = &.{first}, .next = null, .catching_up = false } } } }).accepted);
     try std.testing.expect(!search.presentation().?.limited);
+    try std.testing.expectEqual(@as(usize, 1), search.presentation().?.rows.len);
 }
 
 test "overview search edits unicode and retries a failed continuation" {

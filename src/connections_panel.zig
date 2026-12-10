@@ -1,5 +1,6 @@
 const std = @import("std");
 const glyphs = @import("glyphs.zig");
+const duration_text = @import("duration_text.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const connection = @import("connection.zig");
@@ -124,10 +125,9 @@ pub const Rows = struct {
         }
         if (checkText(note.check, unicode)) |said| rows.add("", "{s}", .{said});
         const reading = fact.usage orelse return;
-        var age_bytes: [32]u8 = undefined;
-        var age: std.Io.Writer = .fixed(&age_bytes);
-        writeAge(&age, now -| reading.observed_at) catch {};
-        rows.add("", "updated {s}", .{age.buffered()});
+        const age = now -| reading.observed_at;
+        var age_bytes: [duration_text.max_two_bytes]u8 = undefined;
+        if (age < 60) rows.add("", "updated just now", .{}) else rows.add("", "updated {s} ago", .{duration_text.two(&age_bytes, age)});
         var widest: usize = 0;
         inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
             widest = @max(widest, nameWidth(window.minutes));
@@ -138,10 +138,8 @@ pub const Rows = struct {
             writeBar(&out, window, widest, unicode) catch {};
             rows.add("", "{s}", .{out.buffered()});
             if (window.reset_at) |at| {
-                var span_bytes: [32]u8 = undefined;
-                var span: std.Io.Writer = .fixed(&span_bytes);
-                writeSpan(&span, at -| now) catch {};
-                rows.add("", "{s}resets in {s}", .{ indent[0 .. 2 + @min(widest, indent.len - 2)], span.buffered() });
+                var span_bytes: [duration_text.max_two_bytes]u8 = undefined;
+                rows.add("", "{s}resets in {s}", .{ indent[0 .. 2 + @min(widest, indent.len - 2)], duration_text.two(&span_bytes, at -| now) });
             }
         };
     }
@@ -192,24 +190,6 @@ fn writeName(out: *std.Io.Writer, minutes: u64) std.Io.Writer.Error!void {
     if (minutes % 1440 == 0) return out.print("{d}-day", .{minutes / 1440});
     if (minutes % 60 == 0) return out.print("{d}-hour", .{minutes / 60});
     return out.print("{d}-minute", .{minutes});
-}
-
-fn writeSpan(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
-    const days = seconds / 86400;
-    const hours = seconds % 86400 / 3600;
-    const minutes = seconds % 3600 / 60;
-    if (days >= 1000) return out.writeAll("over 999 d");
-    if (days > 0) return out.print("{d} d {d} h", .{ days, hours });
-    if (hours > 0) return out.print("{d} h {d} m", .{ hours, minutes });
-    if (minutes > 0) return out.print("{d} m", .{minutes});
-    try out.writeAll("< 1 m");
-}
-
-fn writeAge(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
-    if (seconds < 60) return out.writeAll("just now");
-    if (seconds >= 100 * 86400) return out.writeAll("over 99 d ago");
-    try writeSpan(out, seconds);
-    try out.writeAll(" ago");
 }
 
 fn served(name: []const u8, label: []const u8, route: protocol.Route, usage: ?protocol.UsageReading) protocol.ConnectionFact {
@@ -263,11 +243,11 @@ test "SUI-183 the Connections reference draws each connection as a block with it
     const expected = [_][]const u8{
         "work||ChatGPT (device code)",
         "|ada@example.com",
-        "|updated 12 m ago",
+        "|updated 12m ago",
         "|weekly  █████░░░░░  47% used",
-        "|        resets in 3 d 4 h",
+        "|        resets in 3d 4h",
         "|5-hour  ██████████  100% used",
-        "|        resets in 7 m",
+        "|        resets in 7m",
         "|",
         "home||ChatGPT",
         "|",
