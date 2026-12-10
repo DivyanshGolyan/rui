@@ -139,7 +139,7 @@ def run(directory, root, legs, environ):
         shutil.rmtree(recorded, ignore_errors=True)
         recorded.mkdir(parents=True)
         print(f"unit-reach: {leg}", file=sys.stderr, flush=True)
-        command = ["zig", "build", *LEGS[leg], f"-Dtest-reach={recorded.resolve()}", "--summary", "line"]
+        command = ["zig", "build", "-j1", *LEGS[leg], f"-Dtest-reach={recorded.resolve()}", "--summary", "line"]
         if subprocess.run(command, cwd=root, env=leg_environment(leg, environ)).returncode != 0:
             failed.append(leg)
         maps[leg] = collect(recorded, root)
