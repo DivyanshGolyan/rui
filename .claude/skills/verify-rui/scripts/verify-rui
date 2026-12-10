@@ -3735,7 +3735,7 @@ def frame_upgrade_journey(run, terminal, state, fixture, out, size):
             raise FrameFailure("retry did not replace the original Host with a ready Host")
         shot("retry-completed", ["Settings"], [version, "Update to ", "Updating…", "Update failed", "Notifications"], **quiet)
         frame_steps(run, terminal, [{"mouse": {"at": "Settings", "do": "click"}}, {"wait": "Notifications"},
-                                    {"keys": ["Down"] * 5 + ["Enter"]}, {"wait": " · up to date"}])
+                                    {"mouse": {"at": "Version", "do": "click"}}, {"wait": " · up to date"}])
         shot("settings-version-up-to-date", ["Version", " · up to date"], ["Update failed"])
         frame_steps(run, terminal, [{"keys": ["Esc"]}, {"gone": "Notifications"}])
     finally:
