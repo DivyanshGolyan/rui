@@ -1791,6 +1791,7 @@ fi
                     trusted = re.search(r'(?ms)^      - uses: actions/checkout@.*?(?=^      - |\Z)', publisher)[0]
                     self.assertEqual([line.strip() for line in trusted.splitlines()[1:] if line.strip()], [
                         'with:', 'ref: ${{ github.sha }}', 'fetch-depth: 0', 'persist-credentials: true',
+                        'token: ${{ secrets.STATEMENT_TABLE_TOKEN || github.token }}',
                     ])
                     self.assertEqual(workflow.count('persist-credentials: true'), 1)
                     checkouts.remove(trusted)
