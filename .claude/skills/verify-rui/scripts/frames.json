@@ -5932,6 +5932,25 @@
       "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-connections-editor-formats",
+      "note": "Request format's choices list the three request shapes a new endpoint can speak.",
+      "open": "Fix retry deadline",
+      "needs": ["start", "keys", "settings-connections"],
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "Restart Host"},
+        {"wait": "Add connection"},
+        {"mouse": {"at": "Add connection", "do": "click"}},
+        {"wait": "Add custom endpoint"},
+        {"mouse": {"at": "Open Responses", "do": "click"}},
+        {"wait": "Anthropic Messages"}
+      ],
+      "expect": ["Add custom endpoint", "Open Responses", "OpenAI Responses", "Anthropic Messages"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
       "name": "settings-connections-saved",
       "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
       "open": "Fix retry deadline",

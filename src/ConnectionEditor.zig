@@ -213,7 +213,8 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
         self.panel.openChoice(Authentication.labels[first..], @backingInt(self.form.authentication) - first);
     } else if (index == @backingInt(Field.format)) {
         const format = self.form.format orelse return;
-        self.panel.openChoice(&RequestFormat.labels, @backingInt(format));
+        const choices = self.form.choices();
+        self.panel.openChoice(choices.labels, choices.at(format));
     } else if (index >= self.fields.len) {
         const at = index - self.fields.len;
         if (self.form.screen == .remove) return if (at == 0) self.back() else self.perform(.save);
@@ -226,7 +227,7 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
 fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (field == @backingInt(Field.format)) {
-        const format: RequestFormat = @fromBackingInt(@intCast(index));
+        const format = self.form.choices().formats[index];
         if (self.form.format == null or self.form.format.? == format) return;
         self.updateCheck(.invalidate);
         self.form.format = format;
@@ -346,8 +347,8 @@ fn freeName(backend: Backend, name: connection.Name) bool {
 
 fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!?[]const u8 {
     const path = switch (self.form.screen) {
-        .add => connection.Family.responses.defaultPath(),
-        .edit => if (self.form.screen.edit.responses_path) |*path| path.slice() else return null,
+        .add => (self.form.format orelse return null).family().defaultPath(),
+        .edit => if (self.form.screen.edit.request_path) |*path| path.slice() else return null,
         .remove => return null,
     };
     const keyless = switch (self.form.authentication) {
@@ -356,7 +357,7 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
         else => false,
     };
     var buffer: [endpoint_bytes]u8 = undefined;
-    const request = connection.previewResponsesUrl(&buffer, self.url.text(), path, keyless) orelse return null;
+    const request = connection.previewRequestUrl(&buffer, self.url.text(), path, keyless) orelse return null;
     const prefix = "Request URL: ";
     const width = Panel.valueEnd(ctx.max.size().width) -| 3;
     if (width <= prefix.len) return null;
@@ -609,10 +610,9 @@ test "Connection editor adds each Host credential mode from a visible form, and 
     }
 }
 
-test "Connection editor saves the request format it shows: Open Responses for a new endpoint unless the person picks OpenAI" {
-    for ([_]bool{ false, true }) |pick_openai| {
-        const dialect: connection.Codec = if (pick_openai) .@"openai-responses/2" else .@"open-responses/1";
-        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = "http://localhost:8700/v1", .credential = .keyless, .dialect = dialect } } };
+test "Connection editor saves the request format it shows: Open Responses for a new endpoint unless the person picks another" {
+    for (std.enums.values(RequestFormat)) |picked| {
+        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = "http://localhost:8700/v1", .credential = .keyless, .dialect = picked.dialect() } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         _ = try drive.frame(46, 30);
@@ -620,10 +620,10 @@ test "Connection editor saves the request format it shows: Open Responses for a 
         try drive.key(vaxis.Key.tab);
         try drive.paste("http://localhost:8700/v1");
         try std.testing.expectEqual(@as(?RequestFormat, .open_responses), drive.editor.form.format);
-        if (pick_openai) {
+        if (picked != .open_responses) {
             try drive.row("Open Responses");
-            try drive.row("OpenAI Responses");
-            try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.format);
+            try drive.row(RequestFormat.labels[@backingInt(picked)]);
+            try std.testing.expectEqual(@as(?RequestFormat, picked), drive.editor.form.format);
         }
         try drive.row("Save connection");
         try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
@@ -670,7 +670,7 @@ test "Connection editor previews the default or preserved request path while the
     var saved = try TestDriver.init(.{ .edit = .{
         .target = try testTarget(),
         .base_url = try .from("https://gateway.example/v1"),
-        .responses_path = try .from("/custom/respond"),
+        .request_path = try .from("/custom/respond"),
     } }, &fixture);
     defer saved.deinit();
     try std.testing.expect(try saved.previewDraws(46, "https://gateway.example/v1/custom/respond"));
