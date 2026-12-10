@@ -279,7 +279,7 @@ fn refused(cause: *[]const u8, err: anyerror) bool {
 }
 
 fn sameSnapshot(a: *const identity.Snapshot, b: *const identity.Snapshot) bool {
-    if (a.pid != b.pid or a.started != b.started or !std.mem.eql(u8, a.executable, b.executable)) return false;
+    if (!a.sameProcess(b) or !std.mem.eql(u8, a.executable, b.executable)) return false;
     for ([_][]const []const u8{ a.argv, a.environment }, [_][]const []const u8{ b.argv, b.environment }) |left, right| {
         if (left.len != right.len) return false;
         for (left, right) |l, r| if (!std.mem.eql(u8, l, r)) return false;
@@ -381,24 +381,18 @@ fn stopObserved(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan, con
 
 fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
     const until = nowNanos(io) + product_defaults.host_shutdown_seconds * std.time.ns_per_s;
-    const stopped: activation.Process = .{ .pid = plan.snapshot.pid, .started = plan.snapshot.started };
-    var seen: activation.Retirement = .{ .stopped = stopped };
-    while (true) switch (seen.step()) {
-        .read => |read| switch (read) {
-            .process => seen.known = .{ .process_gone = identity.retired(stopped.pid, stopped.started) catch false },
-            .lease => seen.known = .{ .lease_released = platform.StoreLease.observe(io, plan.sources.request.dir) == .unowned },
-            .peer => seen.known = .{ .peer = if (client.observeUpgradePeer(allocator, io, plan.sources.request.dir, until)) |value| peer: {
+    while (true) {
+        const process_retired = identity.retired(plan.snapshot.pid, plan.snapshot.started) catch false;
+        if (process_retired) {
+            if (platform.StoreLease.observe(io, plan.sources.request.dir) == .unowned) return true;
+            if (client.observeUpgradePeer(allocator, io, plan.sources.request.dir, until)) |value| {
                 var peer = value;
                 defer peer.deinit(allocator);
-                break :peer .{ .serving = .{ .pid = peer.pid, .started = peer.started } };
-            } else |_| .unreadable },
-        },
-        .retired => return true,
-        .again => {
-            if (!try sleepToward(io, until)) return false;
-            seen = .{ .stopped = stopped };
-        },
-    };
+                if (!peer.sameProcess(&plan.snapshot)) return true;
+            } else |_| {}
+        }
+        if (!try sleepToward(io, until)) return false;
+    }
 }
 
 fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, context: process.Context) !ActivationOutcome {

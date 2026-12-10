@@ -33,7 +33,7 @@ pub const ProviderFailure = struct {
 
 pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, body: std.Io.File, length: u64, status: u16, rules: []const connection.RefusalRule, failure: *ProviderFailure) execution.ErrorResponse {
     failure.clear();
-    if (!error_response.errorStatus(status)) return .ordinary;
+    if (status < 400 or status >= 600) return .ordinary;
     const bytes = pages.mapReadOnly(io, body, length) catch |err| return .{ .unreadable = switch (err) {
         error.FileShorter => error.ShortSealedRead,
         else => err,

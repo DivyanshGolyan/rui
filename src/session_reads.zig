@@ -384,8 +384,11 @@ fn resultOf(reads: client.SessionReads, call: Key) !?Key {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    const result = after.facts.resultOf(call.position) orelse return null;
-    return .{ .position = result.position, .ordinal = result.ordinal };
+    for (after.facts.items[0..after.facts.count]) |item| switch (item.value) {
+        .tool_result => |result| if (result.call == call.position) return .{ .position = item.position, .ordinal = item.ordinal },
+        else => {},
+    };
+    return null;
 }
 
 const ContentStaging = struct {

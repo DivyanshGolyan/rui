@@ -118,7 +118,7 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
     for (payload.drafts) |draft| {
         if (draft.images.len != 0) {
             if (payload.v < 2) return error.InvalidHandoffDraft;
-            try validateImages(gpa, payload, draft.images);
+            try validateImages(payload, draft.images);
         }
         if (!session_id.valid(draft.id)) return error.InvalidHandoffSession;
         try validateSnapshot(draft.snapshot);
@@ -134,22 +134,19 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
             prospect.workspace.len > protocol.max_workspace_bytes or !std.fs.path.isAbsolute(prospect.workspace) or
             !std.unicode.utf8ValidateSlice(prospect.workspace) or prospect.snapshot.anchor != null) return error.InvalidHandoffDraft;
         try validateSnapshot(prospect.snapshot);
-        try validateImages(gpa, payload, prospect.images);
+        try validateImages(payload, prospect.images);
     }
 }
 
-fn validateImages(gpa: std.mem.Allocator, payload: Payload, images: []const []const u8) !void {
+fn validateImages(payload: Payload, images: []const []const u8) !void {
     if (images.len == 0) return;
     if (payload.image_store == null) return error.InvalidHandoffDraft;
-    gpa.free(try imageDigests(gpa, images));
+    try checkImageNames(images);
 }
 
-pub fn imageDigests(gpa: std.mem.Allocator, names: []const []const u8) error{ OutOfMemory, InvalidHandoffDraft }![]const [32]u8 {
+pub fn checkImageNames(names: []const []const u8) error{InvalidHandoffDraft}!void {
     if (names.len > Input.max_images) return error.InvalidHandoffDraft;
-    const digests = try gpa.alloc([32]u8, names.len);
-    errdefer gpa.free(digests);
-    for (names, digests) |name, *digest| digest.* = parseDigest(name) orelse return error.InvalidHandoffDraft;
-    return digests;
+    for (names) |name| _ = try imageDigest(name);
 }
 
 test "a handoff names at most a draft's images, each by its lowercase hex digest" {
@@ -163,12 +160,12 @@ test "a handoff names at most a draft's images, each by its lowercase hex digest
     const too_many = try gpa.alloc([]const u8, Input.max_images + 1);
     defer gpa.free(too_many);
     @memset(too_many, lower);
-    const Row = struct { names: []const []const u8, want: error{InvalidHandoffDraft}!usize };
+    const Row = struct { names: []const []const u8, want: error{InvalidHandoffDraft}!void };
     for ([_]Row{
-        .{ .names = &.{}, .want = 0 },
-        .{ .names = &.{lower}, .want = 1 },
-        .{ .names = &.{ lower, lower }, .want = 2 },
-        .{ .names = most, .want = Input.max_images },
+        .{ .names = &.{}, .want = {} },
+        .{ .names = &.{lower}, .want = {} },
+        .{ .names = &.{ lower, lower }, .want = {} },
+        .{ .names = most, .want = {} },
         .{ .names = too_many, .want = error.InvalidHandoffDraft },
         .{ .names = &.{"00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF"}, .want = error.InvalidHandoffDraft },
         .{ .names = &.{lower[1..]}, .want = error.InvalidHandoffDraft },
@@ -176,24 +173,18 @@ test "a handoff names at most a draft's images, each by its lowercase hex digest
         .{ .names = &.{""}, .want = error.InvalidHandoffDraft },
         .{ .names = &.{"g0112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}, .want = error.InvalidHandoffDraft },
         .{ .names = &.{ lower, "../escape" }, .want = error.InvalidHandoffDraft },
-    }) |row| {
-        if (row.want) |count| {
-            const digests = try imageDigests(gpa, row.names);
-            defer gpa.free(digests);
-            try std.testing.expectEqual(count, digests.len);
-            for (digests) |each| try std.testing.expectEqualSlices(u8, &digest, &each);
-        } else |err| try std.testing.expectError(err, imageDigests(gpa, row.names));
-    }
+    }) |row| try std.testing.expectEqual(row.want, checkImageNames(row.names));
+    try std.testing.expectEqualSlices(u8, &digest, &try imageDigest(lower));
 }
 
-fn parseDigest(name: []const u8) ?[32]u8 {
+pub fn imageDigest(name: []const u8) error{InvalidHandoffDraft}![32]u8 {
     var digest: [32]u8 = undefined;
-    if (name.len != digest_hex_len) return null;
+    if (name.len != digest_hex_len) return error.InvalidHandoffDraft;
     for (name) |byte| switch (byte) {
         '0'...'9', 'a'...'f' => {},
-        else => return null,
+        else => return error.InvalidHandoffDraft,
     };
-    _ = std.fmt.hexToBytes(&digest, name) catch return null;
+    _ = std.fmt.hexToBytes(&digest, name) catch return error.InvalidHandoffDraft;
     return digest;
 }
 

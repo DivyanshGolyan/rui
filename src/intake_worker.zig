@@ -2,7 +2,6 @@ const std = @import("std");
 const intake_transitions = @import("intake_transitions.zig");
 
 const Exchange = intake_transitions.Exchange;
-const Event = Exchange.Event;
 
 pub const Job = enum { receive, prepare, fill, cleanup };
 
@@ -10,7 +9,7 @@ pub const Finished = struct {
     state: Exchange.State,
     job: Job,
     failure: ?anyerror,
-    outcome: Event,
+    outcome: Exchange.Event,
     now_ns: i128,
     deadline: i128,
 
@@ -20,17 +19,17 @@ pub const Finished = struct {
         settle: Settled,
     };
 
-    pub const Settled = struct { event: Event, job: Job, deadline: i128 };
+    pub const Settled = struct { state: ?Exchange.State, job: Job, deadline: i128 };
 
     pub fn collect(finished: Finished) Collected {
         if (finished.failure) |err| {
             if (finished.job != .fill) return .{ .refuse = err };
             return .{ .fill_failed = err };
         }
-        var settled: Settled = .{ .event = finished.outcome, .job = finished.job, .deadline = finished.deadline };
+        const reached = Exchange.next(finished.state, finished.outcome);
+        var settled: Settled = .{ .state = reached, .job = finished.job, .deadline = finished.deadline };
         if (finished.job != .receive) return .{ .settle = settled };
-        const reached = Exchange.next(finished.state, finished.outcome) orelse return .{ .settle = settled };
-        switch (reached) {
+        switch (reached orelse return .{ .settle = settled }) {
             .ready => settled.job = .prepare,
             .body => settled.deadline = finished.now_ns + Exchange.body_inactivity_ns,
             .header, .working, .reply, .retired, .closed => {},
@@ -66,14 +65,14 @@ test "a finished worker refuses a failed exchange, hands a failed fill back to r
         .{ .job = .cleanup, .failure = error.CanonicalStoreFailure, .want = .{ .refuse = error.CanonicalStoreFailure } },
         .{ .job = .fill, .failure = error.ReadFailed, .want = .{ .fill_failed = error.ReadFailed } },
         .{ .job = .fill, .failure = error.CanonicalStoreFailure, .outcome = .retire, .want = .{ .fill_failed = error.CanonicalStoreFailure } },
-        .{ .job = .receive, .outcome = .body_complete, .want = .{ .settle = .{ .event = .body_complete, .job = .prepare, .deadline = held } } },
-        .{ .job = .receive, .outcome = .body_partial, .want = .{ .settle = .{ .event = .body_partial, .job = .receive, .deadline = now + Exchange.body_inactivity_ns } } },
-        .{ .job = .receive, .outcome = .retire, .want = .{ .settle = .{ .event = .retire, .job = .receive, .deadline = held } } },
-        .{ .state = .closed, .job = .receive, .outcome = .body_complete, .want = .{ .settle = .{ .event = .body_complete, .job = .receive, .deadline = held } } },
-        .{ .job = .prepare, .outcome = .worked, .want = .{ .settle = .{ .event = .worked, .job = .prepare, .deadline = held } } },
-        .{ .job = .fill, .outcome = .worked, .want = .{ .settle = .{ .event = .worked, .job = .fill, .deadline = held } } },
-        .{ .job = .cleanup, .outcome = .cleaned, .want = .{ .settle = .{ .event = .cleaned, .job = .cleanup, .deadline = held } } },
-        .{ .job = .cleanup, .outcome = .retire, .want = .{ .settle = .{ .event = .retire, .job = .cleanup, .deadline = held } } },
+        .{ .job = .receive, .outcome = .body_complete, .want = .{ .settle = .{ .state = .ready, .job = .prepare, .deadline = held } } },
+        .{ .job = .receive, .outcome = .body_partial, .want = .{ .settle = .{ .state = .body, .job = .receive, .deadline = now + Exchange.body_inactivity_ns } } },
+        .{ .job = .receive, .outcome = .retire, .want = .{ .settle = .{ .state = .retired, .job = .receive, .deadline = held } } },
+        .{ .state = .closed, .job = .receive, .outcome = .body_complete, .want = .{ .settle = .{ .state = null, .job = .receive, .deadline = held } } },
+        .{ .job = .prepare, .outcome = .worked, .want = .{ .settle = .{ .state = .reply, .job = .prepare, .deadline = held } } },
+        .{ .job = .fill, .outcome = .worked, .want = .{ .settle = .{ .state = .reply, .job = .fill, .deadline = held } } },
+        .{ .job = .cleanup, .outcome = .cleaned, .want = .{ .settle = .{ .state = .closed, .job = .cleanup, .deadline = held } } },
+        .{ .job = .cleanup, .outcome = .retire, .want = .{ .settle = .{ .state = .retired, .job = .cleanup, .deadline = held } } },
     }) |row| {
         const finished: Finished = .{ .state = row.state, .job = row.job, .failure = row.failure, .outcome = row.outcome, .now_ns = now, .deadline = held };
         const got = finished.collect();
@@ -82,7 +81,7 @@ test "a finished worker refuses a failed exchange, hands a failed fill back to r
             .refuse => |err| try std.testing.expectEqual(err, got.refuse),
             .fill_failed => |err| try std.testing.expectEqual(err, got.fill_failed),
             .settle => |settled| {
-                try std.testing.expect(std.meta.eql(settled.event, got.settle.event));
+                try std.testing.expectEqual(settled.state, got.settle.state);
                 try std.testing.expectEqual(settled.job, got.settle.job);
                 try std.testing.expectEqual(settled.deadline, got.settle.deadline);
             },

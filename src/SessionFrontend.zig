@@ -2232,7 +2232,7 @@ pub fn stop(self: *Self) void {
 fn settle(self: *Self, restored: anyerror!void) Settled {
     var skills_error = self.dropSkills();
     const reader = self.joinReader().end;
-    self.finishConfigure(if (reader != .absent and self.job.request.phase.readsConfigure(self.configureJob())) self.job.result.configure else .{}) catch |err| {
+    self.finishConfigure(if (reader != .absent and self.job.request.phase == .inspection and self.configureJob()) self.job.result.configure else .{}) catch |err| {
         if (skills_error == null) skills_error = err;
     };
     self.settleConfigureObservations(reader) catch |err| {

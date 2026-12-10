@@ -17,10 +17,6 @@ pub const Body = struct {
 
 pub const Verdict = struct { response: ErrorResponse, refusal: ?transport_policy.Refusal };
 
-pub fn errorStatus(status: u16) bool {
-    return status >= 400 and status < 600;
-}
-
 pub fn judge(body: Body) Verdict {
     const found = body.found;
     if (configured(body.rules, body.status, body.bytes)) |response| return .{
@@ -45,11 +41,6 @@ fn configured(rules: []const connection.RefusalRule, status: u16, bytes: []const
         };
     }
     return null;
-}
-
-test "only a 4xx or 5xx status is an error response" {
-    for ([_]struct { u16, bool }{ .{ 0, false }, .{ 200, false }, .{ 304, false }, .{ 399, false }, .{ 400, true }, .{ 429, true }, .{ 599, true }, .{ 600, false }, .{ 65535, false } }) |row|
-        try std.testing.expectEqual(row[1], errorStatus(row[0]));
 }
 
 test "an error response is a configured rule, then a refused effort change, a 429 quota, a context overflow, the body's refusal, or ordinary" {

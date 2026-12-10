@@ -4,6 +4,15 @@ const replay_recipe = @import("replay_recipe.zig");
 const turn_policy = @import("turn_policy.zig");
 
 pub const Latest = struct {
+    first_admission: u64,
+    compaction: bool,
+    host: bool,
+    resolution: []const u8,
+    active: bool,
+    producer: replay_binding.Binding,
+};
+
+pub const Stored = struct {
     has_operation: bool,
     first_admission: ?u64,
     compaction: ?bool,
@@ -11,22 +20,31 @@ pub const Latest = struct {
     resolution: []const u8,
     active: bool,
     producer: replay_binding.Binding,
+
+    pub fn latest(stored: Stored) error{CorruptStore}!Latest {
+        if (!stored.has_operation) return error.CorruptStore;
+        return .{
+            .first_admission = stored.first_admission orelse return error.CorruptStore,
+            .compaction = stored.compaction orelse return error.CorruptStore,
+            .host = stored.host,
+            .resolution = stored.resolution,
+            .active = stored.active,
+            .producer = stored.producer,
+        };
+    }
 };
 
 pub fn asksNextInput(compaction: bool, active: bool) bool {
     return compaction and !active;
 }
 
-pub fn of(latest: Latest, next_first: ?u64, request: replay_binding.Binding) error{CorruptStore}!turn_policy.Previous {
-    if (!latest.has_operation) return error.CorruptStore;
-    const first = latest.first_admission orelse return error.CorruptStore;
-    const compaction = latest.compaction orelse return error.CorruptStore;
-    const same_model = replay_recipe.Base.replays(if (compaction and latest.host) .host else .provider, latest.producer, request);
+pub fn of(latest: Latest, next_first: ?u64, request: replay_binding.Binding) turn_policy.Previous {
+    const same_model = replay_recipe.Base.replays(if (latest.compaction and latest.host) .host else .provider, latest.producer, request);
     return .{
-        .purpose = if (compaction and same_model) .compaction else .assistant_response,
+        .purpose = if (latest.compaction and same_model) .compaction else .assistant_response,
         .context_overflow = same_model and turn_policy.Resolution.parse(latest.resolution) == .context_overflow,
         .turn_active = latest.active,
-        .same_input_prefix = same_model and asksNextInput(compaction, latest.active) and if (next_first) |next| next == first else false,
+        .same_input_prefix = same_model and asksNextInput(latest.compaction, latest.active) and if (next_first) |next| next == latest.first_admission else false,
     };
 }
 
@@ -45,9 +63,9 @@ test "a latest turn needs its operation, first admission and purpose, and counts
     const model_a: replay_binding.Binding = .{ .wire = .{ .connection = Name.parse("marlin").?, .dialect = .openai_responses }, .model = "a" };
     const model_b: replay_binding.Binding = .{ .wire = .{ .connection = Name.parse("marlin").?, .dialect = .openai_responses }, .model = "b" };
     const other_wire: replay_binding.Binding = .{ .wire = .{ .connection = Name.parse("codex").?, .dialect = .anthropic_messages }, .model = "a" };
-    const base: Latest = .{ .has_operation = true, .first_admission = 7, .compaction = false, .host = false, .resolution = "", .active = true, .producer = model_a };
+    const base: Stored = .{ .has_operation = true, .first_admission = 7, .compaction = false, .host = false, .resolution = "", .active = true, .producer = model_a };
     const Want = union(enum) { corrupt, previous: turn_policy.Previous };
-    const Row = struct { latest: Latest, next_first: ?u64 = 7, request: ?replay_binding.Binding = null, want: Want };
+    const Row = struct { latest: Stored, next_first: ?u64 = 7, request: ?replay_binding.Binding = null, want: Want };
     const answered: turn_policy.Previous = .{ .purpose = .assistant_response, .context_overflow = false, .turn_active = true, .same_input_prefix = false };
     const compacted: turn_policy.Previous = .{ .purpose = .compaction, .context_overflow = false, .turn_active = false, .same_input_prefix = true };
     var no_operation = base;
@@ -84,11 +102,11 @@ test "a latest turn needs its operation, first admission and purpose, and counts
         .{ .latest = host_summary, .request = model_b, .want = .{ .previous = compacted } },
         .{ .latest = host_summary, .request = other_wire, .want = .{ .previous = compacted } },
     }) |row| {
-        const got = of(row.latest, row.next_first, row.request orelse model_a) catch |err| {
+        const latest = row.latest.latest() catch |err| {
             try std.testing.expectEqual(error.CorruptStore, err);
             try std.testing.expectEqual(Want.corrupt, row.want);
             continue;
         };
-        try std.testing.expectEqual(row.want, Want{ .previous = got });
+        try std.testing.expectEqual(row.want, Want{ .previous = of(latest, row.next_first, row.request orelse model_a) });
     }
 }

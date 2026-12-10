@@ -1,5 +1,7 @@
 const std = @import("std");
 
+pub const window_inactivity_ns = 60 * 1_000_000_000;
+
 pub const Body = enum { none, json, windowed };
 
 pub const Cursor = struct {

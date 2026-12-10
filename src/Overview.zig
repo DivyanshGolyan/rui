@@ -1400,13 +1400,13 @@ fn imageNames(arena: std.mem.Allocator, images: []const @import("SessionInput.zi
 
 fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.zig").Images {
     const Input = @import("SessionInput.zig");
-    const digests = try handoff.imageDigests(self.init.gpa, names);
-    defer self.init.gpa.free(digests);
-    if (digests.len == 0) return .{};
+    try handoff.checkImageNames(names);
+    if (names.len == 0) return .{};
     const store = self.images.store orelse return error.InvalidHandoffDraft;
-    const read = try self.init.gpa.alloc(Input.Image, digests.len);
+    const read = try self.init.gpa.alloc(Input.Image, names.len);
     defer self.init.gpa.free(read);
-    for (digests, read) |digest, *image| {
+    for (names, read) |name, *image| {
+        const digest = try handoff.imageDigest(name);
         const bytes = try store.read(self.init.gpa, self.init.io, digest);
         defer self.init.gpa.free(bytes);
         image.* = try Input.Image.validate(bytes);
@@ -1587,9 +1587,39 @@ fn failed(self: *const Self, err: anyerror, session: ?view.Reference) anyerror {
 pub fn printFailure(err: anyerror, store: []const u8, session: ?view.Reference, started: ?view.Reference) anyerror {
     var bytes: [4 * (protocol.max_store_bytes + protocol.max_session_bytes) + 384]u8 = undefined;
     var notice = std.Io.Writer.fixed(&bytes);
-    resume_notice.writeOpenFailure(&notice, .{ .temporary_directory = err == error.InvalidTemporaryDirectory, .store = store, .session = session, .started = started }) catch {};
+    writeFailure(&notice, err, store, session, started) catch {};
     _ = stderr.write(notice.buffered());
     return err;
+}
+
+fn writeFailure(notice: *std.Io.Writer, err: anyerror, store: []const u8, session: ?view.Reference, started: ?view.Reference) !void {
+    if (err == error.InvalidTemporaryDirectory)
+        try notice.writeAll(if (session == null) "rui: Fix or unset TMPDIR before opening the overview.\n" else "rui: Fix or unset TMPDIR before resuming.\n");
+    const reference = session orelse return;
+    if (started) |start| if (std.mem.eql(u8, &start, &reference)) try notice.print("\nrui: Created {s}.\n", .{&reference});
+    try notice.writeByte('\n');
+    try resume_notice.writeResume(notice, store, &reference);
+}
+
+test "a failed open names the TMPDIR fix for the overview or a resume, a Session it created, and how to resume the Session" {
+    const resume_line = "\nResume: rui session resume --store $'/s' k7m2qx\n";
+    const Row = struct { err: anyerror, session: ?view.Reference, started: ?view.Reference, want: []const u8 };
+    for ([_]Row{
+        .{ .err = error.Unexpected, .session = null, .started = null, .want = "" },
+        .{ .err = error.Unexpected, .session = null, .started = "k7m2qx".*, .want = "" },
+        .{ .err = error.InvalidTemporaryDirectory, .session = null, .started = null, .want = "rui: Fix or unset TMPDIR before opening the overview.\n" },
+        .{ .err = error.InvalidTemporaryDirectory, .session = null, .started = "k7m2qx".*, .want = "rui: Fix or unset TMPDIR before opening the overview.\n" },
+        .{ .err = error.Unexpected, .session = "k7m2qx".*, .started = null, .want = resume_line },
+        .{ .err = error.Unexpected, .session = "k7m2qx".*, .started = "09azvw".*, .want = resume_line },
+        .{ .err = error.Unexpected, .session = "k7m2qx".*, .started = "k7m2qx".*, .want = "\nrui: Created k7m2qx.\n" ++ resume_line },
+        .{ .err = error.InvalidTemporaryDirectory, .session = "k7m2qx".*, .started = null, .want = "rui: Fix or unset TMPDIR before resuming.\n" ++ resume_line },
+        .{ .err = error.InvalidTemporaryDirectory, .session = "k7m2qx".*, .started = "k7m2qx".*, .want = "rui: Fix or unset TMPDIR before resuming.\n\nrui: Created k7m2qx.\n" ++ resume_line },
+    }) |row| {
+        var storage: [256]u8 = undefined;
+        var out = std.Io.Writer.fixed(&storage);
+        try writeFailure(&out, row.err, "/s", row.session, row.started);
+        try std.testing.expectEqualStrings(row.want, out.buffered());
+    }
 }
 
 fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operations, interrupted: *client.Cancellation) !*Self {
