@@ -358,6 +358,7 @@ const cores = .{
     .{ "request_wait.zig", @import("request_wait.zig") },
     .{ "required_settings.zig", @import("required_settings.zig") },
     .{ "result_fault.zig", @import("result_fault.zig") },
+    .{ "result_footer.zig", @import("result_footer.zig") },
     .{ "result_layout.zig", @import("result_layout.zig") },
     .{ "resume_notice.zig", @import("resume_notice.zig") },
     .{ "retention_capacity.zig", @import("retention_capacity.zig") },
