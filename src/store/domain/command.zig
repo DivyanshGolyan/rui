@@ -1,5 +1,4 @@
 const connection = @import("../../connection.zig");
-const session_head = @import("../../session_head.zig");
 const session_state = @import("../../session_state.zig");
 const std = @import("std");
 const required_settings = @import("../../required_settings.zig");

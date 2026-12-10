@@ -246,7 +246,7 @@ const stored_heads = rsql.Read(.{
     .cardinality = .each,
 });
 
-pub const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.session_ref IS NOT NULL AS has_state," ++
+const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.session_ref IS NOT NULL AS has_state," ++
     "COALESCE(state.next_position,0) AS stored_next,s.next_position AS session_next," ++
     "COALESCE(state.open_turn_id,0) AS stored_turn,COALESCE((SELECT max(t.turn_id) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL),0) AS open_turn," ++
     "(SELECT count(*) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL) AS open_turns," ++

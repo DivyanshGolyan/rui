@@ -1,6 +1,5 @@
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
-const session_head = @import("../../session_head.zig");
 const session_state = @import("../../session_state.zig");
 const model_attempt = @import("model_attempt.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
