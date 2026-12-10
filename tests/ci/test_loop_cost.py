@@ -102,13 +102,13 @@ class FailingMysql:
 
 class SetupFailureTest(unittest.TestCase):
     def measure(self, rui, mysql=None):
-        before = set(Path(tempfile.gettempdir()).glob("rui-loop-cost-*"))
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         every = os.sched_getaffinity(0)
         refused = []
 
         def attempt():
             try:
-                loop_cost.measure(Path(rui), "mysql" if mysql else "sqlite", 1, 1, (every, every), mysql)
+                loop_cost.measure(Path(rui), "mysql" if mysql else "sqlite", 1, 1, (every, every), mysql, scratch)
             except RuntimeError as error:
                 refused.append(error)
 
@@ -116,7 +116,7 @@ class SetupFailureTest(unittest.TestCase):
         thread.start()
         thread.join(60)
         self.assertFalse(thread.is_alive(), "measure hung after a setup failure")
-        self.assertEqual(set(Path(tempfile.gettempdir()).glob("rui-loop-cost-*")), before)
+        self.assertEqual(list(scratch.iterdir()), [])
         self.assertEqual(len(refused), 1)
         return refused[0]
 
