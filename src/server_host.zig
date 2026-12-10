@@ -399,7 +399,7 @@ pub const Lifecycle = struct {
             switch (answer) {
                 .already_stopping => {},
                 .stop_now => {
-                    self.stop_asked.store(true, .release);
+                    if (phase == .open) self.stop_asked.store(true, .release);
                     self.phase.store(.stopping, .release);
                     self.recordStop(if (current == null) .asked else .superseded);
                 },
@@ -417,8 +417,9 @@ pub const Lifecycle = struct {
     pub fn finishDrain(self: *Lifecycle, outcome: host_drain.Outcome) bool {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
-        if (@backingInt(self.phase.load(.monotonic)) >= @backingInt(Phase.stopping)) return false;
-        self.stop_asked.store(true, .release);
+        const phase = self.phase.load(.monotonic);
+        if (@backingInt(phase) >= @backingInt(Phase.stopping)) return false;
+        if (phase == .open) self.stop_asked.store(true, .release);
         self.phase.store(.stopping, .release);
         self.recordStop(host_drain.Record.of(outcome));
         return true;
@@ -1620,6 +1621,7 @@ test "SH-126 an asked stop leaves the stop record only when it is what stops the
         const stopped = before != .stopping;
         try std.testing.expectEqual(stopped, lifecycle.stopAsked());
         try std.testing.expect(lifecycle.stopping());
+        try std.testing.expectEqual(before == .open, lifecycle.endsAsAsked());
         try std.testing.expectEqual(if (stopped) platform.StoreLease.LastStop.asked else .unasked, platform.StoreLease.lastStop(io, path));
         try std.testing.expect(!lifecycle.stopAsked());
         try std.testing.expectEqual(if (stopped) platform.StoreLease.LastStop.asked else .unasked, platform.StoreLease.lastStop(io, path));
@@ -1672,9 +1674,51 @@ test "SH-127 a draining stop holds new Turns, only tightens, outlives an operato
             try std.testing.expectEqual(host_drain.Record.superseded, platform.StoreLease.stopRecord(io, path));
             try std.testing.expect(!lifecycle.finishDrain(.finished));
         }
-        try std.testing.expect(lifecycle.stopping());
+        try std.testing.expect(lifecycle.stopping() and lifecycle.endsAsAsked());
         try std.testing.expectEqual(host_drain.Ask.already_stopping, lifecycle.askStop(try .seconds(60)));
         try std.testing.expectEqual(platform.StoreLease.LastStop.asked, platform.StoreLease.lastStop(io, path));
+    }
+}
+
+test "a fence before or during an asked stop makes the Host end effect-aware, and a fence after it does not" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tempStorePath(&tmp, &path_buffer);
+    const Order = enum { fence_then_stop, fence_then_drain_finished, drain_then_fence_then_finished, stop_then_fence };
+    for (std.enums.values(Order)) |order| {
+        for ([_]Phase{ .fenced, .stopping }) |fence| {
+            errdefer std.debug.print("order {t}, fence to {t}\n", .{ order, fence });
+            var lease = try platform.StoreLease.acquire(io, path);
+            defer lease.release();
+            try lease.prepareForServing(false);
+            var lifecycle = Lifecycle.init(io, &lease, false, null, null);
+            switch (order) {
+                .fence_then_stop => {
+                    _ = lifecycle.fence(fence, "test", error.ResultReadFailed);
+                    _ = lifecycle.stopAsked();
+                },
+                .fence_then_drain_finished => {
+                    _ = lifecycle.fence(fence, "test", error.ResultReadFailed);
+                    _ = lifecycle.askStop(try .seconds(60));
+                    _ = lifecycle.finishDrain(.finished);
+                },
+                .drain_then_fence_then_finished => {
+                    _ = lifecycle.askStop(try .seconds(60));
+                    _ = lifecycle.fence(fence, "test", error.ResultReadFailed);
+                    _ = lifecycle.finishDrain(.finished);
+                },
+                .stop_then_fence => {
+                    try std.testing.expect(lifecycle.stopAsked());
+                    _ = lifecycle.fence(fence, "test", error.ResultReadFailed);
+                },
+            }
+            try std.testing.expect(lifecycle.stopping());
+            const clean = order == .stop_then_fence;
+            try std.testing.expectEqual(clean, lifecycle.endsAsAsked());
+            if (clean) try intakeEnding(null, lifecycle.endsAsAsked()) else try std.testing.expectError(error.EffectAwareShutdown, intakeEnding(null, lifecycle.endsAsAsked()));
+        }
     }
 }
 
