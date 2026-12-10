@@ -25,6 +25,7 @@ pub const Field = struct {
     value: []const u8,
     tail: ?[]const u8 = null,
     right: ?[]const u8 = null,
+    right_attention: bool = false,
     selectable: bool = true,
     visible: bool = true,
     reserve: u16 = 0,
@@ -1055,6 +1056,7 @@ pub const KeyList = struct {
     fields: []const Field = &.{},
     style: Style = .{},
     strong: vaxis.Style = .{ .bold = true },
+    attention: vaxis.Style = .{},
     single_column: bool = false,
     blocks: []const Block = &.{},
     picked: Picked = .{},
@@ -1110,6 +1112,7 @@ pub const KeyList = struct {
         self.fields = next.fields;
         self.style = next.style;
         self.strong = next.strong;
+        self.attention = next.attention;
         self.single_column = next.single_column;
         self.blocks = next.blocks;
         self.buttons = next.buttons;
@@ -1200,11 +1203,11 @@ pub const KeyList = struct {
         const right_width = margin + key_widths[1] + key_gap + value_widths[1];
         const columns: usize = if (!self.single_column and self.blocks.len == 0 and self.fields.len > 1 and left_width + column_gap + right_width <= available.width) 2 else 1;
         if (columns == 1) key_widths[0] = @max(key_widths[0], key_widths[1]);
-        if (self.single_column) key_widths = .{ 0, 0 };
+        if (self.single_column) key_widths = .{ key_widths[0], 0 };
         self.total_rows = (self.fields.len + columns - 1) / columns;
         var natural: usize = if (columns == 2) left_width + column_gap + right_width else 0;
         if (columns == 1) for (self.fields) |field| {
-            const key = if (self.single_column) ctx.stringWidth(field.label) else key_widths[0];
+            const key = if (self.single_column and field.label.len == 0) 0 else key_widths[0];
             const gap: usize = if (self.single_column and field.label.len == 0) 0 else key_gap;
             const right: usize = if (field.right) |text| 2 + ctx.stringWidth(text) else 0;
             natural = @max(natural, margin + key + gap + ctx.stringWidth(field.value) + right);
@@ -1245,10 +1248,10 @@ pub const KeyList = struct {
             var value_limit = limit;
             if (field.right) |right| {
                 const right_start = @max(size.width -| @as(u16, @intCast(ctx.stringWidth(right))), name_end +| 2);
-                _ = paintTo(ctx, surface, right, right_start, row, tinted(self.style.quiet, tint), size.width);
+                _ = paintTo(ctx, surface, right, right_start, row, tinted(if (field.right_attention) self.attention else self.style.quiet, tint), size.width);
                 value_limit = @min(limit, right_start -| 2);
             }
-            const own_key = if (self.single_column) ctx.stringWidth(field.label) else key_widths[column];
+            const own_key = if (self.single_column and field.label.len == 0) 0 else key_widths[column];
             const gap: usize = if (self.single_column and field.label.len == 0) 0 else key_gap;
             const value: u16 = @intCast(@min(start + margin + own_key + gap, value_limit));
             _ = paintTo(ctx, surface, field.value, value, row, tinted(self.style.ground, tint), value_limit);

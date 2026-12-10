@@ -1,5 +1,4 @@
 const std = @import("std");
-const more_lines = @import("more_lines.zig");
 const Caps = @import("terminal.zig").Caps;
 const activity_facts = @import("activity_facts.zig");
 const connection_names = @import("connection_names.zig");
@@ -4034,15 +4033,7 @@ fn pinIfGone(self: *Self, key: feed_window.Key) void {
 }
 
 fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
-    var count: usize = 0;
-    var at: usize = 0;
-    while (at < document.length and count < row.collapsed_count) : (at += 1) {
-        if (document.collapsed(at, @min(at + more_lines.mark.len, document.length)).last == at) {
-            targets[count] = .{ .offset = at, .target = row.collapsed_targets[count] };
-            count += 1;
-        }
-    }
-    return targets[0..count];
+    return feed_window.markTargets(document, row.collapsed_targets[0..row.collapsed_count], targets);
 }
 
 fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Parts) !void {

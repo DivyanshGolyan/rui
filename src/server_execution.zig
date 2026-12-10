@@ -15,6 +15,7 @@ const action_attempt = @import("action_attempt.zig");
 const bash = @import("bash.zig");
 const codecs = @import("codecs.zig");
 const execution = @import("execution.zig");
+const credential_queue = @import("credential_queue.zig");
 const failure_class = @import("failure_class.zig");
 const result_fault = @import("result_fault.zig");
 const DispatchCapacity = @import("execution.zig").DispatchCapacity;
@@ -3065,47 +3066,46 @@ fn advanceModelPreparation(
     return true;
 }
 
+const AuthenticationClaim = struct { slot: *ExecutionSlot, active: *ModelAuthenticatingSlot };
+const RefreshClaim = struct { slot: *ExecutionSlot, active: *ModelRefreshingSlot };
+
 fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, request: *provider.PreparedRequest, listings: *listing_slot.ListingArray(ListingWork)) bool {
-    inline for (.{ .model_authenticating, .model_refreshing }) |kind| {
-        var walk = run.slots.each(kind);
-        while (walk.next()) |slot| switch (slot.*) {
-            .model_authenticating => |*active| if (active.requested) return advanceAuthentication(run, reactor, slot, request),
-            .model_refreshing => |*active| if (active.requested) return advanceRefresh(run, slot),
-            else => unreachable,
-        };
-    }
-    for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| {
-        if (work.auth == .requested) return advanceListingAuthentication(run, reactor, worker, kind, work);
-    }
-    if (!worker.idle()) return false;
-    if (run.slots.first(.model_authenticating)) |slot| {
+    var queue: credential_queue.Queue(AuthenticationClaim, RefreshClaim) = .{};
+    var authenticating = run.slots.each(.model_authenticating);
+    while (authenticating.next()) |slot| {
         const active = &slot.model_authenticating;
-        if (active.cancelled) {
-            request.deinit(run.shared.io, run.scratch_budget.?);
-            finishCustodyNow(run, slot);
-        } else {
-            active.requested = true;
-            worker.request(run.settings.providers.get(request.provider).?.credential.signIn().?);
-        }
-        return true;
+        queue.offerAuthentication(.{ .slot = slot, .active = active }, .{ .requested = active.requested, .cancelled = active.cancelled });
     }
-    if (run.slots.first(.model_refreshing)) |slot| {
+    var refreshing = run.slots.each(.model_refreshing);
+    while (refreshing.next()) |slot| {
         const active = &slot.model_refreshing;
-        if (active.cancelled) {
-            finishCustodyNow(run, slot);
-        } else {
-            active.requested = true;
-            worker.requestRefresh(active.refresh);
-        }
-        return true;
+        queue.offerRefresh(.{ .slot = slot, .active = active }, .{ .requested = active.requested, .cancelled = active.cancelled });
     }
-    for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| {
-        if (work.auth != .waiting) continue;
-        work.auth = .requested;
-        worker.request(slotConnection(run, kind).?.served.credential.signIn().?);
-        return true;
+    for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| queue.offerListing(kind, work.auth);
+    switch (queue.step(worker.idle())) {
+        .wait => return false,
+        .take_authentication => |claim| return advanceAuthentication(run, reactor, claim, request),
+        .take_refresh => |claim| return advanceRefresh(run, claim),
+        .take_listing => |kind| return advanceListingAuthentication(run, reactor, worker, kind, listings.getPtr(kind)),
+        .request_sign_in => |claim| {
+            claim.active.requested = true;
+            worker.request(run.settings.providers.get(request.provider).?.credential.signIn().?);
+        },
+        .request_refresh => |claim| {
+            claim.active.requested = true;
+            worker.requestRefresh(claim.active.refresh);
+        },
+        .request_listing_sign_in => |kind| {
+            listings.getPtr(kind).auth = .requested;
+            worker.request(slotConnection(run, kind).?.served.credential.signIn().?);
+        },
+        .abandon_authentication => |claim| {
+            request.deinit(run.shared.io, run.scratch_budget.?);
+            finishCustodyNow(run, claim.slot);
+        },
+        .abandon_refresh => |claim| finishCustodyNow(run, claim.slot),
     }
-    return false;
+    return true;
 }
 
 noinline fn advanceListingAuthentication(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, kind: listing_slot.ListingSlot, work: *ListingWork) bool {
@@ -3125,9 +3125,9 @@ noinline fn advanceListingAuthentication(run: *Run, reactor: *provider.Reactor, 
     return true;
 }
 
-fn advanceRefresh(run: *Run, slot: *ExecutionSlot) bool {
+fn advanceRefresh(run: *Run, claim: RefreshClaim) bool {
     const result = run.auth_worker.?.take() orelse return false;
-    const active = slot.model_refreshing;
+    const active = claim.active.*;
     if (!active.cancelled) {
         const rejected: store_module.ModelFailure = .{ .correlated = .{ .code = "provider_http_401", .request_id = active.request_id, .report = .empty } };
         switch (result) {
@@ -3136,7 +3136,7 @@ fn advanceRefresh(run: *Run, slot: *ExecutionSlot) bool {
             .ready => unreachable,
         }
     }
-    finishCustodyNow(run, slot);
+    finishCustodyNow(run, claim.slot);
     return true;
 }
 
@@ -3165,10 +3165,11 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
     return true;
 }
 
-fn advanceAuthentication(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, request: *provider.PreparedRequest) bool {
+fn advanceAuthentication(run: *Run, reactor: *provider.Reactor, claim: AuthenticationClaim, request: *provider.PreparedRequest) bool {
     const worker = run.auth_worker.?;
     const result = worker.take();
-    const active = &slot.model_authenticating;
+    const active = claim.active;
+    const slot = claim.slot;
     const decision = execution.modelDecision(.{ .authenticating = .{
         .cancelled = active.cancelled,
         .launch_allowed = run.shared.lifecycle.launchAllowed(),
@@ -4130,7 +4131,7 @@ test "authentication handoff borrows the sole credential lease and releases it o
         defer if (slot.* == .model_authenticating) request.deinit(io, run.scratch_budget.?);
         var reactor: provider.Reactor = undefined;
         worker.state = .{ .requested = .{ .acquire = .{ .path = path, .wire = .codex_device } } };
-        try std.testing.expect(!advanceAuthentication(&run, &reactor, slot, &request));
+        try std.testing.expect(!advanceAuthentication(&run, &reactor, .{ .slot = slot, .active = &slot.model_authenticating }, &request));
         try std.testing.expect(slot.* == .model_authenticating);
         try std.testing.expectEqual(@as(u64, 4), host.scratch_used.load(.acquire));
         try std.testing.expect(execution_state.custody.reserve() == null);
@@ -4138,7 +4139,7 @@ test "authentication handoff borrows the sole credential lease and releases it o
             try credentials.leaseInto(path, &worker.credential, &worker.work.credentials);
             worker.state = .ready;
         } else worker.state = .{ .failed = error.AuthenticationFailed };
-        try std.testing.expect(advanceAuthentication(&run, &reactor, slot, &request));
+        try std.testing.expect(advanceAuthentication(&run, &reactor, .{ .slot = slot, .active = &slot.model_authenticating }, &request));
         try std.testing.expect(slot.* == .free);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
@@ -4288,6 +4289,80 @@ test "a leased model list waits behind every model slot, and its lease always go
     try std.testing.expect(worker.state == .idle and work.auth == .none and !reactor.listingPending());
     try std.testing.expect(work.credential == null and work.response == null);
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .catalog_fallback);
+}
+
+test "credential work frees a cancelled claim once the worker is idle and routes each refresh claim by its request" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var records: [1]execution.CustodyRecord = @splat(.{});
+    var host = Fixture{
+        .io = io,
+        .allocator = std.testing.allocator,
+        .lease = undefined,
+        .store = undefined,
+    };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, undefined);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var worker = AuthWorker{ .io = io };
+    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody, .auth_worker = &worker };
+    var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+    var reactor: provider.Reactor = undefined;
+    var slot_entries: [1]SlotTable.Entry = undefined;
+    run.slots = testSlots(&slot_entries, &.{});
+    const slot = run.slots.at(0);
+    var permits: [3]store_module.DispatchPermit = @splat(.{ .binding = .{ .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } });
+    const refresh: providers.Credential.Refresh = .{ .source = .{ .path = "/credential", .wire = .codex_device, .refresh = .synthetic }, .generation = 5 };
+
+    const token = execution_state.custody.reserve().?;
+    const binding = try execution_state.custody.attach(token, &permits[0]);
+    const output = try tmp.dir.createFile(io, "request", .{});
+    try output.writeStreamingAll(io, "body");
+    output.close(io);
+    const input = try tmp.dir.openFile(io, "request", .{});
+    try tmp.dir.deleteFile(io, "request");
+    host.scratch_used.store(4, .release);
+    run.scratch_budget = .{ .used = &host.scratch_used, .limit = 4 };
+    var request: provider.PreparedRequest = .{
+        .file = input,
+        .length = 4,
+        .charged = 4,
+        .structured_output = false,
+        .provider = provider_route.nameOf(.codex),
+        .codec = .@"openai-responses/1",
+        .headers = .{ .count = 0 },
+    };
+    run.slots.set(slot, .{ .model_authenticating = .{ .owner = .{ .token = token, .binding = binding }, .cancelled = true } });
+    worker.state = .in_use;
+    try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(slot.* == .model_authenticating);
+    try std.testing.expectEqual(@as(u64, 4), host.scratch_used.load(.acquire));
+    worker.state = .idle;
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(slot.* == .free and worker.state == .idle);
+    try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+
+    const refreshing = execution_state.custody.reserve().?;
+    const refreshing_binding = try execution_state.custody.attach(refreshing, &permits[1]);
+    run.slots.set(slot, .{ .model_refreshing = .{ .owner = .{ .token = refreshing, .binding = refreshing_binding }, .refresh = refresh, .request_id = .{} } });
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(slot.model_refreshing.requested);
+    try std.testing.expectEqualDeep(refresh, worker.state.requested.refresh);
+    slot.model_refreshing.cancelled = true;
+    worker.state = .{ .refreshed = true };
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(slot.* == .free and worker.state == .idle);
+    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+
+    const abandoned = execution_state.custody.reserve().?;
+    const abandoned_binding = try execution_state.custody.attach(abandoned, &permits[2]);
+    run.slots.set(slot, .{ .model_refreshing = .{ .owner = .{ .token = abandoned, .binding = abandoned_binding }, .refresh = refresh, .request_id = .{}, .cancelled = true } });
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(slot.* == .free and worker.state == .idle);
+    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
 }
 
 test "authentication worker answers each job with that job's result" {
