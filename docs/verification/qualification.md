@@ -4,14 +4,14 @@
 
 [Linux qualification](../../.github/workflows/qualify-linux.yml) runs full native gates on demand in isolated jobs.
 [Scheduled promotion](release.md#scheduled-promotion) is CI's only scheduled run.
-Full native and resource campaigns run through manual qualification on both platforms.
+Full native campaigns run through manual qualification on both platforms.
 
 A later green run alone does not prove a recurring defect fixed; retain the counterexample and name the fixing commit.
 Manual qualification reports only the requested SHA, not intermediate merges, and files no issues.
 A failed, cancelled or skipped attempt is never a pass.
 Missing evidence is not a pass.
 
-[On-demand Mac qualification](../../.github/workflows/qualify-macos.yml) runs existing targets on `macos-15` VMs: `gh workflow run qualify-macos.yml -f ref=<revision> -f suite=<suite>`.
+[On-demand Mac qualification](../../.github/workflows/qualify-macos.yml) runs existing targets on `macos-15` VMs: `gh workflow run qualify-macos.yml -f ref=<revision>`.
 Gates execute fresh.
 Replay a named case on one Apple Silicon worker with `gh workflow run qualify-macos.yml -f ref=<revision> -f witness=configure-current`. Use `configure-receipt` for the Configure receipt case.
 With `-f promotion_run=<run-id>`, the replay checks the exact revision and verifies the release executable and observer from that main Promote run. Omit the run ID to build only the human CLI fixture inputs on the replay worker.
@@ -51,8 +51,6 @@ zig build -Doptimize=ReleaseSafe -j2 --summary all
 
 ## Measurement and release evidence
 
-Go is measurement-only; its version and modules are pinned in `tests/qualification/go.mod` and `go.sum`.
-Before `zig build measure-*`, run `GOTOOLCHAIN=local go -C tests/qualification mod download`, then `zig build measurement-check`.
 Classify unused, conditional and test declarations and remove obsolete interfaces.
 Never label interrupted or unrun checks passed.
 

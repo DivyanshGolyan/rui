@@ -6,7 +6,7 @@ import unittest
 from release_numbers import format_source, schema_version
 
 ROOT = Path(__file__).resolve().parents[2]
-SCANNED = (("tests/integration", (".py", ".sh")), ("tests/qualification", (".go", ".py")))
+SCANNED = (("tests/integration", (".py", ".sh")), ("tests/qualification", (".py",)))
 PINNED_NAME = re.compile(r"^\s*(?:export\s+|const\s+|var\s+)?\w*SCHEMA\w*\s*:?=\s*\d", re.I)
 SCHEMA_WORD = re.compile(r"schema|user_version", re.I)
 

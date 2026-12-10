@@ -23,7 +23,6 @@ import build_files
 import fixture_reach
 from import_architecture import scoped_imports
 from platform_boundary import mac_path
-from qualification import RESOURCES
 from strict_paths import strict
 from release_numbers import STEPS_OWNER, SCHEMA_SOURCES, code_changed, touches_mysql_migration
 
@@ -483,10 +482,10 @@ RULES = (
      "Startup capacity: every refusal boundary, managed transport and its companion oracle"),
     (("src/model_instructions.txt", "src/model_instructions/*.txt"),
      ("transport-h2-integration", "codex-h2-integration", "current-facts-integration",
-      "server-delivery-integration", "measurement-check"),
+      "server-delivery-integration"),
      ("transport-h2-integration", "codex-h2-integration", "current-facts-integration",
-      "server-delivery-integration", "measurement-check"),
-     "Shared model context prose: fixture consumers and Go request oracles"),
+      "server-delivery-integration"),
+     "Shared model context prose: fixture consumers"),
     (("src/server*.zig", "src/cli.zig", "src/cli_args.zig", *CLI_GRAMMAR, "src/client.zig", "src/caller_*.zig", "src/cli_value.zig",
       "src/slash_commands.zig", "src/protocol_reply.zig", "src/ResponseTiming.zig", "src/preferences.zig", "src/preference_document.zig",
       "src/defaults_report.zig",
@@ -494,10 +493,6 @@ RULES = (
       "src/preference_values.zig", "src/product_defaults.zig", "tests/integration/product_defaults.py"),
      ("admission-debug-integration",), ("admission-debug-integration",),
      "Admission, capture and CLI selection: the complete Debug recovery matrix"),
-    (("src/cli.zig", "src/cli_args.zig", *CLI_GRAMMAR, "src/cli_value.zig", "src/client.zig", "src/client_defaults.zig",
-      "src/configure_input.zig", "src/product_defaults.zig", "src/protocol.zig", "src/store/domain/configuration.zig", "openapi.json"),
-     ("measurement-check",), ("measurement-check",),
-     "CLI configuration surface: the measurement runners' configure call against the current CLI"),
     (("src/store.zig", "src/store/*", "!src/store/wire/*"), ("dispatch-debug-integration",), ("dispatch-debug-integration",),
      "Store SQL owners: Debug failure provenance through SQLite"),
     (DISPATCH_RETENTION_INPUTS,
@@ -593,7 +588,6 @@ BUILD_MODULES = {
     "build/ci.zig": BUILD_HUB,
     "build/screen.zig": ("check-full", "skills-integration", "upgrade-integration"),
     "build/unit.zig": ("test", "test-full", "test-logic", "test-http", "test-pg", "mysql-wire-integration"),
-    "build/measurement.zig": ("measurement-check",),
     FIXTURE_TABLE: tuple(sorted(step for step, owner in build_files.steps().items() if owner == FIXTURE_TABLE)),
     "build/cross.zig": (),
     "build/link_table.zig": BUILD_HUB,
@@ -605,7 +599,7 @@ BUILD_MODULES = {
     ".github/actions/setup/screen-cache/action.yml": ("terminal-restoration-integration",),
     ".github/actions/setup/transport-cache/action.yml": ("codex-h2-integration",),
     ".github/actions/setup/fixtures/action.yml":
-        ("dispatch-integration", "measurement-check", "ts-client", "upgrade-integration"),
+        ("dispatch-integration", "ts-client", "upgrade-integration"),
 }
 RULES += tuple(((module,), targets, tuple(target for target in targets if target not in LINUX_ONLY),
                 "Build module: the targets it defines or builds for")
@@ -682,8 +676,8 @@ SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integra
 def setup_requirements(targets, *, compile_only=False):
     screen = bool(SCREEN_TARGETS.intersection(targets))
     if compile_only:
-        return {"go": False, "node": False, "python": False, "screen": screen, "tmux": False}
-    return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
+        return {"node": False, "python": False, "screen": screen, "tmux": False}
+    return {"node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
 
 
 ISOLATED_EXECUTION_TARGETS = {"check", "check-full", "admission-debug-integration", "test-full",
@@ -789,7 +783,7 @@ CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIX
 STORE_PATHS = ("src/store.zig", "src/store/*", STORE_MYSQL_TIMES, *UNIT_HARNESS)
 
 
-PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "measurement-check", "dispatch-retention-integration"})
+PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "dispatch-retention-integration"})
 PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard", "test-build-translator"})
 PROMOTION_CORE_TARGETS = frozenset({"check-full", "test-logic", "admission-debug-integration"})
 PROMOTION_EXTRA_TARGETS = frozenset({"deep-modules", "mysql-wire-integration"})
@@ -918,7 +912,6 @@ DIAGNOSTIC_INTEGRATIONS = (
 
 
 QUALIFICATION_ROOT = "tests/qualification/"
-QUALIFICATION_GO = (".go", "go.mod", "go.sum")
 
 
 def select(paths, phase, available, graph=None, contents=None, fixture_literals=None, reach=None):
@@ -992,11 +985,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             reasons.add("Import graph: the unit roots and fixtures that reach the changed file")
             matched = True
         if path.startswith(QUALIFICATION_ROOT):
-            if path.endswith(QUALIFICATION_GO):
-                targets.add("measurement-check")
-                native_targets.add("measurement-check")
-                reasons.add("Measurement code: pinned Go package checks")
-            elif path.endswith((".py", ".c", ".sh", ".zig", ".patch")):
+            if path.endswith((".py", ".c", ".sh", ".zig", ".patch")):
                 targets.add("test-logic")
                 linux_memory_checks |= path.startswith("tests/qualification/linux-memory/")
                 manual_checks.add(f"{path}: syntax/compilation and reviewer-selected affected diagnostic when measurement claims change")
@@ -1189,8 +1178,7 @@ EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    "deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "host-memory": ("tests/ci/host_memory.py",),
-                   "host-process-test": (I + "host_process.py",),
-                   "measurement-check": tuple(f"{QUALIFICATION_ROOT}*{suffix}" for suffix in QUALIFICATION_GO)}
+                   "host-process-test": (I + "host_process.py",)}
 # session-list-integration is left out: its collect build of rui-pr-check crashes the 0.17.1 compiler (SEGV,
 # 12-07), and the product's statements outside these two (at most 53 of 1673 on 12-07) just render at comptime.
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store")

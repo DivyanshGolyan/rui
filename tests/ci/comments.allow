@@ -1077,5 +1077,3 @@ tests/integration/tool_profile_fixture.py 3c19d6ec855e
 tests/integration/transport_h2_cases.py cf8925f9b3ee
 tests/integration/typescript_configure_fixture.py 17c783b505d1
 tests/qualification/linux-memory/test_run.py ce1cb0ddc6ff
-tests/qualification/measurement/measurement.go a27c052359d9
-tests/qualification/measurement/measurement.go e81e99ab3ebf
