@@ -214,6 +214,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
         obligation_count: u8 = 0,
         obligation_moved: bool = false,
+        readiness_moved: bool = false,
         reconciling: bool = false,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
@@ -371,10 +372,10 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             }
             const moves = comptime obligation.moves(S.sql);
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
-            if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.store.touched.movedAll();
+            if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             inline for (S.session_fields) |field| {
                 a.touch(@field(args, field), moves);
-                if (comptime session_facts.movesReadiness(S.sql)) a.store.touched.moved(&@field(args, field).ref);
+                a.store.touched.moved(&@field(args, field).ref, comptime session_facts.movesReadiness(S.sql));
             }
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
@@ -547,8 +548,10 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
             for (a.claims[0..a.claimed]) |*claim| {
                 a.store.touched.know(&claim.head.ref, claim.claim.openActions());
-                a.store.touched.movedWhen(&claim.head.ref, claim.claim.write() != .keep);
+                a.store.touched.moved(&claim.head.ref, claim.claim.write() != .keep);
             }
+            a.store.touched.moved(null, a.readiness_moved);
+            a.readiness_moved = false;
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();

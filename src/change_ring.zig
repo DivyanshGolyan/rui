@@ -10,7 +10,6 @@ pub const Touched = struct {
     entries: [max]Entry = undefined,
     count: u8 = 0,
     everything: bool = false,
-    all_moved: bool = false,
 
     pub fn needsEntry(self: *Touched, id: []const u8) bool {
         if (self.everything or self.contains(id)) return false;
@@ -24,7 +23,6 @@ pub const Touched = struct {
     pub fn add(self: *Touched, entry: Entry) void {
         std.debug.assert(self.count < max and !self.contains(&entry.session));
         self.entries[self.count] = entry;
-        if (self.all_moved) self.entries[self.count].moved = true;
         self.count += 1;
     }
 
@@ -44,19 +42,11 @@ pub const Touched = struct {
         };
     }
 
-    pub fn movedAll(self: *Touched) void {
-        self.all_moved = true;
-        for (self.entries[0..self.count]) |*entry| entry.moved = true;
-    }
-
-    pub fn moved(self: *Touched, id: *const Id) void {
-        self.movedWhen(id, true);
-    }
-
-    pub fn movedWhen(self: *Touched, id: *const Id, moves: bool) void {
-        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) {
-            entry.moved = entry.moved or moves;
-        };
+    pub fn moved(self: *Touched, id: ?*const Id, moves: bool) void {
+        for (self.entries[0..self.count]) |*entry| {
+            const named = if (id) |session| std.mem.eql(u8, &entry.session, session) else true;
+            entry.moved = entry.moved or (moves and named);
+        }
     }
 
     pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
@@ -338,11 +328,11 @@ test "a ring walk carries each entry's open-Action and moved marks, newest first
     var ring: Ring = .{};
     var first = touchedOf(1, &.{"000001"});
     first.know(&"000001".*, true);
-    first.moved(&"000001".*);
+    first.moved(&"000001".*, true);
     ring.record(1, &first);
     var second = touchedOf(1, &.{"000001"});
     second.know(&"000001".*, false);
-    second.moved(&"000002".*);
+    second.moved(&"000002".*, true);
     ring.record(2, &second);
     var entries = ring.walk(0).entries;
     const newest = entries.next().?;
@@ -360,10 +350,14 @@ test "a ring walk carries each entry's open-Action and moved marks, newest first
     try std.testing.expect(viewed.moved);
 }
 
-test "a write that moves readiness without naming its Session moves every Session the commit touches, before and after it" {
-    var touched = touchedOf(1, &.{"000001"});
-    touched.movedAll();
-    touched.add(.{ .session = "000002".*, .workspace = 1 });
+test "a move names one touched Session, or every one when it names none" {
+    var touched = touchedOf(1, &.{ "000001", "000002", "000003" });
+    touched.moved(&"000001".*, true);
+    touched.moved(&"000002".*, false);
+    try std.testing.expectEqual([_]bool{ true, false, false }, [_]bool{ touched.entries[0].moved, touched.entries[1].moved, touched.entries[2].moved });
+    touched.moved(null, false);
+    try std.testing.expect(!touched.entries[2].moved);
+    touched.moved(null, true);
     for (touched.entries[0..touched.count]) |entry| try std.testing.expect(entry.moved);
 }
 
