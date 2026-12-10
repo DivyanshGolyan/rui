@@ -759,6 +759,7 @@ const DisplayCapture = struct {
 
 const RowCapture = struct {
     const notice_capacity = 128;
+    const show_less = View.Mark.summary ++ more_lines.mark ++ " show less" ++ View.Mark.reset ++ "\n";
     const more_omitted = TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ more_lines.mark ++ " More content omitted" ++ View.Mark.reset ++ "\n";
     task: *Task,
     file: std.Io.File,
@@ -773,6 +774,7 @@ const RowCapture = struct {
     watch_key: ?[36]u8 = null,
     excluded_key: ?[36]u8 = null,
     omitted_summaries: u64 = 0,
+    closing: ?View.Collapsed = null,
     boundary: u64 = 0,
     scalar_left: u3 = 0,
     control: enum { none, escape, csi, osc, osc_escape } = .none,
@@ -892,9 +894,10 @@ const RowCapture = struct {
     pub fn collapsedSummary(self: *@This(), value: View.Collapsed, bytes: []const u8) !void {
         try self.feed("");
         if (self.writer == null) {
-            if (self.cut) return;
-            if (try self.retainSummary(value, bytes, feed_window.row_capacity - notice_capacity)) return;
-            if (!try self.overflow("")) {
+            if (!self.cut and try self.retainSummary(value, bytes, feed_window.row_capacity - notice_capacity)) return;
+            if (self.cut or !try self.overflow("")) {
+                if (value.part != null) self.closing = value;
+                if (self.cut) return;
                 if (self.row.collapsed_count == self.row.collapsed_targets.len) self.omitted_summaries += 1 else self.cut = true;
                 return;
             }
@@ -921,6 +924,12 @@ const RowCapture = struct {
             more_omitted;
         try self.file.writePositionalAll(self.task.io, notice, self.start + self.length);
         self.length += notice.len;
+        if (self.cut) if (self.closing) |part| if (self.row.collapsed_count < self.row.collapsed_targets.len and self.length + show_less.len <= feed_window.row_capacity) {
+            try self.file.writePositionalAll(self.task.io, show_less, self.start + self.length);
+            self.row.collapsed_targets[self.row.collapsed_count] = part;
+            self.row.collapsed_count += 1;
+            self.length += show_less.len;
+        };
         try self.file.setLength(self.task.io, self.start + self.length);
     }
 };
@@ -3010,7 +3019,7 @@ test "session_reads a long answer reads in pieces: the opening page ends at its 
     try host.withHost(&domain);
 }
 
-test "session_reads summary byte overflow retains neither partial mark nor target, and the cut says more was left out" {
+test "session_reads summary byte overflow retains no partial mark, keeps only a tool part's closing mark, and the cut says more was left out" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3032,15 +3041,18 @@ test "session_reads summary byte overflow retains neither partial mark nor targe
         try std.testing.expect(capture.cut);
         try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
         try capture.finish();
-        try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
+        const closes = source.part != null;
+        try std.testing.expectEqual(@as(usize, @intFromBool(closes)), row.collapsed_count);
+        if (closes) try std.testing.expectEqualDeep(omitted, row.collapsed_targets[0]);
         const shown = bytes[0..try file.readPositionalAll(io, bytes, 0)];
         try std.testing.expect(shown.len <= feed_window.row_capacity);
         try std.testing.expect(std.unicode.utf8ValidateSlice(shown));
         try std.testing.expect(std.mem.indexOf(u8, shown, "missing summary") == null);
+        try std.testing.expectEqual(closes, std.mem.endsWith(u8, shown, RowCapture.show_less));
         var document: Viewport.Sized(feed_window.row_capacity, true) = .{};
         try document.append(shown);
         try document.prepare();
-        try std.testing.expectEqual(@as(usize, 1), document.collapsed(0, document.length).count);
+        try std.testing.expectEqual(@as(usize, 1) + @intFromBool(closes), document.collapsed(0, document.length).count);
     }
 }
 
@@ -3437,7 +3449,7 @@ test "every more-lines row an open tool draws opens its own part, its labels ope
     }
 }
 
-test "an open tool part past the row limit stays within the row" {
+test "an open tool part cut at the row limit still ends with its show less row, which closes that part" {
     const input = "{\"cmd\":\"seq\"}";
     const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 4096);
     defer std.testing.allocator.free(output);
@@ -3464,6 +3476,7 @@ test "an open tool part past the row limit stays within the row" {
     try host.read(&job);
     const row = job.result.rows[1];
     try std.testing.expect(row.length <= feed_window.row_capacity);
+    try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) }, .part = .output }, row.collapsed_targets[row.collapsed_count - 1]);
 }
 
 test "peer activity joins settled work through the feed scan" {
