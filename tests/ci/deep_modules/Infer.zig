@@ -64,6 +64,11 @@ pub fn bindNested(arena: Allocator, locals: *Locals, items: *const Items.Items, 
     for (try Captures.collect(arena, tree, nodes)) |site| try env.bindSite(arena, locals, site);
 }
 
+pub fn bindIn(arena: Allocator, locals: *Locals, items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, nodes: []const Ast.Node.Index) Allocator.Error!void {
+    const env: Env = .{ .locals = locals, .items = items, .sources = sources, .scope = scope, .file = file };
+    for (try Captures.collect(arena, env.ast(), nodes)) |site| try env.bindSite(arena, locals, site);
+}
+
 fn joinBranch(out: *?TypeRef, t: TypeRef) bool {
     if (t.container == null) return false;
     if (out.*) |prev| return Values.sameType(prev, t);

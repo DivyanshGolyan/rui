@@ -133,7 +133,7 @@ A collapsed message opens in place under the same open set as tool rows, and end
 Row text is a function of its Activity row and the open facts.
 The open sets change only when a toggle's read lands: a failed, cancelled or superseded read leaves the row as it was.
 Neither open set nor any output is saved.
-A feed row opens or closes from a click on its caret (›, ▾, or a closed group's ✓) or on a "more lines" row, or from Enter once Shift+Tab has put the keys on it. A click anywhere else on a row selects it and puts the keys on the feed.
+A tool group or tool opens or closes from a click anywhere on its heading row, a long part or message from a click on its "more lines" or "show less" row, and any feed row from Enter once Shift+Tab has put the keys on it. A click anywhere else on a row selects it and puts the keys on the feed. A long tool part has one control, its "more lines" row; the Input and Output labels are plain.
 NO_COLOR removes colours and backgrounds, not the indent.
 
 The app does not enable alternate scroll mode 1007.

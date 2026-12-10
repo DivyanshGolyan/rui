@@ -598,6 +598,12 @@ def fixture_main(args):
             elif user_text and "huge tool output" in user_text:
                 kind = "huge-tool-output"
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "seq -f 'output line %04g' 1 3000", "Print three thousand lines")])
+            elif user_text and "tool parts specimen" in user_text:
+                kind = "tool-parts"
+                script = "\n".join(f"echo step {i:02d}" for i in range(1, 14)) + "\nprintf 'tail %d\\n' 1 2 3 4 5"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    bash(f"c{n}a", "ls", "List project files"),
+                    bash(f"c{n}b", script, "Run the long script")])
             elif user_text and "long tool output" in user_text:
                 kind = "long-tool-output"
                 command = "printf 'output line %02d\\n' " + " ".join(str(n) for n in range(1, 33))
@@ -3720,7 +3726,7 @@ def frame_upgrade_journey(run, terminal, state, fixture, out, size):
         shot("retry-updating", ["Updating…"], ["Update failed", "Notifications"])
         gate.release.set()
         selected = run.home / ".local/bin/rui"
-        quiet = {"expect_sidebar_regex": [r" *Settings +\d+(?:\.\d+)? (?:MB|GB) *"], "expect_sidebar_rule": True}
+        quiet = {"expect_sidebar_regex": [r"^[╰+][─-]+ Settings [─-]+ \d+(?:\.\d+)? (?:B|KB|MB|GB) *[╯+]? *$"], "expect_sidebar_rule": False}
         terminal.wait(lambda c: selected.resolve() != run.home / ".local/lib/rui/old/bin/rui"
                       and frame_row_failure(quiet, c.completed) is None
                       and "Updating…" not in c.completed and "Update failed" not in c.completed

@@ -30,6 +30,16 @@ pub const Key = struct {
 };
 pub const Point = struct { key: Key, offset: usize };
 pub const MessageTarget = struct { offset: usize, target: View.Collapsed };
+pub fn markTargets(document: anytype, written: []const View.Collapsed, targets: []MessageTarget) []const MessageTarget {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (count < @min(written.len, targets.len)) : (count += 1) {
+        const mark = document.collapsed(at, document.length).first orelse break;
+        targets[count] = .{ .offset = mark, .target = written[count] };
+        at = mark + 1;
+    }
+    return targets[0..count];
+}
 pub const tail_key: Key = .{ .position = std.math.maxInt(u64), .ordinal = std.math.maxInt(u64) };
 pub const Feed = @import("widgets/Feed.zig").Feed(Key);
 
@@ -532,18 +542,29 @@ pub const Window = struct {
     pub fn toolAt(self: *const Window, point: Point) ?Key {
         const offset = self.offsetOf(point) orelse return null;
         const entry = self.entries[self.indexOf(point.key).?];
-        var line = offset;
-        while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
+        const line = self.lineStart(entry, offset);
         if (self.document.toolHeading(line)) return point.key.item();
         return if (line == self.leadLine(entry) and self.openMessage(entry)) point.key.item() else null;
+    }
+
+    fn lineStart(self: *const Window, entry: Stored, offset: usize) usize {
+        var line = offset;
+        while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
+        return line;
+    }
+
+    pub fn headingAt(self: *const Window, point: Point) bool {
+        const offset = self.offsetOf(point) orelse return false;
+        const entry = self.entries[self.indexOf(point.key).?];
+        const line = self.lineStart(entry, offset);
+        return self.document.toolHeading(line);
     }
 
     pub fn messageAt(self: *const Window, point: Point) ?View.Collapsed {
         const offset = self.offsetOf(point) orelse return null;
         const entry = self.entries[self.indexOf(point.key).?];
         const end = self.document.lineEnd(offset);
-        var line = offset;
-        while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
+        const line = self.lineStart(entry, offset);
         const mark = self.document.collapsed(line, end).last orelse return null;
         for (self.targets[0..self.target_count]) |target| {
             if (target.point.key.order(point.key) == .eq and entry.offset + target.point.offset == mark)

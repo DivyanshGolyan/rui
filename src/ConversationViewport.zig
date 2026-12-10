@@ -137,7 +137,11 @@ pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
     };
 }
 
-pub const Summaries = struct { count: usize = 0, last: ?usize = null };
+pub const Summaries = struct { count: usize = 0, first: ?usize = null, last: ?usize = null };
+
+pub fn startsWithMark(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, more_lines.mark);
+}
 
 const LinkEvent = union(enum) { open, close: struct { empty: bool }, reset };
 
@@ -1107,11 +1111,13 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var result: Summaries = .{};
             var index = from;
             const end = @min(to, bytes.len);
-            while (std.mem.indexOfPos(u8, bytes[0..end], index, more_lines.mark)) |found| : (index = found + 1) {
-                if (self.styles[found] & run != run) continue;
-                if (found != 0 and self.styles[found - 1] & run == run) continue;
+            while (index < end) : (index += 1) {
+                if (self.styles[index] & run != run) continue;
+                if (index != 0 and self.styles[index - 1] & run == run) continue;
+                if (!startsWithMark(bytes[index..end])) continue;
+                if (result.first == null) result.first = index;
                 result.count += 1;
-                result.last = found;
+                result.last = index;
             }
             return result;
         }
