@@ -336,7 +336,7 @@ test "an Activity page costs the same steps after 32 or 10,000 earlier rows" {
         defer std.testing.allocator.free(insert);
         try sqlite.exec(storage.sqliteDatabase(), insert);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try store_core.reloadIdentitiesForTesting(&storage);
+        try store_testing.reloadIdentities(&storage);
         const tail = (try store_core.readSessionForTesting(&storage, session.slice())).?.next_position;
         try submitTestMessage(&storage, &tmp, "cost-input", "input", session.slice(), "propose");
         const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -389,7 +389,7 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
         defer std.testing.allocator.free(insert);
         try sqlite.exec(storage.sqliteDatabase(), insert);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try store_core.reloadIdentitiesForTesting(&storage);
+        try store_testing.reloadIdentities(&storage);
         var request: protocol.ActivityPage = .{ .direction = .backward, .kinds = .initOne(.admission), .limit = 1 };
         try request.session.set(session.slice());
         cost.* = try activityPageSteps(&storage, request);
@@ -429,7 +429,7 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
         defer std.testing.allocator.free(insert);
         try sqlite.exec(storage.sqliteDatabase(), insert);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try store_core.reloadIdentitiesForTesting(&storage);
+        try store_testing.reloadIdentities(&storage);
         try submitTestMessage(&storage, &tmp, "forward-third", "third", session.slice(), "third");
         var request: protocol.ActivityPage = .{ .position = first, .kinds = .initOne(.admission), .limit = 1 };
         try request.session.set(session.slice());
@@ -463,7 +463,7 @@ test "a one-row page of a person's Messages costs the same steps past 100 or 10,
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         try sqlite.exec(storage.sqliteDatabase(), insert);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try store_core.reloadIdentitiesForTesting(&storage);
+        try store_testing.reloadIdentities(&storage);
         try submitTestMessage(&storage, &tmp, "waiting-newest", "newest", session.slice(), "newest");
         var request: protocol.ActivityPage = .{ .direction = .backward, .kinds = .initOne(.admission), .limit = 1 };
         try request.session.set(session.slice());
@@ -677,7 +677,7 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
         defer std.testing.allocator.free(insert);
         try sqlite.exec(storage.sqliteDatabase(), insert);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try store_core.reloadIdentitiesForTesting(&storage);
+        try store_testing.reloadIdentities(&storage);
         var request: protocol.ActivityPage = .{ .direction = .backward, .kinds = .initOne(.admission), .limit = 1 };
         try request.session.set(session.slice());
         cost.* = try activityPageSteps(&storage, request);
@@ -718,7 +718,7 @@ test "a long history of Action values does not increase one-row Activity page wo
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         try sqlite.exec(storage.sqliteDatabase(), insert);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try store_core.reloadIdentitiesForTesting(&storage);
+        try store_testing.reloadIdentities(&storage);
         for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }, directions) |direction, *cost| {
             const request: protocol.ActivityPage = .{ .session = session, .direction = direction, .kinds = .initMany(&.{ .received, .user }), .limit = 1 };
             const page = try store_core.activityPageForTesting(&storage, request);

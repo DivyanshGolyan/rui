@@ -7,7 +7,6 @@ const authorize = @import("authorize.zig");
 const grant = @import("grant.zig");
 
 pub const document_client_id = "https://ruicode.com/oauth/client.json";
-pub const document_hosted = false;
 pub const redirect_ports = [_]u16{ 33418, 33419, 33420 };
 const client_name = "Rui";
 
@@ -20,7 +19,7 @@ pub const Offered = struct {
 
 pub fn choose(configured: bool, offered: Offered) ?Method {
     if (configured) return .configured;
-    if (offered.client_id_metadata and document_hosted) return .metadata_document;
+    if (offered.client_id_metadata) return .metadata_document;
     if (offered.registration_endpoint) return .dynamic;
     return null;
 }
@@ -109,12 +108,12 @@ test "a client secret is kept only with a method the server takes, and its sourc
     }
 }
 
-test "registration follows MCP's order: configured, metadata document once hosted, then dynamic" {
+test "registration follows MCP's order: configured, metadata document, then dynamic" {
     const Case = struct { configured: bool, offered: Offered, want: ?Method };
     for ([_]Case{
         .{ .configured = true, .offered = .{ .client_id_metadata = true, .registration_endpoint = true }, .want = .configured },
-        .{ .configured = false, .offered = .{ .client_id_metadata = true, .registration_endpoint = true }, .want = if (document_hosted) .metadata_document else .dynamic },
-        .{ .configured = false, .offered = .{ .client_id_metadata = true, .registration_endpoint = false }, .want = if (document_hosted) .metadata_document else null },
+        .{ .configured = false, .offered = .{ .client_id_metadata = true, .registration_endpoint = true }, .want = .metadata_document },
+        .{ .configured = false, .offered = .{ .client_id_metadata = true, .registration_endpoint = false }, .want = .metadata_document },
         .{ .configured = false, .offered = .{ .client_id_metadata = false, .registration_endpoint = true }, .want = .dynamic },
         .{ .configured = false, .offered = .{ .client_id_metadata = false, .registration_endpoint = false }, .want = null },
     }) |case| try std.testing.expectEqual(case.want, choose(case.configured, case.offered));

@@ -601,7 +601,10 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
         .failed => "Could not save the connection.",
         .unconfirmed => "Save could not be confirmed. Review settings.",
     };
-    if (result == .answered and result.answered == .committed) self.askRestart();
+    if (result == .answered and result.answered == .committed) {
+        if (kind == .remove) self.connection_info = null;
+        self.askRestart();
+    }
     const form = self.connection_editor orelse return;
     const refusal: ?Failure = switch (result) {
         .failed => |failure| if (failure.refusal) |refusal| refusal else .init(.settings_invalid, if (failure.cause == error.InvalidApiKey) "API key must be nonempty visible ASCII within the Host's key limit." else self.connection_notice.?),
@@ -752,7 +755,7 @@ const ConnectionInfo = struct {
     names: [2][@import("duration_text.zig").max_two_bytes]u8 = undefined,
 
     const field_count = 7;
-    const actions = [_][]const u8{ "Check", "Close" };
+    const actions = [_][]const u8{ "Check", "Remove" };
 };
 
 fn infoActivate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
@@ -760,8 +763,14 @@ fn infoActivate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
     const info = &(self.connection_info orelse return);
     switch (index -| info.fields.len) {
         0 => if (self.backend) |backend| if (backend.check_connection) |check| check(backend.context, info.name),
-        else => self.connection_info = null,
+        else => if (self.removable(info.entry)) |saved| self.openConnectionEditor(.{ .remove = .{ .name = saved.name, .label = saved.label, .revision = saved.revision } }),
     }
+}
+
+fn removable(self: *const Self, entry: usize) ?host_settings.SavedConnection {
+    const backend = self.backend orelse return null;
+    if (backend.edit_connections == null or self.requests.connection_edit or self.requests.detail != null or self.connection_editor != null) return null;
+    return if (entry < self.drawn.saved.len) self.drawn.saved[entry] else null;
 }
 
 fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.Allocator.Error!vxfw.Surface {
@@ -803,7 +812,8 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
         .unicode = caps.unicode,
         .style = keys_panel.panel(caps).style,
         .fields = &info.fields,
-        .actions = &ConnectionInfo.actions,
+        .actions = ConnectionInfo.actions[0 .. 1 + @as(usize, @intFromBool(self.removable(info.entry) != null))],
+        .apart_last_action = true,
         .idle_actions = if (can_check) 0 else 1,
         .userdata = self,
         .on_activate = infoActivate,
@@ -1995,8 +2005,8 @@ test "SUI-251 Enter opens the selected connection in its own dialog, whose Check
     _ = try pageText(&page, arena.allocator(), 40, 20);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(fixture.checked[1].?.eql(connection.Name.parse("home").?));
-    try press(&page, &ctx, vaxis.Key.tab);
-    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(std.mem.indexOf(u8, try pageText(&page, arena.allocator(), 40, 20), "Close") == null);
+    try press(&page, &ctx, vaxis.Key.escape);
     try std.testing.expectEqual(Page.connections, page.shownPage());
     try std.testing.expectEqual(@as(usize, 2), fixture.checked_count);
 }
@@ -2134,6 +2144,46 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     try std.testing.expect(std.mem.indexOf(u8, try pageText(&page, a, 46, 30), "Remove") != null);
     editor.panel.place(editor.fields.len + editor.panel.props.actions.len - 1);
     try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(null, fixture.removed);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.tab);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualDeep(saved.revision, fixture.removed.?.revision);
+    try std.testing.expect(fixture.removed.?.name.eql(saved.name));
+}
+
+test "a signed-in connection's own dialog offers Remove, which asks first and removes the drawn revision; Esc on the question goes back to the dialog" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    const frame: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+    var page: Self = .{ .backend = backend };
+    defer page.closeReference();
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    const saved: host_settings.SavedConnection = .{ .name = connection.Name.parse("chatgpt").?, .label = try .from("ChatGPT"), .revision = @splat(7), .credential = .sign_in };
+    var snapshot: host_settings.SavedConnections = .{ .len = 1 };
+    snapshot.entries[0] = saved;
+    page.updateConnections(.{ .saved = snapshot });
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.connection, page.shownPage());
+    const opened = try pageText(&page, a, 46, 30);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "Remove") != null and std.mem.indexOf(u8, opened, "Close") == null);
+    const info = &page.connection_info.?;
+    info.panel.place(info.fields.len + 1);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
+    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expectEqual(Page.connection, page.shownPage());
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
     try std.testing.expectEqual(null, fixture.removed);
     _ = try page.widget().draw(frame);
     try press(&page, &events, vaxis.Key.tab);

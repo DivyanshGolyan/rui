@@ -1,24 +1,3 @@
-//! `shell-decision`: a function that does I/O and also makes many decisions.
-//!
-//! Functional core, imperative shell: the code that touches the world (files, sockets, the Store,
-//! threads, the clock) should have few paths, so a handful of integration tests cover it, and the
-//! decisions belong in pure functions that take values and return values. A function does I/O
-//! when it names an `io` value, a `std` namespace that reaches the operating system, or a C
-//! function, or when it calls or names a first-party function that does. Its decisions are its `if`s,
-//! `while`s, `switch`es, `orelse`s, `catch`es, `and`s and `or`s. A `switch` counts once, since it
-//! carries out a decision its operand already holds. `try`, `catch unreachable`, `orelse
-//! unreachable` and a `catch |e| return e` that passes the error on unchanged decide nothing. Nor
-//! does a `catch` whose handler is only an enum literal, such as `read() catch .unreadable`: it
-//! names the failure as a fact for a core to judge, which is the shell's job, since an error cannot
-//! reach a core as a value any other way. A handler of `null`, `false`, `0` or a string still
-//! counts: it stands in a value the success path can give, so the shell picks the fallback.
-//! A handler, a `catch` or the `else |err|` arm of an `if`, also decides nothing when every outcome
-//! passes the captured error on or names one and the same enum literal (`if (err ==
-//! error.OutOfMemory) return err else .unreadable`); one that picks between two facts still counts,
-//! since that choice is a core's. An `if (comptime ...)` and a `while (true)` decide nothing either:
-//! the build decides the first, and the second only repeats, leaving its exits to the `if`s and
-//! `switch`es that take them.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -26,9 +5,10 @@ const Bodies = @import("Bodies.zig");
 const Circle = @import("Circle.zig");
 const Diagnostic = @import("Diagnostic.zig");
 const Items = @import("Items.zig");
+const ItemSyntax = @import("ItemSyntax.zig");
+const Names = @import("Names.zig");
 const References = @import("References.zig");
 const Sources = @import("Sources.zig");
-const TestCode = @import("TestCode.zig");
 const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 
@@ -50,14 +30,13 @@ const values = [_][]const u8{
 /// Why a function counts as doing I/O: what it names itself, or the first-party function it calls.
 const Reason = union(enum) { names: []const u8, calls: ItemId };
 
-pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
+pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, test_functions: []const bool, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
     const bodies = try Bodies.collect(arena, sources, items);
     const reasons = try doesIo(arena, sources, items, refs);
-    const test_functions = try TestCode.functions(arena, sources, items);
     const helpers = try foldedHelpers(arena, sources, items, refs, reasons, test_functions);
     const own = try arena.alloc(usize, items.list.len);
-    for (items.list, own, 0..) |item, *slot, index| {
-        slot.* = if (reasons[index] == null) 0 else try decisions(arena, &sources.files[@backingInt(item.file)].ast, bodies.nodes[index]);
+    for (own, 0..) |*slot, index| {
+        slot.* = if (reasons[index] == null) 0 else try decisions(arena, try .of(arena, sources, items, @fromBackingInt(@intCast(index))), bodies.nodes[index]);
     }
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
     for (items.list, reasons, 0..) |item, reason, index| {
@@ -261,36 +240,186 @@ fn startsWithAny(list: []const []const u8, text: []const u8) bool {
 }
 
 /// The decisions among a function's body nodes.
-pub fn decisions(arena: Allocator, ast: *const Ast, nodes: []const Ast.Node.Index) Allocator.Error!usize {
-    // Subtrees that decide nothing: a comptime condition and a handler that only passes on or names a fact.
+pub fn decisions(arena: Allocator, function: Function, nodes: []const Ast.Node.Index) Allocator.Error!usize {
+    const ast = function.ast;
     var free: std.ArrayList(Ast.Node.Index) = .empty;
-    for (nodes) |node| if (freeRegion(ast, node)) |region| try free.append(arena, region);
+    for (nodes) |node| if (freeRegion(function, node)) |region| try free.append(arena, region);
+    const repeats = try repeatedHandlers(arena, function, nodes, free.items);
+    try free.appendSlice(arena, repeats.handlers);
     var count: usize = 0;
     for (nodes) |node| {
         if (insideAny(ast, node, free.items)) continue;
         count += switch (ast.nodeTag(node)) {
-            .if_simple, .@"if" => @intFromBool(freeRegion(ast, node) == null),
+            .if_simple, .@"if", .@"switch", .switch_comma, .bool_and, .bool_or => @intFromBool(freeRegion(function, node) == null),
             .while_simple, .while_cont, .@"while" => @intFromBool(!forever(ast, node)),
-            .@"switch", .switch_comma, .bool_and, .bool_or => 1,
             .@"orelse" => @intFromBool(!isUnreachable(ast, ast.nodeData(node).node_and_node[1])),
-            .@"catch" => @intFromBool(!passesOn(ast, node) and freeRegion(ast, node) == null),
+            .@"catch" => @intFromBool(!passesOn(ast, node) and freeRegion(function, node) == null and std.mem.indexOfScalar(Ast.Node.Index, repeats.catches, node) == null),
             else => 0,
         };
     }
     return count;
 }
 
-/// The subtree under `node` that decides nothing, when `node` is an `if (comptime ...)` (its condition), an
-/// `if` whose `else |err|` arm only passes on or names one fact (that arm), or such a `catch` (its handler).
-fn freeRegion(ast: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
+pub const Function = struct {
+    ast: *const Ast,
+    items: *const Items.Items,
+    sources: *const Sources,
+    item: ItemId,
+    comptime_params: []const []const u8,
+    type_params: []const []const u8,
+
+    pub fn of(arena: Allocator, sources: *const Sources, items: *const Items.Items, item: ItemId) Allocator.Error!Function {
+        const ast = &sources.files[@backingInt(items.get(item).file)].ast;
+        var names: std.ArrayList([]const u8) = .empty;
+        var types: std.ArrayList([]const u8) = .empty;
+        var buffer: [1]Ast.Node.Index = undefined;
+        if (ast.fullFnProto(&buffer, ItemSyntax.protoNode(ast, items.get(item).decl))) |proto| {
+            var params = proto.iterate(ast);
+            while (params.next()) |param| {
+                const name = param.name_token orelse continue;
+                const marked = if (param.comptime_noalias) |token| ast.tokenTag(token) == .keyword_comptime else false;
+                const typed = if (param.type_expr) |type_node| isIdentifier(ast, type_node, "type") else false;
+                if (marked or typed) try names.append(arena, ast.tokenSlice(name));
+                if (typed) try types.append(arena, ast.tokenSlice(name));
+            }
+        }
+        return .{ .ast = ast, .items = items, .sources = sources, .item = item, .comptime_params = names.items, .type_params = types.items };
+    }
+
+    fn isComptimeParam(self: Function, name: []const u8) bool {
+        for (self.comptime_params) |param| if (std.mem.eql(u8, param, name)) return true;
+        return false;
+    }
+
+    fn isTypeParam(self: Function, node: Ast.Node.Index) bool {
+        if (self.ast.nodeTag(node) != .identifier) return false;
+        const name = self.ast.tokenSlice(self.ast.nodeMainToken(node));
+        for (self.type_params) |param| if (std.mem.eql(u8, param, name)) return true;
+        return false;
+    }
+
+    fn namesContainer(self: Function, node: Ast.Node.Index) bool {
+        const scope = self.items.get(self.item).parent orelse self.item;
+        const found = Names.resolvePath(self.items, self.sources, scope, self.items.get(self.item).file, node) orelse return false;
+        return switch (self.items.get(found).kind) {
+            .type, .namespace => true,
+            else => false,
+        };
+    }
+
+    fn decidedByBuild(self: Function, node: Ast.Node.Index) bool {
+        const ast = self.ast;
+        return switch (ast.nodeTag(node)) {
+            .number_literal, .string_literal, .char_literal, .enum_literal, .error_value, .@"comptime" => true,
+            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range, .optional_type, .array_type, .array_type_sentinel => true,
+            .identifier => {
+                const name = ast.tokenSlice(ast.nodeMainToken(node));
+                if (std.mem.eql(u8, name, "undefined")) return false;
+                return self.isComptimeParam(name) or std.zig.primitives.isPrimitive(name) or self.namesContainer(node);
+            },
+            .field_access => {
+                if (self.namesContainer(node)) return true;
+                const base = ast.nodeData(node).node_and_token[0];
+                return !self.namesContainer(base) and !self.isTypeParam(base) and self.decidedByBuild(base);
+            },
+            .equal_equal, .bang_equal, .bool_and, .bool_or => {
+                const sides = ast.nodeData(node).node_and_node;
+                return self.decidedByBuild(sides[0]) and self.decidedByBuild(sides[1]);
+            },
+            .bool_not => self.decidedByBuild(ast.nodeData(node).node),
+            .grouped_expression => self.decidedByBuild(ast.nodeData(node).node_and_token[0]),
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                const name = ast.tokenSlice(ast.nodeMainToken(node));
+                if (!std.mem.eql(u8, name, "@typeInfo") and !std.mem.eql(u8, name, "@hasDecl") and !std.mem.eql(u8, name, "@hasField")) return false;
+                var buffer: [2]Ast.Node.Index = undefined;
+                for (ast.builtinCallParams(&buffer, node).?) |param| if (!self.decidedByBuild(param)) return false;
+                return true;
+            },
+            else => false,
+        };
+    }
+};
+
+fn isIdentifier(ast: *const Ast, node: Ast.Node.Index, name: []const u8) bool {
+    return ast.nodeTag(node) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), name);
+}
+
+const Repeats = struct { catches: []const Ast.Node.Index, handlers: []const Ast.Node.Index };
+
+fn repeatedHandlers(arena: Allocator, function: Function, nodes: []const Ast.Node.Index, free: []const Ast.Node.Index) Allocator.Error!Repeats {
+    const ast = function.ast;
+    var counted: std.ArrayList(Ast.Node.Index) = .empty;
+    for (nodes) |node| {
+        if (ast.nodeTag(node) != .@"catch" or passesOn(ast, node) or freeRegion(function, node) != null) continue;
+        if (insideAny(ast, node, free) or classifies(ast, node)) continue;
+        try counted.append(arena, node);
+    }
+    std.mem.sort(Ast.Node.Index, counted.items, ast, catchBefore);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var catches: std.ArrayList(Ast.Node.Index) = .empty;
+    var handlers: std.ArrayList(Ast.Node.Index) = .empty;
+    for (counted.items) |node| {
+        if (insideAny(ast, node, handlers.items)) continue;
+        const handler = ast.nodeData(node).node_and_node[1];
+        var text: std.Io.Writer.Allocating = .init(arena);
+        var token = ast.nodeMainToken(node) + 1;
+        while (token <= ast.lastToken(handler)) : (token += 1) {
+            text.writer.writeAll(ast.tokenSlice(token)) catch return error.OutOfMemory;
+            text.writer.writeByte(' ') catch return error.OutOfMemory;
+        }
+        const entry = try seen.getOrPut(arena, text.written());
+        if (!entry.found_existing) continue;
+        try catches.append(arena, node);
+        try handlers.append(arena, handler);
+    }
+    return .{ .catches = catches.items, .handlers = handlers.items };
+}
+
+fn catchBefore(ast: *const Ast, a: Ast.Node.Index, b: Ast.Node.Index) bool {
+    return ast.nodeMainToken(a) < ast.nodeMainToken(b);
+}
+
+fn classifies(ast: *const Ast, node: Ast.Node.Index) bool {
+    const pipe = ast.nodeMainToken(node) + 1;
+    if (ast.tokenTag(pipe) != .pipe) return false;
+    const capture = ast.tokenSlice(pipe + 1);
+    const last = ast.lastToken(ast.nodeData(node).node_and_node[1]);
+    var token = pipe + 3;
+    while (token + 1 <= last) : (token += 1) {
+        if (ast.tokenTag(token) != .keyword_switch and ast.tokenTag(token) != .keyword_if) continue;
+        if (ast.tokenTag(token + 1) != .l_paren) continue;
+        var depth: usize = 0;
+        var inner = token + 1;
+        while (inner <= last) : (inner += 1) {
+            switch (ast.tokenTag(inner)) {
+                .l_paren => depth += 1,
+                .r_paren => {
+                    depth -= 1;
+                    if (depth == 0) break;
+                },
+                .identifier => if (std.mem.eql(u8, ast.tokenSlice(inner), capture)) return true,
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+
+fn freeRegion(function: Function, node: Ast.Node.Index) ?Ast.Node.Index {
+    const ast = function.ast;
     switch (ast.nodeTag(node)) {
         .if_simple, .@"if" => {
             const full = ast.fullIf(node).?;
-            if (ast.nodeTag(full.ast.cond_expr) == .@"comptime") return full.ast.cond_expr;
+            if (function.decidedByBuild(full.ast.cond_expr)) return full.ast.cond_expr;
             const err = full.error_token orelse return null;
             const arm = full.ast.else_expr.unwrap() orelse return null;
             return if (handlesAsFact(ast, arm, ast.tokenSlice(err))) arm else null;
         },
+        .@"switch", .switch_comma => {
+            const condition = ast.fullSwitch(node).?.ast.condition;
+            return if (function.decidedByBuild(condition)) condition else null;
+        },
+        .bool_and, .bool_or => return if (function.decidedByBuild(node)) node else null,
         .@"catch" => {
             const handler = ast.nodeData(node).node_and_node[1];
             const pipe = ast.nodeMainToken(node) + 1;

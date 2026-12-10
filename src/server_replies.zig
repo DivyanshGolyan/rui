@@ -3,6 +3,7 @@ const os = @import("os");
 const socket_os = os.socket;
 const platform = @import("platform.zig");
 const protocol = @import("protocol.zig");
+const mutation_answer = @import("mutation_answer.zig");
 const connection = @import("connection.zig");
 const provider_route = @import("provider_route.zig");
 const command_spec = @import("command_spec.zig");
@@ -344,7 +345,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
-        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
+        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
         const entries = self.served.items();
         if (self.usage_asks.ask(@intCast(@max(std.Io.Clock.real.now(self.io).toSeconds(), 0)))) self.lifecycle.wakeDispatch();
         const allocator = server_reply.allocatorOf(fd);
@@ -368,7 +369,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyHostPause(self: *Replies, fd: *Reply, pause: @FieldType(wire_request.Request, "host_pause")) !void {
-        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
+        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
         self.lifecycle.setTurnsPaused(pause.paused);
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.host_pause_reply), host_reply.renderHostPause, .{self.lifecycle.turnsHeld()});
     }
@@ -684,7 +685,7 @@ pub const Replies = struct {
         }
         var generation: u64 = request.generation orelse 0;
         if (request.mode == .refresh) {
-            if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
+            if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
             generation = self.lists.request(request.connection.?) orelse return refuse(fd, 400, .invocation_error, "unknown_connection");
             self.lifecycle.wakeDispatch();
         }
@@ -710,7 +711,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyToolsReload(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "tools_reload")) !void {
-        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
+        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
         var asked_by_owner: [host_settings.max_mcp_servers]server_mcp_relist.Relist.Asked = undefined;
         const count = self.execution.askMcpLists(if (request.server) |name| name.slice() else null, &asked_by_owner);
         if (request.server != null and count == 0) return refuse(fd, 400, .invocation_error, "unknown_mcp_server");

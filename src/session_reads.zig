@@ -758,6 +758,7 @@ const DisplayCapture = struct {
 
 const RowCapture = struct {
     const notice_capacity = 128;
+    const show_less = View.Mark.summary ++ more_lines.mark ++ " show less" ++ View.Mark.reset ++ "\n";
     const more_omitted = TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ more_lines.mark ++ " More content omitted" ++ View.Mark.reset ++ "\n";
     task: *Task,
     file: std.Io.File,
@@ -772,6 +773,7 @@ const RowCapture = struct {
     watch_key: ?[36]u8 = null,
     excluded_key: ?[36]u8 = null,
     omitted_summaries: u64 = 0,
+    closing: ?View.Collapsed = null,
     boundary: u64 = 0,
     scalar_left: u3 = 0,
     control: enum { none, escape, csi, osc, osc_escape } = .none,
@@ -891,15 +893,26 @@ const RowCapture = struct {
     pub fn collapsedSummary(self: *@This(), value: View.Collapsed, bytes: []const u8) !void {
         try self.feed("");
         if (self.writer == null) {
-            if (self.cut) return;
-            if (try self.retainSummary(value, bytes, feed_window.row_capacity - notice_capacity)) return;
-            if (!try self.overflow("")) {
+            if (!self.cut and try self.retainSummary(value, bytes, feed_window.row_capacity - notice_capacity)) return;
+            if (self.cut or !try self.overflow("")) {
+                if (value.part != null) self.closing = value;
+                if (self.cut) return;
                 if (self.row.collapsed_count == self.row.collapsed_targets.len) self.omitted_summaries += 1 else self.cut = true;
                 return;
             }
         }
         self.writer.?.mark(value);
         try self.writer.?.feed(bytes);
+    }
+
+    fn cutNotice(buffer: *[notice_capacity]u8, omitted: u64, cut: bool) []const u8 {
+        if (omitted == 0) return more_omitted;
+        return std.fmt.bufPrint(buffer, TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ more_lines.mark ++ " {d} more summar{s}{s}" ++ View.Mark.reset ++ "\n", .{ omitted, if (omitted == 1) "y" else "ies", if (cut) "; more content omitted" else "" }) catch unreachable;
+    }
+
+    fn closingMark(cut: bool, closing: ?View.Collapsed, marks: usize, length: u64) ?View.Collapsed {
+        if (!cut or marks == @typeInfo(@FieldType(RenderedRow, "collapsed_targets")).array.len) return null;
+        return if (length + show_less.len <= feed_window.row_capacity) closing else null;
     }
 
     fn finish(self: *@This()) !void {
@@ -914,12 +927,15 @@ const RowCapture = struct {
         var aggregate: [notice_capacity]u8 = undefined;
         if (!self.cut and self.omitted_summaries == 0) return;
         if (self.cut) self.length = self.boundary;
-        const notice = if (self.omitted_summaries != 0)
-            try std.fmt.bufPrint(&aggregate, TerminalText.body_off ++ TerminalText.link_close ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ more_lines.mark ++ " {d} more summar{s}{s}" ++ View.Mark.reset ++ "\n", .{ self.omitted_summaries, if (self.omitted_summaries == 1) "y" else "ies", if (self.cut) "; more content omitted" else "" })
-        else
-            more_omitted;
+        const notice = cutNotice(&aggregate, self.omitted_summaries, self.cut);
         try self.file.writePositionalAll(self.task.io, notice, self.start + self.length);
         self.length += notice.len;
+        if (closingMark(self.cut, self.closing, self.row.collapsed_count, self.length)) |part| {
+            try self.file.writePositionalAll(self.task.io, show_less, self.start + self.length);
+            self.row.collapsed_targets[self.row.collapsed_count] = part;
+            self.row.collapsed_count += 1;
+            self.length += show_less.len;
+        }
         try self.file.setLength(self.task.io, self.start + self.length);
     }
 };
@@ -3009,7 +3025,7 @@ test "session_reads a long answer reads in pieces: the opening page ends at its 
     try host.withHost(&domain);
 }
 
-test "session_reads summary byte overflow retains neither partial mark nor target, and the cut says more was left out" {
+test "session_reads summary byte overflow retains no partial mark, keeps only a tool part's closing mark, and the cut says more was left out" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3031,15 +3047,18 @@ test "session_reads summary byte overflow retains neither partial mark nor targe
         try std.testing.expect(capture.cut);
         try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
         try capture.finish();
-        try std.testing.expectEqual(@as(usize, 0), row.collapsed_count);
+        const closes = source.part != null;
+        try std.testing.expectEqual(@as(usize, @intFromBool(closes)), row.collapsed_count);
+        if (closes) try std.testing.expectEqualDeep(omitted, row.collapsed_targets[0]);
         const shown = bytes[0..try file.readPositionalAll(io, bytes, 0)];
         try std.testing.expect(shown.len <= feed_window.row_capacity);
         try std.testing.expect(std.unicode.utf8ValidateSlice(shown));
         try std.testing.expect(std.mem.indexOf(u8, shown, "missing summary") == null);
+        try std.testing.expectEqual(closes, std.mem.endsWith(u8, shown, RowCapture.show_less));
         var document: Viewport.Sized(feed_window.row_capacity, true) = .{};
         try document.append(shown);
         try document.prepare();
-        try std.testing.expectEqual(@as(usize, 1), document.collapsed(0, document.length).count);
+        try std.testing.expectEqual(@as(usize, 1) + @intFromBool(closes), document.collapsed(0, document.length).count);
     }
 }
 
@@ -3358,9 +3377,9 @@ test "an open tool row shows its input and its output as parts, each whole when 
     };
     const cases = [_]struct { open: bool, parts: tool_fold.Parts, shows: []const []const u8, hides: []const []const u8 }{
         .{ .open = false, .parts = .{}, .shows = &.{"✓ Print nine lines\n"}, .hides = &.{ "Input", "Output" } },
-        .{ .open = true, .parts = .{}, .shows = &.{ "✓ Print nine lines\n", "  Input\n  cmd: seq 1 9\n", "▸ Output\n  1\n  2\n┄ 7 more lines\n" }, .hides = &.{ "  3\n", "show less" } },
-        .{ .open = true, .parts = .{ .output = true }, .shows = &.{ "▾ Output\n  1\n", "  9\n┄ show less\n" }, .hides = &.{"more lines"} },
-        .{ .open = true, .parts = .{ .input = true }, .shows = &.{ "  Input\n  cmd: seq 1 9\n", "▸ Output\n" }, .hides = &.{"show less"} },
+        .{ .open = true, .parts = .{}, .shows = &.{ "✓ Print nine lines\n", "  Input\n  cmd: seq 1 9\n", "  Output\n  1\n  2\n┄ 7 more lines\n" }, .hides = &.{ "  3\n", "show less" } },
+        .{ .open = true, .parts = .{ .output = true }, .shows = &.{ "  Output\n  1\n", "  9\n┄ show less\n" }, .hides = &.{"more lines"} },
+        .{ .open = true, .parts = .{ .input = true }, .shows = &.{ "  Input\n  cmd: seq 1 9\n", "  Output\n" }, .hides = &.{"show less"} },
     };
     for (cases) |case| {
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
@@ -3381,7 +3400,7 @@ test "an open tool row shows its input and its output as parts, each whole when 
     }
 }
 
-test "every mark an open tool row draws opens its own part: labels and more-lines rows, in every part state" {
+test "every more-lines row an open tool draws opens its own part, its labels open nothing, in every part state" {
     const input = "{\"cmd\":\"echo 01\\necho 02\\necho 03\\necho 04\\necho 05\\necho 06\\necho 07\\necho 08\\necho 09\\necho 10\\necho 11\\necho 12\\necho 13\\necho 14\"}";
     const output = "01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n15\n16\n";
     const Ref = struct {
@@ -3423,7 +3442,7 @@ test "every mark an open tool row draws opens its own part: labels and more-line
             const side = document.partSide(start) orelse continue;
             const words = text[start..document.lineEnd(start)];
             errdefer std.debug.print("parts={} line \"{s}\"\n", .{ parts, words });
-            const marked = std.mem.indexOf(u8, words, "more lines") != null or std.mem.indexOf(u8, words, "show less") != null or std.mem.endsWith(u8, words, "Input") or std.mem.endsWith(u8, words, "Output");
+            const marked = std.mem.indexOf(u8, words, "more lines") != null or std.mem.indexOf(u8, words, "show less") != null;
             const hit = window.messageAt(.{ .key = key, .offset = start });
             if (!marked) {
                 try std.testing.expect(hit == null);
@@ -3432,11 +3451,11 @@ test "every mark an open tool row draws opens its own part: labels and more-line
             try std.testing.expectEqual(side, hit.?.part.?);
             opened[@backingInt(side)] += 1;
         }
-        try std.testing.expectEqual([2]usize{ 2, 2 }, opened);
+        try std.testing.expectEqual([2]usize{ 1, 1 }, opened);
     }
 }
 
-test "an open tool part cut at the row limit keeps its label's mark, which closes it in place" {
+test "an open tool part cut at the row limit still ends with its show less row, which closes that part" {
     const input = "{\"cmd\":\"seq\"}";
     const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 4096);
     defer std.testing.allocator.free(output);

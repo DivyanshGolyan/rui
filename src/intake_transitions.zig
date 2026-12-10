@@ -1,6 +1,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const host_request = @import("host_request.zig");
+const mutation_answer = @import("mutation_answer.zig");
 
 pub const Exchange = struct {
     pub const State = enum { header, body, ready, working, reply, retired, closed };
@@ -21,7 +22,7 @@ pub const Exchange = struct {
                 error.LinesFull => busy("line_capacity_exhausted"),
                 error.HostStopping => busy("host_stopping"),
                 error.OutOfMemory => busy(@errorName(err)),
-                error.HostInstanceChanged => invocation(409, "host_instance_changed"),
+                error.HostInstanceChanged => invocation(409, mutation_answer.instance_changed_code),
                 error.WrongStoreIdentity => invocation(409, "wrong_store_identity"),
                 error.HostInstanceRequired => invocation(400, "host_instance_required"),
                 error.CanonicalStoreFailure => invocation(500, "canonical_store_failure"),

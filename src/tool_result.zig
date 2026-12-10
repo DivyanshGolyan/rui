@@ -10,6 +10,7 @@ const retention = @import("output_retention.zig");
 const ScratchBudget = @import("ScratchBudget.zig");
 const Failure = @import("result_fault.zig").Failure;
 const fault = @import("result_fault.zig");
+const result_footer = @import("result_footer.zig");
 const Profile = @import("tool_record.zig").Profile;
 
 pub const SeekableStream = struct {
@@ -66,7 +67,6 @@ pub const Result = struct {
     files_started: bool = false,
     prefix: [prefix_capacity]u8 = undefined,
     path_buffer: [std.posix.PATH_MAX]u8 = undefined,
-    footer_buffer: [excerpt.footer_max]u8 = undefined,
     prefix_len: usize = 0,
     spill: ?retention.Spill = null,
     spill_attempted: bool = false,
@@ -304,34 +304,28 @@ pub const Result = struct {
         std.debug.assert(!self.done and !self.attached);
         self.done = true;
         self.closeRun();
-        var path: ?[]const u8 = null;
-        const has_footer = self.window.omittedAny() and self.profile.retain;
-        if (has_footer) {
+        if (self.window.omittedAny() and self.profile.retain) {
+            var footer: result_footer.Footer = .not_retained;
             if (self.spill) |*spill| {
-                if (spill.alive()) path = file_excerpt.retainedPath(self.results.retention.scratch_path, spill.name(), &self.path_buffer);
-            }
-            if (path == null) {
-                if (self.spill) |*spill| _ = spill.yield();
+                if (spill.alive()) footer = .offered(file_excerpt.retainedPath(self.results.retention.scratch_path, spill.name(), &self.path_buffer));
+                if (footer == .not_retained) _ = spill.yield();
             }
             if (self.capture != null) {
-                const path_footer = excerpt.footer(&.{.{ .label = "output", .path = path }}, true, &self.footer_buffer) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
-                const path_len = path_footer.len;
-                const footer_len = @max(path_len, excerpt.not_retained.len);
-                const required = self.run_len + footer_len + input_parts.Record.byte_length;
-                if (!self.credit.?.reserve(required)) {
-                    if (self.spill) |*spill| _ = spill.yield();
-                    path = null;
-                    const fallback = self.run_len + excerpt.not_retained.len + input_parts.Record.byte_length;
-                    if (!self.credit.?.reserve(fallback)) return .{ .failed = .{ .failure = .{ .capture = error.ScratchCapacityExceeded }, .seal = false } };
-                }
+                const reservation = result_footer.Reservation.first(self.run_len, footer) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
+                const granted = self.credit.?.reserve(reservation.amount);
                 if (comptime @import("builtin").is_test) if (self.test_reserve_hook) |hook| hook(self);
-                if (self.spill) |*spill| {
-                    if (!spill.alive()) path = null;
-                } else path = null;
+                footer = switch (reservation.answered(granted, if (self.spill) |*spill| spill.alive() else false)) {
+                    .write => |kept| kept,
+                    .fallback => |amount| blk: {
+                        if (self.spill) |*spill| _ = spill.yield();
+                        if (!self.credit.?.reserve(amount)) return .{ .failed = .{ .failure = .{ .capture = error.ScratchCapacityExceeded }, .seal = false } };
+                        break :blk .not_retained;
+                    },
+                };
             }
-            self.advertised = path != null;
-            const footer = excerpt.footer(&.{.{ .label = "output", .path = path }}, true, self.run[self.run_len..]) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
-            self.run_len += footer.len;
+            self.advertised = footer == .path;
+            const written = excerpt.footer(&.{footer.retained()}, true, self.run[self.run_len..]) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
+            self.run_len += written.len;
         }
         defer if (self.credit) |*credit| credit.releaseUnused();
         if (self.spill) |*spill| spill.close();
