@@ -7,6 +7,17 @@ from provider_locality import production
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 
+OWN_CUTS = {
+    "session_line.zig": "plain cuts on escaped-byte boundaries so it never splits a \\x01 escape",
+    "session_view.zig": "the feed preview cuts a stored line on grapheme boundaries inside its markup",
+    "skills.zig": "the Agent Skills spec bounds descriptions in characters, not bytes",
+    "transcript_outline.zig": "marks a tool name the Store already cut",
+    "failure_report.zig": "report parts record their own cut flag; the mark is added once on read",
+    "outcome_code.zig": "sizes the stored report, mark included",
+}
+
+GLYPH_WORDS = re.compile(r'glyphs\.text\([^(),]*,\s*"[^"\n]*"\)')
+
 RULES = (
     ("writes a byte-size unit; call byte_size.text", "byte_size.zig",
      re.compile(r'"[^"\n]*\{d\}(?:\.\{d\})? ?(?:B|KB|MB|GB|KiB|MiB|GiB)\b[^"\n]*"')),
@@ -18,8 +29,8 @@ RULES = (
      re.compile(r'if \([^)\n]*(?:unicode|ascii)[^)\n]*\)+\s*(?:"[^"\n]*[…·][^"\n]*"\s*else\s*"[^"\n]*"|"[^"\n]*"\s*else\s*"[^"\n]*[…·][^"\n]*")', re.IGNORECASE)),
     ('ends a word with "..."; write "…" through glyphs.text', None,
      re.compile(r'"[^"\n]*[A-Za-z]\.\.\."')),
-    ("cuts text by hand; call text_cut (cells) or first_line (bytes)", ("glyphs.zig", "text_cut.zig", "first_line.zig"),
-     re.compile(r'(?<!first_line\.)(?<!first_line\.zig"\)\.)\bellipsis\b|(?<!, )"…"')),
+    ("cuts text by hand; call text_cut (cells) or first_line (bytes)", ("glyphs.zig", "text_cut.zig", "first_line.zig") + tuple(OWN_CUTS),
+     re.compile(r'\bellipsis\b|"…"')),
     ('spells a key "Ctrl-X" or "Ctrl+X"; key names read "ctrl+x"', None,
      re.compile(r'"[^"\n]*\b(?:Ctrl[-+]|CTRL[-+]|ctrl-)[A-Za-z][^"\n]*"')),
 )
@@ -51,10 +62,11 @@ def scan(paths, root=SRC):
     for path in paths:
         relative = path.relative_to(root).as_posix()
         code = shipped(path.read_text())
+        words = GLYPH_WORDS.sub(lambda match: " " * len(match.group(0)), code)
         for name, owner, pattern in RULES:
             if relative == owner or (isinstance(owner, tuple) and relative in owner) or (owner is None and name.startswith("ends a word") and relative in DOTS_ALLOWED):
                 continue
-            for match in pattern.finditer(code):
+            for match in pattern.finditer(words if name.startswith("cuts text") else code):
                 line = code.count("\n", 0, match.start()) + 1
                 found.append(f"src/{relative}:{line}: {name}: {match.group(0)}")
     return found

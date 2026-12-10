@@ -1,6 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 
-from display_locality import RULES, shipped, violations
+from display_locality import RULES, scan, shipped, violations
 
 
 class DisplayLocalityTest(unittest.TestCase):
@@ -28,12 +30,17 @@ class DisplayLocalityTest(unittest.TestCase):
         self.assertEqual(code.count("\n"), 10)
 
     def test_cut_rule_sends_hand_cuts_to_the_owners(self):
-        code = shipped('const a = glyphs.of(unicode).ellipsis;\n'
-                       'try out.writeAll("…");\n'
-                       'const b = first_line.ellipsis;\n'
-                       'const c = @import("first_line.zig").ellipsis;\n'
-                       'const d = glyphs.text(unicode, "…");\n')
-        self.assertEqual([code.count("\n", 0, hit.start()) + 1 for hit in RULES[5][2].finditer(code)], [1, 2])
+        source = ('const a = glyphs.of(unicode).ellipsis;\n'
+                  'try out.writeAll("…");\n'
+                  'const b = first_line.ellipsis;\n'
+                  'const c = std.mem.concat(arena, u8, &.{ kept, "…" });\n'
+                  'const d = glyphs.text(unicode, "…");\n'
+                  'const e = glyphs.text(caps.unicode, "Loading…");\n')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "view.zig"
+            path.write_text(source)
+            found = [hit for hit in scan([path], Path(root)) if RULES[5][0] in hit]
+        self.assertEqual([int(hit.split(":")[1]) for hit in found], [1, 2, 3, 4])
 
     def test_glyph_rule_ignores_choices_without_the_dot_or_ellipsis(self):
         code = shipped('const a = if (unicode) "─" else "-";\nconst b = glyphs.text(caps.unicode, "Loading…");\n')
