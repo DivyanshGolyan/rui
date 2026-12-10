@@ -693,7 +693,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 return false;
             };
             slot.borrowed = .of(S.Args, args);
-            if (comptime S.kind == .write and !reads_only and !pass_plan.ridesCommit(refuses(S.expect))) a.store.engine.keepCommitOut();
+            if (comptime S.kind == .write and !reads_only and refuses(S.expect)) a.store.engine.keepCommitOut();
             a.queued += 1;
             return true;
         }
@@ -810,7 +810,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                         .counted => .counted,
                     };
                     const stated = if (S.expect == .counted) entry.target.counted else 0;
-                    switch (pass_plan.writeOutcome(pass_plan.verdict(expected, changed, stated), a.store.engine.commitSent())) {
+                    switch (pass_plan.writeOutcome(expected, changed, stated, a.store.engine.commitSent())) {
                         .ok => {},
                         .fence => return a.store.engine.fenceAfterCommit(),
                         .corrupt => return error.CorruptStore,
