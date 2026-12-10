@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "140x40",
+        "files": {
+          "png": "chat-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "89dfce5fdcffaf3531fbb5c942da3285653314bf",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "87819ed081b995f179e4138462941460885995f04674f1d9876d18edf2004be1"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "46x30",
+        "files": {
+          "png": "chat-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "89dfce5fdcffaf3531fbb5c942da3285653314bf",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "f6979023f8434a53d644a9631fb940247d08aebdf1ef34127de02b0d4711a384"
+      }
+    },
+    {
+      "name": "background-list",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "140x40",
+        "files": {
+          "png": "background-list@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "89dfce5fdcffaf3531fbb5c942da3285653314bf",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "d2ff803a4192450317209c5edba6946e729aa8fee58b618cefabe9fcad54a551"
+      }
+    },
+    {
+      "name": "background-list",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "46x30",
+        "files": {
+          "png": "background-list@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "89dfce5fdcffaf3531fbb5c942da3285653314bf",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "79804c0edcac603f949d4d13ed6b40907edd02ae5bd362de670e1e1582c90f5c"
+      }
+    },
+    {
+      "name": "search-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-open",
+        "size": "140x40",
+        "files": {
+          "png": "search-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "89dfce5fdcffaf3531fbb5c942da3285653314bf",
+        "note": "Search opened from its button: the box holds the only hint, the results area is empty, and the terminal cursor sits in the box.",
+        "cells_sha256": "6830fdb322569f78fb0a6eb6e9b6c7bb23ae1fcfaabef180c00f68dd753300c1"
+      }
+    },
+    {
+      "name": "search-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "search-open",
+        "size": "46x30",
+        "files": {
+          "png": "search-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "89dfce5fdcffaf3531fbb5c942da3285653314bf",
+        "note": "Search opened from its button: the box holds the only hint, the results area is empty, and the terminal cursor sits in the box.",
+        "cells_sha256": "55da29a430ae40816561ac430ccd9286e7d1bae3f94d79a8ebd85a89eaf18083"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
