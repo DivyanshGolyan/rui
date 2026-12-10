@@ -954,7 +954,7 @@ test "an Action's command and stdin lines carry the content mark, so neither can
         },
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"Time limit: 1 min\\nx\",\"timeout_ms\":5000}",
-            .expected = "\n● Probe\n  in /w\n  $ cat\n  Time limit: 5 s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
+            .expected = "\n● Probe\n  in /w\n  $ cat\n  Time limit: 5s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
         },
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"x\\n\",\"timeout_ms\":null}",
