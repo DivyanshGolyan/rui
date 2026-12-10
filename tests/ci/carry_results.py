@@ -35,7 +35,7 @@ def git(*args):
                           env={**os.environ, **IDENTITY}).stdout.strip()
 
 
-def previous(api, repo, branch, run_id, number):
+def previous(api, repo, branch, run_id):
     runs = api(f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&branch={branch}"
                f"&status=completed&per_page={LOOKBACK}")["workflow_runs"]
     for run in runs:
@@ -110,8 +110,7 @@ def main():
         return
     selection = json.loads(Path(args.selection).read_text())
     api, download = github(os.environ["GH_TOKEN"])
-    url, run = previous(api, os.environ["GITHUB_REPOSITORY"], os.environ["HEAD_REF"], int(os.environ["GITHUB_RUN_ID"]),
-                        int(os.environ["PR_NUMBER"]))
+    url, run = previous(api, os.environ["GITHUB_REPOSITORY"], os.environ["HEAD_REF"], int(os.environ["GITHUB_RUN_ID"]))
     result = {"carried": [], "from_run": None}
     if url:
         try:

@@ -62,7 +62,7 @@ def lookup(runs, recorded, expired=()):
         found = int(path.split("/runs/")[1].split("/")[0])
         return {"artifacts": [{"expired": found in expired, "archive_download_url": f"u{found}"}]
                 if found in recorded else []}
-    return carry_results.previous(api, "o/r", "b", 9, 7)
+    return carry_results.previous(api, "o/r", "b", 9)
 
 
 class PreviousTest(unittest.TestCase):
