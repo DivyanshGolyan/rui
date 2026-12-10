@@ -1979,3 +1979,34 @@ test "Session metadata is saved per revision, refused unless a flat object of st
         }
     }.run);
 }
+
+test "a created Session is offered read_image only where its connection's tool results carry images" {
+    const can_read_images = @import("../../os/read_image_file.zig").available;
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]protocol.Codec{ .@"openai-responses/2", .@"openai-chat-completions/1" }) |codec| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                try storage.servedSet().put(.{
+                    .name = connection.Name.parse("image-offer").?,
+                    .label = @import("../../provider_route.zig").Label.parse("Image offer").?,
+                    .route = .endpoint,
+                    .codec = codec,
+                    .web_search = false,
+                });
+                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+                var create = try completeConfiguration("image-offer-create", "", workspace, "unlisted-model");
+                try create.configuration.provider.value.set("image-offer");
+                create.configuration.tools = .{};
+                var receipt: @import("../../creation_receipt.zig").Configuration = undefined;
+                try std.testing.expect(try storage.configureInto(&create, &receipt, .{}) == .accepted);
+                const offered = std.mem.indexOf(u8, receipt.tools.slice(), "read_image") != null;
+                try std.testing.expectEqual(can_read_images and codec != .@"openai-chat-completions/1", offered);
+            }
+        }
+    }.run);
+}

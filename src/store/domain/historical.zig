@@ -152,6 +152,7 @@ pub const HistoricalEntry = struct {
     input: ?HistoricalInput = null,
     requested_model: ?Bounded(model_capability.max_model_bytes) = null,
     producer_wire: ?replay_binding.Wire = null,
+    item_kind: ?OutputItemKind = null,
     source_action: ?SourceAction = null,
     sender: ?Bounded(session_id.max_reference_bytes) = null,
     effort: ?model_capability.ReasoningEffort = null,
@@ -206,6 +207,7 @@ pub const RequestPage = struct {
         resumed,
     } = .none,
     tool_group_scan_after: u64 = 0,
+    tool_group_rewind_floor: u64 = 0,
     tool_group_source_cursor: u64 = 0,
     next_tool_group: ?HistoricalEntry = null,
     next_tool_group_source_id: ?u64 = null,
@@ -361,6 +363,12 @@ pub const RequestPage = struct {
         try self.allocatePage();
         _ = try self.coverage();
         return (try self.ask(.{ .entry = after_position })).entry;
+    }
+
+    pub fn putBackEntry(self: *RequestPage) void {
+        std.debug.assert(self.active and self.output_parts == null);
+        self.active_tool_group_source_id = null;
+        self.active_tool_group_count = 0;
     }
 
     pub fn nextDeclaredTool(self: *RequestPage, declaration: *Declaration, out: *HistoricalTool) !bool {
@@ -1364,8 +1372,9 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
         if (from_cursor and view.tool_group_scan_after == after_position) view.read_ahead = .none else dropReadAhead(view);
     }
     var scan_tool_groups = !view.tool_group_initialized;
-    if (view.tool_group_initialized and after_position < view.tool_group_scan_after) {
-        view.entries_end = 0;
+    const rewound = view.tool_group_initialized and after_position < view.tool_group_scan_after;
+    if (rewound) view.entries_end = 0;
+    if (rewound and after_position < view.tool_group_rewind_floor) {
         view.tool_group_source_cursor = 0;
         view.group_scan = .{};
         view.page.?.groups_end = 0;
@@ -1382,6 +1391,7 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     }
     if (scan_tool_groups) {
         view.tool_group_initialized = false;
+        view.tool_group_rewind_floor = after_position;
         if (try readNextHistoricalToolGroup(a, view, after_position)) |group| {
             view.tool_group_source_cursor = group.source_operation_id;
             if (group.position > after_position) {
@@ -2058,11 +2068,12 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
     var input: ?HistoricalInput = null;
     var requested_model: ?Bounded(model_capability.max_model_bytes) = null;
     var producer_wire: ?replay_binding.Wire = null;
+    var item_kind: ?OutputItemKind = null;
     if (kind == .provider_output) {
         if (row.consistent != true) return error.CorruptStore;
         const model = row.model orelse return error.CorruptStore;
         if (model.len == 0 or row.item_id_digest == null) return error.CorruptStore;
-        _ = std.enums.fromInt(OutputItemKind, row.item_kind orelse return error.CorruptStore) orelse return error.CorruptStore;
+        item_kind = std.enums.fromInt(OutputItemKind, row.item_kind orelse return error.CorruptStore) orelse return error.CorruptStore;
         requested_model = model;
         producer_wire = replay_wire.wireOf(row.provider orelse return error.CorruptStore, row.codec orelse return error.CorruptStore);
     } else {
@@ -2087,6 +2098,7 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
         .kind = kind,
         .requested_model = requested_model,
         .producer_wire = producer_wire,
+        .item_kind = item_kind,
         .sender = row.sender,
         .source_action = if (row.source_action) |action| source: {
             const session = row.source_session orelse return error.CorruptStore;

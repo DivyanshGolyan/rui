@@ -820,6 +820,79 @@ test "complete historical tool-result traversal scales with groups and calls, in
     }.run);
 }
 
+test "rewinding a request page within the current output costs the same work however many tool groups precede it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const one = try measure(case, 1);
+            const many = try measure(case, 20);
+            std.testing.expectEqual(one, many) catch |err| {
+                std.debug.print("visits: {d} {d}\n", .{ one, many });
+                return err;
+            };
+        }
+
+        fn measure(engine: *store_testing.Case, group_count: usize) !usize {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "rewind-config");
+            try submitTestMessage(&storage, &tmp, "rewind-input", "rewind-input", session.slice(), "call");
+            var binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var calls = [_]TestingCall{.{ .item_id = "rewind-item", .name = "unknown", .encoded_call_id = "rewind-call", .decoded_call_id = "rewind-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+            for (0..group_count) |index| {
+                var prefix_buffer: [64]u8 = undefined;
+                try settleCallsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&prefix_buffer, "rewind-metadata-{d}", .{index}), &calls);
+                binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            }
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var position: u64 = 0;
+            var before_output: u64 = 0;
+            var previous: ?HistoricalEntry = null;
+            var groups_seen: usize = 0;
+            const last = while (try view.nextEntry(position)) |entry| {
+                if (entry.kind == .provider_output and (previous == null or previous.?.kind != .provider_output)) before_output = position;
+                previous = entry;
+                position = entry.position;
+                if (entry.kind != .tool_results) continue;
+                groups_seen += 1;
+                if (groups_seen == group_count) break entry;
+                while (try view.nextToolResult()) |_| {}
+            } else return error.TestUnexpectedResult;
+            view.page.putBackEntry();
+            var visits: usize = 0;
+            position = before_output;
+            const again = while (true) {
+                const entry = (try visitEntry(&view, position, &visits)) orelse return error.TestUnexpectedResult;
+                if (entry.kind == .tool_results) break entry;
+                position = entry.position;
+            };
+            try std.testing.expectEqual(last.position, again.position);
+            return visits;
+        }
+
+        fn visitEntry(view: *TestingPage, after_position: u64, visits: *usize) !?HistoricalEntry {
+            while (true) {
+                var bytes: usize = 64 * 1024;
+                var items: usize = 1024;
+                visits.* += 1;
+                const progress = view.page.nextEntryStep(after_position, &bytes, &items) catch |err| {
+                    if (err != error.PageRead) return err;
+                    try view.store.readRequestPage(&view.page);
+                    continue;
+                };
+                switch (progress) {
+                    .pending => {},
+                    .ready => |entry| return if (entry) |value| value.* else null,
+                }
+            }
+        }
+    }.run);
+}
+
 const failed_operations_sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position," ++
     "attempt_ordinal,output_reservation,resolution_code,resolved_at,tool_set_id,context_window) " ++
     "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) " ++

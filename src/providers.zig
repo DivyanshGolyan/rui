@@ -335,7 +335,7 @@ pub const Headers = struct {
         self.credentials = shared_credentials;
         self.credential = shared;
         self.entries[0..3].* = .{
-            .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
+            .{ .name = "authorization", .value = shared.headerValue(.bearer), .sensitive = true, .borrowed = true },
             .{ .name = "chatgpt-account-id", .value = shared.accountId(), .sensitive = true, .borrowed = true },
             .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
@@ -353,7 +353,7 @@ pub const Headers = struct {
         self.credentials = shared_credentials;
         self.credential = shared;
         self.entries[0..2].* = .{
-            .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
+            .{ .name = "authorization", .value = shared.headerValue(.bearer), .sensitive = true, .borrowed = true },
             .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
         self.length = 2;
@@ -367,8 +367,8 @@ pub const Headers = struct {
         self.credential = shared;
         self.entries[0..2].* = .{
             switch (placement) {
-                .bearer => .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
-                .@"x-api-key" => .{ .name = "x-api-key", .value = shared.token(), .sensitive = true, .borrowed = true },
+                .bearer => .{ .name = "authorization", .value = shared.headerValue(placement), .sensitive = true, .borrowed = true },
+                .@"x-api-key" => .{ .name = "x-api-key", .value = shared.headerValue(placement), .sensitive = true, .borrowed = true },
             },
             .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
@@ -651,7 +651,7 @@ test "ChatGPT headers carry the credential, user-agent and FedRAMP fields" {
             for (entries) |entry| try std.testing.expectEqual(entry.name.len + entry.value.len > 16, entry.borrowed);
             const shared = headers.credential.?;
             try std.testing.expectEqualStrings("authorization", entries[0].name);
-            try std.testing.expectEqual(shared.authorization().ptr, entries[0].value.ptr);
+            try std.testing.expectEqual(shared.headerValue(.bearer).ptr, entries[0].value.ptr);
             try std.testing.expectEqualStrings("chatgpt-account-id", entries[1].name);
             try std.testing.expectEqual(shared.accountId().ptr, entries[1].value.ptr);
             try std.testing.expectEqualStrings("user-agent", entries[2].name);

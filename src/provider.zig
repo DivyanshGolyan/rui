@@ -244,12 +244,16 @@ pub const SharedCredential = struct {
 
     const scheme = "Bearer ";
 
-    pub fn authorization(self: *SharedCredential) []const u8 {
-        return self.bytes()[0..self.authorization_len];
+    pub fn headerValue(self: *SharedCredential, placement: connection.Key.Placement) []const u8 {
+        const value = self.authorization();
+        return switch (placement) {
+            .bearer => value,
+            .@"x-api-key" => value[scheme.len..],
+        };
     }
 
-    pub fn token(self: *SharedCredential) []const u8 {
-        return self.authorization()[scheme.len..];
+    fn authorization(self: *SharedCredential) []const u8 {
+        return self.bytes()[0..self.authorization_len];
     }
 
     pub fn accountId(self: *SharedCredential) []const u8 {
@@ -1211,12 +1215,12 @@ test "Transfers presenting one credential share one copy, freed with the last us
     const first = try credentials.share("token-a", "account");
     const second = try credentials.share("token-a", "account");
     try std.testing.expectEqual(first, second);
-    try std.testing.expectEqualStrings("Bearer token-a", first.authorization());
+    try std.testing.expectEqualStrings("Bearer token-a", first.headerValue(.bearer));
     try std.testing.expectEqualStrings("account", first.accountId());
     const refreshed = try credentials.share("token-b", "account");
     const other = try credentials.share("token-a", "other");
     try std.testing.expect(refreshed != first and other != first and other != refreshed);
-    try std.testing.expectEqualStrings("Bearer token-b", refreshed.authorization());
+    try std.testing.expectEqualStrings("Bearer token-b", refreshed.headerValue(.bearer));
     credentials.release(first);
     try std.testing.expectEqual(first, try credentials.share("token-a", "account"));
     credentials.release(first);
