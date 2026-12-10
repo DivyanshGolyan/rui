@@ -40,10 +40,8 @@ pub const in_batch = blk: {
     break :blk " IN (" ++ list ++ ")";
 };
 
-fn openTurnSql(comptime selected: []const u8, comptime joins: []const u8) []const u8 {
-    return "SELECT active.session_ref" ++ selected ++ " FROM turn active " ++ joins ++
-        "WHERE active.session_ref" ++ in_batch ++ " AND active.outcome_code IS NULL GROUP BY active.session_ref";
-}
+const proposal_items = "WHERE item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3";
+const proposal_actions = "LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id AND action.session_ref=item.session_ref AND action.call_ordinal=item.call_ordinal " ++ proposal_items;
 
 pub fn stoppedSql(comptime sessions: []const u8) []const u8 {
     return "stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM command WHERE session_ref" ++ sessions ++ " GROUP BY session_ref)";
@@ -55,28 +53,27 @@ pub fn uncoveredInputSql(comptime sessions: []const u8) []const u8 {
 
 pub const session_facts = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
-        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
         "owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
-        "opened AS (SELECT session_ref,count(*) AS actions FROM action_operation WHERE session_ref" ++ in_batch ++ " AND resolution_code IS NULL GROUP BY session_ref)," ++
-        "selecting AS (" ++ openTurnSql("", "JOIN command source_stop ON source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id ") ++ ")," ++
-        "responded AS (" ++ openTurnSql("", "JOIN model_call response ON response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0 ") ++ ")," ++
-        "proposed AS (" ++ openTurnSql(",count(*) AS proposals,sum(CASE WHEN item.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END) AS unanswered," ++
-        "sum(CASE WHEN item.call_ordinal IS NULL OR (item.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END) AS unbound", "JOIN model_output_item item ON item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3 " ++
-        "LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id AND action.session_ref=item.session_ref AND action.call_ordinal=item.call_ordinal ") ++ ")," ++
-        "called AS (" ++ openTurnSql(",count(*) AS calls", "JOIN model_output_item tool_call ON tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref AND tool_call.call_ordinal IS NOT NULL ") ++ ") " ++
-        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued," ++
+        "opened AS (SELECT session_ref,count(*) AS actions FROM action_operation WHERE session_ref" ++ in_batch ++ " AND resolution_code IS NULL GROUP BY session_ref) " ++
+        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued,queued.last AS queued_last," ++
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
-        "selecting.session_ref IS NOT NULL AS selected,initial.retry_turn_id IS NOT NULL AS retry_start,responded.session_ref IS NOT NULL AS responded," ++
+        "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
+        "initial.retry_turn_id IS NOT NULL AS retry_start," ++
+        "EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0) AS responded," ++
         "current.operation_id IS NOT NULL AND current.session_ref=active.session_ref AS own,current.resolution_code,current.retry_due_at_ms,current.attempt_ordinal," ++
-        "coalesce(proposed.proposals,0) AS proposals,coalesce(called.calls,0) AS calls,coalesce(proposed.unanswered,0) AS unanswered,coalesce(proposed.unbound,0) AS unbound,coalesce(opened.actions,0) AS open_actions " ++
+        "(SELECT count(*) FROM model_output_item item " ++ proposal_items ++ ") AS proposals," ++
+        "(SELECT count(*) FROM model_output_item tool_call WHERE tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref AND tool_call.call_ordinal IS NOT NULL) AS calls," ++
+        "(SELECT coalesce(sum(CASE WHEN item.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unanswered," ++
+        "(SELECT coalesce(sum(CASE WHEN item.call_ordinal IS NULL OR (item.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unbound," ++
+        "coalesce(opened.actions,0) AS open_actions " ++
         "FROM session s " ++
         "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
         "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
         "LEFT JOIN model_call current ON current.operation_id=active.operation_id " ++
         "LEFT JOIN owed ON owed.child_ref=s.session_ref LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
-        "LEFT JOIN selecting ON selecting.session_ref=s.session_ref LEFT JOIN responded ON responded.session_ref=s.session_ref " ++
-        "LEFT JOIN proposed ON proposed.session_ref=s.session_ref LEFT JOIN called ON called.session_ref=s.session_ref LEFT JOIN opened ON opened.session_ref=s.session_ref " ++
+        "LEFT JOIN opened ON opened.session_ref=s.session_ref " ++
         "WHERE s.session_ref" ++ in_batch,
     .Args = Named,
     .Row = SessionRow,
@@ -84,12 +81,9 @@ pub const session_facts = rsql.Read(.{
 });
 
 pub const session_heads = rsql.Read(.{
-    .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
-        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
-        "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
-        "owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref) " ++
-        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued,s.head " ++
-        "FROM session s LEFT JOIN owed ON owed.child_ref=s.session_ref LEFT JOIN queued ON queued.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
+    .sql = "WITH owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref) " ++
+        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,s.head " ++
+        "FROM session s LEFT JOIN owed ON owed.child_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
     .Args = Named,
     .Row = HeadRow,
     .cardinality = .each,
@@ -100,7 +94,6 @@ pub const HeadRow = struct {
     provider: connection.Name,
     importing: bool,
     owed: bool,
-    queued: ?rsql.Positive,
     head: ?rsql.Blob(session_head.encoding.max_bytes),
 
     pub fn stored(row: *const HeadRow) ?session_head.Head {
@@ -113,7 +106,7 @@ pub const HeadRow = struct {
             .provider = null,
             .importing = row.importing,
             .owed = row.owed,
-            .queued = key(row.queued),
+            .queued = if (head.queue) |queue| queue.first else null,
             .turn = if (head.turn) |turn| turn.facts else null,
         };
     }
@@ -125,6 +118,7 @@ pub const SessionRow = struct {
     importing: bool,
     owed: bool,
     queued: ?rsql.Positive,
+    queued_last: ?rsql.Positive,
     operation: ?rsql.Positive,
     turn_id: ?rsql.Positive,
     first_admission_id: ?rsql.Positive,
@@ -171,8 +165,9 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
 }
 
 pub fn headOf(row: *const SessionRow) session_head.Head {
-    const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions };
-    return .{ .open_actions = row.open_actions, .turn = .{
+    const queue: ?session_head.Queue = if (row.queued) |first| .{ .first = first.get(), .last = row.queued_last.?.get() } else null;
+    const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions, .queue = queue };
+    return .{ .open_actions = row.open_actions, .queue = queue, .turn = .{
         .id = row.turn_id.?.get(),
         .first_admission = row.first_admission_id.?.get(),
         .input_cutoff = row.input_cutoff.?.get(),

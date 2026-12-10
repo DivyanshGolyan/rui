@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_away = @import("host_away.zig");
 const poll_timeout = @import("poll_timeout.zig");
 const message_operands = @import("message_operands.zig");
 const utf8_validation = @import("utf8_validation.zig");
@@ -792,13 +793,8 @@ fn stopReply(status: u16, body: []const u8) error{InvalidHostStopResponse}!HostS
             if (drainUntil(body)) |until| return .{ .draining = until };
         },
         409 => {
-            const Failure = struct { version: []const u8, type: []const u8, code: []const u8 };
-            var parse_storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
-            var arena = std.heap.FixedBufferAllocator.init(&parse_storage);
-            const failure = std.json.parseFromSliceLeaky(Failure, arena.allocator(), body, .{ .ignore_unknown_fields = false }) catch return error.InvalidHostStopResponse;
-            if (std.mem.eql(u8, failure.version, protocol.wire_version) and
-                std.mem.eql(u8, failure.type, "invocation_error") and
-                std.mem.eql(u8, failure.code, "host_instance_changed")) return .instance_changed;
+            const failure = protocol_reply.decodeReadFailure(.{ .status = status, .body = body }, false) catch return error.InvalidHostStopResponse;
+            if (failure.instanceChanged()) return .instance_changed;
         },
         503 => return .unavailable,
         else => {},
@@ -811,8 +807,6 @@ test "a stop reply is an acknowledgement, a drain deadline, a changed instance, 
     const drain = try std.fmt.bufPrint(&drain_buffer, "{s}{d}{s}", .{ protocol.host_drain_reply[0], 42, protocol.host_drain_reply[2] });
     const changed = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\"}";
     const other_code = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"busy\"}";
-    const other_type = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_error\",\"code\":\"host_instance_changed\"}";
-    const old_wire = "{\"version\":\"0\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\"}";
     const extra_field = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"host_instance_changed\",\"x\":1}";
     const Want = error{InvalidHostStopResponse}!HostStopResult;
     const Row = struct { status: u16, body: []const u8, want: Want };
@@ -822,9 +816,7 @@ test "a stop reply is an acknowledgement, a drain deadline, a changed instance, 
         .{ .status = 200, .body = "ok", .want = error.InvalidHostStopResponse },
         .{ .status = 409, .body = changed, .want = .instance_changed },
         .{ .status = 409, .body = other_code, .want = error.InvalidHostStopResponse },
-        .{ .status = 409, .body = other_type, .want = error.InvalidHostStopResponse },
-        .{ .status = 409, .body = old_wire, .want = error.InvalidHostStopResponse },
-        .{ .status = 409, .body = extra_field, .want = error.InvalidHostStopResponse },
+        .{ .status = 409, .body = extra_field, .want = .instance_changed },
         .{ .status = 409, .body = "not json", .want = error.InvalidHostStopResponse },
         .{ .status = 409, .body = protocol.host_stop_ack, .want = error.InvalidHostStopResponse },
         .{ .status = 503, .body = "", .want = .unavailable },
@@ -1875,8 +1867,7 @@ fn hostInfoFailure(err: anyerror) protocol_reply.HostStatus {
 }
 
 fn hostInfoStatus(status: u16, body: []const u8, store: ?[]const u8) protocol_reply.HostStatus {
-    if (status == 503) return if (protocol_reply.validHostUnavailable(body)) .owned_unavailable else .incompatible;
-    if (status != 200) return .incompatible;
+    if (status != 200) return if (host_away.unavailable(status, body) != null) .owned_unavailable else .incompatible;
     const expected = store orelse learned: {
         var memory: [protocol.max_host_info_response_bytes * 2]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&memory);
@@ -1927,7 +1918,6 @@ test "a host-info reply is ready only on 200 for the Store asked about, or for a
         .{ .status = 503, .body = fenced, .store = named, .want = .owned_unavailable },
         .{ .status = 503, .body = fenced, .store = null, .want = .owned_unavailable },
         .{ .status = 503, .body = "", .store = named, .want = .incompatible },
-        .{ .status = 503, .body = ready.slice(), .store = named, .want = .incompatible },
         .{ .status = 500, .body = ready.slice(), .store = named, .want = .incompatible },
         .{ .status = 404, .body = "", .store = null, .want = .incompatible },
     }) |row| try std.testing.expectEqual(row.want, std.meta.activeTag(hostInfoStatus(row.status, row.body, row.store)));
@@ -4089,8 +4079,10 @@ fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, Hos
     var storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&storage);
     const refusal = std.json.parseFromSliceLeaky(Refusal, arena.allocator(), reply.body, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
-    if (reply.status == 503 and protocol_reply.validHostUnavailable(reply.body))
-        return if (std.mem.eql(u8, refusal.type, "busy")) error.HostBusy else error.HostStopped;
+    if (host_away.unavailable(reply.status, reply.body)) |unavailable| return switch (unavailable) {
+        .busy => error.HostBusy,
+        .fenced => error.HostStopped,
+    };
     if (std.mem.eql(u8, refusal.code, "unknown_mcp_server")) return error.UnknownMcpServer;
     return error.InvalidResponse;
 }

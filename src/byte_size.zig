@@ -1,14 +1,45 @@
 const std = @import("std");
 
-pub fn kilobytes(bytes: u64, buffer: *[24]u8) []const u8 {
-    const tenths = (bytes +| 50) / 100;
-    if (tenths < 100) return std.fmt.bufPrint(buffer, "{d}.{d} KB", .{ tenths / 10, tenths % 10 }) catch unreachable;
-    return std.fmt.bufPrint(buffer, "{d} KB", .{(bytes +| 500) / 1000}) catch unreachable;
+const units = [_][]const u8{ "B", "KB", "MB", "GB", "TB", "PB", "EB" };
+
+pub const max_text_bytes = std.fmt.count("{d}", .{std.math.maxInt(u64)}) + " KB".len;
+
+pub fn text(bytes: u64, buffer: *[max_text_bytes]u8) []const u8 {
+    var unit: usize = 0;
+    var scale: u128 = 1;
+    while (unit + 1 < units.len and rounded(bytes, scale, 1) >= 1024) : (unit += 1) scale *= 1024;
+    const tenths = rounded(bytes, scale, 10);
+    if (unit != 0 and tenths < 100) return std.fmt.bufPrint(buffer, "{d}.{d} {s}", .{ tenths / 10, tenths % 10, units[unit] }) catch unreachable;
+    return std.fmt.bufPrint(buffer, "{d} {s}", .{ rounded(bytes, scale, 1), units[unit] }) catch unreachable;
 }
 
-test "sizes are thousands of bytes with one decimal below 9.95" {
-    var buffer: [24]u8 = undefined;
-    for ([_]struct { u64, []const u8 }{ .{ 9, "0.0 KB" }, .{ 1_025, "1.0 KB" }, .{ 1_049, "1.0 KB" }, .{ 1_050, "1.1 KB" }, .{ 9_949, "9.9 KB" }, .{ 9_950, "10 KB" }, .{ 10_499, "10 KB" }, .{ 10_500, "11 KB" }, .{ 65_536, "66 KB" }, .{ std.math.maxInt(u64), "18446744073709551 KB" } }) |case| {
-        try std.testing.expectEqualStrings(case[1], kilobytes(case[0], &buffer));
+fn rounded(bytes: u64, scale: u128, parts: u128) u128 {
+    return (@as(u128, bytes) * parts + scale / 2) / scale;
+}
+
+test "sizes count in 1024s, step up a unit before showing 1024, and keep one decimal below ten" {
+    var buffer: [max_text_bytes]u8 = undefined;
+    const kib = 1024;
+    const mib = 1024 * kib;
+    const gib = 1024 * mib;
+    for ([_]struct { u64, []const u8 }{
+        .{ 0, "0 B" },
+        .{ 9, "9 B" },
+        .{ 1023, "1023 B" },
+        .{ 1024, "1.0 KB" },
+        .{ 1075, "1.0 KB" },
+        .{ 1076, "1.1 KB" },
+        .{ 10 * kib - 52, "9.9 KB" },
+        .{ 10 * kib - 51, "10 KB" },
+        .{ 65_536, "64 KB" },
+        .{ 245_012, "239 KB" },
+        .{ mib - 512, "1.0 MB" },
+        .{ 1_500_000, "1.4 MB" },
+        .{ 38 * mib, "38 MB" },
+        .{ gib - 1, "1.0 GB" },
+        .{ gib + gib / 2, "1.5 GB" },
+        .{ std.math.maxInt(u64), "16 EB" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], text(case[0], &buffer));
     }
 }

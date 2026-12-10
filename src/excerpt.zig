@@ -147,7 +147,9 @@ pub fn allot(lengths: []const u64, total: usize, out: []usize) void {
 
 pub const Retained = struct { label: []const u8, path: ?[]const u8 };
 
-pub fn footer(truncated: []const Retained, retain: bool, out: []u8) error{ TooManyRetained, InvalidRetainedLabel, RetainedPathTooLong, FooterBufferTooSmall }![]const u8 {
+pub const FooterError = error{ TooManyRetained, InvalidRetainedLabel, RetainedPathTooLong, FooterBufferTooSmall };
+
+pub fn footer(truncated: []const Retained, retain: bool, out: []u8) FooterError![]const u8 {
     if (truncated.len > max_retained) return error.TooManyRetained;
     var required: usize = 1;
     for (truncated) |item| {

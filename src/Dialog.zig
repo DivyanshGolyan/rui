@@ -55,11 +55,24 @@ pub const Edges = struct {
     leave: []const u8 = "",
 };
 
+pub const Spot = struct {
+    row: u16,
+    col: u16,
+    width: u16,
+
+    pub fn contains(self: Spot, row: i16, col: i16) bool {
+        return row == self.row and col >= self.col and col < @as(i32, self.col) + self.width;
+    }
+};
+
+pub const leave_key = "esc";
+
 pub const Hold = struct {
     page: ?u32 = null,
     screen: vxfw.Size = .{},
     box: vxfw.Size = .{},
     top: u16 = 0,
+    leave: ?Spot = null,
 
     pub fn lay(self: *Hold, ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size, edges: Edges, page: u32) std.mem.Allocator.Error!vxfw.Surface {
         if (self.page != page or !std.meta.eql(self.screen, size)) self.* = .{ .page = page, .screen = size, .top = @intCast(origin(size, content.size).row) };
@@ -67,6 +80,7 @@ pub const Hold = struct {
         const room_bottom = size.height - if (framed(size)) inset.height else 0;
         self.top = @min(self.top, room_bottom -| self.box.height);
         const at: vxfw.RelativePoint = .{ .row = self.top, .col = origin(size, self.box).col };
+        self.leave = leaveSpot(ctx, self.box, size, edges, at);
         if (std.meta.eql(content.size, self.box)) return layAt(ctx, owner, look, content, size, edges, at);
         var held = try vxfw.Surface.init(ctx.cell_arena, owner, self.box);
         @memset(held.buffer, .{ .style = look.ground });
@@ -77,6 +91,14 @@ pub const Hold = struct {
         return layAt(ctx, owner, look, held, size, edges, at);
     }
 };
+
+fn leaveSpot(ctx: vxfw.DrawContext, box: vxfw.Size, size: vxfw.Size, edges: Edges, at: vxfw.RelativePoint) ?Spot {
+    if (!framed(size) or !std.mem.endsWith(u8, edges.leave, leave_key)) return null;
+    const leave = cell_line.fit(ctx, edges.leave, box.width);
+    if (leave.text.len != edges.leave.len) return null;
+    const key: u16 = @intCast(ctx.stringWidth(leave_key));
+    return .{ .row = @intCast(at.row + box.height + inset.height - 1), .col = @intCast(at.col + box.width - key), .width = key };
+}
 
 fn layAt(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size, edges: Edges, at: vxfw.RelativePoint) std.mem.Allocator.Error!vxfw.Surface {
     var cover = try vxfw.Surface.init(ctx.cell_arena, owner, size);
@@ -242,4 +264,28 @@ test "A dialog's content sits centred on the screen, and its box reaches three c
         try std.testing.expectEqual(vxfw.RelativePoint{ .row = row.at.row - 2, .col = row.at.col - 3 }, box.origin);
         try std.testing.expectEqual(vxfw.Size{ .width = row.content.width + 6, .height = row.content.height + 4 }, box.surface.size);
     }
+}
+
+test "A held dialog's leave spot covers the esc on its bottom edge, and there is none without a frame or an esc" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const blank: vxfw.Text = .{ .text = "" };
+    for ([_]Edges{ .{ .title = "Settings", .leave = "esc" }, .{ .title = "Settings", .leave = "tab · esc" }, .{ .title = "Settings" } }) |edges| for ([_]vxfw.Size{ .{ .width = 30, .height = 9 }, .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| {
+        const ctx: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = size.width, .height = size.height }, .cell_size = .{} };
+        const content = try vxfw.Surface.init(a, blank.widget(), .{ .width = bound(size).width, .height = 4 });
+        var hold: Hold = .{};
+        const layer = try hold.lay(ctx, blank.widget(), .of(.{ .unicode = true }), content, size, edges, 0);
+        const spot = hold.leave orelse {
+            try std.testing.expect(!framed(size) or edges.leave.len == 0);
+            continue;
+        };
+        try std.testing.expect(framed(size) and edges.leave.len > 0);
+        const card_at = layer.children[1].origin;
+        for (leave_key, 0..) |byte, i| {
+            const cell = layer.children[1].surface.readCell(@intCast(spot.col + i - @as(usize, @intCast(card_at.col))), @intCast(spot.row - @as(usize, @intCast(card_at.row))));
+            try std.testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
+        }
+        try std.testing.expect(spot.contains(@intCast(spot.row), @intCast(spot.col)) and !spot.contains(@intCast(spot.row), @intCast(spot.col + spot.width)));
+    };
 }

@@ -478,6 +478,32 @@ fn matchInput(target: @FieldType(Target, "message"), form: InputForm, bytes: u64
 pub fn validateInvocationDiagnostic(current_version: []const u8, status: u16, version: []const u8, diagnostic: InvocationDiagnostic) error{InvalidResponse}!void {
     if (status == 200 or !std.mem.eql(u8, version, current_version) or diagnostic.type.len == 0 or diagnostic.code.len == 0) return error.InvalidResponse;
     if (diagnostic.code.eql("canonical_store_failure") and (status != 500 or !diagnostic.type.eql("invocation_error"))) return error.InvalidResponse;
+    if (diagnostic.code.eql(instance_changed_code) and !diagnostic.type.eql("invocation_error")) return error.InvalidResponse;
+}
+
+test "an invocation diagnostic is valid only off 200, on this wire, named, and with the type its code demands" {
+    const current = @import("protocol.zig").wire_version;
+    const Row = struct { status: u16, version: []const u8, type: []const u8, code: []const u8, valid: bool };
+    for ([_]Row{
+        .{ .status = 503, .version = current, .type = "busy", .code = "ordinary_capacity_exhausted", .valid = true },
+        .{ .status = 200, .version = current, .type = "busy", .code = "ordinary_capacity_exhausted", .valid = false },
+        .{ .status = 503, .version = stale, .type = "busy", .code = "ordinary_capacity_exhausted", .valid = false },
+        .{ .status = 503, .version = current, .type = "", .code = "ordinary_capacity_exhausted", .valid = false },
+        .{ .status = 503, .version = current, .type = "busy", .code = "", .valid = false },
+        .{ .status = 500, .version = current, .type = "invocation_error", .code = "canonical_store_failure", .valid = true },
+        .{ .status = 503, .version = current, .type = "invocation_error", .code = "canonical_store_failure", .valid = false },
+        .{ .status = 500, .version = current, .type = "busy", .code = "canonical_store_failure", .valid = false },
+        .{ .status = 409, .version = current, .type = "invocation_error", .code = instance_changed_code, .valid = true },
+        .{ .status = 409, .version = current, .type = "host_error", .code = instance_changed_code, .valid = false },
+        .{ .status = 409, .version = current, .type = "busy", .code = instance_changed_code, .valid = false },
+        .{ .status = 409, .version = current, .type = "invocation_error", .code = "wrong_store_identity", .valid = true },
+    }) |row| {
+        var diagnostic: InvocationDiagnostic = .{ .type = .{}, .code = .{} };
+        try diagnostic.type.set(row.type);
+        try diagnostic.code.set(row.code);
+        const got = validateInvocationDiagnostic(current, row.status, row.version, diagnostic);
+        if (row.valid) try got else try std.testing.expectError(error.InvalidResponse, got);
+    }
 }
 
 const stale = "6";
@@ -927,6 +953,9 @@ test "ADM-19 a reply confirms only the captured command" {
     }
 }
 
+pub const fenced_code = "dispatch_fenced";
+pub const instance_changed_code = "host_instance_changed";
+
 pub const ReadFailure = struct {
     status: u16,
     diagnostic: InvocationDiagnostic,
@@ -936,7 +965,11 @@ pub const ReadFailure = struct {
     }
 
     pub fn fenced(self: ReadFailure) bool {
-        return self.status == 503 and self.diagnostic.code.eql("dispatch_fenced");
+        return self.status == 503 and self.diagnostic.code.eql(fenced_code);
+    }
+
+    pub fn instanceChanged(self: ReadFailure) bool {
+        return self.status == 409 and self.diagnostic.code.eql(instance_changed_code);
     }
 
     pub fn write(self: ReadFailure, out: *std.Io.Writer) !void {
@@ -950,7 +983,7 @@ pub const ReadFailure = struct {
     }
 };
 
-test "a read failure writes the Host's type and code as escaped line text, and knows a fenced dispatch" {
+test "a read failure writes the Host's type and code as escaped line text" {
     var failure: ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
     try failure.diagnostic.type.set("busy");
     var bytes: [1024]u8 = undefined;
@@ -962,12 +995,26 @@ test "a read failure writes the Host's type and code as escaped line text, and k
         var out = std.Io.Writer.fixed(&bytes);
         try failure.write(&out);
         try std.testing.expectEqualStrings(case[1], out.buffered());
-        try std.testing.expect(!failure.fenced());
     }
-    try failure.diagnostic.code.set("dispatch_fenced");
-    try std.testing.expect(failure.fenced());
-    failure.status = 500;
-    try std.testing.expect(!failure.fenced());
+}
+
+test "a read failure is fenced only on a 503 naming the fence, and an instance change only on a 409 naming it" {
+    const Row = struct { status: u16, code: []const u8, fenced: bool, changed: bool };
+    for ([_]Row{
+        .{ .status = 503, .code = "dispatch_fenced", .fenced = true, .changed = false },
+        .{ .status = 500, .code = "dispatch_fenced", .fenced = false, .changed = false },
+        .{ .status = 409, .code = "dispatch_fenced", .fenced = false, .changed = false },
+        .{ .status = 503, .code = "classification_capacity_exhausted", .fenced = false, .changed = false },
+        .{ .status = 409, .code = "host_instance_changed", .fenced = false, .changed = true },
+        .{ .status = 503, .code = "host_instance_changed", .fenced = false, .changed = false },
+        .{ .status = 400, .code = "host_instance_changed", .fenced = false, .changed = false },
+        .{ .status = 409, .code = "wrong_store_identity", .fenced = false, .changed = false },
+    }) |row| {
+        var failure: ReadFailure = .{ .status = row.status, .diagnostic = .{ .type = .{}, .code = .{} } };
+        try failure.diagnostic.code.set(row.code);
+        try std.testing.expectEqual(row.fenced, failure.fenced());
+        try std.testing.expectEqual(row.changed, failure.instanceChanged());
+    }
 }
 
 test "only an answer says whether the Host admitted a mutation" {

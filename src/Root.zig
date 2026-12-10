@@ -338,6 +338,8 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         @import("widgets/Hover.zig").keyPressed();
         ctx.redraw = true;
     }
+    if (routed == .mouse and routed.mouse.button == .left and routed.mouse.type == .press) if (self.settings_hold.leave) |spot| if (spot.contains(routed.mouse.row, routed.mouse.col))
+        return capture(raw, ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
     const searching = if (self.search) |search| search.presentation() != null else false;
     if (searching and self.input.onMain() and !self.input.listFocused() and self.session != null and !self.input.inPaste() and routed == .key_press and !self.facts(routed.key_press).frame.isModal() and @import("keypress.zig").named(routed.key_press) == .escape) {
         if (self.overview_keys) |keys| {
@@ -757,7 +759,7 @@ fn containsWidget(surface: vxfw.Surface, target: vxfw.Widget) bool {
     return false;
 }
 
-test "App root opens settings in both layouts and Escape closes the choice, then the page" {
+test "App root opens settings in both layouts and Escape, or a click on the edge's esc, closes the choice, then the page" {
     const Backend = struct {
         fn read(_: *anyopaque) !@import("preferences.zig").Values {
             return .{};
@@ -816,8 +818,10 @@ test "App root opens settings in both layouts and Escape closes the choice, then
         root.settings_page.select(.keys);
         try root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(root.settings_page.shown.referenceOpen());
+        _ = try root.widget().draw(draw_context);
+        const leave = root.settings_hold.leave.?;
         ctx.phase = .capturing;
-        try root.widget().captureEvent(&ctx, escape);
+        try root.widget().captureEvent(&ctx, .{ .mouse = .{ .row = @intCast(leave.row), .col = @intCast(leave.col + leave.width - 1), .button = .left, .mods = .{}, .type = .press } });
         try std.testing.expect(!root.settings_page.shown.referenceOpen());
         try std.testing.expect(root.input.layer.settingsOpen());
         try std.testing.expect(root.session == null);

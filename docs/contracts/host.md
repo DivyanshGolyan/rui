@@ -29,11 +29,11 @@ Clients never auto-start a Host or touch SQLite.
 For this release the residual race is a previous-release Host that creates `rui.lock` after the ownership check, since it does not take the directory's lock; so a previous-release Host must not share a MySQL Store with a current Host.
 Interface directories rely on OS temp cleaners deleting only regular files and old empty directories (macOS clean-tmps and tmp_cleaner; systemd-tmpfiles spares live sockets and, from v242, locked directories); a Host stalled between claim and bind for a cleaner's whole age fails with `EndpointLost`.
 
-The `store` row owns a MySQL Store: open raises its `epoch`, and every write transaction first advances `commit_seq` only where both match what this Host last saw, so a Host that lost the Store fails its next write.
+The `store` row owns a MySQL Store: open raises its `epoch`, and every write transaction's one ownership check, sent right before its COMMIT, advances `commit_seq` only where both match what this Host last saw and fails otherwise, so a Host that lost the Store saves nothing more. The same statement saves the identity marks the transaction took.
 `GET_LOCK` only refuses a second Host on the same database early.
 One MySQL server must be the one writer: multi-primary topologies, where `GET_LOCK` is local to a member, are unsupported.
 Every message sets its own session settings and relies on none left by an earlier one.
-Row counts are checked inside the message, so COMMIT never saves past a wrong count.
+Row counts are checked as results are read, and the server runs no check of its own besides the fence. A write whose wrong count is a refusal its caller handles never shares its message with COMMIT, so the refusal saves nothing. A write whose wrong count means a corrupt Store may share it; if COMMIT already ran, the Store fences and the save stands.
 A failed post-commit survey read fences, and the commit stands.
 While the execution loop holds more than one Session's work, its Accesses share one transaction across the passes that keep finding work, at most 16 (so a lost transaction loses at most 16 model responses), and a launch's durability ticket waits for that transaction's COMMIT: no model request, tool launch or client reply happens before the facts it depends on commit.
 A connection lost with writes unsaved, outside a rerun the queue can still make, reconnects instead of fencing when the owner row is unchanged: the unsaved transaction is given up, the loop drops every launch and preparation it built on it, and dispatch redoes that work from the Store, at least once, so a model call may be sent again; an owner row that moved still fences.

@@ -1479,7 +1479,7 @@ test "an Activity page costs the same steps after 10 or 10,000 earlier rows, in 
                 sequence_to_first_argument ++
                 "SELECT value,?2,value,value,value,'completed',?3+4*(value-1)+3,1 FROM sequence", .{ history, session.slice(), start });
             try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+4*?1", .{history});
-            try store_core.reloadIdentitiesForTesting(&storage);
+            try store_testing.reloadIdentities(&storage);
             const tail = (try store_core.readSessionForTesting(&storage, session.slice())).?.next_position;
             try submitTestMessage(&storage, &tmp, "cost-input", "input", session.slice(), "propose");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1533,7 +1533,7 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,value+1000000,?4,?3+value-1,1,?5,2 FROM sequence", .{ history, session.slice(), start, content, peer.slice() });
             try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+?1 WHERE session_ref=?2", .{ history, session.slice() });
-            try store_core.reloadIdentitiesForTesting(&storage);
+            try store_testing.reloadIdentities(&storage);
             var request: protocol.ActivityPage = .{ .direction = .backward, .kinds = .initOne(.admission), .limit = 1 };
             try request.session.set(session.slice());
             const counter = TwinRounds.start(&storage);
@@ -1574,7 +1574,7 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,1000+value,1000+value,1000+value,'cancelled',?3+3*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start });
             try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+3*?1 WHERE session_ref=?2", .{ history, session.slice() });
-            try store_core.reloadIdentitiesForTesting(&storage);
+            try store_testing.reloadIdentities(&storage);
             try submitTestMessage(&storage, &tmp, "forward-third", "third", session.slice(), "third");
             var request: protocol.ActivityPage = .{ .position = first, .kinds = .initOne(.admission), .limit = 1 };
             try request.session.set(session.slice());
@@ -1607,7 +1607,7 @@ test "a one-row page of a person's Messages costs the same steps past 100 or 10,
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,value+1000000,?4,?3+value-1,1,1 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+?1 WHERE session_ref=?2", .{ history, session.slice() });
-            try store_core.reloadIdentitiesForTesting(&storage);
+            try store_testing.reloadIdentities(&storage);
             try submitTestMessage(&storage, &tmp, "waiting-newest", "newest", session.slice(), "newest");
             var request: protocol.ActivityPage = .{ .direction = .backward, .kinds = .initOne(.admission), .limit = 1 };
             try request.session.set(session.slice());

@@ -5,9 +5,12 @@ const turn_policy = @import("turn_policy.zig");
 pub const Head = struct {
     turn: ?Turn = null,
     open_actions: u64 = 0,
+    queue: ?Queue = null,
 
     pub const idle: Head = .{};
 };
+
+pub const Queue = struct { first: u64, last: u64 };
 
 pub const Turn = struct {
     id: u64,
@@ -31,6 +34,8 @@ pub const Event = union(enum) {
     call_backgrounded: struct { operation: u64 },
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
+    input_admitted: struct { admission: u64 },
+    inputs_taken: struct { through: u64 },
 };
 
 pub fn proposed(operation: u64, call: bool) ?Event {
@@ -110,8 +115,24 @@ pub fn transition(head: Head, event: Event) Head {
         .turn_selected => |selected| if (next.turn) |*turn| if (turn.id == selected.turn) {
             turn.facts.selected = true;
         },
+        .input_admitted => |admitted| next.queue = if (next.queue) |queue|
+            .{ .first = @min(queue.first, admitted.admission), .last = @max(queue.last, admitted.admission) }
+        else
+            .{ .first = admitted.admission, .last = admitted.admission },
+        .inputs_taken => |taken| if (next.queue) |queue| if (queue.last <= taken.through) {
+            next.queue = null;
+        },
     }
     return next;
+}
+
+pub fn knows(head: Head, event: Event) bool {
+    const taken = switch (event) {
+        .inputs_taken => |taken| taken,
+        else => return true,
+    };
+    const queue = head.queue orelse return true;
+    return queue.last <= taken.through or queue.first > taken.through;
 }
 
 pub fn openActions(head: ?Head) ?bool {
@@ -158,8 +179,8 @@ pub const Claim = union(enum) {
             .forget => if (claim == .underived) .underived else .forgotten,
             .stated => |event| switch (claim) {
                 .unread => .unread_moved,
-                .folded => |folded| .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } },
-                .derived => |head| .{ .derived = transition(head, event) },
+                .folded => |folded| if (knows(folded.state, event)) .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } } else .forgotten,
+                .derived => |head| if (knows(head, event)) .{ .derived = transition(head, event) } else .forgotten,
                 .unread_moved, .underived, .forgotten, .checking => claim,
             },
         };
@@ -193,17 +214,19 @@ pub const Claim = union(enum) {
 };
 
 pub const encoding = struct {
-    pub const version: u8 = 2;
-    pub const max_bytes = turn_end + 8;
+    pub const version: u8 = 3;
+    pub const max_bytes = header + turn_bytes + 8 + 16;
     pub const room = 255;
-    pub const idle_bytes = [2]u8{ version, 0 };
-    const turn_end = 3 + 10 * 8;
+    pub const idle_bytes = [header]u8{ version, 0, 0 };
+    const header = 3;
+    const turn_bytes = 1 + 10 * 8;
 
     comptime {
         std.debug.assert(max_bytes <= room);
     }
 
-    const Flag = enum(u3) { open, continues, selected, retry_start, responded, current, retry_due, actions };
+    const Flag = enum(u3) { open, continues, selected, retry_start, responded, current, retry_due };
+    const Extra = enum(u3) { actions, queue };
 
     pub const Bytes = struct {
         buffer: [max_bytes]u8 = undefined,
@@ -212,18 +235,26 @@ pub const encoding = struct {
         pub fn slice(bytes: *const Bytes) []const u8 {
             return bytes.buffer[0..bytes.len];
         }
+
+        fn number(bytes: *Bytes, value: u64) void {
+            std.mem.writeInt(u64, bytes.buffer[bytes.len..][0..8], value, .little);
+            bytes.len += 8;
+        }
     };
 
     pub fn encode(head: Head) Bytes {
         var out: Bytes = .{};
-        out.buffer[0] = version;
-        out.buffer[1] = 0;
-        out.len = 2;
+        out.buffer[0..header].* = idle_bytes;
+        out.len = header;
         if (head.turn) |turn| encodeTurn(turn, &out);
         if (head.open_actions != 0) {
-            out.buffer[1] |= bit(.actions);
-            std.mem.writeInt(u64, out.buffer[out.len..][0..8], head.open_actions, .little);
-            out.len += 8;
+            out.buffer[2] |= extra(.actions);
+            out.number(head.open_actions);
+        }
+        if (head.queue) |queue| {
+            out.buffer[2] |= extra(.queue);
+            out.number(queue.first);
+            out.number(queue.last);
         }
         return out;
     }
@@ -239,33 +270,44 @@ pub const encoding = struct {
         if (facts.current != null) flags |= bit(.current);
         if (current.retry_due_at_ms != null) flags |= bit(.retry_due);
         out.buffer[1] = flags;
-        out.buffer[2] = resolutionByte(current.resolution);
+        out.buffer[header] = resolutionByte(current.resolution);
+        out.len = header + 1;
         const numbers = [_]u64{ turn.id, turn.first_admission, turn.input_cutoff, facts.operation, current.retry_due_at_ms orelse 0, current.attempt_ordinal, current.proposals, current.calls, current.unanswered, current.unbound };
-        for (numbers, 0..) |number, index| std.mem.writeInt(u64, out.buffer[3 + index * 8 ..][0..8], number, .little);
-        out.len = turn_end;
+        for (numbers) |number| out.number(number);
     }
 
     pub fn decode(bytes: []const u8) ?Head {
-        if (bytes.len < 2 or bytes[0] != version) return null;
+        if (bytes.len < header or bytes[0] != version) return null;
         const flags = bytes[1];
+        const extras = bytes[2];
         const open = flags & bit(.open) != 0;
-        const actions = flags & bit(.actions) != 0;
-        const end: usize = if (open) turn_end else 2;
-        if (bytes.len != end + @as(usize, if (actions) 8 else 0)) return null;
+        if (flags & 0x80 != 0 or (!open and flags != 0)) return null;
+        if (extras & ~(extra(.actions) | extra(.queue)) != 0) return null;
+        const actions = extras & extra(.actions) != 0;
+        const queued = extras & extra(.queue) != 0;
+        const turn_end: usize = header + @as(usize, if (open) turn_bytes else 0);
+        if (bytes.len != turn_end + @as(usize, if (actions) 8 else 0) + @as(usize, if (queued) 16 else 0)) return null;
         var head: Head = .idle;
+        if (open) head.turn = decodeTurn(flags, bytes[header..turn_end][0..turn_bytes]) orelse return null;
+        var at = turn_end;
         if (actions) {
-            head.open_actions = std.mem.readInt(u64, bytes[end..][0..8], .little);
+            head.open_actions = std.mem.readInt(u64, bytes[at..][0..8], .little);
             if (head.open_actions == 0) return null;
+            at += 8;
         }
-        if (!open) return if (flags & ~bit(.actions) == 0) head else null;
-        head.turn = decodeTurn(flags, bytes[0..turn_end]) orelse return null;
+        if (queued) {
+            const first = std.mem.readInt(u64, bytes[at..][0..8], .little);
+            const last = std.mem.readInt(u64, bytes[at + 8 ..][0..8], .little);
+            if (first == 0 or first > last) return null;
+            head.queue = .{ .first = first, .last = last };
+        }
         return head;
     }
 
-    fn decodeTurn(flags: u8, bytes: *const [turn_end]u8) ?Turn {
-        const resolution = resolutionOf(bytes[2]) orelse return null;
+    fn decodeTurn(flags: u8, bytes: *const [turn_bytes]u8) ?Turn {
+        const resolution = resolutionOf(bytes[0]) orelse return null;
         var numbers: [10]u64 = undefined;
-        for (&numbers, 0..) |*number, index| number.* = std.mem.readInt(u64, bytes[3 + index * 8 ..][0..8], .little);
+        for (&numbers, 0..) |*number, index| number.* = std.mem.readInt(u64, bytes[1 + index * 8 ..][0..8], .little);
         const has = struct {
             fn flag(all: u8, comptime which: Flag) bool {
                 return all & bit(which) != 0;
@@ -297,6 +339,10 @@ pub const encoding = struct {
 
     fn bit(comptime flag: Flag) u8 {
         return @as(u8, 1) << @backingInt(flag);
+    }
+
+    fn extra(comptime which: Extra) u8 {
+        return @as(u8, 1) << @backingInt(which);
     }
 
     fn resolutionByte(resolution: readiness_rule.Resolution) u8 {
@@ -511,11 +557,13 @@ test "a claim knows its Session's open Actions only once it holds a head" {
 }
 
 test "every head survives its encoding, and bytes of another version or shape are not a head" {
-    var heads = [_]Head{ Head.idle, openHead(), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = .tool_proposals } }), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = null } }), .{ .open_actions = 3 }, openHead() };
+    var heads = [_]Head{ Head.idle, openHead(), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = .tool_proposals } }), transition(openHead(), .{ .resolved = .{ .operation = 40, .code = null } }), .{ .open_actions = 3 }, openHead(), .{ .queue = .{ .first = 7, .last = 7 } }, openHead() };
     heads[1].turn.?.facts.continues = true;
     heads[1].turn.?.facts.selected = true;
     heads[2].turn.?.facts.current = null;
     heads[5].open_actions = std.math.maxInt(u64);
+    heads[7].open_actions = 2;
+    heads[7].queue = .{ .first = 9, .last = std.math.maxInt(u64) };
     for (heads) |head| {
         const bytes = encoding.encode(head);
         try std.testing.expectEqual(@as(?Head, head), encoding.decode(bytes.slice()));
@@ -530,7 +578,54 @@ test "every head survives its encoding, and bytes of another version or shape ar
     no_actions.buffer[2] = 0;
     try std.testing.expectEqual(@as(?Head, null), encoding.decode(no_actions.slice()));
     try std.testing.expectEqual(@as(?Head, null), encoding.decode(no_actions.slice()[0..9]));
-    var bad = encoding.encode(openHead());
-    bad.buffer[2] = 200;
-    try std.testing.expectEqual(@as(?Head, null), encoding.decode(bad.slice()));
+    const rejected = [_]struct { at: usize, byte: u8 }{
+        .{ .at = 1, .byte = 0x81 },
+        .{ .at = 2, .byte = 0x84 },
+        .{ .at = 3, .byte = 200 },
+    };
+    for (rejected) |change| {
+        var bad = encoding.encode(openHead());
+        bad.buffer[change.at] = change.byte;
+        try std.testing.expectEqual(@as(?Head, null), encoding.decode(bad.slice()));
+    }
+    try std.testing.expectEqual(@as(?Head, null), encoding.decode(&.{ encoding.version, 2, 0 }));
+    const queues = [_]Queue{ .{ .first = 0, .last = 3 }, .{ .first = 4, .last = 3 } };
+    for (queues) |queue| {
+        var unordered = encoding.encode(.{ .queue = .{ .first = 1, .last = 1 } });
+        std.mem.writeInt(u64, unordered.buffer[3..11], queue.first, .little);
+        std.mem.writeInt(u64, unordered.buffer[11..19], queue.last, .little);
+        try std.testing.expectEqual(@as(?Head, null), encoding.decode(unordered.slice()));
+    }
+}
+
+test "input waits from its admission until a Turn binds it or a stop excludes it, and a partial take leaves the head unknown" {
+    const Step = struct { event: Event, queue: ?Queue, knows: bool = true };
+    const steps = [_]Step{
+        .{ .event = .{ .inputs_taken = .{ .through = 4 } }, .queue = null },
+        .{ .event = .{ .input_admitted = .{ .admission = 5 } }, .queue = .{ .first = 5, .last = 5 } },
+        .{ .event = .{ .input_admitted = .{ .admission = 8 } }, .queue = .{ .first = 5, .last = 8 } },
+        .{ .event = .{ .inputs_taken = .{ .through = 4 } }, .queue = .{ .first = 5, .last = 8 } },
+        .{ .event = .{ .inputs_taken = .{ .through = 5 } }, .queue = .{ .first = 5, .last = 8 }, .knows = false },
+        .{ .event = .{ .inputs_taken = .{ .through = 7 } }, .queue = .{ .first = 5, .last = 8 }, .knows = false },
+        .{ .event = .{ .inputs_taken = .{ .through = 8 } }, .queue = null },
+        .{ .event = .{ .input_admitted = .{ .admission = 12 } }, .queue = .{ .first = 12, .last = 12 } },
+        .{ .event = .turn_closed, .queue = .{ .first = 12, .last = 12 } },
+        .{ .event = .{ .inputs_taken = .{ .through = 30 } }, .queue = null },
+    };
+    var head: Head = .idle;
+    for (steps) |step| {
+        try std.testing.expectEqual(step.knows, knows(head, step.event));
+        if (step.knows) head = transition(head, step.event);
+        try std.testing.expectEqual(step.queue, head.queue);
+    }
+    try std.testing.expectEqual(Head.idle, head);
+}
+
+test "a claim forgets the head when a take leaves input it cannot name" {
+    const waiting: Head = .{ .queue = .{ .first = 5, .last = 8 } };
+    const partial: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 6 } } };
+    const whole: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 8 } } };
+    try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, waiting).after(partial).write());
+    try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, null).after(.{ .derived = waiting }).after(partial).write());
+    try std.testing.expectEqual(Claim.Write{ .set = .idle }, Claim.of(true, waiting).after(whole).write());
 }
