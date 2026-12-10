@@ -1,6 +1,7 @@
 const std = @import("std");
 const stderr = @import("stderr.zig");
 const c = @import("posix");
+const private_mode = @import("private_mode.zig");
 
 const Self = @This();
 pub const default_cap_bytes: u64 = 128 * 1024 * 1024;
@@ -235,7 +236,7 @@ fn fileNumber(name: []const u8) ?u64 {
 pub fn private(handle: std.posix.fd_t, directory: bool) !void {
     var stat: c.struct_stat = undefined;
     if (c.fstat(handle, &stat) != 0) return error.DiagnosticStatFailed;
-    if (stat.st_uid != c.geteuid() or stat.st_mode & 0o077 != 0) return error.InsecureDiagnostics;
+    if (stat.st_uid != c.geteuid() or !private_mode.keepsOthersOut(stat.st_mode)) return error.InsecureDiagnostics;
     if (directory and stat.st_mode & c.S_IFMT != c.S_IFDIR) return error.InsecureDiagnostics;
     if (!directory and stat.st_mode & c.S_IFMT != c.S_IFREG) return error.InsecureDiagnostics;
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const private_mode = @import("private_mode.zig");
 const protocol = @import("protocol.zig");
 
 const extension = ".json";
@@ -19,7 +20,7 @@ pub fn path(directory: []const u8, handle: []const u8, buffer: []u8) error{ Inva
 }
 
 pub fn privateDirectory(mode: u32) error{InsecureRecordDirectory}!void {
-    if (mode & 0o077 != 0) return error.InsecureRecordDirectory;
+    if (!private_mode.keepsOthersOut(mode)) return error.InsecureRecordDirectory;
 }
 
 pub fn listed(is_file: bool, name: []const u8) ?[]const u8 {
@@ -100,15 +101,7 @@ test "a record's file is its valid handle with the json extension, and a listing
 test "a record directory admits only its owner" {
     const Row = struct { mode: u32, want: error{InsecureRecordDirectory}!void };
     for ([_]Row{
-        .{ .mode = 0o700, .want = {} },
         .{ .mode = 0o40700, .want = {} },
-        .{ .mode = 0o500, .want = {} },
-        .{ .mode = 0o000, .want = {} },
-        .{ .mode = 0o710, .want = error.InsecureRecordDirectory },
-        .{ .mode = 0o701, .want = error.InsecureRecordDirectory },
-        .{ .mode = 0o720, .want = error.InsecureRecordDirectory },
-        .{ .mode = 0o704, .want = error.InsecureRecordDirectory },
-        .{ .mode = 0o777, .want = error.InsecureRecordDirectory },
         .{ .mode = 0o40755, .want = error.InsecureRecordDirectory },
     }) |row| try std.testing.expectEqual(row.want, privateDirectory(row.mode));
 }

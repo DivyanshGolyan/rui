@@ -87,11 +87,37 @@ pub const Write = struct {
     }
 };
 
-pub fn appendOffset(held: ?*const Memo, copied: ?*const Memo) u64 {
-    const memo = copied orelse return 0;
-    const current = held orelse return 0;
-    return if (current.identical(memo)) memo.length else 0;
-}
+pub const Resume = struct {
+    written: u64,
+    hasher: Hasher,
+
+    const fresh: Resume = .{ .written = 0, .hasher = newHasher() };
+
+    pub fn from(held: ?*const Memo, prefix: ?*const Prefix) Resume {
+        const copied = prefix orelse return .fresh;
+        const current = held orelse return .fresh;
+        if (!current.identical(&copied.memo) or copied.memo.length == 0) return .fresh;
+        return .{ .written = copied.memo.length, .hasher = copied.hasher };
+    }
+
+    pub fn onDisk(self: Resume, length: u64) Resume {
+        return if (length == self.written) self else .fresh;
+    }
+};
+
+pub const Heads = struct { free: ?u32, stranded: ?u32, lru: ?u32 };
+
+pub const Placement = union(enum) {
+    skip: struct { stale: ?u32 },
+    write: u32,
+
+    pub fn of(slots: usize, byte_limit: u64, length: u64, current: ?u32, heads: Heads) Placement {
+        if (slots == 0) return .{ .skip = .{ .stale = null } };
+        if (length > byte_limit) return .{ .skip = .{ .stale = current } };
+        const slot = current orelse heads.free orelse heads.stranded orelse heads.lru orelse return .{ .skip = .{ .stale = null } };
+        return .{ .write = slot };
+    }
+};
 
 pub const Table = struct {
     pub const Entry = struct {
@@ -198,17 +224,18 @@ pub const Table = struct {
     }
 
     pub fn begin(self: *Table, io: std.Io, next: Memo, span_start: u64, prefix: ?*const Prefix) ?Write {
-        if (self.entries.len == 0) return null;
         self.sweepStranded(io);
         const current = self.sessionSlot(next.key.session.slice());
         const held_memo: ?*const Memo = if (current) |slot| &self.entries[slot].memo.? else null;
         if (prefix) |value| std.debug.assert(held_memo != null and held_memo.?.identical(&value.memo));
-        const append = appendOffset(held_memo, if (prefix) |value| &value.memo else null);
-        if (next.length > self.byte_limit) {
-            if (current) |slot| _ = self.drop(io, slot);
-            return null;
-        }
-        const slot = self.claim(current) orelse return null;
+        const resumed: Resume = .from(held_memo, prefix);
+        const slot = switch (Placement.of(self.entries.len, self.byte_limit, next.length, current, .{ .free = self.free.head, .stranded = self.stranded.head, .lru = self.lru.head })) {
+            .skip => |skip| {
+                if (skip.stale) |stale| _ = self.drop(io, stale);
+                return null;
+            },
+            .write => |slot| slot,
+        };
         self.unhold(slot);
         self.park(.writing, slot);
         const old = self.entries[slot].file_bytes;
@@ -231,9 +258,9 @@ pub const Table = struct {
             .file = undefined,
             .memo = next,
             .span_start = span_start,
-            .written = append,
+            .written = resumed.written,
             .peak = peak,
-            .hasher = if (append != 0) prefix.?.hasher else newHasher(),
+            .hasher = resumed.hasher,
         };
         write.file = self.openWrite(io, &write) catch {
             _ = self.drop(io, slot);
@@ -293,10 +320,6 @@ pub const Table = struct {
     fn slotOf(self: *Table, memo: *const Memo) ?u32 {
         const slot = self.sessionSlot(memo.key.session.slice()) orelse return null;
         return if (self.entries[slot].memo.?.identical(memo)) slot else null;
-    }
-
-    fn claim(self: *Table, current: ?u32) ?u32 {
-        return current orelse self.free.head orelse self.stranded.head orelse self.lru.head;
     }
 
     fn sweepStranded(self: *Table, io: std.Io) void {
@@ -363,9 +386,10 @@ pub const Table = struct {
             .permissions = .fromMode(0o600),
         });
         errdefer file.close(io);
-        if (write.written != 0 and try file.length(io) != write.written) {
-            write.written = 0;
-            write.hasher = newHasher();
+        if (write.written != 0) {
+            const kept = Resume.onDisk(.{ .written = write.written, .hasher = write.hasher }, try file.length(io));
+            write.written = kept.written;
+            write.hasher = kept.hasher;
         }
         try file.setLength(io, write.written);
         return file;
@@ -438,23 +462,62 @@ test "a memo serves only the same Session, codec, model and anchor with a contai
     try std.testing.expect(!memo.serves(&key, 30));
 }
 
-test "a span appends only to the exact memo it copied" {
+test "a span resumes only the exact memo it copied, with that memo's hasher" {
     const copied = try testMemo("abc123", "model-a", null, 20, 9);
-    try std.testing.expectEqual(@as(u64, 9), appendOffset(&copied, &copied));
-    try std.testing.expectEqual(@as(u64, 0), appendOffset(&copied, null));
-    try std.testing.expectEqual(@as(u64, 0), appendOffset(null, &copied));
-    var changed = copied;
-    changed.admission_position = 21;
-    try std.testing.expectEqual(@as(u64, 0), appendOffset(&changed, &copied));
-    changed = copied;
-    changed.digest = 1;
-    try std.testing.expectEqual(@as(u64, 0), appendOffset(&changed, &copied));
-    changed = copied;
-    try changed.key.model.set("model-b");
-    try std.testing.expectEqual(@as(u64, 0), appendOffset(&changed, &copied));
-    changed = copied;
-    changed.key.anchor = 3;
-    try std.testing.expectEqual(@as(u64, 0), appendOffset(&changed, &copied));
+    var hashed = newHasher();
+    hashed.update("copied");
+    const prefix: Prefix = .{ .memo = copied, .hasher = hashed };
+    var empty_prefix = prefix;
+    empty_prefix.memo.length = 0;
+    var changed: [4]Memo = @splat(copied);
+    changed[0].admission_position = 21;
+    changed[1].digest = 1;
+    try changed[2].key.model.set("model-b");
+    changed[3].key.anchor = 3;
+    const Row = struct { held: ?*const Memo, prefix: ?*const Prefix, written: u64 };
+    const rows = [_]Row{
+        .{ .held = &copied, .prefix = &prefix, .written = 9 },
+        .{ .held = &copied, .prefix = null, .written = 0 },
+        .{ .held = null, .prefix = &prefix, .written = 0 },
+        .{ .held = null, .prefix = null, .written = 0 },
+        .{ .held = &empty_prefix.memo, .prefix = &empty_prefix, .written = 0 },
+        .{ .held = &changed[0], .prefix = &prefix, .written = 0 },
+        .{ .held = &changed[1], .prefix = &prefix, .written = 0 },
+        .{ .held = &changed[2], .prefix = &prefix, .written = 0 },
+        .{ .held = &changed[3], .prefix = &prefix, .written = 0 },
+    };
+    for (rows) |row| {
+        var got = Resume.from(row.held, row.prefix);
+        try std.testing.expectEqual(row.written, got.written);
+        var want = if (row.written != 0) hashed else newHasher();
+        try std.testing.expectEqual(want.final(), got.hasher.final());
+    }
+    const resumed = Resume.from(&copied, &prefix);
+    for ([_]struct { u64, u64 }{ .{ 9, 9 }, .{ 0, 0 }, .{ 5, 0 }, .{ 12, 0 }, .{ 10, 0 } }) |row| {
+        var kept = resumed.onDisk(row[0]);
+        try std.testing.expectEqual(row[1], kept.written);
+        var want = if (row[1] != 0) hashed else newHasher();
+        try std.testing.expectEqual(want.final(), kept.hasher.final());
+    }
+}
+
+test "a new memo writes into its Session's slot, else a free, a stranded, then the least recent slot, and skips one that cannot fit" {
+    const heads: Heads = .{ .free = 4, .stranded = 5, .lru = 6 };
+    const Row = struct { slots: usize = 8, length: u64 = 10, current: ?u32 = null, heads: Heads = heads, want: Placement };
+    const rows = [_]Row{
+        .{ .current = 2, .want = .{ .write = 2 } },
+        .{ .want = .{ .write = 4 } },
+        .{ .heads = .{ .free = null, .stranded = 5, .lru = 6 }, .want = .{ .write = 5 } },
+        .{ .heads = .{ .free = null, .stranded = null, .lru = 6 }, .want = .{ .write = 6 } },
+        .{ .heads = .{ .free = null, .stranded = null, .lru = null }, .want = .{ .skip = .{ .stale = null } } },
+        .{ .current = 2, .heads = .{ .free = null, .stranded = null, .lru = null }, .want = .{ .write = 2 } },
+        .{ .length = 11, .current = 2, .want = .{ .skip = .{ .stale = 2 } } },
+        .{ .length = 11, .want = .{ .skip = .{ .stale = null } } },
+        .{ .length = 0, .want = .{ .write = 4 } },
+        .{ .slots = 0, .want = .{ .skip = .{ .stale = null } } },
+        .{ .slots = 0, .length = 11, .current = 2, .want = .{ .skip = .{ .stale = null } } },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.want, Placement.of(row.slots, 10, row.length, row.current, row.heads));
 }
 
 fn testFileBytes(table: *Table, session: []const u8, buffer: []u8) ![]const u8 {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("posix");
+const private_mode = @import("private_mode.zig");
 
 pub fn openParent(io: std.Io, path: []const u8) !std.Io.Dir {
     if (!std.fs.path.isAbsolute(path)) return error.PathMustBeAbsolute;
@@ -47,14 +48,14 @@ pub fn readAt(io: std.Io, parent: std.Io.Dir, name: []const u8, buffer: []u8) ![
 
 pub fn validateDirectory(io: std.Io, dir: std.Io.Dir) !void {
     const stat = try dir.stat(io);
-    if (stat.kind != .directory or stat.permissions.toMode() & 0o077 != 0)
+    if (stat.kind != .directory or !private_mode.keepsOthersOut(stat.permissions.toMode()))
         return error.InsecureCredentialDirectory;
     try validateOwner(dir.handle);
 }
 
 pub fn validateFile(io: std.Io, file: std.Io.File) !void {
     const stat = try file.stat(io);
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0)
+    if (stat.kind != .file or !private_mode.keepsOthersOut(stat.permissions.toMode()))
         return error.InsecureCredentialFile;
     try validateOwner(file.handle);
 }
