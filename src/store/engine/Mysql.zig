@@ -48,6 +48,7 @@ pub const State = struct {
     committing: bool = false,
     commit_result: u8 = 0,
     inline_commit: enum { none, buffered, sent } = .none,
+    commit_out: bool = false,
     sink: content.SinkState = .{},
     doublewrite: Bounded(32) = .{},
     store_id: [32]u8 = undefined,
@@ -473,6 +474,7 @@ fn committed(self: *Mysql) void {
 
 pub fn finishPass(self: *Mysql) Failure!void {
     defer {
+        self.state.commit_out = false;
         self.state.long_query = false;
         self.state.prefix_results = 0;
         self.state.fence_result = 0;
@@ -495,6 +497,7 @@ pub fn discardBatch(self: *Mysql) Failure!void {
     if (self.state.replacement == .buffered) self.state.replacement = .pending;
     if (self.state.begin == .buffered) self.state.begin = .pending;
     self.state.connection.discardBatch();
+    self.state.commit_out = false;
     self.state.long_query = false;
     self.state.prefix_results = 0;
     self.state.fence_result = 0;
@@ -648,7 +651,7 @@ pub fn groupBytes(self: *const Mysql) u64 {
 pub fn appendCommit(self: *Mysql) bool {
     const s = self.state;
     std.debug.assert(s.inline_commit == .none);
-    if (s.failure != null or s.long_query or s.commit_result != 0) return false;
+    if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
     if (s.begin == .none or s.begin == .pending or 8 > s.connection.batchRoom()) return false;
     s.connection.writeCommit() catch return false;
     s.committing = true;
@@ -668,11 +671,17 @@ pub fn dropTail(self: *Mysql) void {
     s.connection.dropTail();
 }
 
-pub fn checkFailed(self: *Mysql) bool {
-    const s = self.state;
-    if (s.inline_commit != .sent) return false;
-    s.failure = error.CheckFailedAfterCommit;
-    return true;
+pub fn commitSent(self: *const Mysql) bool {
+    return self.state.inline_commit == .sent;
+}
+
+pub fn fenceAfterCommit(self: *Mysql) Failure {
+    self.state.failure = error.CheckFailedAfterCommit;
+    return error.CheckFailedAfterCommit;
+}
+
+pub fn keepCommitOut(self: *Mysql) void {
+    self.state.commit_out = true;
 }
 
 pub fn stepCommit(self: *Mysql) Failure!void {
@@ -794,6 +803,7 @@ fn forgetLostTransaction(self: *Mysql) void {
     s.committing = false;
     s.commit_result = 0;
     s.inline_commit = .none;
+    s.commit_out = false;
     s.rerunnable = false;
     s.failure = null;
     s.armed = false;

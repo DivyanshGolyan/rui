@@ -938,7 +938,7 @@ pub const live_guard = rsql.Write(.{
 pub const live_insert = rsql.Write(.{
     .sql = "INSERT INTO content(content_id,digest,byte_length,payload,private) VALUES(?1,?2,?3,zeroblob(?3),0)",
     .Args = struct { id: u64, digest: [32]u8, length: u64 = 0 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.LiveGuard } },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 pub fn openLive(storage: *Store, tmp: *std.testing.TmpDir) !void {
@@ -1381,6 +1381,7 @@ const LiveInsert = struct {
     storage: *Store,
     id: u64,
     touch: ?u64 = null,
+    refuse: ?u64 = null,
     room: ?usize = null,
     limit: ?usize = null,
 
@@ -1392,6 +1393,7 @@ const LiveInsert = struct {
             wire_connection.batch_limit = b.limit.? - (wire_connection.batchRoom() - room);
         }
         if (b.touch) |other| r.write(live_touch, .{ .id = other });
+        if (b.refuse) |other| r.write(live_refuse, .{ .id = other });
         return .commit;
     }
 
@@ -1424,6 +1426,34 @@ test "store.mysql live a lone write sends its transaction, its writes and its CO
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000400", .{}));
 }
 
+fn insertRefused(storage: *Store, id: u64, other: u64) !void {
+    const entry = try store_core.enter(storage, .none);
+    defer entry.release();
+    var insert: LiveInsert = .{ .storage = storage, .id = id, .refuse = other };
+    return insert.run(&entry, error{LiveGuard});
+}
+
+test "store.mysql live a write whose count is a refusal keeps COMMIT out of its message, and its refusal saves nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const state = storage.engine.mysql.state;
+    try storage.queue().write(insertTouching, .{ &storage, 9000402, 9000402 });
+    const seq = state.commit_seq;
+    var before = state.connection.queries;
+    try std.testing.expectError(error.LiveGuard, storage.queue().write(insertRefused, .{ &storage, 9000403, 9000499 }));
+    try std.testing.expectEqual(before + 2, state.connection.queries);
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000403", .{}));
+    before = state.connection.queries;
+    try storage.queue().write(insertRefused, .{ &storage, 9000404, 9000402 });
+    try std.testing.expectEqual(before + 2, state.connection.queries);
+    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000404", .{}));
+}
+
 test "store.mysql live a write whose check fails after its COMMIT ran fences the Store, and the save stands" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1434,7 +1464,7 @@ test "store.mysql live a write whose check fails after its COMMIT ran fences the
     };
     const queries = &storage.engine.mysql.state.connection.queries;
     const before = queries.*;
-    if (storage.queue().write(insertTouching, .{ &storage, 9000401, 9000499 })) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(insertTouching, .{ &storage, 9000401, 9000499 }));
     try std.testing.expectEqual(before + 1, queries.*);
     try std.testing.expect(storage.isFenced());
     try std.testing.expectEqual(error.CheckFailedAfterCommit, storage.engine.mysql.state.failure.?);
@@ -1651,6 +1681,11 @@ pub fn liveBackupFence(comptime column: []const u8) !void {
 }
 
 const live_touch = rsql.Write(.{
+    .sql = "UPDATE content SET private=private WHERE content_id=?1",
+    .Args = struct { id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+const live_refuse = rsql.Write(.{
     .sql = "UPDATE content SET private=private WHERE content_id=?1",
     .Args = struct { id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.LiveGuard } },
