@@ -60,8 +60,11 @@ pub const RequestFormat = enum {
 
     pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses" };
 
-    pub fn of(saved: connection.Codec) RequestFormat {
-        return if (saved == .@"open-responses/1") .open_responses else .openai_responses;
+    pub fn of(saved: connection.Codec) ?RequestFormat {
+        return switch (connection.codecFamily(saved)) {
+            .responses => if (saved == .@"open-responses/1") .open_responses else .openai_responses,
+            .messages, .chat_completions => null,
+        };
     }
 
     pub fn dialect(self: RequestFormat) connection.Codec {
@@ -94,7 +97,7 @@ pub const State = struct {
             .authentication = if (screen == .add) .keyless else .keep,
             .format = switch (screen) {
                 .add => .open_responses,
-                .edit => |saved| if (saved.dialect) |dialect| if (connection.codecFamily(dialect) == .responses) RequestFormat.of(dialect) else null else null,
+                .edit => |saved| if (saved.dialect) |dialect| RequestFormat.of(dialect) else null,
                 .remove => null,
             },
         };
@@ -140,6 +143,7 @@ test "the request format starts from the saved dialect and a save writes it only
     for ([_]Case{
         .{ .saved = null, .shown = null, .unchanged = null, .switched = null },
         .{ .saved = .@"anthropic-messages/1", .shown = null, .unchanged = null, .switched = null },
+        .{ .saved = .@"openai-chat-completions/1", .shown = null, .unchanged = null, .switched = null },
         .{ .saved = .@"open-responses/1", .shown = .open_responses, .unchanged = null, .switched = .@"openai-responses/2" },
         .{ .saved = .@"openai-responses/1", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
         .{ .saved = .@"openai-responses/2", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },

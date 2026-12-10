@@ -3,6 +3,7 @@ const codec_abi = @import("codec_abi.zig");
 const Codec = @import("provider_name.zig").Codec;
 const json = @import("codecs/json.zig");
 const import_transcript = @import("import_transcript.zig");
+const chat_completions = @import("codecs/chat_completions.zig");
 const messages = @import("codecs/messages.zig");
 const responses = @import("codecs/responses.zig");
 
@@ -13,6 +14,7 @@ fn module(comptime codec: Codec) type {
         .@"openai-responses/3" => Responses(.three),
         .@"open-responses/1" => Responses(.open),
         .@"anthropic-messages/1" => Messages,
+        .@"openai-chat-completions/1" => ChatCompletions,
     };
 }
 
@@ -40,6 +42,32 @@ const Messages = struct {
     pub const declaresTools = messages.declaresTools;
     pub const effortChangeRefused = messages.effortChangeRefused;
     pub const frameImport = messages.frameImport;
+};
+
+const ChatCompletions = struct {
+    pub const dialect = chat_completions.dialect;
+    pub const manifest = chat_completions.manifest;
+    pub const RequestHeader = chat_completions.RequestHeader;
+    pub const requestHeaders = chat_completions.requestHeaders;
+    pub const Encoder = chat_completions.Encoder;
+    pub const Carry = chat_completions.Carry;
+    pub const ClassifyScratch = chat_completions.ClassifyScratch;
+    pub const classify = chat_completions.classify;
+    pub const Stream = chat_completions.Stream;
+    pub const InterpretScratch = chat_completions.InterpretScratch;
+    pub const begin = chat_completions.begin;
+    pub const normalize = chat_completions.normalize;
+    pub const interpretEvent = chat_completions.interpretEvent;
+    pub const nextMember = chat_completions.nextMember;
+    pub const hostedCall = chat_completions.hostedCall;
+    pub const nextHostedTarget = chat_completions.nextHostedTarget;
+    pub const finish = chat_completions.finish;
+    pub const compacts = chat_completions.compacts;
+    pub const summarizes = chat_completions.summarizes;
+    pub const initial = chat_completions.initial;
+    pub const declaresTools = chat_completions.declaresTools;
+    pub const effortChangeRefused = chat_completions.effortChangeRefused;
+    pub const frameImport = chat_completions.frameImport;
 };
 
 fn Responses(comptime version: responses.Version) type {

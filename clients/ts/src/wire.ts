@@ -1444,16 +1444,16 @@ export interface components {
             }[];
             formats: {
                 /** @enum {string} */
-                family: "responses" | "messages";
+                family: "responses" | "messages" | "chat_completions";
                 /** @enum {string} */
-                dialect: "openai-responses/1" | "openai-responses/2" | "openai-responses/3" | "anthropic-messages/1" | "open-responses/1";
+                dialect: "openai-responses/1" | "openai-responses/2" | "openai-responses/3" | "anthropic-messages/1" | "open-responses/1" | "openai-chat-completions/1";
                 path?: string;
                 web_search: boolean;
             }[];
             assign: {
                 models: ("all" | "native") | string[];
                 /** @enum {string} */
-                family: "responses" | "messages";
+                family: "responses" | "messages" | "chat_completions";
             }[];
             models: {
                 /** @enum {string} */
