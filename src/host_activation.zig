@@ -395,6 +395,47 @@ pub fn verdict(probe: Probe) Verdict {
     return .{ .done = if (own == .incompatible) .{ .client_incompatible = pid } else .{ .ready = .{ .instance = answered.instance, .pid = pid } } };
 }
 
+pub const Process = struct { pid: c_int, started: u64 };
+
+pub const Retirement = struct {
+    stopped: Process,
+    gone: ?bool = null,
+    lease_released: ?bool = null,
+    peer: ?union(enum) { unreadable, serving: Process } = null,
+
+    pub const Step = union(enum) {
+        read: enum { process, lease, peer },
+        retired,
+        again,
+    };
+
+    pub fn step(self: Retirement) Step {
+        if (!(self.gone orelse return .{ .read = .process })) return .again;
+        if (self.lease_released orelse return .{ .read = .lease }) return .retired;
+        return switch (self.peer orelse return .{ .read = .peer }) {
+            .unreadable => .again,
+            .serving => |peer| if (std.meta.eql(peer, self.stopped)) .again else .retired,
+        };
+    }
+};
+
+test "a stopped Host retires once its process is gone and its lease is released or another process serves the Store" {
+    const stopped: Process = .{ .pid = 41, .started = 7 };
+    const Row = struct { seen: Retirement, want: Retirement.Step };
+    for ([_]Row{
+        .{ .seen = .{ .stopped = stopped }, .want = .{ .read = .process } },
+        .{ .seen = .{ .stopped = stopped, .gone = false }, .want = .again },
+        .{ .seen = .{ .stopped = stopped, .gone = false, .lease_released = true }, .want = .again },
+        .{ .seen = .{ .stopped = stopped, .gone = true }, .want = .{ .read = .lease } },
+        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = true }, .want = .retired },
+        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false }, .want = .{ .read = .peer } },
+        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false, .peer = .unreadable }, .want = .again },
+        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false, .peer = .{ .serving = stopped } }, .want = .again },
+        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false, .peer = .{ .serving = .{ .pid = 42, .started = 7 } } }, .want = .retired },
+        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false, .peer = .{ .serving = .{ .pid = 41, .started = 8 } } }, .want = .retired },
+    }) |row| try std.testing.expectEqual(row.want, row.seen.step());
+}
+
 pub const Category = enum { restarted, current, skipped, failed };
 
 pub const Counts = struct {

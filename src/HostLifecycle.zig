@@ -381,18 +381,24 @@ fn stopObserved(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan, con
 
 fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
     const until = nowNanos(io) + product_defaults.host_shutdown_seconds * std.time.ns_per_s;
-    while (true) {
-        const process_retired = identity.retired(plan.snapshot.pid, plan.snapshot.started) catch false;
-        if (process_retired) {
-            if (platform.StoreLease.observe(io, plan.sources.request.dir) == .unowned) return true;
-            if (client.observeUpgradePeer(allocator, io, plan.sources.request.dir, until)) |value| {
+    const stopped: activation.Process = .{ .pid = plan.snapshot.pid, .started = plan.snapshot.started };
+    var seen: activation.Retirement = .{ .stopped = stopped };
+    while (true) switch (seen.step()) {
+        .read => |read| switch (read) {
+            .process => seen.gone = identity.retired(stopped.pid, stopped.started) catch false,
+            .lease => seen.lease_released = platform.StoreLease.observe(io, plan.sources.request.dir) == .unowned,
+            .peer => seen.peer = if (client.observeUpgradePeer(allocator, io, plan.sources.request.dir, until)) |value| peer: {
                 var peer = value;
                 defer peer.deinit(allocator);
-                if (peer.pid != plan.snapshot.pid or peer.started != plan.snapshot.started) return true;
-            } else |_| {}
-        }
-        if (!try sleepToward(io, until)) return false;
-    }
+                break :peer .{ .serving = .{ .pid = peer.pid, .started = peer.started } };
+            } else |_| .unreadable,
+        },
+        .retired => return true,
+        .again => {
+            if (!try sleepToward(io, until)) return false;
+            seen = .{ .stopped = stopped };
+        },
+    };
 }
 
 fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, context: process.Context) !ActivationOutcome {

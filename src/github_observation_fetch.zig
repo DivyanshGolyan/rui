@@ -8,9 +8,7 @@ const discussion_parse = @import("github_discussion.zig");
 const discussion_request = @import("github_discussion_request.zig");
 const workflow = @import("github_workflow_poll.zig");
 const pressure = @import("github_watch_pressure.zig");
-const transport_policy = @import("transport_policy.zig");
-
-const optional_rate_retry_seconds = 60;
+const github_reply = @import("github_reply.zig");
 const secrets = @import("secret_value.zig");
 
 pub const DiscussionSchedule = discussion.Schedule;
@@ -46,10 +44,8 @@ pub const SourceBackoff = struct {
         return now >= (self.retry_at orelse return true);
     }
 
-    fn limited(self: *SourceBackoff, response: anytype, now: i64) void {
-        var hint: ?i64 = null;
-        optionalRateLimit(response, now, &hint);
-        self.retry_at = hint;
+    fn limited(self: *SourceBackoff, reply: github_reply.Reply, now: i64) void {
+        self.retry_at = reply.optionalRetryAt(now);
     }
 };
 
@@ -77,49 +73,18 @@ fn json(wiping: *secrets.WipingAllocator, response: anytype) !std.json.Parsed(st
     };
 }
 
+fn replyOf(response: anytype) github_reply.Reply {
+    return .{ .status = response.status, .retry_after = response.retry_after, .rate_reset = response.rate_reset, .rate_remaining = response.rate_remaining };
+}
+
 fn responseStatus(response: anytype, now: i64, retry_at: *?i64) !void {
-    const limited = response.status == 429 or (response.status == 403 and (response.retry_after != null or exhausted(response)));
-    if (limited) {
-        rateLimitHint(response, now, retry_at);
-        return error.RateLimited;
-    }
-    if (response.status == 401) return error.AuthenticationFailed;
-    if (response.status == 403 or response.status == 404) return error.AccessDenied;
-    if (response.status != 200) return error.HttpFailure;
-}
-
-fn rateLimitHint(response: anytype, now: i64, retry_at: *?i64) void {
-    var when = now;
-    if (response.retry_after) |header| {
-        if (transport_policy.parseRetryAfter(header, now)) |constraint| {
-            when = switch (constraint) {
-                .delay_ms => |delay_ms| std.math.add(i64, now, @intCast(delay_ms / 1000)) catch std.math.maxInt(i64),
-                .deadline_ms => |deadline_ms| @max(when, @divFloor(deadline_ms, 1000)),
-            };
-        } else if (header.len > 0) {
-            var digits_only = true;
-            for (header) |c| if (!std.ascii.isDigit(c)) {
-                digits_only = false;
-                break;
-            };
-            if (digits_only) when = std.math.maxInt(i64);
-        }
-    }
-    if (response.rate_reset) |header| {
-        if (std.fmt.parseInt(i64, header, 10)) |reset| {
-            when = @max(when, reset);
-        } else |_| {}
-    }
-    if (when > now) retry_at.* = @min(when, std.math.add(i64, now, watch.max_retry_seconds) catch std.math.maxInt(i64));
-}
-
-fn exhausted(response: anytype) bool {
-    return if (response.rate_remaining) |remaining| std.mem.eql(u8, remaining, "0") else false;
-}
-
-fn optionalRateLimit(response: anytype, now: i64, retry_at: *?i64) void {
-    rateLimitHint(response, now, retry_at);
-    if (retry_at.* == null) retry_at.* = now +| optional_rate_retry_seconds;
+    const reply = replyOf(response);
+    reply.admit() catch |err| {
+        if (err == error.RateLimited) if (reply.retryAt(now)) |when| {
+            retry_at.* = when;
+        };
+        return err;
+    };
 }
 
 pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, optional: *OptionalState, discussion_window: DiscussionWindow, tracker: *const watch.AttemptTracker, graphql_backoff: *SourceBackoff, retry_at: *?i64) !Result {
@@ -218,16 +183,19 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
             };
             defer response.deinit(self.allocator);
             const now: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
-            var hint: ?i64 = null;
-            responseStatus(&response, now, &hint) catch |err| {
-                if (err == error.RateLimited) self.backoff.limited(&response, now);
-                if (err == error.AuthenticationFailed or err == error.AccessDenied) self.stopped = true;
-                return null;
-            };
-            if (exhausted(&response)) self.backoff.limited(&response, now);
-            if (request == .workflow_rollup and parse.reflects(self.secret.bytes, &.{response.body})) return null;
+            const reply = replyOf(&response);
+            const verdict = reply.optional(request == .workflow_rollup and parse.reflects(self.secret.bytes, &.{response.body}));
+            if (verdict.limited()) self.backoff.limited(reply, now);
+            switch (verdict) {
+                .refused => {
+                    self.stopped = true;
+                    return null;
+                },
+                .dropped => return null,
+                .kept => {},
+            }
             const parsed = json(self.wiping, &response) catch return null;
-            if (parse.graphqlRateLimited(parsed.value)) self.backoff.limited(&response, now);
+            if (parse.graphqlRateLimited(parsed.value)) self.backoff.limited(reply, now);
             return parsed;
         }
     };
@@ -284,8 +252,9 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     if (!std.mem.eql(u8, &first.head, &last.head)) return error.HeadChanged;
     const open = last.lifecycle == .open or last.lifecycle == .draft;
     const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
-    const rest_exhausted = exhausted(&last_response);
-    if (open and rest_exhausted) optionalRateLimit(&last_response, now, retry_at);
+    const last_reply = replyOf(&last_response);
+    const rest_exhausted = last_reply.exhausted();
+    if (open and rest_exhausted) retry_at.* = last_reply.optionalRetryAt(now);
     var metadata = parse.metadata(last_json.value, metadata_sets);
     var discussion_poll: ?discussion.Poll = null;
     errdefer if (discussion_poll) |*poll| poll.deinit(allocator);
@@ -403,13 +372,10 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
             };
             defer response.deinit(self.allocator);
             const now: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
-            var hint: ?i64 = null;
-            responseStatus(&response, now, &hint) catch |err| {
-                if (err == error.RateLimited) backoff.limited(&response, now);
-                return null;
-            };
-            if (exhausted(&response)) backoff.limited(&response, now);
-            if (parse.reflects(self.secret.bytes, &.{response.body})) return null;
+            const reply = replyOf(&response);
+            const verdict = reply.optional(parse.reflects(self.secret.bytes, &.{response.body}));
+            if (verdict.limited()) backoff.limited(reply, now);
+            if (verdict != .kept) return null;
             const value = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, response.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
@@ -486,44 +452,23 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
     return .partial;
 }
 
-test "PRW-15 rate limits expose only bounded retry times" {
+test "a refused reply returns its error and records a retry time only for a rate limit" {
     var retry: ?i64 = null;
-    var response: struct { status: u16 = 429, retry_after: ?[]const u8 = "90", rate_reset: ?[]const u8 = "1300", rate_remaining: ?[]const u8 = null } = .{};
+    var response: struct { status: u16 = 429, retry_after: ?[]const u8 = "90", rate_reset: ?[]const u8 = null, rate_remaining: ?[]const u8 = null } = .{};
     try std.testing.expectError(error.RateLimited, responseStatus(&response, 1000, &retry));
-    try std.testing.expectEqual(@as(?i64, 1300), retry);
-    response.status = 403;
-    response.rate_remaining = "0";
-    response.retry_after = "999999999";
-    retry = null;
-    try std.testing.expectError(error.RateLimited, responseStatus(&response, 1000, &retry));
-    try std.testing.expectEqual(@as(?i64, 1000 + watch.max_retry_seconds), retry);
-    response.rate_remaining = null;
-    response.rate_reset = null;
-    response.retry_after = "Tue, 14 Nov 2023 22:13:21 GMT";
-    retry = null;
-    try std.testing.expectError(error.RateLimited, responseStatus(&response, 1_700_000_000, &retry));
-    try std.testing.expectEqual(@as(?i64, 1_700_000_001), retry);
-    response.retry_after = "Tuesday, 14-Nov-23 22:13:21 GMT";
-    retry = null;
-    try std.testing.expectError(error.RateLimited, responseStatus(&response, 1_700_000_000, &retry));
-    try std.testing.expectEqual(@as(?i64, 1_700_000_001), retry);
-    response.retry_after = "not a date";
-    retry = null;
-    try std.testing.expectError(error.RateLimited, responseStatus(&response, 1_700_000_000, &retry));
-    try std.testing.expectEqual(@as(?i64, null), retry);
+    try std.testing.expectEqual(@as(?i64, 1090), retry);
     response.status = 401;
+    retry = null;
     try std.testing.expectError(error.AuthenticationFailed, responseStatus(&response, 1000, &retry));
-    response.status = 404;
-    try std.testing.expectError(error.AccessDenied, responseStatus(&response, 1000, &retry));
-    response.status = 403;
-    response.rate_remaining = null;
-    response.retry_after = null;
-    try std.testing.expectError(error.AccessDenied, responseStatus(&response, 1000, &retry));
+    try std.testing.expectEqual(@as(?i64, null), retry);
+    response.status = 200;
+    try responseStatus(&response, 1000, &retry);
+    try std.testing.expectEqual(@as(?i64, null), retry);
 }
 
 test "PRW-ACTIONS optional REST and GraphQL rate limits defer only reads using their cooldown" {
     const now = 1000;
-    const response: struct { retry_after: ?[]const u8 = "120", rate_reset: ?[]const u8 = null } = .{};
+    const response: github_reply.Reply = .{ .status = 429, .retry_after = "120" };
     const reads = [_]workflow.Read{
         .{ .rest = .{ .runs = .{ .head = @splat(0), .page = 1 } } },
         .{ .rest = .{ .candidates = .{ .source_owner = "alice", .source_ref = "branch", .page = 1 } } },
@@ -533,7 +478,7 @@ test "PRW-ACTIONS optional REST and GraphQL rate limits defer only reads using t
     for (reads) |limited| {
         var optional: OptionalState = .{};
         var graphql: SourceBackoff = .{};
-        optional.actionsBackoff(limited, &graphql).limited(&response, now);
+        optional.actionsBackoff(limited, &graphql).limited(response, now);
         for (reads) |next| {
             const backoff = optional.actionsBackoff(next, &graphql);
             try std.testing.expectEqual((limited == .rollup) != (next == .rollup), backoff.canRead(now + 119));
