@@ -605,7 +605,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
             try std.fmt.allocPrint(ctx.arena, "{s}: {s}", .{ if (row == copy_row) "Copy" else label, message[" · ".len..] })
         else
             label;
-        action_width += ctx.stringWidth(actions[row - rename_row]);
+        action_width += try Panel.displayWidth(ctx, actions[row - rename_row], self.panel.props.unicode);
     }
     panel_props.actions = actions;
     panel_props.stacked_actions = action_width > size.width;

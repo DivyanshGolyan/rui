@@ -334,7 +334,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.status_height = 1;
     if (self.props.status) |text| if (RowInset.bounds(available.width).end > 3) {
         const status = try ctx.arena.create(vxfw.Text);
-        status.* = .{ .text = text, .style = self.props.style.quiet, .width_basis = .parent };
+        status.* = .{ .text = try displayText(ctx.arena, text, self.props.unicode), .style = self.props.style.quiet, .width_basis = .parent };
         status_surface = try status.draw(ctx.withConstraints(.{}, .{ .width = RowInset.bounds(available.width).end - 3, .height = @max(1, available_body) }));
         self.status_height = @max(1, status_surface.?.size.height);
     };
@@ -407,7 +407,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const row = self.visible(self.rowOf(self.props.fields.len + at)) orelse continue;
             if (self.props.stacked_actions) col = @min(3, size.width);
             if (self.props.apart_last_action and !self.props.stacked_actions and at + 1 == self.props.actions.len) {
-                const own: u16 = @intCast(@min(ctx.stringWidth(action), size.width));
+                const own: u16 = @intCast(@min(try displayWidth(ctx, action, self.props.unicode), size.width));
                 col = @max(col, size.width -| RowInset.right -| own);
             }
             const start = col;
@@ -477,11 +477,7 @@ fn widestLabel(self: *const Self, ctx: vxfw.DrawContext, labels: []const []const
 fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!usize {
     if (self.props.custom_choice != null or self.props.title_widget != null) return std.math.maxInt(u16);
     const unicode = self.props.unicode;
-    const text = struct {
-        fn width(c: vxfw.DrawContext, value: []const u8, u: bool) std.mem.Allocator.Error!usize {
-            return c.stringWidth(try displayText(c.arena, value, u));
-        }
-    }.width;
+    const text = displayWidth;
     var widest: usize = 0;
     if (self.props.show_title) widest = 2 + try text(ctx, self.props.title, unicode);
     if (self.props.subtitle) |subtitle| widest = @max(widest, 4 + try text(ctx, subtitle, unicode));
@@ -631,6 +627,10 @@ pub fn fieldRow(self: *const Self, index: usize) ?u16 {
 
 fn fillRow(surface: vxfw.Surface, row: u16, cell_style: vaxis.Style) void {
     for (0..surface.size.width) |col| surface.writeCell(@intCast(col), row, .{ .style = cell_style });
+}
+
+pub fn displayWidth(ctx: vxfw.DrawContext, text: []const u8, unicode: bool) std.mem.Allocator.Error!usize {
+    return ctx.stringWidth(try displayText(ctx.arena, text, unicode));
 }
 
 pub fn displayText(arena: std.mem.Allocator, text: []const u8, unicode: bool) std.mem.Allocator.Error![]const u8 {
@@ -900,6 +900,27 @@ test "Panel shared ASCII rendering keeps rules choices tails and canonical value
         if (width > 7) try std.testing.expectEqualStrings("+", drawn.readCell(5, 4).char.grapheme);
     }
     try std.testing.expectEqualStrings(original, panel.props.fields[0].value);
+}
+
+test "Panel spells its status and measures the last action as drawn on ASCII terminals" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var panel: Self = .{ .props = .{ .title = "Title", .unicode = false, .status = "Testing connection…", .actions = &.{ "Save", "Testing…" }, .apart_last_action = true, .fields = &.{.{ .label = "Model", .value = "m" }} } };
+    const width: u16 = 40;
+    const drawn = try panel.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 12 }, .cell_size = .{} });
+    var text: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (0..drawn.size.height) |row| {
+        for (0..drawn.size.width) |col| try text.writer.writeAll(drawn.readCell(@intCast(col), @intCast(row)).char.grapheme);
+        try text.writer.writeByte('\n');
+    }
+    for (text.written()) |byte| try std.testing.expect(byte < 0x80);
+    try std.testing.expect(std.mem.indexOf(u8, text.written(), "Testing connection...") != null);
+    var lines = std.mem.splitScalar(u8, text.written(), '\n');
+    const action_line = while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "Testing...") != null) break line;
+    } else return error.TestUnexpectedResult;
+    const end = std.mem.indexOf(u8, action_line, "Testing...").? + "Testing...".len;
+    try std.testing.expectEqual(@as(usize, drawn.size.width - RowInset.right), end);
 }
 
 test "Panel hidden fields compact rows while preserving navigation actions and choice identities" {
