@@ -864,7 +864,7 @@ test "App root opens settings in both layouts and Escape, or a click on the edge
     }
 }
 
-test "App root gives Escape to a cancellable Upgrade before closing settings, and consumes pasted keys outside the Model filter" {
+test "App root closes settings with Escape even while an Upgrade could be cancelled, and consumes pasted keys outside the Model filter" {
     const upgrade_status = @import("upgrade_status.zig");
     const Fixture = struct {
         run: ?upgrade_status.Run = null,
@@ -924,13 +924,12 @@ test "App root gives Escape to a cancellable Upgrade before closing settings, an
         try std.testing.expect(!root.settings_page.shown.referenceOpen());
         try std.testing.expect(root.input.layer.settingsOpen());
         try std.testing.expectEqual(@as(usize, 0), fixture.escapes);
-        const cancels = if (run) |value| value.takesEscape() else false;
         ctx.consume_event = false;
         try root.widget().captureEvent(&ctx, escape);
         try std.testing.expect(ctx.consume_event);
-        try std.testing.expectEqual(@as(usize, @intFromBool(cancels)), fixture.escapes);
-        try std.testing.expectEqual(cancels, root.input.layer.settingsOpen());
-        if (!cancels) continue;
+        try std.testing.expectEqual(@as(usize, 0), fixture.escapes);
+        try std.testing.expect(!root.input.layer.settingsOpen());
+        try root.openSettings(&ctx);
         for ([_]vaxis.Key{ .{ .codepoint = vaxis.Key.up }, .{ .codepoint = vaxis.Key.down }, .{ .codepoint = vaxis.Key.enter } }) |key| {
             ctx.consume_event = false;
             try root.widget().captureEvent(&ctx, .{ .key_press = key });

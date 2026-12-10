@@ -6413,8 +6413,11 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try overview.root.openSettings(&ctx);
     ctx.phase = .capturing;
     try overview.root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try std.testing.expect(!overview.upgrade_job.life.cancelling);
+    try std.testing.expect(!overview.root.input.layer.settingsOpen());
+    try overview.root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
     try std.testing.expect(overview.upgrade_job.life.cancelling);
-    try std.testing.expect(overview.root.input.layer.settingsOpen());
+    try overview.root.openSettings(&ctx);
     const page = overview.root.settings_page.widget();
     const selected = overview.state.cursor.selected;
     try app_events.send(&ctx, "x\x1b[H\x18", overview.root.widget(), page);
