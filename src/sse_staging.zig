@@ -20,9 +20,10 @@ pub const Event = struct {
 pub fn place(normalized: *const codec_abi.Normalized, event: Event) error{UnsupportedNormalizedLayout}!Placement {
     const verbatim = wholeVerbatim(normalized, event.source_length);
     if (!event.staged) {
-        if (event.nothing_pending and normalized.whole and !normalized.discard and verbatim) return .by_reference;
+        if (event.nothing_pending and normalized.whole and !normalized.discard and !normalized.again and verbatim) return .by_reference;
         return if (normalized.discard) .replace else .append;
     }
+    if (normalized.again) return error.UnsupportedNormalizedLayout;
     if (normalized.discard) {
         if (verbatim) return .shift_down;
         if (copies(normalized)) return error.UnsupportedNormalizedLayout;
@@ -55,6 +56,7 @@ test "a normalized event is placed by its layout, staging and pending bytes" {
         layout: Layout,
         whole: bool = true,
         discard: bool = false,
+        again: bool = false,
         staged: bool,
         nothing_pending: bool = true,
         pending_from_staged: bool = true,
@@ -71,6 +73,10 @@ test "a normalized event is placed by its layout, staging and pending bytes" {
         .{ .layout = .literal, .discard = true, .staged = false, .want = .replace },
         .{ .layout = .copy_and_literal, .staged = false, .want = .append },
         .{ .layout = .empty, .whole = false, .staged = false, .want = .append },
+        .{ .layout = .verbatim, .again = true, .staged = false, .want = .append },
+        .{ .layout = .literal, .again = true, .staged = false, .want = .append },
+        .{ .layout = .copy_and_literal, .whole = false, .again = true, .staged = false, .want = .append },
+        .{ .layout = .literal, .discard = true, .again = true, .staged = false, .want = .replace },
         .{ .layout = .verbatim, .discard = true, .staged = true, .want = .shift_down },
         .{ .layout = .verbatim, .discard = true, .staged = true, .pending_from_staged = false, .want = .shift_down },
         .{ .layout = .partial_copy, .discard = true, .staged = true, .want = error.UnsupportedNormalizedLayout },
@@ -83,11 +89,14 @@ test "a normalized event is placed by its layout, staging and pending bytes" {
         .{ .layout = .partial_copy, .staged = true, .want = .restart },
         .{ .layout = .literal, .staged = true, .pending_from_staged = false, .want = error.UnsupportedNormalizedLayout },
         .{ .layout = .empty, .whole = false, .staged = true, .pending_from_staged = false, .want = error.UnsupportedNormalizedLayout },
+        .{ .layout = .verbatim, .again = true, .staged = true, .want = error.UnsupportedNormalizedLayout },
+        .{ .layout = .literal, .again = true, .staged = true, .want = error.UnsupportedNormalizedLayout },
+        .{ .layout = .literal, .discard = true, .again = true, .staged = true, .want = error.UnsupportedNormalizedLayout },
     };
     const length = 10;
     for (rows, 0..) |row, at| {
         errdefer std.debug.print("row {d}\n", .{at});
-        var normalized: codec_abi.Normalized = .{ .whole = row.whole, .discard = row.discard };
+        var normalized: codec_abi.Normalized = .{ .whole = row.whole, .discard = row.discard, .again = row.again };
         switch (row.layout) {
             .verbatim => normalized.copy(.{ .start = 0, .length = length }),
             .partial_copy => normalized.copy(.{ .start = 1, .length = length - 1 }),

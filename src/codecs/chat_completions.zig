@@ -1,5 +1,38 @@
 const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
+const json = @import("json.zig");
+const responses = @import("responses.zig");
+const import_transcript = @import("../import_transcript.zig");
+
+const Range = codec_abi.Range;
+const Reason = codec_abi.Reason;
+
+pub const dialect: codec_abi.Dialect = .openai_chat_completions;
+
+pub const manifest: codec_abi.Manifest = .{ .observe = .{ .request_id = "x-request-id" } };
+
+pub const RequestHeader = enum(u8) { accept };
+
+pub fn requestHeaders(settings: *const codec_abi.Settings, out: *codec_abi.Headers) void {
+    _ = settings;
+    out.clear();
+    out.add(RequestHeader.accept, "text/event-stream");
+}
+
+pub const compacts = false;
+pub const summarizes = true;
+
+pub fn declaresTools() bool {
+    return false;
+}
+
+pub const ClassifyScratch = responses.ClassifyScratch;
+pub const classify = responses.classify;
+
+pub fn effortChangeRefused(scratch: *const ClassifyScratch, status: u16, body: []const u8) bool {
+    _ = .{ scratch, status, body };
+    return false;
+}
 
 const no_calls_in_words = "{\"type\":\"text\",\"text\":\"" ++ codec_abi.summary_without_calls ++ "\"}";
 const image_withheld = "{\"type\":\"text\",\"text\":\"[An image was returned here; this request format cannot send images in a tool result.]\"}";
@@ -249,6 +282,706 @@ fn effortField(effort: codec_abi.Effort) []const u8 {
     };
 }
 
+const max_id_bytes = 128;
+const max_completed_bytes = 1024;
+
+fn Buffer(comptime capacity_bytes: usize) type {
+    return struct {
+        bytes: [capacity_bytes]u8 = undefined,
+        len: u16 = 0,
+
+        fn set(self: *@This(), source: []const u8) void {
+            @memcpy(self.bytes[0..source.len], source);
+            self.len = @intCast(source.len);
+        }
+
+        fn slice(self: *const @This()) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+}
+
+const Building = enum(u8) { none, text, refusal, call };
+
+const Finish = enum(u8) { none, stop, tool_calls, length, content_filter, other };
+
+const Counts = struct { prompt: ?u64, cached: ?u64, completion: ?u64 };
+
+pub const Stream = struct {
+    operation: codec_abi.Operation,
+    phase: enum(u8) { streaming, finished, done } = .streaming,
+    open: Building = .none,
+    call_index: u64 = 0,
+    next_call: u64 = 0,
+    arguments: u64 = 0,
+    step: u64 = 0,
+    id: Buffer(max_id_bytes) = .{},
+    model: Buffer(codec_abi.max_model_bytes) = .{},
+    finish_reason: Finish = .none,
+    usage: ?Counts = null,
+};
+
+pub fn begin(operation: codec_abi.Operation) Stream {
+    return .{ .operation = operation };
+}
+
+pub fn finish(stream: *const Stream) ?Reason {
+    if (stream.phase == .done) return null;
+    return if (stream.open != .none) .provider_connection_closed else .incomplete_provider_output;
+}
+
+const element = "[]";
+
+const Slot = enum {
+    type,
+    id,
+    model,
+    usage,
+    prompt_tokens,
+    completion_tokens,
+    cached_tokens,
+    @"error",
+    reason,
+    text,
+    refusal,
+    name,
+    arguments,
+    finish_reason,
+    choice,
+    choice_index,
+    content,
+    delta_refusal,
+    choice_finish,
+};
+
+fn pathOf(slot: Slot) []const []const u8 {
+    return switch (slot) {
+        .prompt_tokens => &.{ "usage", "prompt_tokens" },
+        .completion_tokens => &.{ "usage", "completion_tokens" },
+        .cached_tokens => &.{ "usage", "prompt_tokens_details", "cached_tokens" },
+        .choice => &.{ "choices", element },
+        .choice_index => &.{ "choices", element, "index" },
+        .content => &.{ "choices", element, "delta", "content" },
+        .delta_refusal => &.{ "choices", element, "delta", "refusal" },
+        .choice_finish => &.{ "choices", element, "finish_reason" },
+        inline else => |top| &.{@tagName(top)},
+    };
+}
+
+const CallSlot = enum { index, id, name, arguments };
+
+const call_entry = [_][]const u8{ "choices", element, "delta", "tool_calls", element };
+
+fn callPathOf(slot: CallSlot) []const []const u8 {
+    return switch (slot) {
+        .index => &.{"index"},
+        .id => &.{"id"},
+        .name => &.{ "function", "name" },
+        .arguments => &.{ "function", "arguments" },
+    };
+}
+
+const max_path = call_entry.len + 2;
+const max_key_bytes = 32;
+const window = 3;
+
+const Member = struct {
+    count: u8 = 0,
+    kind: json.Kind = .literal,
+    literal: ?json.Literal = null,
+    start: u64 = 0,
+    range: Range = .{ .start = 0, .length = 0 },
+    digits: json.Digits = .plain,
+    integer: ?u64 = null,
+    text: [json.max_text_bytes]u8 = undefined,
+    text_len: ?u8 = null,
+
+    fn decoded(self: *const Member) ?[]const u8 {
+        if (self.kind != .string) return null;
+        return self.text[0..(self.text_len orelse return null)];
+    }
+
+    fn plainCount(self: *const Member) ?u64 {
+        if (self.count != 1 or self.kind != .number or self.digits != .plain) return null;
+        const value = self.integer orelse return null;
+        return if (value > std.math.maxInt(i64)) null else value;
+    }
+
+    fn once(self: *const Member) anyerror!?*const Member {
+        return switch (self.count) {
+            0 => null,
+            1 => self,
+            else => reasonError(.duplicate_json_field),
+        };
+    }
+
+    fn string(self: *const Member) anyerror!Range {
+        const member = (try self.once()) orelse return reasonError(.missing_provider_field);
+        if (member.kind != .string) return reasonError(.expected_json_string);
+        return member.range;
+    }
+
+    fn optionalString(self: *const Member) anyerror!?Range {
+        const member = (try self.once()) orelse return null;
+        if (member.kind == .literal and member.literal == .null_value) return null;
+        if (member.kind != .string) return reasonError(.expected_json_string);
+        return member.range;
+    }
+
+    fn nonEmpty(self: *const Member) anyerror!?Range {
+        const range = (try self.optionalString()) orelse return null;
+        return if (range.length == 0) null else range;
+    }
+
+    fn optionalCount(self: *const Member) anyerror!?u64 {
+        const member = (try self.once()) orelse return null;
+        return member.plainCount();
+    }
+};
+
+const Scan = struct {
+    const unmatched: u8 = 0xff;
+
+    keys: [max_path + 1][max_key_bytes]u8 = undefined,
+    key_len: [max_path + 1]u8 = @splat(unmatched),
+    current: [max_path + 1]?*Member = @splat(null),
+    values: std.enums.EnumArray(Slot, Member) = .initFill(.{}),
+    calls: [window]std.enums.EnumArray(CallSlot, Member) = @splat(.initFill(.{})),
+    first_call: u64 = 0,
+    entries: u64 = 0,
+    entry: ?usize = null,
+
+    fn value(self: *const Scan, slot: Slot) *const Member {
+        return self.values.getPtrConst(slot);
+    }
+
+    fn call(self: *const Scan, ordinal: u64, slot: CallSlot) *const Member {
+        return self.calls[@intCast(ordinal - self.first_call)].getPtrConst(slot);
+    }
+
+    pub fn key(self: *Scan, reader: *const json.Reader, depth: u8) void {
+        if (depth == 0 or depth > max_path) return;
+        const text = reader.text() orelse {
+            self.key_len[depth] = unmatched;
+            return;
+        };
+        if (text.len > max_key_bytes) {
+            self.key_len[depth] = unmatched;
+            return;
+        }
+        @memcpy(self.keys[depth][0..text.len], text);
+        self.key_len[depth] = @intCast(text.len);
+    }
+
+    pub fn begin(self: *Scan, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
+        if (depth == 0 or depth > max_path) return;
+        if (reader.inArray(depth)) self.key_len[depth] = unmatched;
+        const member = self.memberAt(reader, depth) orelse {
+            self.current[depth] = null;
+            return;
+        };
+        self.current[depth] = member;
+        member.count +|= 1;
+        member.kind = kind;
+        member.start = reader.offset;
+        member.literal = null;
+    }
+
+    pub fn end(self: *Scan, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
+        if (depth == 0 or depth > max_path) return;
+        const member = self.current[depth] orelse return;
+        self.current[depth] = null;
+        member.kind = kind;
+        switch (kind) {
+            .string => {
+                member.range = reader.string();
+                member.text_len = null;
+                if (reader.text()) |text| {
+                    @memcpy(member.text[0..text.len], text);
+                    member.text_len = @intCast(text.len);
+                }
+            },
+            .number => {
+                member.range = .{ .start = member.start, .length = reader.offset - member.start };
+                member.digits = reader.digits;
+                member.integer = reader.integer;
+            },
+            .literal => {
+                member.range = .{ .start = member.start, .length = reader.offset + 1 - member.start };
+                member.literal = reader.literalValue();
+            },
+            .object, .array => member.range = .{ .start = member.start, .length = reader.offset + 1 - member.start },
+        }
+    }
+
+    fn memberAt(self: *Scan, reader: *const json.Reader, depth: u8) ?*Member {
+        inline for (@typeInfo(Slot).@"enum".field_names) |name| {
+            const slot: Slot = @field(Slot, name);
+            const path = comptime pathOf(slot);
+            if (path.len == depth and self.matches(reader, path, 1)) return self.values.getPtr(slot);
+        }
+        if (depth < call_entry.len or !self.matches(reader, &call_entry, 1)) return null;
+        if (depth == call_entry.len) {
+            const ordinal = self.entries;
+            self.entries += 1;
+            self.entry = if (ordinal >= self.first_call and ordinal - self.first_call < window) @intCast(ordinal - self.first_call) else null;
+            return null;
+        }
+        const at = self.entry orelse return null;
+        inline for (@typeInfo(CallSlot).@"enum".field_names) |name| {
+            const slot: CallSlot = @field(CallSlot, name);
+            const path = comptime callPathOf(slot);
+            if (call_entry.len + path.len == depth and self.matches(reader, path, call_entry.len + 1)) return self.calls[at].getPtr(slot);
+        }
+        return null;
+    }
+
+    fn matches(self: *const Scan, reader: *const json.Reader, path: []const []const u8, from: usize) bool {
+        for (path, from..) |name, depth| {
+            if (std.mem.eql(u8, name, element)) {
+                if (!reader.inArray(@intCast(depth))) return false;
+                continue;
+            }
+            const length = self.key_len[depth];
+            if (length == unmatched or length != name.len) return false;
+            if (!std.mem.eql(u8, self.keys[depth][0..length], name)) return false;
+        }
+        return true;
+    }
+};
+
+const reasonError = codec_abi.reasonError;
+
+fn reasonOf(err: anyerror) Reason {
+    @setEvalBranchQuota(100_000);
+    inline for (@typeInfo(Reason).@"enum".field_names) |name| {
+        const reason = @field(Reason, name);
+        if (err == reasonError(reason)) return reason;
+    }
+    return .malformed_provider_output;
+}
+
+fn rangeBytes(data: []const u8, range: Range) []const u8 {
+    return data[@intCast(range.start)..][0..@intCast(range.length)];
+}
+
+fn invalidText(reason: Reason) []const u8 {
+    @setEvalBranchQuota(100_000);
+    return switch (reason) {
+        inline else => |known| std.fmt.comptimePrint("{{\"type\":\"rui.invalid\",\"reason\":\"{s}\"}}", .{@tagName(known)}),
+    };
+}
+
+const ChunkStep = union(enum) { content: Range, refusal: Range, call: u64, finish: Finish };
+
+const Steps = struct {
+    content: ?Range,
+    refusal: ?Range,
+    calls: u64,
+    finish: ?Finish,
+
+    fn of(scan: *const Scan) anyerror!Steps {
+        return .{
+            .content = try scan.value(.content).nonEmpty(),
+            .refusal = try scan.value(.delta_refusal).nonEmpty(),
+            .calls = scan.entries,
+            .finish = try finishOf(scan.value(.choice_finish)),
+        };
+    }
+
+    fn total(self: Steps) u64 {
+        return @as(u64, @intFromBool(self.content != null)) + @intFromBool(self.refusal != null) + self.calls + @intFromBool(self.finish != null);
+    }
+
+    fn at(self: Steps, ordinal: u64) ChunkStep {
+        var rest = ordinal;
+        if (self.content) |range| {
+            if (rest == 0) return .{ .content = range };
+            rest -= 1;
+        }
+        if (self.refusal) |range| {
+            if (rest == 0) return .{ .refusal = range };
+            rest -= 1;
+        }
+        if (rest < self.calls) return .{ .call = rest };
+        return .{ .finish = self.finish.? };
+    }
+};
+
+fn finishOf(member: *const Member) anyerror!?Finish {
+    _ = (try member.nonEmpty()) orelse return null;
+    const word = member.decoded() orelse return .other;
+    const known = std.meta.stringToEnum(Finish, word) orelse return .other;
+    return if (known == .none) .other else known;
+}
+
+const Answer = enum { answered, closed };
+
+pub fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized) void {
+    out.* = .{};
+    normalizeChunk(stream, scratch, data, out) catch |err| {
+        out.* = .{ .whole = true, .discard = stream.open != .none };
+        stream.open = .none;
+        stream.step = 0;
+        out.literal(invalidText(reasonOf(err)));
+    };
+}
+
+fn normalizeChunk(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
+    if (std.mem.eql(u8, data, "[DONE]")) return done(stream, &scratch.tail, out);
+    if (stream.phase == .done) return reasonError(.late_provider_output);
+    scratch.scan = .{ .first_call = stream.step -| (window - 1) };
+    try scratch.reader.read(data, &scratch.scan);
+    const scan = &scratch.scan;
+    if (scan.value(.@"error").count != 0) {
+        out.discard = stream.open != .none;
+        stream.open = .none;
+        stream.step = 0;
+        out.copy(.{ .start = 0, .length = data.len });
+        out.whole = true;
+        return;
+    }
+    try record(stream, scan, data);
+    const steps = try Steps.of(scan);
+    const total = steps.total();
+    if (total == 0) return;
+    if (stream.phase != .streaming) return reasonError(.contradictory_provider_output);
+    const answer = switch (steps.at(stream.step)) {
+        .content => |range| textStep(stream, out, .text, "{\"type\":\"text\",\"text\":\"", range),
+        .refusal => |range| textStep(stream, out, .refusal, "{\"type\":\"refusal\",\"refusal\":\"", range),
+        .call => |ordinal| try callStep(stream, scan, ordinal, out),
+        .finish => |reason| finishStep(stream, out, reason),
+    };
+    if (answer == .closed) return;
+    stream.step += 1;
+    if (stream.step < total) out.again = true else stream.step = 0;
+}
+
+fn record(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!void {
+    if (try scan.value(.id).optionalString()) |range| {
+        if (range.length > max_id_bytes) return reasonError(.provider_value_too_long);
+        stream.id.set(rangeBytes(data, range));
+    }
+    if (try scan.value(.model).optionalString()) |range| {
+        if (range.length > codec_abi.max_model_bytes) return reasonError(.provider_value_too_long);
+        stream.model.set(rangeBytes(data, range));
+    }
+    if (scan.value(.choice).count > 1) return reasonError(.invalid_provider_index);
+    if (try scan.value(.choice_index).once()) |index| if (index.plainCount() != 0) return reasonError(.invalid_provider_index);
+    const usage = (try scan.value(.usage).once()) orelse return;
+    switch (usage.kind) {
+        .object => stream.usage = .{
+            .prompt = try scan.value(.prompt_tokens).optionalCount(),
+            .cached = try scan.value(.cached_tokens).optionalCount(),
+            .completion = try scan.value(.completion_tokens).optionalCount(),
+        },
+        .literal => if (usage.literal != .null_value) return reasonError(.unexpected_json_delimiter),
+        else => return reasonError(.unexpected_json_delimiter),
+    }
+}
+
+fn close(stream: *Stream, out: *codec_abi.Normalized) Answer {
+    out.literal(if (stream.open == .call and stream.arguments == 0) "{}\"}" else "\"}");
+    stream.open = .none;
+    out.whole = true;
+    out.again = true;
+    return .closed;
+}
+
+fn textStep(stream: *Stream, out: *codec_abi.Normalized, kind: Building, opener: []const u8, range: Range) Answer {
+    if (stream.open == kind) {
+        out.copy(range);
+        return .answered;
+    }
+    if (stream.open != .none) return close(stream, out);
+    out.literal(opener);
+    out.copy(range);
+    stream.open = kind;
+    return .answered;
+}
+
+fn callStep(stream: *Stream, scan: *const Scan, ordinal: u64, out: *codec_abi.Normalized) anyerror!Answer {
+    const index_member = (try scan.call(ordinal, .index).once()) orelse return reasonError(.missing_provider_field);
+    const index = index_member.plainCount() orelse return reasonError(.invalid_provider_index);
+    const arguments = try scan.call(ordinal, .arguments).nonEmpty();
+    if (stream.open == .call and index == stream.call_index) {
+        if (arguments) |range| {
+            out.copy(range);
+            stream.arguments += range.length;
+        }
+        return .answered;
+    }
+    if (index < stream.next_call) return reasonError(.invalid_provider_index);
+    if (stream.open != .none) return close(stream, out);
+    const id = try scan.call(ordinal, .id).string();
+    const name = try scan.call(ordinal, .name).string();
+    if (id.length == 0 or name.length == 0) return reasonError(.empty_provider_identity);
+    out.literal("{\"type\":\"function_call\",\"id\":\"");
+    out.copy(id);
+    out.literal("\",\"name\":\"");
+    out.copy(name);
+    out.literal("\",\"arguments\":\"");
+    stream.arguments = 0;
+    if (arguments) |range| {
+        out.copy(range);
+        stream.arguments = range.length;
+    }
+    stream.open = .call;
+    stream.call_index = index;
+    stream.next_call = index + 1;
+    return .answered;
+}
+
+fn finishStep(stream: *Stream, out: *codec_abi.Normalized, reason: Finish) Answer {
+    if (stream.open != .none) return close(stream, out);
+    stream.finish_reason = reason;
+    stream.phase = .finished;
+    return .answered;
+}
+
+fn done(stream: *Stream, tail: *[max_completed_bytes]u8, out: *codec_abi.Normalized) anyerror!void {
+    switch (stream.phase) {
+        .done => return reasonError(.late_provider_output),
+        .streaming => return reasonError(.incomplete_provider_output),
+        .finished => {},
+    }
+    var writer: std.Io.Writer = .fixed(tail);
+    writeCompleted(stream, &writer) catch return reasonError(.provider_value_too_long);
+    out.literal(writer.buffered());
+    out.whole = true;
+    stream.phase = .done;
+}
+
+fn writeCompleted(stream: *const Stream, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.writeAll("{\"type\":\"rui.completed\",\"id\":\"");
+    try writer.writeAll(stream.id.slice());
+    try writer.writeAll("\",\"model\":\"");
+    try writer.writeAll(stream.model.slice());
+    try writer.print("\",\"finish_reason\":\"{t}\",\"usage\":", .{stream.finish_reason});
+    const usage = stream.usage orelse return writer.writeAll("null}");
+    try writer.writeAll("{\"prompt_tokens\":");
+    try writeCount(writer, usage.prompt);
+    try writer.writeAll(",\"completion_tokens\":");
+    try writeCount(writer, usage.completion);
+    try writer.writeAll(",\"prompt_tokens_details\":{\"cached_tokens\":");
+    try writeCount(writer, usage.cached);
+    try writer.writeAll("}}}");
+}
+
+fn writeCount(writer: *std.Io.Writer, count: ?u64) std.Io.Writer.Error!void {
+    if (count) |value| try writer.print("{d}", .{value}) else try writer.writeAll("null");
+}
+
+pub const InterpretScratch = struct {
+    reader: json.Reader = undefined,
+    scan: Scan = .{},
+    tail: [max_completed_bytes]u8 = undefined,
+    failure: ClassifyScratch = undefined,
+};
+
+const Verdict = @FieldType(codec_abi.Event, "what");
+
+const Document = enum { text, refusal, function_call };
+
+pub fn interpretEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8) codec_abi.Event {
+    var at: codec_abi.At = .{ .stage = .event, .output_index = null };
+    const what = verdict(stream.operation, scratch, data, &at) catch |err| return .{ .at = at, .what = .{ .failed = .{
+        .reason = reasonOf(err),
+        .refusal = null,
+        .report = .{ .code = null, .message = null },
+    } } };
+    return .{ .at = at, .what = what };
+}
+
+fn verdict(operation: codec_abi.Operation, scratch: *InterpretScratch, data: []const u8, at: *codec_abi.At) anyerror!Verdict {
+    scratch.scan = .{};
+    try scratch.reader.read(data, &scratch.scan);
+    const scan = &scratch.scan;
+    if (scan.value(.type).count == 0 and scan.value(.@"error").count != 0) return streamError(scratch, data);
+    _ = try scan.value(.type).string();
+    const type_text = scan.value(.type).decoded() orelse return reasonError(.unsupported_event_type);
+    if (std.mem.eql(u8, type_text, "rui.completed")) return completed(scan, at);
+    if (std.mem.eql(u8, type_text, "rui.invalid")) {
+        const tag = scan.value(.reason).decoded() orelse return reasonError(.malformed_provider_output);
+        return reasonError(std.meta.stringToEnum(Reason, tag) orelse return reasonError(.malformed_provider_output));
+    }
+    const document = std.meta.stringToEnum(Document, type_text) orelse return reasonError(.unsupported_event_type);
+    at.stage = .item;
+    return switch (document) {
+        .text, .refusal => itemVerdict(data, .message, @splat(zero_range)),
+        .function_call => blk: {
+            if (operation == .compaction) return reasonError(.unsupported_provider_output);
+            const name = try scan.value(.name).string();
+            const id = try scan.value(.id).string();
+            const arguments = try scan.value(.arguments).string();
+            break :blk itemVerdict(data, .function_call, .{ name, id, arguments });
+        },
+    };
+}
+
+const zero_range: Range = .{ .start = 0, .length = 0 };
+
+fn itemVerdict(data: []const u8, kind: codec_abi.OutputKind, call: [3]Range) Verdict {
+    return .{ .item = .{
+        .kind = kind,
+        .phase = .unphased,
+        .answer_phase = .unphased,
+        .omit_reasoning_text = false,
+        .whole = .{ .start = 0, .length = data.len },
+        .id = zero_range,
+        .call = call,
+        .members = .{ .offset = 0, .scope = .item, .kind = kind, .phase = .unphased, .array = .none, .text = zero_range },
+    } };
+}
+
+fn streamError(scratch: *InterpretScratch, data: []const u8) Verdict {
+    var body: codec_abi.ErrorBody = undefined;
+    classify(&scratch.failure, data, &body);
+    return .{ .failed = .{
+        .reason = if (body.context_overflow) .context_overflow else .reported_provider_failure,
+        .refusal = body.refusal,
+        .report = .{ .code = body.report.code, .message = body.report.message },
+    } };
+}
+
+fn completed(scan: *const Scan, at: *codec_abi.At) anyerror!Verdict {
+    at.* = .{ .stage = .response, .output_index = null };
+    const finish_range = try scan.value(.finish_reason).string();
+    const word = scan.value(.finish_reason).decoded() orelse "";
+    if (std.mem.eql(u8, word, "content_filter")) return .{ .failed = .{
+        .reason = .reported_provider_failure,
+        .refusal = .policy,
+        .report = .{ .code = .{ .escape = .json_string_v1, .start = finish_range.start, .length = finish_range.length }, .message = null },
+    } };
+    if (std.mem.eql(u8, word, "length")) return failure(.incomplete_provider_output);
+    if (!std.mem.eql(u8, word, "stop") and !std.mem.eql(u8, word, "tool_calls")) return failure(.unsupported_response_status);
+    const id = try scan.value(.id).string();
+    if (id.length == 0) return reasonError(.empty_provider_identity);
+    const model = try scan.value(.model).string();
+    const usage = (try scan.value(.usage).once()) orelse return reasonError(.missing_provider_field);
+    return .{ .completed = .{
+        .check = null,
+        .response_id = id,
+        .served_model = if (model.length == 0) null else model,
+        .output = .{ .offset = 0, .scope = .output, .kind = .message, .phase = .unphased, .array = .none, .text = zero_range },
+        .usage = switch (usage.kind) {
+            .object => .{ .report = .{ .whole = usage.range, .counts = usageCounts(scan) } },
+            .literal => if (usage.literal == .null_value) .absent else return reasonError(.unexpected_json_delimiter),
+            else => return reasonError(.unexpected_json_delimiter),
+        },
+    } };
+}
+
+fn failure(reason: Reason) Verdict {
+    return .{ .failed = .{ .reason = reason, .refusal = null, .report = .{ .code = null, .message = null } } };
+}
+
+fn usageCounts(scan: *const Scan) ?codec_abi.Usage {
+    const prompt = scan.value(.prompt_tokens).plainCount() orelse return null;
+    const output = scan.value(.completion_tokens).plainCount() orelse return null;
+    const cached = scan.value(.cached_tokens).plainCount() orelse 0;
+    if (cached > prompt) return null;
+    return .{ .uncached = prompt - cached, .cache_read = cached, .cache_write = 0, .output = output };
+}
+
+pub fn nextMember(document: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member {
+    switch (cursor.scope) {
+        .output => return null,
+        .part => {
+            cursor.scope = .item;
+            return .part_end;
+        },
+        .item, .array => {},
+    }
+    const kind = documentType(document) orelse return null;
+    while (nextKey(document, cursor.offset)) |found| {
+        cursor.offset = found.end;
+        const name = rangeBytes(document, found.key);
+        if (std.mem.eql(u8, name, "type")) continue;
+        switch (kind) {
+            .text => if (std.mem.eql(u8, name, "text")) return partOf(cursor, document, found, .output_text),
+            .refusal => if (std.mem.eql(u8, name, "refusal")) return partOf(cursor, document, found, .refusal),
+            .function_call => if (std.mem.eql(u8, name, "id") or std.mem.eql(u8, name, "name") or std.mem.eql(u8, name, "arguments")) continue,
+        }
+        return .{ .bag = .{ .start = found.start, .length = found.end - found.start } };
+    }
+    return null;
+}
+
+fn partOf(cursor: *codec_abi.Cursor, document: []const u8, found: Found, kind: codec_abi.PartKind) codec_abi.Member {
+    cursor.scope = .part;
+    return .{ .part = .{ .array = .content, .kind = kind, .text = json.stringAt(document, @intCast(found.value)).contents } };
+}
+
+fn documentType(document: []const u8) ?Document {
+    var offset: u64 = 0;
+    while (nextKey(document, offset)) |found| {
+        offset = found.end;
+        if (!std.mem.eql(u8, rangeBytes(document, found.key), "type")) continue;
+        const value = json.stringAt(document, @intCast(found.value)).contents;
+        return std.meta.stringToEnum(Document, rangeBytes(document, value));
+    }
+    return null;
+}
+
+const Found = struct { start: u64, key: Range, value: u64, end: u64 };
+
+fn nextKey(document: []const u8, from: u64) ?Found {
+    var at: usize = @intCast(from);
+    while (at < document.len and document[at] != '"' and document[at] != '}') at += 1;
+    if (at >= document.len or document[at] == '}') return null;
+    const key = json.stringAt(document, at);
+    var value = json.skipSpace(document, key.end);
+    value = json.skipSpace(document, value + 1);
+    const end = json.valueEnd(document, value);
+    return .{ .start = at, .key = key.contents, .value = value, .end = end };
+}
+
+pub fn hostedCall(document: []const u8, item_value: *const codec_abi.OutputItem) codec_abi.HostedCall {
+    _ = .{ document, item_value };
+    unreachable;
+}
+
+pub fn nextHostedTarget(document: []const u8, call: *const codec_abi.HostedCall, cursor: *codec_abi.HostedCursor) ?Range {
+    _ = .{ document, call, cursor };
+    unreachable;
+}
+
+pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
+    _ = arena;
+    var calls: u64 = 0;
+    for (replies) |reply| {
+        try chunkOpen(writer, model);
+        switch (reply) {
+            .text => |text| {
+                try writer.writeAll("{\"content\":");
+                try std.json.Stringify.value(text, .{}, writer);
+                try writer.writeAll("}");
+            },
+            .reasoning => return error.ForeignReasoning,
+            .call => |call| {
+                try writer.print("{{\"tool_calls\":[{{\"index\":{d},\"id\":", .{calls});
+                try std.json.Stringify.value(call.call_id, .{}, writer);
+                try writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+                try std.json.Stringify.value(call.name, .{}, writer);
+                try writer.writeAll(",\"arguments\":");
+                try std.json.Stringify.value(call.arguments, .{}, writer);
+                try writer.writeAll("}}]}");
+                calls += 1;
+            },
+        }
+        try writer.writeAll(",\"finish_reason\":null}]}\n\n");
+    }
+    try chunkOpen(writer, model);
+    try writer.print("{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{if (calls != 0) "tool_calls" else "stop"});
+}
+
+fn chunkOpen(writer: *std.Io.Writer, model: []const u8) std.Io.Writer.Error!void {
+    try writer.writeAll("data: {\"id\":\"imported\",\"object\":\"chat.completion.chunk\",\"model\":");
+    try std.json.Stringify.value(model, .{}, writer);
+    try writer.writeAll(",\"choices\":[{\"index\":0,\"delta\":");
+}
+
 const Step = struct {
     header: codec_abi.ItemHeader,
     strings: [codec_abi.max_handles][]const u8,
@@ -409,4 +1142,331 @@ test "CC-5 the widest items fit the piece budget, and what the wire cannot take 
     for ([_]codec_abi.Item{ .compaction_trigger, .web_search, .declare_open, openedOutput(.compaction), openedOutput(.web_search_call) }) |item| {
         try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = item, .handles = 0 }, &pieces));
     }
+}
+
+fn chunk(comptime delta: []const u8, comptime finish_reason: []const u8) []const u8 {
+    return "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":" ++ delta ++ ",\"logprobs\":null,\"finish_reason\":" ++ finish_reason ++ "}],\"usage\":null}";
+}
+
+fn callDelta(comptime entries: []const u8) []const u8 {
+    return "{\"tool_calls\":[" ++ entries ++ "]}";
+}
+
+const usage_chunk = "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5,\"total_tokens\":17,\"prompt_tokens_details\":{\"cached_tokens\":4}}}";
+const stop_chunk = chunk("{}", "\"stop\"");
+const role_chunk = chunk("{\"role\":\"assistant\",\"content\":\"\",\"refusal\":null}", "null");
+const done_marker = "[DONE]";
+
+fn completedText(comptime finish_reason: []const u8, comptime usage: []const u8) []const u8 {
+    return "{\"type\":\"rui.completed\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"finish_reason\":\"" ++ finish_reason ++ "\",\"usage\":" ++ usage ++ "}";
+}
+
+const reported_usage = "{\"prompt_tokens\":12,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4}}";
+
+const Assembled = struct {
+    documents: [8][512]u8 = undefined,
+    lengths: [8]usize = @splat(0),
+    count: usize = 0,
+    pending: [512]u8 = undefined,
+    pending_len: usize = 0,
+    passes: usize = 0,
+    fragment_bytes: usize = 0,
+
+    fn feed(self: *Assembled, stream: *Stream, scratch: *InterpretScratch, data: []const u8) void {
+        while (true) {
+            var out: codec_abi.Normalized = .{};
+            normalize(stream, scratch, data, &out);
+            self.passes += 1;
+            if (out.discard) self.pending_len = 0;
+            for (out.slice()) |fragment| {
+                const bytes = switch (fragment) {
+                    .literal => |literal| literal,
+                    .copy => |range| rangeBytes(data, range),
+                };
+                @memcpy(self.pending[self.pending_len..][0..bytes.len], bytes);
+                self.pending_len += bytes.len;
+                self.fragment_bytes += bytes.len;
+            }
+            if (out.whole) {
+                @memcpy(self.documents[self.count][0..self.pending_len], self.pending[0..self.pending_len]);
+                self.lengths[self.count] = self.pending_len;
+                self.count += 1;
+                self.pending_len = 0;
+            }
+            if (!out.again) return;
+        }
+    }
+
+    fn document(self: *const Assembled, at: usize) []const u8 {
+        return self.documents[at][0..self.lengths[at]];
+    }
+};
+
+fn invalid(comptime reason: Reason) []const u8 {
+    return comptime invalidText(reason);
+}
+
+test "CC-6 each chunk's steps close and open whole documents, one step per pass, in the stream's order" {
+    const call_open = "{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\"}}";
+    const Row = struct { name: []const u8, chunks: []const []const u8, documents: []const []const u8, finish: ?Reason = null };
+    const rows = [_]Row{
+        .{
+            .name = "text over two chunks, then usage",
+            .chunks = &.{ role_chunk, chunk("{\"content\":\"Hel\"}", "null"), chunk("{\"content\":\"lo\"}", "null"), stop_chunk, usage_chunk, done_marker },
+            .documents = &.{ "{\"type\":\"text\",\"text\":\"Hello\"}", completedText("stop", reported_usage) },
+        },
+        .{
+            .name = "refusal",
+            .chunks = &.{ chunk("{\"refusal\":\"I can't\"}", "null"), stop_chunk, done_marker },
+            .documents = &.{ "{\"type\":\"refusal\",\"refusal\":\"I can't\"}", completedText("stop", "null") },
+        },
+        .{
+            .name = "one call over many chunks",
+            .chunks = &.{
+                chunk(callDelta(call_open), "null"),
+                chunk(callDelta("{\"index\":0,\"function\":{\"arguments\":\"{\\\"q\\\"\"}}"), "null"),
+                chunk(callDelta("{\"index\":0,\"function\":{\"arguments\":\":1}\"}}"), "null"),
+                chunk("{}", "\"tool_calls\""),
+                done_marker,
+            },
+            .documents = &.{ "{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}", completedText("tool_calls", "null") },
+        },
+        .{
+            .name = "two calls and the finish in one chunk",
+            .chunks = &.{
+                chunk(callDelta("{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}," ++
+                    "{\"index\":1,\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"g\"}}"), "\"tool_calls\""),
+                done_marker,
+            },
+            .documents = &.{
+                "{\"type\":\"function_call\",\"id\":\"a\",\"name\":\"f\",\"arguments\":\"{}\"}",
+                "{\"type\":\"function_call\",\"id\":\"b\",\"name\":\"g\",\"arguments\":\"{}\"}",
+                completedText("tool_calls", "null"),
+            },
+        },
+        .{
+            .name = "text, refusal and a call in one chunk",
+            .chunks = &.{ chunk("{\"content\":\"a\",\"refusal\":\"b\",\"tool_calls\":[" ++ call_open ++ "]}", "\"tool_calls\""), done_marker },
+            .documents = &.{
+                "{\"type\":\"text\",\"text\":\"a\"}",
+                "{\"type\":\"refusal\",\"refusal\":\"b\"}",
+                "{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}",
+                completedText("tool_calls", "null"),
+            },
+        },
+        .{
+            .name = "text after a call",
+            .chunks = &.{ chunk(callDelta(call_open), "null"), chunk("{\"content\":\"done\"}", "null"), stop_chunk, done_marker },
+            .documents = &.{
+                "{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}",
+                "{\"type\":\"text\",\"text\":\"done\"}",
+                completedText("stop", "null"),
+            },
+        },
+        .{
+            .name = "a lower index after a later call",
+            .chunks = &.{ chunk(callDelta("{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}"), "null"), chunk(callDelta(call_open), "null") },
+            .documents = &.{invalid(.invalid_provider_index)},
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "a closed call's index again",
+            .chunks = &.{ chunk(callDelta(call_open), "null"), chunk("{\"content\":\"x\"}", "null"), chunk(callDelta(call_open), "null") },
+            .documents = &.{ "{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}", invalid(.invalid_provider_index) },
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "a call without an id",
+            .chunks = &.{chunk(callDelta("{\"index\":0,\"function\":{\"name\":\"f\"}}"), "null")},
+            .documents = &.{invalid(.missing_provider_field)},
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "a call with an empty name",
+            .chunks = &.{chunk(callDelta("{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"\"}}"), "null")},
+            .documents = &.{invalid(.empty_provider_identity)},
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "length",
+            .chunks = &.{ chunk("{\"content\":\"cut\"}", "\"length\""), usage_chunk, done_marker },
+            .documents = &.{ "{\"type\":\"text\",\"text\":\"cut\"}", completedText("length", reported_usage) },
+        },
+        .{
+            .name = "content_filter",
+            .chunks = &.{ chunk("{}", "\"content_filter\""), done_marker },
+            .documents = &.{completedText("content_filter", "null")},
+        },
+        .{
+            .name = "an unknown finish reason",
+            .chunks = &.{ chunk("{}", "\"function_call\""), done_marker },
+            .documents = &.{completedText("other", "null")},
+        },
+        .{
+            .name = "an error inside an open text",
+            .chunks = &.{ chunk("{\"content\":\"Hi\"}", "null"), "{\"error\":{\"message\":\"busy\",\"type\":\"server_error\",\"code\":null}}" },
+            .documents = &.{"{\"error\":{\"message\":\"busy\",\"type\":\"server_error\",\"code\":null}}"},
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "no [DONE] after the finish",
+            .chunks = &.{ chunk("{\"content\":\"Hi\"}", "\"stop\""), usage_chunk },
+            .documents = &.{"{\"type\":\"text\",\"text\":\"Hi\"}"},
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "the stream ends inside an item",
+            .chunks = &.{chunk("{\"content\":\"Hi\"}", "null")},
+            .documents = &.{},
+            .finish = .provider_connection_closed,
+        },
+        .{
+            .name = "[DONE] without a finish reason",
+            .chunks = &.{ chunk("{\"content\":\"Hi\"}", "null"), done_marker },
+            .documents = &.{invalid(.incomplete_provider_output)},
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "content after the finish",
+            .chunks = &.{ stop_chunk, chunk("{\"content\":\"late\"}", "null") },
+            .documents = &.{invalid(.contradictory_provider_output)},
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "a chunk after [DONE]",
+            .chunks = &.{ stop_chunk, done_marker, usage_chunk },
+            .documents = &.{ completedText("stop", "null"), invalid(.late_provider_output) },
+            .finish = null,
+        },
+        .{
+            .name = "a second choice",
+            .chunks = &.{"{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}"},
+            .documents = &.{invalid(.invalid_provider_index)},
+            .finish = .incomplete_provider_output,
+        },
+        .{
+            .name = "a first choice with another index",
+            .chunks = &.{"{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}}]}"},
+            .documents = &.{invalid(.invalid_provider_index)},
+            .finish = .incomplete_provider_output,
+        },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("CC-6 row: {s}\n", .{row.name});
+        var stream = begin(.assistant_response);
+        var scratch: InterpretScratch = .{};
+        var assembled: Assembled = .{};
+        var raw_bytes: usize = 0;
+        for (row.chunks) |data| {
+            assembled.feed(&stream, &scratch, data);
+            raw_bytes += data.len;
+        }
+        try std.testing.expectEqual(row.documents.len, assembled.count);
+        for (row.documents, 0..) |want, at| try std.testing.expectEqualStrings(want, assembled.document(at));
+        try std.testing.expectEqual(row.finish, finish(&stream));
+        try std.testing.expect(assembled.fragment_bytes <= raw_bytes);
+        try std.testing.expectEqual(@as(u64, 0), stream.step);
+    }
+}
+
+test "CC-7 a pass that closes an item answers no step, so the next pass answers it" {
+    var stream = begin(.assistant_response);
+    var scratch: InterpretScratch = .{};
+    var out: codec_abi.Normalized = .{};
+    const opened = chunk("{\"content\":\"a\"}", "null");
+    normalize(&stream, &scratch, opened, &out);
+    try std.testing.expect(!out.whole and !out.again);
+    const both = chunk(callDelta("{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"f\"}}"), "\"tool_calls\"");
+    const Want = struct { whole: bool, again: bool, step: u64 };
+    for ([_]Want{
+        .{ .whole = true, .again = true, .step = 0 },
+        .{ .whole = false, .again = true, .step = 1 },
+        .{ .whole = true, .again = true, .step = 1 },
+        .{ .whole = false, .again = false, .step = 0 },
+    }) |want| {
+        normalize(&stream, &scratch, both, &out);
+        try std.testing.expectEqual(want.whole, out.whole);
+        try std.testing.expectEqual(want.again, out.again);
+        try std.testing.expectEqual(want.step, stream.step);
+    }
+}
+
+test "CC-8 each document interprets to its item, completion or failure" {
+    const Want = union(enum) { message: codec_abi.PartKind, call, completed: ?codec_abi.Usage, absent, failed: struct { reason: Reason, refusal: ?codec_abi.Refusal = null } };
+    const Row = struct { document: []const u8, operation: codec_abi.Operation = .assistant_response, want: Want };
+    const call = "{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}";
+    const rows = [_]Row{
+        .{ .document = "{\"type\":\"text\",\"text\":\"Hi\"}", .want = .{ .message = .output_text } },
+        .{ .document = "{\"type\":\"refusal\",\"refusal\":\"no\"}", .want = .{ .message = .refusal } },
+        .{ .document = call, .want = .call },
+        .{ .document = call, .operation = .compaction, .want = .{ .failed = .{ .reason = .unsupported_provider_output } } },
+        .{ .document = completedText("stop", reported_usage), .want = .{ .completed = .{ .uncached = 8, .cache_read = 4, .cache_write = 0, .output = 5 } } },
+        .{ .document = completedText("tool_calls", "{\"prompt_tokens\":3,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":null}}"), .want = .{ .completed = .{ .uncached = 3, .cache_read = 0, .cache_write = 0, .output = 2 } } },
+        .{ .document = completedText("stop", "{\"prompt_tokens\":3,\"completion_tokens\":null,\"prompt_tokens_details\":{\"cached_tokens\":null}}"), .want = .{ .completed = null } },
+        .{ .document = completedText("stop", "null"), .want = .absent },
+        .{ .document = completedText("length", "null"), .want = .{ .failed = .{ .reason = .incomplete_provider_output } } },
+        .{ .document = completedText("content_filter", "null"), .want = .{ .failed = .{ .reason = .reported_provider_failure, .refusal = .policy } } },
+        .{ .document = completedText("other", "null"), .want = .{ .failed = .{ .reason = .unsupported_response_status } } },
+        .{ .document = invalid(.invalid_provider_index), .want = .{ .failed = .{ .reason = .invalid_provider_index } } },
+        .{ .document = "{\"error\":{\"message\":\"Too long.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}", .want = .{ .failed = .{ .reason = .context_overflow } } },
+        .{ .document = "{\"error\":{\"message\":\"busy\",\"type\":\"server_error\",\"code\":null}}", .want = .{ .failed = .{ .reason = .reported_provider_failure } } },
+    };
+    for (rows, 0..) |row, at| {
+        errdefer std.debug.print("CC-8 row {d}\n", .{at});
+        var stream = begin(row.operation);
+        var scratch: InterpretScratch = .{};
+        const event = interpretEvent(&stream, &scratch, row.document);
+        switch (row.want) {
+            .message => |kind| {
+                const output = event.what.item;
+                try std.testing.expectEqual(codec_abi.OutputKind.message, output.kind);
+                var cursor = output.members;
+                const part = nextMember(row.document, &cursor).?.part;
+                try std.testing.expectEqual(kind, part.kind);
+                try std.testing.expect(nextMember(row.document, &cursor).? == .part_end);
+                try std.testing.expectEqual(@as(?codec_abi.Member, null), nextMember(row.document, &cursor));
+            },
+            .call => {
+                const output = event.what.item;
+                try std.testing.expectEqual(codec_abi.OutputKind.function_call, output.kind);
+                try std.testing.expectEqualStrings("lookup", rangeBytes(row.document, output.call[0]));
+                try std.testing.expectEqualStrings("call_1", rangeBytes(row.document, output.call[1]));
+                try std.testing.expectEqualStrings("{\\\"q\\\":1}", rangeBytes(row.document, output.call[2]));
+                var cursor = output.members;
+                try std.testing.expectEqual(@as(?codec_abi.Member, null), nextMember(row.document, &cursor));
+            },
+            .completed => |counts| {
+                const done_event = event.what.completed;
+                try std.testing.expectEqualStrings("chatcmpl-1", rangeBytes(row.document, done_event.response_id));
+                try std.testing.expectEqualStrings("m", rangeBytes(row.document, done_event.served_model.?));
+                try std.testing.expectEqual(counts, done_event.usage.report.counts);
+            },
+            .absent => try std.testing.expect(event.what.completed.usage == .absent),
+            .failed => |failed| {
+                try std.testing.expectEqual(failed.reason, event.what.failed.reason);
+                try std.testing.expectEqual(failed.refusal, event.what.failed.refusal);
+            },
+        }
+    }
+}
+
+test "CC-9 an imported reply frames as chunks and [DONE], and reasoning is foreign" {
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    const call: import_transcript.Reply = .{ .call = .{ .call_id = "c", .name = "f", .arguments = "{}", .outcome = .succeeded, .parts = &.{} } };
+    try frameImport(std.testing.allocator, &writer, "m", &.{ .{ .text = "hi" }, call });
+    var stream = begin(.assistant_response);
+    var scratch: InterpretScratch = .{};
+    var assembled: Assembled = .{};
+    var lines = std.mem.splitSequence(u8, writer.buffered(), "\n\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        assembled.feed(&stream, &scratch, line["data: ".len..]);
+    }
+    try std.testing.expectEqual(@as(usize, 3), assembled.count);
+    try std.testing.expectEqualStrings("{\"type\":\"text\",\"text\":\"hi\"}", assembled.document(0));
+    try std.testing.expectEqualStrings("{\"type\":\"function_call\",\"id\":\"c\",\"name\":\"f\",\"arguments\":\"{}\"}", assembled.document(1));
+    try std.testing.expectEqual(@as(?Reason, null), finish(&stream));
+    writer = .fixed(&buffer);
+    try std.testing.expectError(error.ForeignReasoning, frameImport(std.testing.allocator, &writer, "m", &.{.{ .reasoning = "{}" }}));
 }
