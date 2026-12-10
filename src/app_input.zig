@@ -188,8 +188,7 @@ pub const Facts = struct {
     mouse_target: ?Target = null,
 
     pub const Settings = struct {
-        reference_open: bool = false,
-        choice_open: bool = false,
+        nested: bool = false,
         takes_key: bool = false,
         takes_paste: bool = false,
         upgrade_takes_escape: bool = false,
@@ -261,7 +260,7 @@ pub const Effects = struct {
     pub const Page = enum {
         keep,
         close_reference,
-        cancel_choice,
+        back,
         reset,
     };
     pub const Focus = enum { main, list, settings, sign_in };
@@ -444,8 +443,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         if (state.pasting) return if (page.takes_paste) .{} else .{ .route = .swallow };
         if (key.intent == .exit) return .{ .route = app_keys, .redraw = true };
         const closes = key.intent == .escape;
-        if (closes and page.reference_open) return .{ .page = .close_reference, .route = .swallow, .redraw = true };
-        if (closes and page.choice_open) return .{ .page = .cancel_choice, .route = .swallow, .redraw = true };
+        if (closes and page.nested) return .{ .page = .back, .route = .swallow, .redraw = true };
         if (closes and !page.upgrade_takes_escape) {
             state.layer = .main;
             var closed = navigated(state.layer, .reset);
@@ -564,7 +562,7 @@ const app_keys: Effects.Route = .{ .overview = .{ .under = .settings, .pasted = 
 
 pub fn sui4RootRouting() !void {
     const LayerCase = enum { main, settings, sign_in_over_main, sign_in_over_settings };
-    const Page = enum { plain, reference_open, choice_open, model_filter, upgrade_cancellable };
+    const Page = enum { plain, nested, model_filter, upgrade_cancellable };
     const Event = enum { printable, pasted_printable, enter, pasted_enter, escape, ctrl_c, paste_start, paste_end, click, pasted_click, wheel, key_release, colors, focus_out, open_settings, show_main, open_sign_in, close_sign_in, signed_in };
     const all_layers = std.enums.values(LayerCase);
     const all_pages = std.enums.values(Page);
@@ -613,13 +611,12 @@ pub fn sui4RootRouting() !void {
         .{ .layers = &.{.main}, .sessions = &.{false}, .events = &.{ .pasted_printable, .pasted_enter }, .effects = overview(true) },
         .{ .layers = &.{.main}, .sessions = &.{false}, .events = &.{ .printable, .enter, .escape, .ctrl_c }, .effects = overview(false) },
         .{ .layers = &.{.settings}, .pages = &.{.model_filter}, .events = &.{ .pasted_printable, .pasted_enter, .printable }, .effects = .{} },
-        .{ .layers = &.{.settings}, .pages = &.{ .plain, .reference_open, .choice_open, .upgrade_cancellable }, .events = &.{ .pasted_printable, .pasted_enter }, .effects = .{ .route = .swallow } },
-        .{ .layers = &.{.settings}, .sessions = &.{false}, .pages = &.{ .plain, .reference_open, .choice_open, .upgrade_cancellable }, .events = &.{.printable}, .effects = .{ .route = app_keys, .redraw = true } },
-        .{ .layers = &.{.settings}, .sessions = &.{true}, .pages = &.{ .plain, .reference_open, .choice_open, .upgrade_cancellable }, .events = &.{.printable}, .effects = .{ .page = .reset, .focus = .main, .field = .input, .route = .{ .session = .{ .under = .main, .pasted = false } }, .redraw = true }, .layer = .main },
+        .{ .layers = &.{.settings}, .pages = &.{ .plain, .nested, .upgrade_cancellable }, .events = &.{ .pasted_printable, .pasted_enter }, .effects = .{ .route = .swallow } },
+        .{ .layers = &.{.settings}, .sessions = &.{false}, .pages = &.{ .plain, .nested, .upgrade_cancellable }, .events = &.{.printable}, .effects = .{ .route = app_keys, .redraw = true } },
+        .{ .layers = &.{.settings}, .sessions = &.{true}, .pages = &.{ .plain, .nested, .upgrade_cancellable }, .events = &.{.printable}, .effects = .{ .page = .reset, .focus = .main, .field = .input, .route = .{ .session = .{ .under = .main, .pasted = false } }, .redraw = true }, .layer = .main },
         .{ .layers = &.{.settings}, .events = &.{.enter}, .effects = .{} },
         .{ .layers = &.{.settings}, .events = &.{.ctrl_c}, .effects = .{ .route = app_keys, .redraw = true } },
-        .{ .layers = &.{.settings}, .pages = &.{.reference_open}, .events = &closing, .effects = .{ .page = .close_reference, .route = .swallow, .redraw = true } },
-        .{ .layers = &.{.settings}, .pages = &.{ .choice_open, .model_filter }, .events = &closing, .effects = .{ .page = .cancel_choice, .route = .swallow, .redraw = true } },
+        .{ .layers = &.{.settings}, .pages = &.{ .nested, .model_filter }, .events = &closing, .effects = .{ .page = .back, .route = .swallow, .redraw = true } },
         .{ .layers = &.{.settings}, .pages = &.{.plain}, .events = &closing, .effects = closed, .layer = .main },
         .{ .layers = &.{.settings}, .pages = &.{.upgrade_cancellable}, .events = &closing, .effects = .{ .route = app_keys, .redraw = true } },
         .{ .layers = &.{ .main, .settings }, .events = &.{.open_settings}, .effects = .{ .page = .close_reference, .focus = .settings, .redraw = true }, .layer = .settings },
@@ -649,8 +646,7 @@ pub fn sui4RootRouting() !void {
             return .{
                 .session_open = session,
                 .settings = .{
-                    .reference_open = page == .reference_open,
-                    .choice_open = page == .choice_open or filter,
+                    .nested = page == .nested or filter,
                     .takes_key = switch (event) {
                         .enter, .pasted_enter => true,
                         .printable, .pasted_printable => filter,
@@ -988,7 +984,7 @@ test "App input Tab order follows each drawn frame at wide and narrow widths and
             const focus = focusFor(target, .{});
             state.area = focus.area;
             state.field = focus.effects.field orelse .input;
-            const facts: Facts = .{ .wide = wide, .session_open = session_open, .frame = frame, .settings = .{ .takes_key = true, .reference_open = shown == .keys } };
+            const facts: Facts = .{ .wide = wide, .session_open = session_open, .frame = frame, .settings = .{ .takes_key = true, .nested = shown == .keys } };
             const result = step(&state, facts, .{ .key = .{ .intent = if (reverse) .previous else .next } });
             if (shown == .settings or shown == .keys) {
                 try std.testing.expectEqual(Effects.Route.pass, result.route);
@@ -1181,17 +1177,17 @@ test "app_input keys go to the chat side from its input or buttons, and the list
     try std.testing.expect(frame.isModal());
 }
 
-test "Escape in Settings closes the Keys page, then a choice, then goes to a cancellable Upgrade, and only then closes Settings" {
-    const Open = struct { reference: bool, choice: bool, upgrade: bool, page: Effects.Page, route: Effects.Route, stays: bool };
+test "Escape in Settings goes back one level while anything is open inside it, then to a cancellable Upgrade, and only then closes Settings" {
+    const Open = struct { nested: bool, upgrade: bool, page: Effects.Page, route: Effects.Route, stays: bool };
     const app = Effects.Route{ .overview = .{ .under = .settings, .pasted = false } };
     for ([_]Open{
-        .{ .reference = true, .choice = true, .upgrade = true, .page = .close_reference, .route = .swallow, .stays = true },
-        .{ .reference = false, .choice = true, .upgrade = true, .page = .cancel_choice, .route = .swallow, .stays = true },
-        .{ .reference = false, .choice = false, .upgrade = true, .page = .keep, .route = app, .stays = true },
-        .{ .reference = false, .choice = false, .upgrade = false, .page = .reset, .route = .swallow, .stays = false },
+        .{ .nested = true, .upgrade = true, .page = .back, .route = .swallow, .stays = true },
+        .{ .nested = true, .upgrade = false, .page = .back, .route = .swallow, .stays = true },
+        .{ .nested = false, .upgrade = true, .page = .keep, .route = app, .stays = true },
+        .{ .nested = false, .upgrade = false, .page = .reset, .route = .swallow, .stays = false },
     }) |open| {
         var state: State = .{ .layer = .settings };
-        const facts: Facts = .{ .settings = .{ .reference_open = open.reference, .choice_open = open.choice, .upgrade_takes_escape = open.upgrade } };
+        const facts: Facts = .{ .settings = .{ .nested = open.nested, .upgrade_takes_escape = open.upgrade } };
         const effects = step(&state, facts, .{ .key = .{ .intent = .escape } });
         try std.testing.expectEqual(open.page, effects.page);
         try std.testing.expectEqualDeep(open.route, effects.route);

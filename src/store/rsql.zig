@@ -457,6 +457,21 @@ pub fn writesColumn(comptime sql: []const u8, comptime column: []const u8) bool 
     }
 }
 
+pub const Input = struct { table: []const u8, columns: ?[]const []const u8 = null };
+
+pub fn writesInput(comptime sql: []const u8, comptime inputs: []const Input) bool {
+    comptime {
+        const target = targetOf(sql);
+        if (target.len == 0 or std.mem.startsWith(u8, sql, "DELETE")) return true;
+        for (inputs) |input| if (std.mem.eql(u8, input.table, target)) {
+            const columns = input.columns orelse return true;
+            for (columns) |column| if (writesColumn(sql, column)) return true;
+            return false;
+        };
+        return false;
+    }
+}
+
 test "a write names the columns it writes" {
     try std.testing.expect(comptime writesColumn("UPDATE turn SET outcome_code=?2,outcome_at=@now WHERE turn_id=?1", "outcome_code"));
     try std.testing.expect(!comptime writesColumn("UPDATE turn SET input_cutoff=?2 WHERE turn_id=?1 AND outcome_code IS NULL", "outcome_code"));

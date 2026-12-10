@@ -80,6 +80,41 @@ pub const session_facts = rsql.Read(.{
     .cardinality = .each,
 });
 
+const readiness_inputs = [_]rsql.Input{
+    .{ .table = "admission" },
+    .{ .table = "command" },
+    .{ .table = "session_link" },
+    .{ .table = "action_operation" },
+    .{ .table = "action_stop" },
+    .{ .table = "session", .columns = &.{ "provider", "import_id", "import_sealed_at", "head" } },
+    .{ .table = "turn", .columns = &.{ "turn_id", "session_ref", "operation_id", "outcome_code" } },
+    .{ .table = "model_call", .columns = &.{ "operation_id", "turn_id", "session_ref", "tool_set_id" } },
+    .{ .table = "model_output_item", .columns = &.{ "operation_id", "call_ordinal", "name_content_id", "arguments_content_id" } },
+};
+
+pub fn movesReadiness(comptime sql: []const u8) bool {
+    return comptime rsql.writesInput(sql, &readiness_inputs);
+}
+
+test "only writes to what a Session's readiness reads move it" {
+    const cases = [_]struct { sql: []const u8, moves: bool }{
+        .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = true },
+        .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = true },
+        .{ .sql = "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .moves = true },
+        .{ .sql = "UPDATE session_link SET settled=1 WHERE child_ref=?1 AND settled=0", .moves = true },
+        .{ .sql = "UPDATE session SET provider=?2 WHERE session_ref=@session(?1)", .moves = true },
+        .{ .sql = "UPDATE session SET updated_at=?2,next_position=next_position WHERE session_ref=@session(?1)", .moves = false },
+        .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
+        .{ .sql = "UPDATE turn SET continuation_operation_id=operation_id WHERE turn_id=?1", .moves = false },
+        .{ .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref) VALUES(?1,?2,@session(?3))", .moves = true },
+        .{ .sql = "UPDATE model_call SET latency_ms=?2 WHERE operation_id=?1", .moves = false },
+        .{ .sql = "INSERT INTO model_output_item(operation_id,item_ordinal,call_ordinal) VALUES(?1,?2,?3)", .moves = true },
+        .{ .sql = "INSERT INTO content(content_id,digest) VALUES(?1,?2)", .moves = false },
+        .{ .sql = "DELETE FROM content WHERE content_id=?1", .moves = true },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesReadiness(case.sql));
+}
+
 pub const session_heads = rsql.Read(.{
     .sql = "WITH owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,s.head " ++

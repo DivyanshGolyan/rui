@@ -137,12 +137,17 @@ pub fn shownPage(self: *const Self) Page {
     return if (self.hasChoice()) .choosing else .rows;
 }
 
-pub fn referenceShown(self: *const Self) bool {
-    return self.shown.referenceOpen() and self.connection_editor == null and self.connection_info == null;
-}
-
-pub fn editingConnection(self: *const Self) bool {
-    return self.connection_editor != null;
+pub fn back(self: *Self) void {
+    switch (self.shownPage()) {
+        .rows => {},
+        .choosing => self.cancelChoice(),
+        .keys, .connections => self.closeReference(),
+        .connection => self.connection_info = null,
+        .editor => {
+            self.connection_editor.?.back();
+            if (self.requests.close_editor) self.closeConnectionEditor();
+        },
+    }
 }
 
 pub fn hasChoice(self: *const Self) bool {
@@ -161,7 +166,7 @@ fn cancelEdit(self: *Self) void {
     self.requests.detail = null;
 }
 
-pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
+fn takesKey(self: *const Self, key: vaxis.Key) bool {
     if (self.connection_editor != null or self.connection_info != null) return true;
     if (@import("keypress.zig").named(key)) |name| {
         if (self.shown.referenceOpen() and (name == .page_up or name == .page_down)) return true;
@@ -211,11 +216,20 @@ fn openClicked(raw: *anyopaque, entry: usize) void {
     self.openConnection(entry);
 }
 
-pub fn takesPaste(self: *const Self) bool {
+pub fn inputFacts(self: *const Self, key: ?vaxis.Key) @import("app_input.zig").Facts.Settings {
+    return .{
+        .nested = self.shownPage() != .rows,
+        .takes_key = if (key) |pressed| self.takesKey(pressed) else false,
+        .takes_paste = self.takesPaste(),
+        .upgrade_takes_escape = self.upgradeTakesEscape(),
+    };
+}
+
+fn takesPaste(self: *const Self) bool {
     return self.model_choice.isActive() or self.connection_editor != null;
 }
 
-pub fn upgradeTakesEscape(self: *const Self) bool {
+fn upgradeTakesEscape(self: *const Self) bool {
     const backend = self.backend orelse return false;
     const run = backend.run(backend.context) orelse return false;
     return run.takesEscape();
@@ -868,10 +882,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
     if (self.connection_info) |*info| {
         if (input == .key_press) if (@import("keypress.zig").named(input.key_press)) |name| {
-            if (name == .escape) {
-                self.connection_info = null;
-                return ctx.consumeAndRedraw();
-            }
             if (@import("tui_keys.zig").focus.get(name)) |direction| return info.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };
         try info.panel.widget().handleEvent(ctx, input);
@@ -1117,6 +1127,14 @@ const Fixture = struct {
 
 fn press(page: *Self, ctx: *vxfw.EventContext, codepoint: u21) !void {
     try page.widget().handleEvent(ctx, .{ .key_press = .{ .codepoint = codepoint } });
+}
+
+fn escape(page: *Self) bool {
+    const app_input = @import("app_input.zig");
+    var state: app_input.State = .{ .layer = .settings };
+    const effects = app_input.step(&state, .{ .settings = page.inputFacts(.{ .codepoint = vaxis.Key.escape }) }, .{ .key = .{ .intent = .escape } });
+    if (effects.page == .back) page.back();
+    return state.layer.settingsOpen();
 }
 
 fn tabTo(page: *Self, ctx: *vxfw.EventContext, button: Button) !void {
@@ -1962,7 +1980,7 @@ test "a connection only the saved file lists opens its own dialog too, with Chec
         try std.testing.expectEqualStrings("later", page.edgeLabels().title);
         _ = try pageText(&page, a, 46, 30);
         try std.testing.expect(page.connection_info.?.panel.props.idle_actions & 1 != 0);
-        try press(&page, &ctx, vaxis.Key.escape);
+        try std.testing.expect(escape(&page));
         try std.testing.expectEqual(Page.connections, page.shownPage());
     }
 }
@@ -1996,7 +2014,7 @@ test "SUI-251 Enter opens the selected connection in its own dialog, whose Check
     try std.testing.expect(fixture.checked[0].?.eql(connection.Name.parse("work").?));
     fixture.check_shown = .{ .done = .{ .failed = .unauthorized } };
     try std.testing.expect(std.mem.indexOf(u8, try pageText(&page, arena.allocator(), 40, 20), "key or sign-in rejected") != null);
-    try press(&page, &ctx, vaxis.Key.escape);
+    try std.testing.expect(escape(&page));
     try std.testing.expectEqual(Page.connections, page.shownPage());
     try press(&page, &ctx, vaxis.Key.down);
     _ = try pageText(&page, arena.allocator(), 40, 20);
@@ -2006,7 +2024,7 @@ test "SUI-251 Enter opens the selected connection in its own dialog, whose Check
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(fixture.checked[1].?.eql(connection.Name.parse("home").?));
     try std.testing.expect(std.mem.indexOf(u8, try pageText(&page, arena.allocator(), 40, 20), "Close") == null);
-    try press(&page, &ctx, vaxis.Key.escape);
+    try std.testing.expect(escape(&page));
     try std.testing.expectEqual(Page.connections, page.shownPage());
     try std.testing.expectEqual(@as(usize, 2), fixture.checked_count);
 }
@@ -2179,7 +2197,7 @@ test "a signed-in connection's own dialog offers Remove, which asks first and re
     info.panel.place(info.fields.len + 1);
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
-    try press(&page, &events, vaxis.Key.escape);
+    try std.testing.expect(escape(&page));
     try std.testing.expectEqual(Page.connection, page.shownPage());
     _ = try page.widget().draw(frame);
     try press(&page, &events, vaxis.Key.enter);
@@ -2193,7 +2211,7 @@ test "a signed-in connection's own dialog offers Remove, which asks first and re
     try std.testing.expect(fixture.removed.?.name.eql(saved.name));
 }
 
-test "Esc goes back exactly one level from every connection dialog: the question to the form or window it came from, either to the list" {
+test "Esc closes only Settings' top page and goes back exactly one level from every other page, through the app's key router" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2204,6 +2222,26 @@ test "Esc goes back exactly one level from every connection dialog: the question
     backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
     var page: Self = .{ .backend = backend };
     defer page.closeReference();
+    var left: std.EnumSet(Page) = .{};
+    const Walk = struct {
+        fn back(on: *Self, ctx: *vxfw.EventContext, seen: *std.EnumSet(Page), to: Page) !void {
+            _ = try on.widget().draw(.{ .arena = ctx.alloc, .cell_arena = ctx.alloc, .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} });
+            seen.insert(on.shownPage());
+            try std.testing.expect(escape(on));
+            try std.testing.expectEqual(to, on.shownPage());
+        }
+    };
+
+    try std.testing.expect(!escape(&page));
+    left.insert(.rows);
+    page.select(.permissions);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.choosing, page.shownPage());
+    try Walk.back(&page, &events, &left, .rows);
+    page.select(.keys);
+    try press(&page, &events, vaxis.Key.enter);
+    try Walk.back(&page, &events, &left, .rows);
+
     const edge: host_settings.SavedConnection = .{ .name = connection.Name.parse("edge").?, .label = try .from("Gateway"), .revision = @splat(42), .credential = .keyless };
     const chatgpt: host_settings.SavedConnection = .{ .name = connection.Name.parse("chatgpt").?, .label = try .from("ChatGPT"), .revision = @splat(7), .credential = .sign_in };
     var snapshot: host_settings.SavedConnections = .{ .len = 2 };
@@ -2212,8 +2250,10 @@ test "Esc goes back exactly one level from every connection dialog: the question
     page.select(.connections);
     try press(&page, &events, vaxis.Key.enter);
     page.updateConnections(.{ .saved = snapshot });
+    try Walk.back(&page, &events, &left, .rows);
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
     _ = try page.widget().draw(frame);
-    try std.testing.expectEqual(Page.connections, page.shownPage());
 
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expectEqual(Page.connection, page.shownPage());
@@ -2222,12 +2262,8 @@ test "Esc goes back exactly one level from every connection dialog: the question
     info.panel.place(info.fields.len + 1);
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
-    _ = try page.widget().draw(frame);
-    try press(&page, &events, vaxis.Key.escape);
-    try std.testing.expectEqual(Page.connection, page.shownPage());
-    _ = try page.widget().draw(frame);
-    try press(&page, &events, vaxis.Key.escape);
-    try std.testing.expectEqual(Page.connections, page.shownPage());
+    try Walk.back(&page, &events, &left, .connection);
+    try Walk.back(&page, &events, &left, .connections);
 
     _ = try page.widget().draw(frame);
     try press(&page, &events, vaxis.Key.down);
@@ -2248,13 +2284,12 @@ test "Esc goes back exactly one level from every connection dialog: the question
     editor.panel.place(editor.fields.len + editor.panel.props.actions.len - 1);
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expectEqualStrings("Remove connection?", page.edgeLabels().title);
-    _ = try page.widget().draw(frame);
-    try press(&page, &events, vaxis.Key.escape);
+    try Walk.back(&page, &events, &left, .editor);
     try std.testing.expectEqualStrings("Edit connection", page.edgeLabels().title);
-    _ = try page.widget().draw(frame);
-    try press(&page, &events, vaxis.Key.escape);
-    try std.testing.expectEqual(Page.connections, page.shownPage());
+    try Walk.back(&page, &events, &left, .connections);
     try std.testing.expectEqual(null, fixture.removed);
+
+    try std.testing.expectEqual(std.enums.values(Page).len, left.count());
 }
 
 test "Connection draft Test settlement preserves the current form ticket" {
