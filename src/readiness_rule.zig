@@ -128,7 +128,7 @@ pub fn readiness(session: Session, work: Work) ready_set.Readiness {
     }
     if (turn.current) |current| if (current.resolution == .unresolved) {
         out.retrying = current.retry_due_at_ms != null;
-        out.retry_waiting = current.attempt_ordinal < retry_policy.maximum_attempts and (current.retry_due_at_ms orelse 0) > 0;
+        out.retry_waiting = !retry_policy.isFinal(current.attempt_ordinal) and (current.retry_due_at_ms orelse 0) > 0;
     };
     return out;
 }
