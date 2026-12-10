@@ -988,7 +988,7 @@ fn item(data: []const u8, kind: codec_abi.OutputKind, call: [3]Range) Verdict {
         .answer_phase = .unphased,
         .omit_reasoning_text = false,
         .whole = .{ .start = 0, .length = data.len },
-        .id = .{ .start = 0, .length = 0 },
+        .id = null,
         .call = call,
         .members = .{ .offset = 0, .scope = .item, .kind = kind, .phase = .unphased, .array = .none, .text = .{ .start = 0, .length = 0 } },
     } };

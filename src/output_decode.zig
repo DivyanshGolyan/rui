@@ -672,6 +672,18 @@ const Decoded = struct {
     };
 };
 
+const unnamed_item_tag_outside_utf8 = "\xffrui.unnamed-output-item.v1";
+
+fn itemIdentity(data: []const u8, item: *const codec_abi.OutputItem, ordinal: u64) [32]u8 {
+    const id = item.id orelse {
+        var hash = protocol.contentHasher();
+        hash.update(unnamed_item_tag_outside_utf8);
+        hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, ordinal)));
+        return hash.finalResult();
+    };
+    return Decoded.of(data, id, null, null).digest;
+}
+
 const Transcript = struct {
     hash: Sha256 = initial_hash,
     count: u64 = 0,
@@ -955,7 +967,7 @@ const Grammar = struct {
         const ordinal = self.item_count;
         var records: ItemRecords = .start(self, data, item, ordinal);
         while (try records.next()) |record| try self.metadata.append(&record);
-        const id_digest = Decoded.of(data, item.id, null, null).digest;
+        const id_digest = itemIdentity(data, item, ordinal);
         if (self.added) |added| if (added.kind != kind or !std.mem.eql(u8, &added.id_digest, &id_digest)) return error.ContradictoryProviderOutput;
         self.added = null;
         switch (kind) {

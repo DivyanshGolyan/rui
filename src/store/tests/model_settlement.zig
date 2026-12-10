@@ -223,6 +223,118 @@ test "a call id repeated in a later call batch fails the settlement" {
     }.run);
 }
 
+fn chatChunk(comptime delta: []const u8, comptime finish_reason: []const u8) []const u8 {
+    return "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"provider-model\",\"choices\":[{\"index\":0,\"delta\":" ++ delta ++ ",\"finish_reason\":" ++ finish_reason ++ "}],\"usage\":null}\n\n";
+}
+
+const chat_end = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"provider-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":9,\"total_tokens\":29}}\n\n" ++
+    "data: [DONE]\n\n";
+
+fn messagesEvents(comptime events: []const []const u8) []const u8 {
+    comptime var stream: []const u8 = "";
+    inline for (events) |event| stream = stream ++ "data: " ++ event ++ "\n\n";
+    return stream;
+}
+
+fn responsesCalls(comptime first_id: []const u8, comptime second_id: []const u8) []const u8 {
+    return "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"" ++ first_id ++ "\",\"status\":\"completed\",\"name\":\"lookup\",\"call_id\":\"call-a\",\"arguments\":\"{}\"}}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"" ++ second_id ++ "\",\"status\":\"completed\",\"name\":\"lookup\",\"call_id\":\"call-b\",\"arguments\":\"{}\"}}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-1\",\"status\":\"completed\",\"output\":[]}}\n\n";
+}
+
+fn settleStreamForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, codec: protocol.Codec, bytes: []const u8) !void {
+    const source = try tmp.dir.createFile(std.testing.io, "stream-response", .{ .read = true });
+    defer source.close(std.testing.io);
+    try source.writeStreamingAll(std.testing.io, bytes);
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const root_length = try tmp.dir.realPath(std.testing.io, &root);
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: ?named_scratch.Owner = null;
+    var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "stream-metadata", .{ .used = &used, .limit = 1 << 20 }, .{}, &retained);
+    defer metadata.deinit();
+    var event_data: output_decode.EventData = undefined;
+    try event_data.init(std.testing.io, root[0..root_length], "stream-event-data", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
+    defer event_data.deinit();
+    var interpreted: output_decode.Interpretation = undefined;
+    output_decode.interpret(output_decode.testingInterpret(), codec, std.testing.io, source, bytes.len, &metadata, &event_data, .assistant_response, .{}, output_decode.testingProviderFailure(), &interpreted);
+    const accepted = switch (interpreted) {
+        .accepted => |*accepted| accepted,
+        .rejected => |rejected| return rejected.reason,
+    };
+    const validated = &accepted.output;
+    try storage.settleModelSuccess(binding, &.{
+        .source = validated.source,
+        .source_length = validated.source_length,
+        .metadata = metadata.file,
+        .item_count = validated.item_count,
+        .call_count = validated.call_count,
+        .answer_item_ordinal = validated.answer_item_ordinal,
+        .answer_length = validated.answer_length,
+        .answer_digest = validated.answer_digest,
+        .response_id = validated.evidence.response_id,
+        .model_evidence = accepted.model_evidence,
+        .request_id = .{},
+    }, .{});
+}
+
+const StreamItems = struct {
+    codec: protocol.Codec,
+    stream: []const u8,
+    expect: union(enum) { settled: u64, refused },
+};
+
+const stream_item_cases = [_]StreamItems{
+    .{ .codec = .@"openai-chat-completions/1", .expect = .{ .settled = 2 }, .stream = chatChunk("{\"role\":\"assistant\",\"content\":\"Looking.\"}", "null") ++
+        chatChunk("{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}", "null") ++
+        chatChunk("{}", "\"tool_calls\"") ++ chat_end },
+    .{ .codec = .@"openai-chat-completions/1", .expect = .{ .settled = 2 }, .stream = chatChunk("{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}", "null") ++
+        chatChunk("{}", "\"tool_calls\"") ++ chat_end },
+    .{ .codec = .@"anthropic-messages/1", .expect = .{ .settled = 2 }, .stream = messagesEvents(&.{
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"provider-model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Looking.\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":1}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4}}",
+        "{\"type\":\"message_stop\"}",
+    }) },
+    .{ .codec = .@"openai-responses/1", .expect = .{ .settled = 2 }, .stream = responsesCalls("item-1", "item-2") },
+    .{ .codec = .@"openai-responses/1", .expect = .refused, .stream = responsesCalls("item-1", "item-1") },
+};
+
+test "every item of a recorded stream settles under its own identity, and a provider's repeated item id is refused" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for (stream_item_cases, 0..) |stream_case, at| {
+                errdefer std.debug.print("case {d}\n", .{at});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "stream-item-config");
+                try submitTestMessage(&storage, &tmp, "stream-item-input", "stream-item-key", session.slice(), "look");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const settled = settleStreamForTesting(&storage, &tmp, binding, stream_case.codec, stream_case.stream);
+                const items = "SELECT count(DISTINCT item_id_digest) FROM model_output_item WHERE operation_id=?1";
+                switch (stream_case.expect) {
+                    .settled => |count| {
+                        try settled;
+                        try std.testing.expectEqual(count, try store_testing.queryU64(&storage, items, .{binding.operation_id}));
+                        try std.testing.expectEqual(count, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1", .{binding.operation_id}));
+                    },
+                    .refused => {
+                        try std.testing.expectError(error.InvalidProviderEnvelope, settled);
+                        try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+                    },
+                }
+            }
+        }
+    }.run);
+}
+
 const OversizedItem = struct {
     const Item = union(enum) {
         reasoning: usize,

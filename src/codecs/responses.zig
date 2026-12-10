@@ -2197,7 +2197,7 @@ fn describeForTesting(events: []const []const u8, scratch: *InterpretScratch, ou
             .other, .done_marker => try out.print("{t}\n", .{event.what}),
             .added => |added| try out.print("added {t} {d}+{d}\n", .{ added.kind, added.id.start, added.id.length }),
             .item => |item| {
-                try out.print("item {t} {t} {t}{s} {d}+{d} id {d}+{d}", .{ item.kind, item.phase, item.answer_phase, if (item.omit_reasoning_text) " omit" else "", item.whole.start, item.whole.length, item.id.start, item.id.length });
+                try out.print("item {t} {t} {t}{s} {d}+{d} id {d}+{d}", .{ item.kind, item.phase, item.answer_phase, if (item.omit_reasoning_text) " omit" else "", item.whole.start, item.whole.length, item.id.?.start, item.id.?.length });
                 if (item.kind == .function_call) for (item.call) |range| try out.print(" {d}+{d}", .{ range.start, range.length });
                 try out.writeByte('\n');
                 walk = item.members;
