@@ -136,6 +136,7 @@ const cores = .{
     .{ "cli_option_names.zig", @import("cli_option_names.zig") },
     .{ "cli_value.zig", @import("cli_value.zig") },
     .{ "codec_abi.zig", @import("codec_abi.zig") },
+    .{ "codecs/chat_completions.zig", @import("codecs/chat_completions.zig") },
     .{ "codecs/json.zig", @import("codecs/json.zig") },
     .{ "codecs/json_document.zig", @import("codecs/json_document.zig") },
     .{ "codecs/messages.zig", @import("codecs/messages.zig") },
