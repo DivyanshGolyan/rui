@@ -154,7 +154,7 @@ shell-decision mcp/Listing.advance 12
 shell-decision mcp/sign_in_flow.run 26
 shell-decision mcp/test_server.serve 15
 shell-root model_adapter.Preparation.steps 60 resumable request preparation under a byte and item budget
-shell-decision oauth/loopback.wait 23
+shell-decision oauth/loopback.wait 17
 shell-decision os/clipboard_image.readLinuxSources 11
 shell-decision os/system_path.read 16
 shell-decision output_decode.interpret 14
@@ -224,7 +224,6 @@ shell-decision store/schema.validateCurrent 14
 shell-decision store/testing.ReplyDigest.finish 20
 shell-decision store/tests.renderTestingRequest 18
 shell-decision testing/pause_socket.Adapter.run 14
-shell-decision tls_client.loadTrust 25
 shell-decision tool_result.Result.files 16
 shell-decision tool_result.Result.finish 19
 shell-decision wire_request.Ingress.feed 15
