@@ -2189,12 +2189,7 @@ pub fn writeDeparture(self: *Self, result: Departure) void {
     if (self.reading.diagnostic.writeFailure(&out) catch unreachable) stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
     if (result.recovery_before_notice) self.recoveryGuide();
     if (self.inspection.running() and self.inspection.kind() == .command) self.commandOutputGuide();
-    if (result.failure) |err| switch (err) {
-        error.TerminalTooSmall => stderr.diagnostic("rui: Enlarge the terminal and resume this Session. Required instructions do not fit; nothing was authorized by the clipped view.\n", .{}),
-        error.TerminalTooLarge => stderr.diagnostic("rui: Rui supports at most 49,152 terminal cells (for example 256 × 192). Shrink the terminal and resume; saved content is unchanged.\n", .{}),
-        error.OutOfMemory, error.UnrepresentableTerminalGrapheme, error.DisplayGraphemeTooLarge => stderr.diagnostic("rui: This frame exceeds Rui's bounded display. Shrink the terminal and resume; saved content is unchanged. One-shot session, request and action commands remain available.\n", .{}),
-        else => {},
-    };
+    if (result.advice()) |text| stderr.diagnostic("{s}", .{text});
 }
 
 pub fn stop(self: *Self) void {
@@ -3530,8 +3525,7 @@ fn pageAsked(self: *const Self) reader_policy.Asked {
 }
 
 fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
-    const covered = self.screen.action_view != null or self.screen.consent != null or self.app_consent.asking();
-    const next = ReadSchedule.next(&self.asks, &self.input, .{ .covered = covered }, self.feedState(), prefetch);
+    const next = ReadSchedule.next(&self.asks, &self.input, .{ .action_view = self.screen.action_view != null }, self.feedState(), prefetch);
     if (next) |chosen| if (chosen == .reveal and self.screen.view != .feed) try self.screen.latest();
     return next;
 }
