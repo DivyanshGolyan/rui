@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-tool-parts",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-tool-parts",
+        "size": "140x40",
+        "files": {
+          "png": "fold-tool-parts@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8deb5c6ab836057cfceb8f73f56fdc1a1e654cfc",
+        "note": "An open step whose Input and Output are both long: its Output's more-lines row opens Output, not Input",
+        "cells_sha256": "6a1c83708ae24f01383bb956d5ad10979f5ed32bd45a64d6faa7a7fd007b94b3"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8deb5c6ab836057cfceb8f73f56fdc1a1e654cfc",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "9b7ec2329409b666bb9f2fd54639ad32483d157f7ad4b5b7cd885d8ad54f4300"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8deb5c6ab836057cfceb8f73f56fdc1a1e654cfc",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "8c8cbc69751724f11e0438cdb0c7964933d7f98bcc9cc265d48208b20b016593"
+      }
+    },
+    {
+      "name": "tool-output-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-output-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-output-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8deb5c6ab836057cfceb8f73f56fdc1a1e654cfc",
+        "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+        "cells_sha256": "75d36d2e81a14332d8a685d6c3a2f64070e1c091c1d580ca6149e0f118a8321a"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
