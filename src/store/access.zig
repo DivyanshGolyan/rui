@@ -531,7 +531,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
             };
-            if (comptime mode != .single) if (!a.store.engine.batches()) {
+            if (comptime mode != .single) if (!a.store.engine.batches() or a.store.engine.nothingWritten()) {
                 const values = a.store.identities();
                 if (values.taken.count() != 0) {
                     var marks: store_core.IdentityMarks.Args = undefined;

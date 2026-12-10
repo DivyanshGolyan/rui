@@ -94,6 +94,13 @@ pub const Engine = union(Kind) {
         };
     }
 
+    pub inline fn nothingWritten(e: *const Engine) bool {
+        return switch (e.*) {
+            .sqlite => false,
+            .mysql => |*s| s.state.begin == .pending,
+        };
+    }
+
     pub inline fn batches(e: *const Engine) bool {
         return switch (e.*) {
             .sqlite => false,

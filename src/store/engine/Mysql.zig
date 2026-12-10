@@ -352,7 +352,7 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
 }
 
-const fence_bytes = blk: {
+pub const fence_bytes = blk: {
     var n = "UPDATE store SET commit_seq=IF(epoch= AND commit_seq=,commit_seq+1,NULL) WHERE slot=1;".len + 2 * 20;
     for (engine.issued_identities) |issued| n += ",=".len + issued.mark().len + 20;
     break :blk n;

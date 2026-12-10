@@ -3238,7 +3238,7 @@ fn sh204_a_held_write_carries_the_survey() !void {
     const asked = try storage.dispatchWork(false, capacity);
     for (1..4) |n| {
         const before = queries.*;
-        try configureInPass(&storage, workspace, n);
+        try storage.queue().write(mt.insertHeld, .{ &storage, 9001200 + n });
         // The group stays open, and the write's own messages carried the survey: the loop's next
         // dispatch read sends nothing.
         try std.testing.expect(storage.engine.inTransaction());
@@ -3305,7 +3305,7 @@ test "SH-2 a COMMIT whose answer was lost is saved once or not at all, and the c
     }.run);
 }
 
-test "SH-27 a second owner fences the first before its next write" {
+test "SH-27 a second owner fences the first at its next save" {
     if (!try mt.available()) return error.SkipZigTest;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
