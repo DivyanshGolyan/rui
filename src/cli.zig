@@ -542,7 +542,7 @@ const PlanShown = struct {
                 \\{s}
                 \\
                 \\If the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.
-                \\If the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.
+                \\If the browser ends on a page that cannot load, copy its address and paste it here, then press enter.
                 \\Waiting for the browser (ctrl+c cancels)...
                 \\
             , .{link}),
@@ -572,7 +572,7 @@ const PlanShown = struct {
 
 test "the terminal shows each plan sign-in value in the words the login printed before it took a display" {
     for ([_]struct { chatgpt_plan_login.Shown, []const u8 }{
-        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:\n\nhttps://example.test/x\n\nIf the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.\nWaiting for the browser (ctrl+c cancels)...\n" },
+        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:\n\nhttps://example.test/x\n\nIf the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press enter.\nWaiting for the browser (ctrl+c cancels)...\n" },
         .{ .{ .stray_paste = 1455 }, "rui: that is not the address the browser ended on. Paste the whole address, which starts with http://127.0.0.1:1455/auth/callback\n" },
         .{ .{ .failed = .{ .invalid_host_id = "/h/host-id" } }, "rui: /h/host-id does not hold a host id Rui wrote; move it aside and sign in again.\n" },
         .{ .{ .failed = .{ .refused = "access_denied" } }, "rui: ChatGPT did not grant the sign-in (access_denied). Nothing was saved.\n" },
@@ -1749,7 +1749,7 @@ fn saveApiKey(init: std.process.Init) !void {
     var buffer: [api_key.max_key_bytes + 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
     const line: []const u8 = if (stdin.isTty(init.io) catch false) blk: {
-        const entered = TerminalEditor.readSecretLine(init.io, &buffer, "Paste your OpenAI API key, then press Enter (it is not shown): ") catch |err| {
+        const entered = TerminalEditor.readSecretLine(init.io, &buffer, "Paste your OpenAI API key, then press enter (it is not shown): ") catch |err| {
             if (err == error.SecretEntryInterrupted) return error.LoginInterrupted;
             try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
             if (err == error.StreamTooLong) break :blk &buffer;

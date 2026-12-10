@@ -154,7 +154,7 @@ fn display(shown: flow.Shown) !void {
             \\
             \\{s}
             \\
-            \\If the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.
+            \\If the browser ends on a page that cannot load, copy its address and paste it here, then press enter.
             \\Waiting for the browser (ctrl+c cancels)...
             \\
         , .{link}),
