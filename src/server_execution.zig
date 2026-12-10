@@ -933,7 +933,7 @@ fn withAuthWorkers(run: *Run, workspace: *Workspace) void {
 
 fn withCallRegions(run: *Run, workspace: *Workspace) void {
     const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
-    run.calls = CallRegions.reserve(run.custody.records.len, served_names.len) catch |err| {
+    run.calls = CallRegions.reserve(run.custody.capacity(), served_names.len) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
     };
@@ -1349,7 +1349,7 @@ const NativeTurn = struct {
     }
 
     pub fn freeSlots(self: *const NativeTurn) usize {
-        return self.run.custody.records.len - self.run.custody.occupied();
+        return self.run.custody.capacity() - self.run.custody.occupied();
     }
 
     pub fn bashPreparationOpen(self: *const NativeTurn) bool {
@@ -1382,7 +1382,7 @@ const NativeTurn = struct {
         const active_actions = store_module.ActiveOperationFilter{
             .context = &active_slots,
             .containsFn = activeActionContains,
-            .maximum_exclusions = self.run.custody.records.len,
+            .maximum_exclusions = self.run.custody.capacity(),
         };
         return self.run.shared.store.recoverOneUncertainAction(active_actions) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("uncertain Action recovery", err);
@@ -1815,7 +1815,7 @@ test "call state covers every token custody hands out as both grow, after a part
     defer custody.deinit();
     var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = &custody };
     const names = [_]connection.Name{connection.Name.parse("work").?};
-    run.calls = try .reserve(custody.records.len, names.len);
+    run.calls = try .reserve(custody.capacity(), names.len);
     defer run.calls.release();
     run.turn_states.init(&names, null);
     defer run.turn_states.deinit();
@@ -1823,7 +1823,7 @@ test "call state covers every token custody hands out as both grow, after a part
     run.history_memos = .of(run.calls.memos.usable(), "");
     try custody.growWhenFull();
     try run.calls.slots.grow(custody.grown());
-    for (0..custody.records.len) |_| {
+    for (0..custody.capacity()) |_| {
         try std.testing.expect(coverNextCall(&run));
         const token = custody.reserve().?;
         try std.testing.expect(token.index < run.slots.entries.len and token.index < run.bash_work.len and token.index < run.bash_places.len);
@@ -1832,9 +1832,9 @@ test "call state covers every token custody hands out as both grow, after a part
         try std.testing.expect(run.slots.at(token.index).* == .free);
     }
     try std.testing.expect(coverNextCall(&run));
-    try std.testing.expectEqual(custody.records.len, run.bash_places.len);
-    try std.testing.expectEqual(custody.records.len, run.history_memos.entries.len);
-    try std.testing.expect(custody.records.len > execution.CustodyPool.growth_step);
+    try std.testing.expectEqual(custody.capacity(), run.bash_places.len);
+    try std.testing.expectEqual(custody.capacity(), run.history_memos.entries.len);
+    try std.testing.expect(custody.capacity() > execution.CustodyPool.growth_step);
     for (run.history_memos.entries) |entry| try std.testing.expectEqual(model_adapter.HistoryMemos.Place.free, entry.place);
 }
 

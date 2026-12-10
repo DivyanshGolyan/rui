@@ -73,7 +73,7 @@ pub const Calls = struct {
 
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, call: store.ReadyAction) @import("execution_turn.zig").Admission {
         if (self.entries.len == 0) {
-            self.entries = results.allocator.alloc(?*Active, parts.custody.records.len) catch return .retry_later;
+            self.entries = results.allocator.alloc(?*Active, parts.custody.capacity()) catch return .retry_later;
             @memset(self.entries, null);
         }
         const active = results.allocator.create(Active) catch return .retry_later;

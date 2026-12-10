@@ -451,9 +451,7 @@ pub const DispatchCapacity = packed struct(u4) {
 };
 
 pub const CustodyPool = struct {
-    records: []CustodyRecord,
-    available: std.atomic.Value(usize),
-    region: ?Reserved(CustodyRecord) = null,
+    records: Reserved(CustodyRecord),
     counts: std.EnumArray(State, std.atomic.Value(usize)),
     reserver_only: ReserverOnly = .{},
 
@@ -478,40 +476,40 @@ pub const CustodyPool = struct {
 
     pub fn initialize(records: []CustodyRecord) CustodyPool {
         for (records) |*record| std.debug.assert(record.state.load(.monotonic) == .free);
-        return .{ .records = records, .available = .init(records.len), .counts = freeCounts(records.len) };
+        return .{ .records = .fixed(records), .counts = freeCounts(records.len) };
     }
 
-    pub fn growing(capacity: usize) !CustodyPool {
-        const region = try Reserved(CustodyRecord).reserve(capacity);
-        return .{ .records = region.items, .available = .init(0), .region = region, .counts = freeCounts(capacity) };
+    pub fn growing(limit: usize) !CustodyPool {
+        return .{ .records = try .reserve(limit), .counts = freeCounts(limit) };
     }
 
     pub fn deinit(self: *CustodyPool) void {
-        if (self.region) |*region| region.release();
+        self.records.release();
     }
 
-    fn freeCounts(capacity: usize) std.EnumArray(State, std.atomic.Value(usize)) {
+    fn freeCounts(limit: usize) std.EnumArray(State, std.atomic.Value(usize)) {
         var counts: std.EnumArray(State, std.atomic.Value(usize)) = .initFill(.init(0));
-        counts.set(.free, .init(capacity));
+        counts.set(.free, .init(limit));
         return counts;
     }
 
     fn used(self: *const CustodyPool) []CustodyRecord {
-        return self.records[0..self.available.load(.acquire)];
+        return self.records.usable();
     }
 
     pub fn grown(self: *const CustodyPool) usize {
-        return self.available.load(.acquire);
+        return self.records.usable().len;
+    }
+
+    pub fn capacity(self: *const CustodyPool) usize {
+        return self.records.capacity();
     }
 
     pub fn growWhenFull(self: *CustodyPool) error{OutOfMemory}!void {
-        const region = if (self.region) |*region| region else return;
-        const existing = self.available.load(.monotonic);
-        const never_made = self.records.len - existing;
-        if (existing == self.records.len or self.count(.free) > never_made) return;
-        const next = @min(existing + growth_step, self.records.len);
-        try region.grow(next);
-        self.available.store(next, .release);
+        const existing = self.grown();
+        const never_made = self.capacity() - existing;
+        if (existing == self.capacity() or self.count(.free) > never_made) return;
+        try self.records.grow(@min(existing + growth_step, self.capacity()));
     }
 
     fn moved(self: *CustodyPool, from: State, to: State) void {
@@ -536,8 +534,8 @@ pub const CustodyPool = struct {
             const generation = record.generation.fetchAdd(1, .acq_rel) + 1;
             record.timing_operation.store(0, .release);
             record.timing.reset();
-            if (Started.contains(reserver.started, self.records, index)) Started.remove(&reserver.started, self.records, index);
-            if (Watching.contains(reserver.watching, self.records, index)) Watching.remove(&reserver.watching, self.records, index);
+            if (Started.contains(reserver.started, self.records.items, index)) Started.remove(&reserver.started, self.records.items, index);
+            if (Watching.contains(reserver.watching, self.records.items, index)) Watching.remove(&reserver.watching, self.records.items, index);
             record.background_due = null;
             record.background_checked = false;
             record.message_watch = null;
@@ -551,13 +549,13 @@ pub const CustodyPool = struct {
     pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp) ?attempt.ActionAttemptBinding {
         const reserver = self.reserverOnly();
         while (reserver.started.first.index()) |index| {
-            const record = &self.records[index];
+            const record = &self.records.items[index];
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire) or record.background_checked) {
-                Started.remove(&reserver.started, self.records, index);
+                Started.remove(&reserver.started, self.records.items, index);
                 continue;
             }
             if (observed.durationTo(record.background_due.?).raw.nanoseconds > 0) return null;
-            Started.remove(&reserver.started, self.records, index);
+            Started.remove(&reserver.started, self.records.items, index);
             record.background_checked = true;
             return record.binding.action;
         }
@@ -566,14 +564,14 @@ pub const CustodyPool = struct {
 
     fn linkDue(self: *CustodyPool, index: usize) void {
         const reserver = self.reserverOnly();
-        const due = self.records[index].background_due.?;
+        const due = self.records.items[index].background_due.?;
         var before: index_list.Place = .none;
         var after = reserver.started.last;
-        while (after.index()) |at| : (after = self.records[at].started_link.previous) {
-            if (due.durationTo(self.records[at].background_due.?).raw.nanoseconds <= 0) break;
+        while (after.index()) |at| : (after = self.records.items[at].started_link.previous) {
+            if (due.durationTo(self.records.items[at].background_due.?).raw.nanoseconds <= 0) break;
             before = after;
         }
-        Started.insertBefore(&reserver.started, self.records, index, before);
+        Started.insertBefore(&reserver.started, self.records.items, index, before);
     }
 
     pub const MessageWatch = struct { binding: attempt.ActionAttemptBinding, watch: attempt.MessageCutoff, checked: ?u64 };
@@ -584,7 +582,7 @@ pub const CustodyPool = struct {
         if (record.state.load(.acquire) != .attached or record.binding != .action) return error.CustodyDetached;
         record.message_watch = watch;
         record.message_checked_generation = null;
-        if (!Watching.contains(reserver.watching, self.records, token.index)) Watching.append(&reserver.watching, self.records, token.index);
+        if (!Watching.contains(reserver.watching, self.records.items, token.index)) Watching.append(&reserver.watching, self.records.items, token.index);
         reserver.watches_read_through = null;
     }
 
@@ -595,11 +593,11 @@ pub const CustodyPool = struct {
         if (reserver.watches_read_through == generation) return null;
         var next = cursor.next orelse reserver.watching.first;
         while (next.index()) |index| {
-            const record = &self.records[index];
+            const record = &self.records.items[index];
             next = record.watch_link.next;
             cursor.next = next;
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire)) {
-                Watching.remove(&reserver.watching, self.records, index);
+                Watching.remove(&reserver.watching, self.records.items, index);
                 continue;
             }
             const checked = record.message_checked_generation;
@@ -779,12 +777,12 @@ test "a growing pool adds records only when every existing one is taken, and nev
     try std.testing.expectEqual(tokens.len, pool.grown());
     try pool.growWhenFull();
     try std.testing.expect(pool.reserve() == null);
-    const first: *CustodyRecord = &pool.records[0];
+    const first: *CustodyRecord = &pool.records.usable()[0];
     try pool.releaseUnused(tokens[3]);
     try pool.growWhenFull();
     const again = pool.reserve().?;
     try std.testing.expectEqual(@as(usize, 3), again.index);
-    try std.testing.expectEqual(first, &pool.records[0]);
+    try std.testing.expectEqual(first, &pool.records.usable()[0]);
     try std.testing.expectError(error.ForeignCustody, pool.checkFree(.{ .index = tokens.len, .generation = 1 }));
 }
 
