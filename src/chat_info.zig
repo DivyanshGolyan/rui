@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
 const card_box = @import("card_box.zig");
@@ -605,7 +605,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
             try std.fmt.allocPrint(ctx.arena, "{s}: {s}", .{ if (row == copy_row) "Copy" else label, message[" · ".len..] })
         else
             label;
-        action_width += ctx.stringWidth(actions[row - rename_row]);
+        action_width += try Panel.displayWidth(ctx, actions[row - rename_row], self.panel.props.unicode);
     }
     panel_props.actions = actions;
     panel_props.stacked_actions = action_width > size.width;
@@ -1285,7 +1285,7 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
             if (state == 2) try std.testing.expect(std.mem.indexOf(u8, text, "+ bash") != null);
             if (state >= 3) {
                 try std.testing.expect(std.mem.indexOf(u8, text, "Filter:") == null);
-                if (state == 4) try std.testing.expect(std.mem.indexOf(u8, text, ". no matches") != null);
+                if (state == 4) try std.testing.expect(std.mem.indexOf(u8, text, "- no matches") != null);
             }
         }
     }

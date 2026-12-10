@@ -1172,7 +1172,7 @@ test "Model choice shared ASCII inline input and compact matches preserve PR4 ge
         var out: std.Io.Writer.Allocating = .init(arena.allocator());
         for (input_surface.buffer) |cell| try out.writer.writeAll(cell.char.grapheme);
         for (out.written()) |byte| try std.testing.expect(byte < 0x80);
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), ". no matches") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "- no matches") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "Filter:") == null);
         try std.testing.expect(input_surface.cursor != null);
     }
@@ -1202,8 +1202,8 @@ test "Model choice ASCII cursor projection stays bounded across Unicode prefixes
         choice.state.failure = if (state == .refusal or state == .both) " · text couldn't be entered" else null;
         const expected_tail = switch (state) {
             .plain => "",
-            .no_match => " . no matches",
-            .refusal, .both => " . text couldn't be entered",
+            .no_match => " - no matches",
+            .refusal, .both => " - text couldn't be entered",
         };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();

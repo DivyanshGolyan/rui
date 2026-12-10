@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("widgets/glyphs.zig");
 const terminal = @import("terminal.zig");
 const disclosure = @import("widgets/disclosure.zig");
 const Caps = terminal.Caps;
@@ -557,7 +558,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             if (host_facts.Changed.of(before, self.tickSeen()) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
-            if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
+            if (self.title.next(open, self.state.needsYou(), .of(self.caps.drawsUnicode()))) |text| try ctx.setTitle(text);
         },
         .key_press, .paste_start, .paste_end => try appKey(self, ctx, input, .{
             .under = if (self.root.input.settingsOpen()) .settings else .main,
@@ -1458,7 +1459,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     footer.* = .{
         .left = "",
         .right = view.footerRight(&self.state),
-        .notice = if (view.footerNotice(&self.state)) |notice| try @import("session_chrome.zig").noticeLine(ctx.arena, notice) else null,
+        .notice = if (view.footerNotice(&self.state)) |notice| try @import("session_chrome.zig").noticeLine(ctx.arena, notice, .of(self.caps.drawsUnicode())) else null,
         .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }),
     };
     if (self.state.noticeShown()) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
@@ -2492,11 +2493,13 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.failedStart();
     const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
-    const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
+    const script: glyphs.Script = .of(self.caps.drawsUnicode());
+    const between = glyphs.get(script).separator;
+    const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else between, key };
     const display_text = @import("display_text.zig");
     const max_width = ctx.max.width.?;
     const restore = self.hostNext() != null and detail != null and detail.?.* == .failed and detail.?.failed.restore();
-    const tail: []const u8 = if (restore) " · restore" else "";
+    const tail: []const u8 = if (restore) try std.mem.concat(ctx.arena, u8, &.{ between, "restore" }) else "";
     const reason = if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "";
     const short_words = if (detail != null and detail.?.* == .failed) detail.?.failed.words() else reason;
     const candidates = [_]struct { notice: []const u8, tail: []const u8 }{
@@ -2509,7 +2512,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     var words: []const u8 = "";
     var restore_shown = false;
     for (candidates[0..if (key.len == 0) 2 else candidates.len]) |candidate| {
-        words = try hostNoticeLine(ctx.arena, parts, candidate.notice, candidate.tail);
+        words = try hostNoticeLine(ctx.arena, parts, candidate.notice, candidate.tail, script);
         restore_shown = candidate.tail.len != 0;
         if (display_text.width(words, .terminal) <= max_width) break;
     }
@@ -2540,8 +2543,11 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     return surface;
 }
 
-fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8, tail: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else " · ", notice, parts[2], parts[3], tail });
+fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8, tail: []const u8, script: glyphs.Script) std.mem.Allocator.Error![]const u8 {
+    const line = try std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else glyphs.get(script).separator, notice, parts[2], parts[3], tail });
+    var out: std.Io.Writer = .fixed(try arena.alloc(u8, line.len));
+    glyphs.project(&out, line, script) catch unreachable;
+    return out.buffered();
 }
 
 fn hostNoticeWords(arena: std.mem.Allocator, launch: *const HostLaunch) std.mem.Allocator.Error![]const u8 {

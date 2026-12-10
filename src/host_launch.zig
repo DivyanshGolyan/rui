@@ -126,18 +126,6 @@ pub fn writeDiagnostics(result: *const Result, writer: *std.Io.Writer, shown: us
     }
 }
 
-pub fn writeSignIn(writer: *std.Io.Writer, summary: Launch, default_failed: bool, retry_hint: bool) !void {
-    try writer.writeAll("Sign-in saved");
-    if (default_failed) try writer.writeAll("; default not saved");
-    switch (summary) {
-        .ready => {},
-        .failed => |failure| {
-            try writer.print("; Host {s}", .{failure.words()});
-            if (retry_hint and failure.next() != null) try writer.writeAll(" · enter tries again");
-        },
-    }
-}
-
 pub fn failureOf(err: anyerror) Launch.Failure {
     return .{ .err = err, .kind = switch (err) {
         error.HostModelUnavailable => .provider_unserved,
