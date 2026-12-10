@@ -1,6 +1,6 @@
 const std = @import("std");
 const terminal = @import("terminal.zig");
-const disclosure = @import("disclosure.zig");
+const disclosure = @import("widgets/disclosure.zig");
 const Caps = terminal.Caps;
 const provider_route = @import("provider_route.zig");
 const session_list = @import("session_list.zig");
