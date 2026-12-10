@@ -48,7 +48,7 @@ pub const State = struct {
     committing: bool = false,
     commit_result: u8 = 0,
     inline_commit: enum { none, buffered, sent } = .none,
-    unguarded: bool = false,
+    commit_out: bool = false,
     sink: content.SinkState = .{},
     doublewrite: Bounded(32) = .{},
     store_id: [32]u8 = undefined,
@@ -350,26 +350,10 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     try self.check();
     const n = try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
     if (self.state.long_query) return false;
-    const reserved: usize = if (comptime S.kind == .write and S.guarded) guard_bytes else 0;
-    return self.state.connection.batchLen() == 0 or n + 1 + reserved <= self.state.connection.batchRoom();
+    return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
 }
 
-const guard_bytes = 112;
 const guard_text = "DO (SELECT 1 FROM (SELECT 1 AS x UNION ALL SELECT 2) g WHERE g.x=1 OR ";
-
-/// Binds a statement that stops the message on the server when the write before it changed the
-/// wrong number of rows, so a COMMIT later in the message never runs. Without one the message
-/// carries no COMMIT (`appendCommit` refuses), and the row count is checked as the result is read.
-pub fn guard(self: *Mysql, comptime at_most: bool, rows: u64, commit_may_ride: bool) bool {
-    const s = self.state;
-    if (s.long_query or s.begin == .none) return false;
-    if (!commit_may_ride or guard_bytes > s.connection.batchRoom()) {
-        s.unguarded = true;
-        return false;
-    }
-    s.connection.batch().print(guard_text ++ "ROW_COUNT()" ++ (if (at_most) ">" else "<>") ++ "{d});", .{rows}) catch unreachable;
-    return true;
-}
 
 pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!void {
     try self.check();
@@ -490,7 +474,7 @@ fn committed(self: *Mysql) void {
 
 pub fn finishPass(self: *Mysql) Failure!void {
     defer {
-        self.state.unguarded = false;
+        self.state.commit_out = false;
         self.state.long_query = false;
         self.state.prefix_results = 0;
         self.state.fence_result = 0;
@@ -513,7 +497,7 @@ pub fn discardBatch(self: *Mysql) Failure!void {
     if (self.state.replacement == .buffered) self.state.replacement = .pending;
     if (self.state.begin == .buffered) self.state.begin = .pending;
     self.state.connection.discardBatch();
-    self.state.unguarded = false;
+    self.state.commit_out = false;
     self.state.long_query = false;
     self.state.prefix_results = 0;
     self.state.fence_result = 0;
@@ -667,7 +651,7 @@ pub fn groupBytes(self: *const Mysql) u64 {
 pub fn appendCommit(self: *Mysql) bool {
     const s = self.state;
     std.debug.assert(s.inline_commit == .none);
-    if (s.failure != null or s.long_query or s.unguarded or s.commit_result != 0) return false;
+    if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
     if (s.begin == .none or s.begin == .pending or 8 > s.connection.batchRoom()) return false;
     s.connection.writeCommit() catch return false;
     s.committing = true;
@@ -685,6 +669,19 @@ pub fn dropTail(self: *Mysql) void {
     const s = self.state;
     std.debug.assert(!s.long_query);
     s.connection.dropTail();
+}
+
+pub fn commitSent(self: *const Mysql) bool {
+    return self.state.inline_commit == .sent;
+}
+
+pub fn fenceAfterCommit(self: *Mysql) Failure {
+    self.state.failure = error.CheckFailedAfterCommit;
+    return error.CheckFailedAfterCommit;
+}
+
+pub fn keepCommitOut(self: *Mysql) void {
+    self.state.commit_out = true;
 }
 
 pub fn stepCommit(self: *Mysql) Failure!void {
@@ -806,7 +803,7 @@ fn forgetLostTransaction(self: *Mysql) void {
     s.committing = false;
     s.commit_result = 0;
     s.inline_commit = .none;
-    s.unguarded = false;
+    s.commit_out = false;
     s.rerunnable = false;
     s.failure = null;
     s.armed = false;
