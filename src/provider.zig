@@ -248,6 +248,10 @@ pub const SharedCredential = struct {
         return self.bytes()[0..self.authorization_len];
     }
 
+    pub fn token(self: *SharedCredential) []const u8 {
+        return self.authorization()[scheme.len..];
+    }
+
     pub fn accountId(self: *SharedCredential) []const u8 {
         return self.bytes()[self.authorization_len..];
     }

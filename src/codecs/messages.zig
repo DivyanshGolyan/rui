@@ -16,11 +16,13 @@ pub const manifest: codec_abi.Manifest = .{
 
 pub const RequestHeader = enum(u8) { accept, @"anthropic-version" };
 
+pub const anthropic_version = "2023-06-01";
+
 pub fn requestHeaders(settings: *const codec_abi.Settings, out: *codec_abi.Headers) void {
     _ = settings;
     out.clear();
     out.add(RequestHeader.accept, "text/event-stream");
-    out.add(RequestHeader.@"anthropic-version", "2023-06-01");
+    out.add(RequestHeader.@"anthropic-version", anthropic_version);
 }
 
 const max_id_bytes = 128;
