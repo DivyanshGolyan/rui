@@ -19,6 +19,7 @@ const ActionConsent = @import("ActionConsent.zig");
 const PermissionCard = @import("PermissionCard.zig");
 const Palette = @import("Palette.zig");
 const background_list = @import("background_list.zig");
+const disclosure = @import("widgets/disclosure.zig");
 const BackgroundTools = @import("BackgroundTools.zig");
 const SessionChrome = @import("SessionChrome.zig");
 const ActivityBlock = @import("ActivityBlock.zig");
@@ -818,16 +819,17 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
             switch (click) {
                 .action => |action| try self.perform(action),
                 .status => try self.openInfo(ctx),
-                .footer => |field| try self.footerClick(ctx, field),
+                .footer => |field| try self.edgePress(ctx, switch (field) {
+                    .connection => .connection,
+                    .model => .model,
+                    .effort => .effort,
+                }),
                 .footer_close => try self.closeStandaloneChoice(ctx),
                 .footer_pick => if (self.app_info.standaloneOpen()) {
                     self.app_info.present(self.infoProps(self.nowMs()));
                     try self.app_info.standaloneWidget().handleEvent(ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
                 },
-                .tools => {
-                    try self.toolsEvent(.open);
-                    try self.app_hooks.root.focusInput(ctx);
-                },
+                .tools => try self.edgePress(ctx, .tools),
                 .details => {
                     try self.showSubmissionFailure();
                     try self.app_hooks.root.focusInput(ctx);
@@ -845,6 +847,42 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
             try self.afterInput(ctx);
         }
     }.run;
+}
+
+const EdgeView = session_chrome.EdgeView;
+
+fn edgeShown(self: *const Self) ?EdgeView {
+    if (self.app_info.standaloneOpen()) return switch (self.app_info.standaloneField().?) {
+        .connection => .connection,
+        .model => .model,
+        .effort => .effort,
+    };
+    return if (self.tools.shown()) .tools else null;
+}
+
+fn edgePress(self: *Self, ctx: *vxfw.EventContext, pressed: EdgeView) !void {
+    switch (disclosure.press(EdgeView, self.edgeShown(), pressed)) {
+        .close => |view| switch (view) {
+            .tools => try self.toolsEvent(.close),
+            .connection, .model, .effort => try self.closeStandaloneChoice(ctx),
+        },
+        .open => |view| switch (view) {
+            .tools => {
+                if (self.app_info.standaloneOpen()) try self.closeStandaloneChoice(ctx);
+                try self.toolsEvent(.open);
+            },
+            .connection, .model, .effort => {
+                try self.toolsEvent(.close);
+                try self.footerClick(ctx, switch (view) {
+                    .connection => .connection,
+                    .model => .model,
+                    .effort => .effort,
+                    .tools => unreachable,
+                });
+            },
+        },
+    }
+    if (pressed == .tools) try self.app_hooks.root.focusInput(ctx);
 }
 
 fn clickCommand(self: *Self, text: []const u8) !void {
@@ -1699,13 +1737,13 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice,
         .info_footer = if (self.panel.shown()) self.app_info.footerWidget() else null,
 
+        .open = self.edgeShown(),
         .overlay = if (self.panel.shown())
             .{ .full = self.app_info.bodyWidget() }
-        else if (self.app_info.standaloneOpen())
-            .{ .full = self.app_info.standaloneWidget() }
-        else if (self.tools.shown())
-            .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, said.stopping) }
-        else if (palette) |widget_|
+        else if (self.edgeShown()) |view| switch (view) {
+            .connection, .model, .effort => .{ .full = self.app_info.standaloneWidget() },
+            .tools => .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, said.stopping) },
+        } else if (palette) |widget_|
             .{ .inline_panel = widget_ }
         else
             null,
@@ -12771,4 +12809,44 @@ test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows m
     try std.testing.expectEqualStrings("draft words", held.self.input.composition().bytes);
     try std.testing.expectEqual(0, held.self.input.images().len);
     try std.testing.expect(std.mem.indexOf(u8, shown, "draft words") != null);
+}
+
+test "`& N`, the model word and the effort word share one edge view: a second click closes it, another word replaces it, and the draft stays" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try captureInfo(held, "Chat");
+    self.line = .{ .read = .{ .revision = 1, .end = 1 }, .model = try .from("gpt-5.5"), .effort = .high, .background = 1 };
+    self.panel.status.pages[self.panel.status.shown.?].effort_override = true;
+    self.tool_rows.add(.{ .action = 7, .words = try .from("Watch the release"), .line = .{}, .since = 1 });
+    try held.keys("draft\x1b[D");
+    const cursor = self.input.composition().cursor;
+    var ctx = held.context();
+    try chromeClick(.tools)(self, &ctx);
+    try std.testing.expect(self.tools.open);
+    try chromeClick(.tools)(self, &ctx);
+    try std.testing.expect(!self.tools.open);
+    inline for ([_]session_chrome.FooterField{ .model, .effort }) |field| {
+        try chromeClick(.{ .footer = field })(self, &ctx);
+        try std.testing.expectEqual(@as(?ChatInfo.Row, @field(ChatInfo.Row, @tagName(field))), self.app_info.standaloneField());
+        try chromeClick(.{ .footer = field })(self, &ctx);
+        try std.testing.expect(!self.app_info.standaloneOpen());
+    }
+    try chromeClick(.{ .footer = .model })(self, &ctx);
+    try chromeClick(.{ .footer = .effort })(self, &ctx);
+    try std.testing.expectEqual(@as(?ChatInfo.Row, .effort), self.app_info.standaloneField());
+    try chromeClick(.tools)(self, &ctx);
+    try std.testing.expect(self.tools.open and !self.app_info.standaloneOpen());
+    try chromeClick(.{ .footer = .model })(self, &ctx);
+    try std.testing.expect(!self.tools.open and self.app_info.standaloneOpen());
+    try chromeClick(.{ .footer = .model })(self, &ctx);
+    try std.testing.expect(!self.tools.open and !self.app_info.standaloneOpen());
+    try chromeClick(.tools)(self, &ctx);
+    try chromeClick(.{ .footer = .effort })(self, &ctx);
+    try chromeClick(.tools)(self, &ctx);
+    try std.testing.expect(self.tools.open and !self.app_info.standaloneOpen());
+    try chromeClick(.tools)(self, &ctx);
+    try std.testing.expect(!self.tools.open and !self.app_info.standaloneOpen());
+    try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
+    try std.testing.expectEqual(cursor, self.input.composition().cursor);
 }

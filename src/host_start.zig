@@ -684,7 +684,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
                 .refusals = &[_]std.json.Value{},
                 .assign = &[_]std.json.Value{},
                 .models = .{ .list = switch (served_connection.codecFamily(patch.dialect.?)) {
-                    .responses => "openai",
+                    .responses, .chat_completions => "openai",
                     .messages => "anthropic",
                 } },
             }, failure));

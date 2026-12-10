@@ -1,4 +1,5 @@
 const std = @import("std");
+const fuzzy = @import("fuzzy_match.zig");
 const model_catalog = @import("model_catalog.zig");
 const cli_args = @import("cli_args.zig");
 const skill_suggestions = @import("skill_suggestions.zig");
@@ -326,7 +327,7 @@ pub const Entry = struct {
 };
 
 pub const Span = struct { start: usize, len: usize };
-pub const MatchSpans = struct { name: ?Span = null, description: ?Span = null };
+pub const MatchSpans = struct { name: fuzzy.Marked = .empty, description: ?Span = null };
 
 pub const List = struct {
     typed: []const u8,

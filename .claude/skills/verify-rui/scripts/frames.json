@@ -6619,19 +6619,19 @@
         {
           "text": "/help",
           "draft": true,
-          "foreground": "#a9b6ec"
+          "foreground": "#b7c2e8"
         },
         {
           "text": "/help",
           "within": "/help           Verify",
-          "foreground": "#d4cebf"
+          "foreground": "#ddd5c3"
         }
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_background": {
-        "/help           Verify": "#2b2f45"
+        "/help           Verify": "#30374f"
       }
     },
     {
@@ -6683,19 +6683,19 @@
         {
           "text": "/verify",
           "draft": true,
-          "foreground": "#d4cebf"
+          "foreground": "#ddd5c3"
         },
         {
           "text": "/help",
           "within": "/help           Verify",
-          "foreground": "#d4cebf"
+          "foreground": "#ddd5c3"
         }
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_background": {
-        "/help           Verify": "#2b2f45"
+        "/help           Verify": "#30374f"
       }
     },
     {
@@ -6732,7 +6732,7 @@
         {
           "text": "/new",
           "draft": true,
-          "foreground": "#a9b6ec"
+          "foreground": "#b7c2e8"
         },
         {
           "text": "new",
@@ -6742,14 +6742,14 @@
         {
           "text": "/new",
           "within": "/new            start",
-          "foreground": "#d4cebf"
+          "foreground": "#ddd5c3"
         }
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_background": {
-        "/new            start": "#2b2f45"
+        "/new            start": "#30374f"
       }
     },
     {

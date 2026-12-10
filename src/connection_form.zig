@@ -58,14 +58,16 @@ pub const RequestFormat = enum {
     open_responses,
     openai_responses,
     anthropic_messages,
+    openai_chat_completions,
 
-    pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses", "Anthropic Messages" };
+    pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses", "Anthropic Messages", "OpenAI Chat Completions" };
 
     pub fn of(saved: connection.Codec) RequestFormat {
         return switch (saved) {
             .@"open-responses/1" => .open_responses,
             .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => .openai_responses,
             .@"anthropic-messages/1" => .anthropic_messages,
+            .@"openai-chat-completions/1" => .openai_chat_completions,
         };
     }
 
@@ -74,6 +76,7 @@ pub const RequestFormat = enum {
             .open_responses => .@"open-responses/1",
             .openai_responses => .@"openai-responses/2",
             .anthropic_messages => .@"anthropic-messages/1",
+            .openai_chat_completions => .@"openai-chat-completions/1",
         };
     }
 
@@ -98,7 +101,7 @@ pub const Choices = struct {
     }
 };
 
-const every_format: Choices = .of(&.{ .open_responses, .openai_responses, .anthropic_messages });
+const every_format: Choices = .of(std.enums.values(RequestFormat));
 
 fn familyFormats(comptime family: connection.Family) Choices {
     comptime var formats: []const RequestFormat = &.{};
@@ -185,6 +188,7 @@ test "the request format starts from the saved dialect and a save writes it only
     for ([_]Case{
         .{ .saved = null, .shown = null, .unchanged = null, .switched = null },
         .{ .saved = .@"anthropic-messages/1", .shown = .anthropic_messages, .unchanged = null, .switched = null },
+        .{ .saved = .@"openai-chat-completions/1", .shown = .openai_chat_completions, .unchanged = null, .switched = null },
         .{ .saved = .@"open-responses/1", .shown = .open_responses, .unchanged = null, .switched = .@"openai-responses/2" },
         .{ .saved = .@"openai-responses/1", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
         .{ .saved = .@"openai-responses/2", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
@@ -204,10 +208,11 @@ test "a new connection offers every request format, and an edited one only those
     const target: Target = .{ .name = connection.Name.parse("work").?, .label = .{}, .revision = @splat(0) };
     const Case = struct { saved: ?connection.Codec, offered: []const RequestFormat };
     for ([_]Case{
-        .{ .saved = null, .offered = &.{ .open_responses, .openai_responses, .anthropic_messages } },
+        .{ .saved = null, .offered = &.{ .open_responses, .openai_responses, .anthropic_messages, .openai_chat_completions } },
         .{ .saved = .@"openai-responses/3", .offered = &.{ .open_responses, .openai_responses } },
         .{ .saved = .@"open-responses/1", .offered = &.{ .open_responses, .openai_responses } },
         .{ .saved = .@"anthropic-messages/1", .offered = &.{.anthropic_messages} },
+        .{ .saved = .@"openai-chat-completions/1", .offered = &.{.openai_chat_completions} },
     }) |case| {
         const state: State = .opened(.{ .edit = .{ .target = target, .base_url = .{}, .dialect = case.saved } });
         const offered = state.choices();
@@ -215,7 +220,7 @@ test "a new connection offers every request format, and an edited one only those
         for (offered.formats, offered.labels) |format, label| try std.testing.expectEqualStrings(RequestFormat.labels[@backingInt(format)], label);
     }
     const added: State = .opened(.add);
-    try std.testing.expectEqual(@as(usize, 3), added.choices().formats.len);
+    try std.testing.expectEqual(@as(usize, 4), added.choices().formats.len);
 }
 
 test "a connection test settles once, and only a pending one is cancelled" {

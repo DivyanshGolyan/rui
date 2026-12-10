@@ -164,3 +164,19 @@ test "an imported item keeps its reasoning only for the provider and model that 
         try std.testing.expectEqualSlices(u8, &digest("ok"), &decoded.answer);
     }
 }
+
+test "an imported Chat Completions reply drops its reasoning and decodes its text and call" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const codec: Codec = .@"openai-chat-completions/1";
+    const call: import_transcript.Reply = .{ .call = .{ .call_id = "call_1", .name = "read_file", .arguments = "{\"path\":\"a\"}", .outcome = .succeeded, .parts = &.{} } };
+    const assistant: import_transcript.Assistant = .{ .dialect = @tagName(codecs.dialect(codec)), .model = "model-a", .replies = &.{ .{ .reasoning = "{}" }, .{ .text = "Reading it." }, call } };
+    const framed = try frame(arena_state.allocator(), codec, "model-a", &assistant);
+    try std.testing.expectEqual(@as(u64, 1), framed.dropped_reasoning);
+    const decoded = try decodeForTest(codec, framed.bytes);
+    try std.testing.expectEqual(@as(u64, 2), decoded.items);
+    try std.testing.expectEqual(@as(u64, 1), decoded.calls);
+    try std.testing.expectEqualSlices(u8, &digest("read_file"), &decoded.fields[0]);
+    try std.testing.expectEqualSlices(u8, &digest("call_1"), &decoded.fields[1]);
+    try std.testing.expectEqualSlices(u8, &digest(call.call.arguments), &decoded.fields[2]);
+}

@@ -1,5 +1,7 @@
 const std = @import("std");
+const glyphs = @import("widgets/glyphs.zig");
 const terminal = @import("terminal.zig");
+const disclosure = @import("widgets/disclosure.zig");
 const Caps = terminal.Caps;
 const provider_route = @import("provider_route.zig");
 const session_list = @import("session_list.zig");
@@ -556,7 +558,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             if (host_facts.Changed.of(before, self.tickSeen()) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
-            if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
+            if (self.title.next(open, self.state.needsYou(), .of(self.caps.drawsUnicode()))) |text| try ctx.setTitle(text);
         },
         .key_press, .paste_start, .paste_end => try appKey(self, ctx, input, .{
             .under = if (self.root.input.settingsOpen()) .settings else .main,
@@ -801,13 +803,14 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (click == .search) {
-        if (self.search.presentation() != null) {
-            try self.closeSearch(ctx);
-            ctx.redraw = true;
-            return;
+        const View = enum { search };
+        switch (disclosure.press(View, if (self.search.presentation() != null) .search else null, .search)) {
+            .close => try self.closeSearch(ctx),
+            .open => {
+                self.openSearch();
+                try self.root.focusSearch(ctx);
+            },
         }
-        self.openSearch();
-        try self.root.focusSearch(ctx);
         ctx.redraw = true;
         return;
     }
@@ -1397,13 +1400,13 @@ fn imageNames(arena: std.mem.Allocator, images: []const @import("SessionInput.zi
 
 fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.zig").Images {
     const Input = @import("SessionInput.zig");
-    const digests = try handoff.imageDigests(self.init.gpa, names);
-    defer self.init.gpa.free(digests);
-    if (digests.len == 0) return .{};
+    try handoff.checkImageNames(names);
+    if (names.len == 0) return .{};
     const store = self.images.store orelse return error.InvalidHandoffDraft;
-    const read = try self.init.gpa.alloc(Input.Image, digests.len);
+    const read = try self.init.gpa.alloc(Input.Image, names.len);
     defer self.init.gpa.free(read);
-    for (digests, read) |digest, *image| {
+    for (names, read) |name, *image| {
+        const digest = try handoff.imageDigest(name);
         const bytes = try store.read(self.init.gpa, self.init.io, digest);
         defer self.init.gpa.free(bytes);
         image.* = try Input.Image.validate(bytes);
@@ -1456,7 +1459,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     footer.* = .{
         .left = "",
         .right = view.footerRight(&self.state),
-        .notice = if (view.footerNotice(&self.state)) |notice| try @import("session_chrome.zig").noticeLine(ctx.arena, notice) else null,
+        .notice = if (view.footerNotice(&self.state)) |notice| try @import("session_chrome.zig").noticeLine(ctx.arena, notice, .of(self.caps.drawsUnicode())) else null,
         .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }),
     };
     if (self.state.noticeShown()) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
@@ -1584,9 +1587,39 @@ fn failed(self: *const Self, err: anyerror, session: ?view.Reference) anyerror {
 pub fn printFailure(err: anyerror, store: []const u8, session: ?view.Reference, started: ?view.Reference) anyerror {
     var bytes: [4 * (protocol.max_store_bytes + protocol.max_session_bytes) + 384]u8 = undefined;
     var notice = std.Io.Writer.fixed(&bytes);
-    resume_notice.writeOpenFailure(&notice, .{ .temporary_directory = err == error.InvalidTemporaryDirectory, .store = store, .session = session, .started = started }) catch {};
+    writeFailure(&notice, err, store, session, started) catch {};
     _ = stderr.write(notice.buffered());
     return err;
+}
+
+fn writeFailure(notice: *std.Io.Writer, err: anyerror, store: []const u8, session: ?view.Reference, started: ?view.Reference) !void {
+    if (err == error.InvalidTemporaryDirectory)
+        try notice.writeAll(if (session == null) "rui: Fix or unset TMPDIR before opening the overview.\n" else "rui: Fix or unset TMPDIR before resuming.\n");
+    const reference = session orelse return;
+    if (started) |start| if (std.mem.eql(u8, &start, &reference)) try notice.print("\nrui: Created {s}.\n", .{&reference});
+    try notice.writeByte('\n');
+    try resume_notice.writeResume(notice, store, &reference);
+}
+
+test "a failed open names the TMPDIR fix for the overview or a resume, a Session it created, and how to resume the Session" {
+    const resume_line = "\nResume: rui session resume --store $'/s' k7m2qx\n";
+    const Row = struct { err: anyerror, session: ?view.Reference, started: ?view.Reference, want: []const u8 };
+    for ([_]Row{
+        .{ .err = error.Unexpected, .session = null, .started = null, .want = "" },
+        .{ .err = error.Unexpected, .session = null, .started = "k7m2qx".*, .want = "" },
+        .{ .err = error.InvalidTemporaryDirectory, .session = null, .started = null, .want = "rui: Fix or unset TMPDIR before opening the overview.\n" },
+        .{ .err = error.InvalidTemporaryDirectory, .session = null, .started = "k7m2qx".*, .want = "rui: Fix or unset TMPDIR before opening the overview.\n" },
+        .{ .err = error.Unexpected, .session = "k7m2qx".*, .started = null, .want = resume_line },
+        .{ .err = error.Unexpected, .session = "k7m2qx".*, .started = "09azvw".*, .want = resume_line },
+        .{ .err = error.Unexpected, .session = "k7m2qx".*, .started = "k7m2qx".*, .want = "\nrui: Created k7m2qx.\n" ++ resume_line },
+        .{ .err = error.InvalidTemporaryDirectory, .session = "k7m2qx".*, .started = null, .want = "rui: Fix or unset TMPDIR before resuming.\n" ++ resume_line },
+        .{ .err = error.InvalidTemporaryDirectory, .session = "k7m2qx".*, .started = "k7m2qx".*, .want = "rui: Fix or unset TMPDIR before resuming.\n\nrui: Created k7m2qx.\n" ++ resume_line },
+    }) |row| {
+        var storage: [256]u8 = undefined;
+        var out = std.Io.Writer.fixed(&storage);
+        try writeFailure(&out, row.err, "/s", row.session, row.started);
+        try std.testing.expectEqualStrings(row.want, out.buffered());
+    }
 }
 
 fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operations, interrupted: *client.Cancellation) !*Self {
@@ -2490,11 +2523,13 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.failedStart();
     const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
-    const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
+    const script: glyphs.Script = .of(self.caps.drawsUnicode());
+    const between = glyphs.get(script).separator;
+    const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else between, key };
     const display_text = @import("display_text.zig");
     const max_width = ctx.max.width.?;
     const restore = self.hostNext() != null and detail != null and detail.?.* == .failed and detail.?.failed.restore();
-    const tail: []const u8 = if (restore) " · restore" else "";
+    const tail: []const u8 = if (restore) try std.mem.concat(ctx.arena, u8, &.{ between, "restore" }) else "";
     const reason = if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "";
     const short_words = if (detail != null and detail.?.* == .failed) detail.?.failed.words() else reason;
     const candidates = [_]struct { notice: []const u8, tail: []const u8 }{
@@ -2507,7 +2542,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     var words: []const u8 = "";
     var restore_shown = false;
     for (candidates[0..if (key.len == 0) 2 else candidates.len]) |candidate| {
-        words = try hostNoticeLine(ctx.arena, parts, candidate.notice, candidate.tail);
+        words = try hostNoticeLine(ctx.arena, parts, candidate.notice, candidate.tail, script);
         restore_shown = candidate.tail.len != 0;
         if (display_text.width(words, .terminal) <= max_width) break;
     }
@@ -2538,8 +2573,11 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     return surface;
 }
 
-fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8, tail: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else " · ", notice, parts[2], parts[3], tail });
+fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8, tail: []const u8, script: glyphs.Script) std.mem.Allocator.Error![]const u8 {
+    const line = try std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else glyphs.get(script).separator, notice, parts[2], parts[3], tail });
+    var out: std.Io.Writer = .fixed(try arena.alloc(u8, line.len));
+    glyphs.project(&out, line, script) catch unreachable;
+    return out.buffered();
 }
 
 fn hostNoticeWords(arena: std.mem.Allocator, launch: *const HostLaunch) std.mem.Allocator.Error![]const u8 {
@@ -6411,8 +6449,11 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try overview.root.openSettings(&ctx);
     ctx.phase = .capturing;
     try overview.root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try std.testing.expect(!overview.upgrade_job.life.cancelling);
+    try std.testing.expect(!overview.root.input.layer.settingsOpen());
+    try overview.root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
     try std.testing.expect(overview.upgrade_job.life.cancelling);
-    try std.testing.expect(overview.root.input.layer.settingsOpen());
+    try overview.root.openSettings(&ctx);
     const page = overview.root.settings_page.widget();
     const selected = overview.state.cursor.selected;
     try app_events.send(&ctx, "x\x1b[H\x18", overview.root.widget(), page);

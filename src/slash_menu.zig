@@ -582,12 +582,10 @@ test "slash_menu exact first ranking and name and description match spans surviv
     held.source = held.draft("/help", "/help".len, 7);
     held.draw(true);
     const names = [_][]const u8{ "/help", "/help-me", "/review-help", "/triage" };
-    const marks = [_]commands.MatchSpans{
-        .{ .name = .{ .start = 1, .len = 4 } },
-        .{ .name = .{ .start = 1, .len = 4 } },
-        .{ .name = .{ .start = 8, .len = 4 } },
-        .{ .description = .{ .start = 8, .len = 4 } },
-    };
+    var marks = [_]commands.MatchSpans{ .{}, .{}, .{}, .{ .description = .{ .start = 8, .len = 4 } } };
+    marks[0].name.setRangeValue(.{ .start = 1, .end = 5 }, true);
+    marks[1].name.setRangeValue(.{ .start = 1, .end = 5 }, true);
+    marks[2].name.setRangeValue(.{ .start = 8, .end = 12 }, true);
     try std.testing.expectEqual(@as(usize, 4), held.menu.shown.?.list.count);
     try std.testing.expectEqual(@as(?usize, 0), held.menu.shown.?.list.exact);
     try std.testing.expectEqualDeep(@as(?commands.Span, .{ .start = 0, .len = 5 }), held.menu.shown.?.list.exactWord());
