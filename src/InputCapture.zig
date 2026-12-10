@@ -6,7 +6,6 @@ const custody = @import("content_custody.zig");
 const parts = @import("input_parts.zig");
 const input_walk = @import("input_walk.zig");
 const media = @import("input_media.zig");
-const Utf8 = @import("utf8_validation.zig").State;
 
 io: std.Io,
 resources: ?struct { spool: std.Io.File, index: std.Io.File, budget: ScratchBudget, charged: u64 = 0 },
@@ -25,14 +24,7 @@ pub const Incoming = union(enum) {
     image: struct { assertion: ?media.Format = null, name: ?parts.Name = null },
 };
 
-const Pending = struct {
-    offset: u64,
-    length: u64,
-    written: u64 = 0,
-    unknown_length: bool = false,
-    hash: std.crypto.hash.sha2.Sha256 = content_string.hasher(),
-    kind: union(enum) { text: Utf8, image: struct { scanner: media.Scanner, name: ?parts.Name } },
-};
+const Pending = @import("pending_part.zig").Pending;
 
 const State = enum { building, sealed, failed };
 
@@ -157,20 +149,7 @@ fn finishPart(self: *InputCapture, assertion: ?media.Format) !void {
     std.debug.assert(self.resources != null and self.state == .building);
     errdefer self.apply(.refused);
     const pending = if (self.pending) |*pending| pending else return error.NoInputPart;
-    if (pending.unknown_length and pending.kind == .image and assertion == null) return error.InvalidInputPart;
-    if (pending.unknown_length) {
-        pending.length = pending.written;
-        if (pending.kind == .image) pending.kind.image.scanner.length = pending.written;
-    } else if (pending.written != pending.length) return error.ContentChanged;
-    const kind: parts.Kind = switch (pending.kind) {
-        .text => |*text| if (text.complete()) .text else return error.InvalidUtf8,
-        .image => |*image| image: {
-            const metadata = try image.scanner.finish();
-            if (assertion) |expected| if (metadata.format != expected) return error.ImageMimeMismatch;
-            break :image .{ .image = .{ .media = metadata, .name = image.name } };
-        },
-    };
-    const record: parts.Record = .{ .offset = pending.offset, .identity = .{ .length = pending.length, .digest = pending.hash.finalResult(), .kind = kind } };
+    const record: parts.Record = .{ .offset = pending.offset, .identity = try pending.identity(assertion) };
     var bytes: [parts.Record.byte_length]u8 = undefined;
     record.encode(&bytes);
     const resources = &self.resources.?;
@@ -179,7 +158,7 @@ fn finishPart(self: *InputCapture, assertion: ?media.Format) !void {
     try resources.index.writePositionalAll(self.io, &bytes, @as(u64, self.count) * parts.Record.byte_length);
     try self.digest.append(&record.identity);
     self.count += 1;
-    if (kind == .image) self.raw_image_bytes += pending.length;
+    if (record.identity.kind == .image) self.raw_image_bytes += record.identity.length;
     self.pending = null;
 }
 

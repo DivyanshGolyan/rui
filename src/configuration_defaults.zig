@@ -23,8 +23,13 @@ fn creationProfile(model: []const u8, can_read_images: bool) *const input.ToolsF
     return if (catalog.imageCapability(model) != .unsupported and can_read_images) &image_profile else &text_profile;
 }
 
-pub fn creationTools(requested: *const input.ToolsField, model: []const u8, can_read_images: bool) *const input.ToolsField {
+fn creationTools(requested: *const input.ToolsField, model: []const u8, can_read_images: bool) *const input.ToolsField {
     return if (requested.state == .omitted) creationProfile(model, can_read_images) else requested;
+}
+
+pub fn selectionToRead(creating: bool, requested: *const input.ToolsField, model: []const u8, can_read_images: bool) ?*const input.ToolsField {
+    if (creating) return creationTools(requested, model, can_read_images);
+    return if (requested.state == .value) requested else null;
 }
 
 fn creationPermission(requested: *const Choice) *const Choice {
@@ -556,9 +561,10 @@ fn toolProfileCases() !void {
                 .reasoning_effort = &effort,
                 .compaction_trigger = &compact,
             };
-            const selected = creationTools(&tools, case.model, can_read);
+            const selected = selectionToRead(true, &tools, case.model, can_read);
             const result = resolve(catalog.shipped, request);
             try std.testing.expect(selected == result.tools);
+            try std.testing.expect(selectionToRead(false, &tools, case.model, can_read) == if (tools_state == .value) &tools else null);
             if (tools_state == .omitted) {
                 try std.testing.expectEqualStrings(if (image) image_allowed else text_allowed, result.tools.names.slice());
             } else try std.testing.expect(result.tools == &tools);

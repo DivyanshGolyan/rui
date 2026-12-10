@@ -5,6 +5,7 @@ const named_scratch = @import("named_scratch.zig");
 const store_path = @import("store_path.zig");
 const validStoreId = @import("store_id.zig").valid;
 const c = @import("posix");
+const private_mode = @import("private_mode.zig");
 const hs = @import("host_settings.zig");
 const start_report = @import("start_report.zig");
 const host_endpoint = @import("host_endpoint.zig");
@@ -354,24 +355,24 @@ noinline fn missingStoreDestination(io: std.Io, supplied_path: []const u8, buffe
     var parent = supplied_path;
     while (true) {
         parent = std.fs.path.dirname(parent) orelse ".";
-        var directory: ?std.Io.Dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |parent_err| switch (parent_err) {
+        var directory: std.Io.Dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |parent_err| switch (parent_err) {
             error.FileNotFound => continue,
             else => return parent_err,
         };
-        defer if (directory) |dir| dir.close(io);
+        defer directory.close(io);
         var resolved: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
-        var walk: DestinationWalk = .of(resolved[0..try directory.?.realPath(io, &resolved)], store_destination.suffix(supplied_path, parent));
-        var name_max = c.fpathconf(directory.?.handle, c._PC_NAME_MAX);
+        var walk: DestinationWalk = .of(resolved[0..try directory.realPath(io, &resolved)], store_destination.suffix(supplied_path, parent));
+        var name_max = c.fpathconf(directory.handle, c._PC_NAME_MAX);
         if (name_max <= 0) return error.StoreComponentLimitUnavailable;
         while (walk.next(@intCast(name_max))) |step| {
-            if (step.search and c.faccessat(directory.?.handle, ".", c.X_OK, 0) != 0) return error.AccessDenied;
+            if (step.search and c.faccessat(directory.handle, ".", c.X_OK, 0) != 0) return error.AccessDenied;
             switch (step.then) {
                 .too_long => return error.NameTooLong,
                 .skip => continue,
                 .probe => {
                     const stat = std.Io.Dir.cwd().statFile(io, walk.path(), .{ .follow_symlinks = false }) catch |stat_err| switch (stat_err) {
                         error.FileNotFound => {
-                            if (c.faccessat(directory.?.handle, ".", c.W_OK | c.X_OK, 0) != 0) return error.AccessDenied;
+                            if (c.faccessat(directory.handle, ".", c.W_OK | c.X_OK, 0) != 0) return error.AccessDenied;
                             walk.beginMissing();
                             continue;
                         },
@@ -381,13 +382,13 @@ noinline fn missingStoreDestination(io: std.Io, supplied_path: []const u8, buffe
                 },
                 .reopen => {},
             }
-            directory.?.close(io);
-            directory = null;
-            directory = try std.Io.Dir.cwd().openDir(io, walk.path(), .{});
-            name_max = c.fpathconf(directory.?.handle, c._PC_NAME_MAX);
+            const reopened = try std.Io.Dir.cwd().openDir(io, walk.path(), .{});
+            directory.close(io);
+            directory = reopened;
+            name_max = c.fpathconf(directory.handle, c._PC_NAME_MAX);
             if (name_max <= 0) return error.StoreComponentLimitUnavailable;
         }
-        if (walk.existing()) try validatePrivateDirectory(directory.?, io);
+        if (walk.existing()) try validatePrivateDirectory(directory, io);
         const canonical = walk.path();
         try validateCanonicalPath(canonical);
         @memcpy(buffer[0..canonical.len], canonical);
@@ -450,7 +451,7 @@ fn socketPathForCanonical(canonical: []const u8, buffer: []u8) ![]const u8 {
 fn validatePrivateDirectory(dir: std.Io.Dir, io: std.Io) !void {
     const stat = try dir.stat(io);
     if (stat.kind != .directory) return error.NotDirectory;
-    if (stat.permissions.toMode() & 0o077 != 0) return error.InsecureDirectoryPermissions;
+    if (!private_mode.keepsOthersOut(stat.permissions.toMode())) return error.InsecureDirectoryPermissions;
 }
 
 fn cleanupOwnedIngress(scratch: *std.Io.Dir, io: std.Io, fault_cleanup: bool) !void {

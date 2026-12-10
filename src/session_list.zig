@@ -27,6 +27,20 @@ pub const ListSessions = struct {
 
     pub const ChangedCursor = struct { through: u64, after_reference: change_ring.Id };
 
+    pub const Read = union(enum) {
+        window: ArchivedWindow,
+        changed: struct { since: u64, through: u64 },
+        all,
+    };
+
+    pub fn read(self: *const ListSessions, instance: [16]u8, generation: u64) Read {
+        if (self.window) |window| return .{ .window = window };
+        const since = self.since orelse return .all;
+        const through = if (self.changed) |changed| changed.through else generation;
+        if (!std.mem.eql(u8, &since.instance, &instance) or through > generation) return .all;
+        return .{ .changed = .{ .since = since.generation, .through = through } };
+    }
+
     pub fn validate(self: *const ListSessions) error{InvalidCursor}!void {
         if (self.after > std.math.maxInt(i64) or self.ceiling > std.math.maxInt(i64) or
             (self.after == 0 and self.ceiling != 0) or
@@ -142,3 +156,26 @@ pub const Tail = union(enum) {
     last: struct { delta: ListDelta, since: []const u8 },
     window: struct { since: []const u8, first: ?ArchiveSeq, last: ?ArchiveSeq, more_above: bool, more_below: bool },
 };
+
+test "a list reads its archived window, else the changes since a token this Store issued up to now, else every Session" {
+    const here: [16]u8 = @splat(1);
+    const there: [16]u8 = @splat(2);
+    const after: change_ring.Id = @splat('a');
+    const window: ArchivedWindow = .{ .cursor = .head, .rows = 5 };
+    const Case = struct { request: ListSessions, want: ListSessions.Read };
+    const rows = [_]Case{
+        .{ .request = .{}, .want = .all },
+        .{ .request = .{ .window = window, .archive = .archived }, .want = .{ .window = window } },
+        .{ .request = .{ .window = window, .since = .{ .instance = here, .generation = 3 } }, .want = .{ .window = window } },
+        .{ .request = .{ .since = .{ .instance = here, .generation = 3 } }, .want = .{ .changed = .{ .since = 3, .through = 9 } } },
+        .{ .request = .{ .since = .{ .instance = here, .generation = 9 } }, .want = .{ .changed = .{ .since = 9, .through = 9 } } },
+        .{ .request = .{ .since = .{ .instance = here, .generation = 12 } }, .want = .{ .changed = .{ .since = 12, .through = 9 } } },
+        .{ .request = .{ .since = .{ .instance = there, .generation = 3 } }, .want = .all },
+        .{ .request = .{ .since = .{ .instance = here, .generation = 3 }, .changed = .{ .through = 7, .after_reference = after } }, .want = .{ .changed = .{ .since = 3, .through = 7 } } },
+        .{ .request = .{ .since = .{ .instance = here, .generation = 3 }, .changed = .{ .through = 9, .after_reference = after } }, .want = .{ .changed = .{ .since = 3, .through = 9 } } },
+        .{ .request = .{ .since = .{ .instance = here, .generation = 3 }, .changed = .{ .through = 10, .after_reference = after } }, .want = .all },
+        .{ .request = .{ .since = .{ .instance = there, .generation = 3 }, .changed = .{ .through = 7, .after_reference = after } }, .want = .all },
+        .{ .request = .{ .changed = .{ .through = 7, .after_reference = after } }, .want = .all },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.want, row.request.read(here, 9));
+}

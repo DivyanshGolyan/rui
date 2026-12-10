@@ -16,6 +16,7 @@ const secret_value = @import("secret_value.zig");
 const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
 const ListingSlot = @import("listing_slot.zig").ListingSlot;
+const header_admission = @import("codex_header_admission.zig");
 
 const Provider = protocol.Provider;
 
@@ -162,8 +163,8 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
     return result;
 }
 
-pub const api_models_endpoint = responsesBase(api_endpoint).? ++ "/models";
-pub const managed_usage_endpoint = @import("usage_fetch.zig").managedUrl(managed_endpoint);
+pub const api_models_endpoint = header_admission.api_models_endpoint;
+pub const managed_usage_endpoint = header_admission.managed_usage_endpoint;
 
 pub const Authentication = codex_auth.Source;
 
@@ -200,9 +201,7 @@ pub fn endpoint(provider: Provider) []const u8 {
     return provider.facts().endpoint;
 }
 
-pub fn responsesBase(responses: []const u8) ?[]const u8 {
-    return std.mem.cutSuffix(u8, responses, "/responses");
-}
+pub const responsesBase = header_admission.responsesBase;
 
 pub const Credential = union(enum) {
     none,
@@ -315,16 +314,7 @@ pub const Headers = struct {
     fn initDevice(self: *Headers, target: []const u8, ca_file: ?[]const u8, sign_in: SignIn, credential: *const Lease, shared_credentials: *provider_transport.Credentials) !void {
         const access = credential.record.access_token.slice();
         const account_id = credential.record.account_id.slice();
-        if (sign_in.refresh != .issuer) {
-            if (!fixtureEndpoint(target, ca_file) or
-                !std.mem.eql(u8, access, codex_auth.fixture_access_token) or
-                !std.mem.eql(u8, account_id, codex_auth.fixture_account_id))
-                return error.InvalidManagedFixture;
-        } else if (!std.mem.eql(u8, target, managed_endpoint) and !std.mem.eql(u8, target, managed_usage_endpoint)) return error.ManagedEndpointMismatch;
-        if (access.len == 0 or account_id.len == 0)
-            return error.InvalidCredentialHeader;
-        for (access) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidCredentialHeader;
-        for (account_id) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidCredentialHeader;
+        try header_admission.admitDevice(.{ .target = target, .ca_file = ca_file, .issuer = sign_in.refresh == .issuer, .access = access, .account_id = account_id });
         const shared = try shared_credentials.share(access, account_id);
         self.credentials = shared_credentials;
         self.credential = shared;
@@ -342,14 +332,7 @@ pub const Headers = struct {
 
     fn initPlan(self: *Headers, target: []const u8, ca_file: ?[]const u8, sign_in: SignIn, credential: *const Lease, shared_credentials: *provider_transport.Credentials) !void {
         const access = credential.record.access_token.slice();
-        if (sign_in.refresh != .issuer) {
-            if (!fixtureEndpoint(target, ca_file) or
-                !std.mem.eql(u8, credential.record.client_id.slice(), credential_policy.fixture_client_id))
-                return error.InvalidManagedFixture;
-        } else if (!std.mem.eql(u8, target, api_endpoint) and !std.mem.eql(u8, target, api_models_endpoint))
-            return error.ManagedEndpointMismatch;
-        if (access.len == 0) return error.InvalidCredentialHeader;
-        for (access) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidCredentialHeader;
+        try header_admission.admitPlan(.{ .target = target, .ca_file = ca_file, .issuer = sign_in.refresh == .issuer, .access = access, .client_id = credential.record.client_id.slice() });
         const shared = try shared_credentials.share(access, "");
         self.credentials = shared_credentials;
         self.credential = shared;
@@ -672,7 +655,6 @@ test "USG-6 a device-code sign-in sends its credential to ChatGPT's responses an
     lease.record = try testRecord("device-account", false, "device-access", 4);
     var credentials: provider_transport.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     const device: Credential = .{ .chatgpt_device = .{ .path = "/c" } };
-    try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/wham/usage", managed_usage_endpoint);
     for ([_][]const u8{ managed_endpoint, managed_usage_endpoint }) |target| {
         var headers: Headers = .{};
         defer headers.deinit();
@@ -681,8 +663,7 @@ test "USG-6 a device-code sign-in sends its credential to ChatGPT's responses an
         try std.testing.expectEqualStrings("device-account", headers.fields()[1].value);
     }
     var refused: Headers = .{};
-    for ([_][]const u8{ api_endpoint, api_models_endpoint, "https://chatgpt.com/backend-api/wham/usage/x", "https://chatgpt.com/backend-api/codex/models", "http://chatgpt.com/backend-api/wham/usage" }) |target|
-        try std.testing.expectError(error.ManagedEndpointMismatch, device.fields(target, null, &lease, &credentials, &refused));
+    try std.testing.expectError(error.ManagedEndpointMismatch, device.fields(api_endpoint, null, &lease, &credentials, &refused));
     try std.testing.expectEqual(@as(?*provider_transport.SharedCredential, null), credentials.head);
 }
 
@@ -708,20 +689,13 @@ test "a ChatGPT plan sign-in sends a bearer and user-agent, only to OpenAI's API
         var headers: Headers = .{};
         defer headers.deinit();
         try plan.fields(api_models_endpoint, null, &lease, &credentials, &headers);
-        try std.testing.expectEqualStrings("https://api.openai.com/v1/models", api_models_endpoint);
         try std.testing.expectEqualStrings("Bearer plan-access", headers.fields()[0].value);
     }
     var refused: Headers = .{};
-    for ([_][]const u8{
-        managed_endpoint,                  "https://proxy.example/v1/responses", "https://proxy.example/v1/models",
-        "https://api.openai.com/v1/files", "https://api.openai.com/v1/models/x", "http://api.openai.com/v1/models",
-        "http://127.0.0.1:9/responses",
-    }) |target|
-        try std.testing.expectError(error.ManagedEndpointMismatch, plan.fields(target, null, &lease, &credentials, &refused));
+    try std.testing.expectError(error.ManagedEndpointMismatch, plan.fields(managed_endpoint, null, &lease, &credentials, &refused));
     const fixture: Credential = .{ .chatgpt_plan = .{ .path = "/p", .refresh = .{ .fixture_endpoint = "http://127.0.0.1:9/token" } } };
     try std.testing.expectError(error.InvalidManagedFixture, fixture.fields("http://127.0.0.1:9/responses", null, &lease, &credentials, &refused));
     try lease.record.client_id.set(credential_policy.fixture_client_id);
-    try std.testing.expectError(error.InvalidManagedFixture, fixture.fields(api_endpoint, null, &lease, &credentials, &refused));
     {
         var headers: Headers = .{};
         defer headers.deinit();

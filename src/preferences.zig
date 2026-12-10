@@ -1,6 +1,7 @@
 const std = @import("std");
 const provider_route = @import("provider_route.zig");
 const c = @import("posix");
+const private_mode = @import("private_mode.zig");
 const model_capability = @import("model_capability.zig");
 const platform = @import("platform.zig");
 const protocol = @import("protocol.zig");
@@ -222,13 +223,13 @@ fn openPrivateDirectory(path: []const u8) !std.Io.Dir {
 
 fn privateDirectory(dir: std.Io.Dir) !void {
     const stat = try dir.stat(io);
-    if (stat.kind != .directory or stat.permissions.toMode() & 0o077 != 0) return error.InsecurePreferenceDirectory;
+    if (stat.kind != .directory or !private_mode.keepsOthersOut(stat.permissions.toMode())) return error.InsecurePreferenceDirectory;
     try validateOwner(dir.handle);
 }
 
 fn privateFile(file: std.Io.File) !void {
     const stat = try file.stat(io);
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) return error.InsecurePreferenceFile;
+    if (stat.kind != .file or !private_mode.keepsOthersOut(stat.permissions.toMode())) return error.InsecurePreferenceFile;
     try validateOwner(file.handle);
 }
 
