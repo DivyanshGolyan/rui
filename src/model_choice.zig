@@ -362,13 +362,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const text_col: u16 = mark_col + 2;
         const line = try picker_view.modelLine(ctx.arena, entry, widest, inset.end -| text_col, self.props.unicode);
         paint(ctx, surface, lit.mark(facts, self.props.unicode), @intCast(y), mark_col, inset.end, Panel.quietOn(self.props.quiet, style));
-        paint(ctx, surface, line, @intCast(y), text_col, inset.end, style);
-        const shown_id = std.mem.indexOfDiff(u8, line, entry.id) orelse entry.id.len;
+        paint(ctx, surface, line.text, @intCast(y), text_col, inset.end, style);
         var marked = style;
         marked.bold = true;
         var spans = (fuzzy.Hit{ .score = 0, .marked = picked.marked }).spans();
         while (spans.next()) |span| {
-            const stop = @min(span.start + span.len, shown_id);
+            const stop = @min(span.start + span.len, line.id_shown);
             if (span.start >= stop) break;
             const column = @as(usize, text_col) + ctx.stringWidth(entry.id[0..span.start]);
             if (column < inset.end) paint(ctx, surface, entry.id[span.start..stop], @intCast(y), @intCast(column), inset.end, marked);
@@ -379,7 +378,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             var dim = style;
             dim.dim = true;
             const gap = 2;
-            const start: usize = @as(usize, text_col) + ctx.stringWidth(line) + gap;
+            const start: usize = @as(usize, text_col) + ctx.stringWidth(line.text) + gap;
             if (start < inset.end) paint(ctx, surface, text, @intCast(y), @intCast(start), inset.end, dim);
         }
     }
