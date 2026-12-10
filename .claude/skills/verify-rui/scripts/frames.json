@@ -6164,7 +6164,7 @@
     },
     {
       "name": "search-names",
-      "note": "A chat found by its name is listed first, its matched word bold and \"Chat name\" under it.",
+      "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
       "open": "overview",
       "needs": ["start"],
       "steps": [
@@ -6175,7 +6175,7 @@
         {"wait": "Schema migration"},
         {"mouse": {"at": "⌕", "do": "click"}},
         {"wait": "Search chat names, messages and tools"},
-        {"text": "schema"}, {"wait": "Chat name"}
+        {"text": "schema migration"}, {"wait": "Chat name"}
       ],
       "expect": ["Schema migration", "Chat name"],
       "absent": ["What shall we work on?", "No matching sessions"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
