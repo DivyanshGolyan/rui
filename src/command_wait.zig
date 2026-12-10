@@ -7,6 +7,7 @@ const platform = @import("platform.zig");
 const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const policy = @import("request_wait.zig");
+const command_read = @import("command_read.zig");
 
 pub const Disposition = policy.Disposition;
 
@@ -82,8 +83,7 @@ const Waiter = struct {
 
     fn observe(self: *Waiter, instance: ?*const protocol.InstanceId) !Observed {
         const reply = self.requests.observeCommandAt(self.paths, self.key, self.since, &self.buffer, self.until, instance) catch |err| {
-            const timed_out = (err == error.TransferInactive or err == error.ResponseInactive) and nowNs(self.io) >= self.until;
-            if (err == error.Cancelled or timed_out) return .{ .settled = self.later() };
+            if (command_read.settlesLater(err, nowNs(self.io) >= self.until)) return .{ .settled = self.later() };
             return err;
         };
         switch (reply) {
@@ -99,9 +99,7 @@ const Waiter = struct {
             },
             .not_modified => |token| self.since = token,
             .failure => |failure| {
-                const unavailable = failure.status == 503 and protocol_reply.validHostUnavailable(self.buffer.slice());
-                const moved = failure.status == 409 and failure.diagnostic.code.eql("host_instance_changed");
-                if (!unavailable and !moved) return .{ .settled = .{ .failure = failure } };
+                if (!command_read.hostAway(failure, protocol_reply.validHostUnavailable(self.buffer.slice()))) return .{ .settled = .{ .failure = failure } };
                 return .unavailable;
             },
         }

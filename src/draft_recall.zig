@@ -1,6 +1,35 @@
 const std = @import("std");
+const protocol = @import("protocol.zig");
+const content_value = @import("content_value.zig");
+const capacity = @import("pending_command.zig").command_capacity;
 
 pub const Recalled = struct { position: u64, end: u64 };
+
+pub const Found = struct { at: Recalled, length: usize, slash: bool };
+
+pub const Page = struct { end: ?u64, position: u64, direction: @FieldType(protocol.ActivityPage, "direction") };
+
+pub fn page(from: ?Recalled, older: bool) Page {
+    std.debug.assert(older or from != null);
+    const shown = from orelse return .{ .end = null, .position = 0, .direction = .backward };
+    return .{ .end = shown.end, .position = shown.position, .direction = if (older) .backward else .forward };
+}
+
+pub fn candidate(content: content_value.Available) ?content_value.Reference {
+    const text = switch (content) {
+        .value => |value| if (value == .text) value.text else return null,
+        .unavailable => return null,
+    };
+    return if (text.length <= capacity) text else null;
+}
+
+pub const Staged = struct { length: u64, first: ?u8, refused: bool };
+
+pub fn shows(at: Recalled, staged: Staged) ?Found {
+    const slash = staged.first == '/';
+    if (staged.refused or staged.length + @intFromBool(slash) > capacity) return null;
+    return .{ .at = at, .length = @intCast(staged.length), .slash = slash };
+}
 
 pub const Recall = struct {
     shown: ?Recalled = null,
@@ -139,4 +168,53 @@ test "browsing is a shown message, an owed step, or a read in flight, and nothin
         const recall: Recall = .{ .shown = shown, .pending = pending, .reader = reader };
         try std.testing.expectEqual(shown != null or pending != 0 or reader == .current, recall.browsing());
     };
+}
+
+test "a recall step reads one admission back from the shown message, or from the newest when nothing is shown" {
+    const at: Recalled = .{ .position = 3, .end = 9 };
+    const Case = struct { from: ?Recalled, older: bool, want: Page };
+    const cases = [_]Case{
+        .{ .from = null, .older = true, .want = .{ .end = null, .position = 0, .direction = .backward } },
+        .{ .from = at, .older = true, .want = .{ .end = 9, .position = 3, .direction = .backward } },
+        .{ .from = at, .older = false, .want = .{ .end = 9, .position = 3, .direction = .forward } },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.want, page(case.from, case.older));
+}
+
+test "only a text admission that fits the draft is a recall candidate" {
+    const fits: content_value.Reference = .{ .length = capacity, .digest = @splat(1) };
+    const over: content_value.Reference = .{ .length = capacity + 1, .digest = @splat(2) };
+    const empty: content_value.Reference = .{ .length = 0, .digest = @splat(3) };
+    const Case = struct { content: content_value.Available, want: ?content_value.Reference };
+    const cases = [_]Case{
+        .{ .content = .{ .value = .{ .text = empty } }, .want = empty },
+        .{ .content = .{ .value = .{ .text = fits } }, .want = fits },
+        .{ .content = .{ .value = .{ .text = over } }, .want = null },
+        .{ .content = .{ .value = .{ .parts = .{ .identity = empty, .owner = .{ .message = 1 } } } }, .want = null },
+        .{ .content = .unavailable, .want = null },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        try std.testing.expectEqual(case.want, candidate(case.content));
+    }
+}
+
+test "a staged recall shows when its text checks clean and fits the draft with a leading slash escaped" {
+    const at: Recalled = .{ .position = 3, .end = 9 };
+    const Case = struct { staged: Staged, want: ?Found };
+    const cases = [_]Case{
+        .{ .staged = .{ .length = 0, .first = null, .refused = false }, .want = .{ .at = at, .length = 0, .slash = false } },
+        .{ .staged = .{ .length = 5, .first = 'h', .refused = false }, .want = .{ .at = at, .length = 5, .slash = false } },
+        .{ .staged = .{ .length = 5, .first = '/', .refused = false }, .want = .{ .at = at, .length = 5, .slash = true } },
+        .{ .staged = .{ .length = 5, .first = 'h', .refused = true }, .want = null },
+        .{ .staged = .{ .length = 5, .first = '/', .refused = true }, .want = null },
+        .{ .staged = .{ .length = capacity, .first = 'h', .refused = false }, .want = .{ .at = at, .length = capacity, .slash = false } },
+        .{ .staged = .{ .length = capacity - 1, .first = '/', .refused = false }, .want = .{ .at = at, .length = capacity - 1, .slash = true } },
+        .{ .staged = .{ .length = capacity, .first = '/', .refused = false }, .want = null },
+        .{ .staged = .{ .length = capacity + 1, .first = 'h', .refused = false }, .want = null },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        try std.testing.expectEqual(case.want, shows(at, case.staged));
+    }
 }

@@ -243,7 +243,7 @@ fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, v
         try input(init, settings, path, given, failure);
         const all = try complete(gpa, settings, failure);
         const admitted = lookup(all, path) orelse return invalid(failure, "settings", "assignment did not produce a setting");
-        if (hs.supersededStoreKind(path, document, all)) |kind| _ = document.object.getPtr("store").?.object.swapRemove(kind);
+        if (hs.supersededStoreKind(path, &document, all)) |superseded| superseded.drop();
         try editProviders(gpa, &document, path, admitted, automatic_set);
     } else {
         const all = try complete(gpa, settings, failure);
@@ -718,6 +718,7 @@ fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, dialect: protocol.
 }
 
 const check_worker = @import("connection_check_worker.zig");
+const draft_scope = @import("draft_check_scope.zig");
 
 pub const DraftConnection = struct {
     input: check_worker.Candidate,
@@ -758,18 +759,11 @@ pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator
     try put(scratch, &candidate, "connections", .{ .array = candidate_entries });
     if (lookup(document, "network.caFile")) |ca| try put(scratch, &candidate, "network.caFile", ca);
     const payload = try encoded(scratch, candidate);
-    const access = entry.value.access();
-    if (access == .sign_in) return error.UnsupportedHostConfiguration;
+    var saved_variable: [credential_location.max_variable_bytes]u8 = undefined;
+    const variable = try draft_scope.credentialVariable(entry.value.access(), key.len != 0, credential_location.connectionKeyVariable(name.slice(), &saved_variable));
     return .{
         .input = .{ .document = payload, .pasted_key = key },
-        .credential_env_name = if (access == .key) switch (access.key) {
-            .env => |variable| try scratch.dupe(u8, variable),
-            .saved => if (key.len == 0) variable: {
-                var buffer: [credential_location.max_variable_bytes]u8 = undefined;
-                break :variable try scratch.dupe(u8, credential_location.connectionKeyVariable(name.slice(), &buffer).?);
-            } else null,
-            .file, .command => null,
-        } else null,
+        .credential_env_name = if (variable) |named| try scratch.dupe(u8, named) else null,
     };
 }
 
@@ -790,12 +784,7 @@ fn evaluateDraftConnection(init: std.process.Init, payload: check_worker.Candida
     hs.checkServedConnections(settings, &failure) catch return .invalid;
     if (settings.connections.entries.len != 1) return .invalid;
     const entry = &settings.connections.entries[0].value;
-    const access = entry.access();
-    if (access == .sign_in) return .invalid;
-    const pasted = if (payload.pasted_key.len == 0) null else payload.pasted_key;
-    if (pasted) |key| {
-        if (access != .key or access.key != .saved or !api_key.valid(key)) return .invalid;
-    }
+    const pasted = (draft_scope.admitCandidate(entry.access(), payload.pasted_key) orelse return .invalid).pasted;
     var connected: providers.Connected = .{};
     defer connected.wipe();
     resolveConnection(init, settings, entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, pasted) catch return .credential_unavailable;
@@ -2449,10 +2438,13 @@ test "Draft connection preview preserves saved fields and keeps a replacement ke
     } }, &failure);
     try std.testing.expectEqualStrings(key, only_key.input.pasted_key);
     try std.testing.expectEqual(null, std.mem.indexOf(u8, only_key.input.document, key));
+    try std.testing.expectEqual(null, only_key.credential_env_name);
     const draft = try prepareDraftConnection(init, scratch, dir, name, .{ .edit = .{
         .expected = revision,
         .patch = .{ .base_url = "https://draft.example/v1" },
     } }, &failure);
+    var saved_variable: [credential_location.max_variable_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(credential_location.connectionKeyVariable("gateway", &saved_variable).?, draft.credential_env_name.?);
     const candidate = (try parse(scratch, draft.input.document, &failure)).object.get("connections").?.array.items[0];
     try std.testing.expectEqualStrings("https://draft.example/v1", candidate.object.get("base_url").?.string);
     try std.testing.expectEqualStrings("/custom", candidate.object.get("formats").?.array.items[0].object.get("path").?.string);

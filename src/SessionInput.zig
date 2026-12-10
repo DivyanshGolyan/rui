@@ -60,7 +60,7 @@ pub const Snapshot = struct {
 };
 pub const Recalled = draft_recall.Recalled;
 pub const Step = struct { from: ?Recalled, older: bool, revision: u64 };
-pub const Found = struct { at: Recalled, length: usize, slash: bool };
+pub const Found = draft_recall.Found;
 pub const Admits = struct { message: bool, command: bool };
 pub const Landing = union(enum) {
     stale,

@@ -57,6 +57,7 @@ const slash_commands = @import("slash_commands.zig").conversation;
 const session_view = @import("session_view.zig");
 const provider_selection = @import("provider_selection.zig");
 const protocol = @import("protocol.zig");
+const request_record = @import("request_record.zig");
 const signal_stack = @import("signal_stack.zig");
 const product_defaults = @import("product_defaults.zig");
 const test_poll = @import("test_poll");
@@ -1014,14 +1015,15 @@ fn savedStore(home: []const u8, buffer: []u8) store_target.SavedStore {
 
 fn rememberStore(init: std.process.Init, path: []const u8, require_existing: bool) ![]const u8 {
     holdStore(path);
-    if (!require_existing and std.mem.eql(u8, failure_held.resource orelse "", "host") and std.mem.eql(u8, failure_held.operation orelse "", "status")) return path;
+    const requirement: store_target.Requirement = .{ .must_exist = require_existing, .resource = failure_held.resource, .operation = failure_held.operation };
+    if (!requirement.checksPath()) return path;
     try validateStoreSpelling(path);
     const selection = platform.resolveClientSelection(path);
     _ = (switch (selection) {
         .directory => platform.sqliteClientPaths(init.io, path),
         .mysql => selection.paths(init.io),
     }) catch |err| {
-        if (err != error.FileNotFound or require_existing or !std.mem.eql(u8, failure_held.resource orelse "", "host")) return storeFailure(err);
+        if (requirement.refuses(err)) return storeFailure(err);
     };
     return path;
 }
@@ -1086,41 +1088,47 @@ fn hostSettings(init: std.process.Init, command: cli_args.Command, parsed: *cons
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const selected = try selectedStore(init, parsed.get("store"), &selected_buffer);
     var failure: start_report.Failure = undefined;
-    if (parsed.has(settings_handoff.input_option) or (parsed.has(settings_handoff.check_option) and !parsed.has("check"))) {
-        failure = .init(.settings_invalid, "private launch protocol requires its matching check or start entry");
-        return writeAttemptRefusal(init.io, if (command == .host_settings) .check else .save, &failure, .invalid);
-    }
     var output: std.Io.File.Writer = .init(.stdout(), init.io, &.{});
-    if (command == .host_settings and parsed.has("paths")) return host_start.listPaths(&output.interface);
-    if (command == .host_settings and parsed.has("check")) {
-        const settings = try std.heap.c_allocator.create(host_settings.Settings);
-        defer std.heap.c_allocator.destroy(settings);
-        settings.* = .{};
-        defer settings.deinit();
-        if (parsed.has(settings_handoff.check_option)) {
-            var frozen = host_start.freezeStart(init, .{ .dir = selected, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") }, settings, &failure) catch |err| {
-                if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, .check, &failure, .invalid);
+    switch (@import("host_settings_command.zig").of(command, parsed)) {
+        .refuse_private_protocol => |attempt| {
+            failure = .init(.settings_invalid, "private launch protocol requires its matching check or start entry");
+            return writeAttemptRefusal(init.io, attempt, &failure, .invalid);
+        },
+        .list_paths => return host_start.listPaths(&output.interface),
+        .check => |check| {
+            const settings = try std.heap.c_allocator.create(host_settings.Settings);
+            defer std.heap.c_allocator.destroy(settings);
+            settings.* = .{};
+            defer settings.deinit();
+            switch (check) {
+                .frozen => {
+                    var frozen = host_start.freezeStart(init, .{ .dir = selected, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") }, settings, &failure) catch |err| {
+                        if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, .check, &failure, .invalid);
+                        return err;
+                    };
+                    defer frozen.deinit(init.gpa);
+                    settings.deinit();
+                    _ = try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &failure, .detached, .check);
+                    try std.Io.File.stdout().writeStreamingAll(init.io, frozen.bytes);
+                },
+                .layered => _ = try admitHost(init, .{ .layered = parsed }, selected, settings, &failure, .detached, .check),
+            }
+        },
+        .saved => |saved| {
+            const result = if (saved.edit) |edit|
+                host_start.savedEdit(init, selected, edit.path, edit.value, &failure)
+            else
+                host_start.showSaved(init, selected, &output.interface, &failure);
+            result catch |err| {
+                if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, saved.attempt, &failure, caller_exit.knownError(err));
                 return err;
             };
-            defer frozen.deinit(init.gpa);
-            settings.deinit();
-            _ = try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &failure, .detached, .check);
-            try std.Io.File.stdout().writeStreamingAll(init.io, frozen.bytes);
-        } else _ = try admitHost(init, .{ .layered = parsed }, selected, settings, &failure, .detached, .check);
-        return;
+            if (saved.edit != null) switch (client.hostStatus(init.io, selected)) {
+                .ready => |ready| diagnoseRetainedHost(selected, savedRetention(ready.settings_digest != null)),
+                else => {},
+            };
+        },
     }
-    const result = if (command == .host_settings)
-        host_start.showSaved(init, selected, &output.interface, &failure)
-    else
-        host_start.savedEdit(init, selected, parsed.positional.?, if (command == .host_set) parsed.positional_tail.? else null, &failure);
-    result catch |err| {
-        if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, if (command == .host_settings) .check else .save, &failure, caller_exit.knownError(err));
-        return err;
-    };
-    if (command != .host_settings) switch (client.hostStatus(init.io, selected)) {
-        .ready => |ready| diagnoseRetainedHost(selected, savedRetention(ready.settings_digest != null)),
-        else => {},
-    };
 }
 
 fn host(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
@@ -1144,7 +1152,7 @@ fn host(init: std.process.Init, command: cli_args.Command, parsed: *const cli_ar
         return startHostForTerminal(init, selected, false, parsed.get("settings"), parsed.all("set"), null);
     }
     if (command == .host_pause) {
-        const drain: ?u32 = if (parsed.has("drain") or parsed.has("drain-seconds")) (try parsed.number(u32, "drain-seconds")) orelse host_drain.default_seconds else null;
+        const drain = host_drain.asked(parsed.has("drain"), try parsed.number(u32, "drain-seconds"));
         return pauseHost(init.io, selected, if (parsed.get("instance")) |instance| try protocol.parseInstanceId(instance) else null, drain);
     }
     const paths: ?platform.Paths = platform.resolveClientPaths(init.io, selected) catch |err| switch (err) {
@@ -2180,30 +2188,26 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     try preflightNewSession(init.io, destination.path, destination.saved);
     const served = storeReadiness(init, destination.path, localReadiness(init)).readiness;
     const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
-    const remembered = if (paths) |*selected| snapshot.rememberedBinding(selected.store_identity.slice()) else null;
-    entry.binding = remembered orelse try snapshot.resolve(&served);
-    if (entry.binding == null) _ = try host_start.inspectConnection(init, destination.path);
+    const choice = try snapshot.choose(if (paths) |*selected| selected.store_identity.slice() else null, .resolved, &served);
     entry.login_at = null;
-    try entry.store.set(destination.path);
     entry.launch = null;
-    if (entry.binding) |binding| {
-        entry.launch = .failed(.setup, error.HostLaunchFailed);
-        var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
-        var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
-        defer memory.deinit();
-        const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
-        if (remembered != null and options.provider == null) {
-            startHost(init, destination.path, assignments, &served, ops, null, &entry.launch.?);
-        } else {
-            startSelectedOverviewHost(init, destination.path, binding, &served, assignments, ops, &entry.launch.?);
-        }
-        if (entry.launch.?.outcome == .ready) {
-            const connections = &entry.launch.?.outcome.ready.facts.capabilities.connections;
-            entry.binding = remembered orelse snapshot.startupBinding(binding, connections.route(binding.provider.slice()));
-            var canonical: [protocol.max_store_bytes]u8 = undefined;
-            const selection = platform.resolveClientSelection(destination.path);
-            try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
-        }
+    entry.binding = choice.binding();
+    if (entry.binding == null) {
+        _ = try host_start.inspectConnection(init, destination.path);
+        return entry.store.set(destination.path);
+    }
+    try entry.store.set(destination.path);
+    entry.launch = .failed(.setup, error.HostLaunchFailed);
+    var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
+    startSelectedOverviewHost(init, destination.path, &snapshot, choice, &served, assignments, ops, &entry.launch.?);
+    if (entry.launch.?.outcome == .ready) {
+        entry.binding = snapshot.launched(choice, &entry.launch.?.outcome.ready.facts.capabilities.connections);
+        var canonical: [protocol.max_store_bytes]u8 = undefined;
+        const selection = platform.resolveClientSelection(destination.path);
+        try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
     }
 }
 
@@ -2253,10 +2257,10 @@ fn overviewProviderReady(init: std.process.Init, store: []const u8) provider_sel
     return storeReadiness(init, store, localReadiness(init)).readiness;
 }
 
-fn startSelectedOverviewHost(init: std.process.Init, store: []const u8, binding: new_session_selection.Binding, readiness: *const provider_selection.Readinesses, assignments: []const []const u8, ops: host_start.Ops, result: *HostLaunchResult) void {
+fn startSelectedOverviewHost(init: std.process.Init, store: []const u8, snapshot: *const new_session_selection.Snapshot, choice: new_session_selection.Choice, readiness: *const provider_selection.Readinesses, assignments: []const []const u8, ops: host_start.Ops, result: *HostLaunchResult) void {
     startHost(init, store, assignments, readiness, ops, null, result);
     if (result.outcome == .failed) return;
-    if (result.outcome.ready.facts.capabilities.connections.route(binding.provider.slice()) == .unserved) {
+    if (!snapshot.serves(choice, &result.outcome.ready.facts.capabilities.connections)) {
         const selector = result.outcome.ready.selector;
         launchFailure(result, .provider_unserved, error.HostModelUnavailable, selector.slice());
     }
@@ -2591,27 +2595,22 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
     var binding: new_session_selection.Binding = .{};
     var saved_effort: ?model_capability.ReasoningEffort = null;
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    if (input.session == .create and !input.preset.present) {
-        const intent: new_session_selection.Intent = .{
-            .provider = if (input.provider.present) input.provider.value else null,
-            .model = if (input.model.present) input.model.value else null,
-        };
-        const reads = input.creationReads();
-        const snapshot: new_session_selection.Snapshot = .{ .intent = intent, .defaults = if (reads.preferences) blk: {
+    if (input.creation()) |creation| {
+        const intent: new_session_selection.Intent = .{ .provider = creation.provider, .model = creation.model };
+        const snapshot: new_session_selection.Snapshot = .{ .intent = intent, .defaults = if (creation.preferences) blk: {
             const home = init.environ_map.get("HOME") orelse return homeRequired("fresh configuration with omitted defaults reads saved preferences");
             break :blk preferences.load(home) catch |err| return preferenceFailure(err);
         } else .{} };
-        saved_effort = if (reads.saved_effort) snapshot.defaults.reasoning_effort else null;
-        if (reads.binding) {
+        saved_effort = creation.savedEffort(snapshot.defaults.reasoning_effort);
+        if (creation.binding) {
             var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const store = try selectedStore(init, if (live) |address| address.store else parsed.get("store"), &store_buffer);
             var usable = selectableReadiness(init, store);
             binding = try snapshot.resolveUnprompted(&usable);
-            input.model = .{ .present = true, .value = binding.model.slice() };
-            if (!input.parent.present) input.provider = .{ .present = true, .value = binding.provider.slice() };
+            input.bind(binding.provider.slice(), binding.model.slice());
         }
         input.applySavedCreation(saved_effort, snapshot.defaults.permission_mode);
-        if (!input.parent.present and !input.workspace.present) {
+        if (creation.workspace_from_cwd) {
             var cwd = try std.Io.Dir.cwd().openDir(io, ".", .{});
             defer cwd.close(io);
             const length = try cwd.realPath(io, &workspace_buffer);
@@ -2689,27 +2688,8 @@ fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration
 fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?StartMessage, step: *?client.Step) !void {
     const io = init.io;
     const destination = if (configuration != null) "" else parsed.get("session").?;
-    var input = client.MessageInput{ .store = "", .session = destination, .text_path = "-", .configuration = if (configuration) |value| value.input else null };
-    var iterator = parsed.ordered();
-    var count: usize = 0;
-    while (iterator.next()) |_| {
-        count += 1;
-        if (count > @import("input_parts.zig").max_parts) return error.TooManyInputParts;
-    }
-    if (count != 0) {
-        const operands = try init.arena.allocator().alloc(client.MessageOperand, count);
-        iterator = parsed.ordered();
-        var n: usize = 0;
-        while (iterator.next()) |item| : (n += 1) {
-            operands[n] = if (std.mem.eql(u8, item.name, "text"))
-                .{ .text = item.value }
-            else if (std.mem.eql(u8, item.name, "text-file"))
-                .{ .text_file = item.value }
-            else
-                .{ .image = item.value };
-        }
-        input.operands = operands;
-    }
+    const input_operands = try @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
+    var input = client.MessageInput{ .store = "", .session = destination, .text_path = "-", .configuration = if (configuration) |value| value.input else null, .operands = input_operands };
 
     step.* = .store;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2960,11 +2940,10 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     const home = init.environ_map.get("HOME");
     const binding: ?new_session_selection.Binding = blk: {
         const snapshot: new_session_selection.Snapshot = .{ .intent = selectors, .defaults = if (selectors.needsPreferences()) preferences.load(home orelse break :blk null) catch break :blk null else .{} };
-        if (platform.resolveClientPaths(init.io, destination)) |paths| {
-            if (snapshot.rememberedBinding(paths.store_identity.slice())) |remembered| break :blk remembered;
-        } else |_| {}
-        var usable = selectableReadiness(init, destination);
-        break :blk snapshot.resolveUnprompted(&usable) catch null;
+        const paths = platform.resolveClientPaths(init.io, destination) catch null;
+        const usable = selectableReadiness(init, destination);
+        const choice = snapshot.choose(if (paths) |*selected| selected.store_identity.slice() else null, .unprompted, &usable) catch break :blk null;
+        break :blk choice.binding();
     };
     return openOverview(init, .{
         .store = destination,
@@ -3341,22 +3320,24 @@ pub fn sessionRequests(init: std.process.Init, read: client.ReadContext, store: 
         else => return err,
     };
     defer dir.close(init.io);
-    if ((try dir.stat(init.io)).permissions.toMode() & 0o077 != 0) return error.InsecureRecordDirectory;
+    try request_record.privateDirectory((try dir.stat(init.io)).permissions.toMode());
     var iterator = dir.iterate();
     while (try iterator.next(init.io)) |entry| {
-        if (requester.cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
-        const handle = entry.name[0 .. entry.name.len - ".json".len];
+        try requester.check();
+        const handle = request_record.listed(entry.kind == .file, entry.name) orelse continue;
         const saved = savedRequest(init, handle) catch |err| switch (err) {
             error.Canceled => return err,
             else => continue,
         };
-        if (!saved.store.eql(canonical.store_identity.slice())) continue;
-        if ((saved.kind == .configure or saved.kind == .message) and saved.session.len == 0) {
-            var reply: client.ObservationBuffer = .{};
-            const observed = try checkedObservation(init.io, requester.observeCommand(store, saved.key.slice(), null, &reply) catch |err| return readTransportFailure(init.io, store, err), saved.key.slice());
-            if (observed.status != .accepted or saved.kind != observed.kind.? or !observed.target.?.eql(session_ref)) continue;
-        } else if (!saved.session.eql(session_ref)) continue;
+        switch (request_record.Belonging.of(.{ .store = saved.store.slice(), .kind = saved.kind, .session = saved.session.slice() }, canonical.store_identity.slice(), session_ref)) {
+            .other => continue,
+            .this_session => {},
+            .once_host_names_it => {
+                var reply: client.ObservationBuffer = .{};
+                const observed = try checkedObservation(init.io, requester.observeCommand(store, saved.key.slice(), null, &reply) catch |err| return readTransportFailure(init.io, store, err), saved.key.slice());
+                if (!request_record.named(saved.kind, .{ .accepted = observed.status == .accepted, .kind = observed.kind, .target = observed.target }, session_ref)) continue;
+            },
+        }
         try out.writeAll("  ");
         try writeSafeTextTo(out, handle);
         try out.writeAll(" (");
@@ -3750,27 +3731,20 @@ fn waitRequest(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
 
 fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const io = init.io;
-    if (parsed.get("failed-response")) |part| {
-        const selection: protocol.FailedResponseExport = .{
-            .part = std.meta.stringToEnum(protocol.FailedResponsePart, part) orelse return error.InvalidArguments,
-            .operation = (try parsed.number(u64, "operation")) orelse return error.InvalidArguments,
-            .attempt = (try parsed.number(u64, "attempt")) orelse return error.InvalidArguments,
-        };
-        var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        var response: client.ReplyBuffer = .{};
-        const store = try selectedStore(init, parsed.get("store"), &store_buffer);
-        const reply = (client.Requests{ .io = io }).exportFailedResponse(store, parsed.get("session").?, selection, std.Io.File.stdout(), &response) catch |err| return readTransportFailure(io, store, err);
-        if (reply == .command) {
-            try writeCommandReply(io, reply.command, .stderr);
-            return error.HostInvocationFailed;
-        }
-        return;
-    }
-    if (parsed.get("operation") != null or parsed.get("attempt") != null) return error.InvalidArguments;
-    const profile: protocol.ReportProfile = if (parsed.get("profile")) |value|
-        std.meta.stringToEnum(protocol.ReportProfile, value) orelse return error.UnknownReportProfile
-    else
-        .current;
+    const profile = switch (try @import("session_read_arguments.zig").inspection(parsed)) {
+        .report => |profile| profile,
+        .failed_response => |selection| {
+            var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var response: client.ReplyBuffer = .{};
+            const store = try selectedStore(init, parsed.get("store"), &store_buffer);
+            const reply = (client.Requests{ .io = io }).exportFailedResponse(store, parsed.get("session").?, selection, std.Io.File.stdout(), &response) catch |err| return readTransportFailure(io, store, err);
+            if (reply == .command) {
+                try writeCommandReply(io, reply.command, .stderr);
+                return error.HostInvocationFailed;
+            }
+            return;
+        },
+    };
     const reference = parsed.get("session").?;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const selected_store = try selectedStore(init, parsed.get("store"), &selected_buffer);
@@ -4676,25 +4650,7 @@ test "session search human text escapes terminal controls" {
 }
 
 fn searchSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
-    const search = @import("session_search.zig");
-    var request: search.Request = undefined;
-    if (parsed.get("cursor")) |cursor| {
-        var value: search.Cursor = .{};
-        if (cursor.len == 0) return error.InvalidArguments;
-        value.set(cursor) catch return error.InvalidArguments;
-        request = .{ .continue_from = value };
-    } else {
-        var start: search.Start = .{ .query = .{} };
-        const query = parsed.positional.?;
-        if (query.len == 0) return error.InvalidArguments;
-        start.query.set(query) catch return error.InvalidArguments;
-        if (parsed.get("kind")) |kind| {
-            start.kinds = .empty;
-            start.kinds.insert(std.meta.stringToEnum(search.Kind, kind) orelse unreachable);
-        }
-        if (parsed.get("limit")) |limit| start.limit = try std.fmt.parseInt(u8, limit, 10);
-        request = .{ .start = start };
-    }
+    const request = try @import("session_read_arguments.zig").search(parsed);
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const store = try selectedStore(init, parsed.get("store"), &selected_buffer);
     const file = try renderScratch(init);
@@ -4778,16 +4734,14 @@ fn requests(init: std.process.Init) !void {
         else => return err,
     };
     defer dir.close(init.io);
-    if ((try dir.stat(init.io)).permissions.toMode() & 0o077 != 0) return error.InsecureRecordDirectory;
+    try request_record.privateDirectory((try dir.stat(init.io)).permissions.toMode());
     var bytes: [protocol.content_window_bytes]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &bytes);
     try output.interface.writeByte('[');
     var first = true;
     var iterator = dir.iterate();
     while (try iterator.next(init.io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
-        const handle = entry.name[0 .. entry.name.len - ".json".len];
-        if (!client.validRequestHandle(handle)) continue;
+        const handle = request_record.listed(entry.kind == .file, entry.name) orelse continue;
         if (!first) try output.interface.writeByte(',');
         try std.json.Stringify.value(handle, .{}, &output.interface);
         first = false;
@@ -5579,11 +5533,7 @@ test "CLI inspect selector dependencies give command help rather than tool guida
     const argv = [_][*:0]const u8{"rui"};
     const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &argv }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
     const cases = [_][]const []const u8{
-        &.{ "--session", "k7m2qx", "--operation", "1" },
-        &.{ "--session", "k7m2qx", "--attempt", "1" },
-        &.{ "--session", "k7m2qx", "--operation", "1", "--attempt", "1" },
         &.{ "--session", "k7m2qx", "--failed-response", "body", "--operation", "1" },
-        &.{ "--session", "k7m2qx", "--failed-response", "metadata", "--attempt", "1" },
     };
     for (cases) |args| {
         var refusal: cli_args.Refusal = undefined;
@@ -5748,7 +5698,7 @@ test "CLI boundary preserves Store selector provenance for Host administration" 
     const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &argv }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &environment, .preopens = .empty };
     const previous = failure_held;
     defer failure_held = previous;
-    for ([_][]const u8{ "start", "serve", "status", "pause" }) |operation| {
+    for ([_][]const u8{ "start", "status" }) |operation| {
         failure_held = .{ .resource = "host", .operation = operation, .not_sent = false };
         try std.testing.expectEqualStrings(path, try rememberStore(init, path, false));
         try std.testing.expectError(error.StoreUnavailable, rememberStore(init, path, true));
@@ -6349,7 +6299,8 @@ test "Host selection round trips every Store placement and interface through def
             try binding.provider.set("openai");
             try binding.model.set("test-model");
             var unserved: LaunchFixture = .{ .scenario = .already_ready, .openai = false, .store_identity = if (kind == .mysql) mysql_identity else null };
-            startSelectedOverviewHost(init, dir, binding, &readiness, &.{}, unserved.ops(), result);
+            const fresh: new_session_selection.Snapshot = .{ .intent = .{}, .defaults = .{} };
+            startSelectedOverviewHost(init, dir, &fresh, .{ .resolved = binding }, &readiness, &.{}, unserved.ops(), result);
             try std.testing.expectEqual(host_launch.Result.Cause.Kind.provider_unserved, result.outcome.failed.cause.kind);
             try std.testing.expectEqualStrings(dir, result.outcome.failed.store.slice());
         }

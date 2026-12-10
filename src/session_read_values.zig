@@ -6,7 +6,6 @@ const status_page = @import("status_page.zig");
 const content_value = @import("content_value.zig");
 const input_media = @import("input_media.zig");
 const slash_commands = @import("slash_commands.zig");
-const AnswerRenderer = @import("AnswerRenderer.zig");
 const ChatInfo = @import("chat_info.zig");
 const View = @import("session_view.zig");
 const feed_window = @import("feed_window.zig");
@@ -72,7 +71,7 @@ pub const SavedRequests = slash_commands.Requests(protocol.max_key_bytes);
 
 pub const Status = *const fn (std.Io, *const protocol_reply.Current, std.Io.File, *status_page.Session, ?*const status_page.Session, std.Io.File) anyerror!bool;
 
-pub const Copied = union(enum) { no_answer, no_code, too_large, clipboard: AnswerRenderer.LastCode.Range, saved };
+pub const Copied = @import("answer_copy.zig").Copied;
 
 pub const Files = struct {
     scratch: std.Io.File,

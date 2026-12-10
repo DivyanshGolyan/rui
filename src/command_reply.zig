@@ -67,6 +67,11 @@ pub const MessageReply = union(enum) {
     infrastructure_failure,
 };
 
+pub fn preparationFailed(comptime Reply: type, fenced: bool, err: anyerror) error{OutOfMemory}!Reply {
+    if (!fenced and err == error.OutOfMemory) return error.OutOfMemory;
+    return .infrastructure_failure;
+}
+
 pub const CommandObservation = struct {
     status: message_observation.CommandObservationStatus,
     target: Bounded(session_id.max_reference_bytes) = .{},
@@ -649,6 +654,27 @@ fn parseNode(comptime tree: anytype, comptime index: usize, comptime universe: a
         }
     }
     return value;
+}
+
+test "a command that fails before the Store admits it answers infrastructure_failure, except a lack of memory on an unfenced Store, which the caller retries" {
+    const Row = struct { fenced: bool, err: anyerror, want: error{OutOfMemory}!std.meta.Tag(MessageReply) };
+    for ([_]Row{
+        .{ .fenced = false, .err = error.OutOfMemory, .want = error.OutOfMemory },
+        .{ .fenced = true, .err = error.OutOfMemory, .want = .infrastructure_failure },
+        .{ .fenced = false, .err = error.CanonicalStoreFailure, .want = .infrastructure_failure },
+        .{ .fenced = true, .err = error.CanonicalStoreFailure, .want = .infrastructure_failure },
+        .{ .fenced = false, .err = error.AccessDenied, .want = .infrastructure_failure },
+    }) |row| {
+        const message = preparationFailed(MessageReply, row.fenced, row.err);
+        const configure = preparationFailed(ConfigureReply, row.fenced, row.err);
+        if (row.want) |tag| {
+            try std.testing.expectEqual(tag, std.meta.activeTag(try message));
+            try std.testing.expectEqual(ConfigureReply.infrastructure_failure, try configure);
+        } else |err| {
+            try std.testing.expectError(err, message);
+            try std.testing.expectError(err, configure);
+        }
+    }
 }
 
 test "shape decoder owns strings, validates constants, and skips unknown nested values" {

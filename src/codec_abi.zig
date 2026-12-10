@@ -297,6 +297,16 @@ pub fn reasonName(comptime reason: Reason) []const u8 {
     return out;
 }
 
+pub fn reasonError(reason: Reason) anyerror {
+    @setEvalBranchQuota(100_000);
+    return switch (reason) {
+        inline else => |known| blk: {
+            const name = comptime reasonName(known);
+            break :blk @field(anyerror, name);
+        },
+    };
+}
+
 pub const Usage = struct { uncached: u64, cache_read: u64, cache_write: u64, output: u64 };
 
 pub const Range = struct { start: u64, length: u64 };

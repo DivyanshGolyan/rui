@@ -11,6 +11,7 @@ const draft_image_store = @import("draft_image_store.zig");
 const value_reads = @import("value_reads.zig");
 const activity_reply = @import("activity_reply.zig");
 const Input = @import("SessionInput.zig");
+const draft_recall = @import("draft_recall.zig");
 const Submission = @import("SessionSubmission.zig");
 const Task = @import("ClientTask.zig");
 const View = @import("session_view.zig");
@@ -25,6 +26,7 @@ const slash_commands = @import("slash_commands.zig");
 const queued_line = @import("queued_line.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const AnswerRenderer = @import("AnswerRenderer.zig");
+const answer_copy = @import("answer_copy.zig");
 const status_page = @import("status_page.zig");
 const background_list = @import("background_list.zig");
 const first_line = @import("first_line.zig");
@@ -167,12 +169,12 @@ pub fn recall(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const requests = task.requests();
     const step = job.request.recall.?;
-    std.debug.assert(step.older or step.from != null);
+    const from = draft_recall.page(step.from, step.older);
     var cursor: protocol_reply.ActivityCursor = .{
-        .end = if (step.from) |from| from.end else null,
-        .position = if (step.from) |from| from.position else 0,
+        .end = from.end,
+        .position = from.position,
         .ordinal = null,
-        .direction = if (step.older) .backward else .forward,
+        .direction = from.direction,
         .kinds = .initOne(.admission),
         .limit = 1,
     };
@@ -184,11 +186,7 @@ pub fn recall(raw: *anyopaque, task: *Task) !void {
         if (page.facts.count == 0) return;
         const row = page.facts.items[0];
         const at: Input.Recalled = .{ .position = row.position, .end = page.facts.end };
-        const text: ?content_value.Reference = switch (row.value.admission.content) {
-            .value => |value| if (value == .text) value.text else null,
-            .unavailable => null,
-        };
-        if (text) |reference| if (reference.length <= Input.capacity) if (try stageRecalled(requests, job, task.io, at, reference)) |found| {
+        if (draft_recall.candidate(row.value.admission.content)) |reference| if (try stageRecalled(requests, job, task.io, at, reference)) |found| {
             job.result.recalled = found;
             return;
         };
@@ -204,9 +202,7 @@ fn stageRecalled(requests: client.Requests, job: *const Job, io: std.Io, at: Inp
     const reference: protocol_reply.CommandObservation.ContentReference = .{ .bytes = content.length, .digest = content.digest };
     if (try requests.readActivityContent(job.env.store, job.env.session, at.position, 0, reference, &staging)) |failure| return requests.failRead(failure);
     if (staging.offset != content.length) return error.ContentLengthMismatch;
-    const slash = staging.first == '/';
-    if (staging.check.finish() != null or staging.offset + @intFromBool(slash) > Input.capacity) return null;
-    return .{ .at = at, .length = @intCast(staging.offset), .slash = slash };
+    return draft_recall.shows(at, .{ .length = staging.offset, .first = staging.first, .refused = staging.check.finish() != null });
 }
 
 const RecallStaging = struct {
@@ -415,14 +411,8 @@ pub fn scan(raw: *anyopaque, task: *Task) !void {
 fn scanWorker(raw: *anyopaque, task: *Task, prepare_permission: bool) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const requests = task.requests();
-    const plan = job.request.feed_page orelse FeedPolicy.Page{
-        .direction = if (job.request.opening) .backward else .forward,
-        .kinds = .all,
-        .started_from = if (job.request.cursor.position == 0) null else .{ .position = job.request.cursor.position, .ordinal = job.request.cursor.ordinal orelse std.math.maxInt(u64) },
-        .from = if (job.request.opening or job.request.cursor.position == 0) null else .{ .position = job.request.cursor.position, .ordinal = job.request.cursor.ordinal orelse std.math.maxInt(u64) },
-        .continuing = !job.request.opening and job.request.cursor.end != null,
-        .novelty_after = if (job.request.opening or job.request.cursor.position == 0) null else .{ .position = job.request.cursor.position, .ordinal = job.request.cursor.ordinal orelse std.math.maxInt(u64) },
-    };
+    const cursor = job.request.cursor;
+    const plan = job.request.feed_page orelse FeedPolicy.resumed(.{ .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end }, job.request.opening);
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, pageCursor(job, plan));
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
     if (job.request.accepted) |probe| job.result.accepted = try readAccepted(requests, &paths, job.env.session, probe);
@@ -941,8 +931,6 @@ const RowCapture = struct {
     }
 };
 
-pub const clipboard_limit = 100_000 / 4 * 3;
-
 pub fn copyAnswer(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const requests = task.requests();
@@ -981,22 +969,15 @@ pub fn copyAnswer(raw: *anyopaque, task: *Task) !void {
         job.result.copied = .saved;
         return;
     }
-    if (copy == .answer and answer.content.bytes > TerminalText.clipboard_limit) {
-        job.result.copied = .too_large;
+    if (answer_copy.beforeRead(copy, answer.content.bytes)) |copied| {
+        job.result.copied = copied;
         return;
     }
     try job.env.files.scratch.setLength(task.io, 0);
     var sink: Sink = .{ .io = task.io, .file = job.env.files.scratch, .code = if (copy == .code) .{} else null };
     if (try requests.readActivityContent(job.env.store, job.env.session, answer.position, answer.ordinal, answer.content, &sink)) |failure| return requests.failRead(failure);
     if (sink.offset != answer.content.bytes) return error.ContentLengthMismatch;
-    const range: AnswerRenderer.LastCode.Range = if (sink.code) |*code|
-        code.finish() orelse {
-            job.result.copied = .no_code;
-            return;
-        }
-    else
-        .{ .start = 0, .length = sink.offset };
-    job.result.copied = if (range.length > TerminalText.clipboard_limit) .too_large else .{ .clipboard = range };
+    job.result.copied = answer_copy.clipboard(if (sink.code) |*code| code.finish() else .{ .start = 0, .length = sink.offset });
 }
 
 const LastAnswer = struct { position: u64, ordinal: u64, content: protocol_reply.CommandObservation.ContentReference };

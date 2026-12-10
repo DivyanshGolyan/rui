@@ -1,8 +1,10 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const host_request = @import("host_request.zig");
 
 pub const Exchange = struct {
     pub const State = enum { header, body, ready, working, reply, retired, closed };
+    pub const body_inactivity_ns = 60 * 1_000_000_000;
 
     pub const Refusal = struct {
         status: u16,
@@ -20,6 +22,8 @@ pub const Exchange = struct {
                 error.HostStopping => busy("host_stopping"),
                 error.OutOfMemory => busy(@errorName(err)),
                 error.HostInstanceChanged => invocation(409, "host_instance_changed"),
+                error.WrongStoreIdentity => invocation(409, "wrong_store_identity"),
+                error.HostInstanceRequired => invocation(400, "host_instance_required"),
                 error.CanonicalStoreFailure => invocation(500, "canonical_store_failure"),
                 error.RequestIdentityExhausted => invocation(500, "request_identity_exhausted"),
                 error.ScratchCapacityExhausted => invocation(507, @errorName(err)),
@@ -165,7 +169,7 @@ pub const Line = struct {
     stopping: bool,
 
     pub fn admit(line: Line) error{ HostInstanceChanged, CanonicalStoreFailure, HostStopping }!void {
-        if (line.asked) |asked| if (!std.mem.eql(u8, &asked, &line.host)) return error.HostInstanceChanged;
+        try host_request.sameInstance(line.asked, line.host);
         if (line.fenced) return error.CanonicalStoreFailure;
         if (line.stopping) return error.HostStopping;
     }
@@ -325,6 +329,8 @@ test "a refused exchange names its status, error type and code by its failure an
         .{ .err = error.HostStopping, .status = 503, .kind = .busy, .code = "host_stopping" },
         .{ .err = error.OutOfMemory, .status = 503, .kind = .busy, .code = "OutOfMemory" },
         .{ .err = error.HostInstanceChanged, .status = 409, .kind = .invocation_error, .code = "host_instance_changed" },
+        .{ .err = error.WrongStoreIdentity, .status = 409, .kind = .invocation_error, .code = "wrong_store_identity" },
+        .{ .err = error.HostInstanceRequired, .status = 400, .kind = .invocation_error, .code = "host_instance_required" },
         .{ .err = error.CanonicalStoreFailure, .status = 500, .kind = .invocation_error, .code = "canonical_store_failure" },
         .{ .err = error.RequestIdentityExhausted, .status = 500, .kind = .invocation_error, .code = "request_identity_exhausted" },
         .{ .err = error.ScratchCapacityExhausted, .status = 507, .kind = .invocation_error, .code = "ScratchCapacityExhausted" },

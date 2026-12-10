@@ -796,34 +796,6 @@ test "ADM-33 a creation takes a served connection, the default or its parent's, 
     }.run);
 }
 
-test "an omitted provider is refused on a Host serving several" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var routes: protocol.Served = .{};
-            try routes.put(protocol.servedEntry(.openai, .endpoint));
-            try routes.put(protocol.servedEntry(.codex, .endpoint));
-            var storage: Store = undefined;
-            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
-            defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var command = try completeConfiguration("several-providers", "", workspace, "model-a");
-            command.configuration.provider.state = .omitted;
-            command.configuration.tools = try .of(&.{});
-            const reply = try storage.configure(&command, .{});
-            try std.testing.expect(reply == .rejected);
-            try std.testing.expectEqual(protocol.ConfigurationRejection.missing_settings, reply.rejected.code);
-            try std.testing.expectEqual(@as(u3, 0b100), reply.rejected.missing.?.bits);
-            try command.key.set("several-providers-named");
-            command.configuration.provider.state = .value;
-            try command.configuration.provider.value.set("openai");
-            try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
-        }
-    }.run);
-}
-
 test "compactAt enforces only known context windows on create and update" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -1,4 +1,6 @@
 const std = @import("std");
+const connection = @import("connection.zig");
+const secret_value = @import("secret_value.zig");
 
 pub const Unsupported = error{UnsupportedConnectionCheckScope};
 
@@ -53,6 +55,81 @@ pub fn launchedAlike(environment: []const []const u8, inherited: []const Named) 
         if (!same(.{ .inherited = value.inherited, .given = try launchValue(environment, value.name) })) return false;
     }
     return true;
+}
+
+pub const Access = connection.Connection.Access;
+
+pub const Refused = error{UnsupportedHostConfiguration};
+
+pub const Candidate = struct { pasted: ?[]const u8 };
+
+pub fn credentialVariable(access: Access, pasted: bool, saved_variable: ?[]const u8) Refused!?[]const u8 {
+    if (!checkable(access)) return error.UnsupportedHostConfiguration;
+    return switch (access) {
+        .sign_in, .none => null,
+        .key => |source| switch (source) {
+            .env => |variable| variable,
+            .saved => if (pasted) null else saved_variable,
+            .file, .command => null,
+        },
+    };
+}
+
+pub fn admitCandidate(access: Access, pasted: []const u8) ?Candidate {
+    if (!checkable(access)) return null;
+    if (pasted.len == 0) return .{ .pasted = null };
+    if (access != .key or access.key != .saved or !secret_value.valid(pasted)) return null;
+    return .{ .pasted = pasted };
+}
+
+fn checkable(access: Access) bool {
+    return access != .sign_in;
+}
+
+test "a draft check names the variable its key comes from: the named one, the saved key's own unless a key was pasted, and none otherwise" {
+    const Row = struct { access: Access, pasted: bool, want: Refused!?[]const u8 };
+    for ([_]Row{
+        .{ .access = .{ .sign_in = .plan }, .pasted = false, .want = error.UnsupportedHostConfiguration },
+        .{ .access = .{ .sign_in = .device }, .pasted = true, .want = error.UnsupportedHostConfiguration },
+        .{ .access = .none, .pasted = false, .want = null },
+        .{ .access = .{ .key = .{ .env = "OPENAI_API_KEY" } }, .pasted = false, .want = "OPENAI_API_KEY" },
+        .{ .access = .{ .key = .{ .env = "OPENAI_API_KEY" } }, .pasted = true, .want = "OPENAI_API_KEY" },
+        .{ .access = .{ .key = .saved }, .pasted = false, .want = "RUI_CONNECTION_ALPHA_KEY" },
+        .{ .access = .{ .key = .saved }, .pasted = true, .want = null },
+        .{ .access = .{ .key = .{ .file = "/keys/alpha" } }, .pasted = false, .want = null },
+        .{ .access = .{ .key = .{ .command = "pass alpha" } }, .pasted = false, .want = null },
+    }) |row| {
+        const got = credentialVariable(row.access, row.pasted, "RUI_CONNECTION_ALPHA_KEY");
+        if (row.want) |want| {
+            const variable = try got;
+            if (want) |name| try std.testing.expectEqualStrings(name, variable.?) else try std.testing.expectEqual(null, variable);
+        } else |err| try std.testing.expectError(err, got);
+    }
+    try std.testing.expectEqual(null, try credentialVariable(.{ .key = .saved }, false, null));
+}
+
+test "a draft candidate checks a key or keyless connection, and a pasted key only for a saved key that is visible ASCII" {
+    const Row = struct { access: Access, pasted: []const u8, admitted: bool, keeps: bool = false };
+    for ([_]Row{
+        .{ .access = .{ .sign_in = .plan }, .pasted = "", .admitted = false },
+        .{ .access = .{ .sign_in = .device }, .pasted = "sk-synthetic", .admitted = false },
+        .{ .access = .none, .pasted = "", .admitted = true },
+        .{ .access = .none, .pasted = "sk-synthetic", .admitted = false },
+        .{ .access = .{ .key = .saved }, .pasted = "", .admitted = true },
+        .{ .access = .{ .key = .saved }, .pasted = "sk-synthetic", .admitted = true, .keeps = true },
+        .{ .access = .{ .key = .saved }, .pasted = "sk synthetic", .admitted = false },
+        .{ .access = .{ .key = .saved }, .pasted = "sk-\x7f", .admitted = false },
+        .{ .access = .{ .key = .{ .env = "OPENAI_API_KEY" } }, .pasted = "", .admitted = true },
+        .{ .access = .{ .key = .{ .env = "OPENAI_API_KEY" } }, .pasted = "sk-synthetic", .admitted = false },
+        .{ .access = .{ .key = .{ .file = "/keys/alpha" } }, .pasted = "sk-synthetic", .admitted = false },
+        .{ .access = .{ .key = .{ .command = "pass alpha" } }, .pasted = "sk-synthetic", .admitted = false },
+    }) |row| {
+        const candidate = admitCandidate(row.access, row.pasted);
+        try std.testing.expectEqual(row.admitted, candidate != null);
+        if (candidate) |admitted| {
+            if (row.keeps) try std.testing.expectEqualStrings(row.pasted, admitted.pasted.?) else try std.testing.expectEqual(null, admitted.pasted);
+        }
+    }
 }
 
 test "loader variables are the LD_ and DYLD_ families and nothing that merely contains them" {

@@ -716,7 +716,26 @@ const pressure_pending_bound = rsql.Read(.{
     .cardinality = .one,
 });
 
-const PressurePart = struct { position: u64, c_ref: ?rsql.Positive, c_length: ?u64, c_digest: ?[32]u8, c_private: ?bool, c_form: ?u8, eligible: bool };
+const PressurePart = struct {
+    position: u64,
+    c_ref: ?rsql.Positive,
+    c_length: ?u64,
+    c_digest: ?[32]u8,
+    c_private: ?bool,
+    c_form: ?u8,
+    eligible: bool,
+
+    fn weighed(part: *const PressurePart) error{CorruptStore}!?content_domain.Field.Present {
+        if (!part.eligible) return null;
+        const field = try content_domain.Field.maybe(part, "c") orelse return error.CorruptStore;
+        const found = switch (field) {
+            .present => |found| found,
+            .unavailable => return null,
+        };
+        if (found.metadata.form == 0) return null;
+        return found;
+    }
+};
 const pressure_pending = rsql.Read(.{
     .sql = "SELECT m.admission_id AS position," ++ content_domain.Field.columns("c", "m.content_id") ++ ",(" ++ runnable_eligibility_sql ++ ") AS eligible " ++
         "FROM admission m @index(admission_session_pending) " ++ content_domain.Field.join("c", "m.content_id") ++
@@ -842,16 +861,12 @@ pub const PartsPressure = struct {
                 return self.ready;
             }
             const row = &self.rows.items[self.row];
-            const found = if (row.eligible) switch (try content_domain.Field.maybe(row, "c") orelse return error.CorruptStore) {
-                .present => |found| found,
-                .unavailable => null,
-            } else null;
-            if (found == null or found.?.metadata.form == 0) {
+            const found = try row.weighed() orelse {
                 self.finishRow(row.position);
                 return self.ready;
-            }
+            };
             if (self.cursor == null) {
-                const value = try found.?.value();
+                const value = try found.value();
                 const mapped = try @import("../../os/pages.zig").Mapped(content_parts.Cursor).map();
                 mapped.value.init(value);
                 mapped.value.weight.rule = self.rule;
@@ -864,7 +879,7 @@ pub const PartsPressure = struct {
                 .part, .done => unreachable,
             }
             if (cursor.certified) {
-                self.total.manifest_bytes +|= found.?.metadata.byte_length;
+                self.total.manifest_bytes +|= found.metadata.byte_length;
                 self.total.text_bytes +|= cursor.weight.text_bytes;
                 self.total.unknown_images +|= cursor.weight.unknown_images;
                 self.total.astra_tokens +|= cursor.weight.astra_tokens;
@@ -1748,7 +1763,7 @@ const RetryChoice = struct {
     corrupt: bool = false,
 
     pub fn visit(choice: *RetryChoice, row: *const due_retries.Row) bool {
-        if (row.attempt_ordinal.get() >= retry_policy.maximum_attempts or row.retry_due_at_ms > choice.now_ms) {
+        if (retry_policy.isFinal(row.attempt_ordinal.get()) or row.retry_due_at_ms > choice.now_ms) {
             choice.corrupt = true;
             return false;
         }
@@ -1758,6 +1773,15 @@ const RetryChoice = struct {
         if (choice.active.contains(row.operation_id.get())) return true;
         choice.chosen = row.*;
         return false;
+    }
+
+    const Next = union(enum) { page, none, chosen: due_retries.Row };
+
+    fn next(choice: *const RetryChoice, limit: u64) error{CorruptStore}!Next {
+        if (choice.corrupt) return error.CorruptStore;
+        if (choice.chosen) |row| return .{ .chosen = row };
+        if (choice.scanned < limit and choice.page_rows >= retry_admission_page_rows) return .page;
+        return .none;
     }
 };
 
@@ -1778,6 +1802,7 @@ pub const AdmitRetry = struct {
     input: Input,
     limit: u64 = 0,
     choice: RetryChoice = undefined,
+    chosen: due_retries.Row = undefined,
     next_scheduled: next_scheduled_retry.Result = null,
 
     pub fn step(t: *AdmitRetry, r: *transition.Round(AdmitRetry), ran: ?rounds.At) !transition.Next(AdmitRetry) {
@@ -1792,12 +1817,15 @@ pub const AdmitRetry = struct {
         if (page == .first_page) if (t.input.scheduled) |out| {
             out.* = if (t.next_scheduled) |row| row.retry_due_at_ms else null;
         };
-        if (t.choice.corrupt) return error.CorruptStore;
-        if (t.choice.chosen == null and t.choice.scanned < t.limit and t.choice.page_rows >= retry_admission_page_rows) {
-            t.queuePage(r);
-            return .{ .round = .next_page };
-        }
-        const chosen = t.choice.chosen orelse return .{ .done = null };
+        const chosen = switch (try t.choice.next(t.limit)) {
+            .page => {
+                t.queuePage(r);
+                return .{ .round = .next_page };
+            },
+            .none => return .{ .done = null },
+            .chosen => |row| row,
+        };
+        t.chosen = chosen;
         r.write(retry_attempt, .{
             .operation_id = chosen.operation_id.get(),
             .replacement = chosen.attempt_ordinal.get() + 1,
@@ -1817,7 +1845,7 @@ pub const AdmitRetry = struct {
     }
 
     pub fn committed(t: *const AdmitRetry) Result {
-        const chosen = t.choice.chosen.?;
+        const chosen = t.chosen;
         return .{ .permit = .{ .binding = .{
             .turn_id = chosen.turn_id.get(),
             .operation_id = chosen.operation_id.get(),
@@ -1909,4 +1937,61 @@ test "CompactionRead advance at the bytes stage finishes with the uncovered byte
     try read.advance(null);
     try std.testing.expectEqual(@as(@TypeOf(read.stage), .done), read.stage);
     try std.testing.expectEqual(@as(u64, 42), read.facts.uncovered_bytes);
+}
+
+test "a retry scan refuses a corrupt row, takes the row it chose, and pages on only while a full page left budget to scan" {
+    var row: due_retries.Row = undefined;
+    row.operation_id = .of(7);
+    const full = retry_admission_page_rows;
+    const Case = struct { corrupt: bool = false, chosen: bool = false, scanned: u64, page_rows: u64, limit: u64, want: ?std.meta.Tag(RetryChoice.Next) };
+    for ([_]Case{
+        .{ .corrupt = true, .scanned = 0, .page_rows = full, .limit = 300, .want = null },
+        .{ .corrupt = true, .chosen = true, .scanned = 1, .page_rows = 1, .limit = 300, .want = null },
+        .{ .chosen = true, .scanned = full, .page_rows = full, .limit = 300, .want = .chosen },
+        .{ .chosen = true, .scanned = 1, .page_rows = 1, .limit = 300, .want = .chosen },
+        .{ .scanned = full, .page_rows = full, .limit = 300, .want = .page },
+        .{ .scanned = 2 * full, .page_rows = full, .limit = 2 * full + 1, .want = .page },
+        .{ .scanned = 2 * full, .page_rows = full, .limit = 2 * full, .want = .none },
+        .{ .scanned = full - 1, .page_rows = full - 1, .limit = 300, .want = .none },
+        .{ .scanned = 0, .page_rows = 0, .limit = 300, .want = .none },
+    }) |case| {
+        const choice: RetryChoice = .{ .active = undefined, .now_ms = 0, .scanned = case.scanned, .page_rows = case.page_rows, .chosen = if (case.chosen) row else null, .corrupt = case.corrupt };
+        const next = choice.next(case.limit);
+        if (case.want) |want| {
+            const got = try next;
+            try std.testing.expectEqual(want, std.meta.activeTag(got));
+            if (want == .chosen) try std.testing.expectEqual(@as(u64, 7), got.chosen.operation_id.get());
+        } else try std.testing.expectError(error.CorruptStore, next);
+    }
+}
+
+test "a pressure row weighs only eligible content that is present in parts form, and an eligible row without content is corrupt" {
+    const parts_form: u8 = 1;
+    const digest: [32]u8 = @splat(3);
+    const Case = struct { eligible: bool, ref: ?u64, length: ?u64, form: ?u8, private: ?bool = false, want: error{CorruptStore}!?u64 };
+    for ([_]Case{
+        .{ .eligible = true, .ref = 9, .length = 40, .form = parts_form, .want = 40 },
+        .{ .eligible = true, .ref = 9, .length = 40, .form = 0, .want = null },
+        .{ .eligible = true, .ref = 9, .length = null, .form = null, .want = null },
+        .{ .eligible = true, .ref = null, .length = null, .form = null, .want = error.CorruptStore },
+        .{ .eligible = true, .ref = 9, .length = 40, .form = null, .want = error.CorruptStore },
+        .{ .eligible = true, .ref = 9, .length = 40, .form = parts_form, .private = null, .want = error.CorruptStore },
+        .{ .eligible = false, .ref = 9, .length = 40, .form = parts_form, .want = null },
+        .{ .eligible = false, .ref = null, .length = null, .form = null, .want = null },
+    }) |case| {
+        const part: PressurePart = .{
+            .position = 1,
+            .c_ref = if (case.ref) |ref| .of(ref) else null,
+            .c_length = case.length,
+            .c_digest = digest,
+            .c_private = case.private,
+            .c_form = case.form,
+            .eligible = case.eligible,
+        };
+        const got = part.weighed();
+        if (case.want) |want| {
+            const found = try got;
+            try std.testing.expectEqual(want, if (found) |present| present.metadata.byte_length else null);
+        } else |err| try std.testing.expectError(err, got);
+    }
 }
