@@ -747,10 +747,10 @@ const ConnectionInfo = struct {
     entry: usize,
     panel: Panel = .{},
     fields: [field_count]Panel.Field = undefined,
-    lines: [3][connections_panel.max_line]u8 = undefined,
+    lines: [5][connections_panel.max_line]u8 = undefined,
     names: [2][@import("duration_text.zig").max_two_bytes]u8 = undefined,
 
-    const field_count = 5;
+    const field_count = 7;
     const actions = [_][]const u8{ "Check", "Close" };
 };
 
@@ -776,18 +776,21 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
         .{ .label = "Account", .value = if (fact) |found| if (found.account) |*account| account.slice() else "" else "", .visible = fact != null and fact.?.account != null, .selectable = false },
         .{ .label = "", .value = "", .visible = false, .selectable = false },
         .{ .label = "", .value = "", .visible = false, .selectable = false },
+        .{ .label = "", .value = "", .visible = false, .selectable = false },
+        .{ .label = "", .value = "", .visible = false, .selectable = false },
         .{ .label = "Updated", .value = "", .visible = false, .selectable = false },
     };
     if (reading) |shown| {
         const now = if (self.fetched.facts) |snapshot| snapshot.now else self.clock();
         var at: usize = 0;
         inline for (.{ shown.primary, shown.secondary }) |maybe| if (maybe) |window| {
-            info.fields[2 + at] = .{ .label = connections_panel.windowName(&info.names[at], window), .value = connections_panel.windowLine(&info.lines[at], window, now, caps.unicode), .selectable = false };
+            info.fields[2 + 2 * at] = .{ .label = connections_panel.windowName(&info.names[at], window), .value = connections_panel.windowLine(&info.lines[2 * at], window, caps.unicode), .selectable = false };
+            if (connections_panel.resetLine(&info.lines[2 * at + 1], window, now)) |reset| info.fields[3 + 2 * at] = .{ .label = "", .value = reset, .selectable = false };
             at += 1;
         };
         if (at > 0) {
-            info.fields[4].value = connections_panel.updatedLine(&info.lines[2], shown, now);
-            info.fields[4].visible = true;
+            info.fields[6].value = connections_panel.updatedLine(&info.lines[4], shown, now);
+            info.fields[6].visible = true;
         }
     }
     const can_check = fact != null and self.backend != null and self.backend.?.check_connection != null and check != .checking;
@@ -2067,8 +2070,11 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
         try std.testing.expect(page.shown.referenceOpen());
         if (read != null) {
             const opened = try pageText(&page, arena.allocator(), 72, 20);
-            try std.testing.expect(std.mem.indexOf(u8, opened, "40% used · resets in 1d") != null);
+            try std.testing.expect(std.mem.indexOf(u8, opened, "40% used") != null);
+            try std.testing.expect(std.mem.indexOf(u8, opened, "resets in 1d") != null);
             try std.testing.expect(std.mem.indexOf(u8, opened, "2m ago") != null);
+            const narrow = try pageText(&page, arena.allocator(), 46, 30);
+            try std.testing.expect(std.mem.indexOf(u8, narrow, "40% used") != null);
         }
         try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
     }

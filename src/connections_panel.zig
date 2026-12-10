@@ -11,7 +11,7 @@ const Check = @import("model_refresh_state.zig").Check;
 
 pub const max_line = 96;
 const max_lines = projection.max_rows + 10;
-const bar_cells = 10;
+const bar_cells = 8;
 
 pub const Host = union(enum) { none, running, done: []const u8 };
 
@@ -177,16 +177,18 @@ pub fn windowName(buffer: *[duration_text.max_two_bytes]u8, window: protocol.Usa
     return duration_text.two(buffer, window.minutes *| 60);
 }
 
-pub fn windowLine(buffer: *[max_line]u8, window: protocol.UsageWindow, now: u64, unicode: bool) []const u8 {
+pub fn windowLine(buffer: *[max_line]u8, window: protocol.UsageWindow, unicode: bool) []const u8 {
     var out: std.Io.Writer = .fixed(buffer);
     const filled: usize = @intFromFloat(@round(std.math.clamp(window.used_percent, 0, 100) / 100.0 * bar_cells));
     for (0..bar_cells) |cell| out.writeAll(if (cell < filled) (if (unicode) "█" else "#") else (if (unicode) "░" else "-")) catch {};
     out.print("  {d}% used", .{shownPercent(window)}) catch {};
-    if (window.reset_at) |at| {
-        var span: [duration_text.max_two_bytes]u8 = undefined;
-        out.print("{s}resets in {s}", .{ if (unicode) " · " else " - ", duration_text.two(&span, at -| now) }) catch {};
-    }
     return out.buffered();
+}
+
+pub fn resetLine(buffer: *[max_line]u8, window: protocol.UsageWindow, now: u64) ?[]const u8 {
+    const at = window.reset_at orelse return null;
+    var span: [duration_text.max_two_bytes]u8 = undefined;
+    return std.fmt.bufPrint(buffer, "resets in {s}", .{duration_text.two(&span, at -| now)}) catch unreachable;
 }
 
 pub fn updatedLine(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64) []const u8 {
@@ -284,29 +286,31 @@ test "SUI-183 a usage summary and a window line stay inside one line for every w
         try std.testing.expectEqual(percent >= 100, shown.used_up);
         try std.testing.expect(cellCount(shown.text) <= 60);
         var line: [max_line]u8 = undefined;
-        const drawn = windowLine(&line, window, now, unicode);
+        const drawn = windowLine(&line, window, unicode);
         try std.testing.expect(cellCount(drawn) <= 60);
         if (!unicode) for ([_][]const u8{ drawn, shown.text }) |part| for (part) |byte| try std.testing.expect(byte < 0x80);
     };
 }
 
-test "SUI-183 a window line's bar names the part used, only a window at its limit reads 100% used, and the reset follows" {
+test "SUI-183 a window line's bar names the part used, only a window at its limit reads 100% used, and the reset sits on its own line" {
     const now: u64 = 1_800_000_000;
-    const cases = [_]struct { f64, ?u64, []const u8 }{
-        .{ 0, null, "░░░░░░░░░░  0% used" },
-        .{ 0.4, null, "░░░░░░░░░░  0% used" },
-        .{ 22, now + 2 * 3600 + 10 * 60, "██░░░░░░░░  22% used · resets in 2h 10m" },
-        .{ 99.4, null, "██████████  99% used" },
-        .{ 99.6, null, "██████████  99% used" },
-        .{ 100, now + 4 * 3600 + 22 * 60, "██████████  100% used · resets in 4h 22m" },
-        .{ 250, now + 30, "██████████  100% used · resets in 30s" },
+    const cases = [_]struct { f64, ?u64, []const u8, ?[]const u8 }{
+        .{ 0, null, "░░░░░░░░  0% used", null },
+        .{ 0.4, null, "░░░░░░░░  0% used", null },
+        .{ 22, now + 2 * 3600 + 10 * 60, "██░░░░░░  22% used", "resets in 2h 10m" },
+        .{ 99.4, null, "████████  99% used", null },
+        .{ 99.6, null, "████████  99% used", null },
+        .{ 100, now + 4 * 3600 + 22 * 60, "████████  100% used", "resets in 4h 22m" },
+        .{ 250, now + 30, "████████  100% used", "resets in 30s" },
     };
     for (cases) |case| {
+        const window: protocol.UsageWindow = .{ .used_percent = case[0], .minutes = 300, .reset_at = case[1] };
         var buffer: [max_line]u8 = undefined;
-        try std.testing.expectEqualStrings(case[2], windowLine(&buffer, .{ .used_percent = case[0], .minutes = 300, .reset_at = case[1] }, now, true));
+        try std.testing.expectEqualStrings(case[2], windowLine(&buffer, window, true));
+        if (case[3]) |reset| try std.testing.expectEqualStrings(reset, resetLine(&buffer, window, now).?) else try std.testing.expectEqual(null, resetLine(&buffer, window, now));
     }
     var buffer: [max_line]u8 = undefined;
-    try std.testing.expectEqualStrings("#####-----  47% used", windowLine(&buffer, .{ .used_percent = 47.4, .minutes = 10080, .reset_at = null }, now, false));
+    try std.testing.expectEqualStrings("####----  47% used", windowLine(&buffer, .{ .used_percent = 47.4, .minutes = 10080, .reset_at = null }, false));
     var name: [duration_text.max_two_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("7d", windowName(&name, .{ .used_percent = 0, .minutes = 10080, .reset_at = null }));
     try std.testing.expectEqualStrings("just now", updatedLine(&buffer, .{ .observed_at = now - 59, .primary = null, .secondary = null }, now));
