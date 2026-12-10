@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const authorize_core = @import("oauth/authorize.zig");
 const Caps = @import("terminal.zig").Caps;
 const provider_route = @import("provider_route.zig");
@@ -779,11 +780,13 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         .browser => {
             const value_width = Panel.valueWidth(room);
             const visible = line.fit(ctx, browser_link, value_width).text;
-            const link_label = if (visible.len < browser_link.len and value_width > 3)
-                try std.fmt.allocPrint(a, "{s}...", .{line.fit(ctx, browser_link, value_width - 3).text})
+            const ellipsis = glyphs.of(self.caps.drawsUnicode()).ellipsis;
+            const mark_cells: u16 = @intCast(ctx.stringWidth(ellipsis));
+            const link_label = if (visible.len < browser_link.len and value_width > mark_cells)
+                try std.fmt.allocPrint(a, "{s}{s}", .{ line.fit(ctx, browser_link, value_width - mark_cells).text, ellipsis })
             else
                 visible;
-            try append(&rows, a, "Sign-in URL", if (browser_link.len != 0) link_label else "Connecting to ChatGPT...", .link, if (browser_link.len != 0) .{ .open = browser_link } else null);
+            try append(&rows, a, "Sign-in URL", if (browser_link.len != 0) link_label else glyphs.text(self.caps.drawsUnicode(), "Connecting to ChatGPT…"), .link, if (browser_link.len != 0) .{ .open = browser_link } else null);
             const mask = try a.alloc(u8, @min(browser_typed, Panel.valueWidth(room) -| 1));
             @memset(mask, '*');
             try append(&rows, a, "Paste callback", if (browser_typed != 0) mask else if (browser_stray) "Not the sign-in address. Paste again." else if (browser_checking) "Checking address..." else "Paste final browser address, then Enter", .callback, .callback);
@@ -795,15 +798,15 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         .device => {
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
             code_field = rows.items.len;
-            try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else "Waiting for code...", null, null);
+            try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else glyphs.text(self.caps.drawsUnicode(), "Waiting for code…"), null, null);
             try button(&buttons, a, "Copy code", .copy_code, if (code.slice().len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
             try button(&buttons, a, "Change method", .switch_method, .switch_method);
             try button(&buttons, a, "Back", .back, .back);
         },
-        .stopping => try append(&rows, a, "Please wait", "Ending the sign-in...", null, null),
+        .stopping => try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Ending the sign-in…"), null, null),
         .saving => {
-            try append(&rows, a, "Please wait", "Saving your sign-in...", null, null);
+            try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Saving your sign-in…"), null, null);
             try button(&buttons, a, "Back", .back, .back);
         },
         .failed => |failure| {
