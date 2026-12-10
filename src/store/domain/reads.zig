@@ -219,7 +219,6 @@ fn activityDeliveredEntries(comptime range: fn (comptime []const u8, comptime []
         "WHERE e.session_ref=?1 AND e.entry_kind=5 AND " ++ kindOn(kinds, 18) ++ " AND " ++ range("e.session_position", "0") ++ order;
 }
 
-/// Settings changes and effort refusals, apart from `changes` because SQLite caps a compound SELECT at four terms.
 fn activitySettingChanges(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     const on = kindOn(kinds, 13);
     return "SELECT r.change_position AS position," ++ change_ordinal ++ " AS ordinal,13 AS kind,r.revision AS id FROM session_revision r @index(session_revision_change) " ++
@@ -248,7 +247,6 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item @index(model_output_reasoning_history) " ++
             "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
             "WHERE item.session_ref=?1 AND item.item_kind=1 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND " ++ on(19) ++ " AND " ++ range("item.session_position", "part.part_ordinal") ++
-            // A Host-written summary is the one message of its compaction Operation (#1650).
             " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_compaction_bases) " ++
             "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
             "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o") ++
@@ -263,7 +261,6 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
     };
 }
 
-/// A changed setting's ordinal at its change: how many lower tags the revision changed too.
 const change_ordinal = "(SELECT count(*) FROM revision_fields lower WHERE lower.bit<f.bit AND (r.changed_fields/lower.weight)%2=1)";
 
 const all_activity_kinds = std.fmt.comptimePrint("{d}", .{(@as(u64, 1) << 20) - 2});
@@ -483,7 +480,6 @@ pub fn publicEntryRead(comptime columns: []const u8, comptime also: []const u8, 
     return "SELECT " ++ columns ++ "," ++ publicEntryColumns(also) ++ " FROM conversation_entry e @index(conversation_entry_history) " ++ public_entry_joins ++ " " ++ rest;
 }
 
-/// `consistent`, for an entry of any kind: its content is public or a database team deleted it.
 pub fn publicEntryColumns(comptime also: []const u8) []const u8 {
     return "CASE WHEN (c.content_id IS NULL OR c.private=0) AND (" ++ also ++ "(t.session_ref=e.session_ref AND " ++
         "((e.entry_kind=1 AND m.session_ref=e.session_ref AND m.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
@@ -565,7 +561,6 @@ const public_tool_result = rsql.Read(.{
     .compound = true,
 });
 
-/// `value` is `unavailable` once a database team deleted the content (#2371); each reader decides what that shows.
 pub const PublicContent = struct { id: i64, value: content_value.Available, tool_operation: ?u64, admitted_at: ?u64, at: u64, source_action: ?u64 = null, owner: ?content_value.Owner = null, turn: ?u64 = null, revision: ?u64 = null };
 
 const PublicContentRead = struct {
@@ -683,7 +678,6 @@ pub const StoredOutcome = struct {
     }
 };
 
-/// The columns `StoredCall.of` reads under `prefix`; `name` is LEFT JOINed, so a name a database team deleted (#2371) reads as gone.
 pub fn call_line_columns(comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8, comptime prefix: []const u8) []const u8 {
     return "CASE WHEN " ++ name ++ ".byte_length<=" ++ std.fmt.comptimePrint("{d}", .{activity_read.CallText.max_tool_bytes}) ++ " THEN " ++ content_domain.Field.bytes(name) ++ " END AS " ++ prefix ++ "tool," ++
         "CASE WHEN " ++ name ++ ".content_id IS NULL THEN " ++ activity_read.FieldCertificate.digestSql(call ++ ".field_metadata", @backingInt(tool_proposal.Field.name)) ++ " END AS " ++ prefix ++ "gone_name," ++
@@ -707,7 +701,6 @@ const CallDescription = struct {
     linked: bool = false,
 };
 
-/// The Rui built-in whose name has this digest, as a call's certificate or a stored name records it.
 pub fn builtInOf(digest: *const [32]u8) ?built_in_tool.BuiltInTool {
     for (std.enums.values(built_in_tool.BuiltInTool)) |tool| {
         const owned = tool_record.record(tool);
@@ -718,14 +711,12 @@ pub fn builtInOf(digest: *const [32]u8) ?built_in_tool.BuiltInTool {
 
 pub const StoredCall = struct {
     tool: ?CallTool = null,
-    /// The certified digest of a name a database team deleted (#2371), or null while the name is stored.
     gone_name: ?[32]u8 = null,
     rejection: ?tool_proposal.Rejection = null,
     label: ?Bounded(tool_presentation.max_description_bytes) = null,
     subject: ?CallSubject = null,
     subject_label: ?Bounded(tool_presentation.max_label_bytes) = null,
 
-    /// The call a row's `call_line_columns(..., prefix)` selected.
     pub fn of(row: anytype, comptime prefix: []const u8) StoredCall {
         return .{
             .tool = @field(row, prefix ++ "tool"),
@@ -738,8 +729,6 @@ pub const StoredCall = struct {
     }
 
     pub fn line(self: *const StoredCall) error{CorruptStore}!?tool_presentation.Line {
-        // Only a refused call's name may be too long to show. A deleted name (#2371) keeps its line: its certified
-        // digest still says which built-in it is, and any other tool's line is its saved label whatever its name.
         const name = if (self.tool) |*tool| tool.slice() else if (self.gone_name) |*digest|
             if (builtInOf(digest)) |built_in| tool_record.record(built_in).name else ""
         else
@@ -825,7 +814,6 @@ const hosted_call = rsql.Read(.{
     .sql = "SELECT item.hosted_action,item.call_failed,item.hosted_pattern_content_id AS pattern_content_id,op.resolved_at," ++
         "op.session_ref=item.session_ref AND op.attempt_ordinal=item.attempt_ordinal AND op.purpose=0 AND " ++
         store_schema.oneOf("op.resolution_code", &accepted_resolutions) ++
-        // A target or pattern a database team deleted reads as unavailable (#2371); a stored one must be public text.
         " AND (first_content.content_id IS NULL OR (first_content.private=0 AND first_content.form=0)) AND (pattern.content_id IS NULL OR (pattern.private=0 AND pattern.form=0))" ++
         " AS consistent,(SELECT count(*) FROM model_output_part total WHERE total.operation_id=item.operation_id AND total.item_ordinal=item.item_ordinal AND total.part_array=3) AS targets_total," ++
         content_domain.Field.publicTextHead("first_content", 400) ++ " AS target_prefix," ++
@@ -1005,7 +993,6 @@ pub noinline fn activityPage(a: *ReadAccess, request: *const activity_read.Activ
     const tail = window.tail(if (page.more) .{ .position = at[page.count - 1].position, .ordinal = at[page.count - 1].ordinal } else null);
     const call_position = tail.aggregates_at;
     var missing: missing_assistant_entry.Result = null;
-    // The aggregates fill in place: sixteen call entries are too big for a Host frame.
     page.aggregates = .{ .as_of = call_position };
     const aggregates = &page.aggregates.?;
     var calls: CallRows = .{ .activity = &aggregates.call_activity, .args = .{ .session = session_ref, .position = call_position, .ordinal = tail.aggregates_ordinal } };
@@ -1083,7 +1070,6 @@ pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySear
             switch (scratch.item.body()) {
                 .none, .unavailable => {},
                 .call => |call| {
-                    // A field a database team deleted (#2371) has no text to search.
                     var fields: [2]ContentReference = undefined;
                     var present: usize = 0;
                     for ([_]?activity_read.ProposalFieldReference{ call.name, call.arguments }) |field| if (field) |saved| {
@@ -1257,7 +1243,6 @@ const CallRows = struct {
         return true;
     }
 
-    /// Rows arrive newest first, so `visit` keeps the newest calls; the page presents them ascending.
     fn presentAscending(rows: *CallRows) void {
         const kept = rows.activity.entries[0..rows.activity.count];
         std.mem.reverse(activity_facts.CallActivity.Entry, kept);
@@ -1297,7 +1282,6 @@ const CallRows = struct {
 
 pub const QueuedMessages = struct {
     queued: activity_facts.Queued = .{},
-    /// The newest queued Message's content; read only when `queued.count` is not zero.
     newest: error{CorruptStore}!content_domain.Field = .unavailable,
 
     pub fn visit(messages: *QueuedMessages, row: *const queued.Row) bool {
@@ -1355,11 +1339,8 @@ const approval_request = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// The revision whose settings change or effort refusal sits at a position: a refusal reads with no changed fields.
 const session_change = rsql.Read(.{
     .sql = "SELECT r.revision,CASE WHEN r.change_position=?2 THEN r.changed_fields END AS changed_fields,CASE WHEN r.change_position=?2 THEN r.changed_at ELSE r.refused_at END AS changed_at," ++
-        // A refusal takes its own position, so a row found by its change position never shows the refusal's report, and
-        // a call a database team deleted leaves the report absent rather than damage (#2371).
         "CASE WHEN r.refused_position=?2 THEN g.refusal_report_code END AS report_code," ++
         "CASE WHEN r.refused_position=?2 THEN g.refusal_report_message END AS report_message," ++
         "CASE WHEN r.refused_position=?2 THEN coalesce(g.refusal_report_code_cut,0) ELSE 0 END AS report_code_cut," ++
@@ -1371,7 +1352,6 @@ const session_change = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// The setting a change row names: the `ordinal`th set bit of its revision's changed fields, or the effort refusal.
 fn changedField(changed_fields: ?u64, ordinal: u64) error{CorruptStore}!session_settings.SessionField {
     var fields = changed_fields orelse return .reasoning_effort_refused;
     var rank: u64 = 0;
@@ -1400,10 +1380,8 @@ const compaction_row = rsql.Read(.{
     .cardinality = .one,
 });
 
-/// A Store written before #1656 holds reasoning text private, and private content is never shown; deleted text still has its row.
 const reasoning_public = content_domain.Field.notPrivate("part.text_content_id");
 
-/// A readable reasoning part: summary text (3) or reasoning text (4). Encrypted reasoning lives only in the extras bag and has no row.
 const reasoning_part = rsql.Read(.{
     .sql = "SELECT part.part_kind,part.text_content_id AS content_id,op.resolved_at FROM model_output_item item " ++
         "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
@@ -1495,7 +1473,6 @@ fn callDetailsDescription(details: *const call_details.Row, metadata: *const act
 }
 
 fn checkCallDetails(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!void {
-    // A name a database team deleted (#2371) has no text to compare.
     const field = metadata.fields[@backingInt(tool_proposal.Field.name)] orelse
         return if (details.gone_name != null) {} else error.CorruptStore;
     if (details.tool.*) |*tool| {
@@ -1604,7 +1581,6 @@ const OutcomeRead = struct {
     content_id: ?u64 = null,
     at: u64 = 0,
     count: RowCount = .{},
-    /// The Row carries a Report, so it is decoded here and not on the stack.
     decoded: turn_outcome.Row = undefined,
 
     fn queue(read: *OutcomeRead, a: *ReadAccess, session: []const u8) void {
@@ -1655,7 +1631,6 @@ const StopRead = struct {
 };
 
 pub const ItemRead = struct {
-    /// Visits only certified public Text and call metadata for one exact Activity address.
     pub noinline fn visitCorpus(a: *ReadAccess, session: []const u8, position: u64, kind: @import("../../session_search.zig").Kind, visitor: anytype) !void {
         const mapped = try pages.Mapped(CorpusScratch).map();
         defer mapped.unmap();
@@ -1683,7 +1658,6 @@ pub const ItemRead = struct {
                     const description = call.description orelse return error.CorruptStore;
                     return visitor.linkedCall(name.slice(), description.slice());
                 }
-                // A name a database team deleted (#2371) has no text to search.
                 if (call.fields[@backingInt(tool_proposal.Field.name)]) |name| {
                     const reference = fieldReference(name);
                     const id = try content_domain.contentIdOf(a, reference, false);
@@ -1853,7 +1827,6 @@ pub const ItemRead = struct {
                         try content.read.takeMetadata();
                         const found = content.read.content;
                         item.at = found.at;
-                        // Every kind here shows content a database team deleted as unavailable (#2371).
                         switch (found.value) {
                             .value => |value| read.exposes(@intCast(found.id), value),
                             .unavailable => {},
@@ -1863,7 +1836,6 @@ pub const ItemRead = struct {
                             item.value.tool_result.content = found.value;
                             return content.presentation.checkCall();
                         }
-                        // Instructions, skills, AGENTS.md files and answers are text.
                         if (found.value == .value and found.value.value != .text) return error.CorruptStore;
                         switch (read.kind) {
                             3 => item.value = .{ .assistant = .{ .content = found.value, .final = content.answer != null } },
@@ -1967,7 +1939,6 @@ pub const ItemRead = struct {
                 } else {
                     const id = compaction.row.summary_id.?.get();
                     const summary = try content_parts.publicAvailable(.ofMetadata(id, compaction.metadata), null);
-                    // A Host summary is text the model wrote.
                     if (summary == .value and summary.value != .text) return error.CorruptStore;
                     item.value.compacted.summary = summary;
                     switch (summary) {
@@ -1990,7 +1961,6 @@ pub const ItemRead = struct {
                     return;
                 }
                 const content = try content_parts.publicAvailable(.ofMetadata(row.content_id.get(), reasoning.metadata), null);
-                // Reasoning is text the model wrote.
                 if (content == .value and content.value != .text) return error.CorruptStore;
                 item.value.reasoning.content = content;
                 switch (content) {
@@ -2111,7 +2081,6 @@ noinline fn readItems(comptime max: usize, a: *ReadAccess, session: []const u8, 
     if (projection) |first| first.* = reads[0].projected();
 }
 
-/// A row's body: stored content, or for a model call the tool set it offered, whose definitions the reader assembles.
 pub const ActivityBody = union(enum) {
     content: struct { content_id: i64, reference: ContentReference },
     tool_set: activity_facts.Item.ToolSet,
@@ -2135,7 +2104,6 @@ pub fn openActivityBody(a: *ReadAccess, request: *const activity_read.ReadActivi
 }
 
 pub const ActivityTool = struct {
-    /// Null where a database team deleted the name (#2371).
     name: ?activity_read.ProposalFieldReference,
     presentation: tool_presentation.ToolPresentation,
 };
@@ -2175,8 +2143,6 @@ pub const proposal_columns = "item.operation_id,op.turn_id,item.call_ordinal,act
     "field1.byte_length AS length1,field1.digest AS digest1,field1.private AS private1," ++
     "field2.byte_length AS length2,field2.digest AS digest2,field2.private AS private2";
 
-/// The call a kind-3 `item` proposes sits on the item row itself (#2369), so these joins reach only its Operation,
-/// Turn, Action and content.
 pub const proposal_joins = "LEFT JOIN model_call op ON op.operation_id=item.operation_id LEFT JOIN turn t ON t.turn_id=op.turn_id " ++
     content_domain.Field.join("rejection", "item.rejection_content_id") ++
     "LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id AND action.call_ordinal=item.call_ordinal " ++
@@ -2215,7 +2181,6 @@ pub const ProposalRead = struct {
     metadata: ?*activity_read.ProposalMetadata = null,
     count: RowCount = .{},
     arguments_content_id: u64 = 0,
-    /// Null where a database team deleted the arguments (#2371).
     arguments: ?content_value.Reference = undefined,
 
     pub fn visit(read: *ProposalRead, row: *const proposal_row.Row) bool {
@@ -2242,8 +2207,6 @@ pub const ProposalRead = struct {
     }
 };
 
-/// The one rule for a call's three fields: a present field is public and matches the certificate the
-/// call saved, and a field a database team deleted (#2371) has no row to certify, so it reads as null.
 fn certifiedFields(row: *const proposal_row.Row) error{CorruptStore}![3]?activity_read.ProposalFieldReference {
     if (!row.consistent) return error.CorruptStore;
     var fields: [3]?activity_read.ProposalFieldReference = undefined;
@@ -2280,9 +2243,6 @@ pub fn expectedCallsSql(comptime operation: []const u8) []const u8 {
     return "(SELECT count(*) FROM model_output_item expected WHERE expected.operation_id=" ++ operation ++ " AND expected.item_kind=3) AS expected";
 }
 
-/// Every call an Operation proposed is written. A Settlement writes a kind-3 item before it imports the content the
-/// call names, so between those batches the item carries no call columns (#2369); a reader that needs the whole
-/// proposal set, rather than one call, waits for this.
 pub fn callsWrittenSql(comptime operation: []const u8, comptime session: []const u8) []const u8 {
     return "NOT EXISTS(SELECT 1 FROM model_output_item pending WHERE pending.operation_id=" ++ operation ++
         " AND pending.session_ref=" ++ session ++ " AND pending.item_kind=3 AND pending.call_ordinal IS NULL)";
@@ -2332,9 +2292,6 @@ pub fn certifyCall(row: anytype) error{CorruptStore}!void {
     _ = try certifiedFields(&try proposalOf(row));
 }
 
-/// Whether each Operation's calls are whole: each rejected with its text, resolved with its
-/// result, or still running. A field, result or rejection text a database team deleted (#2371)
-/// keeps its reference, so the call stays whole and readers show or send it as unavailable.
 pub const ToolOutcomeCheck = struct {
     operation: u64 = 0,
     expected: u32 = 0,

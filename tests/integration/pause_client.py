@@ -1,9 +1,3 @@
-"""Test-only client for the inherited pause-control socket.
-
-Child exits originate at the parent process watcher, not the dead child socket.
-The watcher emits a length-prefixed JSON event into ``events`` and dispatches it
-alongside socket replies. Socket EOF alone is distinct from process exit.
-"""
 import json
 import queue
 import socket

@@ -1,4 +1,3 @@
-"""Read the build-owned registry without invoking Zig or build admission."""
 from pathlib import Path
 import tempfile
 import unittest

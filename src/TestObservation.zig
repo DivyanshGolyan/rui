@@ -321,7 +321,7 @@ test "private owner observations remain bounded under full and closed credit" {
     try std.testing.expectEqual(@as(u8, 0), bytes[3]);
     try std.testing.expectEqualSlices(u8, "\x00\x20\x00ordinary_classification_released" ++
         "\x01\x07\x001234567\x02\x05\x00route\x03\x07\x00message", bytes[header_bytes..@intCast(read)]);
-    const unselected = "{"; // Native phase is unselected; malformed optional text cannot taint evidence.
+    const unselected = "{";
     if (owner.begin("lifecycle_service_observation", null)) |initial| {
         var ignored = initial;
         defer ignored.finish();
@@ -331,10 +331,10 @@ test "private owner observations remain bounded under full and closed credit" {
     try std.testing.expectEqual(@as(u64, 0), owner.shared.active.load(.acquire));
     publication = owner.begin("ordinary_classification_released", "message").?;
     try std.testing.expectEqual(@as(u64, 1), owner.shared.active.load(.acquire));
-    publication.finish(); // Failed construction before any JSON or sequence.
+    publication.finish();
     try std.testing.expectEqual(@as(u64, 0), owner.shared.active.load(.acquire));
     publication = owner.begin("ordinary_classification_released", "message").?;
-    publication.record("{"); // Encoding loss reserves no event and sends no later frame.
+    publication.record("{");
     try std.testing.expectEqual(@as(isize, state_bytes), c.pread(c.fileno(backing), &bytes, state_bytes, 0));
     try std.testing.expectEqual(@as(u64, 3), std.mem.readInt(u64, bytes[24..32], .little));
     const filler = @as([record_bytes]u8, @splat('F'));
@@ -342,7 +342,7 @@ test "private owner observations remain bounded under full and closed credit" {
     while (c.write(descriptors[1], &filler, filler.len) > 0) filled += filler.len;
     try std.testing.expect(filled > 0);
     publication = owner.begin("ordinary_classification_released", "message").?;
-    publication.record(event); // No collector/credit and no retry or semantic wait.
+    publication.record(event);
     try std.testing.expectEqual(@as(u64, 1), owner.shared.state.load(.acquire) & 1);
     try std.testing.expectEqual(@as(isize, state_bytes), c.pread(c.fileno(backing), &bytes, state_bytes, 0));
     try std.testing.expectEqual(@as(u64, 5), std.mem.readInt(u64, bytes[24..32], .little));
@@ -359,7 +359,7 @@ test "private owner observations remain bounded under full and closed credit" {
     _ = c.close(descriptors[0]);
     reader_open = false;
     publication = owner.begin("ordinary_classification_released", "message").?;
-    publication.record(event); // Existing test I/O initialization owns SIGPIPE.
+    publication.record(event);
     try std.testing.expectEqual(@as(u64, 1), owner.shared.state.load(.acquire) & 1);
     try std.testing.expect(c.fcntl(descriptors[1], c.F_GETFL) & c.O_NONBLOCK != 0);
     owner.close();

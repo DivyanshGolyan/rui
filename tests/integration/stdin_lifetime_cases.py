@@ -1,4 +1,3 @@
-"""A foreground Host ignores stdin bytes and stops on EOF at every startup phase."""
 import array
 import errno
 import fcntl
