@@ -188,7 +188,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         pub const keeps_heads = !reads_only and mode != .single;
         const transacts = mode == .write or mode == .settlement;
         const max_queued = pass_plan.capacity(mode);
-        const Guarded = if (max_queued > 16) u32 else u16;
 
         store: *Store,
         phase: enum { lazy, opened, ended } = .lazy,
@@ -196,7 +195,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         failed_sql: ?[*:0]const u8 = null,
         queue: [max_queued]Queued = undefined,
         queued: u8 = 0,
-        guarded: Guarded = 0,
         tail: if (mode == .survey) bool else void = if (mode == .survey) false else {},
         passes: TestCount = 0,
         claims: [if (reads_only or mode == .single) 0 else max_claims]Positions = undefined,
@@ -682,19 +680,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 return false;
             };
             slot.borrowed = .of(S.Args, args);
-            if (comptime S.kind == .write and !reads_only and S.guarded) {
-                const e = &a.store.engine;
-                // `runWrite` checks every write's row count as its result is read, before a later
-                // message can carry a COMMIT. Only a COMMIT riding this message needs the server to
-                // stop it first.
-                const commit_may_ride = store_core.commitsWithWrites(a.store);
-                const bound = switch (S.expect) {
-                    .exact => |exact| e.guard(false, exact.rows, commit_may_ride),
-                    .at_most => |rows| e.guard(true, rows, commit_may_ride),
-                    .counted => e.guard(false, target.counted, commit_may_ride),
-                };
-                if (bound) a.guarded |= @as(Guarded, 1) << @intCast(a.queued);
-            }
             a.queued += 1;
             return true;
         }
@@ -712,7 +697,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         fn resetQueued(a: *Self) Failure!void {
             for (a.queue[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
             a.queued = 0;
-            a.guarded = 0;
             try a.store.engine.discardBatch();
         }
 
@@ -812,7 +796,9 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                         .counted => .counted,
                     };
                     const stated = if (S.expect == .counted) entry.target.counted else 0;
-                    switch (pass_plan.verdict(expected, changed, stated)) {
+                    const verdict = pass_plan.verdict(expected, changed, stated);
+                    if (verdict != .ok and a.store.engine.checkFailed()) return error.CorruptStore;
+                    switch (verdict) {
                         .ok => {},
                         .corrupt => return error.CorruptStore,
                         .otherwise => switch (S.expect) {
@@ -821,8 +807,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                             .at_most => unreachable,
                         },
                     }
-                    const slot = entry - @as([*]const Queued, &a.queue);
-                    if (a.guarded >> @intCast(slot) & 1 != 0) _ = try a.store.engine.stepWrite(entry.statement);
                 }
             }.run);
         }

@@ -140,10 +140,10 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn guard(e: *Engine, comptime at_most: bool, rows: u64, commit_may_ride: bool) bool {
+    pub inline fn checkFailed(e: *Engine) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.guard(at_most, rows, commit_may_ride),
+            .mysql => |*s| s.checkFailed(),
         };
     }
 
