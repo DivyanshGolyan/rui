@@ -27,6 +27,10 @@ from pathlib import Path
 
 from select_tests import STATEMENT_TABLE_TARGETS
 
+SHT_SYMTAB = 2
+SHT_NOBITS = 8
+SHT_DYNSYM = 11
+
 ROOT = Path(__file__).resolve().parents[2]
 TABLE = ROOT / "src/store/rsql_table.zig"
 TARGETS = ",".join(STATEMENT_TABLE_TARGETS)
@@ -42,7 +46,7 @@ def elf_records(data):
     sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
     found = []
     for _, kind, _, _, offset, size, link, _, _, entsize in sections:
-        if kind not in (2, 11):
+        if kind not in (SHT_SYMTAB, SHT_DYNSYM):
             continue
         strings = sections[link]
         for at in range(offset, offset + size, entsize):
@@ -51,7 +55,7 @@ def elf_records(data):
             if not data.startswith(PREFIX, name_start) or index == 0 or index >= len(sections):
                 continue
             _, home_kind, _, address, home_offset, _, _, _, _, _ = sections[index]
-            if home_kind == 8:
+            if home_kind == SHT_NOBITS:
                 continue
             start = home_offset + value - address
             found.append(data[start:start + length])
