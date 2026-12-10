@@ -2727,8 +2727,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     var captured = try takeCapture(step, client.captureConfigure(io, input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;
-    const to_person = replay == .generated and interactive;
-    var admitted: ?bool = null;
+    var telling: configure_outcome.Telling = .of(replay == .generated, interactive);
     var reply_buffer: client.ReplyBuffer = .{};
     const reply = blk: {
         defer captured.close(io);
@@ -2736,17 +2735,17 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
         break :blk takeReply(step, sender.sendCaptured(&captured, .{ .map = init.environ_map }, &reply_buffer), &captured);
     } catch |err| {
         if (observed) |outcome| outcome.* = configure_outcome.failed(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, if (step.*) |where| where.mayHaveReachedHost() else false);
-        if (to_person) if (configure_outcome.FailureReport.of(admitted, err, saved.key.slice())) |report| reportConfigurationFailure(report);
+        if (telling.failure(err, saved.key.slice())) |report| reportConfigurationFailure(report);
         return err;
     };
     if (observed) |outcome| outcome.* = configure_outcome.of(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, reply.answer);
-    if (to_person) admitted = mutation_answer.admitted(reply.answer);
-    writeMutationReply(io, reply, if (to_person) .interactive_configuration else .json, replay) catch |err| {
-        if (to_person) if (configure_outcome.FailureReport.of(admitted, err, saved.key.slice())) |report| reportConfigurationFailure(report);
+    telling.heard(reply.answer);
+    writeMutationReply(io, reply, if (telling.toPerson()) .interactive_configuration else .json, replay) catch |err| {
+        if (telling.failure(err, saved.key.slice())) |report| reportConfigurationFailure(report);
         return err;
     };
-    if (requester.cancellation) |token| if (to_person and token.stopped.load(.acquire)) {
-        stderr.diagnostic("rui: Configuration {s}; use rui request inspect {s} to inspect the same saved admission.\n", .{ configure_outcome.verdict(admitted), saved.key.slice() });
+    if (requester.cancellation) |token| if (telling.stopped(token.stopped.load(.acquire))) |verdict| {
+        stderr.diagnostic("rui: Configuration {s}; use rui request inspect {s} to inspect the same saved admission.\n", .{ verdict, saved.key.slice() });
     };
     return reply.isAccepted();
 }
