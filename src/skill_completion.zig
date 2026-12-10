@@ -2,6 +2,7 @@ const std = @import("std");
 const skill_reference = @import("skill_reference.zig");
 const slash_commands = @import("slash_commands.zig");
 const skill_suggestions = @import("skill_suggestions.zig");
+const fuzzy = @import("fuzzy_match.zig");
 
 pub const Word = struct {
     slash: usize,
@@ -45,13 +46,18 @@ pub const Rank = enum { exact, prefix, inside, description };
 pub const Match = struct { rank: Rank, spans: slash_commands.MatchSpans };
 
 pub fn match(typed: []const u8, name: []const u8, description: []const u8) ?Match {
-    const name_at = std.ascii.findIgnoreCase(name, typed);
+    const named = fuzzy.match(typed, name);
     const description_at = std.ascii.findIgnoreCase(description, typed);
-    const rank: Rank = if (name_at) |at|
-        (if (at != 0) .inside else if (name.len == typed.len) .exact else .prefix)
+    const rank: Rank = if (named != null)
+        (if (std.ascii.eqlIgnoreCase(name, typed)) .exact else if (std.ascii.startsWithIgnoreCase(name, typed)) .prefix else .inside)
     else if (description_at != null) .description else return null;
+    var marked: fuzzy.Marked = .empty;
+    if (named) |hit| {
+        var spans = hit.spans();
+        while (spans.next()) |span| marked.setRangeValue(.{ .start = 1 + span.start, .end = 1 + span.start + span.len }, true);
+    }
     return .{ .rank = rank, .spans = .{
-        .name = if (name_at) |at| .{ .start = 1 + at, .len = typed.len } else null,
+        .name = marked,
         .description = if (description_at) |at| .{ .start = at, .len = typed.len } else null,
     } };
 }
@@ -407,6 +413,35 @@ test "skill completion replaces the caret's name, spacing only at the draft's en
     try expectReplacement(.{ .start = "use /".len, .end = last.len, .text = "review " }, complete(last, atCaret(last, last.len).?, entry));
 }
 
+fn markedBytes(buffer: []u8, text: []const u8, marked: fuzzy.Marked) []const u8 {
+    var len: usize = 0;
+    for (text, 0..) |byte, at| if (marked.isSet(at)) {
+        buffer[len] = byte;
+        len += 1;
+    };
+    return buffer[0..len];
+}
+
+test "a name matches by its letters in order, bolding each matched letter, and a description by the typed text" {
+    const Case = struct { typed: []const u8, name: []const u8, description: []const u8 = "", rank: ?Rank, bold: []const u8 = "" };
+    for ([_]Case{
+        .{ .typed = "rt", .name = "reload-tools", .rank = .inside, .bold = "rt" },
+        .{ .typed = "RelT", .name = "reload-tools", .rank = .inside, .bold = "relt" },
+        .{ .typed = "rel", .name = "reload-tools", .rank = .prefix, .bold = "rel" },
+        .{ .typed = "Help", .name = "help", .rank = .exact, .bold = "help" },
+        .{ .typed = "rt", .name = "result", .rank = null },
+        .{ .typed = "rt", .name = "result", .description = "Show a part", .rank = .description },
+    }) |case| {
+        errdefer std.debug.print("typed={s} name={s}\n", .{ case.typed, case.name });
+        const found = match(case.typed, case.name, case.description);
+        try std.testing.expectEqual(case.rank, if (found) |hit| hit.rank else null);
+        var shown_bytes: [65]u8 = undefined;
+        const shown = std.fmt.bufPrint(&shown_bytes, "/{s}", .{case.name}) catch unreachable;
+        var marks: [64]u8 = undefined;
+        if (found) |hit| try std.testing.expectEqualStrings(case.bold, markedBytes(&marks, shown, hit.spans.name));
+    }
+}
+
 test "a /word's list ranks exact, prefix, inside and description matches, commands first in each, and bolds the match" {
     const skills = [_]skill_suggestions.Entry{
         .{ .name = "triage", .description = "Ask for help sorting issues" },
@@ -470,9 +505,12 @@ test "a /word's list ranks exact, prefix, inside and description matches, comman
         try std.testing.expectEqual(case.rows.len, shown.list.count);
         for (case.rows, shown.list.shown()) |expected, entry| {
             try std.testing.expectEqualStrings(expected.shown, entry.shown);
-            const bold = (if (expected.in_description) entry.matches.description else entry.matches.name).?;
-            const text = if (expected.in_description) entry.description else entry.shown;
-            try std.testing.expectEqualStrings(expected.bold, text[bold.start..][0..bold.len]);
+            var buffer: [64]u8 = undefined;
+            const bold = if (expected.in_description) bold: {
+                const span = entry.matches.description.?;
+                break :bold entry.description[span.start..][0..span.len];
+            } else markedBytes(&buffer, entry.shown, entry.matches.name);
+            try std.testing.expectEqualStrings(expected.bold, bold);
         }
     }
     const Colour = struct { draft: []const u8, known: ?[]const u8 = null };
@@ -515,7 +553,7 @@ test "leading skill collisions use the complete grammar including hidden command
             const shown = reads.shown(&rows, draft, draft.len, 1, .{}, null);
             var expected: usize = 0;
             for (slash_commands.conversation.listedFor(.{ .archive_state = null }).shown()) |command| {
-                if (std.mem.indexOf(u8, command.shown, name[0..length]) != null or std.mem.indexOf(u8, command.description, name[0..length]) != null) expected += 1;
+                if (match(name[0..length], command.shown[1..], command.description) != null) expected += 1;
             }
             try std.testing.expectEqual(expected, if (shown) |found| found.list.count else 0);
             if (shown) |found| for (found.list.shown()) |entry| {
@@ -634,8 +672,9 @@ test "every list row matches the word the list was built for, at every caret of 
             for (0..shown.list.count) |row| {
                 shown.highlight = row;
                 const entry = shown.list.entries[row];
-                if (entry.matches.name) |span| {
-                    try std.testing.expect(std.ascii.eqlIgnoreCase(shown.list.typed, entry.shown[span.start..][0..span.len]));
+                var marks: [64]u8 = undefined;
+                if (entry.matches.name.count() != 0) {
+                    try std.testing.expect(std.ascii.eqlIgnoreCase(shown.list.typed, markedBytes(&marks, entry.shown, entry.matches.name)));
                 } else if (entry.matches.description) |span| {
                     try std.testing.expect(std.ascii.eqlIgnoreCase(shown.list.typed, entry.description[span.start..][0..span.len]));
                 } else try std.testing.expect(std.mem.startsWith(u8, entry.word, shown.list.typed));

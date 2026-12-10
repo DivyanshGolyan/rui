@@ -73,43 +73,46 @@ pub fn match(query: []const u8, candidate_bytes: []const u8) ?Hit {
 fn best(word: []const u8, candidate: []const u8, marked: *Marked) ?i32 {
     const n = candidate.len;
     if (word.len > n) return null;
-    var score: [max_word_bytes][max_candidate_bytes]i32 = undefined;
-    var from: [max_word_bytes][max_candidate_bytes]u16 = undefined;
+    var rows: [2][max_candidate_bytes]i32 = undefined;
+    var from: [max_word_bytes][max_candidate_bytes]u8 = undefined;
     for (word, 0..) |want, i| {
+        const before = &rows[(i + 1) % 2];
+        const score = &rows[i % 2];
         var gap: i32 = none;
-        var gap_from: u16 = 0;
+        var gap_from: u8 = 0;
         for (0..n) |j| {
             if (i > 0 and j > 1) {
-                const opened = score[i - 1][j - 2] - gap_open;
+                const opened = before[j - 2] - gap_open;
                 if (opened > gap - gap_extend) {
                     gap = opened;
                     gap_from = @intCast(j - 2);
                 } else gap -= gap_extend;
             }
-            score[i][j] = none;
+            score[j] = none;
             if (std.ascii.toLower(candidate[j]) != want) continue;
             const own = base + bonusAt(candidate, j);
             if (i == 0) {
-                score[i][j] = own;
+                score[j] = own;
                 from[i][j] = 0;
                 continue;
             }
             if (j == 0) continue;
-            const ran = if (score[i - 1][j - 1] > none) score[i - 1][j - 1] + run_bonus else none;
+            const ran = if (before[j - 1] > none) before[j - 1] + run_bonus else none;
             if (ran >= gap and ran > none) {
-                score[i][j] = own + ran;
+                score[j] = own + ran;
                 from[i][j] = @intCast(j - 1);
             } else if (gap > none / 2 and bonusAt(candidate, j) > 0) {
-                score[i][j] = own + gap;
+                score[j] = own + gap;
                 from[i][j] = gap_from;
             }
         }
     }
     const last = word.len - 1;
+    const final = &rows[last % 2];
     var end: usize = 0;
     var top: i32 = none;
-    for (0..n) |j| if (score[last][j] > top) {
-        top = score[last][j];
+    for (0..n) |j| if (final[j] > top) {
+        top = final[j];
         end = j;
     };
     if (top <= none) return null;
