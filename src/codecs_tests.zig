@@ -64,6 +64,14 @@ test "every openai-responses version writes one dialect, and Messages writes its
     }
 }
 
+test "only Chat Completions puts an output's text before its calls and sends a tool result as text alone" {
+    for (std.enums.values(Codec)) |codec| {
+        const chat = codecs.dialect(codec) == .openai_chat_completions;
+        try std.testing.expectEqual(chat, codecs.textBeforeCalls(codec));
+        try std.testing.expectEqual(!chat, codecs.toolResultImages(codec));
+    }
+}
+
 test "a tool entry escapes its name and description as JSON strings" {
     var encoder = codecs.resumeFrom(responses_initial);
     var buffer: [256]u8 = undefined;

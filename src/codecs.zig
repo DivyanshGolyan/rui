@@ -38,6 +38,8 @@ const Messages = struct {
     pub const finish = messages.finish;
     pub const compacts = messages.compacts;
     pub const summarizes = messages.summarizes;
+    pub const text_before_calls = messages.text_before_calls;
+    pub const tool_result_images = messages.tool_result_images;
     pub const initial = messages.initial;
     pub const declaresTools = messages.declaresTools;
     pub const effortChangeRefused = messages.effortChangeRefused;
@@ -64,6 +66,8 @@ const ChatCompletions = struct {
     pub const finish = chat_completions.finish;
     pub const compacts = chat_completions.compacts;
     pub const summarizes = chat_completions.summarizes;
+    pub const text_before_calls = chat_completions.text_before_calls;
+    pub const tool_result_images = chat_completions.tool_result_images;
     pub const initial = chat_completions.initial;
     pub const declaresTools = chat_completions.declaresTools;
     pub const effortChangeRefused = chat_completions.effortChangeRefused;
@@ -92,6 +96,8 @@ fn Responses(comptime version: responses.Version) type {
         pub const frameImport = responses.frameImport;
         pub const compacts = version.compacts();
         pub const summarizes = !version.compacts();
+        pub const text_before_calls = responses.text_before_calls;
+        pub const tool_result_images = responses.tool_result_images;
 
         pub fn initial(starting_effort: ?codec_abi.Effort) responses.Carry {
             return responses.initial(version, starting_effort);
@@ -128,6 +134,18 @@ pub fn compacts(codec: Codec) bool {
 pub fn summarizes(codec: Codec) bool {
     return switch (codec) {
         inline else => |tag| module(tag).summarizes,
+    };
+}
+
+pub fn textBeforeCalls(codec: Codec) bool {
+    return switch (codec) {
+        inline else => |tag| module(tag).text_before_calls,
+    };
+}
+
+pub fn toolResultImages(codec: Codec) bool {
+    return switch (codec) {
+        inline else => |tag| module(tag).tool_result_images,
     };
 }
 

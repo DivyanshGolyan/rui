@@ -83,6 +83,8 @@ pub fn finish(stream: *const Stream) ?Reason {
 
 pub const compacts = false;
 pub const summarizes = true;
+pub const text_before_calls = false;
+pub const tool_result_images = true;
 
 const no_calls_in_words = ",{\"type\":\"text\",\"text\":\"" ++ codec_abi.summary_without_calls ++ "\"}";
 
