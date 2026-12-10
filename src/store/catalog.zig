@@ -578,7 +578,7 @@ const written_tables = blk: {
                 .{ .name = "outcome_code", .type = .{ .text = .{ .min = 1, .max = 96 } }, .nullable = true },
                 .{ .name = "outcome_content_id", .type = .int, .nullable = true },
                 .{ .name = "outcome_position", .type = .int, .nullable = true, .check = r.of("outcome_position>0", .{}) },
-                .{ .name = "outcome_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "outcome_at", .type = .int, .default = "0", .range = .{ .min = 0 } },
                 .{ .name = "continuation_operation_id", .type = .int, .nullable = true, .check = r.of("continuation_operation_id IS NULL OR continuation_operation_id<=operation_id", .{}) },
                 .{ .name = "outcome_report_code", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_part_bytes } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "outcome_report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true, .sqlite_added = true },
@@ -593,7 +593,10 @@ const written_tables = blk: {
                 references("outcome_content_id", "content", content_reference),
             },
             .checks = &.{
-                r.of("(outcome_code IS NULL)=(outcome_at IS NULL)", .{}),
+                r.of("(outcome_code IS NULL)=(outcome_at=0)", .{}),
+            },
+            .relation_checks = &.{
+                .{ .name = "one_open_turn", .rule = r.of("outcome_at<>0 OR NOT EXISTS(SELECT 1 FROM turn o WHERE o.outcome_at=0 AND o.session_ref=turn.session_ref AND o.turn_id<>turn.turn_id)", .{}) },
             },
         },
         .{
@@ -949,8 +952,8 @@ const written_indexes = [_]Index{
     .{ .name = "session_workspace_list", .table = "session", .columns = &.{ "workspace_digest", "created_seq" } },
     .{ .name = "session_creator", .table = "session", .columns = &.{ "creator_ref", "session_ref" } },
     .{ .name = "session_tab", .table = "session", .columns = &.{ "archive_seq", "created_seq" } },
-    .{ .name = "turn_one_active_per_session", .table = "turn", .columns = &.{"session_ref"}, .unique = true, .where = "outcome_code IS NULL" },
-    .{ .name = "turn_tool_continuation", .table = "turn", .columns = &.{"operation_id"}, .where = "outcome_code IS NULL AND continuation_operation_id=operation_id" },
+    .{ .name = "turn_open", .table = "turn", .columns = &.{ "outcome_at", "session_ref", "turn_id" } },
+    .{ .name = "turn_open_operation", .table = "turn", .columns = &.{ "outcome_at", "operation_id" } },
     .{ .name = "admission_activity", .table = "admission", .columns = &.{ "session_ref", "source_kind", "admission_position" } },
     .{ .name = "admission_session_order", .table = "admission", .columns = &.{ "session_ref", "turn_id", "admission_id" } },
     .{ .name = "admission_pending", .table = "admission", .columns = &.{ "admission_id", "session_ref" }, .where = "turn_id IS NULL" },
@@ -1009,8 +1012,6 @@ const written_indexes = [_]Index{
     .{ .name = "model_output_reasoning_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=1" },
     .{ .name = "model_output_compaction_anchor", .table = "model_output_item", .columns = &.{ "operation_id", "item_ordinal" }, .where = "item_kind=4" },
     .{ .name = "turn_session_latest", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" } },
-    .{ .name = "turn_unpositioned", .table = "turn", .columns = &.{"session_ref"}, .where = "(outcome_code IS NULL)!=(outcome_position IS NULL)" },
-    .{ .name = "turn_outcome_unpositioned", .table = "turn", .columns = &.{"session_ref"}, .where = "outcome_position IS NULL" },
     .{ .name = "turn_outcome_position", .table = "turn", .columns = &.{ "session_ref", "outcome_position" } },
 };
 

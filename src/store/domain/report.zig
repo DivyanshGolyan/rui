@@ -293,9 +293,9 @@ pub fn firstMessage(row: anytype) error{CorruptStore}!?session_list.FirstMessage
     };
 }
 
-const active_proposers_sql = "FROM turn active @index(turn_one_active_per_session) " ++
+const active_proposers_sql = "FROM turn active @index(turn_open) " ++
     "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
-    "WHERE active.session_ref=?1 AND active.outcome_code IS NULL AND (" ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals) ++ " " ++
+    "WHERE active.outcome_at=0 AND active.session_ref=?1 AND (" ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals) ++ " " ++
     "OR EXISTS(SELECT 1 FROM model_output_item proposal WHERE proposal.operation_id=operation.operation_id AND proposal.item_kind=3))";
 
 const active_proposer = rsql.Read(.{
@@ -316,10 +316,10 @@ const action_count = rsql.Read(.{
 });
 
 const rejected_call_count = rsql.Read(.{
-    .sql = "SELECT count(*) AS rejected FROM turn active @index(turn_one_active_per_session) " ++
+    .sql = "SELECT count(*) AS rejected FROM turn active @index(turn_open) " ++
         "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
         "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=operation.operation_id " ++
-        "WHERE active.session_ref=?1 AND active.outcome_code IS NULL AND tool_call.rejection_code IS NOT NULL",
+        "WHERE active.outcome_at=0 AND active.session_ref=?1 AND tool_call.rejection_code IS NOT NULL",
     .Args = struct { session: []const u8 },
     .Row = struct { rejected: u64 },
     .cardinality = .each,
@@ -552,7 +552,7 @@ const WorkLatestRow = struct {
     input_cutoff: rsql.Positive,
     outcome_code: ?Code,
     outcome_content_id: ?rsql.Positive,
-    outcome_at: ?rsql.Positive,
+    outcome_at: u64,
     outcome_position: ?rsql.Positive,
     compaction: bool,
     operation_code: ?Code,
@@ -768,7 +768,7 @@ pub const WorkRow = struct {
     input_cutoff: ?rsql.Positive,
     outcome_code: ?Code,
     outcome_content_id: ?rsql.Positive,
-    outcome_at: ?rsql.Positive,
+    outcome_at: ?u64,
     outcome_position: ?rsql.Positive,
     compaction: ?bool,
     operation_code: ?Code,
@@ -1024,7 +1024,7 @@ pub const WorkRead = struct {
                     .retry_exhausted, .resource_exceeded, .failed => .failed,
                 },
                 .code = "",
-                .at = (row.outcome_at orelse return error.CorruptStore).get(),
+                .at = if (row.outcome_at == 0) return error.CorruptStore else row.outcome_at,
                 .position = (row.outcome_position orelse return error.CorruptStore).get(),
                 .resets_at = session_work.quotaResetsAt(code.slice(), if (row.diagnostic) |*bytes| bytes.slice() else null),
             };
@@ -1101,7 +1101,7 @@ pub const WorkRead = struct {
             .input_cutoff = row.input_cutoff orelse return error.CorruptStore,
             .outcome_code = row.outcome_code,
             .outcome_content_id = row.outcome_content_id,
-            .outcome_at = row.outcome_at,
+            .outcome_at = row.outcome_at orelse return error.CorruptStore,
             .outcome_position = row.outcome_position,
             .compaction = row.compaction orelse return error.CorruptStore,
             .operation_code = row.operation_code,

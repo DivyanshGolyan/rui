@@ -151,7 +151,7 @@ pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
         " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
-const continuation_ready_sql = "active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id" ++
+const continuation_ready_sql = "active.outcome_at=0 AND active.continuation_operation_id=active.operation_id" ++
     " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
     " AND NOT EXISTS(SELECT 1 FROM admission m " ++
     "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
@@ -174,7 +174,7 @@ fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []
 }
 
 pub const tool_continuation_selection = rsql.Read(.{
-    .sql = toolContinuationSql("turn active @index(turn_tool_continuation)", ""),
+    .sql = toolContinuationSql("turn active @index(turn_open_operation)", ""),
     .Args = struct {},
     .Row = Selection,
     .cardinality = .optional,

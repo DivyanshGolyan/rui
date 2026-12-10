@@ -339,7 +339,8 @@ const activity_backward = ActivityPage(false);
 pub const activity_sequence_guard = rsql.Read(.{
     .sql = "SELECT 1 AS found FROM admission @index(admission_unpositioned) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL " ++
         "UNION ALL SELECT 1 FROM command @index(command_stop_unpositioned) WHERE session_ref=?1 AND session_ref IS NOT NULL AND stop_position IS NULL " ++
-        "UNION ALL SELECT 1 FROM turn @index(turn_unpositioned) WHERE session_ref=?1 AND ((outcome_code IS NULL)!=(outcome_position IS NULL)) LIMIT 1",
+        "UNION ALL SELECT 1 FROM turn @index(turn_open) WHERE outcome_at=0 AND session_ref=?1 AND outcome_position IS NOT NULL " ++
+        "UNION ALL SELECT 1 FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_position IS NULL AND outcome_at<>0 LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { found: bool },
     .cardinality = .optional,

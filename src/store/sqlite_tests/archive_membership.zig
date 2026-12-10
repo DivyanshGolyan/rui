@@ -94,7 +94,7 @@ test "format 87 live Session page reads session_tab and the archiving probe read
     }
     try std.testing.expect(uses_tab);
     inline for (.{
-        .{ session_list_read.live_turn_page.sql, "turn_outcome_unpositioned" },
+        .{ session_list_read.live_turn_page.sql, "turn_open" },
         .{ session_list_read.live_action_page.sql, "action_operation_unaccepted" },
     }) |page| {
         const archiving = try sqlite.prepare(raw, "EXPLAIN QUERY PLAN " ++ page[0]);
