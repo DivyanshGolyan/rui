@@ -126,7 +126,8 @@ REACH = {"legs": {
     "mysql": {"tests": ["store.s.test.mysql only", "store.s.test.x"],
               "functions": {"src/a.zig": {"Box.beta": [0, 1]}, "src/store/s.zig": {"test mysql only": [0], "test x": [1]}}},
 }}
-IMPORTERS = {"src/a.zig": {"src/b.zig"}, "src/q.sql": {"src/store/s.zig"}}
+IMPORTERS = {"src/a.zig": {"src/b.zig"}, "src/q.sql": {"src/store/s.zig"},
+             "src/data.zig": {"src/b.zig"}, "src/table.zig": {"src/data.zig"}}
 
 
 class SelectTest(unittest.TestCase):
@@ -167,6 +168,12 @@ class SelectTest(unittest.TestCase):
                 ["a.test.alpha runs"], [], []),
             "a file newer than the map counts every edited function as new": (
                 edit("return 4;", "return 7;", mapped=None), ["a.test.alpha runs", "b.test.calls beta"], [], []),
+            "a top-level edit to a file that recorded nothing runs whatever ran its importers": (
+                {"src/data.zig": ("const steps = .{1};\n", "const steps = .{1, 2};\n", "const steps = .{1};\n")},
+                ["b.test.calls beta"], [], []),
+            "importers that recorded nothing pass the edit on to theirs": (
+                {"src/table.zig": ("pub const rows = 1;\n", "pub const rows = 2;\n", "pub const rows = 1;\n")},
+                ["b.test.calls beta"], [], []),
             "a deleted file runs the tests that ran it": (
                 {"src/b.zig": (B_ZIG, None, B_ZIG)}, ["b.test.calls beta"], [], []),
         }

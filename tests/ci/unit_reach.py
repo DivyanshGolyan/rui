@@ -205,11 +205,18 @@ def select(changes, reach, importers):
     def tests_in(leg, path):
         return {name for name in every(leg, path) if TEST_BLOCK.match(name)}
 
+    def reaching(leg, path, seen):
+        if path in seen:
+            return set()
+        seen.add(path)
+        if every(leg, path):
+            return ran(leg, path, every(leg, path))
+        return {test for owner in sorted(importers.get(path, ())) for test in reaching(leg, owner, seen)}
+
     for path, (before, after, mapped) in sorted(changes.items()):
         if not path.endswith(".zig"):
-            for owner in sorted(importers.get(path, ())):
-                for leg in legs:
-                    chosen[leg] |= ran(leg, owner, every(leg, owner))
+            for leg in legs:
+                chosen[leg] |= reaching(leg, path, set())
             continue
         if not path.startswith("src/"):
             continue
@@ -221,7 +228,7 @@ def select(changes, reach, importers):
             new_tests.add(test_name(path, test))
         fallback = any(not TEST_BLOCK.match(name) for name in fresh)
         for leg in legs:
-            chosen[leg] |= ran(leg, path, every(leg, path) if OUTSIDE in names else names)
+            chosen[leg] |= reaching(leg, path, set()) if OUTSIDE in names else ran(leg, path, names)
             if fallback:
                 for owner in [path, *sorted(importers.get(path, ()))]:
                     chosen[leg] |= ran(leg, owner, tests_in(leg, owner))
