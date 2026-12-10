@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-model-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-model-filter",
+        "size": "140x40",
+        "files": {
+          "png": "settings-model-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "Filter the shared settings Model choice by typing sol",
+        "cells_sha256": "4693d3f999300f6917730e7e6efc77a4c9f54ef58a0ad8cc1ded316626394d51"
+      }
+    },
+    {
+      "name": "settings-model-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-model-filter",
+        "size": "46x30",
+        "files": {
+          "png": "settings-model-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "Filter the shared settings Model choice by typing sol",
+        "cells_sha256": "e008663ffa48be45d4d31dc9fcf2badfd03c0f7b5fd2d6e99835c6ce5654b9d2"
+      }
+    },
+    {
+      "name": "slash-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slash-filter",
+        "size": "140x40",
+        "files": {
+          "png": "slash-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "22-slash-filter",
+        "cells_sha256": "c60d1332d4d712a38d7b0ae0b3fd4103486f68d3cfe025e7f0917bd2a9895b60"
+      }
+    },
+    {
+      "name": "slash-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slash-filter",
+        "size": "46x30",
+        "files": {
+          "png": "slash-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "22-slash-filter",
+        "cells_sha256": "1bf0dc9a95b5d0c0430f178532f6687e1af00517d544d5af3922e27d748663d3"
+      }
+    },
+    {
+      "name": "slashlist-help",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-help",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-help@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+        "cells_sha256": "4c096c260249c8ef7d0ab9bbebd6cfc05a25f42044d95dd5e2562197dbb514d9"
+      }
+    },
+    {
+      "name": "slashlist-help",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-help",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-help@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+        "cells_sha256": "91f604dc4c2f36dd7edfc44bba06f8d96500aacfb3431d438b96457fe64dbb20"
+      }
+    },
+    {
+      "name": "slashlist-description",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-description",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-description@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+        "cells_sha256": "68d9c36141ee55737df99cb86426dd8d600820162b9199d61c73deca74326dce"
+      }
+    },
+    {
+      "name": "slashlist-description",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-description",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-description@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+        "cells_sha256": "1e1c5e5f2679c35bc3262ebc1b3f4effe41bdd8eaacf91501f93141b3bc29270"
+      }
+    },
+    {
+      "name": "model-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-filter",
+        "size": "140x40",
+        "files": {
+          "png": "model-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "App settings Model inline value filtered by ter; no separate Filter row",
+        "cells_sha256": "7abc4659cb97ca442e52ccce307ac6e9111a71cc96c43c072a47024fb93e0e87"
+      }
+    },
+    {
+      "name": "model-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-filter",
+        "size": "46x30",
+        "files": {
+          "png": "model-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7ef9e11cca9b0390de2bb1fb05ccc7511bb03dd5",
+        "note": "App settings Model inline value filtered by ter; no separate Filter row",
+        "cells_sha256": "467ab8d9c4c9fb19e509cc3ddf93fbd0d0f3628579c3602f702473dd2d7cfdb8"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
