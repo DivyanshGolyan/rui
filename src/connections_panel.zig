@@ -10,13 +10,9 @@ const provider_route = @import("provider_route.zig");
 const Panel = @import("widgets/Panel.zig");
 const Check = @import("model_refresh_state.zig").Check;
 
-const max_line = 96;
-const lines_per_connection = 10;
-const max_account_cells = 37;
-const max_lines = connection.max_served * (lines_per_connection + 1) + connection.max_list * 2 + 10;
-const bar_cells = 10;
-const max_named_days = 999;
-const indent: [24]u8 = @splat(' ');
+pub const max_line = 96;
+const max_lines = projection.max_rows + 10;
+const bar_cells = 8;
 
 pub const Host = union(enum) { none, running, done: []const u8 };
 
@@ -29,6 +25,7 @@ pub const Rows = struct {
     lines: [max_lines][max_line]u8 = undefined,
     names: [projection.max_rows][connection.max_name_bytes]u8 = undefined,
     labels: [projection.max_rows][connection.max_label_bytes]u8 = undefined,
+    rights: [projection.max_rows][max_line]u8 = undefined,
     spans: [projection.max_rows]Panel.Block = undefined,
     len: usize = 0,
     span_count: usize = 0,
@@ -46,24 +43,24 @@ pub const Rows = struct {
         rows.len = 0;
         rows.span_count = entries.len;
         for (entries, 0..) |row, index| {
-            if (index > 0) rows.add("", "", .{});
-            const first = rows.len;
             const name = row.name.slice();
             const label = row.label();
             @memcpy(rows.names[index][0..name.len], name);
             @memcpy(rows.labels[index][0..label.len], label);
-            rows.add(rows.names[index][0..name.len], "", .{});
-            rows.fields[rows.len - 1].right = rows.labels[index][0..label.len];
-            const status: ?[]const u8 = switch (row.status()) {
-                .active => if (row.saved != null) "Active" else null,
-                .saved_only => "Saved, not active",
-                .active_label_changed => "Active with previous name",
-                .active_removal_saved => "Active, removal saved",
-                .unavailable => "Unavailable",
-            };
-            if (status) |words| rows.add("", "{s}", .{words});
-            if (row.loaded) |fact| rows.addConnection(fact.*, if (index < notes.len) notes[index] else .{}, now, unicode);
-            rows.spans[index] = .{ .first = first, .end = rows.len };
+            rows.fields[rows.len] = .{ .label = rows.names[index][0..name.len], .value = rows.labels[index][0..label.len] };
+            const note = if (index < notes.len) notes[index] else Note{};
+            const reading = if (row.loaded) |fact| fact.usage else null;
+            if (checkText(note.check, unicode)) |said| {
+                rows.fields[rows.len].right = said;
+            } else if (reading != null and any(reading.?)) {
+                const shown = summary(&rows.rights[index], reading.?, now, unicode);
+                rows.fields[rows.len].right = shown.text;
+                rows.fields[rows.len].right_attention = shown.used_up;
+            } else {
+                rows.fields[rows.len].right = statusText(row.status(), row.saved != null);
+            }
+            rows.spans[index] = .{ .first = rows.len, .end = rows.len + 1 };
+            rows.len += 1;
         }
         return rows.fields[0..rows.len];
     }
@@ -111,38 +108,6 @@ pub const Rows = struct {
     pub fn blocks(rows: *const Rows) []const Panel.Block {
         return rows.spans[0..rows.span_count];
     }
-
-    fn addConnection(rows: *Rows, fact: protocol.ConnectionFact, note: Note, now: u64, unicode: bool) void {
-        if (fact.account) |account| {
-            const email = account.slice();
-            if (email.len <= max_account_cells) {
-                rows.add("", "{s}", .{email});
-            } else {
-                const mark = glyphs.of(unicode).ellipsis;
-                const kept = max_account_cells - @import("display_text.zig").width(mark, .terminal);
-                rows.add("", "{s}{s}", .{ email[0..kept], mark });
-            }
-        }
-        if (checkText(note.check, unicode)) |said| rows.add("", "{s}", .{said});
-        const reading = fact.usage orelse return;
-        const age = now -| reading.observed_at;
-        var age_bytes: [duration_text.max_two_bytes]u8 = undefined;
-        if (age < 60) rows.add("", "updated just now", .{}) else rows.add("", "updated {s} ago", .{duration_text.two(&age_bytes, age)});
-        var widest: usize = 0;
-        inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
-            widest = @max(widest, nameWidth(window.minutes));
-        };
-        inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
-            var bytes: [max_line]u8 = undefined;
-            var out: std.Io.Writer = .fixed(&bytes);
-            writeBar(&out, window, widest, unicode) catch {};
-            rows.add("", "{s}", .{out.buffered()});
-            if (window.reset_at) |at| {
-                var span_bytes: [duration_text.max_two_bytes]u8 = undefined;
-                rows.add("", "{s}resets in {s}", .{ indent[0 .. 2 + @min(widest, indent.len - 2)], duration_text.two(&span_bytes, at -| now) });
-            }
-        };
-    }
 };
 
 pub fn checkText(check: Check, unicode: bool) ?[]const u8 {
@@ -165,31 +130,73 @@ pub fn checkText(check: Check, unicode: bool) ?[]const u8 {
     };
 }
 
-fn nameWidth(minutes: u64) usize {
-    var bytes: [32]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&bytes);
-    writeName(&out, minutes) catch unreachable;
-    return out.buffered().len;
+fn statusText(status: projection.Row.Status, saved: bool) ?[]const u8 {
+    return switch (status) {
+        .active => if (saved) "Active" else null,
+        .saved_only => "Saved, not active",
+        .active_label_changed => "Active with previous name",
+        .active_removal_saved => "Active, removal saved",
+        .unavailable => "Unavailable",
+    };
 }
 
-fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize, unicode: bool) std.Io.Writer.Error!void {
-    const start = out.end;
-    try writeName(out, window.minutes);
-    for (out.end - start..name_width + 2) |_| try out.writeByte(' ');
-    const used = std.math.clamp(window.used_percent, 0, 100);
-    const filled: usize = @intFromFloat(@round(used / 100.0 * bar_cells));
-    for (0..bar_cells) |cell| try out.writeAll(if (cell < filled) (if (unicode) "█" else "#") else (if (unicode) "░" else "-"));
-    const shown_percent: u8 = if (window.used_percent >= 100) 100 else @intFromFloat(@min(@round(used), 99));
-    try out.print("  {d}% used", .{shown_percent});
+fn any(reading: protocol.UsageReading) bool {
+    return reading.primary != null or reading.secondary != null;
 }
 
-fn writeName(out: *std.Io.Writer, minutes: u64) std.Io.Writer.Error!void {
-    if (minutes == 10080) return out.writeAll("weekly");
-    if (minutes == 300) return out.writeAll("5-hour");
-    if (minutes >= max_named_days * 1440) return out.writeAll("999+ day");
-    if (minutes % 1440 == 0) return out.print("{d}-day", .{minutes / 1440});
-    if (minutes % 60 == 0) return out.print("{d}-hour", .{minutes / 60});
-    return out.print("{d}-minute", .{minutes});
+fn shownPercent(window: protocol.UsageWindow) u8 {
+    if (window.used_percent >= 100) return 100;
+    return @intFromFloat(@min(@round(std.math.clamp(window.used_percent, 0, 100)), 99));
+}
+
+pub const Summary = struct { text: []const u8, used_up: bool };
+
+pub fn summary(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64, unicode: bool) Summary {
+    var out: std.Io.Writer = .fixed(buffer);
+    const dot = glyphs.of(unicode).dot;
+    var back: ?u64 = null;
+    var used_up = false;
+    var count: usize = 0;
+    inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
+        var name: [duration_text.max_two_bytes]u8 = undefined;
+        if (count > 0) out.print(" {s} ", .{dot}) catch {};
+        out.print("{s} {d}%", .{ windowName(&name, window), shownPercent(window) }) catch {};
+        count += 1;
+        if (window.used_percent >= 100) {
+            used_up = true;
+            if (window.reset_at) |at| back = @max(back orelse 0, at -| now);
+        }
+    };
+    if (back) |seconds| {
+        var span: [duration_text.max_two_bytes]u8 = undefined;
+        out.print(" {s} back in {s}", .{ dot, duration_text.two(&span, seconds) }) catch {};
+    }
+    return .{ .text = out.buffered(), .used_up = used_up };
+}
+
+pub fn windowName(buffer: *[duration_text.max_two_bytes]u8, window: protocol.UsageWindow) []const u8 {
+    return duration_text.two(buffer, window.minutes *| 60);
+}
+
+pub fn windowLine(buffer: *[max_line]u8, window: protocol.UsageWindow, unicode: bool) []const u8 {
+    var out: std.Io.Writer = .fixed(buffer);
+    const filled: usize = @intFromFloat(@round(std.math.clamp(window.used_percent, 0, 100) / 100.0 * bar_cells));
+    for (0..bar_cells) |cell| out.writeAll(if (cell < filled) (if (unicode) "█" else "#") else (if (unicode) "░" else "-")) catch {};
+    out.print("  {d}% used", .{shownPercent(window)}) catch {};
+    return out.buffered();
+}
+
+pub fn resetLine(buffer: *[max_line]u8, window: protocol.UsageWindow, now: u64) ?[]const u8 {
+    const at = window.reset_at orelse return null;
+    var span: [duration_text.max_two_bytes]u8 = undefined;
+    return std.fmt.bufPrint(buffer, "resets in {s}", .{duration_text.two(&span, at -| now)}) catch unreachable;
+}
+
+pub fn updatedLine(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64) []const u8 {
+    const age = now -| reading.observed_at;
+    if (age < 60) return "just now";
+    var span: [duration_text.max_two_bytes]u8 = undefined;
+    return std.fmt.bufPrint(buffer, "{s} ago", .{duration_text.two(&span, age)}) catch unreachable;
 }
 
 fn served(name: []const u8, label: []const u8, route: protocol.Route, usage: ?protocol.UsageReading) protocol.ConnectionFact {
@@ -228,7 +235,7 @@ fn buildServed(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []con
     return rows.build(projection.join(&entries, null, facts), notes, now, unicode);
 }
 
-test "SUI-183 the Connections reference draws each connection as a block with its kind on the name row and each window as a bar named by its length" {
+test "SUI-183 each connection is one row: its name, its kind, and at the right its usage, check or status, lit only when a window is used up" {
     const now: u64 = 1_800_000_000;
     const week: protocol.UsageWindow = .{ .used_percent = 47.4, .minutes = 10080, .reset_at = now + 3 * 86400 + 4 * 3600 + 59 };
     const full: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 300, .reset_at = now + 7 * 60 };
@@ -236,116 +243,109 @@ test "SUI-183 the Connections reference draws each connection as a block with it
     const facts = [_]protocol.ConnectionFact{
         signedIn(served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 12 * 60, .primary = week, .secondary = full }), "ada@example.com"),
         served("home", "ChatGPT", .chatgpt_plan, null),
-        served("lab", "ChatGPT (device code)", .chatgpt_device, null),
         served("odd", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 5, .primary = odd, .secondary = null }),
         served("team", "API key", .key_file, null),
     };
-    const expected = [_][]const u8{
-        "work||ChatGPT (device code)",
-        "|ada@example.com",
-        "|updated 12m ago",
-        "|weekly  █████░░░░░  47% used",
-        "|        resets in 3d 4h",
-        "|5-hour  ██████████  100% used",
-        "|        resets in 7m",
-        "|",
-        "home||ChatGPT",
-        "|",
-        "lab||ChatGPT (device code)",
-        "|",
-        "odd||ChatGPT (device code)",
-        "|updated just now",
-        "|90-minute  ░░░░░░░░░░  3% used",
-        "|",
-        "team||API key",
-    };
-    var rows: Rows = .{};
-    const shown = buildServed(&rows, &facts, &.{}, now, true);
-    try std.testing.expectEqual(expected.len, shown.len);
-    var buffer: [128]u8 = undefined;
-    for (expected, shown) |want, got| try std.testing.expectEqualStrings(want, text(got, &buffer));
-    var ascii: Rows = .{};
-    try std.testing.expectEqualStrings("|weekly  #####-----  47% used", text(buildServed(&ascii, &facts, &.{}, now, false)[3], &buffer));
-}
-
-test "SUI-183 the Connections blocks cover each connection's rows in served order for zero, one, many and sixteen connections" {
-    const now: u64 = 1_800_000_000;
-    const served_name = [_][]const u8{ "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b0", "b1", "b2", "b3", "b4", "b5" };
-    var facts: [connection.max_served]protocol.ConnectionFact = undefined;
-    var rows: Rows = .{};
-    try std.testing.expectEqual(@as(usize, 0), buildServed(&rows, facts[0..0], &.{}, now, true).len);
-    try std.testing.expectEqual(@as(usize, 0), rows.blocks().len);
-    facts[0] = served("a0", "ChatGPT", .chatgpt_plan, null);
-    _ = buildServed(&rows, facts[0..1], &.{}, now, true);
-    try std.testing.expectEqualSlices(Panel.Block, &.{.{ .first = 0, .end = 1 }}, rows.blocks());
-    for ([_]usize{ 3, connection.max_served }) |count| {
-        for (served_name[0..count], 0..) |name, index| facts[index] = served(name, "ChatGPT", .chatgpt_plan, null);
-        const shown = buildServed(&rows, facts[0..count], &.{}, now, true);
-        const blocks = rows.blocks();
-        try std.testing.expectEqual(count, blocks.len);
-        try std.testing.expectEqual(count + (count - 1), shown.len);
-        for (blocks, 0..) |block, index| {
-            try std.testing.expectEqual(index * 2, block.first);
-            try std.testing.expectEqual(index * 2 + 1, block.end);
-            try std.testing.expectEqualStrings(served_name[index], shown[block.first].label);
-        }
-    }
-}
-
-test "SUI-183 every Connections row fits the narrowest dialog for the longest name, label and window" {
-    const now: u64 = 1_800_000_000;
-    const width = 40;
-    const worst: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 14 * 1440 + 60, .reset_at = now + 99 * 86400 + 23 * 3600 };
-    const long_minutes: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 999 * 1440 - 1, .reset_at = now + 99 * 86400 + 23 * 3600 };
-    const unnamed: protocol.UsageWindow = .{ .used_percent = 0, .minutes = std.math.maxInt(u64), .reset_at = null };
-    const facts = [_]protocol.ConnectionFact{
-        signedIn(served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 400 * 86400, .primary = worst, .secondary = worst }), &(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*)),
-        served("x", "ChatGPT", .chatgpt_plan, null),
-        served("long", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = long_minutes, .secondary = unnamed }),
-    };
-    var rows: Rows = .{};
-    for ([_]bool{ true, false }) |unicode| {
-        for (buildServed(&rows, &facts, &.{}, now, unicode)) |field| {
-            if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
-            try std.testing.expect(rowCells(field) <= width);
-        }
-    }
-}
-
-test "SUI-250 a check row sits under the connection it asked about, says what to look at, and fits the narrowest dialog for every outcome" {
-    const now: u64 = 1_800_000_000;
-    const facts = [_]protocol.ConnectionFact{
-        served("work", "API key", .key_file, null),
-        served("home", "ChatGPT", .chatgpt_plan, null),
-    };
-    const Case = struct { check: Check, want: []const u8 };
-    const cases = [_]Case{
-        .{ .check = .checking, .want = "|checking access…" },
-        .{ .check = .{ .done = .reachable }, .want = "|access ok" },
-        .{ .check = .{ .done = .unlisted }, .want = "|no model list to check" },
-        .{ .check = .{ .done = .unanswered }, .want = "|no answer from the Host; try again" },
-        .{ .check = .{ .done = .{ .failed = .no_answer } }, .want = "|no answer from the base URL" },
-        .{ .check = .{ .done = .{ .failed = .unauthorized } }, .want = "|key or sign-in rejected" },
-        .{ .check = .{ .done = .{ .failed = .not_found } }, .want = "|address not found (404)" },
-        .{ .check = .{ .done = .{ .failed = .refused } }, .want = "|request refused" },
-        .{ .check = .{ .done = .{ .failed = .unreadable } }, .want = "|answered, but no model list" },
-    };
-    var rows: Rows = .{};
-    var buffer: [128]u8 = undefined;
-    for (cases) |case| {
-        const shown = buildServed(&rows, &facts, &.{ .{ .check = case.check }, .{} }, now, true);
+    const Case = struct { unicode: bool, notes: []const Note, lines: [4][]const u8, lit: [4]bool };
+    for ([_]Case{
+        .{ .unicode = true, .notes = &.{}, .lines = .{ "work|ChatGPT (device code)|7d 47% · 5h 100% · back in 7m", "home|ChatGPT", "odd|ChatGPT (device code)|1h 30m 3%", "team|API key" }, .lit = .{ true, false, false, false } },
+        .{ .unicode = false, .notes = &.{}, .lines = .{ "work|ChatGPT (device code)|7d 47% - 5h 100% - back in 7m", "home|ChatGPT", "odd|ChatGPT (device code)|1h 30m 3%", "team|API key" }, .lit = .{ true, false, false, false } },
+        .{ .unicode = true, .notes = &.{ .{ .check = .checking }, .{}, .{}, .{ .check = .{ .done = .{ .failed = .unauthorized } } } }, .lines = .{ "work|ChatGPT (device code)|checking access…", "home|ChatGPT", "odd|ChatGPT (device code)|1h 30m 3%", "team|API key|key or sign-in rejected" }, .lit = .{ false, false, false, false } },
+    }) |case| {
+        var rows: Rows = .{};
+        const shown = buildServed(&rows, &facts, case.notes, now, case.unicode);
         try std.testing.expectEqual(@as(usize, 4), shown.len);
-        try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
-        try std.testing.expectEqualSlices(Panel.Block, &.{ .{ .first = 0, .end = 2 }, .{ .first = 3, .end = 4 } }, rows.blocks());
-        for ([_]bool{ true, false }) |unicode| {
-            for (buildServed(&rows, &facts, &.{ .{}, .{ .check = case.check } }, now, unicode)) |field| {
-                if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
-                try std.testing.expect(rowCells(field) <= 40);
+        var buffer: [128]u8 = undefined;
+        for (case.lines, case.lit, shown, 0..) |want, lit, got, index| {
+            try std.testing.expectEqualStrings(want, text(got, &buffer));
+            try std.testing.expectEqual(lit, got.right_attention);
+            try std.testing.expectEqual(Panel.Block{ .first = index, .end = index + 1 }, rows.blocks()[index]);
+        }
+    }
+}
+
+test "SUI-183 a saved connection's row names its status at the right when it has no usage to show" {
+    const cases = [_]struct { projection.Row.Status, bool, ?[]const u8 }{
+        .{ .active, false, null },                                 .{ .active, true, "Active" },
+        .{ .saved_only, true, "Saved, not active" },               .{ .active_label_changed, true, "Active with previous name" },
+        .{ .active_removal_saved, true, "Active, removal saved" }, .{ .unavailable, false, "Unavailable" },
+    };
+    for (cases) |case| {
+        const got = statusText(case[0], case[1]);
+        if (case[2]) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expectEqual(@as(?[]const u8, null), got);
+    }
+}
+
+test "SUI-183 a usage summary and a window line stay inside one line for every window length, reset and percent, and plain text when not unicode" {
+    const now: u64 = 1_800_000_000;
+    const lengths = [_]u64{ 300, 10080, 90, 999 * 1440 - 1, 999 * 1440, std.math.maxInt(u64) };
+    const resets = [_]?u64{ null, 0, now - 5, now, now + 59, now + 3600, now + 99 * 86400 + 23 * 3600, now + 5000 * 86400, std.math.maxInt(u64) };
+    for (lengths) |minutes| for (resets) |reset_at| for ([_]f64{ 0, 99.6, 100, 250 }) |percent| for ([_]bool{ true, false }) |unicode| {
+        const window: protocol.UsageWindow = .{ .used_percent = percent, .minutes = minutes, .reset_at = reset_at };
+        var buffer: [max_line]u8 = undefined;
+        const shown = summary(&buffer, .{ .observed_at = now, .primary = window, .secondary = window }, now, unicode);
+        try std.testing.expectEqual(percent >= 100, shown.used_up);
+        try std.testing.expect(cellCount(shown.text) <= 60);
+        var line: [max_line]u8 = undefined;
+        const drawn = windowLine(&line, window, unicode);
+        try std.testing.expect(cellCount(drawn) <= 60);
+        if (!unicode) for ([_][]const u8{ drawn, shown.text }) |part| for (part) |byte| try std.testing.expect(byte < 0x80);
+    };
+}
+
+test "SUI-183 a window line's bar names the part used, only a window at its limit reads 100% used, and the reset sits on its own line" {
+    const now: u64 = 1_800_000_000;
+    const cases = [_]struct { f64, ?u64, []const u8, ?[]const u8 }{
+        .{ 0, null, "░░░░░░░░  0% used", null },
+        .{ 0.4, null, "░░░░░░░░  0% used", null },
+        .{ 22, now + 2 * 3600 + 10 * 60, "██░░░░░░  22% used", "resets in 2h 10m" },
+        .{ 99.4, null, "████████  99% used", null },
+        .{ 99.6, null, "████████  99% used", null },
+        .{ 100, now + 4 * 3600 + 22 * 60, "████████  100% used", "resets in 4h 22m" },
+        .{ 250, now + 30, "████████  100% used", "resets in 30s" },
+    };
+    for (cases) |case| {
+        const window: protocol.UsageWindow = .{ .used_percent = case[0], .minutes = 300, .reset_at = case[1] };
+        var buffer: [max_line]u8 = undefined;
+        try std.testing.expectEqualStrings(case[2], windowLine(&buffer, window, true));
+        if (case[3]) |reset| try std.testing.expectEqualStrings(reset, resetLine(&buffer, window, now).?) else try std.testing.expectEqual(null, resetLine(&buffer, window, now));
+    }
+    var buffer: [max_line]u8 = undefined;
+    try std.testing.expectEqualStrings("####----  47% used", windowLine(&buffer, .{ .used_percent = 47.4, .minutes = 10080, .reset_at = null }, false));
+    var name: [duration_text.max_two_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("7d", windowName(&name, .{ .used_percent = 0, .minutes = 10080, .reset_at = null }));
+    try std.testing.expectEqualStrings("just now", updatedLine(&buffer, .{ .observed_at = now - 59, .primary = null, .secondary = null }, now));
+    try std.testing.expectEqualStrings("12m ago", updatedLine(&buffer, .{ .observed_at = now - 12 * 60, .primary = null, .secondary = null }, now));
+}
+
+test "SUI-209 a Connections name is drawn whole and its kind follows at the names' edge, clipped at the dialog's edge, for every name and label length at the narrowest and a wide dialog" {
+    const now: u64 = 1_800_000_000;
+    for ([_]u16{ 34, 100 }) |room| {
+        for (1..connection.max_name_bytes + 1) |name_len| {
+            for (1..connection.max_label_bytes + 1) |label_len| {
+                var name_bytes: [connection.max_name_bytes]u8 = undefined;
+                var label_bytes: [connection.max_label_bytes]u8 = undefined;
+                for (name_bytes[0..name_len], 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
+                for (label_bytes[0..label_len], 0..) |*byte, index| byte.* = 'A' + @as(u8, @intCast(index % 26));
+                const name = name_bytes[0..name_len];
+                const label = label_bytes[0..label_len];
+                const facts = [_]protocol.ConnectionFact{served(name, label, .chatgpt_device, null)};
+                var rows: Rows = .{};
+                const fields = buildServed(&rows, &facts, &.{}, now, true);
+                var list: Panel.KeyList = .{ .fields = fields, .blocks = rows.blocks(), .single_column = true };
+
+                var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena.deinit();
+                const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{ .width = room }, .max = .{ .width = room, .height = 1 }, .cell_size = .{} };
+                const surface = try list.widget().draw(ctx);
+                try std.testing.expectEqual(room, surface.size.width);
+                for (name, 0..) |byte, index| try std.testing.expectEqualStrings(&.{byte}, surface.readCell(@intCast(1 + index), 0).char.grapheme);
+                const kind_start = 1 + name_len + 3;
+                const visible = @min(label_len, room -| kind_start);
+                for (label[0..visible], 0..) |byte, index| try std.testing.expectEqualStrings(&.{byte}, surface.readCell(@intCast(kind_start + index), 0).char.grapheme);
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 3), buildServed(&rows, &facts, &.{}, now, true).len);
-    try std.testing.expectEqual(@as(usize, 3), buildServed(&rows, &facts, &.{ .{}, .{} }, now, true).len);
 }
 
 test "SUI-254 the Host's group sits under every connection after a blank row, its lines at the names' edge, and fits the narrowest dialog for every outcome the restart reports" {
@@ -388,102 +388,6 @@ test "SUI-254 the Host's group sits under every connection after a blank row, it
     for ([_]activation.TargetStep{ .resolving, .checking }) |step| {
         const done = rows.withTail(buildServed(&rows, &facts, &.{}, now, true), .{ .host = .{ .done = activation.words(.{ .target_unusable = step }) } }, true);
         for (done) |field| try std.testing.expect(rowCells(field) <= 40);
-    }
-}
-
-test "SUI-183 an account row shows the whole email when it fits the narrowest dialog and cuts it with a mark when not" {
-    const now: u64 = 1_800_000_000;
-    const exact = &(@as([max_account_cells - 12]u8, @splat('a')) ++ "@example.com".*);
-    const over = &(@as([max_account_cells - 11]u8, @splat('b')) ++ "@example.com".*);
-    var buffer: [128]u8 = undefined;
-    var rows: Rows = .{};
-    const cases = [_]struct { email: []const u8, unicode: bool, want: []const u8 }{
-        .{ .email = "x@y", .unicode = true, .want = "|x@y" },
-        .{ .email = exact, .unicode = true, .want = "|" ++ exact },
-        .{ .email = over, .unicode = true, .want = "|" ++ over[0 .. max_account_cells - 1] ++ "…" },
-        .{ .email = over, .unicode = false, .want = "|" ++ over[0 .. max_account_cells - 3] ++ "..." },
-    };
-    for (cases) |case| {
-        const facts = [_]protocol.ConnectionFact{signedIn(served("w", "ChatGPT (device code)", .chatgpt_device, null), case.email)};
-        const shown = buildServed(&rows, &facts, &.{}, now, case.unicode);
-        try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
-        try std.testing.expect(rowCells(shown[1]) <= 40);
-    }
-}
-
-test "SUI-209 a Connections name is drawn whole and its sign-in label fits what the name leaves, for every name and label length at the narrowest and a wide dialog" {
-    const now: u64 = 1_800_000_000;
-    for ([_]u16{ 40, 100 }) |room| {
-        for (1..connection.max_name_bytes + 1) |name_len| {
-            for (1..connection.max_label_bytes + 1) |label_len| {
-                var name_bytes: [connection.max_name_bytes]u8 = undefined;
-                var label_bytes: [connection.max_label_bytes]u8 = undefined;
-                for (name_bytes[0..name_len], 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
-                for (label_bytes[0..label_len], 0..) |*byte, index| byte.* = 'A' + @as(u8, @intCast(index % 26));
-                const name = name_bytes[0..name_len];
-                const label = label_bytes[0..label_len];
-                const facts = [_]protocol.ConnectionFact{served(name, label, .chatgpt_device, null)};
-                var rows: Rows = .{};
-                const fields = buildServed(&rows, &facts, &.{}, now, true);
-                var list: Panel.KeyList = .{ .fields = fields, .blocks = rows.blocks() };
-
-                var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-                defer arena.deinit();
-                const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = room, .height = 2 }, .cell_size = .{} };
-                const surface = try list.widget().draw(ctx);
-                const width = surface.size.width;
-                try std.testing.expect(width <= room);
-
-                for (name, 0..) |byte, index| {
-                    const cell = surface.readCell(@intCast(1 + index), 0);
-                    try std.testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
-                }
-                const name_end = 1 + name_len;
-                const fits = name_end + 2 + label_len <= width;
-                const right_start: usize = if (fits) width - label_len else name_end + 2;
-                if (fits) try std.testing.expect(right_start >= name_end + 2);
-                var visible: usize = 0;
-                while (visible < label_len and right_start + visible < width) : (visible += 1) {
-                    const cell = surface.readCell(@intCast(right_start + visible), 0);
-                    try std.testing.expectEqualStrings(&.{label[visible]}, cell.char.grapheme);
-                }
-                try std.testing.expectEqual(@min(label_len, width - right_start), visible);
-            }
-        }
-    }
-}
-
-test "SUI-183 a reset row fits the narrowest dialog for every window name against every reset span" {
-    const now: u64 = 1_800_000_000;
-    const lengths = [_]u64{ 300, 10080, 90, 999 * 1440 - 1, 999 * 1440, std.math.maxInt(u64) };
-    const resets = [_]?u64{ null, 0, now - 5, now, now + 59, now + 3600, now + 99 * 86400 + 23 * 3600, now + 5000 * 86400, std.math.maxInt(u64) };
-    var rows: Rows = .{};
-    for (lengths) |minutes| for (resets) |reset_at| for ([_]bool{ true, false }) |unicode| {
-        const window: protocol.UsageWindow = .{ .used_percent = 100, .minutes = minutes, .reset_at = reset_at };
-        const facts = [_]protocol.ConnectionFact{served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = window })};
-        for (buildServed(&rows, &facts, &.{}, now, unicode)) |field| try std.testing.expect(rowCells(field) <= 40);
-    };
-}
-
-test "SUI-183 a bar names the part used, and only a window at its limit reads 100% used" {
-    const now: u64 = 1_800_000_000;
-    const cases = [_]struct { f64, []const u8 }{
-        .{ 0, "|5-hour  ░░░░░░░░░░  0% used" },
-        .{ 0.4, "|5-hour  ░░░░░░░░░░  0% used" },
-        .{ 22, "|5-hour  ██░░░░░░░░  22% used" },
-        .{ 99.4, "|5-hour  ██████████  99% used" },
-        .{ 99.6, "|5-hour  ██████████  99% used" },
-        .{ 100, "|5-hour  ██████████  100% used" },
-        .{ 250, "|5-hour  ██████████  100% used" },
-    };
-    for (cases) |case| {
-        const window: protocol.UsageWindow = .{ .used_percent = case[0], .minutes = 300, .reset_at = null };
-        const facts = [_]protocol.ConnectionFact{served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = null })};
-        var rows: Rows = .{};
-        const shown = buildServed(&rows, &facts, &.{}, now, true);
-        var buffer: [128]u8 = undefined;
-        try std.testing.expectEqualStrings("|updated just now", text(shown[1], &buffer));
-        try std.testing.expectEqualStrings(case[1], text(shown[2], &buffer));
     }
 }
 

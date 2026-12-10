@@ -118,7 +118,7 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
     for (payload.drafts) |draft| {
         if (draft.images.len != 0) {
             if (payload.v < 2) return error.InvalidHandoffDraft;
-            try validateImages(payload, draft.images);
+            try validateImages(gpa, payload, draft.images);
         }
         if (!session_id.valid(draft.id)) return error.InvalidHandoffSession;
         try validateSnapshot(draft.snapshot);
@@ -134,17 +134,59 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
             prospect.workspace.len > protocol.max_workspace_bytes or !std.fs.path.isAbsolute(prospect.workspace) or
             !std.unicode.utf8ValidateSlice(prospect.workspace) or prospect.snapshot.anchor != null) return error.InvalidHandoffDraft;
         try validateSnapshot(prospect.snapshot);
-        try validateImages(payload, prospect.images);
+        try validateImages(gpa, payload, prospect.images);
     }
 }
 
-fn validateImages(payload: Payload, images: []const []const u8) !void {
+fn validateImages(gpa: std.mem.Allocator, payload: Payload, images: []const []const u8) !void {
     if (images.len == 0) return;
-    if (images.len > Input.max_images or payload.image_store == null) return error.InvalidHandoffDraft;
-    for (images) |name| if (parseDigest(name) == null) return error.InvalidHandoffDraft;
+    if (payload.image_store == null) return error.InvalidHandoffDraft;
+    gpa.free(try imageDigests(gpa, images));
 }
 
-pub fn parseDigest(name: []const u8) ?[32]u8 {
+pub fn imageDigests(gpa: std.mem.Allocator, names: []const []const u8) error{ OutOfMemory, InvalidHandoffDraft }![]const [32]u8 {
+    if (names.len > Input.max_images) return error.InvalidHandoffDraft;
+    const digests = try gpa.alloc([32]u8, names.len);
+    errdefer gpa.free(digests);
+    for (names, digests) |name, *digest| digest.* = parseDigest(name) orelse return error.InvalidHandoffDraft;
+    return digests;
+}
+
+test "a handoff names at most a draft's images, each by its lowercase hex digest" {
+    const gpa = std.testing.allocator;
+    const lower = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    var digest: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&digest, lower);
+    const most = try gpa.alloc([]const u8, Input.max_images);
+    defer gpa.free(most);
+    @memset(most, lower);
+    const too_many = try gpa.alloc([]const u8, Input.max_images + 1);
+    defer gpa.free(too_many);
+    @memset(too_many, lower);
+    const Row = struct { names: []const []const u8, want: error{InvalidHandoffDraft}!usize };
+    for ([_]Row{
+        .{ .names = &.{}, .want = 0 },
+        .{ .names = &.{lower}, .want = 1 },
+        .{ .names = &.{ lower, lower }, .want = 2 },
+        .{ .names = most, .want = Input.max_images },
+        .{ .names = too_many, .want = error.InvalidHandoffDraft },
+        .{ .names = &.{"00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF"}, .want = error.InvalidHandoffDraft },
+        .{ .names = &.{lower[1..]}, .want = error.InvalidHandoffDraft },
+        .{ .names = &.{lower ++ "0"}, .want = error.InvalidHandoffDraft },
+        .{ .names = &.{""}, .want = error.InvalidHandoffDraft },
+        .{ .names = &.{"g0112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}, .want = error.InvalidHandoffDraft },
+        .{ .names = &.{ lower, "../escape" }, .want = error.InvalidHandoffDraft },
+    }) |row| {
+        if (row.want) |count| {
+            const digests = try imageDigests(gpa, row.names);
+            defer gpa.free(digests);
+            try std.testing.expectEqual(count, digests.len);
+            for (digests) |each| try std.testing.expectEqualSlices(u8, &digest, &each);
+        } else |err| try std.testing.expectError(err, imageDigests(gpa, row.names));
+    }
+}
+
+fn parseDigest(name: []const u8) ?[32]u8 {
     var digest: [32]u8 = undefined;
     if (name.len != digest_hex_len) return null;
     for (name) |byte| switch (byte) {
@@ -363,8 +405,6 @@ test "handoff carries up to the most images a draft holds by digest, in order, n
     defer gpa.free(too_many);
     @memset(too_many, one);
     payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = too_many }};
-    try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
-    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &.{"00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF"} }};
     try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
     payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = most }};
     payload.image_store = null;

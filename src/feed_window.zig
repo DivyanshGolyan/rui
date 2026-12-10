@@ -30,6 +30,16 @@ pub const Key = struct {
 };
 pub const Point = struct { key: Key, offset: usize };
 pub const MessageTarget = struct { offset: usize, target: View.Collapsed };
+pub fn markTargets(document: anytype, written: []const View.Collapsed, targets: []MessageTarget) []const MessageTarget {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (count < @min(written.len, targets.len)) : (count += 1) {
+        const mark = document.collapsed(at, document.length).first orelse break;
+        targets[count] = .{ .offset = mark, .target = written[count] };
+        at = mark + 1;
+    }
+    return targets[0..count];
+}
 pub const tail_key: Key = .{ .position = std.math.maxInt(u64), .ordinal = std.math.maxInt(u64) };
 pub const Feed = @import("widgets/Feed.zig").Feed(Key);
 
