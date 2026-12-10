@@ -668,8 +668,6 @@ pub fn dropTail(self: *Mysql) void {
     s.connection.dropTail();
 }
 
-/// Whether this message's COMMIT ran past the write whose check just failed: nothing undoes it,
-/// so the Store fences rather than answer as though the write rolled back.
 pub fn checkFailed(self: *Mysql) bool {
     const s = self.state;
     if (s.inline_commit != .sent) return false;
