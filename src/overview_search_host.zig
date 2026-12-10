@@ -59,7 +59,7 @@ fn project(page: *const host_search.Page) Answer {
             .target = .{ .session = hit.session.slice()[0..@sizeOf(@FieldType(ui.Target, "session"))].*, .position = hit.position, .ordinal = hit.ordinal },
             .label = hit.session_label,
             .snippet = hit.witnesses[0].snippet,
-            .highlight = .{ .offset = hit.witnesses[0].highlights[0].offset, .length = hit.witnesses[0].highlights[0].length },
+            .highlights = hit.witnesses[0].highlights,
             .kind = switch (hit.kind) {
                 .user => .user,
                 .assistant => .assistant,
@@ -91,7 +91,7 @@ test "search results retain exact public target and highlight" {
         .part = null,
         .byte_offset = 12,
         .snippet = try ui.Snippet.from("Run parser tests"),
-        .highlights = .{.{ .offset = 4, .length = 6 }},
+        .highlights = .of(&.{ .{ .offset = 0, .length = 3 }, .{ .offset = 4, .length = 6 } }),
     };
     const result = project(&page).ready;
     try std.testing.expectEqual(@as(usize, 1), result.count);
@@ -100,6 +100,5 @@ test "search results retain exact public target and highlight" {
     try std.testing.expectEqual(@as(u64, 3), result.rows[0].target.ordinal);
     try std.testing.expect(result.rows[0].archived);
     try std.testing.expectEqual(.call, result.rows[0].kind);
-    try std.testing.expectEqual(@as(u16, 4), result.rows[0].highlight.offset);
-    try std.testing.expectEqual(@as(u16, 6), result.rows[0].highlight.length);
+    try std.testing.expectEqualSlices(host_search.Highlight, page.hits[0].witnesses[0].highlights.slice(), result.rows[0].highlights.slice());
 }
