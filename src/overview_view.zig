@@ -4785,7 +4785,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const hidden = if (folded) try std.fmt.allocPrint(arena, " {s} {d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else "";
     const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ glyph_set.of(caps.unicode).dot, node.attention }) else "";
     const archived = if (row.archive_state == .archived and state.archive != .archived)
-        if (caps.unicode) " · archived" else " - archived"
+        try std.fmt.allocPrint(arena, " {s} archived", .{glyph_set.of(caps.unicode).dot})
     else
         "";
     const hidden_cells = built.measure(hidden);

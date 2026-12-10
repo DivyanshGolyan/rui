@@ -118,7 +118,7 @@ pub const Rows = struct {
                 rows.add("", "{s}", .{email});
             } else {
                 const mark = glyphs.of(unicode).ellipsis;
-                const kept = max_account_cells - (if (unicode) 1 else mark.len);
+                const kept = max_account_cells - @import("display_text.zig").width(mark, .terminal);
                 rows.add("", "{s}{s}", .{ email[0..kept], mark });
             }
         }
