@@ -264,9 +264,9 @@ fn expectedAnswer(presence: Presence, ask: Presence.Ask, facts: Presence.Facts) 
     }
     const outcome: Outcome = if (ask == .new_chat) .new_session else .returned;
     if (facts.held) |state| switch (state) {
-        .not_started => return .{ .stay = "Esc returns to the overview once Ctrl-R retries the original." },
+        .not_started => return .{ .stay = "Esc returns to the overview once ctrl+r retries the original." },
         .submitting => return .{ .stay = "Esc returns to the overview once the original is confirmed." },
-        .unconfirmed => if (!facts.published) return .{ .stay = "Esc returns to the overview once Ctrl-R retries the original." },
+        .unconfirmed => if (!facts.published) return .{ .stay = "Esc returns to the overview once ctrl+r retries the original." },
         .rejected => {},
     };
     if (facts.draft_empty) return .{ .leave = outcome };

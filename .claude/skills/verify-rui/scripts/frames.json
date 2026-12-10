@@ -6140,7 +6140,7 @@
         {"wait": "Search chat names, messages and tools"}
       ],
       "expect": ["Search chat names, messages and tools", "Settings"],
-      "absent": ["What shall we work on?", "No matching sessions"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent": ["What shall we work on?", "No matching chats"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "search-typed",
@@ -6178,7 +6178,7 @@
         {"text": "schema"}, {"wait": "Chat name"}
       ],
       "expect": ["Schema migration", "Chat name"],
-      "absent": ["What shall we work on?", "No matching sessions"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent": ["What shall we work on?", "No matching chats"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "search-lands-tool",
@@ -8742,7 +8742,7 @@
     },
     {
       "name": "chat-retried",
-      "note": "Ctrl-R retries the failed chat and leaves its draft in the composer after the answer arrives",
+      "note": "ctrl+r retries the failed chat and leaves its draft in the composer after the answer arrives",
       "open": "Retry the upload test",
       "cast": [
         {

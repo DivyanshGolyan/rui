@@ -741,7 +741,7 @@ pub fn tool(raw: *anyopaque, task: *Task) !void {
 
 pub fn writeSubmission(view: ?Submission.View, failure: ?[]const u8, out: *std.Io.Writer) !void {
     const submission = view orelse return;
-    try out.print("Original reserved request: {s}\n{s}\n", .{ submission.key, failure orelse if (submission.state == .rejected) "Submission rejected; /discard releases only this original, retaining the next draft." else "Publication/admission may be incomplete; Ctrl-R retries this exact original." });
+    try out.print("Original reserved request: {s}\n{s}\n", .{ submission.key, failure orelse if (submission.state == .rejected) "Submission rejected; /discard releases only this original, retaining the next draft." else "Publication/admission may be incomplete; ctrl+r retries this exact original." });
     if (submission.last_error) |err| try out.print("Last submission error: {s}\n", .{@errorName(err)});
 }
 
@@ -3481,7 +3481,7 @@ test "session_reads takes the running tools' rows from the Current report, in ba
 
 test "a repair page names the original's key, then its held failure or what its state lets the person do, then its last error" {
     const key: [36]u8 = @splat('K');
-    const incomplete = "Publication/admission may be incomplete; Ctrl-R retries this exact original.";
+    const incomplete = "Publication/admission may be incomplete; ctrl+r retries this exact original.";
     const rejected = "Submission rejected; /discard releases only this original, retaining the next draft.";
     const Case = struct { state: Submission.State, failure: ?[]const u8 = null, last_error: ?anyerror = null, expected: []const u8 };
     const cases = [_]Case{
