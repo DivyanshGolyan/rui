@@ -14,7 +14,7 @@ pub const Screen = union(enum) {
     edit: struct {
         target: Target,
         base_url: Bounded(endpoint_bytes),
-        responses_path: ?Bounded(endpoint_bytes) = null,
+        request_path: ?Bounded(endpoint_bytes) = null,
         keyless: bool = false,
         dialect: ?connection.Codec = null,
     },
@@ -57,20 +57,56 @@ pub const Authentication = enum {
 pub const RequestFormat = enum {
     open_responses,
     openai_responses,
+    anthropic_messages,
 
-    pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses" };
+    pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses", "Anthropic Messages" };
 
     pub fn of(saved: connection.Codec) RequestFormat {
-        return if (saved == .@"open-responses/1") .open_responses else .openai_responses;
+        return switch (saved) {
+            .@"open-responses/1" => .open_responses,
+            .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => .openai_responses,
+            .@"anthropic-messages/1" => .anthropic_messages,
+        };
     }
 
     pub fn dialect(self: RequestFormat) connection.Codec {
         return switch (self) {
             .open_responses => .@"open-responses/1",
             .openai_responses => .@"openai-responses/2",
+            .anthropic_messages => .@"anthropic-messages/1",
         };
     }
+
+    pub fn family(self: RequestFormat) connection.Family {
+        return connection.codecFamily(self.dialect());
+    }
 };
+
+pub const Choices = struct {
+    formats: []const RequestFormat,
+    labels: []const []const u8,
+
+    fn of(comptime formats: []const RequestFormat) Choices {
+        comptime var labels: [formats.len][]const u8 = undefined;
+        inline for (formats, &labels) |format, *label| label.* = RequestFormat.labels[@backingInt(format)];
+        const fixed = labels;
+        return .{ .formats = formats, .labels = &fixed };
+    }
+
+    pub fn at(self: Choices, format: RequestFormat) usize {
+        return std.mem.indexOfScalar(RequestFormat, self.formats, format).?;
+    }
+};
+
+const every_format: Choices = .of(&.{ .open_responses, .openai_responses, .anthropic_messages });
+
+fn familyFormats(comptime family: connection.Family) Choices {
+    comptime var formats: []const RequestFormat = &.{};
+    inline for (std.enums.values(RequestFormat)) |format| {
+        if (comptime format.family() == family) formats = formats ++ .{format};
+    }
+    return .of(formats);
+}
 
 pub const Field = enum { label, url, authentication, source, format };
 
@@ -94,8 +130,17 @@ pub const State = struct {
             .authentication = if (screen == .add) .keyless else .keep,
             .format = switch (screen) {
                 .add => .open_responses,
-                .edit => |saved| if (saved.dialect) |dialect| if (connection.codecFamily(dialect) == .responses) RequestFormat.of(dialect) else null else null,
+                .edit => |saved| if (saved.dialect) |dialect| RequestFormat.of(dialect) else null,
                 .remove => null,
+            },
+        };
+    }
+
+    pub fn choices(self: *const State) Choices {
+        return switch (self.screen) {
+            .add, .remove => every_format,
+            .edit => |saved| switch (connection.codecFamily(saved.dialect orelse return every_format)) {
+                inline else => |family| familyFormats(family),
             },
         };
     }
@@ -139,7 +184,7 @@ test "the request format starts from the saved dialect and a save writes it only
     const Case = struct { saved: ?connection.Codec, shown: ?RequestFormat, unchanged: ?connection.Codec, switched: ?connection.Codec };
     for ([_]Case{
         .{ .saved = null, .shown = null, .unchanged = null, .switched = null },
-        .{ .saved = .@"anthropic-messages/1", .shown = null, .unchanged = null, .switched = null },
+        .{ .saved = .@"anthropic-messages/1", .shown = .anthropic_messages, .unchanged = null, .switched = null },
         .{ .saved = .@"open-responses/1", .shown = .open_responses, .unchanged = null, .switched = .@"openai-responses/2" },
         .{ .saved = .@"openai-responses/1", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
         .{ .saved = .@"openai-responses/2", .shown = .openai_responses, .unchanged = null, .switched = .@"open-responses/1" },
@@ -148,9 +193,29 @@ test "the request format starts from the saved dialect and a save writes it only
         var state: State = .opened(.{ .edit = .{ .target = target, .base_url = .{}, .dialect = case.saved } });
         try std.testing.expectEqual(case.shown, state.format);
         try std.testing.expectEqual(case.unchanged, state.dialectChange());
-        if (state.format) |shown| state.format = if (shown == .open_responses) .openai_responses else .open_responses;
+        if (state.format) |shown| for (state.choices().formats) |other| if (other != shown) {
+            state.format = other;
+        };
         try std.testing.expectEqual(case.switched, state.dialectChange());
     }
+}
+
+test "a new connection offers every request format, and an edited one only those of its saved family" {
+    const target: Target = .{ .name = connection.Name.parse("work").?, .label = .{}, .revision = @splat(0) };
+    const Case = struct { saved: ?connection.Codec, offered: []const RequestFormat };
+    for ([_]Case{
+        .{ .saved = null, .offered = &.{ .open_responses, .openai_responses, .anthropic_messages } },
+        .{ .saved = .@"openai-responses/3", .offered = &.{ .open_responses, .openai_responses } },
+        .{ .saved = .@"open-responses/1", .offered = &.{ .open_responses, .openai_responses } },
+        .{ .saved = .@"anthropic-messages/1", .offered = &.{.anthropic_messages} },
+    }) |case| {
+        const state: State = .opened(.{ .edit = .{ .target = target, .base_url = .{}, .dialect = case.saved } });
+        const offered = state.choices();
+        try std.testing.expectEqualSlices(RequestFormat, case.offered, offered.formats);
+        for (offered.formats, offered.labels) |format, label| try std.testing.expectEqualStrings(RequestFormat.labels[@backingInt(format)], label);
+    }
+    const added: State = .opened(.add);
+    try std.testing.expectEqual(@as(usize, 3), added.choices().formats.len);
 }
 
 test "a connection test settles once, and only a pending one is cancelled" {

@@ -574,7 +574,7 @@ fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) voi
             self.openConnectionEditor(.{ .edit = .{
                 .target = request.target,
                 .base_url = base_url,
-                .responses_path = detail.responses_path,
+                .request_path = detail.request_path,
                 .keyless = detail.credential == .keyless,
                 .dialect = detail.dialect,
             } });
@@ -2116,7 +2116,7 @@ test "Connections Settings actions use the drawn saved revision across a refresh
         .name = saved.name,
         .label = saved.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .responses_path = try .from(connection.Family.responses.defaultPath()),
+        .request_path = try .from(connection.Family.responses.defaultPath()),
         .dialect = .@"open-responses/1",
         .revision = saved.revision,
         .credential = .keyless,
@@ -2132,7 +2132,7 @@ test "Connections Settings actions use the drawn saved revision across a refresh
         .name = saved.name,
         .label = saved.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .responses_path = try .from(connection.Family.responses.defaultPath()),
+        .request_path = try .from(connection.Family.responses.defaultPath()),
         .dialect = .@"open-responses/1",
         .revision = saved.revision,
         .credential = .keyless,

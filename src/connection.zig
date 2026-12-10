@@ -189,11 +189,6 @@ pub const Connection = struct {
         return if (self.formats.len == 1) self.formats[0] else null;
     }
 
-    pub fn onlyResponses(self: *const Connection) ?Endpoint {
-        const endpoint = self.only() orelse return null;
-        return if (endpoint.family == .responses) endpoint else null;
-    }
-
     pub fn keyPlacement(self: *const Connection) Key.Placement {
         return switch (self.credential) {
             .key => |key| key.placement,
@@ -401,7 +396,7 @@ pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ Amb
     };
 }
 
-pub fn previewResponsesUrl(buffer: []u8, base: []const u8, path: []const u8, keyless: bool) ?[]const u8 {
+pub fn previewRequestUrl(buffer: []u8, base: []const u8, path: []const u8, keyless: bool) ?[]const u8 {
     const cleartext: endpoint_value.Cleartext = if (keyless) .loopback else .refused;
     if (baseProblem(base, cleartext) != null or pathProblem(std.mem.trimEnd(u8, base, "/"), path) != null) return null;
     return joinUnder(buffer, base, path, cleartext) catch null;
