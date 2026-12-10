@@ -1,9 +1,3 @@
-//! The build graph's package links: for each top-level build step, the dependency packages (the names in
-//! build.zig.zon) that its artifacts compile or link. The walk reads the graph at configure time, so a
-//! package reached through a generated file, a translated header or a transitive dependency still counts.
-//! `zig build link-table` rewrites build/link_table.json (run on Linux with default options), and
-//! `zig build link-table-check` fails when the file differs from the graph. tests/ci/select_tests.py reads the
-//! table to select every target a changed dependency reaches.
 const std = @import("std");
 const Step = std.Build.Step;
 const Module = std.Build.Module;
@@ -15,7 +9,6 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-/// Collects the packages reached from one step. Each walk has its own visited sets.
 const Walk = struct {
     b: *std.Build,
     steps: std.AutoHashMapUnmanaged(*Step, void) = .empty,
@@ -31,9 +24,6 @@ const Walk = struct {
         }
     }
 
-    /// A builder's `dep_prefix` names its dependency path ("vaxis." or "vaxis.uucode.") and is empty for
-    /// the root. The first name is the direct dependency in build.zig.zon, so a transitive package counts
-    /// toward the dependency that brought it in.
     fn owner(walk: *Walk, builder: *std.Build) void {
         const prefix = builder.dep_prefix;
         if (prefix.len == 0) return;
@@ -84,7 +74,6 @@ fn packagesOf(b: *std.Build, reached: *Step) []const []const u8 {
     return sorted;
 }
 
-/// The table's JSON text: for each top-level step that links a package, its packages. Names are build target names and build.zig.zon keys, so they need no escaping.
 fn render(b: *std.Build) []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     for (b.top_level_steps.keys()) |name| names.append(b.allocator, name) catch @panic("OOM");
@@ -110,10 +99,6 @@ fn quotedAll(b: *std.Build, names: []const []const u8) [][]const u8 {
     return quoted;
 }
 
-/// Adds `zig build link-table`, which rewrites build/link_table.json from this build graph, and
-/// `zig build link-table-check`, which fails when the committed file differs from it. The walk reads the
-/// configured graph, so run both on Linux with default options (no -D flags): a -Dci-artifacts, -Dtarget
-/// or other non-default option changes which steps the walk reaches. Call after every step is defined.
 pub fn add(b: *std.Build) void {
     const rendered = render(b);
     const generated = b.addWriteFiles().add("link_table.json", rendered);

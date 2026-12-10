@@ -25,14 +25,11 @@ sys.path.insert(0, str(SCRIPT.parents[4] / "tests/integration"))
 from terminal_screen import Cell, Cursor, Frame, KittyGraphics, composer_drawing
 
 
-# A chat's composer box as Rui draws it, and the same chat as builds before the box drew it.
 COMPOSER = "\n".join(composer_drawing(30, ["What shall we work on?"], "gpt-6.1-sol · low"))
 LEGACY_COMPOSER = "  ──────────────\n  › What shall we work on?\n  ──────────────\n gpt-6.1-sol · low"
 
 
 def drawn_composer(rows, footer="model · low", width=30, rule="─"):
-    """The composer as each build draws it: the open box (─, or - in ASCII), or before the box plain ┄ rules with the
-    footer below and a › prompt before the draft."""
     if rule == "┄":
         return [rule * width, *(("› " if index == 0 else "  ") + row for index, row in enumerate(rows)),
                 rule * width, footer]
@@ -430,7 +427,6 @@ class FramesTest(unittest.TestCase):
         ]}
 
     def test_deleted_content_sql_prepares_against_the_current_store_schema(self):
-        # A Store table rename once broke this SQL unseen, and the frame that failed left every later frame without a Host.
         import codecs
         import sqlite3
         table = (SCRIPT.parents[4] / "src/store/rsql_table.zig").read_text()
@@ -502,7 +498,6 @@ class FramesTest(unittest.TestCase):
         self.assertTrue(is_overview(full))
         captured = []
         def painted(selected, bold):
-            # The selection is the row's tint alone: the label's cell is painted unlike the gap after the Chats tab.
             rows = ["   Chats  Archived", " Root"]
             def cell(data, row):
                 tinted = row == 1 and selected
@@ -1915,7 +1910,7 @@ while True:
         graphics = KittyGraphics()
         graphics.command("f=100,s=3,v=2,i=1,m=1", "QUJD", Cursor(0, 0))
         graphics.command("m=0", "REVG", Cursor(0, 0))
-        graphics.command("f=24,s=1,v=1,i=2", "AAAA", Cursor(0, 0))  # not a PNG: not modelled
+        graphics.command("f=24,s=1,v=1,i=2", "AAAA", Cursor(0, 0))
         graphics.command("a=p,i=1,r=3,c=6,C=1", "", Cursor(2, 1))
         graphics.command("a=p,i=1,r=3,c=6,C=1", "", Cursor(12, 1))
         graphics.command("a=p,i=2,r=1,c=1", "", Cursor(0, 0))
@@ -2021,8 +2016,6 @@ while True:
                 self.assertEqual(leftovers(), [], "a fresh pinned build drops its scratch")
                 self.assertTrue(source.exists())
 
-                # A later --upgrade request on the cached build compiles its actor in the recorded checkout, even when
-                # it names another clean checkout of the same commit, and that recorded checkout is the one cleaned.
                 other = root / "other"
                 subprocess.check_call(["git", "clone", "-q", str(source), str(other)])
                 args.upgrade = True
@@ -2033,8 +2026,6 @@ while True:
                 self.assertTrue(Path(manifest["upgrade_actor"]["binary"]).exists())
                 self.assertEqual(leftovers(), [], "a cached --upgrade build drops the scratch its actor compile made")
 
-                # A cached request with nothing to drop is quiet; scratch that cannot be removed is reported and the
-                # usable build still succeeds.
                 args.upgrade = False
                 with contextlib.redirect_stderr(io.StringIO()) as quiet:
                     build(args)
@@ -2409,9 +2400,6 @@ while True:
             {"name": "default", "open": "overview", "steps": []},
             {"name": "pinned", "open": "overview", "steps": [], "sizes": "46x30,100x30"},
         ]}
-        # A run's --sizes replaces the scenario's sizes but only picks among a state's own; a pinned state
-        # sharing none of them keeps its own, as CI captures every state at 140x40 and 46x30.
-        # The pinned state keeps its own order: it launches at its first size whatever order --sizes names.
         cases = ((None, [(100, 30), (46, 30)], [(46, 30), (100, 30)]),
                  ("90x20,50x15", [(90, 20), (50, 15)], [(46, 30), (100, 30)]),
                  ("100x30,46x30", [(100, 30), (46, 30)], [(46, 30), (100, 30)]),
@@ -2723,7 +2711,6 @@ while True:
                                  "'ne' in '› /new' must have bold=True")
         self.assertEqual(self.helper["frame_style_failure"](
             {"expect_style": [{"text": "missing", "bold": True}]}, committed("Row")), "missing style specimen 'missing'")
-        # A slash list drawn above the draft holds the same word; draft scopes the check to the cursor's row.
         listed = tuple(Cell(char, None, False, fg_rgb=body) for char in "  /new            start a new chat")
         typed = tuple(Cell(char, None, False, fg_rgb=ink) for char in "/new")
         state = {"expect_style": [{"text": "/new", "draft": True, "foreground": "#" + ink}]}
@@ -3594,7 +3581,6 @@ class UpgradeFramesTest(unittest.TestCase):
                         self.assertFalse(ready(multiline, empty=True))
                         self.assertFalse(ready(chat("Other chat", ("Upgrade witness",)), "Upgrade witness"))
                         if rule != "┄":
-                            # Without its right side the box is not a composer.
                             broken = re.sub("retained draft +" + re.escape("|" if rule == "-" else "│"), "no composer", chat())
                             self.assertNotEqual(broken, chat())
                             self.assertFalse(ready(broken))

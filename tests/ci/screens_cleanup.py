@@ -25,8 +25,6 @@ MERGED_KEEP = datetime.timedelta(days=14)
 
 
 def sweep_state(pr, now):
-    """'closed' when the PR's captures may go: an open PR keeps them, and so does a merged one for
-    MERGED_KEEP, so its screens comment still shows images when someone reads the merged PR."""
     state = pr['state']
     if state not in ('open', 'closed'):
         raise ValueError(f'unexpected state for PR #{pr.get("number")}: {state}')

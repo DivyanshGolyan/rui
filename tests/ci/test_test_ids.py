@@ -1,4 +1,3 @@
-"""An identifier may tag several tests of one promise, but each identifier-prefixed test name is unique, so filtering by the full name selects one test."""
 import re
 import unittest
 from collections import defaultdict

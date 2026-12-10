@@ -1,4 +1,3 @@
-"""The generated settings grammar's byte and name patterns reject whole strings."""
 import json
 from pathlib import Path
 import re

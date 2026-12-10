@@ -1,5 +1,3 @@
-"""Reuse a completed Promote policy job's exact formal-model result."""
-
 import hashlib
 import os
 from pathlib import Path

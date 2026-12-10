@@ -313,7 +313,6 @@ class CheckTest(unittest.TestCase):
         self.commit("field-leak T.x\ntangle a,b\n")
         self.base()
         grown = "field-leak T.x\nfield-leak T.y\ntangle a,b\n"
-        # Plumbing that names a lint, and a comment in the rule file, rewrite no rule.
         (rules / "Allow.zig").write_text('const d = .{ .lint = .tangle };\nconst e = 2;\n')
         (rules / "FieldLeak.zig").write_text("// stricter now\nconst rule = 1;\n")
         run_git(self.root, "add", "-A")
@@ -336,7 +335,6 @@ class CheckTest(unittest.TestCase):
         run_git(self.root, "add", "-A")
         self.commit("shell-decision a.f 20\n")
         self.base()
-        # Code alone, and a rule alone, each pass.
         source.write_text("fn f() void { g(); }\n")
         run_git(self.root, "add", "-A")
         self.commit("shell-decision a.f 20\n")
@@ -346,7 +344,6 @@ class CheckTest(unittest.TestCase):
         run_git(self.root, "add", "-A")
         self.commit("shell-decision a.f 25\n")
         self.assertEqual(allowance.check(self.root)[2], [])
-        # Both at once is refused, even when no count grows, and names the lint and the file.
         source.write_text("fn f() void { g(); }\n")
         run_git(self.root, "add", "-A")
         self.commit("shell-decision a.f 20\n")
@@ -354,7 +351,6 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("shell-decision", failures[0])
         self.assertIn("src/a.zig", failures[0])
-        # A comment in the rule file rewrites no rule, so code may change beside it.
         (rules / "ShellDecision.zig").write_text("// clearer now\nconst rule = 1;\n")
         run_git(self.root, "add", "-A")
         self.commit("shell-decision a.f 20\n")

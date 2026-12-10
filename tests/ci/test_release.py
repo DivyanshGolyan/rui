@@ -92,8 +92,6 @@ class PlanTest(unittest.TestCase):
         return json.dumps(record)
 
     def commit(self, schema, path=None, steps=()):
-        """Commit a Store at `schema`: migrations.zig with `steps` ending there, or before the steps moved there,
-        a schema_version literal in `path`."""
         Path(path or "src/store").parent.mkdir(parents=True, exist_ok=True)
         Path("src/store").mkdir(parents=True, exist_ok=True)
         if path is None:
