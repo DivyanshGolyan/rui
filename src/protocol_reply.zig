@@ -313,24 +313,6 @@ pub const HostStatus = union(enum) {
     access_failure,
 };
 
-pub fn validHostUnavailable(body: []const u8) bool {
-    if (body.len > protocol.max_control_error_response_bytes) return false;
-    var parse_storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
-    var arena = std.heap.FixedBufferAllocator.init(&parse_storage);
-    const reply = std.json.parseFromSliceLeaky(struct {
-        version: []const u8,
-        type: []const u8,
-        code: []const u8,
-    }, arena.allocator(), body, .{ .ignore_unknown_fields = false, .allocate = .alloc_if_needed }) catch return false;
-    if (!std.mem.eql(u8, reply.version, protocol.wire_version)) return false;
-    if (std.mem.eql(u8, reply.type, "host_unavailable")) return std.mem.eql(u8, reply.code, "dispatch_fenced");
-    if (!std.mem.eql(u8, reply.type, "busy")) return false;
-    return std.mem.eql(u8, reply.code, "connection_capacity_exhausted") or
-        std.mem.eql(u8, reply.code, "classification_capacity_exhausted") or
-        std.mem.eql(u8, reply.code, "ordinary_capacity_exhausted") or
-        std.mem.eql(u8, reply.code, "discovery_capacity_exhausted");
-}
-
 pub const ModelRefreshTicket = struct { instance: protocol.InstanceId, generation: u64 };
 pub const ModelRefreshReply = struct {
     ticket: ModelRefreshTicket,
@@ -720,29 +702,6 @@ test "Host information requires complete current-wire facts" {
         defer std.testing.allocator.free(bad);
         try std.testing.expectError(case.failure, parseHostInfo(bad, "/one"));
     }
-}
-
-test "Host unavailable replies require a known complete error" {
-    for ([_][]const u8{
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"connection_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"classification_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}",
-    }) |body| try std.testing.expect(validHostUnavailable(body));
-    for ([_][]const u8{
-        "{}",
-        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"dispatch_fenced\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"unknown\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\",\"code\":\"ordinary_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"discovery_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted_other\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"nested\":{\"code\":\"discovery_capacity_exhausted\"}}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\",\"code\":\"discovery_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"",
-    }) |body| try std.testing.expect(!validHostUnavailable(body));
 }
 
 pub const CommandReply = struct {

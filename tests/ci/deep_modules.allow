@@ -128,7 +128,7 @@ shell-decision client.writeMessageRequest 39
 shell-decision codex_credentials.Owner.publishBytesObserved 13
 shell-decision command_wait.Waiter.step 15
 shell-decision connection_check.probe 16
-shell-decision connection_check_worker.launch 21
+shell-decision connection_check_worker.launch 20
 shell-decision draft_image_store.Store.open 11
 shell-decision failed_responses.exportRecord 16
 shell-decision failed_responses.retain 22
@@ -225,5 +225,5 @@ shell-decision store/testing.ReplyDigest.finish 20
 shell-decision store/tests.renderTestingRequest 18
 shell-decision testing/pause_socket.Adapter.run 14
 shell-decision tool_result.Result.files 16
-shell-decision tool_result.Result.finish 19
+shell-decision tool_result.Result.finish 17
 shell-decision wire_request.Ingress.feed 15
