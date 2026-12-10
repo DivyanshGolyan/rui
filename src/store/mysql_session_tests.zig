@@ -24,7 +24,7 @@ pub fn open(connection: *Connection) !?void {
     _ = try expectOks(connection, "DROP DATABASE IF EXISTS " ++ database ++ ";CREATE DATABASE " ++ database ++ ";USE " ++ database ++
         ";CREATE TABLE value_check (id BIGINT PRIMARY KEY, text_value LONGTEXT NULL, bytes_value LONGBLOB NULL," ++
         " count_value BIGINT NULL, flag_value TINYINT NULL, tag_value VARCHAR(16) NULL, digest_value VARBINARY(32) NULL," ++
-        " session_ref VARCHAR(6) NULL, workspace_key BIGINT NULL, next_position BIGINT NULL, detail VARCHAR(768) NULL, at_value BIGINT NULL," ++
+        " session_ref VARCHAR(6) NULL, workspace_key BIGINT NULL, next_position BIGINT NULL, detail TEXT NULL, at_value BIGINT NULL," ++
         " served_value VARCHAR(16) NULL, label_value VARCHAR(64) NULL)");
     return {};
 }

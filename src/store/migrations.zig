@@ -2094,7 +2094,7 @@ pub const steps = [_]Step{
             "ALTER TABLE session DROP COLUMN head",
         },
         .mysql = &.{
-            "ALTER TABLE session_state ADD COLUMN detail VARCHAR(768) AFTER updated_at",
+            "ALTER TABLE session_state ADD COLUMN detail TEXT AFTER updated_at",
             "UPDATE session_state SET detail='{\"v\":1}' WHERE session_ref IN (SELECT s.session_ref FROM session s WHERE s.head=X'030000')",
             "ALTER TABLE session DROP COLUMN head",
         },
