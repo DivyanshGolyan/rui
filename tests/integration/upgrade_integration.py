@@ -814,7 +814,7 @@ class TerminalScreen:
             assert marker not in frame, ("overview retained ignored input", marker, frame)
         assert "Unknown command" not in frame, ("overview interpreted a slash command", frame)
 
-    def start_upgrade(self):
+    def start_upgrade(self, releases=None):
         frame = self.contains("Settings")
         for row, line in enumerate(frame.splitlines()):
             if "Settings" in line[:40]:
@@ -825,6 +825,9 @@ class TerminalScreen:
             raise AssertionError(frame)
         self.contains("Notifications")
         frame = self.contains("Version")
+        if releases is not None:
+            frame = self.until(self.version_settled, "Settings' own update check settled before Upgrade")
+        start = len(releases.requests) if releases is not None else 0
         for row, line in enumerate(frame.splitlines()):
             if "Version" in line:
                 column = line.index("Version")
@@ -832,6 +835,12 @@ class TerminalScreen:
                 break
         else:
             raise AssertionError(frame)
+        if releases is not None:
+            self.until(lambda: "/releases/latest" in releases.requests[start:], "Upgrade's own release check")
+
+    def version_settled(self):
+        line = next((row for row in self.capture.completed.splitlines() if "Version" in row), "")
+        return " · " in line and "checking" not in line
 
     def close_settings(self):
         self.send("\x1b")
@@ -1445,7 +1454,7 @@ def terminal_cases(root, binary, releases, artifacts):
             screen.save(artifacts, "overview-installed")
             screen.ignored_overview_input("/x\x1b[200~returned γ paste\x1b[201~", "returned γ paste")
             screen.save(artifacts, "overview-returned")
-            screen.start_upgrade()
+            screen.start_upgrade(releases)
             screen.contains(" · up to date")
             screen.close_settings()
             screen.sidebar()

@@ -30,6 +30,37 @@ test "releases order by schema first, then patch" {
     try std.testing.expectEqual(std.math.Order.eq, v(9, 2).order(v(9, 2)));
 }
 
+pub const Release = struct {
+    reading: bool = false,
+    latest: Latest = .unknown,
+
+    pub const Latest = union(enum) { unknown, current, newer: Version, failed };
+
+    pub fn offer(self: Release) ?Version {
+        return if (self.latest == .newer) self.latest.newer else null;
+    }
+
+    pub fn replaces(polled: Release, shown: Release, settings_open: bool) bool {
+        if (std.meta.eql(polled, shown)) return false;
+        return settings_open or !std.meta.eql(polled.offer(), shown.offer());
+    }
+};
+
+test "a polled release replaces the shown one when Settings shows it or the offer changes, so a read Settings missed arrives once it opens" {
+    const newer: Release.Latest = .{ .newer = .{ .schema = 1, .patch = 2 } };
+    const Case = struct { polled: Release, shown: Release, open: bool, replaces: bool };
+    for ([_]Case{
+        .{ .polled = .{ .reading = true }, .shown = .{}, .open = false, .replaces = false },
+        .{ .polled = .{ .latest = .failed }, .shown = .{ .reading = true }, .open = false, .replaces = false },
+        .{ .polled = .{ .latest = .failed }, .shown = .{ .reading = true }, .open = true, .replaces = true },
+        .{ .polled = .{ .reading = true }, .shown = .{}, .open = true, .replaces = true },
+        .{ .polled = .{ .latest = newer }, .shown = .{ .reading = true }, .open = false, .replaces = true },
+        .{ .polled = .{ .latest = .current }, .shown = .{ .latest = newer }, .open = false, .replaces = true },
+        .{ .polled = .{ .latest = newer }, .shown = .{ .latest = newer }, .open = true, .replaces = false },
+        .{ .polled = .{}, .shown = .{}, .open = false, .replaces = false },
+    }) |case| try std.testing.expectEqual(case.replaces, case.polled.replaces(case.shown, case.open));
+}
+
 pub const Host = union(enum) { none, running: usize };
 
 pub const Found = struct { host: Host };
@@ -102,9 +133,7 @@ pub const Control = struct {
 pub fn control(current: []const u8, available: ?Version, run: ?Run, buffer: *[max_line_bytes]u8, script: Script) Control {
     var selected: ?Version = null;
     if (run) |active| {
-        if (active.going()) return .{ .text = switch (script) {
-            inline else => |known| "Updating" ++ comptime glyphs.get(known).ellipsis,
-        }, .tone = .quiet, .enabled = false };
+        if (active.going()) return .{ .text = glyphs.text(script == .unicode, "Updating…"), .tone = .quiet, .enabled = false };
         switch (active.ended.how) {
             .failed => |why| return failedControl(failure_words.get(why), buffer),
             .refused => |why| return failedControl(refusals.get(why), buffer),
@@ -127,16 +156,16 @@ fn failedControl(reason: []const u8, buffer: *[max_line_bytes]u8) Control {
 
 pub fn line(run: Run, buffer: *[max_line_bytes]u8, script: Script) Line {
     const dot = glyphs.get(script).dot;
-    const ellipsis = glyphs.get(script).ellipsis;
+    const unicode = script == .unicode;
     const shell = "run rui upgrade in a shell for details";
     var writer = std.Io.Writer.fixed(buffer);
     const said: struct { Tone, Lasts } = switch (run) {
         .checking => said: {
-            writer.print("Checking for updates{s}", .{ellipsis}) catch unreachable;
+            writer.writeAll(glyphs.text(unicode, "Checking for updates…")) catch unreachable;
             break :said .{ .normal, .until_done };
         },
         .cancelling => said: {
-            writer.print("Cancelling{s}", .{ellipsis}) catch unreachable;
+            writer.writeAll(glyphs.text(unicode, "Cancelling…")) catch unreachable;
             break :said .{ .normal, .until_done };
         },
         .installing => |install| said: {
@@ -150,7 +179,7 @@ pub fn line(run: Run, buffer: *[max_line_bytes]u8, script: Script) Line {
                     writer.print(" {s} esc cancels", .{dot}) catch unreachable;
                 },
                 .publishing => writer.writeAll("Publishing; cancelling no longer rolls back") catch unreachable,
-                .restarting => writer.print("Restarting Hosts{s}", .{ellipsis}) catch unreachable,
+                .restarting => writer.writeAll(glyphs.text(unicode, "Restarting Hosts…")) catch unreachable,
             }
             break :said .{ .normal, .until_done };
         },
@@ -272,20 +301,30 @@ test "ASCII spells the ellipsis and dot" {
     try std.testing.expectEqualStrings("Preparing Upgrade - restarts every eligible Host (2 found) - esc cancels", line(.{ .installing = .{ .found = .{ .host = .{ .running = 2 } } } }, &buffer, .ascii).text);
 }
 
-pub fn versionTail(run: ?Run, available: ?Version, buffer: *[max_line_bytes]u8) ?[]const u8 {
+pub fn versionTail(run: ?Run, release: Release, buffer: *[max_line_bytes]u8) ?[]const u8 {
     if (run) |shown| return fieldTail(shown, buffer);
-    const version = available orelse return null;
-    return std.fmt.bufPrint(buffer, " · update to {f}", .{version}) catch unreachable;
+    return switch (release.latest) {
+        .newer => |version| std.fmt.bufPrint(buffer, " · update to {f}", .{version}) catch unreachable,
+        else => if (release.reading) " · checking for updates…" else switch (release.latest) {
+            .unknown => null,
+            .current => " · up to date",
+            .newer => unreachable,
+            .failed => " · couldn't check for updates",
+        },
+    };
 }
 
-test "SH-152 the Version row shows a run's own words while one shows, otherwise the offered release" {
+test "SH-152 the Version row shows a run's own words while one shows, otherwise what the last release read found, or that one is reading" {
     var buffer: [max_line_bytes]u8 = undefined;
     const offer: Version = .{ .schema = 80, .patch = 2 };
     const runs = [_]?Run{ null, .checking, .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 80, .patch = 1 } }, .outcome = .unchanged } }, .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } } };
-    for (runs) |run| for ([_]?Version{ null, offer }) |available| {
+    const latests = [_]Release.Latest{ .unknown, .current, .{ .newer = offer }, .failed };
+    const quiet = [_]?[]const u8{ null, " · up to date", " · update to 0.80.2", " · couldn't check for updates" };
+    const reading = [_]?[]const u8{ " · checking for updates…", " · checking for updates…", " · update to 0.80.2", " · checking for updates…" };
+    for (runs) |run| for (latests, quiet, reading) |latest, idle_words, reading_words| for ([_]bool{ false, true }) |is_reading| {
         var expected_buffer: [max_line_bytes]u8 = undefined;
-        const expected: ?[]const u8 = if (run) |shown| fieldTail(shown, &expected_buffer) else if (available != null) " · update to 0.80.2" else null;
-        const actual = versionTail(run, available, &buffer);
+        const expected: ?[]const u8 = if (run) |shown| fieldTail(shown, &expected_buffer) else if (is_reading) reading_words else idle_words;
+        const actual = versionTail(run, .{ .reading = is_reading, .latest = latest }, &buffer);
         if (expected) |text| try std.testing.expectEqualStrings(text, actual.?) else try std.testing.expect(actual == null);
     };
 }

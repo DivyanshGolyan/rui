@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -41,6 +41,7 @@ pub const SessionControls = struct {
     caps: Caps = .{},
     edge: ?Edge = null,
     caret: bool = false,
+    keys_in_list: bool = true,
     userdata: *anyopaque,
     on_click: *const fn (*anyopaque, *vxfw.EventContext, overview_view.Click) anyerror!void,
     on_pointer: ?@import("GroupedList.zig").Pointer = null,
@@ -50,8 +51,9 @@ pub const SessionControls = struct {
         return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
     }
 
-    pub fn present(self: *SessionControls, caps: Caps, edge: ?Edge, caret: bool) void {
+    pub fn present(self: *SessionControls, caps: Caps, edge: ?Edge, caret: bool, keys_in_list: bool) void {
         self.caps = caps;
+        self.keys_in_list = keys_in_list;
         self.edge = edge;
         self.caret = caret;
     }
@@ -66,7 +68,7 @@ pub const SessionControls = struct {
         const self: *SessionControls = @ptrCast(@alignCast(raw));
         const GroupedList = @import("GroupedList.zig");
         const width = @import("widgets/RowInset.zig").contentWidth(ctx.max.width.?);
-        const line = try overview_view.controls(ctx.arena, self.state, width, self.caps);
+        const line = try overview_view.controls(ctx.arena, self.state, self.keys_in_list, width, self.caps);
         const regions = try ctx.arena.alloc(GroupedList.Region, line.regions.len);
         for (line.regions, regions) |region, *target| target.* = .{ .start = region.start, .end = region.end, .target = region.target };
         const field = overview_view.searchField(self.state);
@@ -482,12 +484,10 @@ fn sui45TabsTint() !void {
 }
 
 fn tabCell(word: []const u8, start: usize, end: usize, col: usize, unicode: bool) []const u8 {
-    const room = end - start;
-    if (room >= word.len) return word[col - start ..][0..1];
-    const mark = glyphs.of(unicode).ellipsis;
-    const mark_cells = if (unicode) 1 else @min(mark.len, room);
-    if (col >= end - mark_cells) return if (unicode) mark else mark[0..1];
-    return word[col - start ..][0..1];
+    const shown = text_cut.fit(word, end - start, .head, .of(unicode), .unicode);
+    const at = col - start;
+    if (at < shown.kept.len) return shown.kept[at..][0..1];
+    return if (unicode) shown.mark else shown.mark[at - shown.kept.len ..][0..1];
 }
 
 test "SUI-45 chat tabs paint and accept only their visible cells" {

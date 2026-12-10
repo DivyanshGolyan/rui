@@ -1,5 +1,6 @@
 const std = @import("std");
 const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
 const card_box = @import("card_box.zig");
 const connection_names = @import("connection_names.zig");
@@ -550,26 +551,7 @@ fn folderValue(self: *const Self, ctx: vxfw.DrawContext, room: u16) ![]const u8 
     const path = shortPath(self.home, self.read.session.workspace.slice());
     const shortened = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ path.prefix, path.rest });
     const text = try Panel.displayText(ctx.arena, try safe(ctx.arena, shortened), self.panel.props.unicode);
-    if (ctx.stringWidth(text) <= room) return text;
-    const ellipsis = glyphs.of(self.panel.props.unicode).ellipsis;
-    const mark_width = ctx.stringWidth(ellipsis);
-    if (mark_width > room) return "";
-    for (text, 0..) |byte, at| {
-        if (byte != '/' or at + 1 == text.len) continue;
-        const tail = text[at..];
-        if (mark_width + ctx.stringWidth(tail) <= room) return std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ ellipsis, tail });
-    }
-    const basename = text[if (std.mem.lastIndexOfScalar(u8, text, '/')) |at| at + 1 else 0..];
-    var start: usize = 0;
-    var cells = ctx.stringWidth(basename);
-    var iter = ctx.graphemeIterator(basename);
-    while (cells > room - mark_width) {
-        const part = iter.next() orelse break;
-        const grapheme = part.bytes(basename);
-        start += grapheme.len;
-        cells -= ctx.stringWidth(grapheme);
-    }
-    return std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ ellipsis, basename[start..] });
+    return text_cut.fitPath(text, room, .of(self.panel.props.unicode), ctx.widthMethod()).text(ctx.arena);
 }
 
 fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.Surface {
@@ -1548,7 +1530,7 @@ test "Chat info Folder prefers whole components then a grapheme-aligned basename
         .{ .home = "", .path = "code/rui", .room = 7, .expected = "…/rui" },
         .{ .path = "/home/d/code/rui", .room = 7, .unicode = false, .expected = ".../rui" },
         .{ .path = "/home/d/code/rui", .room = 6, .unicode = false, .expected = "...rui" },
-        .{ .path = "/home/d/code/rui", .room = 2, .unicode = false, .expected = "" },
+        .{ .path = "/home/d/code/rui", .room = 2, .unicode = false, .expected = ".." },
         .{ .path = "/home/d/code/界界", .room = 6, .expected = "…/界界" },
         .{ .path = "/home/d/code/界界", .room = 6, .unicode = false, .expected = ".../??" },
         .{ .path = "/home/d/code/界界", .room = 4, .expected = "…界" },

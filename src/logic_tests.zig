@@ -438,6 +438,7 @@ const cores = .{
     .{ "terminal.zig", @import("terminal.zig") },
     .{ "TerminalText.zig", @import("TerminalText.zig") },
     .{ "testing/say_text.zig", @import("testing/say_text.zig") },
+    .{ "text_cut.zig", @import("text_cut.zig") },
     .{ "text_drag.zig", @import("text_drag.zig") },
     .{ "theme.zig", @import("theme.zig") },
     .{ "ticket_ledger.zig", @import("ticket_ledger.zig") },

@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_cut = @import("text_cut.zig");
 const more_lines = @import("more_lines.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const vaxis = @import("vaxis");
@@ -869,17 +870,18 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (self.shownCells(from, end) <= line.width) {
                 _ = self.printRange(line, from, end, .none, false, true, colour, plain, colours, "");
             } else if (line.width != 0) {
+                const fitted = text_cut.plan(self.shownCells(from, end), line.width, .unicode, self.width_method);
                 var clusters = unicode.graphemeIterator(text_bytes);
                 var used: u16 = 0;
                 var cut = from;
                 while (clusters.next()) |cluster| {
                     const width = if (self.hidden(from + cluster.start)) 0 else gwidth.gwidth(cluster.bytes(text_bytes), self.width_method);
-                    if (used + width > line.width - 1) break;
+                    if (used + width > fitted.budget) break;
                     used += width;
                     cut = from + cluster.start + cluster.len;
                 }
                 _ = self.printRange(line, from, cut, .none, false, true, colour, plain, colours, "");
-                _ = line.child(.{ .x_off = used, .width = 1 }).print(&.{.{ .text = "…", .style = self.segmentStyle(from, colour, plain, colours) }}, .{ .wrap = .none });
+                _ = line.child(.{ .x_off = used }).print(&.{.{ .text = fitted.mark, .style = self.segmentStyle(from, colour, plain, colours) }}, .{ .wrap = .none });
             }
         }
 

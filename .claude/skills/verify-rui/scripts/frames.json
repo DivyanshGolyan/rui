@@ -2150,6 +2150,127 @@
       ]
     },
     {
+      "name": "sidebar-tab-click-leave",
+      "note": "Click Archived then Chats in the sidebar, then click the chat's input: neither tab keeps the keyboard underline",
+      "open": "overview",
+      "sizes": [
+        "140x40"
+      ],
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "mouse": {
+            "at": "Archived",
+            "do": "move"
+          }
+        },
+        {
+          "mouse": {
+            "at": "Archived",
+            "do": "click"
+          }
+        },
+        {
+          "sleep": 0.5
+        },
+        {
+          "mouse": {
+            "at": "Chats",
+            "do": "click"
+          }
+        },
+        {
+          "sleep": 0.5
+        },
+        {
+          "mouse": {
+            "at": "What shall we work on?",
+            "do": "click"
+          }
+        },
+        {
+          "sleep": 0.8
+        }
+      ],
+      "expect": [
+        "Chats  Archived"
+      ],
+      "expect_style": [
+        {
+          "text": "Chats",
+          "within": "Chats  Archived",
+          "underline": false
+        },
+        {
+          "text": "Archived",
+          "within": "Chats  Archived",
+          "underline": false
+        }
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "sidebar-new-click-leave",
+      "note": "Click New in the sidebar, then click the chat's input: New keeps no keyboard underline",
+      "open": "overview",
+      "sizes": [
+        "140x40"
+      ],
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "mouse": {
+            "at": "✚",
+            "do": "move"
+          }
+        },
+        {
+          "mouse": {
+            "at": "✚",
+            "do": "click"
+          }
+        },
+        {
+          "sleep": 0.8
+        },
+        {
+          "mouse": {
+            "at": "What shall we work on?",
+            "do": "click"
+          }
+        },
+        {
+          "sleep": 0.8
+        }
+      ],
+      "expect": [
+        "✚"
+      ],
+      "expect_style": [
+        {
+          "text": "✚",
+          "underline": false
+        }
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "archived-view-esc",
       "note": "Esc in the archived view returns to the usual list",
       "open": "overview",
@@ -2478,6 +2599,30 @@
         "46x30"
       ],
       "expect_last": "gpt-6.1-sol"
+    },
+    {
+      "name": "draft-chat-skill-suggestions",
+      "note": "A new chat lists workspace skills before the first message",
+      "open": "overview",
+      "cast": [
+        {
+          "label": "Previous chat",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["Ready."],
+          "skills": ["review-project"]
+        }
+      ],
+      "steps": [
+        {"wait": "New chat"},
+        {"text": "/review-proj"},
+        {"wait": "Verify the project"}
+      ],
+      "expect": ["New chat", "/review-project", "Verify the project"],
+      "absent": ["Loading skills"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
     },
     {
       "name": "draft-chat-choice-escape",
