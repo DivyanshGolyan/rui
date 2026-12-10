@@ -174,7 +174,7 @@ test "SUI-192 Palette keeps readable descriptions beside full names" {
     var reads: skill_completion.Reads = .{};
     _ = reads.end(reads.next("craft", false).?, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "craft");
     const cases = [_]struct { width: u16, long: []const u8, help: []const u8, tips: []const u8 }{
-        .{ .width = 19, .long = "/interface-craf", .help = "Craft h…", .tips = "Craft t…" },
+        .{ .width = 19, .long = "/interface-cra…", .help = "Craft h…", .tips = "Craft t…" },
         .{ .width = 20, .long = "/interface-craft", .help = "Craft he…", .tips = "Craft ti…" },
         .{ .width = 21, .long = "/interface-craft", .help = "Craft help", .tips = "Craft tips" },
         .{ .width = 22, .long = "/interface-craft", .help = "Craft help", .tips = "Craft tips" },
@@ -246,7 +246,7 @@ test "SUI-192 Palette keeps readable descriptions beside full names" {
             }
             const wide = surface.readCell(11, 0);
             if (width == 14) {
-                try std.testing.expectEqualStrings(" ", wide.char.grapheme);
+                try std.testing.expectEqualStrings("…", wide.char.grapheme);
             } else {
                 try std.testing.expectEqualStrings("界", wide.char.grapheme);
                 try std.testing.expectEqual(@as(u8, 2), wide.char.width);

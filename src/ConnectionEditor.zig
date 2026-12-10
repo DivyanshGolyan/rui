@@ -1,5 +1,6 @@
 const std = @import("std");
 const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
@@ -318,13 +319,7 @@ fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, focused: bool
     if (!masked) {
         const text = input.text();
         if (focused) return line.viewport(ctx, text, input.cursor(), width, .codepoint);
-        const visible = line.fit(ctx, text, width).text;
-        if (visible.len == text.len) return .{ .text = visible, .caret = 0 };
-        const ellipsis = glyphs.of(unicode).ellipsis;
-        const mark_cells = ctx.stringWidth(ellipsis);
-        if (mark_cells > width) return .{ .text = "", .caret = 0 };
-        const prefix = line.fit(ctx, text, width - @as(u16, @intCast(mark_cells))).text;
-        return .{ .text = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, ellipsis }), .caret = 0 };
+        return .{ .text = try text_cut.fit(text, width, .head, .of(unicode), ctx.widthMethod()).text(ctx.arena), .caret = 0 };
     }
     const caret: u16 = @intCast(@min(input.cursor(), width - 1));
     const start = input.cursor() - caret;
@@ -354,11 +349,8 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     const width = Panel.valueEnd(ctx.max.size().width) -| 3;
     if (width <= prefix.len) return null;
     const limit: u16 = @intCast(@min(@as(usize, width) * 2 - prefix.len, std.math.maxInt(u16)));
-    const visible = line.fit(ctx, request, limit).text;
-    if (visible.len == request.len) return try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, request });
-    const ellipsis = glyphs.of(self.look.unicode).ellipsis;
-    const suffix = line.viewport(ctx, request, request.len, limit - @as(u16, @intCast(ctx.stringWidth(ellipsis))) + 1, .codepoint).text;
-    return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}", .{ prefix, ellipsis, suffix });
+    const shown = text_cut.fit(request, limit, .tail, .of(self.look.unicode), ctx.widthMethod());
+    return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}", .{ prefix, shown.mark, shown.kept });
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

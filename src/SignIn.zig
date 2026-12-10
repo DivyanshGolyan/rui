@@ -1,5 +1,6 @@
 const std = @import("std");
 const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const authorize_core = @import("oauth/authorize.zig");
 const Caps = @import("terminal.zig").Caps;
 const provider_route = @import("provider_route.zig");
@@ -777,13 +778,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         },
         .browser => {
             const value_width = Panel.valueWidth(room);
-            const visible = line.fit(ctx, browser_link, value_width).text;
-            const ellipsis = glyphs.of(self.caps.drawsUnicode()).ellipsis;
-            const mark_cells: u16 = @intCast(ctx.stringWidth(ellipsis));
-            const link_label = if (visible.len < browser_link.len and value_width > mark_cells)
-                try std.fmt.allocPrint(a, "{s}{s}", .{ line.fit(ctx, browser_link, value_width - mark_cells).text, ellipsis })
-            else
-                visible;
+            const link_label = try text_cut.fit(browser_link, value_width, .head, .of(self.caps.drawsUnicode()), ctx.widthMethod()).text(a);
             try append(&rows, a, "Sign-in URL", if (browser_link.len != 0) link_label else glyphs.text(self.caps.drawsUnicode(), "Connecting to ChatGPT…"), .link, if (browser_link.len != 0) .{ .open = browser_link } else null);
             const mask = try a.alloc(u8, @min(browser_typed, Panel.valueWidth(room) -| 1));
             @memset(mask, '*');

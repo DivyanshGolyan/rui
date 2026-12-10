@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -482,12 +482,10 @@ fn sui45TabsTint() !void {
 }
 
 fn tabCell(word: []const u8, start: usize, end: usize, col: usize, unicode: bool) []const u8 {
-    const room = end - start;
-    if (room >= word.len) return word[col - start ..][0..1];
-    const mark = glyphs.of(unicode).ellipsis;
-    const mark_cells = if (unicode) 1 else @min(mark.len, room);
-    if (col >= end - mark_cells) return if (unicode) mark else mark[0..1];
-    return word[col - start ..][0..1];
+    const shown = text_cut.fit(word, end - start, .head, .of(unicode), .unicode);
+    const at = col - start;
+    if (at < shown.kept.len) return shown.kept[at..][0..1];
+    return if (unicode) shown.mark else shown.mark[at - shown.kept.len ..][0..1];
 }
 
 test "SUI-45 chat tabs paint and accept only their visible cells" {
