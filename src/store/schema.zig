@@ -68,7 +68,7 @@ fn plainStatement(comptime statement: [:0]const u8) [:0]const u8 {
             if (std.mem.startsWith(u8, trimmed, "CHECK(") or std.mem.startsWith(u8, trimmed, "FOREIGN KEY(")) continue;
             body = body ++ (if (body.len == 0) "" else ",") ++ withoutConstraints(clause);
         }
-        const kept = std.mem.trimEnd(u8, body, &std.ascii.whitespace) ++ final_clause[std.mem.trimEnd(u8, final_clause, &std.ascii.whitespace).len..];
+        const kept = withLayoutAfter(body, final_clause);
         return std.fmt.comptimePrint("{s}", .{statement[0 .. open + 1] ++ kept ++ statement[close..]});
     }
 }
@@ -95,6 +95,10 @@ fn withoutConstraints(comptime text: []const u8) []const u8 {
         at += 1;
     }
     return result;
+}
+
+fn withLayoutAfter(comptime body: []const u8, comptime last_clause: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, body, &std.ascii.whitespace) ++ last_clause[std.mem.trimEnd(u8, last_clause, &std.ascii.whitespace).len..];
 }
 
 fn matchingParen(comptime text: []const u8, comptime open: usize) usize {
@@ -157,8 +161,8 @@ pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
     const migration = comptime mysqlMigrations();
     const start = migration.starts[@intCast(from - migration_baseline)];
     std.debug.assert(start <= migration.script.len);
-    // Zig's x86 backend mischecks the terminator when reslicing a sentinel
-    // slice with a runtime start. The checked pointer range includes it.
+    // Zig x86 backend: reslicing a sentinel slice with a runtime start
+    // mischecks the terminator unless the checked pointer range includes it.
     return migration.script.ptr[start..migration.script.len :0];
 }
 
@@ -581,9 +585,8 @@ pub const mysql_session = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin" ++
     std.fmt.comptimePrint(",SESSION group_concat_max_len={d}", .{mysql_group_concat_max_len}) ++
     std.fmt.comptimePrint(",SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}) ++
     ",SESSION autocommit=1" ++
-    // MySQL 8.4.13 answers a dependent subquery wrongly when it runs a hash join whose build side filters on the
-    // outer row: it reuses one outer row's hash table for the next (#3264's readiness statement gave every Session
-    // the first Session's MCP call). Rui's reads are index walks, so no hash join is worth that risk.
+    // MySQL 8.4.13 (#3264): a hash join whose build side filters on the outer row reuses one outer row's
+    // hash table for the next, so a dependent subquery answers wrongly; block_nested_loop=off avoids it.
     ",SESSION optimizer_switch='block_nested_loop=off'";
 
 const MysqlObjects = union(enum) { refused: []const u8, objects: []const Object };
@@ -627,7 +630,7 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
-            // A strict Store migrated to plain keeps these after DROP FOREIGN KEY, so a fresh plain one creates them.
+            // MySQL: DROP FOREIGN KEY keeps the index the key created.
             if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
                 lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
             };
@@ -996,7 +999,7 @@ fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (form == .strict) {
         for (tableChecks(table)) |check| lines = lines ++ .{" CHECK(" ++ expression(.sqlite, table, check) ++ ")"};
     }
-    // SQLite's ADD COLUMN writes ", <column>" before the table's first constraint, or before its ")" when it has none.
+    // SQLite: ADD COLUMN writes ", <column>" before the table's first constraint, or before its ")" when it has none.
     var close: []const u8 = "\n)";
     if (appended.len != 0) {
         const columns = columnLines(table);
@@ -1248,7 +1251,7 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
 
     const stage_file = "b";
     var stage_name: [6]u8 = ".00000".*;
-    // SQLite must have room for its sidecars even at the maximum Store path.
+    // SQLite: sidecar files add a suffix to the database path.
     comptime std.debug.assert(stage_name.len + 1 + stage_file.len <= store_extension.len);
     const alphabet = std.base64.url_safe_no_pad.alphabet_chars;
     while (true) {
@@ -1277,7 +1280,7 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
         try copy.sync(io);
     }
     try stage.rename(stage_file, directory, backup_name, io);
-    // Only the directory sync can confirm durability after rename makes the copy visible.
+    // POSIX: a rename is durable only once its directory is synced.
     const directory_file: std.Io.File = .{ .handle = directory.handle, .flags = .{ .nonblocking = false } };
     try directory_file.sync(io);
 }
@@ -2529,7 +2532,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2552,7 +2555,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2586,6 +2589,29 @@ test "the import-ordinal step adds one nullable column and leaves every saved mo
     try std.testing.expectEqual(saved, try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal IS NULL"));
     try sqlite.exec(database, "UPDATE model_call SET import_ordinal=0 WHERE operation_id=(SELECT min(operation_id) FROM model_call)");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal=0"));
+}
+
+test "the session_state step gives every saved Session one row with its position, open Turn and open Actions" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    const step = migrations[migrations.len - 1];
+    for (migrations[0 .. migrations.len - 1]) |earlier| try applySqliteStep(database, earlier);
+    const sessions = try sqlite.pragmaInt(database, "SELECT count(*) FROM session");
+    try std.testing.expect(sessions > 0);
+    try sqlite.exec(database, "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,resolved_at=NULL " ++
+        "WHERE operation_id=(SELECT t.operation_id FROM turn t WHERE t.outcome_code IS NULL ORDER BY t.turn_id LIMIT 1)");
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT changes()"));
+    try applySqliteStep(database, step);
+    try std.testing.expectEqual(sessions, try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state x JOIN session s ON s.session_ref=x.session_ref " ++
+        "WHERE x.state_version=1 AND x.next_position=s.next_position AND x.open_turn_id=COALESCE((SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL),0) " ++
+        "AND x.open_call_id=COALESCE((SELECT m.operation_id FROM turn t JOIN model_call m ON m.operation_id=t.operation_id WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL AND m.resolution_code IS NULL),0) " ++
+        "AND x.open_action_count=(SELECT count(*) FROM action_operation a WHERE a.session_ref=s.session_ref AND a.resolution_code IS NULL)"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE open_call_id>0"));
 }
 
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {

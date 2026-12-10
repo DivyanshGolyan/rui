@@ -121,9 +121,7 @@ pub const Store = struct {
     changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
     scratch_use: ScratchUse = .none,
-    batch: write_batch.Phase = .none,
-    savepoint: bool = false,
-    group_outlived: bool = false,
+    batch: write_batch.State = .none,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
@@ -645,7 +643,7 @@ pub const Store = struct {
     fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
-        if (!self.group_outlived) return;
+        if (!write_batch.outlived(self.batch)) return;
         if (finishBatch(self, false)) return;
         self.rewindLost();
         return error.StoreFenced;
@@ -703,8 +701,6 @@ pub const Store = struct {
         stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
         self.links().forget();
         self.batch = .none;
-        self.savepoint = false;
-        self.group_outlived = false;
         const values = self.identities();
         values.taken = .empty;
         values.second = 0;
@@ -2341,7 +2337,7 @@ pub const Store = struct {
 
     fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
-        if (self.group_outlived and self.queue().defers()) return self.syncer().askUncommitted(self.commitGeneration());
+        if (write_batch.outlived(self.batch) and self.queue().defers()) return self.syncer().askUncommitted(self.commitGeneration());
         return self.requestDurable() orelse error.StoreFenced;
     }
 
@@ -2843,7 +2839,7 @@ pub const Entry = struct {
 };
 
 pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
-    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(batchState(self)), self.queue().defers())) return error.StoreFenced;
+    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(self.batch), self.queue().defers())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
         if (off) self.queue().borrow();
@@ -2861,10 +2857,6 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
     return entry;
 }
 
-fn batchState(self: *const Store) write_batch.State {
-    return .{ .phase = self.batch, .savepoint = self.savepoint };
-}
-
 fn batchControl(self: *Store, control: write_batch.Control) !void {
     switch (control) {
         inline else => |which| try self.engine.control(which),
@@ -2874,12 +2866,8 @@ fn batchControl(self: *Store, control: write_batch.Control) !void {
 const BatchExecutor = struct {
     store: *Store,
 
-    pub fn currentState(executor: *BatchExecutor) write_batch.State {
-        return batchState(executor.store);
-    }
-
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
-        write_batch.apply(&executor.store.batch, &executor.store.savepoint, state);
+        executor.store.batch = state;
     }
 
     pub fn verifyIdentities(executor: *BatchExecutor) void {
@@ -2951,16 +2939,16 @@ const GroupCommit = struct {
 
 pub fn begin(self: *Store) !void {
     var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeBegin(&executor, batchState(self));
+    try write_batch.executeBegin(&executor, self.batch);
 }
 
 pub fn commit(self: *Store) !void {
     var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeCommit(&executor, batchState(self));
+    try write_batch.executeCommit(&executor, self.batch);
 }
 
 pub fn commitsWithWrites(self: *Store) bool {
-    const state = batchState(self);
+    const state = self.batch;
     const armed = self.engine.commitArmed();
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
     return write_batch.commitsWithWrites(state, armed, self.groupFacts());
@@ -2971,7 +2959,6 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     const surveyed = kept.asked != .never;
     if (!surveyed and follow == null) return writer.passCommit(null);
     kept.kept = .none;
-    // What the batch holds so far is the writer's own; a tail with no room is cut back to here.
     self.engine.markTail();
     var reads: store_access.Access(.survey, error{}) = .{ .store = self, .tail = true };
     defer reads.deinit();
@@ -2980,10 +2967,10 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (surveyed) survey.queue(&reads, false);
     const ready = &self.identities().ready;
     const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
-    const checked = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
+    const oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();
-    if (@import("builtin").is_test) if (checked) {
+    if (@import("builtin").is_test) if (oracle_fits_tail) {
         oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
         oracle.queueChecks(&reads, ready, queued);
     };
@@ -3001,14 +2988,14 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (follow) |after| after.followed();
     if (!surveyed) return;
     survey.actions.settle(self.links());
-    if (@import("builtin").is_test) if (checked)
+    if (@import("builtin").is_test) if (oracle_fits_tail)
         oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
     if (ready.trusted()) ready.settle(queued, self.servedSet()) catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
         return;
     };
     const answered = self.readyKept(kept.asked == .paused, kept.capacity);
-    if (checked and ready.trusted()) {
+    if (oracle_fits_tail and ready.trusted()) {
         if (@import("builtin").is_test)
             oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| {
                 oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity);
@@ -3029,26 +3016,23 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
 
 fn batchClosed(context: *anyopaque) bool {
     const self: *Store = @ptrCast(@alignCast(context));
-    return write_batch.closed(batchState(self));
+    return write_batch.closed(self.batch);
 }
 
 fn startBatch(context: *anyopaque) void {
     const self: *Store = @ptrCast(@alignCast(context));
     self.rewindLost();
     var executor: BatchExecutor = .{ .store = self };
-    switch (write_batch.startDecision(batchState(self), self.group_outlived)) {
+    switch (write_batch.startDecision(self.batch)) {
         .continue_open => {},
-        .start => write_batch.executeStart(&executor, batchState(self)) catch unreachable,
+        .start => write_batch.executeStart(&executor, self.batch) catch unreachable,
         .assertion => unreachable,
     }
 }
 
 fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     const self: *Store = @ptrCast(@alignCast(context));
-    std.debug.assert(!self.savepoint);
-    const state = batchState(self);
-    const plan = write_batch.finish(state, may_hold and write_batch.holds(state, self.groupFacts()));
-    self.group_outlived = plan.result == .hold;
+    const plan = write_batch.finish(self.batch, if (may_hold) self.groupFacts() else null);
     defer {
         if (plan.result != .hold) {
             self.identities().taken = .empty;
@@ -3067,7 +3051,7 @@ fn finishBatch(context: *anyopaque, may_hold: bool) bool {
 }
 
 pub fn admitted(self: *Store, callback: Store.MessageCommitted, admission: Store.MessageAdmission) void {
-    if (!write_batch.defersAnnouncement(batchState(self))) return callback.call(callback.context, admission);
+    if (!write_batch.defersAnnouncement(self.batch)) return callback.call(callback.context, admission);
     const values = self.identities();
     values.admitted[values.admitted_len] = .{
         .callback = .{ .message = callback },
@@ -3079,7 +3063,7 @@ pub fn admitted(self: *Store, callback: Store.MessageCommitted, admission: Store
 }
 
 pub fn created(self: *Store, callback: Store.CreationCommitted, session: []const u8) void {
-    if (!write_batch.defersAnnouncement(batchState(self))) return callback.call(callback.context, session);
+    if (!write_batch.defersAnnouncement(self.batch)) return callback.call(callback.context, session);
     const values = self.identities();
     values.admitted[values.admitted_len] = .{
         .callback = .{ .creation = callback },
@@ -3104,7 +3088,7 @@ pub fn announce(self: *Store, announcement: Announcement) void {
 
 fn armRerun(context: *anyopaque, on: bool) void {
     const self: *Store = @ptrCast(@alignCast(context));
-    if (self.engine == .mysql) self.engine.mysql.state.armed = on and !self.group_outlived;
+    if (self.engine == .mysql) self.engine.mysql.state.armed = on and !write_batch.outlived(self.batch);
 }
 
 fn recoverRerun(context: *anyopaque) bool {
@@ -3112,7 +3096,6 @@ fn recoverRerun(context: *anyopaque) bool {
     if (self.engine != .mysql) return false;
     const mysql = &self.engine.mysql;
     if (mysql.recover()) {
-        self.savepoint = false;
         self.identities().second = 0;
         loadIdentities(self, .full) catch |err| {
             _ = @errorName(fence(self, err));
@@ -3376,7 +3359,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
     self.touched.rolledBack();
     var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeRollback(&executor, batchState(self), faults.rollback_failure);
+    try write_batch.executeRollback(&executor, self.batch, faults.rollback_failure);
 }
 
 pub fn readUnixMilliseconds(io: std.Io) !i64 {

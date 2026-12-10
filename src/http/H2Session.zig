@@ -16,12 +16,11 @@ in_flight: u32 = 0,
 peer_max_streams: u32 = 0,
 goaway_last_stream_id: ?u32 = null,
 closing_stream_id: i32 = 0,
-/// Bytes from the last mem_send not yet accepted by the socket. A view
-/// into nghttp2's frame buffer, valid until the next mem_send.
+/// nghttp2: mem_send returns a view into its frame buffer, valid until the next
+/// mem_send.
 unsent: []const u8 = &.{},
-/// The header block being decoded. HTTP/2 allows no other frame inside
-/// HEADERS + CONTINUATION, so a connection has at most one. Fields point
-/// into nghttp2 rcbufs held by `refs`, released at the end of the block.
+/// HTTP/2: allows no other frame inside HEADERS + CONTINUATION, so a connection
+/// decodes at most one header block at a time.
 head: Head = .{},
 received_any: bool = false,
 protocol_failure: bool = false,
@@ -55,8 +54,8 @@ pub fn receive(self: *H2Session, wire: *Wire) Env.Report {
         };
         if (!self.received_any and wire.ssl == null) {
             self.received_any = true;
-            // An HTTP/1 server answers the preface with a status line; an
-            // HTTP/2 one starts with a SETTINGS frame, whose first byte is 0.
+            // HTTP/2: a server starts with a SETTINGS frame, whose first byte is 0, where
+            // an HTTP/1 server answers the preface with a status line.
             if (std.mem.startsWith(u8, "HTTP/", bytes[0..@min(bytes.len, 5)])) {
                 self.facts.learned = .http1;
                 return self.finish(.drained, null);
@@ -176,14 +175,13 @@ pub fn submit(self: *H2Session, record: *Record, origin: *const Origin, path: []
     nva[3] = nv(":path", path, borrowed);
     var count: usize = 4;
     var length_text: [20]u8 = undefined;
-    // A GET has no content, so it sends no length (RFC 9110 8.6). nghttp2
+    // RFC 9110 8.6: a GET has no content. nghttp2
     // copies this value at submit.
     if (!record.flags.get) {
         nva[count] = nv("content-length", std.fmt.bufPrint(&length_text, "{d}", .{record.body_length}) catch unreachable, c.NGHTTP2_NV_FLAG_NO_COPY_NAME);
         count += 1;
     }
-    // No content coding is decoded here, so none is accepted (RFC 9110
-    // 12.5.3: a request without accept-encoding accepts any).
+    // RFC 9110 12.5.3: a request without accept-encoding accepts any coding.
     nva[count] = nv("accept-encoding", "identity", borrowed);
     count += 1;
     var entries = record.fieldEntries();
@@ -412,7 +410,7 @@ fn onInvalidFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, 
     const self = of(user_data);
     const record = self.head.record orelse return 0;
     if (record.route.open.stream_id != frame.*.hd.stream_id or record.flags.final_seen) return 0;
-    // nghttp2 already queued its protocol reset and ignores another reset on this stream.
+    // nghttp2: already queued its protocol reset and ignores another reset on this stream.
     self.rejectHead(record);
     return 0;
 }
@@ -432,7 +430,7 @@ fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_da
             self.sizeWindow();
         },
         c.NGHTTP2_GOAWAY => {
-            // nghttp2 closes the streams above `last_stream_id` as
+            // nghttp2: closes the streams above `last_stream_id` as
             // REFUSED_STREAM; those at or below it run to their end.
             self.facts.drain = true;
             self.goaway_last_stream_id = @intCast(frame.*.goaway.last_stream_id);

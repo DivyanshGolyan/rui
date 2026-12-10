@@ -140,8 +140,11 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     return .{ .database = database.? };
 }
 
-pub const checkpoint_frames = 16384;
-pub const wal_size_limit = (checkpoint_frames + checkpoint_frames / 4) * (4096 + 24) + 32;
+pub const checkpoint_frames = 64 * 1024 * 1024 / page_bytes;
+pub const wal_size_limit = (checkpoint_frames + checkpoint_frames / 4) * (page_bytes + wal_frame_header_bytes) + wal_header_bytes;
+const page_bytes = 4096;
+const wal_frame_header_bytes = 24;
+const wal_header_bytes = 32;
 
 pub fn abandon(self: *const Sqlite) void {
     _ = c.sqlite3_close(self.database);

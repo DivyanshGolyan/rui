@@ -22,8 +22,8 @@ pub fn open(io: std.Io, workspace: []const u8, path: []const u8) !std.Io.File {
     };
 }
 
-/// O_PATH pins an inode without opening it for I/O. Reopening its procfs
-/// descriptor after checking its immutable kind avoids pathname replacement.
+/// procfs: reopening an O_PATH descriptor through its procfs entry avoids pathname
+/// replacement; O_PATH pins an inode without I/O.
 fn openLinux(io: std.Io, parent: std.Io.Dir, path: []const u8) !std.Io.File {
     const pinned: std.Io.File = .{ .handle = try std.posix.openat(parent.handle, path, .{ .PATH = true, .CLOEXEC = true }, 0), .flags = .{ .nonblocking = true } };
     defer pinned.close(io);

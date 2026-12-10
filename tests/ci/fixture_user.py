@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/integration"))
 import network_variables  # noqa: E402
 COMMAND = ".agents/as-fixture-user"
-# useradd takes names of at most 32 bytes; "rui-" leaves 28 for the lane.
+# useradd: names are at most 32 bytes.
 LANE = re.compile(r"[a-z0-9][a-z0-9-]{0,27}\Z")
 PYTHON = "python3.12"
 VENV = Path(".local/share/rui/venv-3.12")
@@ -29,10 +29,9 @@ PLACED = Path("/var/lib/rui-fixture")
 HOMES = Path("/home")
 SOURCE = "source.git"
 TRUST_COPIES = "trust"
-# Tools' own trust variables. Each means something different to its tool (node's
-# adds to its store, pip's replaces it), so each is moved as the caller set it.
+# Node, pip: NODE_EXTRA_CA_CERTS adds to the store and PIP_CERT replaces it.
 TOOL_TRUST = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "PIP_CERT", "NODE_EXTRA_CA_CERTS")
-# OpenSSL reads its certificate directory variable as a list of directories.
+# OpenSSL: SSL_CERT_DIR is a list of directories.
 TRUST_LISTS = ("SSL_CERT_DIR",)
 PASSED = (*network_variables.PROXY, "TERM", "LANG", "LC_ALL", "LC_CTYPE", "GITHUB_BASE_REF")
 TOOLS = {"zig": (("env",), re.compile(r'\blib_dir"?\s*[:=]\s*"([^"]+)"'),

@@ -47,8 +47,8 @@ pub const current = semantics(tag);
 
 pub const supported = current.supported;
 
-/// Darwin's fsync leaves data in the drive cache; SQLite's fullfsync issues
-/// F_FULLFSYNC so a committed Store survives power loss.
+/// Darwin: fsync leaves data in the drive cache; SQLite's fullfsync issues
+/// F_FULLFSYNC, which flushes it.
 pub const full_fsync = current.full_fsync;
 
 pub fn syncData(fd: std.posix.fd_t) error{SyncFailed}!void {
@@ -61,7 +61,7 @@ pub fn syncData(fd: std.posix.fd_t) error{SyncFailed}!void {
 
 pub const read_only_directory = current.read_only_directory orelse @compileError("no read-only directory for this OS");
 
-/// glibc's malloc keeps the pages of freed chunks in every arena until
+/// glibc: malloc keeps the pages of freed chunks in every arena until
 /// malloc_trim returns them. Other C libraries have no malloc_trim.
 pub const glibc_malloc = current.glibc_possible and builtin.link_libc and builtin.target.isGnuLibC();
 
@@ -69,21 +69,19 @@ pub const proc_memory = current.proc_memory;
 
 pub const memory_rollup_path = "/proc/self/smaps_rollup";
 
-/// Linux queues a connect beyond a full listen backlog until it times out;
+/// Linux: queues a connect beyond a full listen backlog until it times out;
 /// Darwin refuses it at once.
 pub const full_backlog_blocks_connect = current.full_backlog_blocks_connect;
 
-/// Darwin may deliver a stack guard-page hit as SIGBUS, which Zig's handler
+/// Darwin: may deliver a stack guard-page hit as SIGBUS, which Zig's handler
 /// reports as a bus error; Linux delivers SIGSEGV.
 pub const stack_guard_bus_error = current.stack_guard_bus_error;
 
-/// Darwin verifies a peer against the system's roots with Apple SecTrust,
-/// which checks revocation and ignores OpenSSL's SSL_CERT_FILE and
-/// SSL_CERT_DIR (#990, #997); elsewhere system trust is OpenSSL's store.
+/// Darwin (#990, #997): Apple SecTrust checks revocation and ignores OpenSSL's
+/// SSL_CERT_FILE and SSL_CERT_DIR.
 pub const sec_trust = current.sec_trust;
 
-/// Linux distributions keep OpenSSL hashed certificate directories, which
-/// OpenSSL system trust probes before the bundles.
+/// Linux: distributions keep OpenSSL hashed certificate directories.
 pub const hashed_trust_directories = current.hashed_trust_directories;
 
 pub const LinkOpener = union(enum) {
@@ -120,7 +118,7 @@ pub const LinkOpener = union(enum) {
             const waiter = try allocator.create(Waiter);
             errdefer allocator.destroy(waiter);
             waiter.* = .{};
-            // Leave room for glibc static TLS, including Zig's test signal stack.
+            // glibc: static TLS needs room here, including Zig's test signal stack.
             const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, run, .{waiter});
             thread.detach();
             return waiter;

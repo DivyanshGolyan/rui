@@ -30,8 +30,13 @@ jobs:
             || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
       - name: Run every fixture on the reach build
         run: python3 -B tests/ci/fixture_reach.py run --directory "$RUNNER_TEMP/fixture-reach" --out "$RUNNER_TEMP/fixture-reach.json"
+      - name: Run every unit and Store test on the reach build, on SQLite and on MySQL
+        continue-on-error: true
+        run: python3 -B tests/ci/unit_reach.py run --directory "$RUNNER_TEMP/unit-reach" --out "$RUNNER_TEMP/unit-reach.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fixture-reach
-          path: ${{ runner.temp }}/fixture-reach.json
+          path: |
+            ${{ runner.temp }}/fixture-reach.json
+            ${{ runner.temp }}/unit-reach.json
           retention-days: 14

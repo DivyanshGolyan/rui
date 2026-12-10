@@ -205,8 +205,7 @@ pub const ContentWindow = struct {
         const left = self.reference.length - start;
         if (self.may_prefetch and self.inline_bytes == null and self.prefetch == null and wanted != 0 and left > wanted) {
             const size: usize = @intCast(@min(content_prefetch_bytes, left));
-            // Raw: a read fills the window before any byte of it is used;
-            // alloc would first write 0xAA over all of it in ReleaseSafe.
+            // Zig ReleaseSafe: Allocator.alloc writes 0xAA over the whole buffer; rawAlloc does not.
             if (self.allocator.rawAlloc(size, .of(u8), @returnAddress())) |bytes|
                 self.prefetch = bytes[0..size];
         }
@@ -230,7 +229,7 @@ pub const ContentWindow = struct {
     }
 
     pub fn release(self: *ContentWindow) void {
-        // Raw, as allocated: free would write 0xAA over the window first.
+        // Zig ReleaseSafe: Allocator.free writes 0xAA over the buffer first; rawFree does not.
         if (self.prefetch) |bytes| self.allocator.rawFree(bytes, .of(u8), @returnAddress());
         self.prefetch = null;
     }

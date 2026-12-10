@@ -46,9 +46,8 @@ class MakerArtifactTest(unittest.TestCase):
         self.assertTrue(os.access(cached / self.files[-2], os.X_OK))
 
     def test_every_manifest_travels_with_its_output(self):
-        # Zig 0.17.1's stock driver writes compiler_rt's manifest beside its own.
-        # Run 47880089381: a restored manifest without libcompiler_rt.a was a
-        # cache hit for a missing file in every later Debug test compile.
+        # Zig 0.17.1: the stock driver writes compiler_rt's manifest beside its own, and a restored manifest
+        # without libcompiler_rt.a was a cache hit for a missing file (run 47880089381).
         (self.bundle / self.files[-1]).unlink()
         with self.assertRaisesRegex(ValueError, 'expected compiler-only inventory'):
             maker.copy_maker(self.bundle, self.root / 'global')

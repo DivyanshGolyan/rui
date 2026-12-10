@@ -11,6 +11,7 @@ const admission_rule = @import("../../admission_rule.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
 const session_head = @import("../../session_head.zig");
+const session_state = @import("../../session_state.zig");
 
 pub const batch = 8;
 
@@ -239,17 +240,29 @@ const oracle_facts = rsql.Read(.{
 });
 
 const stored_heads = rsql.Read(.{
-    .sql = "SELECT touched_oracle.session_ref,touched_oracle.head FROM session touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.head,touched_oracle.next_position FROM session touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
     .Args = Named,
-    .Row = struct { session_ref: Ref, head: ?rsql.Blob(session_head.encoding.max_bytes) },
+    .Row = struct { session_ref: Ref, head: ?rsql.Blob(session_head.encoding.max_bytes), next_position: u64 },
     .cardinality = .each,
 });
+
+const stored_states = rsql.Read(.{
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.next_position,touched_oracle.open_turn_id,touched_oracle.open_call_id,touched_oracle.open_action_count " ++
+        "FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
+    .Args = Named,
+    .Row = struct { session_ref: Ref, next_position: u64, open_turn_id: u64, open_call_id: u64, open_action_count: u64 },
+    .cardinality = .each,
+});
+
+const StateSeen = struct { next_position: u64, open: session_state.Open };
 
 pub const HeadOracle = if (@import("builtin").is_test) struct {
     ids: []const change_ring.Id = &.{},
     derived: [batch]?session_head.Head = @splat(null),
     stored: [batch]?session_head.Head = @splat(null),
     encoded: [batch]bool = @splat(false),
+    next_position: [batch]u64 = @splat(0),
+    state: [batch]?StateSeen = @splat(null),
 
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
@@ -269,6 +282,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         oracle.* = .{ .ids = sessions };
         reader.readEach(oracle_facts, named(sessions), batch, oracle);
         reader.readEach(stored_heads, named(sessions), batch, oracle);
+        reader.readEach(stored_states, named(sessions), batch, oracle);
     }
 
     pub fn visit(oracle: *HeadOracle, row: anytype) bool {
@@ -277,9 +291,16 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         } else return true;
         switch (@TypeOf(row.*)) {
             SessionRow => oracle.derived[at] = headOf(row),
-            stored_heads.Row => if (row.head) |*bytes| {
-                oracle.encoded[at] = true;
-                oracle.stored[at] = session_head.encoding.decode(bytes.slice());
+            stored_heads.Row => {
+                oracle.next_position[at] = row.next_position;
+                if (row.head) |*bytes| {
+                    oracle.encoded[at] = true;
+                    oracle.stored[at] = session_head.encoding.decode(bytes.slice());
+                }
+            },
+            stored_states.Row => oracle.state[at] = .{
+                .next_position = row.next_position,
+                .open = .{ .turn_id = row.open_turn_id, .call_id = row.open_call_id, .action_count = row.open_action_count },
             },
             else => @compileError("the head oracle reads no " ++ @typeName(@TypeOf(row.*))),
         }
@@ -290,7 +311,12 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         for (oracle.ids, 0..) |*id, at| {
             if (!oracle.encoded[at]) continue;
             const derived = oracle.derived[at] orelse continue;
-            if (oracle.stored[at]) |stored| if (std.meta.eql(stored, derived)) continue;
+            if (oracle.stored[at]) |stored| if (std.meta.eql(stored, derived)) {
+                const written: StateSeen = .{ .next_position = oracle.next_position[at], .open = session_state.openOf(stored) };
+                if (oracle.state[at]) |state| if (std.meta.eql(state, written)) continue;
+                std.debug.print("session {x}: session_state {any}\nhead says {any}\n", .{ id, oracle.state[at], written });
+                @panic("a Session's session_state row differs from its head");
+            };
             std.debug.print("session {x}: stored head {any}\nderived head {any}\n", .{ id, oracle.stored[at], derived });
             @panic("a Session's stored head differs from the head its rows derive");
         }

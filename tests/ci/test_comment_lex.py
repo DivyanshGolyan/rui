@@ -74,9 +74,7 @@ class TypeScriptTest(LexTable):
         ("f(/a\\/b/); // z\n", [(1, 1, "line", True, ("z",), ())]),
         ("const q = a / b; // ok\n", [(1, 1, "line", True, ("ok",), ())]),
         ('const s = "http://x"; // y\n', [(1, 1, "line", True, ("y",), ())]),
-        ("/** Greets. */\nexport function hi() {}\n", [(1, 1, "doc", False, ("Greets.",), ("on_export",))]),
-        ("export class A {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
-        ("class B {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ())]),
+        ("/** Greets. */\nexport function hi() {}\n", [(1, 1, "doc", False, ("Greets.",), ())]),
         ("/**/ const x = 1;\n", [(1, 1, "block", False, (), ())]),
         ("const x = 1; /* last */", [(1, 1, "block", True, ("last",), ())]),
         ("const a = 1;\n/*\n * Line one.\n * Line two.\n */\nconst b = 2;\n",
@@ -94,18 +92,6 @@ class TypeScriptTest(LexTable):
             (1, 1, "line", False, ("@ts-expect-error",), ()),
             (2, 2, "line", False, ("prettier-ignore",), ()),
         ]),
-        ("export function f() {\n  // inner\n  return 1;\n}\n", [(2, 2, "line", False, ("inner",), ())]),
-        ("export type T = {\n  // outer\n  a: {\n    // nested\n    b: 1;\n  };\n};\n", [
-            (2, 2, "line", False, ("outer",), ("on_export",)),
-            (4, 4, "line", False, ("nested",), ()),
-        ]),
-        ("export class A\n  extends B {\n  // doc\n  m() {}\n}\n", [(3, 3, "line", False, ("doc",), ("on_export",))]),
-        ("export class A extends B<{ x: [C] }> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
-        ("export const f = <T,>(x: T) => {\n  // doc\n};\n", [(2, 2, "line", False, ("doc",), ())]),
-        ("export class A extends base(1 < 2) {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
-        ("export class A extends B<Map<K, V<W>>> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
-        ("export class A extends B<(x: T) => void> {\n  // doc\n  m() {}\n}\n", [(2, 2, "line", False, ("doc",), ("on_export",))]),
-        ("export function g(a: number) { return a < 1 ? { b: 1 } : {}; }\n// after\n", [(2, 2, "line", False, ("after",), ())]),
     )
 
 

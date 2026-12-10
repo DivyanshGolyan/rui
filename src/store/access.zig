@@ -12,6 +12,7 @@ const write_batch = @import("write_batch.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
 const tool_set = @import("domain/tool_set.zig");
 const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const session_facts = @import("domain/session_facts.zig");
 
 pub const Mode = pass_plan.Mode;
@@ -44,18 +45,29 @@ pub const Positions = struct {
         self.claim = self.claim.after(next);
     }
 
-    fn sessionWrite(self: *Positions) ?advance.Args {
+    const Writes = struct { advance: advance.Args, state: record_state.Args };
+
+    fn sessionWrite(self: *Positions) ?Writes {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         std.debug.assert(write != .derive);
         if (self.taken == 0 and write == .keep) return null;
         const expected = self.head.next_position.get();
-        var args: advance.Args = .{ .session = self.head, .expected = expected, .next = expected + self.taken, .head = null, .writes_head = write == .set };
+        const next = expected + self.taken;
+        var args: advance.Args = .{ .session = self.head, .expected = expected, .next = next, .head = null, .writes_head = write == .set };
+        const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
         if (write == .set) {
             self.encoded = session_head.encoding.encode(write.set);
             args.head = .{ .bytes = self.encoded.slice() };
         }
-        return args;
+        return .{ .advance = args, .state = .{
+            .session = self.head,
+            .next = next,
+            .turn_id = open.turn_id,
+            .call_id = open.call_id,
+            .action_count = open.action_count,
+            .writes_open = write == .set,
+        } };
     }
 
     pub fn take(self: *Positions, count: u64) error{SessionPositionExhausted}!u64 {
@@ -73,6 +85,14 @@ pub const Positions = struct {
 const advance = rsql.Write(.{
     .sql = "UPDATE session SET next_position=?3,head=CASE WHEN ?5 THEN ?4 ELSE head END WHERE session_ref=@session(?1) AND next_position=?2",
     .Args = struct { session: rsql.SessionHead, expected: u64, next: u64, head: ?rsql.Bytes, writes_head: bool },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const record_state = rsql.Write(.{
+    .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
+        "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END " ++
+        "WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -549,8 +569,9 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             if (!a.store.engine.batches()) a.pass();
             if (a.failure) |err| return err;
             try a.deriveHeads();
-            for (a.claims[0..a.claimed]) |*claim| if (claim.sessionWrite()) |args| {
-                _ = a.queueStatement(advance, &args, runWrite(advance), .{ .none = {} });
+            for (a.claims[0..a.claimed]) |*claim| if (claim.sessionWrite()) |writes| {
+                _ = a.queueStatement(advance, &writes.advance, runWrite(advance), .{ .none = {} });
+                _ = a.queueStatement(record_state, &writes.state, runWrite(record_state), .{ .none = {} });
             };
             rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
             for (a.claims[0..a.claimed]) |*claim| {

@@ -383,6 +383,7 @@ const cores = .{
     .{ "session_search.zig", @import("session_search.zig") },
     .{ "session_search_cursor.zig", @import("session_search_cursor.zig") },
     .{ "session_settings.zig", @import("session_settings.zig") },
+    .{ "session_state.zig", @import("session_state.zig") },
     .{ "session_upgrade.zig", @import("session_upgrade.zig") },
     .{ "session_work.zig", @import("session_work.zig") },
     .{ "setting_words.zig", @import("setting_words.zig") },

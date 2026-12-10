@@ -1,7 +1,6 @@
-//! Finds where to sign in to an OAuth-protected resource: its Protected Resource
-//! Metadata (RFC 9728), then its authorization server's metadata (RFC 8414 or
-//! OpenID Connect Discovery), in the order the MCP 2026-07-28 authorization spec sets.
-//! Pure: callers fetch each address in turn and hand the bodies back.
+//! MCP 2026-07-28: a client finds where to sign in from the resource's Protected Resource
+//! Metadata (RFC 9728), then its authorization server's metadata (RFC 8414 or OpenID
+//! Connect Discovery), in that order.
 const std = @import("std");
 const url_value = @import("url");
 
@@ -23,8 +22,8 @@ pub const Candidates = struct {
     }
 };
 
-/// The resource's metadata addresses when its 401 named none: under the
-/// resource's path, then at the root (RFC 9728 §3.1).
+/// RFC 9728 §3.1: when a 401 names no metadata address, it is under the
+/// resource's path, then at the root.
 pub fn resourceMetadataUrls(resource: []const u8) error{InvalidUrl}!Candidates {
     const parsed = try parse(resource);
     var found: Candidates = .{};
@@ -34,8 +33,8 @@ pub fn resourceMetadataUrls(resource: []const u8) error{InvalidUrl}!Candidates {
     return found;
 }
 
-/// The issuer's metadata addresses: RFC 8414 path insertion, then OpenID
-/// Connect's insertion and appending; an issuer at the root has two.
+/// RFC 8414, OpenID: the issuer's metadata addresses are RFC 8414 path insertion,
+/// then OpenID Connect's insertion and appending; an issuer at the root has two.
 pub fn serverMetadataUrls(issuer: []const u8) error{InvalidUrl}!Candidates {
     const parsed = try parse(issuer);
     if (std.mem.indexOfScalar(u8, parsed.path, '?') != null) return error.InvalidUrl;
@@ -57,7 +56,6 @@ fn parse(text: []const u8) error{InvalidUrl}!url_value.Url {
 }
 
 pub const Resource = struct {
-    /// The resource identifier to send as `resource` (RFC 8707).
     resource: []const u8,
     issuer: []const u8,
     scopes_supported: ?[]const []const u8,
@@ -65,10 +63,8 @@ pub const Resource = struct {
 
 pub const MetadataError = error{ InvalidMetadata, ResourceMismatch, Unreachable, OutOfMemory };
 
-/// Reads Protected Resource Metadata for `configured`, the server URL in settings.
-/// Its `resource` must name that server (RFC 9728 §3.3); scheme and host case
-/// and a trailing slash are not differences. Every address in it must be one
-/// Rui may fetch from that server (see `reachable`). Values borrow `arena`.
+/// RFC 9728 §3.3: the metadata's `resource` must name the requested resource; scheme
+/// and host case are not differences.
 pub fn readResource(arena: std.mem.Allocator, configured: []const u8, json: []const u8) MetadataError!Resource {
     const Wire = struct {
         resource: []const u8,
@@ -94,7 +90,7 @@ fn sameResource(stated: []const u8, configured: []const u8) bool {
         std.mem.eql(u8, pathOf(a), pathOf(b));
 }
 
-/// `text` with its scheme lowercased, since RFC 3986 §3.1 treats scheme case as noise.
+/// RFC 3986 §3.1: scheme case is noise.
 fn lowerScheme(text: []const u8, buffer: *[url_value.max_url_bytes]u8) ?[]const u8 {
     if (text.len > buffer.len) return null;
     const end = std.mem.indexOf(u8, text, "://") orelse return null;
@@ -110,16 +106,14 @@ pub const Server = struct {
     registration_endpoint: ?[]const u8,
     revocation_endpoint: ?[]const u8,
     client_id_metadata: bool,
-    /// Promises `iss` on every authorization response (RFC 9207 §2.3).
     iss_in_response: bool,
-    /// How a client with a secret authenticates; absent means `client_secret_basic` (RFC 8414 §2).
+    /// RFC 8414 §2: an absent list means `client_secret_basic`.
     auth_methods: []const []const u8,
     offline_access: bool,
 };
 
-/// Reads authorization server metadata fetched for `issuer`. Its `issuer` must be
-/// identical (RFC 8414 §3.3), it must offer S256 PKCE (MCP refuses a server
-/// that lists none), and its endpoints must be reachable from `configured`.
+/// RFC 8414 §3.3: the metadata's `issuer` must be identical to the one fetched for.
+/// MCP refuses a server that lists no S256 PKCE.
 pub fn readServer(arena: std.mem.Allocator, configured: []const u8, issuer: []const u8, json: []const u8) MetadataError!Server {
     const Wire = struct {
         issuer: []const u8,
@@ -200,8 +194,8 @@ fn privateLiteral(host: []const u8) bool {
     return false;
 }
 
-/// The scope to ask for at first sign-in: the challenge's, else every scope the
-/// resource lists, else none (MCP Scope Selection Strategy). Written into `writer`.
+/// MCP Scope Selection Strategy: ask at first sign-in for the challenge's scope,
+/// else every scope the resource lists, else none.
 pub fn firstScope(writer: *std.Io.Writer, challenged: ?[]const u8, supported: ?[]const []const u8) std.Io.Writer.Error!void {
     if (challenged) |scope| return writer.writeAll(scope);
     for (supported orelse return, 0..) |scope, index| {

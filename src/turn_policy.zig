@@ -64,8 +64,7 @@ pub const Candidate = enum {
         };
     }
 
-    /// What settlement does with an output: keeps it, refuses it as contradictory, or asks again. A Host summary
-    /// that calls a tool is asked again: an Open Responses request can only ask in words not to call one.
+    /// Open Responses: a request can only ask in words not to call a tool.
     pub const Verdict = enum { accepted, contradictory, ask_again };
 
     pub fn judge(candidate: Candidate, shape: OutputShape) Verdict {
