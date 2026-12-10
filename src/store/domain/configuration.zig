@@ -50,7 +50,7 @@ pub const PresetDecision = struct {
     request_digest: [32]u8,
     rejection: ?Rejection = null,
 
-    pub const Rejection = enum { unknown_preset, preset_on_update };
+    pub const Rejection = @import("../configure_gate.zig").PresetRejection;
 };
 
 pub const ConfigureReply = command_reply.ConfigureReply;

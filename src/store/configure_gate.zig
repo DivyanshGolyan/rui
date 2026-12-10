@@ -1,10 +1,12 @@
 const std = @import("std");
 const Rejection = @import("../configuration_admission.zig").Rejection;
 
+pub const PresetRejection = enum { unknown_preset, preset_on_update };
+
 pub const Facts = struct {
     import_step: bool,
     import_admitted: bool,
-    preset: ?Rejection,
+    preset: ?PresetRejection,
     require_model: bool,
     serves_provider: bool,
     reload_skills: bool,
@@ -19,7 +21,10 @@ pub const Gate = union(enum) {
 
 pub fn of(facts: Facts) Gate {
     if (!facts.import_admitted) return if (facts.import_step) .importing_unsaved else .{ .refuse = .session_importing };
-    if (facts.preset) |code| return .{ .refuse = code };
+    if (facts.preset) |code| return .{ .refuse = switch (code) {
+        .unknown_preset => .unknown_preset,
+        .preset_on_update => .preset_on_update,
+    } };
     if (facts.require_model and !facts.serves_provider) return .{ .refuse = .model_capability_unavailable };
     if (facts.reload_skills) return .reload;
     return .validate;
@@ -29,7 +34,7 @@ test "a fresh Configure is held for importing first, answered unsaved when it is
     const Row = struct {
         import_step: bool = false,
         import_admitted: bool = true,
-        preset: ?Rejection = null,
+        preset: ?PresetRejection = null,
         require_model: bool = false,
         serves_provider: bool = true,
         reload_skills: bool = false,

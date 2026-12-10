@@ -26,7 +26,7 @@ pub fn of(latest: Latest, next_first: ?u64, request: replay_binding.Binding) err
         .purpose = if (compaction and same_model) .compaction else .assistant_response,
         .context_overflow = same_model and turn_policy.Resolution.parse(latest.resolution) == .context_overflow,
         .turn_active = latest.active,
-        .same_input_prefix = same_model and asksNextInput(compaction, latest.active) and next_first.? == first,
+        .same_input_prefix = same_model and asksNextInput(compaction, latest.active) and if (next_first) |next| next == first else false,
     };
 }
 
@@ -77,6 +77,7 @@ test "a latest turn needs its operation, first admission and purpose, and counts
         .{ .latest = overflowed, .request = model_b, .want = .{ .previous = answered } },
         .{ .latest = overflowed_host, .request = model_b, .want = .{ .previous = answered } },
         .{ .latest = finished_compaction, .want = .{ .previous = compacted } },
+        .{ .latest = finished_compaction, .next_first = null, .want = .{ .previous = .{ .purpose = .compaction, .context_overflow = false, .turn_active = false, .same_input_prefix = false } } },
         .{ .latest = finished_compaction, .next_first = 8, .want = .{ .previous = .{ .purpose = .compaction, .context_overflow = false, .turn_active = false, .same_input_prefix = false } } },
         .{ .latest = finished_compaction, .request = model_b, .want = .{ .previous = .{ .purpose = .assistant_response, .context_overflow = false, .turn_active = false, .same_input_prefix = false } } },
         .{ .latest = running_compaction, .next_first = null, .want = .{ .previous = .{ .purpose = .compaction, .context_overflow = false, .turn_active = true, .same_input_prefix = false } } },

@@ -1302,13 +1302,10 @@ pub const Configure = struct {
             .rejected => |code| return t.done(.{ .rejected = .{ .replayed = true, .code = code, .missing = try savedMissing(saved) } }),
         }
         const importing = if (t.target) |target| target.importing else false;
-        const preset: ?configuration_admission.Rejection = if (t.input.preset) |decision| if (decision.rejection) |code| switch (code) {
-            inline else => |tag| @field(configuration_admission.Rejection, @tagName(tag)),
-        } else null else null;
         switch (configure_gate.of(.{
             .import_step = t.input.import_step != null,
             .import_admitted = history_import_domain.Step.admits(t.input.import_step, command.key.slice(), importing, t.import_next.fits),
-            .preset = preset,
+            .preset = if (t.input.preset) |decision| decision.rejection else null,
             .require_model = command.require_model,
             .serves_provider = reads.servesProvider(t.input.served, &command.configuration),
             .reload_skills = command.reload_skills,
