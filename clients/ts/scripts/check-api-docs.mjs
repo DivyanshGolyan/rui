@@ -22,10 +22,28 @@ export function strayDocs(fileName, text) {
 	return stray;
 }
 
-function onExportedApi(node) {
-	for (let at = node; at.parent; at = at.parent) {
-		if (ts.isBlock(at)) return false;
+const DOCUMENTED = new Set([
+	ts.SyntaxKind.FunctionDeclaration, ts.SyntaxKind.ClassDeclaration, ts.SyntaxKind.InterfaceDeclaration,
+	ts.SyntaxKind.TypeAliasDeclaration, ts.SyntaxKind.EnumDeclaration, ts.SyntaxKind.ModuleDeclaration,
+	ts.SyntaxKind.VariableStatement, ts.SyntaxKind.ExportDeclaration, ts.SyntaxKind.ExportAssignment,
+	ts.SyntaxKind.PropertySignature, ts.SyntaxKind.MethodSignature, ts.SyntaxKind.CallSignature,
+	ts.SyntaxKind.ConstructSignature, ts.SyntaxKind.IndexSignature, ts.SyntaxKind.PropertyDeclaration,
+	ts.SyntaxKind.MethodDeclaration, ts.SyntaxKind.Constructor, ts.SyntaxKind.GetAccessor, ts.SyntaxKind.SetAccessor,
+	ts.SyntaxKind.EnumMember, ts.SyntaxKind.PropertyAssignment, ts.SyntaxKind.ShorthandPropertyAssignment,
+]);
+
+const PASSES_API = new Set([
+	ts.SyntaxKind.ObjectLiteralExpression, ts.SyntaxKind.ParenthesizedExpression, ts.SyntaxKind.AsExpression,
+	ts.SyntaxKind.SatisfiesExpression, ts.SyntaxKind.ConditionalExpression,
+]);
+
+function onExportedApi(token) {
+	let target = token;
+	while (target.parent && !DOCUMENTED.has(target.kind) && target.parent.getStart() === token.getStart()) target = target.parent;
+	if (!DOCUMENTED.has(target.kind)) return false;
+	for (let at = target; at.parent; at = at.parent) {
 		if (ts.isSourceFile(at.parent)) return exported(at);
+		if (ts.isBlock(at.parent) || ts.isExpression(at.parent) && !PASSES_API.has(at.parent.kind)) return false;
 	}
 	return false;
 }
@@ -46,7 +64,7 @@ export function checkApiDocs(root = "src") {
 	const failures = [];
 	for (const path of sources(root)) {
 		for (const line of strayDocs(path, readFileSync(path, "utf8"))) {
-			failures.push(`${relative(".", path)}:${line}: a /** */ doc in src must document an exported declaration or one of its members`);
+			failures.push(`${relative(".", path)}:${line}: a /** */ doc in src must sit directly above an exported declaration or one of its members; write a constraint note with //`);
 		}
 	}
 	return failures;
