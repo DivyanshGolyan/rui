@@ -1051,7 +1051,10 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     if (request.configuration.metadata.state == .value) if (try metadataRejection(request)) |code| return .{ .rejected = code };
     reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(request.tools.host_tool_set, declaration) else reads.lane.view(request.tools.host_tool_set);
     parentApps(reads);
-    if (configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), toolResultImages(request.served, configuration.provider, basis), @import("../../os/read_image_file.zig").available)) |selected| {
+    if (configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), toolResultImages(request.served, switch (basis) {
+        .saved => |saved| saved.provider,
+        .created => |created| created,
+    }), @import("../../os/read_image_file.zig").available)) |selected| {
         reads.tools = tool_set.Selection.of(&reads.lane_tools, selected);
         if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
     }
@@ -1064,9 +1067,8 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     return .{ .round = .model };
 }
 
-fn toolResultImages(served: *const provider_route.Served, provider: *const command_input.OptionalBounded(command_input.max_connection_bytes), basis: configuration_admission.Basis) bool {
-    const chosen = configuration_admission.requestedProvider(provider, basis) orelse return false;
-    return codecs.toolResultImages(served.codecOf(chosen.slice()) orelse return false);
+fn toolResultImages(served: *const provider_route.Served, provider: connection.Name) bool {
+    return codecs.toolResultImages(served.codecOf(provider.slice()) orelse return false);
 }
 
 fn declaredLaneTools(host: *const tool_defs.HostToolSet, declaration: *const app_tools.Declaration) tool_defs.HostToolSet {
@@ -1111,7 +1113,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         .parent = if (reads.inherits_parent) .{ .tools = reads.inherited.tools.slice(), .apps = reads.parent_apps.slice(), .permission_mode = try permissionMode(reads.inherited.permission_mode) } else null,
         .provider = provider,
         .model = model,
-        .tool_result_images = toolResultImages(request.served, configuration.provider, v.basis),
+        .tool_result_images = toolResultImages(request.served, provider),
         .can_read_images = @import("../../os/read_image_file.zig").available,
         .tools = configuration.tools,
         .loaded_tools = configuration.loaded_tools,

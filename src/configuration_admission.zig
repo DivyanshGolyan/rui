@@ -155,14 +155,6 @@ pub const ProviderChoice = union(enum) {
     chosen: struct { provider: connection.Name, switching: bool },
 };
 
-pub fn requestedProvider(requested: *const command_input.OptionalBounded(command_input.max_connection_bytes), basis: Basis) ?connection.Name {
-    if (requested.state == .value) return connection.Name.parse(requested.value.slice());
-    return switch (basis) {
-        .saved => |saved| saved.provider,
-        .created => |created| created,
-    };
-}
-
 pub fn chooseProvider(
     requested: ProviderRequest,
     basis: Basis,
@@ -171,7 +163,12 @@ pub fn chooseProvider(
 ) ProviderChoice {
     if (requested.compaction_trigger.state == .value) _ = tokenCount(requested.compaction_trigger.value.slice(), false) catch return .{ .rejected = .invalid_compaction_trigger };
     _ = configurationTokens(requested.output_reservation, null, true) catch return .{ .rejected = .invalid_output_reservation };
-    const provider = requestedProvider(requested.provider, basis) orelse return .{ .rejected = .unknown_connection };
+    const provider = if (requested.provider.state == .value)
+        connection.Name.parse(requested.provider.value.slice()) orelse return .{ .rejected = .unknown_connection }
+    else switch (basis) {
+        .saved => |saved| saved.provider,
+        .created => |created| created,
+    };
     var switching = false;
     switch (basis) {
         .saved => |existing| {
