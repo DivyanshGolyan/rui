@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -122,7 +123,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const shown = switch (frame) {
         .ranked => |shown| shown,
         .waiting => {
-            const text = if (self.caps.unicode) "Loading skills…" else "Loading skills...";
+            const text = glyphs.text(self.caps.unicode, "Loading skills…");
             _ = body.child(.{ .x_off = @intCast(bounds.start), .width = bounds.width(), .height = 1 }).printSegment(.{ .text = text, .style = self.quiet }, .{ .wrap = .none });
             return surface;
         },

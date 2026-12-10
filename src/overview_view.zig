@@ -4889,7 +4889,7 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     const hint_at = text_column + "Chats".len + gap + "Archived".len + gap;
     var taken: usize = hint_at - gap;
     if (drop != null) {
-        taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
+        taken = hint_at + try built.put(hint_at, glyph_set.text(caps.unicode, "· drop here"), width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
     const open = searchPresentation(state) != null;
     const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
@@ -8080,7 +8080,7 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         _ = try step(&state, .{ .pointer = .{ .over = if (over_target) target else null, .phase = .held } });
         const tabs = (try controls(arena.allocator(), &state, 38, caps)).segments;
         const text = try segmentText(arena.allocator(), tabs);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  . drop here") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  - drop here") != null);
         const shaded = try styleOf(tabs, if (archived_row) "Chats" else "Archived");
         try std.testing.expectEqual(if (over_target) Background.selection else Background.hover, shaded.background);
         const shaded_is_open = state.archive == (if (archived_row) ArchiveFilter.active else ArchiveFilter.archived);

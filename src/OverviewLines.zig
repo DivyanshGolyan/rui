@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -483,8 +484,9 @@ fn sui45TabsTint() !void {
 fn tabCell(word: []const u8, start: usize, end: usize, col: usize, unicode: bool) []const u8 {
     const room = end - start;
     if (room >= word.len) return word[col - start ..][0..1];
-    const mark_cells = if (unicode) 1 else @min(3, room);
-    if (col >= end - mark_cells) return if (unicode) "…" else ".";
+    const mark = glyphs.of(unicode).ellipsis;
+    const mark_cells = if (unicode) 1 else @min(mark.len, room);
+    if (col >= end - mark_cells) return if (unicode) mark else mark[0..1];
     return word[col - start ..][0..1];
 }
 
