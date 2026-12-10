@@ -5,6 +5,7 @@ const isBounded = @import("../bounded.zig").isBounded;
 const mysql = @import("wire/mysql.zig");
 const rsql = @import("rsql.zig");
 const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const isBlob = rsql.isBlob;
 
 /// MySQL: character set 63 is `binary`, a column of bytes, not text. Numbers
@@ -124,7 +125,7 @@ fn readText(len: ?u32, source: anytype, destination: []u8) ![]const u8 {
     return destination[0..n];
 }
 
-fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, out: *rsql.SessionHead) !?session_head.Head {
+fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, out: *rsql.SessionHead) !?session_state.State {
     const Ref = @FieldType(rsql.SessionHead, "ref");
     var ref: Ref = undefined;
     if ((try readText(try nextValue(source), source, &ref)).len != ref.len) return error.CorruptStore;
@@ -134,7 +135,7 @@ fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, 
     return readState(kinds[3], try nextValue(source), source);
 }
 
-fn readState(kind: Kind, len: ?u32, source: anytype) !?session_head.Head {
+fn readState(kind: Kind, len: ?u32, source: anytype) !?session_state.State {
     const n = len orelse return null;
     var bytes: [session_head.encoding.max_bytes]u8 = undefined;
     if (kind != .bytes or n > bytes.len) return error.CorruptStore;

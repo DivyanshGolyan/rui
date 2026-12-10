@@ -1,5 +1,5 @@
 const connection = @import("../../connection.zig");
-const session_head = @import("../../session_head.zig");
+const session_state = @import("../../session_state.zig");
 const std = @import("std");
 const required_settings = @import("../../required_settings.zig");
 const model_attempt = @import("model_attempt.zig");
@@ -1633,7 +1633,7 @@ const CancelChunk = struct {
             answered.counts[@intFromBool(background)] += 1;
         }
 
-        fn event(answered: *const Answered, background: bool) session_head.Event {
+        fn event(answered: *const Answered, background: bool) session_state.Event {
             return .{ .call_answered = .{ .operation = answered.operation, .background = background, .count = answered.counts[@intFromBool(background)] } };
         }
     };

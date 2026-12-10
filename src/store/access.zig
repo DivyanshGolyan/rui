@@ -22,14 +22,14 @@ pub const Failure = engine.Failure;
 pub const Positions = struct {
     head: rsql.SessionHead,
     taken: u64 = 0,
-    claim: session_head.Claim = .unread,
+    claim: session_state.Claim = .unread,
     encoded: session_head.encoding.Bytes = undefined,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
     }
 
-    pub fn event(self: *Positions, stated: ?session_head.Event) void {
+    pub fn event(self: *Positions, stated: ?session_state.Event) void {
         self.change(.{ .stated = stated orelse return });
     }
 
@@ -41,7 +41,7 @@ pub const Positions = struct {
         self.change(.check);
     }
 
-    fn change(self: *Positions, next: session_head.Claim.Change) void {
+    fn change(self: *Positions, next: session_state.Claim.Change) void {
         self.claim = self.claim.after(next);
     }
 
@@ -679,17 +679,17 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
 
         noinline fn deriveHeads(a: *Self) Error!void {
             if (comptime reads_only or mode == .single) return;
-            var claims: [max_claims]session_head.Claim = undefined;
+            var claims: [max_claims]session_state.Claim = undefined;
             for (a.claims[0..a.claimed], claims[0..a.claimed]) |*held, *claim| claim.* = held.claim;
             var places: [max_claims]usize = undefined;
-            const count = session_head.Claim.unfolded(claims[0..a.claimed], &places);
+            const count = session_state.Claim.unfolded(claims[0..a.claimed], &places);
             var ids: [max_claims]change_ring.Id = undefined;
             for (places[0..count], ids[0..count]) |at, *id| id.* = a.claims[at].head.ref;
             if (count == 0) return;
             var derived: session_facts.Derived = undefined;
             derived.queue(a, ids[0..count]);
             try a.stepQueued();
-            var heads: [max_claims]session_head.Head = undefined;
+            var heads: [max_claims]session_state.State = undefined;
             try derived.found(heads[0..count]);
             for (places[0..count], heads[0..count]) |at, head| a.claims[at].change(.{ .derived = head });
         }

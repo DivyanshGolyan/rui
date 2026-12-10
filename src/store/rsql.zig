@@ -3,6 +3,7 @@ const std = @import("std");
 const change_ring = @import("../change_ring.zig");
 const row_value = @import("row_value.zig");
 const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const schema = @import("schema.zig");
 const provider_name = @import("../provider_name.zig");
 const provider_route = @import("../provider_route.zig");
@@ -249,15 +250,15 @@ pub const HeadsRead = struct {
     pub const capacity = 16;
 
     refs: [capacity]change_ring.Id = undefined,
-    states: [capacity]?session_head.Head = undefined,
+    states: [capacity]?session_state.State = undefined,
     count: u8 = 0,
     oldest: u8 = 0,
 
-    pub fn recordInto(heads: ?*HeadsRead, ref: *const change_ring.Id, state: ?session_head.Head) void {
+    pub fn recordInto(heads: ?*HeadsRead, ref: *const change_ring.Id, state: ?session_state.State) void {
         (heads orelse return).record(ref, state);
     }
 
-    pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, state: ?session_head.Head) void {
+    pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, state: ?session_state.State) void {
         for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
             place.* = state;
             return;
@@ -273,11 +274,11 @@ pub const HeadsRead = struct {
         return null;
     }
 
-    pub const Found = struct { state: ?session_head.Head };
+    pub const Found = struct { state: ?session_state.State };
 
     pub fn tell(heads: ?*const HeadsRead, touched: *change_ring.Touched) void {
         const read = heads orelse return;
-        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.know(ref, session_head.openActions(state));
+        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.know(ref, session_state.openActions(state));
     }
 };
 
