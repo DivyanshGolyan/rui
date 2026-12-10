@@ -320,7 +320,7 @@ pub fn send(status: ?Say, in_flight: bool) Send {
     return if (said.words.len == 0) .{} else if (in_flight) .{ .progress = said } else .{ .needs = said };
 }
 
-pub const facts_bytes = @import("model_capability.zig").max_model_bytes + @import("connection.zig").max_name_bytes + session_line.ellipsis.len + session_line.max_effort_bytes + 3 * " · ".len + @import("session_archive.zig").State.longest_badge;
+pub const facts_bytes = @import("model_capability.zig").max_model_bytes + @import("connection.zig").max_name_bytes + text_cut.max_mark_bytes + session_line.max_effort_bytes + 3 * " · ".len + @import("session_archive.zig").State.longest_badge;
 
 pub const facts_right_bytes = @max(session_line.Context.footer_bytes, @import("protocol.zig").max_workspace_bytes + 1);
 
@@ -517,16 +517,14 @@ pub fn marker(buffer: *[marker_bytes]u8, new_entries: u64) []const u8 {
 }
 
 pub const title_name_bytes = 80;
-pub const name_bytes = TerminalText.max_bytes_per_byte * title_name_bytes + session_line.ellipsis.len;
+pub const name_bytes = TerminalText.max_bytes_per_byte * title_name_bytes;
 pub const title_bytes = name_bytes + " · rui · ".len + 20 + " needs you".len;
 
 pub fn name(buffer: *[name_bytes]u8, session: []const u8) []const u8 {
     var out = std.Io.Writer.fixed(buffer);
-    const cut = utf8_validation.scalarStart(session, @min(session.len, title_name_bytes));
     var text: TerminalText = .{ .mode = .label };
-    text.feed(&out, session[0..cut]) catch unreachable;
+    text.feed(&out, session_line.cut(title_name_bytes, session).slice()) catch unreachable;
     text.finish(&out) catch unreachable;
-    if (cut < session.len) out.writeAll(session_line.ellipsis) catch unreachable;
     return out.buffered();
 }
 
@@ -629,7 +627,7 @@ test "the title leads with the Session, says how many need the person, and never
     const long = comptime repeat("é", 60);
     const cut = title(&buffer, long, 0);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
-    try std.testing.expectEqualStrings(comptime repeat("é", 40) ++ "… · rui", cut);
+    try std.testing.expectEqualStrings(comptime repeat("é", 38) ++ "… · rui", cut);
     const worst = title(&buffer, &(@as([200]u8, @splat(0x1b))), std.math.maxInt(u64));
     try std.testing.expect(std.mem.endsWith(u8, worst, "… · rui · 18446744073709551615 needs you"));
     var shown: Title = .{};
@@ -702,7 +700,7 @@ test "footer spans identify only whole model and effort words across widths effo
         const fitted = factsSpans(&buffer, .{ .model = "model", .effort = .low }, null, width, .unicode, .unicode);
         for (fitted.spans[0..fitted.len]) |span| if (span.field) |field| {
             if (field == .effort) try std.testing.expectEqualStrings("low", span.text) else {
-                try std.testing.expect(std.mem.eql(u8, span.text, "model") or std.mem.endsWith(u8, span.text, session_line.ellipsis));
+                try std.testing.expect(std.mem.eql(u8, span.text, "model") or std.mem.endsWith(u8, span.text, @import("first_line.zig").ellipsis));
             }
         };
         try std.testing.expect(session_line.cells(fitted.text, .unicode) <= width);

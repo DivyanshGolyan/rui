@@ -25,7 +25,7 @@ pub const Line = struct {
 };
 
 pub const Clock = union(enum) {
-    ellipsis,
+    ongoing,
     elapsed: u64,
     retry: struct { attempt: u64, seconds: u64 },
 };
@@ -39,7 +39,7 @@ const looks = std.enums.EnumArray(session_work.Kind, ?Look).init(.{
     .retrying = .{ .tone = .attention, .words = "Provider error", .clock = .retry },
     .bash = .{ .words = "Running a command", .clock = .elapsed },
     .approval = .{ .tone = .attention, .words = "Needs approval", .clock = .elapsed },
-    .stopping = .{ .marked = false, .tone = .quiet, .words = "Stopping", .clock = .ellipsis },
+    .stopping = .{ .marked = false, .tone = .quiet, .words = "Stopping", .clock = .ongoing },
     .finished = null,
     .failed = null,
     .stopped = null,
@@ -60,7 +60,7 @@ fn markOf(kind: session_work.Kind, look: Look) []const u8 {
 
 pub const stopping: Line = line: {
     const look = looks.get(.stopping).?;
-    break :line .{ .mark = markOf(.stopping, look), .tone = look.tone, .words = look.words, .clock = .ellipsis };
+    break :line .{ .mark = markOf(.stopping, look), .tone = look.tone, .words = look.words, .clock = .ongoing };
 };
 
 pub fn ofWork(words: *[max_words_bytes]u8, work: *const session_work.Work, now_ms: u64) ?Line {
@@ -114,7 +114,7 @@ pub const Form = enum { conversation, row };
 pub fn clockText(buffer: *[max_clock_bytes]u8, clock: Clock, form: Form, script: Script) []const u8 {
     const set = glyphs.get(script);
     return switch (clock) {
-        .ellipsis => set.ellipsis,
+        .ongoing => glyphs.text(script == .unicode, "…"),
         .elapsed => |seconds| if (form == .row) "" else elapsed: {
             var span: [max_span_bytes]u8 = undefined;
             break :elapsed std.fmt.bufPrint(buffer, " {s} {s}", .{ set.dot, duration_text.two(&span, seconds) }) catch unreachable;
@@ -151,7 +151,7 @@ pub fn fit(buffer: *[max_clock_bytes]u8, line: Line, width: usize, script: Scrip
 pub fn fitWords(words: []const u8, clock: []const u8, room: usize, script: Script, method: Method) Words {
     const clock_cells = text_cut.cells(clock, method);
     if (text_cut.cells(words, method) + clock_cells <= room) return .{ .words = .{ .kept = words }, .clock = clock };
-    const mark_cells = text_cut.cells(glyphs.get(script).ellipsis, method);
+    const mark_cells = text_cut.markCells(script, method);
     const kept_clock = if (min_words_cells + mark_cells + clock_cells <= room) clock else "";
     return .{ .words = text_cut.fit(words, room -| text_cut.cells(kept_clock, method), .head, script, method), .clock = kept_clock };
 }
@@ -216,7 +216,7 @@ test "SUI-48 work line presents every work state" {
     const host_stopping = of(&test_words, &.{ .stopping = .{ .since = 1 } }, 7, test_now_ms).?;
     try std.testing.expectEqualStrings(stopping.words, host_stopping.words);
     try std.testing.expectEqual(stopping.tone, host_stopping.tone);
-    try std.testing.expectEqual(Clock.ellipsis, host_stopping.clock);
+    try std.testing.expectEqual(Clock.ongoing, host_stopping.clock);
     try std.testing.expectEqualStrings("◌ Queued · 0s", try conversation(retry, retry.retrying.due_at_ms));
     try std.testing.expectEqualStrings("◌ Queued · 6s", try conversation(retry, retry.retrying.due_at_ms + 5_999));
     try std.testing.expectEqualStrings("◝ Thinking · 0s", try conversation(.{ .working = .{ .since = test_now_s + 3 } }, test_now_ms));

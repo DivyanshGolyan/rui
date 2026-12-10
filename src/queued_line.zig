@@ -24,13 +24,7 @@ pub fn local(text: []const u8, has_image: bool) Line {
     return session_line.plain(session_line.max_line_bytes, joined);
 }
 
-const max_mark_bytes = max: {
-    var bytes = 0;
-    for (glyphs.table.values) |set| bytes = @max(bytes, set.ellipsis.len);
-    break :max bytes;
-};
-
-pub const bubble_capacity = std.fmt.count("{d} · ", .{std.math.maxInt(u64)}) + session_line.max_line_bytes + max_mark_bytes;
+pub const bubble_capacity = std.fmt.count("{d} · ", .{std.math.maxInt(u64)}) + session_line.max_line_bytes + text_cut.max_mark_bytes;
 
 pub fn bubbleText(buffer: *[bubble_capacity]u8, line: []const u8, count: u64, width: usize, script: glyphs.Script, method: Method) []const u8 {
     std.debug.assert(count != 0 and line.len <= session_line.max_line_bytes);
