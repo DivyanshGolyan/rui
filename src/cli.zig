@@ -6300,7 +6300,7 @@ test "Host selection round trips every Store placement and interface through def
             try binding.model.set("test-model");
             var unserved: LaunchFixture = .{ .scenario = .already_ready, .openai = false, .store_identity = if (kind == .mysql) mysql_identity else null };
             const fresh: new_session_selection.Snapshot = .{ .intent = .{}, .defaults = .{} };
-            startSelectedOverviewHost(init, dir, &fresh, .{ .binding = binding, .remembered = false }, &readiness, &.{}, unserved.ops(), result);
+            startSelectedOverviewHost(init, dir, &fresh, .{ .resolved = binding }, &readiness, &.{}, unserved.ops(), result);
             try std.testing.expectEqual(host_launch.Result.Cause.Kind.provider_unserved, result.outcome.failed.cause.kind);
             try std.testing.expectEqualStrings(dir, result.outcome.failed.store.slice());
         }
