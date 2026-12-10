@@ -53,6 +53,7 @@ const line_intake = @import("line_intake.zig");
 const line_wire = @import("line_wire.zig");
 const signal_stack = @import("signal_stack.zig");
 const intake_transitions = @import("intake_transitions.zig");
+const intake_worker = @import("intake_worker.zig");
 const intake_wait = @import("intake_wait.zig");
 const test_poll = @import("test_poll");
 const ExecutionSlot = server_execution.ExecutionSlot;
@@ -218,7 +219,7 @@ const Intake = struct {
         accepted_at_ns: u64,
         deadline: i128,
         state: State = .header,
-        job: enum { receive, prepare, fill, cleanup } = .prepare,
+        job: intake_worker.Job = .prepare,
         header_bytes: std.ArrayList(u8) = .empty,
         input: std.ArrayList(u8) = .empty,
         route: ?Route = null,
@@ -349,12 +350,7 @@ const Intake = struct {
                 buffer.len;
             if (@as(i128, nowNs(self.owner.facts.io)) >= self.deadline) return error.TransferInactive;
             const result = std.c.read(self.fd, &buffer, @intCast(wanted));
-            if (result < 0) switch (std.posix.errno(result)) {
-                .AGAIN, .INTR => return,
-                else => return error.ReadFailed,
-            };
-            if (result == 0) return error.UnexpectedEndOfBody;
-            const bytes = buffer[0..@intCast(result)];
+            const bytes = buffer[0 .. try readCount(result, std.posix.errno(result)) orelse return];
             var consumed: usize = 0;
             if (self.state == .header) consumed = try self.readHeader(bytes) orelse return;
             if (self.state == .body) try self.readBody(bytes[consumed..]);
@@ -430,7 +426,7 @@ const Intake = struct {
 
         fn readBody(self: *Exchange, bytes: []const u8) !void {
             if (self.route != .host_info)
-                self.deadline = @as(i128, nowNs(self.owner.facts.io)) + 60 * std.time.ns_per_s;
+                self.deadline = @as(i128, nowNs(self.owner.facts.io)) + intake_transitions.Exchange.body_inactivity_ns;
             var consumed: usize = 0;
             if (self.route == .message) {
                 consumed = try self.receiveEnvironment(bytes);
@@ -459,13 +455,9 @@ const Intake = struct {
             if (@as(i128, nowNs(self.owner.facts.io)) >= self.deadline) return error.TransferInactive;
             const room = self.environment.?.room()[self.environment_received..];
             const result = std.c.read(self.fd, room.ptr, room.len);
-            if (result < 0) switch (std.posix.errno(result)) {
-                .AGAIN, .INTR => return,
-                else => return error.ReadFailed,
-            };
-            if (result == 0) return error.UnexpectedEndOfBody;
-            self.deadline = @as(i128, nowNs(self.owner.facts.io)) + 60 * std.time.ns_per_s;
-            self.environment_received += @intCast(result);
+            const count = try readCount(result, std.posix.errno(result)) orelse return;
+            self.deadline = @as(i128, nowNs(self.owner.facts.io)) + intake_transitions.Exchange.body_inactivity_ns;
+            self.environment_received += count;
             if (self.environmentRemaining() == 0) try self.checkEnvironment();
         }
 
@@ -605,18 +597,25 @@ const Intake = struct {
             defer worker.mutex.unlock(self.facts.io);
             if (worker.state == .done) {
                 const exchange = worker.exchange.?;
-                if (worker.failure) |err| {
-                    if (exchange.job != .fill) exchange.fail(err) else {
+                const finished: intake_worker.Finished = .{
+                    .state = exchange.state,
+                    .job = exchange.job,
+                    .failure = worker.failure,
+                    .outcome = worker.outcome,
+                    .now_ns = nowNs(self.facts.io),
+                    .deadline = exchange.deadline,
+                };
+                switch (finished.collect()) {
+                    .refuse => |err| exchange.fail(err),
+                    .fill_failed => |err| {
                         if (self.store.isFenced()) self.lifecycle.fenceDispatch("reply content", err);
                         exchange.apply(.retire);
-                    }
-                } else {
-                    exchange.apply(worker.outcome);
-                    if (exchange.job == .receive) {
-                        if (exchange.state == .ready) exchange.job = .prepare;
-                        if (exchange.state == .body)
-                            exchange.deadline = @as(i128, nowNs(self.facts.io)) + 60 * std.time.ns_per_s;
-                    }
+                    },
+                    .settle => |settled| {
+                        exchange.apply(settled.event);
+                        exchange.job = settled.job;
+                        exchange.deadline = settled.deadline;
+                    },
                 }
                 if (exchange.state == .retired) exchange.finishRetirement();
                 worker.failure = null;
@@ -624,18 +623,16 @@ const Intake = struct {
                 worker.apply(.collect);
             }
             if (worker.state != .idle) continue;
-            var next: ?*Exchange = null;
-            for (self.exchanges.items) |exchange| {
-                const control = if (exchange.route) |route| route.isControl() else false;
-                if (control != (worker_index == 1)) continue;
-                if (exchange.state == .retired and nowNs(self.facts.io) >= exchange.cleanup_retry_at) {
-                    if (next == null) next = exchange;
-                    continue;
-                }
-                if (exchange.state != .ready) continue;
-                if (Route.atomicOnly(exchange.route)) continue;
-                if (next == null) next = exchange;
-            }
+            const now = nowNs(self.facts.io);
+            const next = for (self.exchanges.items) |exchange| {
+                const claim: intake_worker.Claim = .{
+                    .control = if (exchange.route) |route| route.isControl() else false,
+                    .state = exchange.state,
+                    .cleanup_retry_at = exchange.cleanup_retry_at,
+                    .atomic_only = Route.atomicOnly(exchange.route),
+                };
+                if (claim.claimable(worker_index == 1, now)) break exchange;
+            } else null;
             if (next) |exchange| {
                 const handoff = .{ .io = self.facts.io, .exchange = exchange, .worker = worker };
                 if (!self.lifecycle.handOff(handoff, handOffWorker)) continue;
@@ -884,6 +881,29 @@ test "an accept with no client is none, one out of descriptors or memory waits f
     inline for (.{ .AGAIN, .INTR, .CONNABORTED }) |err| try std.testing.expectEqual(error.NoClient, acceptFailure(err));
     inline for (.{ .MFILE, .NFILE, .NOBUFS, .NOMEM }) |err| try std.testing.expectEqual(error.AcceptCapacity, acceptFailure(err));
     inline for (.{ .BADF, .INVAL, .NOTSOCK }) |err| try std.testing.expectEqual(error.IntakeAcceptFailed, acceptFailure(err));
+}
+
+fn readCount(result: isize, err: std.posix.E) error{ ReadFailed, UnexpectedEndOfBody }!?usize {
+    if (result > 0) return @intCast(result);
+    if (result == 0) return error.UnexpectedEndOfBody;
+    return switch (err) {
+        .AGAIN, .INTR => null,
+        else => error.ReadFailed,
+    };
+}
+
+test "an intake read takes the bytes it got, waits on a retryable errno, ends at a closed peer, and fails on any other errno" {
+    const Row = struct { result: isize, err: std.posix.E = .SUCCESS, want: error{ ReadFailed, UnexpectedEndOfBody }!?usize };
+    for ([_]Row{
+        .{ .result = 1, .want = 1 },
+        .{ .result = 4096, .want = 4096 },
+        .{ .result = 0, .want = error.UnexpectedEndOfBody },
+        .{ .result = -1, .err = .AGAIN, .want = null },
+        .{ .result = -1, .err = .INTR, .want = null },
+        .{ .result = -1, .err = .CONNRESET, .want = error.ReadFailed },
+        .{ .result = -1, .err = .BADF, .want = error.ReadFailed },
+        .{ .result = -1, .err = .SUCCESS, .want = error.ReadFailed },
+    }) |row| try std.testing.expectEqual(row.want, readCount(row.result, row.err));
 }
 
 fn setNonblocking(fd: std.posix.fd_t) !void {
@@ -3444,7 +3464,7 @@ test "readable ingress cannot cross its header or body deadline" {
                     try exchange.read();
                     try std.testing.expectEqual(.ready, exchange.state);
                     try std.testing.expectEqual(route.kind(), std.meta.activeTag(exchange.request.?.*));
-                    const expected = if (route == .host_info) deadline else Clock.nanoseconds + 60 * std.time.ns_per_s;
+                    const expected = if (route == .host_info) deadline else Clock.nanoseconds + intake_transitions.Exchange.body_inactivity_ns;
                     try std.testing.expectEqual(@as(i128, expected), exchange.deadline);
                 }
             }
