@@ -283,10 +283,10 @@ def _clike(source, *, raw_strings, regexes, templates):
                 body = True
             i += len(last)
         else:
-            if c in "([" or (c == "<" and exported and not declared and not body):
+            if c in "([" or (c == "<" and exported and not declared and not body and nest == angle):
                 nest += 1
                 angle += c == "<"
-            elif c in ")]" or (c == ">" and angle and source[i - 1] != "="):
+            elif c in ")]" or (c == ">" and angle and nest == angle and source[i - 1] != "="):
                 nest = max(nest - 1, 0)
                 angle -= c == ">"
             elif c == "{":
@@ -297,7 +297,7 @@ def _clike(source, *, raw_strings, regexes, templates):
                 stack.pop()
             elif c == ";" and not stack and not nest:
                 exported = body = declared = False
-            elif c == "=" and source.startswith("=>", i) and not declared:
+            elif c == "=" and source.startswith("=>", i) and not declared and not angle:
                 body = True
             last = c
             i += 1
