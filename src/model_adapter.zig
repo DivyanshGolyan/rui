@@ -5545,7 +5545,7 @@ fn expectMemoStoreCancelForTesting(setup: *PreparationTestSetup, session: []cons
     try std.testing.expect(memos.held(session) == null);
     try std.testing.expectEqual(@as(u64, 0), memos.bytes);
     var name_buffer: [64]u8 = undefined;
-    for (0..memos.entries.len) |slot| {
+    for (0..memos.entries().len) |slot| {
         const name = try named_scratch.NumericName.@"history-memo".format(&name_buffer, slot + 1, 1);
         try std.testing.expectError(error.FileNotFound, setup.tmp.dir.access(std.testing.io, name, .{}));
     }

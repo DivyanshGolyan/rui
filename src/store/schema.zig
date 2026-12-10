@@ -2145,7 +2145,7 @@ test "schema 80 creator migration retains all prior session facts and backfills 
         for (tables) |table| {
             if (!std.mem.eql(u8, table.name, "session")) continue;
             for (table.columns) |column| {
-                if (std.mem.eql(u8, column.name, "updated_at") or std.mem.eql(u8, column.name, "head") or std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
+                if (std.mem.eql(u8, column.name, "updated_at") or std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
                     std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane") or
                     std.mem.eql(u8, column.name, "pin_command_key") or std.mem.eql(u8, column.name, "compaction_default_derived") or
                     std.mem.startsWith(u8, column.name, "import_")) continue;
@@ -2371,7 +2371,7 @@ fn isStampIndex(comptime index: Index) bool {
     return false;
 }
 
-pub const drop_import_ordinal_for_testing: []const u8 = "ALTER TABLE session DROP COLUMN head;DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
+pub const drop_import_ordinal_for_testing: []const u8 = "DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
 
 pub const unstamp_for_testing = blk: {
     @setEvalBranchQuota(objects_quota);
@@ -2562,6 +2562,13 @@ test "the import-ordinal step adds one nullable column and leaves every saved mo
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_call WHERE import_ordinal=0"));
 }
 
+fn stepStartingWith(comptime first: []const u8) usize {
+    for (migrations, 0..) |candidate, index| {
+        if (candidate.sqlite.len != 0 and std.mem.startsWith(u8, candidate.sqlite[0], first)) return index;
+    }
+    @compileError("no migration step starts with " ++ first);
+}
+
 test "the session_state step gives every saved Session one row with its position, open Turn and open Actions" {
     var raw: ?*c.sqlite3 = null;
     defer _ = c.sqlite3_close(raw);
@@ -2570,8 +2577,9 @@ test "the session_state step gives every saved Session one row with its position
     try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
-    const step = migrations[128 - migration_baseline];
-    for (migrations[0 .. 128 - migration_baseline]) |earlier| try applySqliteStep(database, earlier);
+    const at = comptime stepStartingWith("CREATE TABLE session_state(");
+    const step = migrations[at];
+    for (migrations[0..at]) |earlier| try applySqliteStep(database, earlier);
     const sessions = try sqlite.pragmaInt(database, "SELECT count(*) FROM session");
     try std.testing.expect(sessions > 0);
     try sqlite.exec(database, "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,resolved_at=NULL " ++
@@ -2585,12 +2593,30 @@ test "the session_state step gives every saved Session one row with its position
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE open_call_id>0"));
 }
 
+test "the detail step keeps an idle head as an idle detail and leaves every other Session for the open-time check" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    const at = comptime stepStartingWith("ALTER TABLE session_state ADD COLUMN detail");
+    for (migrations[0..at]) |earlier| try applySqliteStep(database, earlier);
+    try sqlite.exec(database, "UPDATE session SET head=X'030000' WHERE session_ref='d8mv7p'");
+    try sqlite.exec(database, "UPDATE session SET head=X'0301000000000000000000' WHERE session_ref='brhkcj'");
+    try applySqliteStep(database, migrations[at]);
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE session_ref='d8mv7p' AND detail='{\"v\":1}'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE detail IS NOT NULL"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_table_info('session') WHERE name='head'"));
+}
+
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
     const rebuilt = [_]struct { name: []const u8, step: u32 }{
         .{ .name = "admission", .step = 118 },
         .{ .name = "context_capture", .step = 118 },
         .{ .name = "action_value", .step = 118 },
-        .{ .name = "turn", .step = 129 },
+        .{ .name = "turn", .step = 130 },
         .{ .name = "session", .step = 119 },
         .{ .name = "session_revision", .step = 120 },
         .{ .name = "conversation_entry", .step = 120 },

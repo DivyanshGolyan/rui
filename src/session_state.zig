@@ -1,5 +1,217 @@
 const std = @import("std");
-const session_head = @import("session_head.zig");
+const readiness_rule = @import("readiness_rule.zig");
+const turn_policy = @import("turn_policy.zig");
+
+pub const State = struct {
+    turn: ?Turn = null,
+    open_actions: u64 = 0,
+    queue: ?Queue = null,
+
+    pub const idle: State = .{};
+};
+
+pub const Queue = struct { first: u64, last: u64 };
+
+pub const Turn = struct {
+    id: u64,
+    first_admission: u64,
+    input_cutoff: u64,
+    facts: readiness_rule.Turn,
+};
+
+pub const Event = union(enum) {
+    turn_opened: struct { turn: u64, first_admission: u64, input_cutoff: u64, operation: u64, retry_start: bool },
+    turn_continued: struct { input_cutoff: u64, operation: u64 },
+    turn_closed,
+    operation_opened: struct { turn: u64, operation: u64, response: bool },
+    attempt_started: struct { operation: u64, attempt_ordinal: u64 },
+    retry_scheduled: struct { operation: u64, due_at_ms: u64 },
+    resolved: struct { operation: u64, code: ?turn_policy.Resolution },
+    call_proposed: struct { operation: u64 },
+    call_recorded: struct { operation: u64, rejected: bool },
+    call_bound: struct { operation: u64 },
+    call_answered: struct { operation: u64, background: bool, count: u64 = 1 },
+    call_backgrounded: struct { operation: u64 },
+    continuation_recorded: struct { turn: u64 },
+    turn_selected: struct { turn: u64 },
+    input_admitted: struct { admission: u64 },
+    inputs_taken: struct { through: u64 },
+};
+
+pub fn proposed(operation: u64, call: bool) ?Event {
+    return if (call) .{ .call_proposed = .{ .operation = operation } } else null;
+}
+
+pub fn transition(state: State, event: Event) State {
+    var next = state;
+    switch (event) {
+        .turn_opened => |opened| next.turn = .{
+            .id = opened.turn,
+            .first_admission = opened.first_admission,
+            .input_cutoff = opened.input_cutoff,
+            .facts = .{ .operation = opened.operation, .continues = false, .selected = false, .retry_start = opened.retry_start, .responded = false, .current = null },
+        },
+        .turn_continued => |continued| if (next.turn) |*turn| {
+            turn.input_cutoff = continued.input_cutoff;
+            turn.facts.operation = continued.operation;
+            turn.facts.continues = false;
+            turn.facts.current = null;
+        },
+        .turn_closed => next.turn = null,
+        .operation_opened => |opened| if (next.turn) |*turn| if (turn.id == opened.turn) {
+            if (opened.response) turn.facts.responded = true;
+            if (turn.facts.operation == opened.operation) turn.facts.current = .{
+                .own = true,
+                .resolution = .unresolved,
+                .retry_due_at_ms = 0,
+                .attempt_ordinal = 1,
+                .proposals = 0,
+                .calls = 0,
+                .unanswered = 0,
+                .unbound = 0,
+            };
+        },
+        .attempt_started => |started| if (currentOf(&next, started.operation)) |current| {
+            current.attempt_ordinal = started.attempt_ordinal;
+            current.retry_due_at_ms = 0;
+        },
+        .retry_scheduled => |scheduled| if (currentOf(&next, scheduled.operation)) |current| {
+            current.retry_due_at_ms = scheduled.due_at_ms;
+        },
+        .resolved => |resolved| if (currentOf(&next, resolved.operation)) |current| {
+            current.resolution = .{ .resolved = resolved.code };
+            current.retry_due_at_ms = null;
+        },
+        .call_proposed => |call| if (currentOf(&next, call.operation)) |current| {
+            current.proposals += 1;
+            current.unanswered += 1;
+            current.unbound += 1;
+        },
+        .call_recorded => |recorded| if (currentOf(&next, recorded.operation)) |current| {
+            current.calls += 1;
+            if (recorded.rejected) {
+                current.unanswered -|= 1;
+                current.unbound -|= 1;
+            }
+        },
+        .call_bound => |bound| {
+            next.open_actions += 1;
+            if (currentOf(&next, bound.operation)) |current| current.unbound -|= 1;
+        },
+        .call_answered => |call| {
+            next.open_actions -|= call.count;
+            if (!call.background) if (currentOf(&next, call.operation)) |current| {
+                current.unanswered -|= call.count;
+            };
+        },
+        .call_backgrounded => |call| if (currentOf(&next, call.operation)) |current| {
+            current.unanswered -|= 1;
+        },
+        .continuation_recorded => |recorded| if (next.turn) |*turn| if (turn.id == recorded.turn) {
+            if (turn.facts.current) |current| {
+                if (readiness_rule.continuesWithoutInput(current)) turn.facts.continues = true;
+            }
+        },
+        .turn_selected => |selected| if (next.turn) |*turn| if (turn.id == selected.turn) {
+            turn.facts.selected = true;
+        },
+        .input_admitted => |admitted| next.queue = if (next.queue) |queue|
+            .{ .first = @min(queue.first, admitted.admission), .last = @max(queue.last, admitted.admission) }
+        else
+            .{ .first = admitted.admission, .last = admitted.admission },
+        .inputs_taken => |taken| if (next.queue) |queue| if (queue.last <= taken.through) {
+            next.queue = null;
+        },
+    }
+    return next;
+}
+
+pub fn knows(state: State, event: Event) bool {
+    const taken = switch (event) {
+        .inputs_taken => |taken| taken,
+        else => return true,
+    };
+    const queue = state.queue orelse return true;
+    return queue.last <= taken.through or queue.first > taken.through;
+}
+
+pub fn openActions(state: ?State) ?bool {
+    return if (state) |known| known.open_actions != 0 else null;
+}
+
+fn currentOf(state: *State, operation: u64) ?*readiness_rule.Current {
+    const turn = if (state.turn) |*turn| turn else return null;
+    if (turn.facts.operation != operation) return null;
+    return if (turn.facts.current) |*current| current else null;
+}
+
+pub const Claim = union(enum) {
+    unread,
+    unread_moved,
+    underived,
+    folded: Folded,
+    forgotten,
+    derived: State,
+    checking: State,
+
+    pub const Folded = struct { stored: State, state: State };
+
+    pub const Change = union(enum) { stated: Event, forget, check, derived: State };
+
+    pub const Write = union(enum) { keep, set: State, derive };
+
+    pub fn of(read: bool, stored: ?State) Claim {
+        if (!read) return .unread;
+        const state = stored orelse return .underived;
+        return .{ .folded = .{ .stored = state, .state = state } };
+    }
+
+    pub fn after(claim: Claim, change: Change) Claim {
+        return switch (change) {
+            .derived => |state| switch (claim) {
+                .checking => |stored| .{ .folded = .{ .stored = stored, .state = state } },
+                else => .{ .derived = state },
+            },
+            .check => switch (claim) {
+                .folded => |folded| .{ .checking = folded.stored },
+                else => claim,
+            },
+            .forget => if (claim == .underived) .underived else .forgotten,
+            .stated => |event| switch (claim) {
+                .unread => .unread_moved,
+                .folded => |folded| if (knows(folded.state, event)) .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } } else .forgotten,
+                .derived => |state| if (knows(state, event)) .{ .derived = transition(state, event) } else .forgotten,
+                .unread_moved, .underived, .forgotten, .checking => claim,
+            },
+        };
+    }
+
+    pub fn unfolded(claims: []const Claim, places: []usize) usize {
+        var count: usize = 0;
+        for (claims, 0..) |claim, at| if (claim.write() == .derive) {
+            places[count] = at;
+            count += 1;
+        };
+        return count;
+    }
+
+    pub fn openActions(claim: Claim) ?bool {
+        return switch (claim) {
+            .folded => |folded| folded.state.open_actions != 0,
+            .derived => |state| state.open_actions != 0,
+            .unread, .unread_moved, .underived, .forgotten, .checking => null,
+        };
+    }
+
+    pub fn write(claim: Claim) Write {
+        return switch (claim) {
+            .unread => .keep,
+            .unread_moved, .underived, .forgotten, .checking => .derive,
+            .folded => |folded| if (std.meta.eql(folded.state, folded.stored)) .keep else .{ .set = folded.state },
+            .derived => |state| .{ .set = state },
+        };
+    }
+};
 
 pub const Open = struct {
     turn_id: u64,
@@ -9,28 +221,488 @@ pub const Open = struct {
     pub const none: Open = .{ .turn_id = 0, .call_id = 0, .action_count = 0 };
 };
 
-pub fn openOf(head: session_head.Head) Open {
-    const turn = head.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = head.open_actions };
+pub const detail = struct {
+    pub const version = 1;
+    pub const max_bytes = 768;
+    pub const idle_text = "{\"v\":1}";
+
+    pub const Bytes = struct {
+        buffer: [max_bytes]u8 = undefined,
+        len: usize = 0,
+
+        pub fn slice(bytes: *const Bytes) []const u8 {
+            return bytes.buffer[0..bytes.len];
+        }
+    };
+
+    pub fn encode(state: State) Bytes {
+        var out: Bytes = .{};
+        var writer: std.Io.Writer = .fixed(&out.buffer);
+        write(state, &writer) catch unreachable;
+        out.len = writer.end;
+        return out;
+    }
+
+    fn write(state: State, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{\"v\":{d}", .{version});
+        if (state.open_actions != 0) try w.print(",\"open_actions\":{d}", .{state.open_actions});
+        if (state.queue) |queue| try w.print(",\"queue\":{{\"first\":{d},\"last\":{d}}}", .{ queue.first, queue.last });
+        if (state.turn) |turn| {
+            const facts = turn.facts;
+            try w.print(",\"turn\":{{\"id\":{d},\"first_admission\":{d},\"input_cutoff\":{d},\"operation\":{d},\"continues\":{},\"selected\":{},\"retry_start\":{},\"responded\":{}", .{
+                turn.id, turn.first_admission, turn.input_cutoff, facts.operation, facts.continues, facts.selected, facts.retry_start, facts.responded,
+            });
+            if (facts.current) |current| {
+                try w.print(",\"current\":{{\"resolution\":\"{s}\"", .{resolutionName(current.resolution)});
+                if (current.retry_due_at_ms) |due| try w.print(",\"retry_due_at_ms\":{d}", .{due});
+                try w.print(",\"attempt\":{d},\"proposals\":{d},\"calls\":{d},\"unanswered\":{d},\"unbound\":{d}}}", .{
+                    current.attempt_ordinal, current.proposals, current.calls, current.unanswered, current.unbound,
+                });
+            }
+            try w.writeAll("}");
+        }
+        try w.writeAll("}");
+    }
+
+    const Stored = struct {
+        v: u64,
+        open_actions: u64 = 0,
+        queue: ?struct { first: u64, last: u64 } = null,
+        turn: ?struct {
+            id: u64,
+            first_admission: u64,
+            input_cutoff: u64,
+            operation: u64,
+            continues: bool,
+            selected: bool,
+            retry_start: bool,
+            responded: bool,
+            current: ?struct {
+                resolution: []const u8,
+                retry_due_at_ms: ?u64 = null,
+                attempt: u64,
+                proposals: u64,
+                calls: u64,
+                unanswered: u64,
+                unbound: u64,
+            } = null,
+        } = null,
+    };
+
+    pub fn decode(text: []const u8) ?State {
+        if (text.len > max_bytes) return null;
+        var scratch: [2 * max_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+        const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
+        if (stored.v != version) return null;
+        var state: State = .{ .open_actions = stored.open_actions };
+        if (stored.queue) |queue| {
+            if (queue.first == 0 or queue.first > queue.last) return null;
+            state.queue = .{ .first = queue.first, .last = queue.last };
+        }
+        if (stored.turn) |turn| state.turn = .{
+            .id = turn.id,
+            .first_admission = turn.first_admission,
+            .input_cutoff = turn.input_cutoff,
+            .facts = .{
+                .operation = turn.operation,
+                .continues = turn.continues,
+                .selected = turn.selected,
+                .retry_start = turn.retry_start,
+                .responded = turn.responded,
+                .current = if (turn.current) |current| .{
+                    .own = true,
+                    .resolution = resolutionOf(current.resolution) orelse return null,
+                    .retry_due_at_ms = current.retry_due_at_ms,
+                    .attempt_ordinal = current.attempt,
+                    .proposals = current.proposals,
+                    .calls = current.calls,
+                    .unanswered = current.unanswered,
+                    .unbound = current.unbound,
+                } else null,
+            },
+        };
+        return state;
+    }
+
+    fn resolutionName(resolution: readiness_rule.Resolution) []const u8 {
+        return switch (resolution) {
+            .unresolved => "unresolved",
+            .resolved => |code| if (code) |known| @tagName(known) else "other",
+        };
+    }
+
+    fn resolutionOf(name: []const u8) ?readiness_rule.Resolution {
+        if (std.mem.eql(u8, name, "unresolved")) return .unresolved;
+        if (std.mem.eql(u8, name, "other")) return .{ .resolved = null };
+        return .{ .resolved = turn_policy.Resolution.parse(name) orelse return null };
+    }
+};
+
+pub fn openOf(state: State) Open {
+    const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions };
     const calling = if (turn.facts.current) |current| current.resolution == .unresolved else false;
-    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = head.open_actions };
+    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions };
 }
 
-test "a Session's open Turn, model call and Action count come from its head" {
-    const Turn = session_head.Turn;
-    const unresolved: @import("readiness_rule.zig").Current = .{ .own = true, .resolution = .unresolved, .retry_due_at_ms = 0, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 };
+fn openState() State {
+    return transition(
+        transition(State.idle, .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = false } }),
+        .{ .operation_opened = .{ .turn = 5, .operation = 40, .response = true } },
+    );
+}
+
+fn currentFacts(state: State) readiness_rule.Current {
+    return state.turn.?.facts.current.?;
+}
+
+test "a Turn opens on its Operation, which starts unresolved at its first attempt once its row is written" {
+    const named = transition(State.idle, .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = true } });
+    try std.testing.expectEqual(@as(?readiness_rule.Current, null), named.turn.?.facts.current);
+    try std.testing.expect(named.turn.?.facts.retry_start);
+    const state = openState();
+    const current = currentFacts(state);
+    try std.testing.expect(current.resolution == .unresolved);
+    try std.testing.expectEqual(@as(?u64, 0), current.retry_due_at_ms);
+    try std.testing.expectEqual(@as(u64, 1), current.attempt_ordinal);
+    try std.testing.expect(state.turn.?.facts.responded);
+    const compaction = transition(named, .{ .operation_opened = .{ .turn = 5, .operation = 40, .response = false } });
+    try std.testing.expect(!compaction.turn.?.facts.responded);
+    try std.testing.expectEqual(@as(?Turn, null), transition(state, .turn_closed).turn);
+}
+
+test "Turn and Operation events for another Turn or another Operation leave the state as it was" {
+    const state = openState();
+    const others = [_]Event{
+        .{ .operation_opened = .{ .turn = 6, .operation = 40, .response = true } },
+        .{ .attempt_started = .{ .operation = 41, .attempt_ordinal = 2 } },
+        .{ .retry_scheduled = .{ .operation = 41, .due_at_ms = 9 } },
+        .{ .resolved = .{ .operation = 41, .code = .answer } },
+        .{ .call_proposed = .{ .operation = 41 } },
+        .{ .call_recorded = .{ .operation = 41, .rejected = false } },
+        .{ .call_backgrounded = .{ .operation = 41 } },
+        .{ .continuation_recorded = .{ .turn = 6 } },
+        .{ .turn_selected = .{ .turn = 6 } },
+    };
+    for (others) |event| try std.testing.expectEqual(state, transition(state, event));
+    for (others) |event| try std.testing.expectEqual(State.idle, transition(State.idle, event));
+}
+
+test "attempts, retries and resolutions move the current Operation" {
+    var state = transition(openState(), .{ .retry_scheduled = .{ .operation = 40, .due_at_ms = 900 } });
+    try std.testing.expectEqual(@as(?u64, 900), currentFacts(state).retry_due_at_ms);
+    state = transition(state, .{ .attempt_started = .{ .operation = 40, .attempt_ordinal = 2 } });
+    try std.testing.expectEqual(@as(?u64, 0), currentFacts(state).retry_due_at_ms);
+    try std.testing.expectEqual(@as(u64, 2), currentFacts(state).attempt_ordinal);
+    state = transition(state, .{ .resolved = .{ .operation = 40, .code = null } });
+    try std.testing.expectEqual(@as(?u64, null), currentFacts(state).retry_due_at_ms);
+    try std.testing.expectEqual(readiness_rule.Resolution{ .resolved = null }, currentFacts(state).resolution);
+}
+
+test "proposed calls count until each is rejected, or bound and answered in the foreground" {
+    const Step = struct { event: Event, proposals: u64, calls: u64, unanswered: u64, unbound: u64 };
+    const steps = [_]Step{
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 1, .calls = 0, .unanswered = 1, .unbound = 1 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 2, .calls = 0, .unanswered = 2, .unbound = 2 },
+        .{ .event = .{ .call_recorded = .{ .operation = 40, .rejected = true } }, .proposals = 2, .calls = 1, .unanswered = 1, .unbound = 1 },
+        .{ .event = .{ .call_recorded = .{ .operation = 40, .rejected = false } }, .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 1 },
+        .{ .event = .{ .call_bound = .{ .operation = 40 } }, .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 0 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = true } }, .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 0 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = false } }, .proposals = 2, .calls = 2, .unanswered = 0, .unbound = 0 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 3, .calls = 2, .unanswered = 1, .unbound = 1 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 4, .calls = 2, .unanswered = 2, .unbound = 2 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = true, .count = 2 } }, .proposals = 4, .calls = 2, .unanswered = 2, .unbound = 2 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = false, .count = 2 } }, .proposals = 4, .calls = 2, .unanswered = 0, .unbound = 2 },
+    };
+    var state = openState();
+    for (steps) |step| {
+        state = transition(state, step.event);
+        const current = currentFacts(state);
+        try std.testing.expectEqual(step.proposals, current.proposals);
+        try std.testing.expectEqual(step.calls, current.calls);
+        try std.testing.expectEqual(step.unanswered, current.unanswered);
+        try std.testing.expectEqual(step.unbound, current.unbound);
+    }
+}
+
+test "a Session counts its Actions from binding to resolution, through the Turn's end, and a call moved to the background keeps its Action open" {
+    const Step = struct { event: Event, open_actions: u64, unanswered: ?u64 };
+    const steps = [_]Step{
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .open_actions = 0, .unanswered = 1 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .open_actions = 0, .unanswered = 2 },
+        .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .open_actions = 0, .unanswered = 3 },
+        .{ .event = .{ .call_bound = .{ .operation = 40 } }, .open_actions = 1, .unanswered = 3 },
+        .{ .event = .{ .call_bound = .{ .operation = 40 } }, .open_actions = 2, .unanswered = 3 },
+        .{ .event = .{ .call_bound = .{ .operation = 40 } }, .open_actions = 3, .unanswered = 3 },
+        .{ .event = .{ .call_backgrounded = .{ .operation = 40 } }, .open_actions = 3, .unanswered = 2 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = false } }, .open_actions = 2, .unanswered = 1 },
+        .{ .event = .{ .call_answered = .{ .operation = 41, .background = false } }, .open_actions = 1, .unanswered = 1 },
+        .{ .event = .turn_closed, .open_actions = 1, .unanswered = null },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = true } }, .open_actions = 0, .unanswered = null },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = true, .count = 2 } }, .open_actions = 0, .unanswered = null },
+    };
+    var state = openState();
+    for (steps) |step| {
+        state = transition(state, step.event);
+        try std.testing.expectEqual(step.open_actions, state.open_actions);
+        try std.testing.expectEqual(step.unanswered, if (state.turn) |turn| turn.facts.current.?.unanswered else null);
+    }
+    try std.testing.expectEqual(State.idle, state);
+}
+
+test "a continuation is recorded only when the current Operation continues without input, and a new Operation clears it" {
+    const Case = struct { code: ?turn_policy.Resolution, continues: bool };
+    const cases = [_]Case{
+        .{ .code = .answer, .continues = true },
+        .{ .code = .compacted, .continues = true },
+        .{ .code = .context_overflow, .continues = true },
+        .{ .code = .interrupted, .continues = false },
+        .{ .code = .tool_proposals, .continues = false },
+        .{ .code = null, .continues = false },
+    };
+    for (cases) |case| {
+        const resolved = transition(openState(), .{ .resolved = .{ .operation = 40, .code = case.code } });
+        const recorded = transition(resolved, .{ .continuation_recorded = .{ .turn = 5 } });
+        try std.testing.expectEqual(case.continues, recorded.turn.?.facts.continues);
+        const moved = transition(recorded, .{ .turn_continued = .{ .input_cutoff = 9, .operation = 41 } });
+        try std.testing.expect(!moved.turn.?.facts.continues);
+        try std.testing.expectEqual(@as(?readiness_rule.Current, null), moved.turn.?.facts.current);
+        try std.testing.expectEqual(@as(u64, 9), moved.turn.?.input_cutoff);
+    }
+    try std.testing.expect(!transition(openState(), .{ .continuation_recorded = .{ .turn = 5 } }).turn.?.facts.continues);
+}
+
+test "a stop that selects the open Turn marks it selected" {
+    try std.testing.expect(transition(openState(), .{ .turn_selected = .{ .turn = 5 } }).turn.?.facts.selected);
+}
+
+test "a claim folds what its writes state into the state it read, and derives a state it cannot fold" {
+    const opened = openState();
+    const stated: Claim.Change = .{ .stated = .turn_closed };
+    const derived: Claim.Change = .{ .derived = opened };
+    const Case = struct { claim: Claim, changes: []const Claim.Change, write: Claim.Write };
+    const cases = [_]Case{
+        .{ .claim = .of(false, null), .changes = &.{}, .write = .keep },
+        .{ .claim = .of(false, null), .changes = &.{stated}, .write = .derive },
+        .{ .claim = .of(true, null), .changes = &.{}, .write = .derive },
+        .{ .claim = .of(true, null), .changes = &.{ stated, .forget }, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{}, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{stated}, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, opened), .changes = &.{ stated, .{ .stated = .{ .turn_selected = .{ .turn = 7 } } } }, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, .idle), .changes = &.{.{ .stated = .turn_closed }}, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{.forget}, .write = .derive },
+        .{ .claim = .of(false, null), .changes = &.{ .forget, stated }, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{ .forget, derived }, .write = .{ .set = opened } },
+        .{ .claim = .of(true, null), .changes = &.{ derived, stated }, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, opened), .changes = &.{.check}, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{ .check, stated, derived }, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{ .check, .{ .derived = .idle } }, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, null), .changes = &.{.check}, .write = .derive },
+    };
+    var claims: [cases.len]Claim = undefined;
+    for (cases, &claims) |case, *claim| {
+        claim.* = case.claim;
+        for (case.changes) |change| claim.* = claim.after(change);
+    }
+    var places: [cases.len]usize = undefined;
+    const unfolded = Claim.unfolded(&claims, &places);
+    var expected: usize = 0;
+    for (cases, 0..) |case, at| if (case.write == .derive) {
+        try std.testing.expectEqual(at, places[expected]);
+        expected += 1;
+    };
+    try std.testing.expectEqual(expected, unfolded);
+    for (cases) |case| {
+        var claim = case.claim;
+        for (case.changes) |change| claim = claim.after(change);
+        try std.testing.expectEqual(case.write, claim.write());
+    }
+}
+
+test "a claim knows its Session's open Actions only once it holds a state" {
+    const busy: State = .{ .open_actions = 2 };
+    const answered: Claim.Change = .{ .stated = .{ .call_answered = .{ .operation = 1, .background = true, .count = 2 } } };
+    const Case = struct { claim: Claim, changes: []const Claim.Change, open: ?bool };
+    const cases = [_]Case{
+        .{ .claim = .of(false, null), .changes = &.{}, .open = null },
+        .{ .claim = .of(true, null), .changes = &.{}, .open = null },
+        .{ .claim = .of(true, busy), .changes = &.{.forget}, .open = null },
+        .{ .claim = .of(true, busy), .changes = &.{.check}, .open = null },
+        .{ .claim = .of(true, busy), .changes = &.{}, .open = true },
+        .{ .claim = .of(true, busy), .changes = &.{answered}, .open = false },
+        .{ .claim = .of(true, null), .changes = &.{.{ .derived = busy }}, .open = true },
+        .{ .claim = .of(true, busy), .changes = &.{ .check, .{ .derived = .idle } }, .open = false },
+    };
+    for (cases) |case| {
+        var claim = case.claim;
+        for (case.changes) |change| claim = claim.after(change);
+        try std.testing.expectEqual(case.open, claim.openActions());
+    }
+}
+
+test "input waits from its admission until a Turn binds it or a stop excludes it, and a partial take leaves the state unknown" {
+    const Step = struct { event: Event, queue: ?Queue, knows: bool = true };
+    const steps = [_]Step{
+        .{ .event = .{ .inputs_taken = .{ .through = 4 } }, .queue = null },
+        .{ .event = .{ .input_admitted = .{ .admission = 5 } }, .queue = .{ .first = 5, .last = 5 } },
+        .{ .event = .{ .input_admitted = .{ .admission = 8 } }, .queue = .{ .first = 5, .last = 8 } },
+        .{ .event = .{ .inputs_taken = .{ .through = 4 } }, .queue = .{ .first = 5, .last = 8 } },
+        .{ .event = .{ .inputs_taken = .{ .through = 5 } }, .queue = .{ .first = 5, .last = 8 }, .knows = false },
+        .{ .event = .{ .inputs_taken = .{ .through = 7 } }, .queue = .{ .first = 5, .last = 8 }, .knows = false },
+        .{ .event = .{ .inputs_taken = .{ .through = 8 } }, .queue = null },
+        .{ .event = .{ .input_admitted = .{ .admission = 12 } }, .queue = .{ .first = 12, .last = 12 } },
+        .{ .event = .turn_closed, .queue = .{ .first = 12, .last = 12 } },
+        .{ .event = .{ .inputs_taken = .{ .through = 30 } }, .queue = null },
+    };
+    var state: State = .idle;
+    for (steps) |step| {
+        try std.testing.expectEqual(step.knows, knows(state, step.event));
+        if (step.knows) state = transition(state, step.event);
+        try std.testing.expectEqual(step.queue, state.queue);
+    }
+    try std.testing.expectEqual(State.idle, state);
+}
+
+test "a claim forgets the state when a take leaves input it cannot name" {
+    const waiting: State = .{ .queue = .{ .first = 5, .last = 8 } };
+    const partial: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 6 } } };
+    const whole: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 8 } } };
+    try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, waiting).after(partial).write());
+    try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, null).after(.{ .derived = waiting }).after(partial).write());
+    try std.testing.expectEqual(Claim.Write{ .set = .idle }, Claim.of(true, waiting).after(whole).write());
+}
+
+test "a Session's open Turn, model call and Action count come from its state" {
+    const unresolved: readiness_rule.Current = .{ .own = true, .resolution = .unresolved, .retry_due_at_ms = 0, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 };
     var resolved = unresolved;
     resolved.resolution = .{ .resolved = .answer };
     const turn = struct {
-        fn of(current: ?@import("readiness_rule.zig").Current) Turn {
+        fn of(current: ?readiness_rule.Current) Turn {
             return .{ .id = 7, .first_admission = 3, .input_cutoff = 4, .facts = .{ .operation = 11, .continues = false, .selected = false, .retry_start = false, .responded = false, .current = current } };
         }
     }.of;
-    const cases = [_]struct { head: session_head.Head, open: Open }{
-        .{ .head = .idle, .open = .none },
-        .{ .head = .{ .open_actions = 2 }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 2 } },
-        .{ .head = .{ .turn = turn(null) }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
-        .{ .head = .{ .turn = turn(unresolved), .open_actions = 1 }, .open = .{ .turn_id = 7, .call_id = 11, .action_count = 1 } },
-        .{ .head = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
+    const cases = [_]struct { state: State, open: Open }{
+        .{ .state = .idle, .open = .none },
+        .{ .state = .{ .open_actions = 2 }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 2 } },
+        .{ .state = .{ .turn = turn(null) }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
+        .{ .state = .{ .turn = turn(unresolved), .open_actions = 1 }, .open = .{ .turn_id = 7, .call_id = 11, .action_count = 1 } },
+        .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
     };
-    for (cases) |case| try std.testing.expectEqual(case.open, openOf(case.head));
+    for (cases) |case| try std.testing.expectEqual(case.open, openOf(case.state));
+}
+
+test "every event moves a Session's state as its row in this table says" {
+    const open = openState();
+    const opened_turn: Turn = .{ .id = 5, .first_admission = 3, .input_cutoff = 4, .facts = .{ .operation = 40, .continues = false, .selected = false, .retry_start = true, .responded = false, .current = null } };
+    const Case = struct { before: State, event: Event, after: State };
+    const after = struct {
+        fn turn(change: fn (*Turn) void) State {
+            var state = openState();
+            change(&state.turn.?);
+            return state;
+        }
+        fn current(change: fn (*readiness_rule.Current) void) State {
+            var state = openState();
+            change(&state.turn.?.facts.current.?);
+            return state;
+        }
+        fn continued(turn_state: *Turn) void {
+            turn_state.input_cutoff = 9;
+            turn_state.facts.operation = 41;
+            turn_state.facts.current = null;
+        }
+        fn selected(turn_state: *Turn) void {
+            turn_state.facts.selected = true;
+        }
+        fn attempted(current_call: *readiness_rule.Current) void {
+            current_call.attempt_ordinal = 2;
+        }
+        fn retrying(current_call: *readiness_rule.Current) void {
+            current_call.retry_due_at_ms = 900;
+        }
+        fn resolved(current_call: *readiness_rule.Current) void {
+            current_call.resolution = .{ .resolved = .interrupted };
+            current_call.retry_due_at_ms = null;
+        }
+        fn proposed(current_call: *readiness_rule.Current) void {
+            current_call.proposals = 1;
+            current_call.unanswered = 1;
+            current_call.unbound = 1;
+        }
+        fn recorded(current_call: *readiness_rule.Current) void {
+            current_call.calls = 1;
+        }
+        fn bound() State {
+            var state = openState();
+            state.open_actions = 1;
+            return state;
+        }
+    };
+    const cases = [_]Case{
+        .{ .before = .idle, .event = .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = true } }, .after = .{ .turn = opened_turn } },
+        .{ .before = open, .event = .{ .turn_continued = .{ .input_cutoff = 9, .operation = 41 } }, .after = after.turn(after.continued) },
+        .{ .before = open, .event = .turn_closed, .after = .idle },
+        .{ .before = .{ .turn = opened_turn }, .event = .{ .operation_opened = .{ .turn = 5, .operation = 40, .response = true } }, .after = blk: {
+            var state = open;
+            state.turn.?.facts.retry_start = true;
+            break :blk state;
+        } },
+        .{ .before = open, .event = .{ .attempt_started = .{ .operation = 40, .attempt_ordinal = 2 } }, .after = after.current(after.attempted) },
+        .{ .before = open, .event = .{ .retry_scheduled = .{ .operation = 40, .due_at_ms = 900 } }, .after = after.current(after.retrying) },
+        .{ .before = open, .event = .{ .resolved = .{ .operation = 40, .code = .interrupted } }, .after = after.current(after.resolved) },
+        .{ .before = open, .event = .{ .call_proposed = .{ .operation = 40 } }, .after = after.current(after.proposed) },
+        .{ .before = open, .event = .{ .call_recorded = .{ .operation = 40, .rejected = false } }, .after = after.current(after.recorded) },
+        .{ .before = open, .event = .{ .call_bound = .{ .operation = 40 } }, .after = after.bound() },
+        .{ .before = after.bound(), .event = .{ .call_answered = .{ .operation = 40, .background = true } }, .after = open },
+        .{ .before = open, .event = .{ .call_backgrounded = .{ .operation = 40 } }, .after = open },
+        .{ .before = open, .event = .{ .continuation_recorded = .{ .turn = 5 } }, .after = open },
+        .{ .before = open, .event = .{ .turn_selected = .{ .turn = 5 } }, .after = after.turn(after.selected) },
+        .{ .before = .idle, .event = .{ .input_admitted = .{ .admission = 6 } }, .after = .{ .queue = .{ .first = 6, .last = 6 } } },
+        .{ .before = .{ .queue = .{ .first = 6, .last = 6 } }, .event = .{ .inputs_taken = .{ .through = 6 } }, .after = .idle },
+    };
+    var seen: std.EnumSet(std.meta.Tag(Event)) = .empty;
+    for (cases) |case| {
+        seen.insert(case.event);
+        try std.testing.expectEqual(case.after, transition(case.before, case.event));
+    }
+    try std.testing.expect(seen.eql(.full));
+}
+
+test "every state survives its detail, and text of another version or shape is not a state" {
+    var states = [_]State{ .idle, openState(), transition(openState(), .{ .resolved = .{ .operation = 40, .code = .tool_proposals } }), transition(openState(), .{ .resolved = .{ .operation = 40, .code = null } }), .{ .open_actions = 3 }, openState(), .{ .queue = .{ .first = 7, .last = 7 } }, openState() };
+    states[1].turn.?.facts.continues = true;
+    states[1].turn.?.facts.selected = true;
+    states[2].turn.?.facts.current = null;
+    states[5].open_actions = std.math.maxInt(u64);
+    states[5].turn.?.facts.current.?.retry_due_at_ms = null;
+    states[7].open_actions = 2;
+    states[7].queue = .{ .first = 9, .last = std.math.maxInt(u64) };
+    states[7].turn.?.facts.current.?.retry_due_at_ms = 1_800_000_000_000;
+    for (states) |state| {
+        const text = detail.encode(state);
+        try std.testing.expectEqual(@as(?State, state), detail.decode(text.slice()));
+    }
+    try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
+    const most = std.math.maxInt(u64);
+    const widest: State = .{ .open_actions = most, .queue = .{ .first = most, .last = most }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .facts = .{
+        .operation = most,
+        .continues = false,
+        .selected = false,
+        .retry_start = false,
+        .responded = false,
+        .current = .{ .own = true, .resolution = .{ .resolved = .context_overflow }, .retry_due_at_ms = most, .attempt_ordinal = most, .proposals = most, .calls = most, .unanswered = most, .unbound = most },
+    } } };
+    try std.testing.expectEqual(@as(?State, widest), detail.decode(detail.encode(widest).slice()));
+    const refused = [_][]const u8{
+        "",
+        "{}",
+        "{\"v\":2}",
+        "{\"v\":1,\"extra\":1}",
+        "{\"v\":1,\"queue\":{\"first\":0,\"last\":3}}",
+        "{\"v\":1,\"queue\":{\"first\":4,\"last\":3}}",
+        "{\"v\":1,\"open_actions\":-1}",
+        "{\"v\":1,\"turn\":{\"id\":5}}",
+        "{\"v\":1,\"turn\":{\"id\":5,\"first_admission\":3,\"input_cutoff\":4,\"operation\":40,\"continues\":false,\"selected\":false,\"retry_start\":false,\"responded\":false,\"current\":{\"resolution\":\"shrug\",\"attempt\":1,\"proposals\":0,\"calls\":0,\"unanswered\":0,\"unbound\":0}}}",
+    };
+    for (refused) |text| try std.testing.expectEqual(@as(?State, null), detail.decode(text));
 }

@@ -258,7 +258,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 
 test "one level's facts read names four Sessions by key and asks each table for one row" {
     const rendered = facts.sql;
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,s.parent_ref,s.obligation_since AS saved,"));
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref,s.obligation_since AS saved,"));
     try std.testing.expect(std.mem.endsWith(u8, rendered, "FROM session s WHERE s.session_ref IN (?1,?2,?3,?4)"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered, "RECURSIVE"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered, "GROUP BY"));

@@ -2,7 +2,7 @@ const connection = @import("../connection.zig");
 const std = @import("std");
 const change_ring = @import("../change_ring.zig");
 const row_value = @import("row_value.zig");
-const session_head = @import("../session_head.zig");
+const session_state = @import("../session_state.zig");
 const schema = @import("schema.zig");
 const provider_name = @import("../provider_name.zig");
 const provider_route = @import("../provider_route.zig");
@@ -239,9 +239,14 @@ pub const Blob = row_value.Blob;
 pub const isBlob = row_value.isBlob;
 pub const Positive = row_value.Positive;
 
-pub const session_head_columns = "s.session_ref,s.workspace_key,s.next_position,s.head";
+pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {
+    return session ++ ".session_ref," ++ session ++ ".workspace_key," ++ session ++ ".next_position," ++
+        "(SELECT state.detail FROM session_state state WHERE state.session_ref=" ++ session ++ ".session_ref) AS detail";
+}
 
-pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "head" };
+pub const session_head_columns = sessionHeadColumnsOf("s");
+
+pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "detail" };
 
 pub const SessionHead = row_value.SessionHead;
 
@@ -249,15 +254,15 @@ pub const HeadsRead = struct {
     pub const capacity = 16;
 
     refs: [capacity]change_ring.Id = undefined,
-    states: [capacity]?session_head.Head = undefined,
+    states: [capacity]?session_state.State = undefined,
     count: u8 = 0,
     oldest: u8 = 0,
 
-    pub fn recordInto(heads: ?*HeadsRead, ref: *const change_ring.Id, state: ?session_head.Head) void {
+    pub fn recordInto(heads: ?*HeadsRead, ref: *const change_ring.Id, state: ?session_state.State) void {
         (heads orelse return).record(ref, state);
     }
 
-    pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, state: ?session_head.Head) void {
+    pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, state: ?session_state.State) void {
         for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
             place.* = state;
             return;
@@ -273,11 +278,11 @@ pub const HeadsRead = struct {
         return null;
     }
 
-    pub const Found = struct { state: ?session_head.Head };
+    pub const Found = struct { state: ?session_state.State };
 
     pub fn tell(heads: ?*const HeadsRead, touched: *change_ring.Touched) void {
         const read = heads orelse return;
-        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.know(ref, session_head.openActions(state));
+        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.know(ref, session_state.openActions(state));
     }
 };
 
@@ -3733,7 +3738,7 @@ test "a typed statement's text must agree with its Args and Row" {
     try std.testing.expectEqualStrings("rsql: ?1 is never used", comptime statementError(.read, "SELECT 1 FROM content WHERE content_id=?2", Two, One).?);
     try std.testing.expectEqualStrings("rsql: the text selects 2 columns but Row has 1", comptime statementError(.read, "SELECT content_id,(SELECT max(a,b) FROM turn) FROM content WHERE content_id=?1", One, One).?);
     try std.testing.expectEqualStrings("rsql: the text selects 3 columns but Row has 1", comptime statementError(.read, "SELECT session_ref,workspace_key,next_position FROM session WHERE created_seq=?1", One, One).?);
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT s.session_ref,s.workspace_key,s.next_position,s.head FROM session s WHERE created_seq=?1", One, struct { head: SessionHead }));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT " ++ session_head_columns ++ " FROM session s WHERE created_seq=?1", One, struct { head: SessionHead }));
     try std.testing.expectEqualStrings("rsql: a read is a SELECT", comptime statementError(.read, "UPDATE content SET private=0 WHERE content_id=1", struct {}, One).?);
 }
 
@@ -3745,7 +3750,7 @@ test "a Row's fields are the SELECT's column names, in order" {
     try std.testing.expectEqualStrings("rsql: name column 1 with AS", comptime statementError(.read, "SELECT count(*) FROM turn WHERE turn_id=?1", Id, struct { total: u64 }).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT count(*) AS total FROM turn WHERE turn_id=?1", Id, struct { total: u64 }));
     try std.testing.expectEqualStrings("rsql: column 2 is next_position but Row's field is workspace_key", comptime statementError(.read, "SELECT session_ref,next_position,workspace_key,head FROM session WHERE created_seq=?1", Id, struct { head: SessionHead }).?);
-    try std.testing.expectEqualStrings("rsql: a Row holds at most one SessionHead", comptime statementError(.read, "SELECT session_ref,workspace_key,next_position,head,session_ref,workspace_key,next_position,head FROM session WHERE created_seq=?1", Id, struct { a: SessionHead, b: SessionHead }).?);
+    try std.testing.expectEqualStrings("rsql: a Row holds at most one SessionHead", comptime statementError(.read, "SELECT " ++ sessionHeadColumnsOf("session") ++ "," ++ sessionHeadColumnsOf("session") ++ " FROM session WHERE created_seq=?1", Id, struct { a: SessionHead, b: SessionHead }).?);
 }
 
 test "a write names its Session with @session on its table's own session_ref" {
