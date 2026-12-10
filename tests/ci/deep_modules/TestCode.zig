@@ -15,9 +15,75 @@ pub fn production(arena: Allocator, sources: *const Sources, items: *const Items
     return kept.items;
 }
 
-pub fn functions(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error![]bool {
+pub fn reachedOnlyFromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]bool {
     const bodies = try Bodies.collect(arena, sources, items);
-    return mark(arena, sources, items, &bodies);
+    const named = try mark(arena, sources, items, &bodies);
+    const only = try arena.dupe(bool, named);
+    const from_tests = try References.fromTests(arena, sources, items);
+    for (from_tests) |reference| only[@backingInt(reference.item)] = true;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (refs) |reference| {
+            if (!only[@backingInt(reference.holder)] or only[@backingInt(reference.item)]) continue;
+            only[@backingInt(reference.item)] = true;
+            changed = true;
+        }
+    }
+    for (items.list, only, named) |item, *flag, testing_named| {
+        if (!testing_named and !holdsCode(item.kind)) flag.* = false;
+    }
+    const unresolved = try unresolvedMembers(arena, sources, &bodies, refs, from_tests);
+    changed = true;
+    while (changed) {
+        changed = false;
+        for (refs) |reference| {
+            const item = @backingInt(reference.item);
+            if (!only[item] or named[item] or only[@backingInt(reference.holder)]) continue;
+            only[item] = false;
+            changed = true;
+        }
+        for (items.list, only, named) |item, *flag, testing_named| {
+            if (!flag.* or testing_named) continue;
+            const holders = unresolved.get(item.name) orelse continue;
+            for (holders.items) |holder| {
+                if (only[@backingInt(holder)]) continue;
+                flag.* = false;
+                changed = true;
+                break;
+            }
+        }
+    }
+    return only;
+}
+
+fn unresolvedMembers(arena: Allocator, sources: *const Sources, bodies: *const Bodies, refs: []const References.Reference, from_tests: []const References.Reference) Allocator.Error!std.StringHashMapUnmanaged(std.ArrayList(Items.ItemId)) {
+    var resolved: std.AutoHashMapUnmanaged(struct { Sources.FileId, std.zig.Ast.TokenIndex }, void) = .empty;
+    for (refs) |reference| try resolved.put(arena, .{ reference.file, reference.token }, {});
+    for (from_tests) |reference| try resolved.put(arena, .{ reference.file, reference.token }, {});
+    var found: std.StringHashMapUnmanaged(std.ArrayList(Items.ItemId)) = .empty;
+    for (sources.files, 0..) |*file, index| {
+        const id: Sources.FileId = @fromBackingInt(@intCast(index));
+        const ast = &file.ast;
+        for (1..ast.tokens.len) |at| {
+            const token: std.zig.Ast.TokenIndex = @intCast(at);
+            if (ast.tokenTag(token) != .identifier or ast.tokenTag(token - 1) != .period) continue;
+            if (token + 1 < ast.tokens.len and ast.tokenTag(token + 1) == .equal) continue;
+            const holder = bodies.holder(id, token) orelse continue;
+            if (resolved.contains(.{ id, token })) continue;
+            const entry = try found.getOrPut(arena, ast.tokenSlice(token));
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(arena, holder);
+        }
+    }
+    return found;
+}
+
+fn holdsCode(kind: Items.Kind) bool {
+    return switch (kind) {
+        .function, .constant, .alias => true,
+        .type, .namespace, .field => false,
+    };
 }
 
 fn namesStdTesting(ast: *const std.zig.Ast, items: *const Items.Items, bodies: *const Bodies, function: Items.Item, id: Items.ItemId) bool {
