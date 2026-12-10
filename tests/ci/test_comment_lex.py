@@ -316,3 +316,16 @@ class UnknownLanguageTest(unittest.TestCase):
             lex.comments("cobol", "")
         with self.assertRaisesRegex(ValueError, "unknown language"):
             lex.without_comments("cobol", "")
+
+
+class LongArrayTest(unittest.TestCase):
+    def test_long_arrays_scan_in_linear_time(self):
+        import time
+        items = (", ".join(f"x{n}" for n in range(8000)), " || ".join(f"x{n} < y{n}" for n in range(8000)))
+        for language in ("typescript", "go", "c"):
+            for body in items:
+                source = "const a = [" + body + "];\n// tail\n"
+                started = time.perf_counter()
+                spans = lex.comments(language, source)
+                self.assertLess(time.perf_counter() - started, 1.0, (language, body[:20]))
+                self.assertEqual(len(spans), 1)

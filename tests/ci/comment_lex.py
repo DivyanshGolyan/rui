@@ -292,8 +292,8 @@ def _clike(source, *, raw_strings, regexes, templates):
                 body = True
             i += len(last)
         else:
-            bracket = typed or last == "" or last in REGEX_PREV or last in REGEX_WORDS or _type_arguments_call(source, i)
-            if c in "([" or (c == "<" and bracket and not declared and not body and nest == angle):
+            if c in "([" or (c == "<" and not declared and not body and nest == angle and
+                             (typed or (templates and _opens_expression_types(source, i, last)))):
                 nest += 1
                 angle += c == "<"
             elif c in ")]" or (c == ">" and angle and nest == angle and source[i - 1] != "="):
@@ -318,6 +318,10 @@ def _clike(source, *, raw_strings, regexes, templates):
             last = c
             i += 1
     return spans
+
+
+def _opens_expression_types(source, i, last):
+    return last == "" or last in REGEX_PREV or last in REGEX_WORDS or _type_arguments_call(source, i)
 
 
 def _type_arguments_call(source, i):
@@ -347,6 +351,8 @@ def _closes_into_call(source, i):
         if source.startswith("=>", j):
             j += 2
             continue
+        if c in "+*/%!" or source.startswith(("&&", "||", "=="), j):
+            return False
         if c in closers:
             expected.append(closers[c])
         elif c and c in ")]}>":
