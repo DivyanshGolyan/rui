@@ -140,7 +140,7 @@ pub const Summaries = struct { count: usize = 0, first: ?usize = null, last: ?us
 
 pub const mark_glyphs = [_][]const u8{ "┄", "▸", "▾" };
 
-fn markStart(bytes: []const u8) bool {
+pub fn startsWithMark(bytes: []const u8) bool {
     for (mark_glyphs) |glyph| if (std.mem.startsWith(u8, bytes, glyph)) return true;
     return false;
 }
@@ -1116,7 +1116,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             while (index < end) : (index += 1) {
                 if (self.styles[index] & run != run) continue;
                 if (index != 0 and self.styles[index - 1] & run == run) continue;
-                if (!markStart(bytes[index..end])) continue;
+                if (!startsWithMark(bytes[index..end])) continue;
                 if (result.first == null) result.first = index;
                 result.count += 1;
                 result.last = index;

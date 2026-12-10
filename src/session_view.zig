@@ -161,6 +161,7 @@ pub const Collapsed = struct {
 };
 
 pub fn writeCollapsed(sink: anytype, value: Collapsed, bytes: []const u8) !void {
+    std.debug.assert(std.mem.startsWith(u8, bytes, Mark.summary) and @import("ConversationViewport.zig").startsWithMark(bytes[Mark.summary.len..]));
     if (comptime std.meta.hasMethod(@TypeOf(sink), "collapsedSummary")) {
         try sink.collapsedSummary(value, bytes);
     } else try sink.feed(bytes);
