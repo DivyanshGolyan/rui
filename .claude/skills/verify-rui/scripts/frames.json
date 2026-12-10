@@ -5933,7 +5933,7 @@
     },
     {
       "name": "settings-connections-editor-formats",
-      "note": "Request format's choices list the three request shapes a new endpoint can speak.",
+      "note": "Request format's choices list the four request shapes a new endpoint can speak.",
       "open": "Fix retry deadline",
       "needs": ["start", "keys", "settings-connections"],
       "steps": [
