@@ -29,6 +29,17 @@ test "releases order by schema first, then patch" {
     try std.testing.expectEqual(std.math.Order.eq, v(9, 2).order(v(9, 2)));
 }
 
+pub const Release = struct {
+    reading: bool = false,
+    latest: Latest = .unknown,
+
+    pub const Latest = union(enum) { unknown, current, newer: Version, failed };
+
+    pub fn offer(self: Release) ?Version {
+        return if (self.latest == .newer) self.latest.newer else null;
+    }
+};
+
 pub const Host = union(enum) { none, running: usize };
 
 pub const Found = struct { host: Host };
@@ -269,20 +280,30 @@ test "ASCII spells the ellipsis and dot" {
     try std.testing.expectEqualStrings("Preparing Upgrade - restarts every eligible Host (2 found) - esc cancels", line(.{ .installing = .{ .found = .{ .host = .{ .running = 2 } } } }, &buffer, .ascii).text);
 }
 
-pub fn versionTail(run: ?Run, available: ?Version, buffer: *[max_line_bytes]u8) ?[]const u8 {
+pub fn versionTail(run: ?Run, release: Release, buffer: *[max_line_bytes]u8) ?[]const u8 {
     if (run) |shown| return fieldTail(shown, buffer);
-    const version = available orelse return null;
-    return std.fmt.bufPrint(buffer, " · update to {f}", .{version}) catch unreachable;
+    return switch (release.latest) {
+        .newer => |version| std.fmt.bufPrint(buffer, " · update to {f}", .{version}) catch unreachable,
+        else => if (release.reading) " · checking for updates…" else switch (release.latest) {
+            .unknown => null,
+            .current => " · up to date",
+            .newer => unreachable,
+            .failed => " · couldn't check for updates",
+        },
+    };
 }
 
-test "SH-152 the Version row shows a run's own words while one shows, otherwise the offered release" {
+test "SH-152 the Version row shows a run's own words while one shows, otherwise what the last release read found, or that one is reading" {
     var buffer: [max_line_bytes]u8 = undefined;
     const offer: Version = .{ .schema = 80, .patch = 2 };
     const runs = [_]?Run{ null, .checking, .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 80, .patch = 1 } }, .outcome = .unchanged } }, .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } } };
-    for (runs) |run| for ([_]?Version{ null, offer }) |available| {
+    const latests = [_]Release.Latest{ .unknown, .current, .{ .newer = offer }, .failed };
+    const quiet = [_]?[]const u8{ null, " · up to date", " · update to 0.80.2", " · couldn't check for updates" };
+    const reading = [_]?[]const u8{ " · checking for updates…", " · checking for updates…", " · update to 0.80.2", " · checking for updates…" };
+    for (runs) |run| for (latests, quiet, reading) |latest, idle_words, reading_words| for ([_]bool{ false, true }) |is_reading| {
         var expected_buffer: [max_line_bytes]u8 = undefined;
-        const expected: ?[]const u8 = if (run) |shown| fieldTail(shown, &expected_buffer) else if (available != null) " · update to 0.80.2" else null;
-        const actual = versionTail(run, available, &buffer);
+        const expected: ?[]const u8 = if (run) |shown| fieldTail(shown, &expected_buffer) else if (is_reading) reading_words else idle_words;
+        const actual = versionTail(run, .{ .reading = is_reading, .latest = latest }, &buffer);
         if (expected) |text| try std.testing.expectEqualStrings(text, actual.?) else try std.testing.expect(actual == null);
     };
 }
