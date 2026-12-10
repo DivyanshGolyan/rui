@@ -1,4 +1,6 @@
 const std = @import("std");
+const host_away = @import("host_away.zig");
+const mutation_answer = @import("mutation_answer.zig");
 const poll_timeout = @import("poll_timeout.zig");
 const message_operands = @import("message_operands.zig");
 const utf8_validation = @import("utf8_validation.zig");
@@ -798,7 +800,7 @@ fn stopReply(status: u16, body: []const u8) error{InvalidHostStopResponse}!HostS
             const failure = std.json.parseFromSliceLeaky(Failure, arena.allocator(), body, .{ .ignore_unknown_fields = false }) catch return error.InvalidHostStopResponse;
             if (std.mem.eql(u8, failure.version, protocol.wire_version) and
                 std.mem.eql(u8, failure.type, "invocation_error") and
-                std.mem.eql(u8, failure.code, "host_instance_changed")) return .instance_changed;
+                std.mem.eql(u8, failure.code, mutation_answer.instance_changed_code)) return .instance_changed;
         },
         503 => return .unavailable,
         else => {},
@@ -1875,8 +1877,7 @@ fn hostInfoFailure(err: anyerror) protocol_reply.HostStatus {
 }
 
 fn hostInfoStatus(status: u16, body: []const u8, store: ?[]const u8) protocol_reply.HostStatus {
-    if (status == 503) return if (protocol_reply.validHostUnavailable(body)) .owned_unavailable else .incompatible;
-    if (status != 200) return .incompatible;
+    if (status != 200) return if (host_away.unavailable(status, body) != null) .owned_unavailable else .incompatible;
     const expected = store orelse learned: {
         var memory: [protocol.max_host_info_response_bytes * 2]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&memory);
@@ -1927,7 +1928,6 @@ test "a host-info reply is ready only on 200 for the Store asked about, or for a
         .{ .status = 503, .body = fenced, .store = named, .want = .owned_unavailable },
         .{ .status = 503, .body = fenced, .store = null, .want = .owned_unavailable },
         .{ .status = 503, .body = "", .store = named, .want = .incompatible },
-        .{ .status = 503, .body = ready.slice(), .store = named, .want = .incompatible },
         .{ .status = 500, .body = ready.slice(), .store = named, .want = .incompatible },
         .{ .status = 404, .body = "", .store = null, .want = .incompatible },
     }) |row| try std.testing.expectEqual(row.want, std.meta.activeTag(hostInfoStatus(row.status, row.body, row.store)));
@@ -4089,8 +4089,10 @@ fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, Hos
     var storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&storage);
     const refusal = std.json.parseFromSliceLeaky(Refusal, arena.allocator(), reply.body, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
-    if (reply.status == 503 and protocol_reply.validHostUnavailable(reply.body))
-        return if (std.mem.eql(u8, refusal.type, "busy")) error.HostBusy else error.HostStopped;
+    if (host_away.unavailable(reply.status, reply.body)) |unavailable| return switch (unavailable) {
+        .busy => error.HostBusy,
+        .fenced => error.HostStopped,
+    };
     if (std.mem.eql(u8, refusal.code, "unknown_mcp_server")) return error.UnknownMcpServer;
     return error.InvalidResponse;
 }

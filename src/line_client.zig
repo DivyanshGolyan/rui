@@ -57,7 +57,7 @@ pub const Line = struct {
 
 pub fn refusal(failure: protocol_reply.ReadFailure) host_link.Refusal {
     if (failure.diagnostic.code.eql("line_capacity_exhausted")) return .capacity;
-    if (failure.diagnostic.code.eql("host_instance_changed")) return .instance_changed;
+    if (failure.instanceChanged()) return .instance_changed;
     if (failure.status == 404) return .no_line_route;
     return .other;
 }

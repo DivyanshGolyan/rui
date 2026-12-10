@@ -8,6 +8,7 @@ const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const policy = @import("request_wait.zig");
 const command_read = @import("command_read.zig");
+const host_away = @import("host_away.zig");
 
 pub const Disposition = policy.Disposition;
 
@@ -99,7 +100,7 @@ const Waiter = struct {
             },
             .not_modified => |token| self.since = token,
             .failure => |failure| {
-                if (!command_read.hostAway(failure, protocol_reply.validHostUnavailable(self.buffer.slice()))) return .{ .settled = .{ .failure = failure } };
+                if (!host_away.away(failure, self.buffer.slice())) return .{ .settled = .{ .failure = failure } };
                 return .unavailable;
             },
         }

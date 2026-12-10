@@ -927,6 +927,9 @@ test "ADM-19 a reply confirms only the captured command" {
     }
 }
 
+pub const fenced_code = "dispatch_fenced";
+pub const instance_changed_code = "host_instance_changed";
+
 pub const ReadFailure = struct {
     status: u16,
     diagnostic: InvocationDiagnostic,
@@ -936,7 +939,11 @@ pub const ReadFailure = struct {
     }
 
     pub fn fenced(self: ReadFailure) bool {
-        return self.status == 503 and self.diagnostic.code.eql("dispatch_fenced");
+        return self.status == 503 and self.diagnostic.code.eql(fenced_code);
+    }
+
+    pub fn instanceChanged(self: ReadFailure) bool {
+        return self.status == 409 and self.diagnostic.code.eql(instance_changed_code);
     }
 
     pub fn write(self: ReadFailure, out: *std.Io.Writer) !void {
@@ -950,7 +957,7 @@ pub const ReadFailure = struct {
     }
 };
 
-test "a read failure writes the Host's type and code as escaped line text, and knows a fenced dispatch" {
+test "a read failure writes the Host's type and code as escaped line text" {
     var failure: ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
     try failure.diagnostic.type.set("busy");
     var bytes: [1024]u8 = undefined;
@@ -962,12 +969,26 @@ test "a read failure writes the Host's type and code as escaped line text, and k
         var out = std.Io.Writer.fixed(&bytes);
         try failure.write(&out);
         try std.testing.expectEqualStrings(case[1], out.buffered());
-        try std.testing.expect(!failure.fenced());
     }
-    try failure.diagnostic.code.set("dispatch_fenced");
-    try std.testing.expect(failure.fenced());
-    failure.status = 500;
-    try std.testing.expect(!failure.fenced());
+}
+
+test "a read failure is fenced only on a 503 naming the fence, and an instance change only on a 409 naming it" {
+    const Row = struct { status: u16, code: []const u8, fenced: bool, changed: bool };
+    for ([_]Row{
+        .{ .status = 503, .code = "dispatch_fenced", .fenced = true, .changed = false },
+        .{ .status = 500, .code = "dispatch_fenced", .fenced = false, .changed = false },
+        .{ .status = 409, .code = "dispatch_fenced", .fenced = false, .changed = false },
+        .{ .status = 503, .code = "classification_capacity_exhausted", .fenced = false, .changed = false },
+        .{ .status = 409, .code = "host_instance_changed", .fenced = false, .changed = true },
+        .{ .status = 503, .code = "host_instance_changed", .fenced = false, .changed = false },
+        .{ .status = 400, .code = "host_instance_changed", .fenced = false, .changed = false },
+        .{ .status = 409, .code = "wrong_store_identity", .fenced = false, .changed = false },
+    }) |row| {
+        var failure: ReadFailure = .{ .status = row.status, .diagnostic = .{ .type = .{}, .code = .{} } };
+        try failure.diagnostic.code.set(row.code);
+        try std.testing.expectEqual(row.fenced, failure.fenced());
+        try std.testing.expectEqual(row.changed, failure.instanceChanged());
+    }
 }
 
 test "only an answer says whether the Host admitted a mutation" {
