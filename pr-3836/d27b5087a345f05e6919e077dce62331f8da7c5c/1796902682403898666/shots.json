@@ -1,0 +1,132 @@
+[
+  {
+    "name": "settings-model-filter",
+    "size": "140x40",
+    "files": {
+      "png": "settings-model-filter@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "Filter the shared settings Model choice by typing sol",
+    "cells_sha256": "6c2ddb8975c19e8f4cd8fafebbb26332335018255013bbbf44a65dd6639f9507"
+  },
+  {
+    "name": "settings-model-filter",
+    "size": "46x30",
+    "files": {
+      "png": "settings-model-filter@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "Filter the shared settings Model choice by typing sol",
+    "cells_sha256": "32ff11c8c6847ab5b84dbe30ac824f918ec9ef790a3cb5317a1e0bfa919bc6f2"
+  },
+  {
+    "name": "slash-filter",
+    "size": "140x40",
+    "files": {
+      "png": "slash-filter@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "22-slash-filter",
+    "cells_sha256": "dc59fa49309276d0ea32aea67ad29856c5dce3a892259b8df0d3258b278cc45f"
+  },
+  {
+    "name": "slash-filter",
+    "size": "46x30",
+    "files": {
+      "png": "slash-filter@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "22-slash-filter",
+    "cells_sha256": "1bf0dc9a95b5d0c0430f178532f6687e1af00517d544d5af3922e27d748663d3"
+  },
+  {
+    "name": "slashlist-help",
+    "size": "140x40",
+    "files": {
+      "png": "slashlist-help@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+    "cells_sha256": "4c096c260249c8ef7d0ab9bbebd6cfc05a25f42044d95dd5e2562197dbb514d9"
+  },
+  {
+    "name": "slashlist-help",
+    "size": "46x30",
+    "files": {
+      "png": "slashlist-help@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+    "cells_sha256": "91f604dc4c2f36dd7edfc44bba06f8d96500aacfb3431d438b96457fe64dbb20"
+  },
+  {
+    "name": "slashlist-description",
+    "size": "140x40",
+    "files": {
+      "png": "slashlist-description@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+    "cells_sha256": "ae924ca58dad0e87475aed096856c9315bce6c8bd33eb3500c1b9cf50d965d72"
+  },
+  {
+    "name": "slashlist-description",
+    "size": "46x30",
+    "files": {
+      "png": "slashlist-description@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+    "cells_sha256": "1e1c5e5f2679c35bc3262ebc1b3f4effe41bdd8eaacf91501f93141b3bc29270"
+  },
+  {
+    "name": "model-filter",
+    "size": "140x40",
+    "files": {
+      "png": "model-filter@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "App settings Model inline value filtered by ter; no separate Filter row",
+    "cells_sha256": "75adb837aae09fa356e1f2ee3e4698836e151703e11f02a18d4daefe5bd8fdc2"
+  },
+  {
+    "name": "model-filter",
+    "size": "46x30",
+    "files": {
+      "png": "model-filter@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d27b5087a345f05e6919e077dce62331f8da7c5c",
+    "note": "App settings Model inline value filtered by ter; no separate Filter row",
+    "cells_sha256": "9ed5a5f6fdf737579acb187c6c71def7fb1537e00f57f9e7df54261f4bb9cc6e"
+  }
+]
