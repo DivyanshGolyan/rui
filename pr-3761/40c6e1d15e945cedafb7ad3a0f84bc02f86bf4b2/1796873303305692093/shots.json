@@ -1,0 +1,80 @@
+[
+  {
+    "name": "settings-connections",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "40c6e1d15e945cedafb7ad3a0f84bc02f86bf4b2",
+    "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+    "cells_sha256": "985f0e1f4f7530aacb68ee0362157e79188a285c6c1ae6c319b74cb6fbf4f3e8"
+  },
+  {
+    "name": "settings-connections",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "40c6e1d15e945cedafb7ad3a0f84bc02f86bf4b2",
+    "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+    "cells_sha256": "3caf4bafd56ee276d20d6593a91846c845a1cb9c1969dbb18044729dd3db996c"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-edit@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "40c6e1d15e945cedafb7ad3a0f84bc02f86bf4b2",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "509fbc700745ab9ba1a89925b17b8d1058847c2d92d483318fcd194fd97ad7b3"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-edit@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "40c6e1d15e945cedafb7ad3a0f84bc02f86bf4b2",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "4b0cfaa945476a6a4532cd2869785e76bc0d529aa5155e3b0f783f6f33a00856"
+  },
+  {
+    "name": "settings-connections-check",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-check@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "40c6e1d15e945cedafb7ad3a0f84bc02f86bf4b2",
+    "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+    "cells_sha256": "8cf632e66fd8ddfe40480ee28a8a33a7c9e0fff5312d5abce495910eabd0a3c4"
+  },
+  {
+    "name": "settings-connections-check",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-check@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "40c6e1d15e945cedafb7ad3a0f84bc02f86bf4b2",
+    "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+    "cells_sha256": "5a527bfc63a174f206fe30d1f4da017bfaed3cf85a11ec6c0042c35eaa2a3d1a"
+  }
+]
