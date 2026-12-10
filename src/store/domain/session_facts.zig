@@ -70,7 +70,7 @@ pub const session_facts = rsql.Read(.{
         "(SELECT coalesce(sum(CASE WHEN item.call_ordinal IS NULL OR (item.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unbound," ++
         "coalesce(opened.actions,0) AS open_actions " ++
         "FROM session s " ++
-        "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
+        "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
         "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
         "LEFT JOIN model_call current ON current.operation_id=active.operation_id " ++
         "LEFT JOIN owed ON owed.child_ref=s.session_ref LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
