@@ -211,8 +211,7 @@ pub fn restart(init: std.process.Init, allocator: std.mem.Allocator, options: Op
             }
             const target = options.target orelse &selected.?;
             const current = observation.managed.observed;
-            const census: @FieldType(activation.Facts, "census") = if (current.pid != facts.pid or !std.mem.eql(u8, &current.facts.instance, &facts.facts.instance) or
-                !std.mem.eql(u8, current.facts.store.slice(), entry.store.?)) .replaced else .same;
+            const census: @FieldType(activation.Facts, "census") = if (current.isSameHost(facts)) .same else .replaced;
             break :state .{ .outcome = HostLifecycle.activate(init, allocator, &observation, census, target.build, target.version, options.cancellation, options.progress) };
         };
     }

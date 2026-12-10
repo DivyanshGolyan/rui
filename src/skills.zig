@@ -10,7 +10,7 @@ pub const max_frontmatter_bytes = 64 * 1024;
 const max_description_characters = 1024;
 pub const max_entries = 4096;
 pub const max_root_children = 4096;
-pub const max_catalog_bytes = 64 * 1024 * 1024;
+pub const max_catalog_bytes = @import("skill_catalog_head.zig").max_catalog_bytes;
 
 pub const Entry = struct {
     name: []const u8,

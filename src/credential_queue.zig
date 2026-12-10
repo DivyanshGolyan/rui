@@ -1,7 +1,7 @@
 const std = @import("std");
+const listing_start = @import("listing_start.zig");
 const ListingSlot = @import("listing_slot.zig").ListingSlot;
 
-pub const ListingClaim = enum { none, waiting, requested };
 
 pub const SlotClaim = struct { requested: bool, cancelled: bool };
 
@@ -45,7 +45,7 @@ pub const Queue = struct {
         self.offerSlot(.{ .refresh = index }, claim);
     }
 
-    pub fn offerListing(self: *Queue, kind: ListingSlot, claim: ListingClaim) void {
+    pub fn offerListing(self: *Queue, kind: ListingSlot, claim: listing_start.Auth) void {
         switch (claim) {
             .none => {},
             .waiting => self.offerWaiting(.{ .claimant = .{ .listing = kind }, .cancelled = false }),
@@ -89,7 +89,7 @@ test "credential work takes the requested job first, then starts the first waiti
     const Offer = union(enum) {
         authentication: struct { usize, SlotClaim },
         refresh: struct { usize, SlotClaim },
-        listing: struct { ListingSlot, ListingClaim },
+        listing: struct { ListingSlot, listing_start.Auth },
     };
     const waiting: SlotClaim = .{ .requested = false, .cancelled = false };
     const cancelled: SlotClaim = .{ .requested = false, .cancelled = true };
