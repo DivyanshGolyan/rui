@@ -619,7 +619,7 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +Updating(?:…|\\.\\.\\.) *$"
+        " *Settings +Updating(?:…|\\.) *$"
       ],
       "expect_sidebar_rule": true,
       "comparison": {
@@ -862,7 +862,7 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        " *Settings +Updating(?:…|\\.\\.\\.) *$"
+        " *Settings +Updating(?:…|\\.) *$"
       ],
       "expect_sidebar_rule": true,
       "comparison": {

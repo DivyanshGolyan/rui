@@ -3800,7 +3800,7 @@ class UpgradeFramesTest(unittest.TestCase):
             oracle = {"expect_sidebar_regex": patterns, "expect_sidebar_rule": True}
             label = {"current": "", "available": "Update to 0.99.99999", "updating": "Updating…", "failure": "Update failed"}[state["upgrade"]]
             for layout in ("chat", "settings", "ascii-chat", "ascii-settings", "overview", "wide-overview", "ascii-overview", "ascii-wide-overview"):
-                rendered = "Updating..." if layout.startswith("ascii") and label == "Updating…" else label
+                rendered = "Updating." if layout.startswith("ascii") and label == "Updating…" else label
                 rows = sidebar_rows(rendered or "7 MB", layout)
                 rule, row = rows.split("\n")
                 with self.subTest(theme=state["theme"], kind=state["upgrade"], layout=layout):

@@ -325,7 +325,7 @@ pub fn sui4BottomControls() !void {
         const busy = if (run) |active| active.going() else false;
         const failed = if (run) |active| active == .ended and active.ended.how == .failed else false;
         const done = if (run) |active| active == .ended and active.ended.how == .upgraded else false;
-        const wording = if (busy) (if (caps.unicode) "Updating…" else "Updating...") else if (failed) "Update failed" else if (!done and available != null) "Update to 0.76.0" else "38 MB";
+        const wording = if (busy) (if (caps.unicode) "Updating…" else "Updating.") else if (failed) "Update failed" else if (!done and available != null) "Update to 0.76.0" else "38 MB";
         const label_width = @import("display_text.zig").width(wording, .terminal);
         if (height >= 2 and width >= label_width + 15) {
             const row = try cells(arena.allocator(), frame, 1);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const model_catalog = @import("model_catalog.zig");
@@ -26,7 +27,7 @@ fn format(buffer: []u8, entry: picker.Entry, id_width: usize, columns: Columns, 
     if (entry.id.len > id_width) {
         if (id_width > 0) {
             out.writeAll(entry.id[0 .. id_width - 1]) catch unreachable;
-            out.writeAll(if (unicode) "…" else ".") catch unreachable;
+            out.writeAll(glyphs.of(unicode).ellipsis) catch unreachable;
         }
     } else {
         out.writeAll(entry.id) catch unreachable;

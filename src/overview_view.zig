@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyph_set = @import("glyphs.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const session_archive = @import("session_archive.zig");
 const session_class = @import("session_class.zig");
@@ -4142,8 +4143,8 @@ pub const Span = struct {
 };
 
 const Glyphs = struct { prompt: []const u8, dot: []const u8, ellipsis: []const u8, arrows: []const u8, sides: []const u8, up: []const u8, down: []const u8, newline: []const u8 };
-const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = work_line.glyphs.get(.unicode).dot, .ellipsis = work_line.glyphs.get(.unicode).ellipsis, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
-const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = work_line.glyphs.get(.ascii).dot, .ellipsis = work_line.glyphs.get(.ascii).ellipsis, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
+const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = glyph_set.get(.unicode).dot, .ellipsis = glyph_set.get(.unicode).ellipsis, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
+const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = glyph_set.get(.ascii).dot, .ellipsis = glyph_set.get(.ascii).ellipsis, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
 
 pub const Layout = struct {
     top: u16 = 0,
@@ -4782,9 +4783,9 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const row_width: usize = width;
     const folded = isFolded(state, row.reference) and node.descendants != 0;
     const hidden = if (folded) try std.fmt.allocPrint(arena, " {s} {d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else "";
-    const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ if (caps.unicode) "·" else ".", node.attention }) else "";
+    const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ glyph_set.of(caps.unicode).dot, node.attention }) else "";
     const archived = if (row.archive_state == .archived and state.archive != .archived)
-        if (caps.unicode) " · archived" else " . archived"
+        if (caps.unicode) " · archived" else " - archived"
     else
         "";
     const hidden_cells = built.measure(hidden);
@@ -8130,13 +8131,13 @@ test "archive row marker follows the whole filter and row-state domain" {
         const segments = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), width, .{ .unicode = unicode_marks }, 0)).?.segments;
         const text = try segmentText(arena.allocator(), segments);
         const expected = archive == .archived and filter != .archived;
-        const marker = if (unicode_marks) " · archived" else " . archived";
+        const marker = if (unicode_marks) " · archived" else " - archived";
         try std.testing.expectEqual(@as(usize, @intFromBool(expected)), std.mem.count(u8, text, marker));
         try std.testing.expect(std.mem.indexOf(u8, text, "[Archived]") == null);
         try std.testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, text, " "), "Archive audit"));
         try std.testing.expect(!(try styleOf(segments, "Archive audit")).bold);
         if (expected) {
-            try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_marks) "Archive audit · archived" else "Archive audit . archived") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_marks) "Archive audit · archived" else "Archive audit - archived") != null);
             const style = try styleOf(segments, "archived");
             try std.testing.expectEqual(Colour.quiet, style.colour);
             try std.testing.expect(!style.bold);
@@ -11634,7 +11635,7 @@ fn creatorWidthCase() !void {
         const expected_badges = switch (width) {
             5, 8 => "",
             9 => if (use_unicode) "▸ 2" else "> 2",
-            else => if (use_unicode) "▸ 2 · 1 ?" else "> 2 . 1 ?",
+            else => if (use_unicode) "▸ 2 · 1 ?" else "> 2 - 1 ?",
         };
         const badge_at = std.mem.indexOf(u8, text, if (use_unicode) "▸" else ">");
         if (expected_badges.len == 0) {
@@ -11759,7 +11760,7 @@ fn creatorSidebarCase() !void {
             if (use_unicode) "…" else ".",
             if (use_unicode) "▸" else ">",
             case.count,
-            if (case.attention == 0) "" else if (use_unicode) " · 1 ?" else " . 1 ?",
+            if (case.attention == 0) "" else if (use_unicode) " · 1 ?" else " - 1 ?",
         });
         try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), truncation));
     };
@@ -12071,7 +12072,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                         try std.testing.expectEqual(if (D.same(conversing, entry.listed.reference)) Colour.strong else Colour.normal, (try styleOf(row.segments, name)).colour);
                         try std.testing.expect(!(try styleOf(row.segments, name)).bold);
                         const text = try segmentText(arena.allocator(), row.segments);
-                        const marker = if (caps.unicode) " · archived" else " . archived";
+                        const marker = if (caps.unicode) " · archived" else " - archived";
                         try std.testing.expectEqual(@as(usize, @intFromBool(archive == .archived and filter != .archived)), std.mem.count(u8, text, marker));
                         try std.testing.expectEqual(@as(usize, @intFromBool(archive == .archiving)), std.mem.count(u8, text, "[Archiving]"));
                         try std.testing.expect(!row.heading);
@@ -12133,7 +12134,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         try std.testing.expect(state.cursor.selected == .new_session);
     };
     try D.checkBoundaries();
-    try std.testing.expectEqual(@as(u64, 0x94f271db42f900a0), bytes_and_styles);
+    try std.testing.expectEqual(@as(u64, 0x3c3f419d57399b56), bytes_and_styles);
 }
 
 fn projectionArchivedFullWalkCase() !void {

@@ -208,6 +208,7 @@ const cores = .{
     .{ "github_workflow_attempt_baseline.zig", @import("github_workflow_attempt_baseline.zig") },
     .{ "github_workflow_poll.zig", @import("github_workflow_poll.zig") },
     .{ "github_workflow_requests.zig", @import("github_workflow_requests.zig") },
+    .{ "glyphs.zig", @import("glyphs.zig") },
     .{ "held_failure.zig", @import("held_failure.zig") },
     .{ "helper_capture.zig", @import("helper_capture.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },

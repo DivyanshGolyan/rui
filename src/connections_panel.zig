@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("glyphs.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const connection = @import("connection.zig");
@@ -116,7 +117,7 @@ pub const Rows = struct {
             if (email.len <= max_account_cells) {
                 rows.add("", "{s}", .{email});
             } else {
-                const mark = if (unicode) "…" else "...";
+                const mark = glyphs.of(unicode).ellipsis;
                 const kept = max_account_cells - (if (unicode) 1 else mark.len);
                 rows.add("", "{s}{s}", .{ email[0..kept], mark });
             }
@@ -420,7 +421,7 @@ test "SUI-183 an account row shows the whole email when it fits the narrowest di
         .{ .email = "x@y", .unicode = true, .want = "|x@y" },
         .{ .email = exact, .unicode = true, .want = "|" ++ exact },
         .{ .email = over, .unicode = true, .want = "|" ++ over[0 .. max_account_cells - 1] ++ "…" },
-        .{ .email = over, .unicode = false, .want = "|" ++ over[0 .. max_account_cells - 3] ++ "..." },
+        .{ .email = over, .unicode = false, .want = "|" ++ over[0 .. max_account_cells - 1] ++ "." },
     };
     for (cases) |case| {
         const facts = [_]protocol.ConnectionFact{signedIn(served("w", "ChatGPT (device code)", .chatgpt_device, null), case.email)};

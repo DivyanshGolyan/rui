@@ -10,12 +10,8 @@ pub const Method = session_line.Method;
 
 pub const Tone = enum { normal, quiet, attention };
 
-pub const Script = enum { unicode, ascii };
-pub const Glyphs = struct { dot: []const u8, ellipsis: []const u8 };
-pub const glyphs = std.enums.EnumArray(Script, Glyphs).init(.{
-    .unicode = .{ .dot = "·", .ellipsis = session_line.ellipsis },
-    .ascii = .{ .dot = "-", .ellipsis = "." },
-});
+const glyphs = @import("glyphs.zig");
+pub const Script = glyphs.Script;
 
 pub const Call = struct { operation: u64, ordinal: u64 };
 
@@ -106,7 +102,7 @@ const s_per_hour = 60 * s_per_min;
 
 pub const max_dot_bytes = max: {
     var bytes = 0;
-    for (glyphs.values) |set| bytes = @max(bytes, set.dot.len);
+    for (glyphs.table.values) |set| bytes = @max(bytes, set.dot.len);
     break :max bytes;
 };
 const max_span_hours = 99_999;
