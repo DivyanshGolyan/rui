@@ -187,7 +187,7 @@ fn commitTables(
     pollfds: *Reserved(std.c.pollfd),
     count: usize,
 ) bool {
-    const target = @min(std.mem.alignForward(usize, count, growth_step), connections.items.len);
+    const target = @min(std.mem.alignForward(usize, count, growth_step), connections.capacity());
     connections.grow(target) catch return false;
     views.grow(target) catch return false;
     pollfds.grow(dial_policy.max_attempts * target + 1) catch return false;
@@ -512,7 +512,7 @@ fn freeConnection(self: *Engine) ?*Connection {
     for (self.active()) |*connection| {
         if (connection.available()) return connection;
     }
-    if (self.connections_len < self.connections.items.len and
+    if (self.connections_len < self.connections.capacity() and
         commitTables(&self.connections, &self.views, &self.pollfds, @as(usize, self.connections_len) + 1))
     {
         const connection = &self.connections.usable()[self.connections_len];
