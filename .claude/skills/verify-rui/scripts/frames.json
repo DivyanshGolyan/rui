@@ -209,6 +209,33 @@
       ]
     },
     {
+      "name": "fold-tool-parts",
+      "note": "An open step whose Input and Output are both long: its Output's more-lines row opens Output, not Input",
+      "open": "Tool parts witness",
+      "cast": [
+        {
+          "label": "Tool parts witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["Run the tool parts specimen."]
+        }
+      ],
+      "steps": [
+        {"wait": "2 steps"},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "Run the long script"},
+        {"mouse": {"at": "› ✓ Run the long script", "do": "click"}},
+        {"wait": "16 more lines"},
+        {"mouse": {"at": "┄ 16 more lines", "do": "click"}},
+        {"wait": "tail 5"}
+      ],
+      "sizes": ["140x40"],
+      "expect": ["▾ ✓ Run the long script", "┄ 12 more lines", "▾ Output", "tail 5", "┄ show less"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "empty-answer-after-tools",
       "note": "A completed zero-byte answer takes no row after the closed tool group",
       "open": "Check empty answer spacing",
@@ -5998,7 +6025,7 @@
     },
     {
       "name": "settings-connections-signed-in",
-      "note": "Settings Connections reference for a signed-in device-code connection: its account email, when its usage was read, and each window's part used, read from the fixture's usage endpoint",
+      "note": "Settings Connections reference for a signed-in device-code connection: its row sums up each usage window's part used, read from the fixture's usage endpoint",
       "open": "overview",
       "steps": [
         {
@@ -6042,13 +6069,81 @@
           ]
         },
         {
-          "wait": "47% used"
+          "wait": "7d 47%"
         }
       ],
       "expect": [
         "codex",
+        "7d 47%",
+        "5h 100%"
+      ],
+      "absent": [
+        "Browsing",
+        "ctrl+n   new chat",
+        "ctrl+x   stop"
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-signed-in-open",
+      "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+      "open": "overview",
+      "steps": [
+        {
+          "host": "restart",
+          "signed_in": true
+        },
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "7d 47%"
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "47% used"
+        }
+      ],
+      "expect": [
         "ada@example.com",
-        "updated just now",
+        "just now",
         "47% used",
         "100% used"
       ],

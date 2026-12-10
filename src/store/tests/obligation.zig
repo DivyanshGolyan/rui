@@ -69,6 +69,31 @@ test "obligation projection recomputes a dirty forest together in either head or
     }.run);
 }
 
+test "a changed obligation named after the Access has touched its fill of Sessions is still reconciled" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const names = [_][]const u8{ "fill-a", "fill-b", "fill-c", "fill-d", "fill-e" };
+            const tasks = [_][]const u8{ "fill-a-task", "fill-b-task", "fill-c-task", "fill-d-task", "fill-e-task" };
+            comptime std.debug.assert(names.len > obligation_rule.max_chains);
+            var refs: [names.len]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            var texts: [names.len][]const u8 = undefined;
+            for (names, tasks, &refs, &texts) |name, task, *ref, *text| {
+                ref.* = try configureTestSession(&storage, name);
+                try submitTestMessage(&storage, &tmp, name, task, ref.slice(), name);
+                text.* = ref.slice();
+            }
+            for (&refs, 0..) |*ref, at| try store_testing.exec(&storage, "UPDATE admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 500 + at), ref.slice() });
+            try refreshFrontiersForTesting(&storage, &texts);
+            for (&refs, 0..) |*ref, at| try std.testing.expectEqual(@as(u64, 500 + at), try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{ref.slice()}));
+        }
+    }.run);
+}
+
 fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []const u8) !void {
     var refs: [obligation_rule.max_chains]obligation_rule.Ref = undefined;
     for (sessions, refs[0..sessions.len]) |text, *ref| {

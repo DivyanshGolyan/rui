@@ -1,4 +1,5 @@
 const std = @import("std");
+const poll_timeout = @import("poll_timeout.zig");
 
 pub const Disposition = enum { done, later, absent };
 
@@ -60,15 +61,14 @@ pub fn step(waiting: Waiting, direct: *DirectReads, now_ms: u64) Step {
     return .poll;
 }
 
-pub const max_poll_wait_ms: u32 = 100;
+pub const max_poll_wait_ms: u31 = 100;
 
 pub fn pollWaitMs(now_ns: i128, until_ns: i128, link_due_ms: ?u64, direct_due_ms: ?u64) u32 {
     const ns_per_ms: i128 = 1_000_000;
     var until = until_ns;
     if (link_due_ms) |ms| until = @min(until, @as(i128, ms) * ns_per_ms);
     if (direct_due_ms) |ms| until = @min(until, @as(i128, ms) * ns_per_ms);
-    const left_ms = @max(0, @divTrunc(until - now_ns + ns_per_ms - 1, ns_per_ms));
-    return @intCast(@min(max_poll_wait_ms, left_ms));
+    return @intCast(poll_timeout.milliseconds(until, now_ns, max_poll_wait_ms) orelse 0);
 }
 
 pub const Woken = enum { read_line, tick, idle };

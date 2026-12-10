@@ -3382,6 +3382,61 @@ test "an open tool row shows its input and its output as parts, each whole when 
     }
 }
 
+test "every mark an open tool row draws opens its own part: labels and more-lines rows, in every part state" {
+    const input = "{\"cmd\":\"echo 01\\necho 02\\necho 03\\necho 04\\necho 05\\necho 06\\necho 07\\necho 08\\necho 09\\necho 10\\necho 11\\necho 12\\necho 13\\necho 14\"}";
+    const output = "01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n15\n16\n";
+    const Ref = struct {
+        fn of(bytes: []const u8) content_value.Reference {
+            var hash = protocol.contentHasher();
+            hash.update(bytes);
+            return .{ .length = bytes.len, .digest = hash.finalResult() };
+        }
+    };
+    const line = try protocol.ToolLine.plain("Run the long script");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = Ref.of(input) } }, .final = false } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = Ref.of(output) } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 2 }, .call = 1, .input = .{ .value = .{ .text = Ref.of(input) } } } } },
+    };
+    const key: feed_window.Key = .{ .position = 2, .ordinal = 1 };
+    for ([_]tool_fold.Parts{ .{}, .{ .input = true }, .{ .output = true }, .{ .input = true, .output = true } }) |parts| {
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
+        var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
+        var tools: feed_window.Tools = .{};
+        try tools.setOpen(key, true);
+        try tools.setParts(key, parts);
+        job.request.opened = tools.openRows();
+        job.request.parts = tools.openParts();
+        try host.read(&job);
+        const row = job.result.rows[1];
+        var document: @import("ConversationViewport.zig").Sized(8192, true) = .{};
+        try document.append(host.shown[@intCast(row.offset)..][0..@intCast(row.length)]);
+        try document.prepare();
+        var targets: [16]feed_window.MessageTarget = undefined;
+        const marks = feed_window.markTargets(&document, row.collapsed_targets[0..row.collapsed_count], &targets);
+        const window = try std.testing.allocator.create(feed_window.Window);
+        defer std.testing.allocator.destroy(window);
+        window.* = .{};
+        try window.append(&.{.{ .key = key, .text = feed_window.Text.fromDocument(&document), .messages = marks }});
+        const text = document.text();
+        var opened: [2]usize = .{ 0, 0 };
+        var start: usize = 0;
+        while (start < text.len) : (start = document.lineEnd(start) + 1) {
+            const side = document.partSide(start) orelse continue;
+            const words = text[start..document.lineEnd(start)];
+            errdefer std.debug.print("parts={} line \"{s}\"\n", .{ parts, words });
+            const marked = std.mem.indexOf(u8, words, "more lines") != null or std.mem.indexOf(u8, words, "show less") != null or std.mem.endsWith(u8, words, "Input") or std.mem.endsWith(u8, words, "Output");
+            const hit = window.messageAt(.{ .key = key, .offset = start });
+            if (!marked) {
+                try std.testing.expect(hit == null);
+                continue;
+            }
+            try std.testing.expectEqual(side, hit.?.part.?);
+            opened[@backingInt(side)] += 1;
+        }
+        try std.testing.expectEqual([2]usize{ 2, 2 }, opened);
+    }
+}
+
 test "an open tool part cut at the row limit keeps its label's mark, which closes it in place" {
     const input = "{\"cmd\":\"seq\"}";
     const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 4096);

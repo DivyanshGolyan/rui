@@ -932,7 +932,7 @@ pub fn refreshFrontierForTesting(storage: *Store, session: []const u8) !void {
 }
 
 pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8) !void {
-    std.debug.assert(sessions.len > 0 and sessions.len <= 4);
+    std.debug.assert(sessions.len > 0 and sessions.len <= 8);
     const Refresh = struct {
         pub const Guards = error{};
         const head = rsql.Read(.{
@@ -942,7 +942,7 @@ pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8)
             .cardinality = .optional,
         });
         refs: []const []const u8,
-        rows: [4]head.Result = undefined,
+        rows: [8]head.Result = undefined,
 
         pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
             if (ran == 0) {

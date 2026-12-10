@@ -808,14 +808,13 @@ fn leadGlyph(grapheme: []const u8) bool {
     return point == 0xd7 or (point >= 0x2000 and point < 0x2c00);
 }
 
-fn leadCells(arena: std.mem.Allocator, win: vaxis.Window, plain: vaxis.Style) ![]const u16 {
+fn leadCells(arena: std.mem.Allocator, win: vaxis.Window) ![]const u16 {
     const leads = try arena.alloc(u16, win.height);
     for (leads, 0..) |*lead, row| {
         lead.* = 0;
         for (0..win.width) |col| {
             const cell = win.readCell(@intCast(col), @intCast(row)) orelse break;
-            const blank = cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " ");
-            if (blank and std.meta.eql(cell.style.bg, plain.bg)) continue;
+            if (cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " ")) continue;
             if (leadGlyph(cell.char.grapheme)) lead.* = @intCast(@min(col + 2, win.width));
             break;
         }
@@ -852,7 +851,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const first = self.window.topOf(visible);
     self.drawn = .{ .quote = self.quoteFrame(), .first = first, .row = visible.row, .pad = visible.pad, .width = self.size.width, .height = self.size.height, .visible = visible };
     self.drawn.reveal = try self.drawReveal(ctx.arena, win, gap != 0);
-    self.drawn.leads = try leadCells(ctx.arena, win, self.look.style);
+    self.drawn.leads = try leadCells(ctx.arena, win);
     if (@as(u32, gap) + tail_height != 0) {
         var row: i64 = visible.pad;
         for (entries[@min(visible.first, entries.len)..], @min(visible.first, entries.len)..) |entry, i| {
@@ -1905,6 +1904,119 @@ test "FeedView steps fold: a caret click opens the group or step, a click elsewh
     try window.toggleGroup(.{ .position = 20 });
     _ = try testFrame(&view, arena.allocator(), 40, 3);
     try std.testing.expect(!window.groupOpen(.{ .position = 20 }));
+}
+
+test "FeedView an open step's caret and its parts' marks act through the heading band: the caret folds, each mark opens its part, body lines select" {
+    const Actions = struct {
+        folds: usize = 0,
+        opened: ?resident.Point = null,
+        selected: usize = 0,
+        fn fold(raw: *anyopaque, _: *vxfw.EventContext, hit: resident.FoldHit) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 30 } }, hit);
+            self.folds += 1;
+        }
+        fn open(raw: *anyopaque, _: *vxfw.EventContext, at: resident.Point) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.opened = at;
+        }
+        fn select(raw: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.selected += 1;
+        }
+    };
+    const fold = @import("tool_fold.zig");
+    const S = View.Mark.summary;
+    const R = View.Mark.reset;
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read b.zig\n");
+    try read.prepare();
+    var edit: viewport.Sized(512, true) = .{};
+    try edit.append(fold.heading_marker ++ "Edit b.zig\n" ++
+        fold.input_marker ++ S ++ "▸ " ++ R ++ S ++ "Input" ++ R ++ "\n" ++ fold.input_marker ++ "  path: b.zig\n" ++ fold.input_marker ++ S ++ "┄ 4 more lines" ++ R ++ "\n" ++
+        fold.output_marker ++ S ++ "▸ " ++ R ++ S ++ "Output" ++ R ++ "\n" ++ fold.output_marker ++ "  edited\n" ++ fold.output_marker ++ S ++ "┄ 3 more lines" ++ R ++ "\n");
+    try edit.prepare();
+    const part = struct {
+        fn of(side: fold.Side) View.Collapsed {
+            return .{ .position = 30, .ordinal = 0, .content = .{ .text = .{ .length = 1, .digest = @splat(0) } }, .part = side };
+        }
+    };
+    const written = [_]View.Collapsed{ part.of(.input), part.of(.input), part.of(.output), part.of(.output) };
+    var targets: [16]resident.MessageTarget = undefined;
+    const marks = resident.markTargets(&edit, &written, &targets);
+    try std.testing.expectEqual(written.len, marks.len);
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 115, .joins_group = true, .messages = marks },
+        .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+    });
+    try window.toggleGroup(.{ .position = 20 });
+    try window.tools.setOpen(.{ .position = 30 }, true);
+    var anchor: Feed = .{};
+    var actions: Actions = .{};
+    var view: Self = .{
+        .window = window,
+        .anchor = &anchor,
+        .handler = .{ .userdata = &actions, .on_fold = Actions.fold, .on_click = Actions.open, .on_select = Actions.select, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+    };
+    view.present(.{ .caps = .{ .width = .unicode } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const height = 12;
+    const surface = try testFrame(&view, arena.allocator(), 40, height);
+    const Find = struct {
+        fn row(frame: vxfw.Surface, words: []const u8) ?u16 {
+            var line: [160]u8 = undefined;
+            for (0..frame.size.height) |at| {
+                var length: usize = 0;
+                for (0..frame.size.width) |x| {
+                    const grapheme = frame.readCell(@intCast(x), @intCast(at)).char.grapheme;
+                    if (length + grapheme.len > line.len) break;
+                    @memcpy(line[length..][0..grapheme.len], grapheme);
+                    length += grapheme.len;
+                }
+                if (std.mem.indexOf(u8, line[0..length], words) != null) return @intCast(at);
+            }
+            return null;
+        }
+        fn col(frame: vxfw.Surface, at: u16, glyph: []const u8) u16 {
+            for (0..frame.size.width) |c| if (std.mem.eql(u8, frame.readCell(@intCast(c), at).char.grapheme, glyph)) return @intCast(c);
+            unreachable;
+        }
+    };
+    const step = Find.row(surface, "Edit b.zig").?;
+    try std.testing.expect(!std.meta.eql(surface.readCell(0, step).style.bg, view.look.style.bg));
+    const Case = struct { row: u16, col: u16, act: enum { fold, input, output, select } };
+    const input_label = Find.row(surface, "Input").?;
+    const input_more = Find.row(surface, "4 more lines").?;
+    const output_label = Find.row(surface, "Output").?;
+    const output_more = Find.row(surface, "3 more lines").?;
+    const cases = [_]Case{
+        .{ .row = step, .col = Find.col(surface, step, "▾"), .act = .fold },
+        .{ .row = input_label, .col = Find.col(surface, input_label, "▸"), .act = .input },
+        .{ .row = input_more, .col = Find.col(surface, input_more, "┄"), .act = .input },
+        .{ .row = output_label, .col = Find.col(surface, output_label, "▸"), .act = .output },
+        .{ .row = output_more, .col = Find.col(surface, output_more, "┄"), .act = .output },
+        .{ .row = Find.row(surface, "edited").?, .col = 1, .act = .select },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("row {d} col {d} expected {s}\n", .{ case.row, case.col, @tagName(case.act) });
+        const before = actions;
+        actions.opened = null;
+        try retryMouse(&view, &ctx, .{ .row = case.row, .col = case.col }, .press);
+        try retryMouse(&view, &ctx, .{ .row = case.row, .col = case.col }, .release);
+        try std.testing.expectEqual(before.folds + @intFromBool(case.act == .fold), actions.folds);
+        try std.testing.expectEqual(before.selected + @intFromBool(case.act == .select), actions.selected);
+        switch (case.act) {
+            .input, .output => try std.testing.expectEqual(if (case.act == .input) fold.Side.input else fold.Side.output, window.messageAt(actions.opened.?).?.part.?),
+            .fold, .select => try std.testing.expect(actions.opened == null),
+        }
+        _ = try testFrame(&view, arena.allocator(), 40, height);
+    }
 }
 
 test "FeedView step rows copy, quote and highlight the heading text they show" {
