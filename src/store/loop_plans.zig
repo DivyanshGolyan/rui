@@ -66,6 +66,7 @@ fn sqliteFault(comptime S: type, arena: std.mem.Allocator) !?Fault {
 
 pub fn sqliteStepFault(detail: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, detail, "USE TEMP B-TREE") != null) return "a temporary sort";
+    if (std.mem.startsWith(u8, detail, "MULTI-INDEX OR")) return "an access other than a key or one index range";
     if (std.mem.startsWith(u8, detail, "SCAN CONSTANT ROW")) return null;
     if (std.mem.startsWith(u8, detail, "SCAN ")) return "a scan";
     return null;
@@ -138,6 +139,8 @@ test "a loop plan reaches each table by a key or one index range, and sorts noth
         .{ .detail = "SCAN session", .want = "a scan" },
         .{ .detail = "SCAN item USING COVERING INDEX item_session", .want = "a scan" },
         .{ .detail = "USE TEMP B-TREE FOR ORDER BY", .want = "a temporary sort" },
+        .{ .detail = "MULTI-INDEX OR", .want = "an access other than a key or one index range" },
+        .{ .detail = "INDEX 1", .want = null },
     };
     for (sqlite_cases) |case| {
         const got = sqliteStepFault(case.detail);
