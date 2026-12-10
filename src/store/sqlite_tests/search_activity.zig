@@ -836,4 +836,16 @@ test "corpus search lists every Session whose label holds every word ahead of Ac
 
     try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema"), .kinds = .initOne(.user) } }, out);
     try std.testing.expect(out.count == 1 and out.hits[0].kind == .user);
+    const Typed = struct { query: []const u8, count: u8 };
+    for ([_]Typed{
+        .{ .query = "schema clea", .count = 3 },
+        .{ .query = "sche", .count = 3 },
+        .{ .query = "schema clea ", .count = 0 },
+        .{ .query = "sche cleanup", .count = 0 },
+    }) |typed| {
+        try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from(typed.query) } }, out);
+        try std.testing.expectEqual(typed.count, out.count);
+    }
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema clea") } }, out);
+    try std.testing.expectEqualSlices(api.Highlight, &.{ .{ .offset = 0, .length = 6 }, .{ .offset = 7, .length = 4 } }, out.hits[1].witnesses[0].highlights.slice());
 }
