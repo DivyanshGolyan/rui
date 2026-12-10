@@ -452,7 +452,7 @@ pub const recover_line_bytes = recover_command.len + " ".len + 36;
 
 pub fn recoverEntry(buffer: *[recover_line_bytes]u8, key: *const [36]u8) Entry {
     const line = std.fmt.bufPrint(buffer, recover_command ++ " {s}", .{key}) catch unreachable;
-    return .{ .word = line, .shown = line, .description = "retry this unconfirmed original, as Ctrl-R does" };
+    return .{ .word = line, .shown = line, .description = "retry this unconfirmed original, as ctrl+r does" };
 }
 
 pub fn Requests(comptime max_key_bytes: usize) type {
@@ -546,7 +546,7 @@ test "a /requests list keeps the newest saved Messages, after the original's /re
     const shown = requests.list(recoverEntry(&recover_line, key)).?;
     try std.testing.expectEqual(Saved.capacity, shown.count);
     try std.testing.expectEqualStrings("/recover " ++ key, shown.entries[0].word);
-    try std.testing.expectEqualStrings("retry this unconfirmed original, as Ctrl-R does", shown.entries[0].description);
+    try std.testing.expectEqualStrings("retry this unconfirmed original, as ctrl+r does", shown.entries[0].description);
     try std.testing.expectEqualStrings(key, conversation.parse(shown.entries[0].word).command.argument);
     for (shown.shown()[1..], 1..) |entry, index| {
         const newest = &keys[total - index];

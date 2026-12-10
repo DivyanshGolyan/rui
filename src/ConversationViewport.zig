@@ -1,4 +1,5 @@
 const std = @import("std");
+const more_lines = @import("more_lines.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const vaxis = @import("vaxis");
 const gwidth = @import("terminal_width");
@@ -1106,7 +1107,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var result: Summaries = .{};
             var index = from;
             const end = @min(to, bytes.len);
-            while (std.mem.indexOfPos(u8, bytes[0..end], index, "┄")) |found| : (index = found + 1) {
+            while (std.mem.indexOfPos(u8, bytes[0..end], index, more_lines.mark)) |found| : (index = found + 1) {
                 if (self.styles[found] & run != run) continue;
                 if (found != 0 and self.styles[found - 1] & run == run) continue;
                 result.count += 1;

@@ -188,6 +188,10 @@ fn refuses(comptime expect: rsql.Expect) bool {
     };
 }
 
+fn writesLinks(comptime S: type) bool {
+    return @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_link");
+}
+
 pub fn Access(comptime mode: Mode, comptime Guards: type) type {
     return struct {
         const Self = @This();
@@ -661,6 +665,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         }
 
         fn queueStatement(a: *Self, comptime S: type, args: *const S.Args, runner: Runner, target: @FieldType(Queued, "target")) bool {
+            if (comptime writesLinks(S)) a.store.links().wrote();
             a.ensureOpen();
             if (a.failure != null) return false;
             const statement = a.store.engine.statementFor(S) catch |err| {

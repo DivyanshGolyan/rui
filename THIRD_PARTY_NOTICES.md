@@ -1,6 +1,6 @@
 # Third-party notices
 
-This file lists build-time and runtime-linked dependencies and measurement-only components distributed or used with Rui. Versions and source hashes are pinned in `build.zig.zon`; measurement-only Go modules are pinned in `tests/qualification/go.mod`.
+This file lists build-time and runtime-linked dependencies distributed or used with Rui. Versions and source hashes are pinned in `build.zig.zon`.
 
 ## HTML named character references
 
@@ -153,20 +153,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-
-## gopsutil v4.26.7
-
-Only the opt-in Go measurement runners use gopsutil, for Host CPU, memory,
-thread, descendant and Darwin disk-I/O counters; the runtime does not link it.
-
-- Source: `https://github.com/shirou/gopsutil/releases/tag/v4.26.7`
-- Go module: `github.com/shirou/gopsutil/v4 v4.26.7`
-- License: MIT
-
-Copyright (c) 2014-2017 shirou. Permission is granted, free of charge, to use,
-copy, modify, merge, publish, distribute, sublicense and/or sell copies under
-the conditions in the source distribution's `LICENSE` file. The software is
-provided without warranty.
 
 ## SQLite 3.53.4
 

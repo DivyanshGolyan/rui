@@ -609,7 +609,7 @@ fn caretIn(surface: vxfw.Surface, origin: vxfw.RelativePoint) ?vxfw.CursorState 
 fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.Allocator.Error!vxfw.Surface {
     const look: Dialog.Look = .of(self.appCaps());
     const fit = Dialog.bound(size);
-    const content = try self.settings_page.widget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = fit.height }));
+    const content = try self.settings_page.widget().draw(ctx.withConstraints(.{ .width = fit.width }, .{ .width = fit.width, .height = fit.height }));
     return self.settings_hold.lay(ctx, self.backgroundWidget(), look, content, size, self.settings_page.edgeLabels(), @backingInt(self.settings_page.shownPage()));
 }
 
@@ -1146,7 +1146,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
     };
 }
 
-test "Settings opens as a dialog on a cleared screen, and Sign-in from it takes its place" {
+test "Settings opens as a full-width dialog on a cleared screen, and Sign-in from it takes its place" {
     const background: vxfw.Text = .{ .text = "Retained draft" };
     var page: @import("SignIn.zig") = .{};
     var root: Self = .{ .overview = background.widget(), .list = background.widget(), .sign_in = page.widget() };
@@ -1165,7 +1165,7 @@ test "Settings opens as a dialog on a cleared screen, and Sign-in from it takes 
         try std.testing.expect(inert(layer.widget));
         try std.testing.expectEqual(@as(usize, if (Dialog.framed(size)) 2 else 1), layer.children.len);
         const content = layer.children[0];
-        try std.testing.expect(content.surface.size.width <= Dialog.max_width);
+        try std.testing.expectEqual(Dialog.bound(size).width, content.surface.size.width);
         try std.testing.expectEqual(Dialog.origin(size, content.surface.size), content.origin);
         const ground = Dialog.Look.of(.{}).ground;
         for (content.surface.buffer) |cell| try std.testing.expect(cell.style.bg.eql(ground.bg));
