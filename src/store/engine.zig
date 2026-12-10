@@ -14,6 +14,10 @@ pub const Statement = *opaque {};
 pub const Control = @import("write_batch.zig").Control;
 
 pub const ControlError = Failure;
+/// The highest identity issued in each of `schema.issued_identities`, saved with the COMMIT that
+/// first may hold it.
+pub const Marks = [schema.issued_identities.len]u64;
+pub const issued_identities = schema.issued_identities;
 
 pub const Failure = error{
     StoreConnectionLost,
@@ -147,10 +151,10 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn appendCommit(e: *Engine) bool {
+    pub inline fn appendCommit(e: *Engine, marks: ?*const Marks) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.appendCommit(),
+            .mysql => |*s| s.appendCommit(marks),
         };
     }
 

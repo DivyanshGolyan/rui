@@ -531,14 +531,14 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
             };
-            if (comptime mode != .single) {
+            if (comptime mode != .single) if (!a.store.engine.batches()) {
                 const values = a.store.identities();
                 if (values.taken.count() != 0) {
                     var marks: store_core.IdentityMarks.Args = undefined;
                     inline for (comptime std.enums.values(store_core.Identity)) |column| @field(marks, @tagName(column)) = values.next.get(column) - 1;
                     a.write(store_core.IdentityMarks, marks);
                 }
-            }
+            };
             const commits = a.bindCommit();
             if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;
@@ -575,7 +575,8 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         fn bindCommit(a: *Self) bool {
             if (a.failure != null or !store_core.commitsWithWrites(a.store)) return false;
             const slot = a.reserve() orelse return false;
-            if (!a.store.engine.appendCommit()) return false;
+            var marks: engine.Marks = undefined;
+            if (!a.store.engine.appendCommit(store_core.commitMarks(a.store, &marks))) return false;
             slot.* = .{ .statement = null, .run = runCommit, .target = .{ .none = {} } };
             slot.borrowed = .of(struct {}, &.{});
             a.queued += 1;

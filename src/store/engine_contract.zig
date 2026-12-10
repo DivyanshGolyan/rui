@@ -2625,7 +2625,7 @@ fn sh2_store_mysql_live_a_connection_lost_after() !void {
     try mysql.control(.begin);
     _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000410, .digest = protocol.contentDigest("lost-after-commit") });
     const seq = state.commit_seq;
-    try mysql.queueCommit();
+    try mysql.queueCommit(null);
     try mysql.bind(mt.live_count, &.{ .id = 9000410 }, 0);
     try mysql.startPass();
     try std.testing.expectEqual(seq + 1, state.commit_seq);

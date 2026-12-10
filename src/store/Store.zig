@@ -2906,7 +2906,8 @@ const BatchExecutor = struct {
     pub fn finishCommit(executor: *BatchExecutor) !void {
         const store = executor.store;
         if (store.engine != .mysql) return store.engine.control(.commit);
-        try store.engine.mysql.queueCommit();
+        var marks: @import("engine.zig").Marks = undefined;
+        try store.engine.mysql.queueCommit(commitMarks(store, &marks));
         var closing: GroupCommit = .{ .engine = &store.engine };
         commitWithSurvey(store, &closing, null);
         if (closing.failure) |err| return err;
@@ -3293,6 +3294,14 @@ fn IdentityCeiling(comptime column: Identity) type {
         .Row = struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
     });
+}
+
+/// The identity marks a MySQL COMMIT saves in its fence: null when the transaction took none.
+pub fn commitMarks(self: *Store, marks: *@import("engine.zig").Marks) ?*const @import("engine.zig").Marks {
+    const values = self.identities();
+    if (values.taken.count() == 0) return null;
+    inline for (comptime std.enums.values(Identity), 0..) |column, index| marks[index] = values.next.get(column) - 1;
+    return marks;
 }
 
 pub const IdentityMarks = rsql.Write(.{
