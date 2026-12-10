@@ -12,30 +12,11 @@ const providers = @import("providers.zig");
 const protocol = @import("protocol.zig");
 const pages = @import("os/pages.zig");
 const listing_slot = @import("listing_slot.zig");
+const frame = @import("connection_check_frame.zig");
 
-pub const Result = struct {
-    listing: Listing,
-    request: Request = .untried,
-};
-
-pub const Listing = union(enum) {
-    available,
-    empty,
-    unlisted,
-    failed: protocol.ModelRefreshCause,
-};
-
-pub const Request = union(enum) {
-    untried,
-    accepted,
-    no_answer,
-    rejected: Rejection,
-};
-
-pub const Rejection = struct {
-    status: u16,
-    report: failure_report.Report,
-};
+pub const Result = frame.Result;
+pub const Listing = frame.Listing;
+pub const Request = frame.Request;
 
 const ModelId = protocol.Bounded(codec_abi.max_model_bytes);
 const listing_slot_index = 0;

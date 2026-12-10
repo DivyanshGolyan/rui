@@ -129,7 +129,7 @@ shell-decision client.writeMessageRequest 39
 shell-decision codex_credentials.Owner.publishBytesObserved 13
 shell-decision command_wait.Waiter.step 16
 shell-decision connection_check.probe 16
-shell-decision connection_check_worker.launch 21
+shell-decision connection_check_worker.launch 20
 shell-decision draft_image_store.Store.open 11
 shell-decision failed_responses.exportRecord 16
 shell-decision failed_responses.retain 24
