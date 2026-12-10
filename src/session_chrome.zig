@@ -396,7 +396,6 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
         if (session_line.cells(text, method) > available) {
             if (index == 1) {
                 const cut = text_cut.fit(text, available, .head, script, method);
-                if (cut.kept.len == 0) continue;
                 var model = std.Io.Writer.fixed(&model_buffer);
                 cut.write(&model) catch unreachable;
                 shown = model.buffered();
@@ -705,6 +704,27 @@ test "footer spans identify only whole model and effort words across widths effo
         };
         try std.testing.expect(session_line.cells(fitted.text, .unicode) <= width);
     }
+}
+
+test "a narrow footer keeps the model chip as its mark alone in both scripts, beside effort and the archive badge" {
+    for ([_]glyphs.Script{ .unicode, .ascii }) |script| for ([_][]const u8{ "model", "界model" }) |model| for ([_]?session_line.ReasoningEffort{ null, .low }) |effort| for ([_]?[]const u8{ null, "Archived" }) |badge| for (0..24) |width| {
+        var buffer: [facts_bytes]u8 = undefined;
+        const facts: session_line.Facts = .{ .model = model, .effort = effort, .choose_settings = true };
+        const fitted = factsSpans(&buffer, facts, badge, width, script, .unicode);
+        try std.testing.expect(session_line.cells(fitted.text, .unicode) <= width);
+        const sep = session_line.cells(session_line.separator, .unicode);
+        const tail = if (badge) |words| sep + words.len else 0;
+        const effort_fits = if (effort) |value| @tagName(value).len <= width -| tail else false;
+        const before = if (effort_fits) @tagName(effort.?).len + sep else 0;
+        const room = width -| tail -| before;
+        var model_spans: usize = 0;
+        for (fitted.spans[0..fitted.len]) |span| if (span.field == .model) {
+            model_spans += 1;
+            const mark = glyphs.get(script).ellipsis;
+            try std.testing.expect(std.mem.eql(u8, span.text, model) or std.mem.endsWith(u8, mark, span.text) or std.mem.endsWith(u8, span.text, mark));
+        };
+        try std.testing.expectEqual(@as(usize, @intFromBool(room > 0)), model_spans);
+    };
 }
 
 test "deferred footer effect is superseded by interaction without making invisible content modal" {
