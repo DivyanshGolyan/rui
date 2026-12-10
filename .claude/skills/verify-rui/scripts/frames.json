@@ -2480,6 +2480,30 @@
       "expect_last": "gpt-6.1-sol"
     },
     {
+      "name": "draft-chat-skill-suggestions",
+      "note": "A new chat lists workspace skills before the first message",
+      "open": "overview",
+      "cast": [
+        {
+          "label": "Previous chat",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["Ready."],
+          "skills": ["review-project"]
+        }
+      ],
+      "steps": [
+        {"wait": "New chat"},
+        {"text": "/review-proj"},
+        {"wait": "Verify the project"}
+      ],
+      "expect": ["New chat", "/review-project", "Verify the project"],
+      "absent": ["Loading skills"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "draft-chat-choice-escape",
       "note": "B05: Esc consumes the open choice command without leaving the conversation",
       "open": "Draft lifecycle",

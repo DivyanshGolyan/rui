@@ -8568,7 +8568,7 @@ fn sui4CapturedPaste() !void {
 
 test "typed model and footer picker configure the same Session owner and show Current in the footer" {
     const Skills = struct {
-        fn read(_: client.ReadContext, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8) !@import("skill_suggestions.zig").Page {
+        fn read(_: client.ReadContext, _: std.mem.Allocator, _: []const u8, _: @import("skill_suggestions.zig").Scope, _: []const u8) !@import("skill_suggestions.zig").Page {
             return .{ .entries = &.{}, .total = 0 };
         }
     };
