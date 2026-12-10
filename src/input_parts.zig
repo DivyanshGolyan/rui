@@ -33,6 +33,11 @@ pub const Reference = union(Form) {
             inline else => |value| value,
         };
     }
+
+    pub fn storedAs(self: Reference, form: u8, length: u64, digest: *const [32]u8) bool {
+        const own = self.identity();
+        return form == @backingInt(std.meta.activeTag(self)) and length == own.length and std.mem.eql(u8, digest, &own.digest);
+    }
 };
 
 pub const max_name_bytes = 255;
@@ -464,4 +469,23 @@ test "manifest encoder enforces the part cap without truncating" {
     for (0..max_parts) |_| _ = try encoder.append(&text, &entry);
     try std.testing.expectError(error.TooManyInputParts, encoder.append(&text, &entry));
     try std.testing.expectEqual(@as(u32, max_parts), encoder.digest.count);
+}
+
+test "a submitted input is stored as content of its own form, length and digest, and of no other" {
+    const digest: [32]u8 = @splat(4);
+    const other: [32]u8 = @splat(5);
+    const bytes: Reference = .{ .bytes = .{ .length = 12, .digest = digest } };
+    const parts: Reference = .{ .parts = .{ .length = 12, .digest = digest } };
+    const Row = struct { submitted: Reference, form: u8, length: u64, digest: *const [32]u8, stored: bool };
+    for ([_]Row{
+        .{ .submitted = bytes, .form = 0, .length = 12, .digest = &digest, .stored = true },
+        .{ .submitted = parts, .form = 1, .length = 12, .digest = &digest, .stored = true },
+        .{ .submitted = bytes, .form = 1, .length = 12, .digest = &digest, .stored = false },
+        .{ .submitted = parts, .form = 0, .length = 12, .digest = &digest, .stored = false },
+        .{ .submitted = bytes, .form = 2, .length = 12, .digest = &digest, .stored = false },
+        .{ .submitted = bytes, .form = 0, .length = 11, .digest = &digest, .stored = false },
+        .{ .submitted = parts, .form = 1, .length = 13, .digest = &digest, .stored = false },
+        .{ .submitted = bytes, .form = 0, .length = 12, .digest = &other, .stored = false },
+        .{ .submitted = parts, .form = 0, .length = 0, .digest = &other, .stored = false },
+    }) |row| try std.testing.expectEqual(row.stored, row.submitted.storedAs(row.form, row.length, row.digest));
 }
