@@ -24,7 +24,7 @@ pub fn verdict(expect: Expect, changed: u64, stated: u64) Verdict {
 pub const Class = enum { none, ordinary, fencing };
 pub const Source = enum { statement, finish, reset };
 pub fn fences(err: anyerror) bool {
-    return err == error.StoreConnectionLost or err == error.CommitOutcomeUnknown or err == error.OwnershipLost;
+    return err == error.StoreConnectionLost or err == error.CommitOutcomeUnknown or err == error.OwnershipLost or err == error.CheckFailedAfterCommit;
 }
 pub fn afterSettle(comptime E: type, failure: ?E, settle: E!void) ?E {
     settle catch |err| return err;

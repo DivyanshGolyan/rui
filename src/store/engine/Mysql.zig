@@ -673,7 +673,7 @@ pub fn dropTail(self: *Mysql) void {
 pub fn checkFailed(self: *Mysql) bool {
     const s = self.state;
     if (s.inline_commit != .sent) return false;
-    s.failure = error.CorruptStore;
+    s.failure = error.CheckFailedAfterCommit;
     return true;
 }
 
