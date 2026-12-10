@@ -459,7 +459,7 @@ pub const Event = union(enum) {
     memory: Memory,
 
     upgrade: upgrade_status.Run,
-    available_upgrade: ?upgrade_status.Version,
+    release: upgrade_status.Release,
     conversed: Conversed,
 
     models: ModelsRead,
@@ -1804,7 +1804,11 @@ pub const State = struct {
     }
 
     pub fn availableUpgrade(self: *const State) ?upgrade_status.Version {
-        return self.upgrade.available;
+        return self.upgrade.release.offer();
+    }
+
+    pub fn release(self: *const State) upgrade_status.Release {
+        return self.upgrade.release;
     }
 
     pub fn upgradeBlocks(self: *const State) bool {
@@ -2437,7 +2441,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 },
                 .sessions => try selectView(state, .active, &effects),
                 .archived => try selectView(state, .archived, &effects),
-                .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.upgrade.available, .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
+                .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.availableUpgrade(), .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
                 .settings => effects.add(.open_settings),
                 .next_question => try nextQuestion(state, &effects),
             }
@@ -2691,7 +2695,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.listSoon(&effects);
             if (signed.default_failed) state.say(.failure, "Sign-in saved; couldn't save default", .{});
         },
-        .available_upgrade => |available| state.upgrade.available = available,
+        .release => |release| state.upgrade.release = release,
         .start_upgrade => startUpgrade(state),
     }
     try archivedReads(state, &effects);
@@ -6300,7 +6304,7 @@ test "conversation footer domain carries chat notices but never upgrade status" 
         .{ .installing = .{ .found = .{ .host = .none }, .step = .preparing } }, .{ .installing = .{ .found = .{ .host = .none }, .step = .publishing } }, .{ .installing = .{ .found = .{ .host = .none }, .step = .restarting } },
     };
     for ([_]?upgrade_status.Version{ null, version }) |available| for (runs) |run| for ([_]bool{ false, true }) |notice| {
-        state.upgrade.available = available;
+        state.upgrade.release = .{ .latest = if (available) |offered| .{ .newer = offered } else .unknown };
         state.upgrade.run = run;
         state.notice = null;
         if (notice) state.say(.normal, "Copied 3 lines", .{});
@@ -11125,7 +11129,7 @@ test "sidebar update admission binds drawn availability run and frontend readine
         var state: State = undefined;
         try testInit(&state, .{ .home = "/h" });
         defer testRelease(&state);
-        _ = try step(&state, .{ .available_upgrade = current });
+        _ = try step(&state, .{ .release = .{ .latest = if (current) |version| .{ .newer = version } else .unknown } });
         state.upgrade.run = current_run;
         const expected = admitted and std.meta.eql(drawn, current) and std.meta.eql(drawn_run, current_run) and (current_run == null or !current_run.?.going());
         _ = try step(&state, .{ .clicked = .{ .target = .{ .update = .{ .available = drawn, .run = drawn_run } }, .upgrade_admitted = admitted } });

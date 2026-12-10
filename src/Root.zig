@@ -202,7 +202,7 @@ pub fn focusInput(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
-    try self.settings_page.refresh();
+    try self.settings_page.show();
     self.closeMainPresentation();
     try self.navigate(ctx, .open_settings);
 }
