@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "first-run",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "first-run",
+        "size": "140x40",
+        "files": {
+          "png": "first-run@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ecef97f122d76c5ee3d78451948f908393f0de84",
+        "note": "Centered guided account chooser; no Session or chat composer is created",
+        "cells_sha256": "9952e33a23f5f6ed41f9f73caee7c4f8b2f087acdb340cd3a2f05b40a798a12b"
+      }
+    },
+    {
+      "name": "first-run",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "first-run",
+        "size": "46x30",
+        "files": {
+          "png": "first-run@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ecef97f122d76c5ee3d78451948f908393f0de84",
+        "note": "Centered guided account chooser; no Session or chat composer is created",
+        "cells_sha256": "0b44366a9ba27e70fa193ca2c7093fbed9493d59fe75a1b83d1b7ba4771145dd"
+      }
+    },
+    {
+      "name": "first-run-key",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "first-run-key",
+        "size": "140x40",
+        "files": {
+          "png": "first-run-key@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ecef97f122d76c5ee3d78451948f908393f0de84",
+        "note": "Focusable masked key, editable base URL and model, no publication",
+        "cells_sha256": "d77ac84578d263ca9ded9340d5e3bafbfd8f06a4a58c97822b6c9b57289fce96"
+      }
+    },
+    {
+      "name": "first-run-key",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "first-run-key",
+        "size": "46x30",
+        "files": {
+          "png": "first-run-key@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ecef97f122d76c5ee3d78451948f908393f0de84",
+        "note": "Focusable masked key, editable base URL and model, no publication",
+        "cells_sha256": "d4942b775c4489d9f2719abb59dc20f20602da4b4fa7f38e6bf56a466c7fe65c"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
