@@ -207,6 +207,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         claimed: u8 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
         obligation_count: u8 = 0,
+        obligation_moved: bool = false,
         reconciling: bool = false,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
@@ -334,7 +335,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
 
         pub fn positions(a: *Self, head: rsql.SessionHead) error{TooManyPositionClaims}!*Positions {
             comptime std.debug.assert(!reads_only and mode != .single);
-            a.touch(head);
+            a.touch(head, false);
             for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &head.ref)) return claim;
             if (a.claimed == a.claims.len) return error.TooManyPositionClaims;
             a.claims[a.claimed] = .of(head, a.heads_read.?.find(&head.ref));
@@ -362,7 +363,9 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                     return;
                 };
             }
-            inline for (S.session_fields) |field| a.touch(@field(args, field));
+            const moves = comptime obligation.moves(S.sql);
+            if (comptime moves and S.session_fields.len == 0) a.movedObligations();
+            inline for (S.session_fields) |field| a.touch(@field(args, field), moves);
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
 
@@ -597,11 +600,16 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             };
         }
 
-        fn touch(a: *Self, head: rsql.SessionHead) void {
+        fn movedObligations(a: *Self) void {
+            if (!a.reconciling) a.obligation_moved = true;
+        }
+
+        fn touch(a: *Self, head: rsql.SessionHead, moved: bool) void {
             const touched = &a.store.touched;
             if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
             if (reads_only or mode == .single) return;
             if (a.reconciling) return;
+            defer if (moved) a.movedObligations();
             for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known.ref, &head.ref)) return;
             if (a.obligation_count == a.obligation_heads.len) {
                 a.reconcileObligations() catch |err| {
@@ -615,7 +623,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
 
         pub fn obligationsChanged(a: *Self, head: rsql.SessionHead) void {
             comptime std.debug.assert(transacts);
-            a.touch(head);
+            a.touch(head, true);
         }
 
         pub fn obligationTouch(a: *Self, head: rsql.SessionHead) void {
@@ -653,6 +661,8 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             const count = a.obligation_count;
             @memcpy(heads[0..count], a.obligation_heads[0..count]);
             a.obligation_count = 0;
+            if (!a.obligation_moved) return;
+            a.obligation_moved = false;
             a.reconciling = true;
             defer a.reconciling = false;
             try obligation.reconcile(a, heads[0..count]);
