@@ -20,6 +20,36 @@ pub fn row(context: Context, entry: picker.Entry) ?picker.Row {
     return picker.Query.parse(context.query).row(constrained, .{ .model = context.current, .provider = context.provider });
 }
 
+pub const Place = struct {
+    score: i32,
+    at: usize,
+
+    pub fn before(self: Place, other: Place) bool {
+        return if (self.score != other.score) self.score > other.score else self.at < other.at;
+    }
+};
+
+pub fn place(context: Context, entries: []const picker.Entry, at: usize) ?Place {
+    if (at >= entries.len) return null;
+    const shown = row(context, entries[at]) orelse return null;
+    return .{ .score = shown.score, .at = at };
+}
+
+pub fn first(context: Context, entries: []const picker.Entry) ?usize {
+    return beside(context, entries, null, true);
+}
+
+fn beside(context: Context, entries: []const picker.Entry, from: ?Place, down: bool) ?usize {
+    var found: ?Place = null;
+    for (0..entries.len) |at| {
+        const candidate = place(context, entries, at) orelse continue;
+        if (from) |origin| if (if (down) !origin.before(candidate) else !candidate.before(origin)) continue;
+        const better = if (found) |kept| (if (down) candidate.before(kept) else kept.before(candidate)) else true;
+        if (better) found = candidate;
+    }
+    return if (found) |chosen| chosen.at else null;
+}
+
 pub const Held = struct {
     menu: *const picker.Menu,
     revision: u64,
@@ -48,15 +78,14 @@ pub const Decision = union(enum) {
 pub fn settle(held: Held, read: Read, context: Context) Decision {
     if (read.released and !held.fallback and !context.accept_typed) return .cancel;
     if (read.revision == held.revision and read.menu == held.menu) return .keep;
-    var first: ?usize = null;
+    const best = first(context, read.menu.entries);
     var kept: ?usize = null;
     for (read.menu.entries, 0..) |entry, at| if (row(context, entry) != null) {
-        if (first == null) first = at;
         if (held.kept.len > 0 and std.mem.eql(u8, entry.id, held.kept)) kept = at;
     };
     if (held.focused and kept == null and !context.accept_typed) return .cancel;
-    const focus = if (context.accept_typed) (if (read.released) null else kept) else kept orelse first;
-    return .{ .bind = .{ .focus = focus, .no_match = first == null } };
+    const focus = if (context.accept_typed) (if (read.released) null else kept) else kept orelse best;
+    return .{ .bind = .{ .focus = focus, .no_match = best == null } };
 }
 
 pub const Edit = union(enum) {
@@ -67,14 +96,9 @@ pub const Edit = union(enum) {
 };
 
 fn edit(focused: ?usize, entries: []const picker.Entry, context: Context) Edit {
-    var first: ?usize = null;
-    var kept = false;
-    for (entries, 0..) |entry, at| if (row(context, entry) != null) {
-        if (first == null) first = at;
-        if (focused == at) kept = true;
-    };
-    const match = first orelse return if (context.accept_typed) .clear else .revert;
-    return if (kept) .keep else .{ .select = match };
+    const best = first(context, entries) orelse return if (context.accept_typed) .clear else .revert;
+    const kept = place(context, entries, focused orelse return .{ .select = best }) orelse return .{ .select = best };
+    return if (kept.score == place(context, entries, best).?.score) .keep else .{ .select = best };
 }
 
 pub const State = struct {
@@ -150,15 +174,12 @@ pub const State = struct {
     }
 
     fn moved(self: *const State, entries: []const picker.Entry, query: []const u8, hits: []const usize, down: bool) ?usize {
-        var at = self.focus.selected() orelse {
+        const at = self.focus.selected() orelse {
             if (self.no_match or hits.len == 0) return null;
             return if (down) hits[0] else hits[hits.len - 1];
         };
-        while (if (down) at + 1 < entries.len else at > 0) {
-            at = if (down) at + 1 else at - 1;
-            if (row(self.context(query), entries[at]) != null) return at;
-        }
-        return null;
+        const from = place(self.context(query), entries, at) orelse return null;
+        return beside(self.context(query), entries, from, down);
     }
 
     pub const Pick = union(enum) { none, refused, typed, entry: usize };
@@ -248,19 +269,47 @@ test "Model choice step zero-match replacement stays bound with no focus and no 
     try std.testing.expectEqualDeep(Decision{ .bind = .{ .focus = null, .no_match = true } }, settle(held, .{ .menu = &next, .released = false, .revision = 2 }, context));
 }
 
-test "Model choice step edit recovers from a zero-match filter on the first matching edit" {
-    const focused: ?usize = null;
-    const typed_zero: Context = .{ .query = "zzz", .provider = Fixture.provider, .current = "" };
-    try std.testing.expectEqual(Edit.revert, edit(focused, &Fixture.alpha, typed_zero));
-    const typed_match: Context = .{ .query = "alpha", .provider = Fixture.provider, .current = "" };
-    try std.testing.expectEqualDeep(Edit{ .select = 0 }, edit(focused, &Fixture.alpha, typed_match));
+test "Model choice step edit selects the best match, keeps a focus that ties it, or reverts a closed list's zero-match edit" {
+    const entries = [_]picker.Entry{
+        .{ .id = "console-model", .known = false, .catalogued = false, .providers = Fixture.providers },
+        .{ .id = "gpt-sol", .known = false, .catalogued = false, .providers = Fixture.providers },
+    };
+    const Case = struct { query: []const u8, focused: ?usize = null, edit: Edit };
+    for ([_]Case{
+        .{ .query = "zzz", .edit = .revert },
+        .{ .query = "alpha zz", .focused = 0, .edit = .revert },
+        .{ .query = "", .edit = .{ .select = 0 } },
+        .{ .query = "", .focused = 1, .edit = .keep },
+        .{ .query = "sol", .edit = .{ .select = 1 } },
+        .{ .query = "sol", .focused = 0, .edit = .{ .select = 1 } },
+        .{ .query = "sol", .focused = 1, .edit = .keep },
+        .{ .query = "o", .edit = .{ .select = 0 } },
+    }) |case| {
+        const context: Context = .{ .query = case.query, .provider = Fixture.provider, .current = "" };
+        try std.testing.expectEqualDeep(case.edit, edit(case.focused, &entries, context));
+    }
 }
 
-test "Model choice step edit keeps a focus the filter still shows and reverts a zero-match edit" {
-    const typed_match: Context = .{ .query = "alpha", .provider = Fixture.provider, .current = "" };
-    try std.testing.expectEqual(Edit.keep, edit(1, &Fixture.alpha, typed_match));
-    const typed_zero: Context = .{ .query = "alpha zz", .provider = Fixture.provider, .current = "" };
-    try std.testing.expectEqual(Edit.revert, edit(0, &Fixture.alpha, typed_zero));
+test "Model choice state moves through rows best match first, ties in menu order" {
+    const entries = [_]picker.Entry{
+        .{ .id = "console-model", .known = false, .catalogued = false, .providers = Fixture.providers },
+        .{ .id = "gpt-sol", .known = false, .catalogued = false, .providers = Fixture.providers },
+        .{ .id = "sol-mini", .known = false, .catalogued = false, .providers = Fixture.providers },
+    };
+    const context: Context = .{ .query = "sol", .provider = Fixture.provider, .current = "" };
+    try std.testing.expectEqual(@as(?usize, 1), first(context, &entries));
+    var state: State = .{ .active = true, .focus = .{ .row = 1 } };
+    for ([_]struct { down: bool, to: usize }{
+        .{ .down = true, .to = 2 },
+        .{ .down = true, .to = 0 },
+        .{ .down = true, .to = 0 },
+        .{ .down = false, .to = 2 },
+        .{ .down = false, .to = 1 },
+        .{ .down = false, .to = 1 },
+    }) |step| {
+        _ = state.update(.{ .move = .{ .entries = &entries, .query = "sol", .hits = &.{}, .down = step.down } });
+        try std.testing.expectEqual(@as(?usize, step.to), state.focus.selected());
+    }
 }
 
 test "Model choice step cancels a released source unless it holds the fallback list" {

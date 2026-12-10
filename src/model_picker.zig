@@ -96,6 +96,7 @@ pub const Row = struct {
     provider: connection.Name,
     current: bool,
     marked: fuzzy.Marked = .empty,
+    score: i32 = 0,
 };
 
 pub const Query = struct {
@@ -131,10 +132,12 @@ pub const Query = struct {
             if (model_capability.supportsReasoningEffort(catalog.shipped, entry.id, effort)) efforts.insert(effort);
         }
         var marked: fuzzy.Marked = .empty;
+        var score: i32 = 0;
         var each = std.mem.tokenizeScalar(u8, self.words, ' ');
         while (each.next()) |word| {
             if (fuzzy.match(word, entry.id)) |hit| {
                 marked.setUnion(hit.marked);
+                score += hit.score;
                 continue;
             }
             if (beginsOne(word, efforts, entry.providers)) continue;
@@ -151,6 +154,7 @@ pub const Query = struct {
             .provider = provider,
             .current = if (defaults.model) |model| std.mem.eql(u8, model, entry.id) else false,
             .marked = marked,
+            .score = score,
         };
     }
 
