@@ -45,8 +45,7 @@ download() {
 }
 
 # Zig 0.17: a no-save fetch caches the archive's outer directory and ignores
-# --pkg-dir. Save into a disposable manifest to install correctly rooted trees.
-# Prepare transitive packages too: Zig's resolver cannot parse some orb DNS configs.
+# --pkg-dir, and Zig's resolver cannot parse some orb DNS configs.
 prepared=' '
 prepare_dependencies() {
     local manifest=$1 name url expected archive actual revision remote index git_remote git_revision

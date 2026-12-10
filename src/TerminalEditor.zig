@@ -2,7 +2,6 @@ const std = @import("std");
 const termios = @import("posix");
 
 // libc: its termios is not the Linux kernel ABI used by std.posix.termios.
-// Keep the native type at this boundary, including speeds and all cc entries.
 pub const Attributes = termios.struct_termios;
 
 pub fn getAttributes() std.posix.TermiosGetError!Attributes {

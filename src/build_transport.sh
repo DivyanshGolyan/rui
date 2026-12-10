@@ -54,7 +54,6 @@ openssl_destdir=
 case "$target" in
     *-linux)
         # OpenSSL: records its module and engine paths in the static library.
-        # Stage the install separately so those paths do not name a build worker.
         openssl_prefix=/usr/lib/rui/transport
         openssl_destdir="$build_root/install"
         ;;
@@ -67,8 +66,7 @@ mkdir -p "$openssl_build" "$nghttp2_build" "$prefix"
 : >"$log"
 
 # nghttp2 configure: requires pkg-config even for --enable-lib-only, which
-# uses no package. This stand-in passes the version check and finds no
-# package, so the build is the same on every host, with or without pkg-config.
+# uses no package.
 no_packages="$build_root/pkg-config"
 cat >"$no_packages" <<'SHIM'
 #!/bin/sh

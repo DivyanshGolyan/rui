@@ -3,7 +3,7 @@ const copy_gesture = @import("copy_gesture.zig");
 const interruption = @import("interruption.zig");
 const text_drag = @import("text_drag.zig");
 
-/// Terminals: some send no button on release, so `left` stands for the left button or none.
+/// Terminals: some send no button on release.
 pub const Button = struct {
     left: bool,
     modified: bool = false,

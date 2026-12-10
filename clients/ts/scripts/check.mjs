@@ -20,6 +20,5 @@ if (settingsKinds(JSON.parse(readFileSync("../../openapi.json", "utf8"))) !== re
 	process.exit(1);
 }
 execFileSync("npx", ["tsc", "-p", "."], { stdio: "inherit" });
-// pi-durable (#3117): it and its dependencies fail this client's `skipLibCheck: false`,
-// so `tsconfig.json` leaves out the files that read its declarations.
+// pi-durable (#3117): it and its dependencies fail `skipLibCheck: false`.
 execFileSync("npx", ["tsc", "-p", "tsconfig.pi-durable.json"], { stdio: "inherit" });

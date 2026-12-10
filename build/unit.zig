@@ -165,8 +165,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         const collecting_store = identity == .store and product.rsqlCollect(b);
         const compile = b.addTest(.{
             .name = definition.name,
-            // Zig 0.17.1: the x86-64 backend, Debug's default there, crashes (SIGSEGV) on the Store root
-            // of a collect build, so that one compile takes LLVM.
+            // Zig 0.17.1: the x86-64 backend, Debug's default there, crashes (SIGSEGV) on this compile.
             .use_llvm = if (target.result.cpu.arch == .x86_64) collecting_store else null,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),

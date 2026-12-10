@@ -6,7 +6,7 @@ comptime {
 }
 
 // Zig 0.16: the UnixAddress limit is not the native sockaddr_un storage limit on
-// Darwin. Reserve the pathname terminator as well; do not change product limits.
+// Darwin.
 pub const max_path_bytes = @min(std.Io.net.UnixAddress.max_len, @sizeOf(@FieldType(std.posix.sockaddr.un, "path")) - 1);
 
 pub const refusedPort = @import("http").testing.refusedPort;

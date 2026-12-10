@@ -225,7 +225,7 @@ pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []cons
     return "SELECT source_stop.command_key FROM command source_stop WHERE " ++ rules.render(sessionStop(action, operation));
 }
 
-/// MySQL: statistics give `command_action` one distinct value, since almost every command row leaves `action_id` null,
+/// MySQL: statistics give an index on a column that is almost always null one distinct value,
 /// and cost a keyed probe the same as a full scan unless the index is named.
 pub fn directStop(comptime action: []const u8) rules.Expr {
     return rules.of("(EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id={action}.action_id) OR " ++

@@ -108,8 +108,7 @@ pub fn parseCallback(attempt: *const Attempt, received: []const u8, destination:
     grant.code.len = (try decode(code, &grant.code.bytes, error.InvalidCallback)).len;
     if (query.client_id) |client_id| {
         grant.client_id.len = (try decode(client_id, &grant.client_id.bytes, error.InvalidCallback)).len;
-        // ChatGPT: the issuer's guide rejects an answer for another client, so a
-        // returning sign-in keeps the client it named.
+        // ChatGPT: the issuer's guide rejects an answer for another client.
         if (attempt.saved_client_id) |saved| if (!std.mem.eql(u8, saved.slice(), grant.client_id.slice()))
             return error.ClientIdMismatch;
     } else {
@@ -156,8 +155,7 @@ pub fn loginRecord(attempt: *const Attempt, grant: *const Grant, status: u16, js
 }
 
 /// OpenID Connect Core 3.1.3.7: an ID token straight from the issuer's token endpoint
-/// over TLS needs no signature check. So the token must name this issuer, this
-/// client and this attempt's nonce, and not have expired; its signature is not checked.
+/// over TLS needs no signature check, but its issuer, audience, nonce and expiry must be checked.
 fn checkIdToken(id_token: []const u8, client_id: []const u8, nonce: []const u8, now_seconds: i64, claims: *policy.ClaimScratch) !void {
     const payload = try policy.tokenPayload(id_token, &claims.decoded);
     defer std.crypto.secureZero(u8, payload);

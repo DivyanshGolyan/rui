@@ -53,9 +53,7 @@ pub const Version = enum {
         return self != .open;
     }
 
-    /// Open Responses: servers may accept only `tool_choice` "auto" (Meta's does), so `.open` asks in words not to
-    /// call tools instead of sending "none". Both keep the tool list, so a summary request shares the Session's
-    /// prompt prefix and the provider's cache.
+    /// Open Responses: servers may accept only `tool_choice` "auto" (Meta's does).
     pub fn forbidsCallsByChoice(self: Version) bool {
         return self != .open;
     }
@@ -620,8 +618,7 @@ pub const ClassifyScratch = struct {
 };
 
 const envelope = "\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"]";
-/// Open Responses: a server pools requests with the same `prompt_cache_key`, so a per-Session key would split
-/// the cache Sessions share (instructions, tools); every Rui request sends one key.
+/// Open Responses: a server pools requests with the same `prompt_cache_key`.
 const cache_key = ",\"prompt_cache_key\":\"rui\"";
 
 const Reason = codec_abi.Reason;
@@ -2623,7 +2620,7 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
                 try writer.writeAll("}]}");
             },
             .reasoning => |bag| {
-                // SSE: a line break would split the event, so the bag is written back from its parsed value on one line.
+                // SSE: a line break would split the event.
                 const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bag, .{}) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory else error.ForeignReasoning;
                 if (value != .object) return error.ForeignReasoning;

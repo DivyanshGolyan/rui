@@ -58,8 +58,7 @@ fn isLetter(value: vaxis.Key, comptime action: keymap.Local) bool {
     return value.matchExact(keymap.letter(action), .{});
 }
 
-/// Windows Terminal: keeps Ctrl-V for its own text paste, so the image paste key is Ctrl-V everywhere and also
-/// Cmd-V where the platform has a command key or Alt-V where it does not. macOS's Option-V types a character.
+/// Windows Terminal: keeps Ctrl-V for its own text paste. macOS's Option-V types a character.
 fn isPasteImage(value: vaxis.Key, command_key: bool) bool {
     return value.matchExact('v', .{ .ctrl = true }) or value.matchExact(0x16, .{}) or
         (command_key and value.matchExact('v', .{ .super = true })) or
@@ -104,13 +103,12 @@ pub fn signInPress(value: vaxis.Key) sign_in_keys.Press {
 
 pub fn classify(value: vaxis.Key) Press {
     // libvaxis: its looser match accepts a key's associated text or shifted key and
-    // drops Shift, so Ctrl-Shift-J with text j would send and Shift-Enter with text
-    // CR would too. Every binding matches exact modifiers.
+    // drops Shift.
     if (value.matchExact(vaxis.Key.tab, .{})) return .{ .edit = .tab };
     if (named(value)) |key_name| return .{ .key = key_name };
     if (isEnter(value)) return .enter;
     // Ghostty, Kitty: Ghostty and other terminals send Shift-Enter as ESC CR,
-    // which decodes exactly as Kitty's Alt-Enter, so Alt-Enter adds a line in every form.
+    // which decodes exactly as Kitty's Alt-Enter.
     if (value.matchExact(vaxis.Key.enter, .{ .shift = true }) or value.matchExact(vaxis.Key.enter, .{ .alt = true }) or value.matchExact('j', .{ .ctrl = true })) return .{ .edit = .newline };
     if (value.matchExact('b', .{ .ctrl = true })) return .{ .edit = .left };
     if (value.matchExact('f', .{ .ctrl = true })) return .{ .edit = .right };

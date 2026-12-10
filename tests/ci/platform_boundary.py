@@ -46,8 +46,7 @@ DIVERGENT_SYSCALLS = ("shutdown", "kill", "listen", "setrlimit", "getpeername", 
 SYSCALL_NAMESPACES = ("c", "posix", "system")
 PYTHON_PLATFORM = (("sys", "platform"), ("platform", "system"), ("os", "uname"))
 
-# OpenSSL, SecTrust (#990, #997): a Host trusts OpenSSL's store on Linux, which these variables extend,
-# and SecTrust on Darwin, which ignores them.
+# OpenSSL, SecTrust (#990, #997): these variables extend OpenSSL's store, and SecTrust ignores them.
 TRUST_VARIABLE = re.compile(r"\bSSL_CERT_(?:FILE|DIR)\b")
 # CPython 3.12: f-strings split into parts; earlier versions keep them whole.
 STRING_TOKENS = (tokenize.NAME, tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING))
@@ -220,8 +219,8 @@ def unlistened_binds(source):
     return found
 
 
-# std.process (Darwin): executablePath re-resolves the launch path, often the ~/.local/bin/rui symlink an
-# upgrade repoints, on every call; on Linux it reads the running file.
+# std.process (Darwin): executablePath re-resolves the launch path, through any symlink, on every call;
+# on Linux it reads the running file.
 SELF_EXECUTABLE_OWNER = "src/self_executable.zig"
 SELF_EXECUTABLE_EXEMPT = ("src/signal_stack_probe.zig",)
 

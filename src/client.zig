@@ -2842,8 +2842,7 @@ const Capture = struct {
         const final_name = std.fs.path.basename(record_path);
         if (final_name.len == 0 or final_name.len + ".routing.tmp".len + 1 > std.Io.Dir.max_name_bytes) return error.InvalidRecordPath;
         var parent = try std.Io.Dir.cwd().createDirPathOpen(io, parent_path, .{
-            // Linux: opens non-iterable directories with O_PATH, which cannot
-            // be fsynced after publishing the record.
+            // Linux: opens non-iterable directories with O_PATH, which cannot be fsynced.
             .open_options = .{ .iterate = true },
             .permissions = .fromMode(0o700),
         });
@@ -6633,9 +6632,7 @@ test "transport cancellation quanta neither expire nor renew inactivity and obse
 
 test "transport cancellation saturated Unix backlog is not a connected writable socket" {
     // Darwin: refuses a connect beyond the backlog at once; Linux leaves it
-    // pending until the deadline or cancellation. Darwin reads a zero backlog
-    // as its maximum, so request one and queue peers until one does not
-    // connect.
+    // pending. Darwin reads a zero backlog as its maximum.
     const blocks = @import("os").full_backlog_blocks_connect;
     const io = std.testing.io;
     var tmp = try @import("socket_fixture.zig").Directory.init();

@@ -18,7 +18,7 @@ pub fn validateEndpoint(endpoint: []const u8) !void {
     const host = component.toRaw(&host_buffer) catch return error.InvalidProviderEndpoint;
     if (host.len == 0) return error.InvalidProviderEndpoint;
     if (std.mem.eql(u8, uri.scheme, "http")) {
-        // std.Uri: keeps the brackets of an IPv6 literal; the loopback test takes the bare address.
+        // std.Uri: keeps the brackets of an IPv6 literal.
         const bare = if (std.mem.eql(u8, host, "[::1]")) "::1" else host;
         if (!url.isLoopbackHost(bare)) return error.InsecureProviderEndpoint;
     } else if (!std.mem.eql(u8, uri.scheme, "https")) return error.InvalidProviderEndpoint;

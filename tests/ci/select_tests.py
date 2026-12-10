@@ -1179,8 +1179,7 @@ EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "host-memory": ("tests/ci/host_memory.py",),
                    "host-process-test": (I + "host_process.py",)}
-# Zig 0.17.1: the collect build of rui-pr-check for session-list-integration crashes the compiler
-# (SEGV), so it is left out.
+# Zig 0.17.1: the compiler crashes (SEGV) on some collect builds.
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store")
 
 

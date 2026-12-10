@@ -639,7 +639,7 @@ test "ChatGPT headers carry the credential, user-agent and FedRAMP fields" {
             const entries = headers.fields();
             var fedramp_found = false;
             for (entries) |entry| {
-                // HTTP/2: requires field names lowercase, and h2 sends names as given.
+                // HTTP/2: requires field names lowercase.
                 for (entry.name) |byte| try std.testing.expect(!std.ascii.isUpper(byte));
                 try std.testing.expectEqual(std.mem.eql(u8, entry.name, "authorization") or
                     std.mem.eql(u8, entry.name, "chatgpt-account-id"), entry.sensitive);

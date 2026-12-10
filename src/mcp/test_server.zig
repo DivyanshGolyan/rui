@@ -211,8 +211,7 @@ pub fn request(self: *const Script) []const u8 {
 
 pub fn stop(self: *Script) void {
     // Darwin: shutdown of a listener does not wake a blocked accept, as it does on Linux;
-    // a connection wakes it on every kernel. So also release a scripted future accept
-    // when an assertion aborts a test.
+    // a connection wakes it on every kernel.
     self.stopping.store(true, .release);
     const gated = self.gated_fd.swap(-1, .acq_rel);
     if (gated >= 0) _ = std.c.close(gated);
@@ -225,8 +224,7 @@ pub fn stop(self: *Script) void {
 }
 
 /// Darwin: a connect retried after EINTR answers EISCONN, which std.Io's connect takes
-/// for a programmer bug and panics; an interrupted connect is already made. So this
-/// connects raw, once, so a blocked accept returns.
+/// for a programmer bug and panics; an interrupted connect is already made.
 fn wake(port: u16) void {
     const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     if (fd < 0) return;

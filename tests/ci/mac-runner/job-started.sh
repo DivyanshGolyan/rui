@@ -1,7 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-# GitHub (actions/runner v2.338.2): a failed step still permits always()/failure() steps, so a refusal
-# terminates the Runner.Worker that starts this Bash directly.
+# GitHub (actions/runner v2.338.2): a failed step still permits always()/failure() steps.
 refuse_worker() {
     local result=$?
     if [[ $result != 0 ]]; then

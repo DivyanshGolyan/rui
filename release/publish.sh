@@ -92,7 +92,7 @@ _rui_target() {
 _rui_label() {
     _rui_v=
     if [ -n "$1" ] && [ -x "$1" ]; then
-        # curl: under `curl | sh` the script is the shell's stdin, so a probe reads </dev/null instead.
+        # curl: under `curl | sh` the script is the shell's stdin.
         _rui_v=$("$1" --version </dev/null 2>/dev/null) || _rui_v=
     fi
     case $_rui_v in

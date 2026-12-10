@@ -17,7 +17,6 @@ pub const HostKind = enum { dns_name, ip_literal };
 
 /// OpenSSL: reads a root from a Linux hashed certificate directory only when a
 /// peer's chain names it, where a bundle is parsed whole when trust loads.
-/// These directories are probed in this order before the bundles.
 pub const system_directories = [_][:0]const u8{
     "/etc/ssl/certs",
     "/etc/pki/tls/certs",

@@ -17,11 +17,10 @@ peer_max_streams: u32 = 0,
 goaway_last_stream_id: ?u32 = null,
 closing_stream_id: i32 = 0,
 /// nghttp2: mem_send returns a view into its frame buffer, valid until the next
-/// mem_send; this holds the bytes the socket has not yet accepted.
+/// mem_send.
 unsent: []const u8 = &.{},
 /// HTTP/2: allows no other frame inside HEADERS + CONTINUATION, so a connection
-/// decodes at most one header block. Fields point into nghttp2 rcbufs held by
-/// `refs`, released at the end of the block.
+/// decodes at most one header block at a time.
 head: Head = .{},
 received_any: bool = false,
 protocol_failure: bool = false,
@@ -176,14 +175,13 @@ pub fn submit(self: *H2Session, record: *Record, origin: *const Origin, path: []
     nva[3] = nv(":path", path, borrowed);
     var count: usize = 4;
     var length_text: [20]u8 = undefined;
-    // RFC 9110 8.6: a GET has no content, so it sends no length. nghttp2
+    // RFC 9110 8.6: a GET has no content. nghttp2
     // copies this value at submit.
     if (!record.flags.get) {
         nva[count] = nv("content-length", std.fmt.bufPrint(&length_text, "{d}", .{record.body_length}) catch unreachable, c.NGHTTP2_NV_FLAG_NO_COPY_NAME);
         count += 1;
     }
-    // RFC 9110 12.5.3: a request without accept-encoding accepts any coding,
-    // and no content coding is decoded here, so none is accepted.
+    // RFC 9110 12.5.3: a request without accept-encoding accepts any coding.
     nva[count] = nv("accept-encoding", "identity", borrowed);
     count += 1;
     var entries = record.fieldEntries();

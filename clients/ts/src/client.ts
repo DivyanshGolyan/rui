@@ -554,8 +554,7 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 		while (ended === undefined) {
 			const info = readyInstance === undefined ? undefined : await probe(launch, readyInstance).catch(async (error: unknown) => {
 				if (error instanceof ConnectionError) return undefined;
-				// Node: an unref'd child does not hold the event loop, so awaiting its exit must hold the loop
-				// again, or the loop drains and this rejection never settles.
+				// Node: an unref'd child does not hold the event loop, which can drain while its exit is awaited.
 				child.kill("SIGKILL");
 				throw new AttemptFailed(error as Error, await exitHoldingLoop(child, exited));
 			});
@@ -630,7 +629,7 @@ function waitForObservation(observed: AbortSignal, ms: number, signal?: AbortSig
 async function createInterfaceAlias(launch: Launch): Promise<void> {
 	const dir = launch.interfaceDir;
 	const target = typeof dir === "string" ? dir : Buffer.from(dir.hex, "hex");
-	// Node: the socket API takes string paths only, so an ASCII alias reaches OS-byte directories.
+	// Node: the socket API takes string paths only.
 	await symlink(target, dirname(launch.socketPath));
 }
 

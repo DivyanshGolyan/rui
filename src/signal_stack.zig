@@ -1,7 +1,5 @@
 //! Zig: the segfault handler always asks for the alternate stack, and Zig's own `signal_stack_size`
-//! keeps one in static TLS, which glibc zeroes for every thread. So both product roots disable it
-//! through `runtime_options.zig`, and threads use stacks in fresh anonymous pages, resident only
-//! if a signal uses them.
+//! keeps one in static TLS, which glibc zeroes for every thread.
 const std = @import("std");
 
 const size: usize = if (std.options.enable_segfault_handler) 1 << 18 else 0;

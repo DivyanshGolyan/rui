@@ -33,7 +33,7 @@ PRODUCTS = frozenset(("rui-release-safe-check", "rui-release-small-check",
 ELF = struct.Struct("<16sHHIQQQIHHHHHH")
 HEADER = struct.Struct("<QQq16sB")
 # Linux: relatime and strictatime alike move an atime older than a day on the next read, and Zig
-# reads a manifest whenever its step checks for a hit, so restored manifests start at 1970-01-02.
+# reads a manifest whenever its step checks for a hit.
 UNREAD_NS = 86_400 * 10**9
 MARK = "rui-cache-mark.json"
 COMPACTED_PREFIX = re.compile(

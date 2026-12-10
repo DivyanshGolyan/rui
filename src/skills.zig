@@ -944,7 +944,7 @@ test "skills discovery reads no sibling resources and runs no script" {
     defer allocator.free(root);
     try tmp.dir.createDirPath(io, ".git");
     try fixtureSkill(tmp.dir, ".agents/skills/demo", "demo", "siblings stay unread");
-    // POSIX: a symlink loop cannot be opened, so any sibling read by discovery would fail the scan.
+    // POSIX: a symlink loop cannot be opened.
     try tmp.dir.createDirPath(io, ".agents/skills/demo/scripts");
     try tmp.dir.symLink(io, "run.sh", ".agents/skills/demo/scripts/run.sh", .{});
     try tmp.dir.symLink(io, "helper.md", ".agents/skills/demo/helper.md", .{});
@@ -1301,8 +1301,7 @@ test "skills discovery rejects nonUTF8 canonical symlink paths" {
     defer previous.deinit(allocator);
     try tmp.dir.createDirPath(io, "external");
     tmp.dir.writeFile(io, .{ .sub_path = "external/\xff.md", .data = "---\nname: demo\ndescription: valid metadata\n---\nbody\n" }) catch |err| switch (err) {
-        // APFS: rejects malformed UTF8 filenames at creation, before a
-        // canonical symlink target can reach discovery. Linux permits them.
+        // APFS: rejects malformed UTF8 filenames at creation. Linux permits them.
         error.BadPathName => return error.SkipZigTest,
         else => return err,
     };

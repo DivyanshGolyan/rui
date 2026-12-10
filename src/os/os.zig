@@ -48,7 +48,7 @@ pub const current = semantics(tag);
 pub const supported = current.supported;
 
 /// Darwin: fsync leaves data in the drive cache; SQLite's fullfsync issues
-/// F_FULLFSYNC so a committed Store survives power loss.
+/// F_FULLFSYNC, which flushes it.
 pub const full_fsync = current.full_fsync;
 
 pub fn syncData(fd: std.posix.fd_t) error{SyncFailed}!void {
@@ -77,13 +77,11 @@ pub const full_backlog_blocks_connect = current.full_backlog_blocks_connect;
 /// reports as a bus error; Linux delivers SIGSEGV.
 pub const stack_guard_bus_error = current.stack_guard_bus_error;
 
-/// Darwin: verifies a peer against the system's roots with Apple SecTrust,
-/// which checks revocation and ignores OpenSSL's SSL_CERT_FILE and
-/// SSL_CERT_DIR (#990, #997); elsewhere system trust is OpenSSL's store.
+/// Darwin (#990, #997): Apple SecTrust checks revocation and ignores OpenSSL's
+/// SSL_CERT_FILE and SSL_CERT_DIR.
 pub const sec_trust = current.sec_trust;
 
-/// Linux: distributions keep OpenSSL hashed certificate directories, which
-/// OpenSSL system trust probes before the bundles.
+/// Linux: distributions keep OpenSSL hashed certificate directories.
 pub const hashed_trust_directories = current.hashed_trust_directories;
 
 pub const LinkOpener = union(enum) {

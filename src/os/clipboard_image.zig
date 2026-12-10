@@ -46,8 +46,7 @@ fn validImage(bytes: []const u8) bool {
     return true;
 }
 
-/// WSLg: hands Windows clipboard images to Wayland only as BMP, and Windows Terminal keeps Ctrl+V for text,
-/// so under WSL the Windows clipboard is the user's clipboard.
+/// WSLg: hands Windows clipboard images to Wayland only as BMP, and Windows Terminal keeps Ctrl+V for text.
 const Sources = struct {
     windows: bool,
     wayland: bool,

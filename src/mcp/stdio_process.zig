@@ -214,8 +214,7 @@ pub const Child = struct {
     fn reap(self: *Child, escalated: bool) bool {
         if (!self.exited()) return false;
         const pid = self.pid orelse return true;
-        // POSIX: the unreaped leader reserves its PID and the group's ID. Keep that
-        // custody while launch-group members may still need TERM or KILL.
+        // POSIX: the unreaped leader reserves its PID and the group's ID.
         if (!escalated and rui_bash_group_holds_only(pid, pid) != 1) return false;
         const result = c.waitpid(pid, null, c.W.NOHANG);
         if (result == pid or (result < 0 and posix.errno(result) == .CHILD)) self.pid = null;

@@ -1,6 +1,5 @@
-//! macOS: `std.process.executablePath` re-resolves the launch path on every call, usually the `~/.local/bin/rui`
-//! symlink an upgrade repoints mid-run, so a later call can name a newly installed build. Every launch of this
-//! same build again reads it here instead; Linux's `/proc/self/exe` already names the running file.
+//! macOS: `std.process.executablePath` re-resolves the launch path on every call, so after a symlink on
+//! that path is repointed it names another file; Linux's `/proc/self/exe` names the running file.
 
 const std = @import("std");
 const builtin = @import("builtin");

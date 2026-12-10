@@ -326,7 +326,7 @@ def thread_waits(pid):
 
 
 def sampled_waits(stdout, stderr):
-    # macOS: sample lists every loaded image after the stacks, which says nothing about the wait.
+    # macOS: sample lists every loaded image after the stacks.
     return (stdout.partition("\nBinary Images:")[0] + stderr)[:20000]
 
 

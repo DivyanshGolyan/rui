@@ -131,8 +131,7 @@ const Word = struct {
     }
 };
 
-/// POSIX: `..` after a symlinked component names the parent of the link's target, so `..` stays for the
-/// filesystem to resolve, while `.` and empty components go.
+/// POSIX: `..` after a symlinked component names the parent of the link's target.
 const Resolved = struct {
     bytes: [max_path_bytes]u8 = undefined,
     len: usize = 0,

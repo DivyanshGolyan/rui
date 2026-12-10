@@ -72,7 +72,7 @@ const Known = struct {
     value: Value = .set,
     since: ?u32 = null,
     /// screen, tmux before 3.2: pass the variable on unchanged without drawing RGB colours themselves,
-    /// so it names the terminal outside the multiplexer, and a multiplexer's `TERM` overrides it.
+    /// so it names the terminal outside the multiplexer.
     outer: bool = false,
     depth: Caps.Depth,
 

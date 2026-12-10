@@ -98,7 +98,7 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
         extern fn rui_bash_exit_watch(pid: c_int) c_int;
 
         pid: c_int,
-        /// Darwin: refuses a watch on an exited process, so it is registered while the child still runs.
+        /// Darwin: refuses a watch on an exited process.
         watch: c_int,
 
         fn start(pgid: c_int) !@This() {
@@ -118,8 +118,7 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
             return .{ .pid = pid, .watch = watch };
         }
 
-        /// POSIX: an unreaped child keeps its process group id taken, so this returns
-        /// once the killed child has exited and leaves it unreaped.
+        /// POSIX: an unreaped child keeps its process group id taken.
         fn exit(self: @This()) !void {
             _ = std.c.kill(self.pid, std.posix.SIG.KILL);
             var entry = [_]std.posix.pollfd{.{ .fd = self.watch, .events = std.posix.POLL.IN, .revents = 0 }};

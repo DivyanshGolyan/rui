@@ -16,7 +16,7 @@ const Found = struct {
 
 pub const Error = error{ Malformed, NoSpace };
 
-/// RFC 9110 §5.3: a field's lines joined by ", " are one field value, so `value` may be one line or all of them.
+/// RFC 9110 §5.3: a field's lines joined by ", " are one field value.
 pub fn bearer(value: []const u8, buffer: []u8) Error!?Challenge {
     var reader: Reader = .{ .text = value, .out = buffer };
     reader.skipSeparators();

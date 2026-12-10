@@ -22,7 +22,6 @@ pub fn writeHeld(bytes: []const u8) bool {
     const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
     const change_flags = flags & nonblock == 0;
     // Darwin: can modify status flags before SETFL reports an ioctl failure.
-    // Restore after every attempted enable, even when no write was permitted.
     const enabled = !change_flags or std.c.fcntl(2, std.c.F.SETFL, flags | nonblock) == 0;
     const written = if (enabled) std.c.write(2, bytes.ptr, bytes.len) else -1;
     if (change_flags and std.c.fcntl(2, std.c.F.SETFL, flags) != 0) {

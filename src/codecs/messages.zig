@@ -1516,7 +1516,7 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
                 try blockDeltaFrame(writer, index, "text_delta", "text", text);
             },
             .reasoning => |bag| {
-                // SSE: a line break would split the event, so the bag is written back from its parsed value on one line.
+                // SSE: a line break would split the event.
                 const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bag, .{}) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory else error.ForeignReasoning;
                 if (value != .object) return error.ForeignReasoning;

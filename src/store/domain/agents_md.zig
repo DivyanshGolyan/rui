@@ -18,7 +18,7 @@ pub const Candidate = struct {
     }
 };
 
-/// MySQL: an index cannot hold a directory path of up to 4 KiB, so rows are found by its digest.
+/// MySQL: an index cannot hold a value of up to 4 KiB.
 pub fn directoryDigest(directory: []const u8) [32]u8 {
     return content_string.digest(directory);
 }

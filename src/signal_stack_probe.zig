@@ -18,8 +18,7 @@ pub fn main(init: std.process.Init) !void {
     const self = try std.process.executablePathAlloc(init.io, arena);
     for ([_][]const u8{ "main", "thread" }) |case| {
         const result = try std.process.run(arena, init.io, .{ .argv = &.{ self, case } });
-        // Darwin: without DWARF (CI-compiled binaries) frames name the symbol:
-        // "in _signal_stack_probe.overflow (".
+        // Darwin: without DWARF, frames name the symbol.
         if (result.term != .signal or result.term.signal != .ABRT or !guardFault(result.stderr) or
             std.mem.indexOf(u8, result.stderr, "overflow (") == null)
         {

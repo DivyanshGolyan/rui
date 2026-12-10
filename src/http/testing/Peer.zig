@@ -383,9 +383,8 @@ fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Darwin: delivers loopback segments asynchronously, so a client read
-/// right after `pump` can find only some of them; Linux delivers them
-/// within the send, so there it returns at once.
+/// Darwin: delivers loopback segments asynchronously, so a read right after a
+/// send can find only some of them; Linux delivers them within the send.
 pub fn awaitDelivery(self: *Peer) !void {
     for (self.connections.items) |connection| {
         if (!connection.closed) try awaitSocketDelivery(connection.socket);

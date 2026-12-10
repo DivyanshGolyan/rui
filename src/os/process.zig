@@ -35,10 +35,7 @@ const glibc = struct {
     extern "c" fn malloc_trim(pad: usize) c_int;
 };
 
-/// libmalloc: reads MallocMaxMagazines and MallocSpaceEfficient before main, so Darwin
-/// `rui host` replaces its image once with those defaults. Call it before acquiring
-/// Store custody; key presence prevents another exec, and explicit caller values
-/// (including empty values) always take precedence.
+/// libmalloc: reads MallocMaxMagazines and MallocSpaceEfficient before main.
 pub fn applyHostMallocDefaults(init: std.process.Init, args: []const []const u8) !void {
     if (os.tag != .macos) return;
     if (std.mem.eql(u8, init.environ_map.get("RUI_HOST_MALLOC_DEFAULTS") orelse "", "0")) return;

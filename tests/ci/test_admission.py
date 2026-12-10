@@ -1339,7 +1339,7 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn('github.workflow', CHECK.read_text().split('\nconcurrency:', 1)[1].split('\n\n', 1)[0])
 
     def test_a_slot_dispatch_runs_exactly_as_the_schedule(self):
-        # GitHub: the scheduler drops most slots; a `slot` dispatch fills one and must take every scheduled rule.
+        # GitHub: the scheduler drops most scheduled runs.
         script = step_script(job(PROMOTE.read_text(), 'batch'), 'Name whether this run is a scheduled slot')
         rows = (
             ('schedule', '', '', 'true'),
@@ -1551,8 +1551,7 @@ class ReleaseFlowTest(unittest.TestCase):
                       'mv .amp/previous-release "$RUNNER_TEMP/previous-release"',
                       'uses: actions/cache/restore@'):
             self.assertLess(body.index(setup), checks, setup)
-        # Zig 0.17.1: a restored cache misses until its inputs are restatted, and setup's restat ran before
-        # the restore, over the candidate's caches only.
+        # Zig 0.17.1: a restored cache misses until its inputs are restatted.
         restat = '"$RUNNER_TEMP/zig-cache-restat" "$previous/.zig-cache/h"'
         fallback = body[body.index("- name: Restore the pinned previous release's compilation"):]
         self.assertIn("if: ${{ steps.historical.outputs.rui == '' }}", fallback.split('uses:', 1)[0])

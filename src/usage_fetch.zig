@@ -1,5 +1,5 @@
-//! ChatGPT: response headers report usage only on a model call, so a reading taken before a window reset would
-//! stand until the next call. This reads ChatGPT's usage endpoint, the source the Codex app reads, on demand.
+//! ChatGPT: response headers report usage only on a model call; the usage endpoint, which the Codex app
+//! reads, reports it on demand.
 const std = @import("std");
 const protocol = @import("protocol.zig");
 

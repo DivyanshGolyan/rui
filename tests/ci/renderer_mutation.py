@@ -200,8 +200,7 @@ def run_check(check, root, log, timeout, environment):
     if result["timeout"] or result["returncode"] not in (0, 1):
         result["outcome"] = classify(result, output, check)
         return result
-    # Zig 0.17: the build protocol can say "failed without output", omitting the assertion error,
-    # so that same binary reruns in terminal-report mode for a named OK/FAIL and error type.
+    # Zig 0.17: the build protocol can say "failed without output", omitting the assertion error.
     binaries = []
     for line in output.splitlines():
         if line.startswith("info(verbose): "):

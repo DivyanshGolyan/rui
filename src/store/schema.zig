@@ -626,7 +626,7 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
-            // MySQL: DROP FOREIGN KEY keeps the index the key created, so a fresh plain Store creates those indexes too.
+            // MySQL: DROP FOREIGN KEY keeps the index the key created.
             if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
                 lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
             };
@@ -1247,7 +1247,7 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
 
     const stage_file = "b";
     var stage_name: [6]u8 = ".00000".*;
-    // SQLite: sidecar files add a suffix to the database path, so they need room even at the maximum Store path.
+    // SQLite: sidecar files add a suffix to the database path.
     comptime std.debug.assert(stage_name.len + 1 + stage_file.len <= store_extension.len);
     const alphabet = std.base64.url_safe_no_pad.alphabet_chars;
     while (true) {

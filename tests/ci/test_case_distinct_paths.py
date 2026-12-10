@@ -8,8 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class CaseDistinctPaths(unittest.TestCase):
     def test_no_two_paths_differ_only_by_case(self):
-        # macOS (#916): of two paths differing only by case, one checks out over the other, so an import
-        # of either reads the same bytes there (src/mcp/request.zig and Request.zig broke every Mac build).
+        # macOS (#916): of two paths differing only by case, one checks out over the other.
         tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True).split("\0")
         folded = defaultdict(list)
         for path in filter(None, tracked):

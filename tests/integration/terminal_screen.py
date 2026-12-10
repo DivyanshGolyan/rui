@@ -383,7 +383,7 @@ FENCE_BASE = 0xF0000
 FENCES = 0xFFFE
 
 
-# Terminals: a bare ESC byte followed by the fence reads as Alt+fence, so Esc is sent as CSI 27 u.
+# Terminals: a bare ESC byte followed by another key reads as Alt with that key.
 ESCAPE = b"\x1b[27u"
 
 

@@ -194,9 +194,8 @@ fn commitTables(
     return true;
 }
 
-/// std.mem: Allocator.alloc, create and free fill memory with 0xAA in safe builds, which makes resident
-/// every page of a worst-case table (566 pages at 10,000 entries in the test below). The raw calls skip
-/// that fill; the page allocator and libc malloc leave untouched pages unbacked at these sizes.
+/// std.mem: Allocator.alloc, create and free fill memory with 0xAA in safe builds, which makes every page
+/// resident; the raw calls skip that fill. The page allocator and libc malloc leave untouched pages unbacked.
 fn allocUnwritten(allocator: std.mem.Allocator, comptime T: type, count: usize) error{OutOfMemory}![]T {
     const bytes = std.math.mul(usize, @sizeOf(T), count) catch return error.OutOfMemory;
     const memory = allocator.rawAlloc(bytes, .of(T), @returnAddress()) orelse return error.OutOfMemory;

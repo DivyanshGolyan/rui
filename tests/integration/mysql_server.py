@@ -26,7 +26,7 @@ import live_engines
 
 UNIT_SERVER = ("--tmpfs", "/var/lib/mysql")
 # MySQL 8.4: connection churn spreads the same tables over sixteen table cache instances and evicts
-# handles even in one shard, so four instances share the default total capacity.
+# handles even in one shard.
 UNIT_SERVER_COMMAND = ("--innodb-stats-persistent=OFF", "--table-open-cache-instances=4")
 IMAGE = "mysql:8.4.13@sha256:a0225d1ea6631c8bc2385dc4c2faba17bbf1834ecf369e1659a9a382bd8d5dd7"
 READY_SECONDS = 180

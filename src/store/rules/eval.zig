@@ -27,8 +27,8 @@ pub const Table = struct {
 
 pub const World = struct { tables: []const Table = &.{} };
 
-/// SQLite, MySQL: they compare an integer with a text differently (MySQL coerces), hence `TypeMismatch`; a scalar
-/// subquery without an ORDER BY that matches two rows may give either value, hence `ScalarRows`.
+/// SQLite, MySQL: they compare an integer with a text differently (MySQL coerces); a scalar
+/// subquery without an ORDER BY that matches two rows may give either value.
 pub const Error = error{ UnknownColumn, UnknownTable, ScopeTooDeep, MismatchedRow, BadCall, TypeMismatch, UnboundParameter, ScalarRows };
 
 const max_frames = 16;

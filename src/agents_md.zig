@@ -575,7 +575,7 @@ test "agents md changed omits a captured file it cannot read and keeps the other
     const found = try candidates(arena, io, &.{ sub, gone }, .{});
     try store.testing.submitTestMessageBound(&database, &tmp, "agents-unreadable-text", "agents-unreadable-message", session.slice(), "hello", .{ .agents_md = found });
 
-    // POSIX: a self-referential symlink fails to open with ELOOP, so the file is unreadable, not removed.
+    // POSIX: a self-referential symlink fails to open with ELOOP.
     try tmp.dir.deleteFile(io, "sub/AGENTS.md");
     try tmp.dir.symLink(io, "AGENTS.md", "sub/AGENTS.md", .{});
     try tmp.dir.deleteFile(io, "gone/AGENTS.md");

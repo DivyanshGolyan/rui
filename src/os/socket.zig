@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// Linux: raises SIGPIPE on a send to a peer that went away unless the send
-/// passes MSG_NOSIGNAL; Darwin turns it off per socket instead (`configure`).
+/// passes MSG_NOSIGNAL; Darwin turns it off per socket instead.
 pub const send_flags: c_int = if (builtin.os.tag == .linux) std.c.MSG.NOSIGNAL else 0;
 
 pub const ConnectStatus = enum { connected, refused, pending, failed };
@@ -18,7 +18,7 @@ pub fn connectResult(first: ?c_int, peer: std.posix.E, reread: ?c_int) ConnectSt
 }
 
 /// Darwin (#1106): a reset between the first read and getpeername can produce
-/// EINVAL, and SO_ERROR is consumed by each read, so read it again.
+/// EINVAL, and SO_ERROR is consumed by each read.
 pub fn connectStatus(fd: std.c.fd_t) ConnectStatus {
     var value: c_int = 0;
     var len: std.c.socklen_t = @sizeOf(c_int);
@@ -66,8 +66,7 @@ pub fn configure(fd: std.c.fd_t, tcp: bool) bool {
 }
 
 /// Darwin: reads a backlog of 0 as the system maximum and refuses a connect
-/// beyond a full backlog, which Linux queues instead
-/// (`os.full_backlog_blocks_connect`).
+/// beyond a full backlog, which Linux queues instead.
 pub fn listen(fd: std.c.fd_t, backlog: u31) bool {
     return std.c.listen(fd, backlog) == 0;
 }

@@ -3,8 +3,7 @@ const os = @import("os");
 const path_list = @import("../path_list.zig");
 const stderr = @import("../stderr.zig");
 
-/// Linux: has no system PATH file a login shell reads first, and this is
-/// macOS's fallback when its files do not fit.
+/// Linux: has no system PATH file a login shell reads first.
 pub const fixed = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 pub const max_bytes = 4096;

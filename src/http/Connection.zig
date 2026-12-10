@@ -103,7 +103,7 @@ pub fn settingUp(self: *const Connection) bool {
 }
 
 /// OpenSSL: holds decrypted bytes not yet read, which poll cannot see. A
-/// partial record does not count: it waits for the socket like any read.
+/// partial record does not count.
 pub fn tlsPending(self: *const Connection) bool {
     return self.session != null and self.wire.pending();
 }

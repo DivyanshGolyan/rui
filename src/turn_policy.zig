@@ -64,8 +64,7 @@ pub const Candidate = enum {
         };
     }
 
-    /// Open Responses: a request can only ask in words not to call a tool, so a Host summary that calls one
-    /// is asked again.
+    /// Open Responses: a request can only ask in words not to call a tool.
     pub const Verdict = enum { accepted, contradictory, ask_again };
 
     pub fn judge(candidate: Candidate, shape: OutputShape) Verdict {

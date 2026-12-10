@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
         @panic("The fast PR artifact is qualified only for x86_64 Linux");
     if (ci_mode and (!target.query.eql(ci_query) or optimize != .debug))
         @panic("CI artifacts require the native platform, baseline CPU and default optimization");
-    // Zig: dependencies share b.graph.host, so CI's baseline host target must be set before any b.dependency call.
+    // Zig: dependencies share b.graph.host.
     if (ci_mode) b.graph.host = target;
     product.addTranslationContract(b);
     const ci_cpu = std.json.Stringify.valueAlloc(b.allocator, .{

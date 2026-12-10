@@ -32,7 +32,7 @@ def init(environment, *command):
         raise ValueError('isolated fixture init needs a private PID namespace and the runner UID')
     env = json.loads(Path(environment).read_text())
     Path(environment).unlink()
-    # Linux: PID 1 drops any signal it has no handler for, so the handlers exist before the child does.
+    # Linux: PID 1 drops any signal it has no handler for.
     child = None
     early = []
 

@@ -31,7 +31,7 @@ fn digest(v: Value) Invalid!watch.Digest {
     _ = std.fmt.hexToBytes(&out, s) catch return error.InvalidResponse;
     return out;
 }
-// GitHub: timestamps are UTC and fixed-width. The decimal form preserves order.
+// GitHub: timestamps are UTC and fixed-width.
 fn timestamp(v: Value) Invalid!i64 {
     const s = try string(v);
     if (s.len != 20 or s[4] != '-' or s[7] != '-' or s[10] != 'T' or s[13] != ':' or s[16] != ':' or s[19] != 'Z') return error.InvalidResponse;

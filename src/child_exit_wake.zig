@@ -8,8 +8,8 @@ pub const Wake = struct {
 var wake: std.atomic.Value(?*const Wake) = .init(null);
 var writing: std.atomic.Value(u32) = .init(0);
 
-/// POSIX: an inherited SIGCHLD disposition of SIG_IGN lets the kernel reap Bash
-/// leaders before Rui observes them, so this replaces any inherited disposition.
+/// POSIX: an inherited SIGCHLD disposition of SIG_IGN lets the kernel reap children
+/// before they can be waited for.
 pub fn install() void {
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = handle },

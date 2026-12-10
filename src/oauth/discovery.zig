@@ -63,8 +63,8 @@ pub const Resource = struct {
 
 pub const MetadataError = error{ InvalidMetadata, ResourceMismatch, Unreachable, OutOfMemory };
 
-/// RFC 9728 §3.3: the metadata's `resource` must name the configured server; scheme
-/// and host case and a trailing slash are not differences.
+/// RFC 9728 §3.3: the metadata's `resource` must name the requested resource; scheme
+/// and host case are not differences.
 pub fn readResource(arena: std.mem.Allocator, configured: []const u8, json: []const u8) MetadataError!Resource {
     const Wire = struct {
         resource: []const u8,
@@ -90,7 +90,7 @@ fn sameResource(stated: []const u8, configured: []const u8) bool {
         std.mem.eql(u8, pathOf(a), pathOf(b));
 }
 
-/// RFC 3986 §3.1: scheme case is noise, so `text` gets its scheme lowercased.
+/// RFC 3986 §3.1: scheme case is noise.
 fn lowerScheme(text: []const u8, buffer: *[url_value.max_url_bytes]u8) ?[]const u8 {
     if (text.len > buffer.len) return null;
     const end = std.mem.indexOf(u8, text, "://") orelse return null;

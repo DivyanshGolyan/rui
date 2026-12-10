@@ -936,8 +936,7 @@ test "a refused connection fails its streams as never sent" {
     });
     defer client.deinit();
     // Darwin: drops SYNs to a bound socket that never listens instead of refusing
-    // them, so the connect would time out. This takes a port that was free a moment
-    // ago and has no listener now.
+    // them.
     const peer = try Peer.start(std.testing.allocator, .{});
     var url_buffer: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "{s}", .{peer.url()});
@@ -1059,9 +1058,7 @@ test "https by name: the lookup runs, every address is tried, and the name is ve
     try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
 }
 
-/// macOS: reads a listen backlog of 0 as the system maximum, so this loopback
-/// listener's backlog is 1. Its accept queue is full, so a further connect to it
-/// is never answered, like an address on a path that drops packets.
+/// macOS: reads a listen backlog of 0 as the system maximum.
 const BlackHole = struct {
     listener: std.posix.fd_t,
     fillers: [16]std.posix.fd_t = @splat(-1),
@@ -1226,10 +1223,8 @@ test "https live: system trust verifies a public server" {
     try std.testing.expectEqual(http.Cause.complete, (try liveEnd(url)).cause);
 }
 
-// SecTrust: only it checks revocation (with its revocation policy), so
-// revoked.badssl.com is asked on macOS alone. badssl.com's broken certificates and
-// an IP literal its certificate does not name are refused before any request byte;
-// 1.1.1.1's certificate names that IP, so it must verify.
+// SecTrust: only it checks revocation (with its revocation policy).
+// 1.1.1.1's certificate names that IP.
 test "https live: system trust refuses broken certificates and unnamed IPs" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
@@ -1510,9 +1505,8 @@ const TrustVariables = struct {
         if (setenv(name, try std.fmt.bufPrintSentinel(&value_z, "{s}", .{value}, 0), 1) != 0) return error.SetenvFailed;
     }
 
-    /// Zig: `unsetenv` of a variable the process started with would shift the environment
-    /// array that std's stderr setup later walks, and a failing test could not report.
-    /// So the variable is set empty, which trust reads as unset.
+    /// Zig: `unsetenv` of a variable the process started with shifts the environment
+    /// array that std's stderr setup later walks.
     fn clear(name: [*:0]const u8) !void {
         try set(name, "");
     }

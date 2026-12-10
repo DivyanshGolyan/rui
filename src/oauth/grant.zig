@@ -137,7 +137,7 @@ pub const Tokens = struct {
 };
 
 pub const TokenError = error{
-    /// RFC 6749 §5.2: the code or refresh token is no longer good, so sign in again.
+    /// RFC 6749 §5.2: the code or refresh token is no longer good.
     InvalidGrant,
     InvalidClient,
     Refused,

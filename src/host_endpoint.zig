@@ -1,7 +1,5 @@
 //! macOS, systemd-tmpfiles (#2128): macOS temp cleaners delete only regular files and empty old
-//! directories; systemd-tmpfiles spares live sockets and, from v242, locked directories. So a Host
-//! serves from `D/rui.sock` while it holds an exclusive flock on the directory D itself, and only
-//! the holder of D's lock unlinks a Host socket.
+//! directories; systemd-tmpfiles spares live sockets and, from v242, locked directories.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("posix");
@@ -14,7 +12,7 @@ pub const socket_name = host_settings.socket_name;
 
 const legacy_lock_name = "rui.lock";
 
-/// Darwin: `sun_path` is 104 bytes, and `D/rui.sock` must fit it.
+/// Darwin: `sun_path` is 104 bytes.
 pub const Path = endpoint_name.Path;
 
 pub const Interface = union(enum) {
@@ -258,8 +256,7 @@ fn afterRefusal(serving: bool, now: i96, until: i96) enum { in_use, retry } {
     return if (serving or now >= until) .in_use else .retry;
 }
 
-/// Linux: blocks a connect to a full accept queue, so this is nonblocking, and a full
-/// queue has a Host listening behind it all the same.
+/// Linux: blocks a connect to a full accept queue.
 fn answers(interface: *const Interface) bool {
     var address: std.c.sockaddr.un = .{ .path = @splat(0) };
     const named = std.fmt.bufPrint(&address.path, "{s}/{s}", .{ interface.path(), socket_name }) catch return false;
@@ -854,7 +851,7 @@ fn applyCleaner(io: std.Io, cleaner: Cleaner, directory: []const u8) !bool {
     return true;
 }
 
-/// POSIX: the kernel sets ctime to now, which is why the model reads only atime and mtime.
+/// POSIX: the kernel sets ctime to now.
 fn backdate(fd: std.posix.fd_t) !void {
     const epoch = [2]c.timespec{ .{ .tv_sec = 0, .tv_nsec = 0 }, .{ .tv_sec = 0, .tv_nsec = 0 } };
     if (c.futimens(fd, &epoch) != 0) return error.BackdateFailed;

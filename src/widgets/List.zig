@@ -54,8 +54,7 @@ pub fn List(comptime Target: type) type {
             userdata: *anyopaque,
             pressed: *const fn (*anyopaque, *vxfw.EventContext, Target) anyerror!void,
         };
-        /// vxfw: routes each mouse event to the widget under the pointer, so a list reports a held pointer it never
-        /// saw pressed, and its holder joins the gesture.
+        /// vxfw: routes each mouse event to the widget under the pointer.
         pub const Pointer = struct {
             userdata: *anyopaque,
             moved: *const fn (*anyopaque, *vxfw.EventContext, Held) anyerror!void,

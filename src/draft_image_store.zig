@@ -33,9 +33,7 @@ pub const Store = struct {
         return error.StoreBusy;
     }
 
-    /// flock: a lock belongs to the open descriptor, which survives exec and is inherited by children. So this keeps
-    /// the locked directory open across the relaunch's exec, and another TUI's sweep of dead owners cannot take it.
-    /// Call it as the relaunch's last step that can fail: until exec, a child this TUI starts would inherit the lock.
+    /// flock: a lock belongs to the open descriptor, which survives exec and is inherited by children.
     pub fn handOver(self: Store) !void {
         if (c.fcntl(self.dir.handle, c.F_SETFD, @as(c_int, 0)) != 0) return error.StoreHandOverFailed;
     }

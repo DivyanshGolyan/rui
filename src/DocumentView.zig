@@ -109,8 +109,7 @@ fn handleEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, now_ms: 
     try self.hover.handleEvent(ctx, input);
     switch (input) {
         .mouse => |value| try self.mouse(ctx, value, now_ms),
-        // vxfw: sends no release once the pointer has left, so focus loss likewise
-        // cancels the held gesture without copying.
+        // vxfw: sends no release once the pointer has left.
         .mouse_leave, .focus_out => {
             const happened: interruption.Interruption = if (input == .focus_out) .focus_lost else .pointer_left;
             if (interruption.cancels(happened, .document_copy) and self.cancelSelection()) ctx.redraw = true;
