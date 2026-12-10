@@ -12772,10 +12772,14 @@ test "a search result bolds every query word its excerpt shows, and only those, 
         };
         _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
         const line = (try Lines.at(arena.allocator(), &state, @intFromBool(case.kind != .label), case.width, .{}, 0)).?;
-        var bold: std.ArrayList([]const u8) = .empty;
-        for (line.segments) |segment| if (segment.style.bold) try bold.append(arena.allocator(), segment.text);
-        try std.testing.expectEqual(case.bold.len, bold.items.len);
-        for (case.bold, bold.items) |want, got| try std.testing.expectEqualStrings(want, got);
+        var bold: [8][]const u8 = undefined;
+        var count: usize = 0;
+        for (line.segments) |segment| if (segment.style.bold) {
+            bold[count] = segment.text;
+            count += 1;
+        };
+        try std.testing.expectEqual(case.bold.len, count);
+        for (case.bold, bold[0..count]) |want, got| try std.testing.expectEqualStrings(want, got);
     }
 }
 

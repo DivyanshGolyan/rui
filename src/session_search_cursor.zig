@@ -65,8 +65,10 @@ pub fn excerpt(body: []const u8, anchor: []const u8, words: []const []const u8) 
         const from = start + token.start;
         const to = start + token.end;
         const cut = (from == start and start > 0 and wordByte(body[start - 1])) or (to == end and end < body.len and wordByte(body[end]));
-        if (from != at.start and (cut or !anyMatches(words, body[from..to]))) continue;
+        const anchor_token = from == at.start;
+        if (!anchor_token and (cut or !anyMatches(words, body[from..to]))) continue;
         if (result.highlights.count == api.max_highlights) break;
+        if (!anchor_token and from < at.start and result.highlights.count == api.max_highlights - 1) continue;
         result.highlights.spans[result.highlights.count] = .{ .offset = @intCast(token.start), .length = @intCast(token.end - token.start) };
         result.highlights.count += 1;
     }
@@ -193,6 +195,7 @@ test "an excerpt centres on the anchor word and marks every whole query word it 
         .{ .body = "no match here", .anchor = "chief", .words = &.{"chief"}, .shown = null },
         .{ .body = "ab " ++ long ++ " of chief", .anchor = "chief", .words = &.{ "chief", "ab", "of" }, .shown = long[24..] ++ " of chief", .marks = &.{ .{ "of", 37 }, .{ "chief", 40 } } },
         .{ .body = "chief " ++ long ++ long ++ long ++ " staff", .anchor = "chief", .words = &.{ "chief", "staff" }, .shown = ("chief " ++ long ++ long ++ long)[0..160], .marks = &.{.{ "chief", 0 }} },
+        .{ .body = "a a a a a a a a a chief", .anchor = "chief", .words = &.{ "a", "chief" }, .shown = "a a a a a a a a a chief", .marks = &.{ .{ "a", 0 }, .{ "a", 2 }, .{ "a", 4 }, .{ "a", 6 }, .{ "a", 8 }, .{ "a", 10 }, .{ "a", 12 }, .{ "chief", 18 } } },
         .{ .body = "a a a a a a a a a a", .anchor = "a", .words = &.{"a"}, .shown = "a a a a a a a a a a", .marks = &.{ .{ "a", 0 }, .{ "a", 2 }, .{ "a", 4 }, .{ "a", 6 }, .{ "a", 8 }, .{ "a", 10 }, .{ "a", 12 }, .{ "a", 14 } } },
     }) |case| {
         const found = excerpt(case.body, case.anchor, case.words) orelse {
