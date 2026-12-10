@@ -176,7 +176,7 @@ const FailingList = struct {
     pub const list = session_report.FullList.turns;
     pub const kept_rows = 0;
 
-    pub fn values(_: *reads_domain.ReadAccess, _: *const S.Row, _: anytype) error{}!session_report.FullRow {
+    pub fn values(_: *reads_domain.EdgeReadAccess, _: *const S.Row, _: anytype) error{}!session_report.FullRow {
         unreachable;
     }
 };
@@ -246,7 +246,7 @@ test "Full history answers a list's first check before a later list's failed ste
                 defer capture.deinit();
                 const entry = try store_core.enter(&storage, .none);
                 defer entry.release();
-                var a: reads_domain.ReadAccess = .open(&entry);
+                var a: reads_domain.EdgeReadAccess = .open(&entry);
                 defer a.deinit();
                 var reply: TestingReportReply = .{ .capture = &capture, .execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 } };
                 var watched: session_report_read_domain.Watched(*TestingReportReply) = .{ .visitor = &reply };
