@@ -25,10 +25,10 @@ fn cells(text: []const u8) usize {
 fn format(buffer: []u8, entry: picker.Entry, id_width: usize, columns: Columns, method: gwidth.Method, unicode: bool) []const u8 {
     var out: std.Io.Writer = .fixed(buffer);
     if (entry.id.len > id_width) {
-        if (id_width > 0) {
-            out.writeAll(entry.id[0 .. id_width - 1]) catch unreachable;
-            out.writeAll(glyphs.of(unicode).ellipsis) catch unreachable;
-        }
+        const ellipsis = glyphs.of(unicode).ellipsis;
+        const mark = if (cells(ellipsis) <= id_width) ellipsis else ellipsis[0..id_width];
+        out.writeAll(entry.id[0 .. id_width - cells(mark)]) catch unreachable;
+        out.writeAll(mark) catch unreachable;
     } else {
         out.writeAll(entry.id) catch unreachable;
         for (entry.id.len..id_width) |_| out.writeByte(' ') catch unreachable;

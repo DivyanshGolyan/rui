@@ -393,10 +393,10 @@ fn actionValuesShape() @TypeOf(.{protocol.action_read_reply.values_head} ++ .{Bo
 
 const search_wire = @import("session_search_reply.zig");
 const SearchWitness = struct {
-    pub const openapi_shape = search_wire.witness_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"]}"};
+    pub const openapi_shape = search_wire.witness_head ++ .{BoundedListOf(search_wire.highlight_shape, @import("session_search.zig").max_highlights, false)} ++ .{"]}"};
 };
 const SearchHit = struct {
-    pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
+    pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, @import("session_search.zig").max_highlights, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
 };
 
 const ServedDigests = struct {

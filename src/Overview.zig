@@ -5405,7 +5405,7 @@ test "SUI-104 overview End then Up shows the tail title before its age" {
             if (std.mem.indexOf(u8, try selected.line(@intCast(y)), "ABCDEFGHIJ") != null) break @intCast(y);
         } else return error.TestExpectedRow;
         const border = if (unicode) "│" else "|";
-        const want = try std.fmt.allocPrint(selected.arena.allocator(), "{s}     {s}{s}{s}   {s}", .{ border, case.prefix, if (unicode) "…" else ".", case.age, border });
+        const want = try std.fmt.allocPrint(selected.arena.allocator(), "{s}     {s}{s}{s}   {s}", .{ border, if (unicode) case.prefix else case.prefix[0 .. case.prefix.len - 2], if (unicode) "…" else "...", case.age, border });
         try std.testing.expectEqualStrings(want, try selected.line(tail_row));
         try std.testing.expectEqualDeep(tint, selected.screen.readCell(6, tail_row).?.style.bg);
     };
@@ -9482,8 +9482,8 @@ test "overview search lists a chat found by its name first, its matched word bol
         }
         try std.testing.expect(try rig.press("\x13schema") == null);
         const pending = overview.takeSearchWork().?;
-        const name: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 7, .ordinal = 0 }, .label = try overview_search.Label.from("Schema cleanup"), .snippet = try overview_search.Snippet.from("Schema cleanup"), .highlight = .{ .offset = 0, .length = 6 }, .kind = .label, .archived = false };
-        const said: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 3, .ordinal = 0 }, .label = try overview_search.Label.from("Fix login"), .snippet = try overview_search.Snippet.from("check the schema"), .highlight = .{ .offset = 10, .length = 6 }, .archived = false };
+        const name: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 7, .ordinal = 0 }, .label = try overview_search.Label.from("Schema cleanup"), .snippet = try overview_search.Snippet.from("Schema cleanup"), .highlights = .of(&.{.{ .offset = 0, .length = 6 }}), .kind = .label, .archived = false };
+        const said: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 3, .ordinal = 0 }, .label = try overview_search.Label.from("Fix login"), .snippet = try overview_search.Snippet.from("check the schema"), .highlights = .of(&.{.{ .offset = 10, .length = 6 }}), .archived = false };
         try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
         var frame = try rig.shown(width, 24);
         defer frame.deinit();

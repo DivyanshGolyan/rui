@@ -3800,7 +3800,7 @@ class UpgradeFramesTest(unittest.TestCase):
             oracle = {"expect_sidebar_regex": patterns, "expect_sidebar_rule": True}
             label = {"current": "", "available": "Update to 0.99.99999", "updating": "Updating…", "failure": "Update failed"}[state["upgrade"]]
             for layout in ("chat", "settings", "ascii-chat", "ascii-settings", "overview", "wide-overview", "ascii-overview", "ascii-wide-overview"):
-                rendered = "Updating." if layout.startswith("ascii") and label == "Updating…" else label
+                rendered = "Updating..." if layout.startswith("ascii") and label == "Updating…" else label
                 rows = sidebar_rows(rendered or "7 MB", layout)
                 rule, row = rows.split("\n")
                 with self.subTest(theme=state["theme"], kind=state["upgrade"], layout=layout):
@@ -3929,7 +3929,7 @@ class UpgradeFramesTest(unittest.TestCase):
         frame_run = self.helper["frame_upgrade_run"]
         class Releases:
             origin = "http://127.0.0.1:1"
-            def __init__(self, _actor, _version):
+            def __init__(self, _payload):
                 self.status = {}
                 self.requests = []
             def close(self):
@@ -4012,7 +4012,7 @@ class UpgradeFramesTest(unittest.TestCase):
         frame_run = self.helper["frame_upgrade_run"]
         class Releases:
             origin = "http://127.0.0.1:1"
-            def __init__(self, _binary, _version):
+            def __init__(self, _payload):
                 self.status = {}
                 self.requests = []
                 self.closed = False
@@ -4075,8 +4075,8 @@ class UpgradeFramesTest(unittest.TestCase):
             origin = "http://127.0.0.1:1"
             status = {}
             requests = []
-            def __init__(self, _binary, version):
-                self.version = version
+            def __init__(self, payload):
+                self.version = payload.version
             def close(self):
                 events.append("server closed")
                 raise RuntimeError("cleanup failed")
