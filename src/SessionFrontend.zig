@@ -360,7 +360,7 @@ fn serviceSkills(self: *Self) !bool {
     const draft = self.input.composition();
     const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
     const ask = self.skills.next(if (word) |at| at.name(draft.bytes) else null, self.upgradeHeld() or self.hostHeld()) orelse return changed;
-    const scope: skill_suggestions.Scope = if (self.prospective) |*draft_session| .{ .workspace = draft_session.workspace.slice() } else .{ .session = self.session };
+    const scope: skill_suggestions.Scope = if (self.prospective) |*draft_session| .{ .workspace = draft_session.workspacePath() } else .{ .session = self.session };
     self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .scope = scope, .ask = ask };
     self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
         _ = self.skills.end(ask, .{ .failed = .{} }, null);

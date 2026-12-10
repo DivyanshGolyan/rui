@@ -29,7 +29,7 @@ pub const Saved = struct {
             .connection = draft.route.connection.slice(),
             .model = draft.route.model.slice(),
             .effort = draft.route.effort,
-            .workspace = draft.workspace.slice(),
+            .workspace = draft.workspacePath(),
             .preferred_effort = draft.preferences.reasoning_effort,
             .permission = draft.preferences.permission_mode,
         };
@@ -70,6 +70,10 @@ pub const FirstCreation = struct {
         return sent;
     }
 
+    pub fn workspacePath(self: *const FirstCreation) []const u8 {
+        return self.workspace.slice();
+    }
+
     pub fn ready(self: *const FirstCreation, served: ?*const NameSet) bool {
         return self.route.model.len != 0 and self.servedBy(served);
     }
@@ -92,7 +96,7 @@ pub const FirstCreation = struct {
             .connection = &self.route.connection,
             .model = self.route.model.slice(),
             .effort = self.shownEffort(served, pending),
-            .folder = self.workspace.slice(),
+            .folder = self.workspacePath(),
             .pending = pending,
             .ready = self.ready(served),
         };
@@ -132,7 +136,7 @@ pub const FirstCreation = struct {
         return .{
             .store = store,
             .session = .create,
-            .workspace = .{ .present = true, .value = self.workspace.slice() },
+            .workspace = .{ .present = true, .value = self.workspacePath() },
             .provider = .{ .present = true, .value = self.route.connection.slice() },
             .model = .{ .present = true, .value = self.route.model.slice() },
             .reasoning_effort = if (self.route.effort) |effort| .{ .present = true, .value = @tagName(effort) } else .{},
