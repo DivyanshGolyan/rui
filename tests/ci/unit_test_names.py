@@ -6,8 +6,7 @@ import json
 import math
 import sys
 
-import unit_test_metadata as metadata
-from unit_test_metadata import MAX_BYTES, parse_metadata, parse_stream, query  # noqa: F401
+from unit_test_metadata import query
 
 
 def compare(before, after):
