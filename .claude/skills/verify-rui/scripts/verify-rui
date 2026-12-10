@@ -975,11 +975,9 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
             continue
         provider_sets += ["--set", f"providers.{provider}.endpoint={run.meta['fixture_url']}",
                           "--set", f"providers.{provider}.unauthenticated=true"]
-    host_argv = [str(run.rui), "host", "serve", "--store", str(run.store),
-                 "--test-call-ceiling", str(options['active_capacity']),
-                 "--set", "providers={}", *provider_sets]
+    host_argv = [str(run.rui), "host", "serve", "--store", str(run.store), "--set", "providers={}", *provider_sets]
     if not restartable:
-        host_argv += ["--test-retry-waits-ms", "50,100,150"]
+        host_argv += ["--test-call-ceiling", str(options['active_capacity']), "--test-retry-waits-ms", "50,100,150"]
     host_env = run.env()
     for assignment in options["host_setenv"]:
         key, _, value = assignment.partition("=")
