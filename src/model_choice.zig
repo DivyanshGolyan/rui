@@ -1,4 +1,5 @@
 const std = @import("std");
+const fuzzy = @import("fuzzy_match.zig");
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
@@ -362,6 +363,16 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const line = try picker_view.modelLine(ctx.arena, entry, widest, inset.end -| text_col, self.props.unicode);
         paint(ctx, surface, lit.mark(facts, self.props.unicode), @intCast(y), mark_col, inset.end, Panel.quietOn(self.props.quiet, style));
         paint(ctx, surface, line, @intCast(y), text_col, inset.end, style);
+        const shown_id = std.mem.indexOfDiff(u8, line, entry.id) orelse entry.id.len;
+        var marked = style;
+        marked.bold = true;
+        var spans = (fuzzy.Hit{ .score = 0, .marked = picked.marked }).spans();
+        while (spans.next()) |span| {
+            const stop = @min(span.start + span.len, shown_id);
+            if (span.start >= stop) break;
+            const column = @as(usize, text_col) + ctx.stringWidth(entry.id[0..span.start]);
+            if (column < inset.end) paint(ctx, surface, entry.id[span.start..stop], @intCast(y), @intCast(column), inset.end, marked);
+        }
         const note_bytes = try ctx.arena.alloc(u8, picker.max_limit_note);
         const note = picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.state.provider, limited, self.props.unicode) orelse picker.refusedNote(entry.refused, self.state.provider);
         if (note) |text| {
@@ -560,6 +571,35 @@ test "Model choice marks the current value in quiet ink on its row's own backgro
     drawn = try choice.widget().draw(draw_ctx);
     try std.testing.expectEqualStrings("+", drawn.readCell(3, 1).char.grapheme);
     try std.testing.expectEqualStrings("g", drawn.readCell(5, 1).char.grapheme);
+}
+
+test "Model choice bolds the letters of each row's ID that the typed words matched, and nothing else" {
+    const ids = [_][]const u8{ "gpt-6.1-terra", "gpt-6.2-sol" };
+    var entries: [ids.len]picker.Entry = undefined;
+    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+    const menu: picker.Menu = .{ .entries = &entries };
+    var fixture: Fixture = .{};
+    var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = Fixture.pickModel } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    choice.open(&menu, provider_route.nameOf(.codex), "gpt-6.1-terra");
+    for ("sol 62") |byte| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = byte, .text = &.{byte} } });
+    for ([_]u16{ 40, 12 }) |width| {
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 3 }, .cell_size = .{} };
+        const drawn = try choice.widget().draw(draw_ctx);
+        try std.testing.expectEqualStrings("g", drawn.readCell(5, 0).char.grapheme);
+        var bold: [16]u8 = undefined;
+        var count: usize = 0;
+        for (5..width) |x| {
+            const cell = drawn.readCell(@intCast(x), 0);
+            if (cell.style.bold) {
+                bold[count] = cell.char.grapheme[0];
+                count += 1;
+            }
+        }
+        try std.testing.expectEqualStrings(if (width == 40) "62sol" else "", bold[0..count]);
+    }
 }
 
 test "SUI-246 Model choice lights the row Enter picks from the moment it opens, while typing filters, and after moving" {
