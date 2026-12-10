@@ -879,7 +879,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     cut = from + cluster.start + cluster.len;
                 }
                 _ = self.printRange(line, from, cut, .none, false, true, colour, plain, colours, "");
-                _ = line.child(.{ .x_off = used, .width = 1 }).print(&.{.{ .text = "…", .style = self.segmentStyle(from, colour, plain, colours) }}, .{ .wrap = .none });
+                _ = line.child(.{ .x_off = used, .width = 1 }).print(&.{.{ .text = @import("first_line.zig").ellipsis, .style = self.segmentStyle(from, colour, plain, colours) }}, .{ .wrap = .none });
             }
         }
 

@@ -218,7 +218,7 @@ fn parseMetadata(allocator: Allocator, raw: []const u8) !?Metadata {
     const owned_description = if (prefix.len == parsed_description.len)
         try allocator.dupe(u8, parsed_description)
     else
-        try std.mem.concat(allocator, u8, &.{ characters.peek(max_description_characters - 1), "…" });
+        try std.mem.concat(allocator, u8, &.{ characters.peek(max_description_characters - 1), @import("first_line.zig").ellipsis });
     return .{ .name = owned_name, .description = owned_description };
 }
 

@@ -18,12 +18,14 @@ RULES = (
      re.compile(r'if \([^)\n]*(?:unicode|ascii)[^)\n]*\)+\s*(?:"[^"\n]*[…·][^"\n]*"\s*else\s*"[^"\n]*"|"[^"\n]*"\s*else\s*"[^"\n]*[…·][^"\n]*")', re.IGNORECASE)),
     ('ends a word with "..."; write "…" through glyphs.text', None,
      re.compile(r'"[^"\n]*[A-Za-z]\.\.\."')),
+    ("cuts text by hand; call text_cut (cells) or first_line (bytes)", ("glyphs.zig", "text_cut.zig", "first_line.zig"),
+     re.compile(r'(?<!first_line\.)(?<!first_line\.zig"\)\.)\bellipsis\b|(?<!, )"…"')),
     ('spells a key "Ctrl-X" or "Ctrl+X"; key names read "ctrl+x"', None,
      re.compile(r'"[^"\n]*\b(?:Ctrl[-+]|CTRL[-+]|ctrl-)[A-Za-z][^"\n]*"')),
 )
 
 
-DOTS_ALLOWED = {"cli.zig", "cli_args.zig", "mcp_commands.zig", "store/rsql_table.zig"}
+DOTS_ALLOWED = {"caller_error.zig", "cli.zig", "cli_args.zig", "mcp_commands.zig", "store/rsql_table.zig"}
 
 TOP_FN = re.compile(r"^(?:pub )?fn \w+\(", re.MULTILINE)
 
@@ -50,7 +52,7 @@ def scan(paths, root=SRC):
         relative = path.relative_to(root).as_posix()
         code = shipped(path.read_text())
         for name, owner, pattern in RULES:
-            if relative == owner or (owner is None and name.startswith("ends a word") and relative in DOTS_ALLOWED):
+            if relative == owner or (isinstance(owner, tuple) and relative in owner) or (owner is None and name.startswith("ends a word") and relative in DOTS_ALLOWED):
                 continue
             for match in pattern.finditer(code):
                 line = code.count("\n", 0, match.start()) + 1

@@ -102,9 +102,7 @@ pub const Control = struct {
 pub fn control(current: []const u8, available: ?Version, run: ?Run, buffer: *[max_line_bytes]u8, script: Script) Control {
     var selected: ?Version = null;
     if (run) |active| {
-        if (active.going()) return .{ .text = switch (script) {
-            inline else => |known| "Updating" ++ comptime glyphs.get(known).ellipsis,
-        }, .tone = .quiet, .enabled = false };
+        if (active.going()) return .{ .text = glyphs.text(script == .unicode, "Updating…"), .tone = .quiet, .enabled = false };
         switch (active.ended.how) {
             .failed => |why| return failedControl(failure_words.get(why), buffer),
             .refused => |why| return failedControl(refusals.get(why), buffer),
@@ -127,16 +125,16 @@ fn failedControl(reason: []const u8, buffer: *[max_line_bytes]u8) Control {
 
 pub fn line(run: Run, buffer: *[max_line_bytes]u8, script: Script) Line {
     const dot = glyphs.get(script).dot;
-    const ellipsis = glyphs.get(script).ellipsis;
+    const unicode = script == .unicode;
     const shell = "run rui upgrade in a shell for details";
     var writer = std.Io.Writer.fixed(buffer);
     const said: struct { Tone, Lasts } = switch (run) {
         .checking => said: {
-            writer.print("Checking for updates{s}", .{ellipsis}) catch unreachable;
+            writer.writeAll(glyphs.text(unicode, "Checking for updates…")) catch unreachable;
             break :said .{ .normal, .until_done };
         },
         .cancelling => said: {
-            writer.print("Cancelling{s}", .{ellipsis}) catch unreachable;
+            writer.writeAll(glyphs.text(unicode, "Cancelling…")) catch unreachable;
             break :said .{ .normal, .until_done };
         },
         .installing => |install| said: {
@@ -150,7 +148,7 @@ pub fn line(run: Run, buffer: *[max_line_bytes]u8, script: Script) Line {
                     writer.print(" {s} esc cancels", .{dot}) catch unreachable;
                 },
                 .publishing => writer.writeAll("Publishing; cancelling no longer rolls back") catch unreachable,
-                .restarting => writer.print("Restarting Hosts{s}", .{ellipsis}) catch unreachable,
+                .restarting => writer.writeAll(glyphs.text(unicode, "Restarting Hosts…")) catch unreachable,
             }
             break :said .{ .normal, .until_done };
         },

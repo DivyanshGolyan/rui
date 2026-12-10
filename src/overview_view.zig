@@ -4144,9 +4144,9 @@ pub const Span = struct {
     style: Style,
 };
 
-const Glyphs = struct { prompt: []const u8, dot: []const u8, ellipsis: []const u8, arrows: []const u8, sides: []const u8, up: []const u8, down: []const u8, newline: []const u8 };
-const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = glyph_set.get(.unicode).dot, .ellipsis = glyph_set.get(.unicode).ellipsis, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
-const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = glyph_set.get(.ascii).dot, .ellipsis = glyph_set.get(.ascii).ellipsis, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
+const Glyphs = struct { prompt: []const u8, dot: []const u8, arrows: []const u8, sides: []const u8, up: []const u8, down: []const u8, newline: []const u8 };
+const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = glyph_set.get(.unicode).dot, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
+const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = glyph_set.get(.ascii).dot, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
 
 pub const Layout = struct {
     top: u16 = 0,
@@ -4387,7 +4387,7 @@ fn emptyLine(built: *Spans, state: *const State) error{OutOfMemory}![]const Span
     built.begin();
     const empty: ArchivedWindow.Empty = if (state.archive == .archived) state.archived.empty() else if (state.walk.listed) .confirmed else .loading;
     const text = switch (empty) {
-        .loading => try std.fmt.allocPrint(built.arena, "Loading{s}", .{built.glyphs.ellipsis}),
+        .loading => glyph_set.text(built.caps.unicode, "Loading…"),
         .failed => "Couldn't load archived chats.",
         .confirmed => if (state.archive == .archived) "No archived chats." else "No chats yet.",
     };

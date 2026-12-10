@@ -28,12 +28,22 @@ pub const Cut = struct {
     }
 };
 
+pub const max_mark_bytes = max: {
+    var bytes = 0;
+    for (glyphs.table.values) |set| bytes = @max(bytes, set.ellipsis.len);
+    break :max bytes;
+};
+
+pub fn markCells(script: glyphs.Script, method: Method) usize {
+    return gwidth.gwidth(glyphs.get(script).ellipsis, method);
+}
+
 pub const Plan = struct { mark: []const u8, budget: usize, whole: bool };
 
 pub fn plan(total: usize, room: usize, script: glyphs.Script, method: Method) Plan {
     if (total <= room) return .{ .mark = "", .budget = total, .whole = true };
     const mark = glyphs.get(script).ellipsis;
-    const mark_cells = gwidth.gwidth(mark, method);
+    const mark_cells = markCells(script, method);
     if (mark_cells <= room) return .{ .mark = mark, .budget = room - mark_cells, .whole = false };
     return .{ .mark = if (script == .ascii) mark[0..room] else "", .budget = 0, .whole = false };
 }
