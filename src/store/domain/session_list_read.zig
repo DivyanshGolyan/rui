@@ -225,10 +225,10 @@ const ListPage = struct {
 };
 
 const retry_crossings = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry_due) " ++
+    .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
-        "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
+        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 AND o.retry_due_at_ms<=?2 LIMIT " ++ std.fmt.comptimePrint("{d}", .{change_ring.Touched.max + 1}),
     .Args = struct { after: u64, through: u64 },
     .Row = struct { session_ref: SessionText, workspace_key: rsql.Positive },
@@ -236,9 +236,9 @@ const retry_crossings = rsql.Read(.{
 });
 
 const next_retry_crossing = rsql.Read(.{
-    .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry_due) " ++
+    .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
-        "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
+        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 " ++
         "ORDER BY o.retry_due_at_ms LIMIT 1",
     .Args = struct { after: u64 },

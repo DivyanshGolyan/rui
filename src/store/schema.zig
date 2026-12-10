@@ -2594,7 +2594,7 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
         .{ .name = "session", .step = 119 },
         .{ .name = "session_revision", .step = 120 },
         .{ .name = "conversation_entry", .step = 120 },
-        .{ .name = "model_call", .step = 120 },
+        .{ .name = "model_call", .step = 130 },
         .{ .name = "model_output_item", .step = 120 },
         .{ .name = "model_output_part", .step = 120 },
         .{ .name = "action_operation", .step = 121 },

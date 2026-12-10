@@ -229,8 +229,8 @@ pub const Probe = if (@import("builtin").is_test) struct {
 pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
     "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
-        "FROM model_call o @index(model_call_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
-        "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
+        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
+        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
         "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.operation_id LIMIT {d}",
     .{retry_admission_page_rows},
@@ -431,9 +431,9 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         entries orelse historyBytesSql(session, usage_position, aggregate),
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
-            "FROM model_call b @index(model_call_compaction_bases) CROSS JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
+            "FROM model_call b @index(model_call_purpose) CROSS JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
             "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b") ++ "),0)))",
-        "(SELECT coalesce(sum(c.byte_length),0) FROM model_call o @index(model_call_context_history) " ++
+        "(SELECT coalesce(sum(c.byte_length),0) FROM model_call o @index(model_call_admission) " ++
             "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref AND tool_call.item_kind=3 " ++
             content_domain.Field.joinStored("c", "tool_call.rejection_content_id") ++ "WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
             "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ " AND tool_call.acceptance_position>" ++ later ++ ")",
@@ -1102,7 +1102,7 @@ pub const imported_opening = rsql.Read(.{
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
         "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
         "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
-        "LEFT JOIN model_call pending ON pending.session_ref=s.session_ref AND pending.resolution_code IS NULL WHERE s.session_ref=?1",
+        "LEFT JOIN model_call pending ON pending.resolved_at=0 AND pending.session_ref=s.session_ref WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, tool_set_id: u64 },
     .Row = struct {
         session: rsql.SessionHead,
@@ -1715,8 +1715,8 @@ const due_retries = rsql.Read(.{
 });
 
 const next_scheduled_retry = rsql.Read(.{
-    .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
-        "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
+    .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
+        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
         "AND o.retry_due_at_ms>?1 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.retry_due_at_ms LIMIT 1",
     .Args = struct { now_ms: u64 },
