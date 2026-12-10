@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "approval",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "approval",
+        "size": "140x40",
+        "files": {
+          "png": "approval@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5bd286149ccd6843e57170dc8a8867d3b3ffe24d",
+        "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+        "cells_sha256": "7f648449ff8c753972b935f74236e3befb8a35e23318779abcff088ce684692a"
+      }
+    },
+    {
+      "name": "approval",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "approval",
+        "size": "46x30",
+        "files": {
+          "png": "approval@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5bd286149ccd6843e57170dc8a8867d3b3ffe24d",
+        "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+        "cells_sha256": "c2ed92b6c1dd6b18f7f672f87415ae6896e7da1739f7a9057c87071987e24062"
+      }
+    },
+    {
+      "name": "search-typed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-typed",
+        "size": "140x40",
+        "files": {
+          "png": "search-typed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5bd286149ccd6843e57170dc8a8867d3b3ffe24d",
+        "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+        "cells_sha256": "eb5adba8354d9434756b4e85960391af8038a7feed7ac65d4473a5fce41cc051"
+      }
+    },
+    {
+      "name": "search-typed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "search-typed",
+        "size": "46x30",
+        "files": {
+          "png": "search-typed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5bd286149ccd6843e57170dc8a8867d3b3ffe24d",
+        "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+        "cells_sha256": "b45a5c048c57f9c2e9a7b5eeb342263a49032131772003aa1b94253488420c7c"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
