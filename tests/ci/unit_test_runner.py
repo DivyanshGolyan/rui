@@ -194,7 +194,7 @@ fn unitReachEnd(name: []const u8) void {
     defer record.deinit(std.heap.page_allocator);
     unitReachU32(&record, name.len);
     record.appendSlice(std.heap.page_allocator, name) catch @panic("OOM");
-    // Appending runs counted std code, so the edges are listed before the record grows.
+    // Appending runs counted std code, so the edges are listed before their count is written.
     var edges: std.ArrayList(u32) = .empty;
     defer edges.deinit(std.heap.page_allocator);
     for (unitReachCounters(), 0..) |counter, index| {
