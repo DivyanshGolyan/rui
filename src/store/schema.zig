@@ -2600,11 +2600,15 @@ test "the session_state step gives every saved Session one row with its position
     for (migrations[0 .. migrations.len - 1]) |earlier| try applySqliteStep(database, earlier);
     const sessions = try sqlite.pragmaInt(database, "SELECT count(*) FROM session");
     try std.testing.expect(sessions > 0);
+    try sqlite.exec(database, "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,resolved_at=NULL " ++
+        "WHERE operation_id=(SELECT t.operation_id FROM turn t WHERE t.outcome_code IS NULL ORDER BY t.turn_id LIMIT 1)");
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT changes()"));
     try applySqliteStep(database, step);
     try std.testing.expectEqual(sessions, try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state x JOIN session s ON s.session_ref=x.session_ref " ++
         "WHERE x.state_version=1 AND x.next_position=s.next_position AND x.open_turn_id=COALESCE((SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL),0) " ++
+        "AND x.open_call_id=COALESCE((SELECT m.operation_id FROM turn t JOIN model_call m ON m.operation_id=t.operation_id WHERE t.session_ref=s.session_ref AND t.outcome_code IS NULL AND m.resolution_code IS NULL),0) " ++
         "AND x.open_action_count=(SELECT count(*) FROM action_operation a WHERE a.session_ref=s.session_ref AND a.resolution_code IS NULL)"));
-    try std.testing.expect(try sqlite.pragmaInt(database, "SELECT count(*) FROM turn WHERE outcome_code IS NULL") > 0);
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_state WHERE open_call_id>0"));
 }
 
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
