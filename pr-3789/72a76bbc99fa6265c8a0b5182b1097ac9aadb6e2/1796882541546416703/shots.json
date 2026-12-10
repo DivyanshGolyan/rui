@@ -1,0 +1,67 @@
+[
+  {
+    "name": "fold-tool-parts",
+    "size": "140x40",
+    "files": {
+      "png": "fold-tool-parts@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "72a76bbc99fa6265c8a0b5182b1097ac9aadb6e2",
+    "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+    "cells_sha256": "0996c3790a2b07971733b3f01419c2d8853d3c75b3a087d39d6971007ffe66f4"
+  },
+  {
+    "name": "click-opens-tool",
+    "size": "140x40",
+    "files": {
+      "png": "click-opens-tool@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "72a76bbc99fa6265c8a0b5182b1097ac9aadb6e2",
+    "note": "A click anywhere on a step's row, here its name, opens it in place, as a click anywhere on the group's row opened the group.",
+    "cells_sha256": "9722395992f66832358535ef908cd90e6e10989bb3352cd92b47c20a354c3ac0"
+  },
+  {
+    "name": "tool-open-long",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open-long@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "72a76bbc99fa6265c8a0b5182b1097ac9aadb6e2",
+    "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+    "cells_sha256": "98d594afc9214a5d17807bb16c1bc977639729e129398ed6e18a05ac3902abcf"
+  },
+  {
+    "name": "tool-open-long",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open-long@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "72a76bbc99fa6265c8a0b5182b1097ac9aadb6e2",
+    "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+    "cells_sha256": "fc80e0c9e28d599fc3de8fbf06b5eb1bac07f19757e638ae3e5d6e37e7e752ae"
+  },
+  {
+    "name": "tool-output-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-output-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "72a76bbc99fa6265c8a0b5182b1097ac9aadb6e2",
+    "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+    "cells_sha256": "bb73bc32ee9fefa5e816f4262f65d27bf98f45d259caf10f307255972ed2b317"
+  }
+]
