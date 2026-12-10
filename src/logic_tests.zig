@@ -470,6 +470,7 @@ const cores = .{
     .{ "usage_fetch.zig", @import("usage_fetch.zig") },
     .{ "utf8_validation.zig", @import("utf8_validation.zig") },
     .{ "ViewportPosition.zig", @import("ViewportPosition.zig") },
+    .{ "widgets/disclosure.zig", @import("widgets/disclosure.zig") },
     .{ "widgets/Feed.zig", @import("widgets/Feed.zig") },
     .{ "widgets/key_list_step.zig", @import("widgets/key_list_step.zig") },
     .{ "widgets/lit.zig", @import("widgets/lit.zig") },
