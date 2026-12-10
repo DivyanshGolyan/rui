@@ -276,7 +276,7 @@ pub fn suggestions(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allo
 fn selectSuggestions(allocator: std.mem.Allocator, found: catalog.Catalog, prefix: []const u8) !@import("skill_suggestions.zig").Page {
     const suggestion = @import("skill_suggestions.zig");
     const completion = @import("skill_completion.zig");
-    const Selected = struct { entry: catalog.Entry, rank: completion.Rank };
+    const Selected = struct { entry: catalog.Entry, matched: completion.Match };
     var selected: [suggestion.capacity]Selected = undefined;
     var retained: usize = 0;
     var count: usize = 0;
@@ -292,12 +292,12 @@ fn selectSuggestions(allocator: std.mem.Allocator, found: catalog.Catalog, prefi
         const matched = completion.match(prefix, entry.name, entry.description) orelse continue;
         total += 1;
         var at: usize = 0;
-        while (at < retained and completion.order(selected[at].rank, selected[at].entry.name, matched.rank, entry.name) != .gt) : (at += 1) {}
+        while (at < retained and completion.order(selected[at].matched, selected[at].entry.name, matched, entry.name) != .gt) : (at += 1) {}
         if (at == selected.len) continue;
         const next = @min(retained + 1, selected.len);
         var move = next - 1;
         while (move > at) : (move -= 1) selected[move] = selected[move - 1];
-        selected[at] = .{ .entry = entry, .rank = matched.rank };
+        selected[at] = .{ .entry = entry, .matched = matched };
         retained = next;
     }
     const entries = try allocator.alloc(suggestion.Entry, @min(total, suggestion.capacity));

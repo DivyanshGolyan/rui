@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 const commands = @import("slash_commands.zig");
 const slash_menu = @import("slash_menu.zig");
 const overview = @import("overview_view.zig");
+const fuzzy = @import("fuzzy_match.zig");
 const Self = @This();
 const Hover = @import("widgets/Hover.zig");
 const lit = @import("widgets/lit.zig");
@@ -147,8 +148,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (look == .cursor or look == .hover) @memset(surface.buffer[start..][0..rect.width], .{ .style = ink.style });
         const line = body.child(.{ .x_off = @intCast(bounds.start), .y_off = @intCast(index - first), .width = bounds.width(), .height = 1 });
         const name_width = line.gwidth(entry.shown);
-        const name = try text_cut.fit(entry.shown, bounds.width(), .head, .of(self.caps.unicode), self.caps.width).text(ctx.arena);
-        printMarked(line, name, entry.matches.name, ink.style, ink.matched);
+        const cut = text_cut.fit(entry.shown, bounds.width(), .head, .of(self.caps.unicode), self.caps.width);
+        try printMarks(ctx.arena, line, try cut.text(ctx.arena), cut.kept.len, entry.matches.name, ink.style, ink.matched);
         const column = @max(description_column, @as(usize, name_width) + description_gap);
         if (entry.description.len != 0 and column < bounds.width()) {
             const source_span: ?overview.ByteSpan = if (entry.matches.description) |mark| .{ .start = mark.start, .len = mark.len } else null;
@@ -178,6 +179,24 @@ fn descriptionColumn(list: *const commands.List, width: u16, method: vaxis.gwidt
     if (widest == 0) return 0;
     const preferred = list.column orelse widest;
     return @max(shortest, @min(preferred, width -| preferred));
+}
+
+fn printMarks(arena: std.mem.Allocator, line: vaxis.Window, text: []const u8, marked_len: usize, marked: fuzzy.Marked, plain: vaxis.Style, strong: vaxis.Style) !void {
+    var segments: std.ArrayList(vaxis.Segment) = .empty;
+    var run_start: usize = 0;
+    var run_bold = false;
+    var clusters = vaxis.unicode.graphemeIterator(text);
+    while (clusters.next()) |cluster| {
+        const end = @min(cluster.start + cluster.len, marked_len);
+        var bold = false;
+        for (@min(cluster.start, end)..end) |at| bold = bold or marked.isSet(at);
+        if (bold == run_bold) continue;
+        if (cluster.start > run_start) try segments.append(arena, .{ .text = text[run_start..cluster.start], .style = if (run_bold) strong else plain });
+        run_start = cluster.start;
+        run_bold = bold;
+    }
+    try segments.append(arena, .{ .text = text[run_start..], .style = if (run_bold) strong else plain });
+    _ = line.print(segments.items, .{ .wrap = .none });
 }
 
 fn printMarked(line: vaxis.Window, text: []const u8, span: ?commands.Span, plain: vaxis.Style, strong: vaxis.Style) void {
@@ -340,7 +359,8 @@ test "Palette selection uses the shared ink wash for plain and matching cells in
             const shown = &menu.shown.?;
             shown.list.count = 2;
             shown.list.entries[0].description = "retained description";
-            shown.list.entries[0].matches = .{ .name = .{ .start = 1, .len = 3 }, .description = .{ .start = 0, .len = 2 } };
+            shown.list.entries[0].matches = .{ .description = .{ .start = 0, .len = 2 } };
+            shown.list.entries[0].matches.name.setRangeValue(.{ .start = 1, .end = 4 }, true);
             var palette: Self = .{ .menu = &menu, .frame = .{ .ranked = shown }, .on_select = Select.select };
             palette.present(.{ .caps = caps, .frame = .{ .ranked = shown } });
             try std.testing.expectEqual(widget_style.of(caps, .{}), palette.style);

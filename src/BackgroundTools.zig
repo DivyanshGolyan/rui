@@ -1,4 +1,5 @@
 const std = @import("std");
+const glyphs = @import("widgets/glyphs.zig");
 const duration_text = @import("duration_text.zig");
 const marks = @import("marks.zig").marks;
 const vaxis = @import("vaxis");
@@ -98,7 +99,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const said = left.printSegment(.{ .text = row.words.slice(), .style = ink }, .{ .wrap = .none });
         if (row.line.len != 0) {
             const after = said.col + 3;
-            if (after < left.width) _ = left.child(.{ .x_off = said.col }).printSegment(.{ .text = try std.fmt.allocPrint(ctx.arena, " · {s}", .{row.line.slice()}), .style = faint }, .{ .wrap = .none });
+            if (after < left.width) _ = left.child(.{ .x_off = said.col }).printSegment(.{ .text = try std.mem.concat(ctx.arena, u8, &.{ glyphs.of(self.caps.drawsUnicode()).separator, row.line.slice() }), .style = faint }, .{ .wrap = .none });
         }
     }
     return surface;

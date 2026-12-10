@@ -17,7 +17,6 @@ pub const ReasoningEffort = model_capability.ReasoningEffort;
 
 pub const max_line_bytes = first_line.max_line_bytes;
 
-pub const separator = " · ";
 pub const stop_hint = "ctrl+x stop";
 
 pub const Name = struct { text: []const u8, hint: bool };

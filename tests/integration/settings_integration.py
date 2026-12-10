@@ -146,8 +146,7 @@ def source_modes(root, good):
             host_process.close_stdin(process)
         else:
             host_stop(path, target, info["instance"])
-        expected_exit = 0 if source == "file" else 1
-        assert process.wait(timeout=30) == expected_exit, output(process)
+        assert process.wait(timeout=30) == 0, output(process)
         assert not path.exists()
 
 

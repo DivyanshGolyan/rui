@@ -696,6 +696,87 @@ comptime {
     std.debug.assert(codec_abi.max_model_bytes == protocol.max_model_bytes);
 }
 
+const OutputOrder = struct {
+    pass: Pass = .{ .messages = null },
+
+    const Pass = union(enum) {
+        messages: ?u64,
+        rest,
+    };
+
+    const Step = union(enum) {
+        encode,
+        skip,
+        again: u64,
+    };
+
+    fn step(self: *OutputOrder, text_before_calls: bool, after: u64, member: ?output_format.OutputItemKind) Step {
+        if (!text_before_calls) return .encode;
+        switch (self.pass) {
+            .messages => |deferred_after| {
+                const kind = member orelse {
+                    const from = deferred_after orelse return .encode;
+                    self.pass = .rest;
+                    return .{ .again = from };
+                };
+                if (kind == .message) return .encode;
+                if (deferred_after == null) self.pass = .{ .messages = after };
+                return .skip;
+            },
+            .rest => {
+                const kind = member orelse {
+                    self.pass = .{ .messages = null };
+                    return .encode;
+                };
+                return if (kind == .message) .skip else .encode;
+            },
+        }
+    }
+};
+
+fn replayOrderForTesting(text_before_calls: bool, kinds: []const output_format.OutputItemKind, out: []usize) []const usize {
+    var order: OutputOrder = .{};
+    var after: u64 = 0;
+    var count: usize = 0;
+    while (true) {
+        const position = after + 1;
+        const member = if (position <= kinds.len) kinds[position - 1] else null;
+        switch (order.step(text_before_calls, after, member)) {
+            .encode => {
+                if (member == null) return out[0..count];
+                out[count] = position - 1;
+                count += 1;
+                after = position;
+            },
+            .skip => after = position,
+            .again => |from| after = from,
+        }
+    }
+}
+
+test "an output replays its messages before its other items only where the codec puts text before calls" {
+    const message: output_format.OutputItemKind = .message;
+    const refusal: output_format.OutputItemKind = .message;
+    const cases = [_]struct { name: []const u8, kinds: []const output_format.OutputItemKind, reordered: []const usize }{
+        .{ .name = "text only", .kinds = &.{ message, message }, .reordered = &.{ 0, 1 } },
+        .{ .name = "calls only", .kinds = &.{ .function_call, .function_call }, .reordered = &.{ 0, 1 } },
+        .{ .name = "text then call", .kinds = &.{ message, .function_call }, .reordered = &.{ 0, 1 } },
+        .{ .name = "call then text", .kinds = &.{ .function_call, message }, .reordered = &.{ 1, 0 } },
+        .{ .name = "interleaved", .kinds = &.{ message, .function_call, message, .function_call }, .reordered = &.{ 0, 2, 1, 3 } },
+        .{ .name = "refusal after a call", .kinds = &.{ .function_call, refusal }, .reordered = &.{ 1, 0 } },
+        .{ .name = "reasoning stays with the calls", .kinds = &.{ .reasoning, message, .function_call, message }, .reordered = &.{ 1, 3, 0, 2 } },
+        .{ .name = "nothing", .kinds = &.{}, .reordered = &.{} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var buffer: [8]usize = undefined;
+        try std.testing.expectEqualSlices(usize, case.reordered, replayOrderForTesting(true, case.kinds, &buffer));
+        var in_order: [8]usize = undefined;
+        for (in_order[0..case.kinds.len], 0..) |*slot, index| slot.* = index;
+        try std.testing.expectEqualSlices(usize, in_order[0..case.kinds.len], replayOrderForTesting(false, case.kinds, &buffer));
+    }
+}
+
 pub const Preparation = struct {
     page: store.RequestPage = undefined,
     settings: store.HistoricalSettings = undefined,
@@ -730,6 +811,7 @@ pub const Preparation = struct {
         history_position: u64 = 0,
         replayed_images: u16 = 0,
         image_capability: model_catalog.ImageCapability = .unknown,
+        output_order: OutputOrder = .{},
         input_prefix: ?Handle = null,
         input_kind: enum { message, tool_result } = .message,
         declaration: ?store.Declaration = null,
@@ -1021,17 +1103,38 @@ pub const Preparation = struct {
 
     fn historyItem(self: *Preparation, bytes_left: *usize, items_left: *usize) !Next {
         items_left.* += 1;
-        const entry = switch (try self.page.nextEntryStep(self.state.history_position, bytes_left, items_left)) {
+        const after = self.state.history_position;
+        const ready = switch (try self.page.nextEntryStep(after, bytes_left, items_left)) {
             .pending => return .pending,
-            .ready => |entry| entry orelse {
-                try self.endSpan();
-                self.state.stage = .current_operation;
-                return self.loadItemHeader(.history_end, 0);
-            },
+            .ready => |entry| entry,
+        };
+        const anchor = (try self.page.coverage()).anchor;
+        const covered = if (ready) |entry| if (anchor) |position| entry.position < position else false else false;
+        const covered_output = if (ready) |entry| entry.kind == .provider_output and covered else false;
+        if (!covered_output) {
+            const member: ?output_format.OutputItemKind = if (ready) |entry| switch (entry.kind) {
+                .provider_output => entry.item_kind orelse return error.SessionDamaged,
+                else => null,
+            } else null;
+            switch (self.state.output_order.step(codecs.textBeforeCalls(self.settings.codec), after, member)) {
+                .encode => {},
+                .skip => {
+                    self.state.history_position = ready.?.position;
+                    return .pending;
+                },
+                .again => |from| {
+                    self.page.putBackEntry();
+                    self.state.history_position = from;
+                    return .pending;
+                },
+            }
+        }
+        const entry = ready orelse {
+            try self.endSpan();
+            self.state.stage = .current_operation;
+            return self.loadItemHeader(.history_end, 0);
         };
         self.state.history_position = entry.position;
-        const anchor = (try self.page.coverage()).anchor;
-        const covered = if (anchor) |position| entry.position < position else false;
         switch (entry.kind) {
             .user, .instruction, .skill, .agents_md => if (entry.input) |input| {
                 try self.openMedia(input, .message, self.messagePrefix(entry));
@@ -3575,6 +3678,83 @@ fn jsonEqualForTesting(a: std.json.Value, b: std.json.Value) bool {
         .bool => |value| value == b.bool,
         .null => true,
     };
+}
+
+fn replayTextAfterCallForTesting(codec: protocol.Codec) !std.json.Parsed(std.json.Value) {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const provider_name = "replay-order";
+    try setup.storage.servedSet().put(.{
+        .name = connection.Name.parse(provider_name).?,
+        .label = provider_route.Label.parse("Replay order").?,
+        .route = .endpoint,
+        .codec = codec,
+        .web_search = false,
+    });
+    var command: wire_request.ConfigureCommand = .{};
+    try command.key.set("replay-order-config");
+    command.configuration.workspace.state = .value;
+    try command.configuration.workspace.value.set(setup.workspace);
+    command.configuration.provider.state = .value;
+    try command.configuration.provider.value.set(provider_name);
+    command.configuration.model.state = .value;
+    try command.configuration.model.value.set("model-a");
+    command.configuration.tools = try .of(&.{"bash"});
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("bypass");
+    command.configuration.reasoning_effort.state = .explicit_null;
+    const configured = try setup.storage.configure(&command, .{});
+    try std.testing.expect(configured == .accepted);
+    try setup.submit("replay-order-input", "replay-order-input", configured.accepted.session.slice(), "original");
+    const source = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleItemsForTesting(&setup, source, "replay-order-output", &.{
+        "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"unknown\",\"arguments\":\"{}\"}",
+        "{\"type\":\"message\",\"id\":\"m_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"after the call\"}]}",
+    });
+    const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
+    defer memos.deinit(std.testing.io);
+    const request = try prepareMemoForTesting(&setup, binding, &memos, .{});
+    defer std.testing.allocator.free(request.bytes);
+    try std.testing.expect(heldMemoLength(&memos, configured.accepted.session.slice()) > 0);
+    try settleItemsForTesting(&setup, binding, "replay-order-answer", &.{
+        "{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"unknown\",\"arguments\":\"{}\"}",
+    });
+    const next = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expect(try expectMemoRebuildEqual(&setup, next, &memos, .{}) > 0);
+    return std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{ .allocate = .alloc_always });
+}
+
+test "a Chat Session replays text that followed a call as the content of the calls' assistant message" {
+    const chat = try replayTextAfterCallForTesting(.@"openai-chat-completions/1");
+    defer chat.deinit();
+    var assistants: usize = 0;
+    for (chat.value.object.get("messages").?.array.items) |message| {
+        if (!std.mem.eql(u8, message.object.get("role").?.string, "assistant")) continue;
+        assistants += 1;
+        const keys = message.object.keys();
+        try std.testing.expectEqualStrings("content", keys[1]);
+        try std.testing.expectEqualStrings("tool_calls", keys[2]);
+        try std.testing.expectEqualStrings("after the call", message.object.get("content").?.array.items[0].object.get("text").?.string);
+        try std.testing.expectEqualStrings("call_1", message.object.get("tool_calls").?.array.items[0].object.get("id").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), assistants);
+
+    const responses = try replayTextAfterCallForTesting(.@"openai-responses/2");
+    defer responses.deinit();
+    var kinds: [2][]const u8 = undefined;
+    var outputs: usize = 0;
+    for (requestHistory(responses.value)) |item| {
+        const kind = (item.object.get("type") orelse continue).string;
+        if (!std.mem.eql(u8, kind, "function_call") and !(std.mem.eql(u8, kind, "message") and item.object.get("role") != null and std.mem.eql(u8, item.object.get("role").?.string, "assistant"))) continue;
+        kinds[outputs] = kind;
+        outputs += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), outputs);
+    try std.testing.expectEqualStrings("function_call", kinds[0]);
+    try std.testing.expectEqualStrings("message", kinds[1]);
 }
 
 test "every replayed output item parses equal to the item the provider sent" {

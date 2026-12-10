@@ -1,5 +1,5 @@
 const std = @import("std");
-const glyph_set = @import("glyphs.zig");
+const glyph_set = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const duration_text = @import("duration_text.zig");
 const configure_outcome = @import("configure_outcome.zig");
@@ -4333,7 +4333,11 @@ fn standIn(caps: Caps, glyphs: Glyphs, codepoint: u21) ?[]const u8 {
     if (codepoint == '\n') return glyphs.newline;
     if (codepoint == '\t') return " ";
     if (TerminalText.isControl(codepoint) or codepoint == replacement) return "?";
-    if (!caps.unicode and codepoint > 0x7e) return "?";
+    if (!caps.unicode and codepoint > 0x7e) {
+        var encoded: [4]u8 = undefined;
+        const glyph = encoded[0 .. std.unicode.utf8Encode(codepoint, &encoded) catch return "?"];
+        return glyph_set.spell(glyph, .ascii) orelse "?";
+    }
     return null;
 }
 
@@ -4351,7 +4355,7 @@ const Pieces = struct {
         const first = decode(rest);
         if (standIn(self.caps, self.glyphs, first.codepoint)) |glyph| {
             self.at += first.len;
-            return .{ .bytes = glyph, .cells = 1 };
+            return .{ .bytes = glyph, .cells = if (self.caps.unicode) 1 else glyph.len };
         }
         if (!self.caps.unicode or (first.codepoint < 0x80 and (rest.len == 1 or rest[1] < 0x80))) {
             self.at += 1;
@@ -7667,6 +7671,23 @@ test "the overview's rows draw twenty mixed rows" {
             try std.testing.expect(session_line.cells(text_, .unicode) <= width);
         }
     }
+}
+
+test "an ASCII overview spells the dot and ellipsis from glyphs and stands ? in for other glyphs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ascii: Caps = .{ .unicode = false, .depth = .none };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "Indexing · ctrl+r refresh", "Indexing - ctrl+r refresh" },
+        .{ "Searching…", "Searching..." },
+        .{ "界 ✓", "? ?" },
+    };
+    for (cases) |case| {
+        const shown = try fitted(arena.allocator(), ascii, case[0], 80, .head);
+        try std.testing.expectEqualStrings(case[1], shown.bytes);
+        try std.testing.expectEqual(case[1].len, shown.cells);
+    }
+    try std.testing.expectEqualStrings("Search...", (try fitted(arena.allocator(), ascii, "Searching…", 9, .head)).bytes);
 }
 
 test "the overview's rows stay ASCII and keep semantic roles without colour" {

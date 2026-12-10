@@ -2,7 +2,7 @@ const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
 const session_line = @import("session_line.zig");
 const display_text = @import("display_text.zig");
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const unicode = @import("terminal_unicode");
 
@@ -24,13 +24,13 @@ pub fn local(text: []const u8, has_image: bool) Line {
     return session_line.plain(session_line.max_line_bytes, joined);
 }
 
-pub const bubble_capacity = std.fmt.count("{d} · ", .{std.math.maxInt(u64)}) + session_line.max_line_bytes + text_cut.max_mark_bytes;
+pub const bubble_capacity = std.fmt.count("{d}", .{std.math.maxInt(u64)}) + glyphs.get(.unicode).separator.len + session_line.max_line_bytes + text_cut.max_mark_bytes;
 
 pub fn bubbleText(buffer: *[bubble_capacity]u8, line: []const u8, count: u64, width: usize, script: glyphs.Script, method: Method) []const u8 {
     std.debug.assert(count != 0 and line.len <= session_line.max_line_bytes);
     var joined: [bubble_capacity]u8 = undefined;
     var source = std.Io.Writer.fixed(&joined);
-    if (count > 1) source.print("{d} · ", .{count}) catch unreachable;
+    if (count > 1) source.print("{d}{s}", .{ count, glyphs.get(script).separator }) catch unreachable;
     source.writeAll(line) catch unreachable;
     const text = source.buffered();
     var total: usize = 0;
@@ -62,7 +62,7 @@ test "the faded bubble shows the newest line after how many wait, cut to its roo
     try std.testing.expectEqualStrings("also update docs/using-rui.md", bubbleText(&buffer, "also update docs/using-rui.md", 1, 80, .unicode, .unicode));
     try std.testing.expectEqualStrings("3 · also update docs/using-rui.md", bubbleText(&buffer, "also update docs/using-rui.md", 3, 80, .unicode, .unicode));
     try std.testing.expectEqualStrings("also upda…", bubbleText(&buffer, "also update docs", 1, 10, .unicode, .unicode));
-    try std.testing.expectEqualStrings("3 · also ...", bubbleText(&buffer, "also update docs", 3, 12, .ascii, .unicode));
+    try std.testing.expectEqualStrings("3 - also ...", bubbleText(&buffer, "also update docs", 3, 12, .ascii, .unicode));
     try std.testing.expectEqualStrings("12 · a…", bubbleText(&buffer, "also", 12, 7, .unicode, .unicode));
     try std.testing.expectEqualStrings("日本…", bubbleText(&buffer, "日本語です", 1, 6, .unicode, .unicode));
     try std.testing.expectEqualStrings("…", bubbleText(&buffer, "also", 3, 1, .unicode, .unicode));

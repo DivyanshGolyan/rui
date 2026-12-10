@@ -5786,7 +5786,8 @@
                   "type": "string",
                   "enum": [
                     "responses",
-                    "messages"
+                    "messages",
+                    "chat_completions"
                   ]
                 },
                 "dialect": {
@@ -5796,7 +5797,8 @@
                     "openai-responses/2",
                     "openai-responses/3",
                     "anthropic-messages/1",
-                    "open-responses/1"
+                    "open-responses/1",
+                    "openai-chat-completions/1"
                   ]
                 },
                 "path": {
@@ -5841,7 +5843,8 @@
                   "type": "string",
                   "enum": [
                     "responses",
-                    "messages"
+                    "messages",
+                    "chat_completions"
                   ]
                 }
               },

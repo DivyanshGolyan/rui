@@ -2,6 +2,7 @@ const std = @import("std");
 const skill_reference = @import("skill_reference.zig");
 const slash_commands = @import("slash_commands.zig");
 const skill_suggestions = @import("skill_suggestions.zig");
+const fuzzy = @import("fuzzy_match.zig");
 
 pub const Word = struct {
     slash: usize,
@@ -42,23 +43,30 @@ pub fn skillWordAt(draft: []const u8, caret: usize) ?Word {
 
 pub const Rank = enum { exact, prefix, inside, description };
 
-pub const Match = struct { rank: Rank, spans: slash_commands.MatchSpans };
+pub const Match = struct { rank: Rank, score: i32 = 0, spans: slash_commands.MatchSpans };
 
 pub fn match(typed: []const u8, name: []const u8, description: []const u8) ?Match {
-    const name_at = std.ascii.findIgnoreCase(name, typed);
+    const named = fuzzy.match(typed, name);
     const description_at = std.ascii.findIgnoreCase(description, typed);
-    const rank: Rank = if (name_at) |at|
-        (if (at != 0) .inside else if (name.len == typed.len) .exact else .prefix)
+    const rank: Rank = if (named != null)
+        (if (std.ascii.eqlIgnoreCase(name, typed)) .exact else if (std.ascii.startsWithIgnoreCase(name, typed)) .prefix else .inside)
     else if (description_at != null) .description else return null;
-    return .{ .rank = rank, .spans = .{
-        .name = if (name_at) |at| .{ .start = 1 + at, .len = typed.len } else null,
+    var marked: fuzzy.Marked = .empty;
+    if (named) |hit| {
+        var spans = hit.spans();
+        while (spans.next()) |span| marked.setRangeValue(.{ .start = 1 + span.start, .end = 1 + span.start + span.len }, true);
+    }
+    return .{ .rank = rank, .score = if (named) |hit| hit.score else 0, .spans = .{
+        .name = marked,
         .description = if (description_at) |at| .{ .start = at, .len = typed.len } else null,
     } };
 }
 
-pub fn order(left_rank: Rank, left_name: []const u8, right_rank: Rank, right_name: []const u8) std.math.Order {
-    const ranked = std.math.order(@backingInt(left_rank), @backingInt(right_rank));
-    return if (ranked == .eq) std.mem.order(u8, left_name, right_name) else ranked;
+pub fn order(left: Match, left_name: []const u8, right: Match, right_name: []const u8) std.math.Order {
+    const ranked = std.math.order(@backingInt(left.rank), @backingInt(right.rank));
+    if (ranked != .eq) return ranked;
+    const scored = std.math.order(right.score, left.score);
+    return if (scored == .eq) std.mem.order(u8, left_name, right_name) else scored;
 }
 
 pub const max_prefix_bytes = 64;
@@ -234,15 +242,25 @@ pub const Rows = struct {
     pub fn list(self: *Rows, typed: []const u8, commands: ?slash_commands.List, page: *const skill_suggestions.Page) ?slash_commands.List {
         var rows: slash_commands.List = .{ .typed = typed, .column = if (commands) |listed| listed.column else null };
         for (std.enums.values(Rank)) |rank| {
-            if (commands) |listed| for (listed.shown()) |entry| {
-                const matched = match(typed, entry.shown[1..], entry.description) orelse continue;
-                if (matched.rank != rank) continue;
-                if (rows.count == slash_commands.List.capacity) return rows;
-                if (rank == .exact and rows.exact == null) rows.exact = rows.count;
-                rows.entries[rows.count] = entry;
-                rows.entries[rows.count].matches = matched.spans;
-                rows.count += 1;
-            };
+            if (commands) |listed| {
+                const first = rows.count;
+                var scores: [slash_commands.List.capacity]i32 = undefined;
+                for (listed.shown()) |entry| {
+                    const matched = match(typed, entry.shown[1..], entry.description) orelse continue;
+                    if (matched.rank != rank) continue;
+                    if (rows.count == slash_commands.List.capacity) return rows;
+                    var at = rows.count;
+                    while (at > first and scores[at - 1] < matched.score) : (at -= 1) {
+                        rows.entries[at] = rows.entries[at - 1];
+                        scores[at] = scores[at - 1];
+                    }
+                    rows.entries[at] = entry;
+                    rows.entries[at].matches = matched.spans;
+                    scores[at] = matched.score;
+                    rows.count += 1;
+                }
+                if (rank == .exact and rows.count > first and rows.exact == null) rows.exact = first;
+            }
             if (rows.count == slash_commands.List.capacity) return rows;
             const Candidate = struct { entry: *const skill_suggestions.Entry, matched: Match };
             var selected: [slash_commands.List.capacity]Candidate = undefined;
@@ -253,7 +271,7 @@ pub const Rows = struct {
                 const matched = match(typed, entry.name, entry.description) orelse continue;
                 if (matched.rank != rank) continue;
                 var at: usize = 0;
-                while (at < count and order(selected[at].matched.rank, selected[at].entry.name, matched.rank, entry.name) != .gt) : (at += 1) {}
+                while (at < count and order(selected[at].matched, selected[at].entry.name, matched, entry.name) != .gt) : (at += 1) {}
                 if (at == limit) continue;
                 const next = @min(count + 1, limit);
                 var move = next - 1;
@@ -407,6 +425,53 @@ test "skill completion replaces the caret's name, spacing only at the draft's en
     try expectReplacement(.{ .start = "use /".len, .end = last.len, .text = "review " }, complete(last, atCaret(last, last.len).?, entry));
 }
 
+fn markedBytes(buffer: []u8, text: []const u8, marked: fuzzy.Marked) []const u8 {
+    var len: usize = 0;
+    for (text, 0..) |byte, at| if (marked.isSet(at)) {
+        buffer[len] = byte;
+        len += 1;
+    };
+    return buffer[0..len];
+}
+
+test "a name matches by its letters in order, bolding each matched letter, and a description by the typed text" {
+    const Case = struct { typed: []const u8, name: []const u8, description: []const u8 = "", rank: ?Rank, bold: []const u8 = "" };
+    for ([_]Case{
+        .{ .typed = "rt", .name = "reload-tools", .rank = .inside, .bold = "rt" },
+        .{ .typed = "RelT", .name = "reload-tools", .rank = .inside, .bold = "relt" },
+        .{ .typed = "rel", .name = "reload-tools", .rank = .prefix, .bold = "rel" },
+        .{ .typed = "Help", .name = "help", .rank = .exact, .bold = "help" },
+        .{ .typed = "rt", .name = "result", .rank = null },
+        .{ .typed = "rt", .name = "result", .description = "Show a part", .rank = .description },
+        .{ .typed = "-", .name = "reload-tools", .rank = null },
+        .{ .typed = "-", .name = "help", .description = "a-b", .rank = .description },
+    }) |case| {
+        errdefer std.debug.print("typed={s} name={s}\n", .{ case.typed, case.name });
+        const found = match(case.typed, case.name, case.description);
+        try std.testing.expectEqual(case.rank, if (found) |hit| hit.rank else null);
+        var shown_bytes: [65]u8 = undefined;
+        const shown = std.fmt.bufPrint(&shown_bytes, "/{s}", .{case.name}) catch unreachable;
+        var marks: [64]u8 = undefined;
+        if (found) |hit| try std.testing.expectEqualStrings(case.bold, markedBytes(&marks, shown, hit.spans.name));
+    }
+}
+
+test "within a rank, names whose letters run together on word starts come before names in alphabetical order" {
+    const skills = [_]skill_suggestions.Entry{
+        .{ .name = "t-o-o-l", .description = "Skill" },
+        .{ .name = "z-tool", .description = "Skill" },
+        .{ .name = "a-t-ool", .description = "Skill" },
+    };
+    var reads: Reads = .{};
+    var rows: Rows = .{};
+    _ = reads.answer(reads.ask("").?.read, testPage(&skills), "");
+    const shown = reads.shown(&rows, "use /tool", "use /tool".len, 1, .{}, null).?.list;
+    const expected = [_][]const u8{ "/z-tool", "/a-t-ool", "/t-o-o-l" };
+    try std.testing.expectEqual(expected.len, shown.count);
+    for (expected, shown.shown()) |name, entry| try std.testing.expectEqualStrings(name, entry.shown);
+    try std.testing.expectEqual(std.math.Order.lt, order(match("tool", "z-tool", "").?, "z-tool", match("tool", "t-o-o-l", "").?, "t-o-o-l"));
+}
+
 test "a /word's list ranks exact, prefix, inside and description matches, commands first in each, and bolds the match" {
     const skills = [_]skill_suggestions.Entry{
         .{ .name = "triage", .description = "Ask for help sorting issues" },
@@ -470,9 +535,12 @@ test "a /word's list ranks exact, prefix, inside and description matches, comman
         try std.testing.expectEqual(case.rows.len, shown.list.count);
         for (case.rows, shown.list.shown()) |expected, entry| {
             try std.testing.expectEqualStrings(expected.shown, entry.shown);
-            const bold = (if (expected.in_description) entry.matches.description else entry.matches.name).?;
-            const text = if (expected.in_description) entry.description else entry.shown;
-            try std.testing.expectEqualStrings(expected.bold, text[bold.start..][0..bold.len]);
+            var buffer: [64]u8 = undefined;
+            const bold = if (expected.in_description) bold: {
+                const span = entry.matches.description.?;
+                break :bold entry.description[span.start..][0..span.len];
+            } else markedBytes(&buffer, entry.shown, entry.matches.name);
+            try std.testing.expectEqualStrings(expected.bold, bold);
         }
     }
     const Colour = struct { draft: []const u8, known: ?[]const u8 = null };
@@ -515,7 +583,7 @@ test "leading skill collisions use the complete grammar including hidden command
             const shown = reads.shown(&rows, draft, draft.len, 1, .{}, null);
             var expected: usize = 0;
             for (slash_commands.conversation.listedFor(.{ .archive_state = null }).shown()) |command| {
-                if (std.mem.indexOf(u8, command.shown, name[0..length]) != null or std.mem.indexOf(u8, command.description, name[0..length]) != null) expected += 1;
+                if (match(name[0..length], command.shown[1..], command.description) != null) expected += 1;
             }
             try std.testing.expectEqual(expected, if (shown) |found| found.list.count else 0);
             if (shown) |found| for (found.list.shown()) |entry| {
@@ -627,15 +695,16 @@ test "every list row matches the word the list was built for, at every caret of 
     var reads: Reads = .{};
     var rows: Rows = .{};
     _ = reads.answer(reads.ask("").?.read, testPage(&entries), "");
-    const drafts = [_][]const u8{ "/", "/arch", "/arch.foo", "/arch foo", "/archive", "/archive now", "/effort hi", "/effort /re", "/review this", "use /re now", "//arch", "/re/view", "/copy code" };
+    const drafts = [_][]const u8{ "/", "/-", "/arch", "/arch.foo", "/arch foo", "/archive", "/archive now", "/effort hi", "/effort /re", "/review this", "use /re now", "//arch", "/re/view", "/copy code" };
     for (drafts) |draft| {
         for (0..draft.len + 1) |caret| {
             var shown = reads.shown(&rows, draft, caret, 1, .{ .model = "gpt-5.5" }, null) orelse continue;
             for (0..shown.list.count) |row| {
                 shown.highlight = row;
                 const entry = shown.list.entries[row];
-                if (entry.matches.name) |span| {
-                    try std.testing.expect(std.ascii.eqlIgnoreCase(shown.list.typed, entry.shown[span.start..][0..span.len]));
+                var marks: [64]u8 = undefined;
+                if (entry.matches.name.count() != 0) {
+                    try std.testing.expect(std.ascii.eqlIgnoreCase(shown.list.typed, markedBytes(&marks, entry.shown, entry.matches.name)));
                 } else if (entry.matches.description) |span| {
                     try std.testing.expect(std.ascii.eqlIgnoreCase(shown.list.typed, entry.description[span.start..][0..span.len]));
                 } else try std.testing.expect(std.mem.startsWith(u8, entry.word, shown.list.typed));

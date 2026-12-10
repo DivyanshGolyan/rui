@@ -10,7 +10,7 @@ pub const Method = session_line.Method;
 
 pub const Tone = enum { normal, quiet, attention };
 
-const glyphs = @import("glyphs.zig");
+const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 pub const Script = glyphs.Script;
 

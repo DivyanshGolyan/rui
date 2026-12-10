@@ -14,11 +14,13 @@ pub const Name = @import("connection_name.zig").Name;
 pub const Family = enum {
     responses,
     messages,
+    chat_completions,
 
     pub fn defaultPath(self: Family) []const u8 {
         return switch (self) {
             .responses => "/responses",
             .messages => "/messages",
+            .chat_completions => "/chat/completions",
         };
     }
 };
@@ -29,6 +31,7 @@ pub fn codecFamily(codec: Codec) Family {
     return switch (codec) {
         .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" => .responses,
         .@"anthropic-messages/1" => .messages,
+        .@"openai-chat-completions/1" => .chat_completions,
     };
 }
 
