@@ -1,6 +1,7 @@
 const std = @import("std");
 const session_archive = @import("session_archive.zig");
 const session_id = @import("session_id.zig");
+const import_hold = @import("import_hold.zig");
 
 pub const Rejection = enum {
     session_archiving,
@@ -62,19 +63,18 @@ pub const Target = struct {
 };
 
 pub const Existing = struct {
-    import_admitted: bool = true,
+    import: import_hold.Hold = .admitted,
     target: ?Target = .{},
     skill: ?Refusal = null,
 };
 
 pub const Into = union(enum) {
-    creation: struct { serves_provider: bool },
+    creation: struct { import_step: bool = false, serves_provider: bool },
     existing: Existing,
 };
 
 pub const Facts = struct {
     session: []const u8,
-    import_step: bool = false,
     require_model: bool = false,
     into: Into,
 };
@@ -87,48 +87,95 @@ pub const Gate = union(enum) {
     restore_and_admit,
 };
 
+pub const SessionRefusal = enum {
+    invalid_session_reference,
+    unknown_session,
+    session_archiving,
+    session_importing,
+};
+
+pub const Reach = union(enum) {
+    refuse: SessionRefusal,
+    admit: Target,
+    restore_and_admit: Target,
+};
+
+pub fn reach(session: []const u8, import: import_hold.Hold, found: ?Target) Reach {
+    if (!session_id.valid(session)) return .{ .refuse = .invalid_session_reference };
+    const target = found orelse return .{ .refuse = .unknown_session };
+    if (target.archive == .archiving) return .{ .refuse = .session_archiving };
+    if (import != .admitted) return .{ .refuse = .session_importing };
+    return if (target.archive == .archived) .{ .restore_and_admit = target } else .{ .admit = target };
+}
+
 pub fn gate(facts: Facts) Gate {
     const existing = switch (facts.into) {
         .creation => |creation| {
-            if (facts.import_step) return .importing_unsaved;
+            if (creation.import_step) return .importing_unsaved;
             if (facts.session.len != 0) return .{ .refuse = .{ .code = .invalid_session_reference } };
             if (facts.require_model and !creation.serves_provider) return .{ .refuse = .{ .code = .model_capability_unavailable } };
             return .create;
         },
         .existing => |existing| existing,
     };
-    if (facts.import_step and !existing.import_admitted) return .importing_unsaved;
-    if (!session_id.valid(facts.session)) return .{ .refuse = .{ .code = .invalid_session_reference } };
-    const target = existing.target orelse return .{ .refuse = .{ .code = .unknown_session } };
-    if (target.archive == .archiving) return .{ .refuse = .{ .code = .session_archiving } };
-    if (!existing.import_admitted) return .{ .refuse = .{ .code = .session_importing } };
+    if (existing.import == .unsaved) return .importing_unsaved;
+    const target: Target, const admitted: Gate = switch (reach(facts.session, existing.import, existing.target)) {
+        .refuse => |code| return .{ .refuse = .{ .code = switch (code) {
+            .invalid_session_reference => .invalid_session_reference,
+            .unknown_session => .unknown_session,
+            .session_archiving => .session_archiving,
+            .session_importing => .session_importing,
+        } } },
+        .admit => |target| .{ target, .admit },
+        .restore_and_admit => |target| .{ target, .restore_and_admit },
+    };
     if (facts.require_model and !target.served) return .{ .refuse = .{ .code = .model_capability_unavailable } };
     if (existing.skill) |refusal| return .{ .refuse = refusal };
     if (!target.model_allowed) return .{ .refuse = .{ .code = .model_not_allowed } };
-    return if (target.archive == .archived) .restore_and_admit else .admit;
+    return admitted;
+}
+
+test "a Session is reached only by a valid reference to a known Session that is not archiving and admits the command's import hold, restoring it when archived" {
+    const valid = "abc123";
+    const Row = struct { session: []const u8 = valid, import: import_hold.Hold = .admitted, found: ?Target = .{}, want: Reach };
+    for ([_]Row{
+        .{ .want = .{ .admit = .{} } },
+        .{ .found = .{ .served = false, .model_allowed = false }, .want = .{ .admit = .{ .served = false, .model_allowed = false } } },
+        .{ .found = .{ .archive = .archived }, .want = .{ .restore_and_admit = .{ .archive = .archived } } },
+        .{ .session = "bad", .want = .{ .refuse = .invalid_session_reference } },
+        .{ .session = "", .want = .{ .refuse = .invalid_session_reference } },
+        .{ .session = "bad", .import = .refused, .found = null, .want = .{ .refuse = .invalid_session_reference } },
+        .{ .found = null, .want = .{ .refuse = .unknown_session } },
+        .{ .import = .refused, .found = null, .want = .{ .refuse = .unknown_session } },
+        .{ .found = .{ .archive = .archiving }, .want = .{ .refuse = .session_archiving } },
+        .{ .import = .refused, .found = .{ .archive = .archiving }, .want = .{ .refuse = .session_archiving } },
+        .{ .import = .refused, .want = .{ .refuse = .session_importing } },
+        .{ .import = .refused, .found = .{ .archive = .archived }, .want = .{ .refuse = .session_importing } },
+        .{ .import = .unsaved, .want = .{ .refuse = .session_importing } },
+    }) |row| try std.testing.expectEqualDeep(row.want, reach(row.session, row.import, row.found));
 }
 
 test "a Message is held for the import's own step first, then refused for its reference, an unknown, archiving or importing Session, a model it cannot serve, its skill and a model the connection does not allow, and admitted restoring an archived Session" {
     const valid = "abc123";
     const skill: Refusal = .{ .code = .skill_text_invalid, .diagnostic = "bad skill" };
-    const Row = struct { session: []const u8 = valid, import_step: bool = false, require_model: bool = false, into: Into = .{ .existing = .{} }, want: Gate };
+    const Row = struct { session: []const u8 = valid, require_model: bool = false, into: Into = .{ .existing = .{} }, want: Gate };
     for ([_]Row{
         .{ .want = .admit },
         .{ .require_model = true, .want = .admit },
         .{ .into = .{ .existing = .{ .target = .{ .served = false } } }, .want = .admit },
-        .{ .import_step = true, .want = .admit },
         .{ .into = .{ .existing = .{ .target = .{ .archive = .archived } } }, .want = .restore_and_admit },
-        .{ .import_step = true, .into = .{ .existing = .{ .import_admitted = false } }, .want = .importing_unsaved },
-        .{ .session = "bad", .import_step = true, .into = .{ .existing = .{ .import_admitted = false, .target = null } }, .want = .importing_unsaved },
+        .{ .into = .{ .existing = .{ .import = .unsaved } }, .want = .importing_unsaved },
+        .{ .session = "bad", .require_model = true, .into = .{ .existing = .{ .import = .unsaved, .target = .{ .archive = .archiving, .served = false, .model_allowed = false }, .skill = skill } }, .want = .importing_unsaved },
+        .{ .session = "bad", .into = .{ .existing = .{ .import = .unsaved, .target = null } }, .want = .importing_unsaved },
         .{ .session = "bad", .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
         .{ .session = "", .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
-        .{ .session = "bad", .require_model = true, .into = .{ .existing = .{ .import_admitted = false, .target = .{ .archive = .archiving, .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
+        .{ .session = "bad", .require_model = true, .into = .{ .existing = .{ .import = .refused, .target = .{ .archive = .archiving, .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
         .{ .into = .{ .existing = .{ .target = null } }, .want = .{ .refuse = .{ .code = .unknown_session } } },
-        .{ .require_model = true, .into = .{ .existing = .{ .import_admitted = false, .target = null, .skill = skill } }, .want = .{ .refuse = .{ .code = .unknown_session } } },
+        .{ .require_model = true, .into = .{ .existing = .{ .import = .refused, .target = null, .skill = skill } }, .want = .{ .refuse = .{ .code = .unknown_session } } },
         .{ .into = .{ .existing = .{ .target = .{ .archive = .archiving } } }, .want = .{ .refuse = .{ .code = .session_archiving } } },
-        .{ .require_model = true, .into = .{ .existing = .{ .import_admitted = false, .target = .{ .archive = .archiving, .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .session_archiving } } },
-        .{ .into = .{ .existing = .{ .import_admitted = false } }, .want = .{ .refuse = .{ .code = .session_importing } } },
-        .{ .require_model = true, .into = .{ .existing = .{ .import_admitted = false, .target = .{ .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .session_importing } } },
+        .{ .require_model = true, .into = .{ .existing = .{ .import = .refused, .target = .{ .archive = .archiving, .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .session_archiving } } },
+        .{ .into = .{ .existing = .{ .import = .refused } }, .want = .{ .refuse = .{ .code = .session_importing } } },
+        .{ .require_model = true, .into = .{ .existing = .{ .import = .refused, .target = .{ .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .session_importing } } },
         .{ .require_model = true, .into = .{ .existing = .{ .target = .{ .served = false } } }, .want = .{ .refuse = .{ .code = .model_capability_unavailable } } },
         .{ .require_model = true, .into = .{ .existing = .{ .target = .{ .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .model_capability_unavailable } } },
         .{ .into = .{ .existing = .{ .skill = skill } }, .want = .{ .refuse = skill } },
@@ -138,10 +185,10 @@ test "a Message is held for the import's own step first, then refused for its re
         .{ .session = "", .into = .{ .creation = .{ .serves_provider = true } }, .want = .create },
         .{ .session = "", .require_model = true, .into = .{ .creation = .{ .serves_provider = true } }, .want = .create },
         .{ .session = "", .into = .{ .creation = .{ .serves_provider = false } }, .want = .create },
-        .{ .session = "", .import_step = true, .into = .{ .creation = .{ .serves_provider = true } }, .want = .importing_unsaved },
-        .{ .import_step = true, .require_model = true, .into = .{ .creation = .{ .serves_provider = false } }, .want = .importing_unsaved },
+        .{ .session = "", .into = .{ .creation = .{ .import_step = true, .serves_provider = true } }, .want = .importing_unsaved },
+        .{ .require_model = true, .into = .{ .creation = .{ .import_step = true, .serves_provider = false } }, .want = .importing_unsaved },
         .{ .into = .{ .creation = .{ .serves_provider = true } }, .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
         .{ .require_model = true, .into = .{ .creation = .{ .serves_provider = false } }, .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
         .{ .session = "", .require_model = true, .into = .{ .creation = .{ .serves_provider = false } }, .want = .{ .refuse = .{ .code = .model_capability_unavailable } } },
-    }) |row| try std.testing.expectEqualDeep(row.want, gate(.{ .session = row.session, .import_step = row.import_step, .require_model = row.require_model, .into = row.into }));
+    }) |row| try std.testing.expectEqualDeep(row.want, gate(.{ .session = row.session, .require_model = row.require_model, .into = row.into }));
 }

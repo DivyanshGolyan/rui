@@ -232,6 +232,7 @@ const cores = .{
     .{ "idempotency_key.zig", @import("idempotency_key.zig") },
     .{ "image_tiles.zig", @import("image_tiles.zig") },
     .{ "image_viewer.zig", @import("image_viewer.zig") },
+    .{ "import_hold.zig", @import("import_hold.zig") },
     .{ "import_transcript.zig", @import("import_transcript.zig") },
     .{ "ingress_scan.zig", @import("ingress_scan.zig") },
     .{ "input_bytes.zig", @import("input_bytes.zig") },

@@ -2,6 +2,7 @@ const std = @import("std");
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");
 
+const import_hold = @import("../../import_hold.zig");
 const limits = @import("../../history_import_limits.zig");
 
 pub fn importingSql(comptime session_ref: []const u8) []const u8 {
@@ -24,11 +25,9 @@ pub const Step = struct {
         a.read(next_item, .{ .session = session, .import_id = step.import_id, .ordinal = step.ordinal }, destination);
     }
 
-    pub fn admits(step: ?*const Step, command_key: []const u8, importing: bool, next: bool) bool {
-        const own = step orelse return !importing;
-        if (!importing or !next) return false;
+    pub fn hold(step: ?*const Step, command_key: []const u8, importing: bool, next: bool) import_hold.Hold {
         var buffer: [max_key_bytes]u8 = undefined;
-        return std.mem.eql(u8, command_key, own.key(&buffer));
+        return import_hold.of(if (step) |own| own.key(&buffer) else null, command_key, importing, next);
     }
 
     pub const Counts = struct {
@@ -66,14 +65,11 @@ const mark_turn = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-test "an import step admits only its own next item, keyed by import and ordinal" {
+test "an import step is keyed by import and ordinal, and holds by that key" {
     const step: Step = .{ .import_id = 3, .ordinal = 7 };
-    try std.testing.expect(Step.admits(&step, "rui.core/import/3/7", true, true));
-    try std.testing.expect(!Step.admits(&step, "rui.core/import/3/8", true, true));
-    try std.testing.expect(!Step.admits(&step, "rui.core/import/3/7", true, false));
-    try std.testing.expect(!Step.admits(&step, "rui.core/import/3/7", false, false));
-    try std.testing.expect(Step.admits(null, "anything", false, false));
-    try std.testing.expect(!Step.admits(null, "anything", true, false));
+    try std.testing.expectEqual(import_hold.Hold.admitted, Step.hold(&step, "rui.core/import/3/7", true, true));
+    try std.testing.expectEqual(import_hold.Hold.unsaved, Step.hold(&step, "rui.core/import/3/8", true, true));
+    try std.testing.expectEqual(import_hold.Hold.refused, Step.hold(null, "rui.core/import/3/7", true, true));
     var buffer: [Step.max_key_bytes]u8 = undefined;
     const widest: Step = .{ .import_id = std.math.maxInt(u64), .ordinal = std.math.maxInt(u64) };
     try std.testing.expectEqual(Step.max_key_bytes, widest.key(&buffer).len);

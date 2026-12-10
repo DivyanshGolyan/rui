@@ -349,11 +349,10 @@ pub const SubmitMessage = struct {
             .facts => return t.decide(r),
             .replay => return t.replayed(),
             .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => {
-                if (try t.validate(r, switch (at) {
+                return t.validate(r, switch (at) {
                     inline .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                     else => unreachable,
-                })) |next| return next;
-                return t.applyValidated(r);
+                });
             },
             .app_set => return t.apply(r, .app_set),
             .app_texts => return t.apply(r, .app_texts),
@@ -449,18 +448,18 @@ pub const SubmitMessage = struct {
             };
         } else null;
         const into: message_admission.Into = if (command.configuration) |*configuration| .{
-            .creation = .{ .serves_provider = t.creation.servesProvider(t.input.served, configuration) },
+            .creation = .{ .import_step = t.input.import_step != null, .serves_provider = t.creation.servesProvider(t.input.served, configuration) },
         } else .{ .existing = .{
-            .import_admitted = history_import_domain.Step.admits(t.input.import_step, command.key.slice(), if (t.target) |found| found.importing else false, t.import_next.fits),
+            .import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), if (t.target) |found| found.importing else false, t.import_next.fits),
             .target = target,
             .skill = skillRefusal(t.input.captured),
         } };
-        switch (message_admission.gate(.{ .session = session, .import_step = t.input.import_step != null, .require_model = command.require_model, .into = into })) {
+        switch (message_admission.gate(.{ .session = session, .require_model = command.require_model, .into = into })) {
             .importing_unsaved => return t.done(t.rejectedReply(.session_importing, false)),
             .refuse => |refusal| return t.refuse(r, refusal.code, refusal.diagnostic),
             .create => {
                 t.later = .{ .saved = undefined };
-                return (try t.validate(r, null)).?;
+                return t.validate(r, null);
             },
             .restore_and_admit => {
                 archive_membership.restore(r, t.head);
@@ -547,7 +546,7 @@ pub const SubmitMessage = struct {
         };
     }
 
-    noinline fn validate(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?configuration_domain.ValidationRound) !?transition.Next(SubmitMessage) {
+    noinline fn validate(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?configuration_domain.ValidationRound) !transition.Next(SubmitMessage) {
         return switch (try configuration_domain.validateStep(r, &t.request(r), t.creation, ran)) {
             .round => |round| .{ .round = switch (round) {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
@@ -556,7 +555,7 @@ pub const SubmitMessage = struct {
                 if (code == .missing_settings) t.missing = t.creation.missing.?;
                 break :rejected try t.refuse(r, std.meta.stringToEnum(message_admission.Rejection, @tagName(code)).?, null);
             },
-            .ready => null,
+            .ready => t.applyValidated(r),
         };
     }
 
@@ -737,6 +736,7 @@ pub const DeliverAgentMessage = struct {
     result_buffer: [160]u8 = undefined,
     result: []const u8 = &.{},
     outcome: content_domain.Import = undefined,
+    reach: message_admission.Reach = undefined,
     delivered: bool = false,
 
     pub fn step(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage), ran: ?rounds.At) !transition.Next(DeliverAgentMessage) {
@@ -758,7 +758,7 @@ pub const DeliverAgentMessage = struct {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
                 if (!t.delivered) return t.resolve(r);
                 const receiver = &t.receiver.?;
-                if (receiver.archive_state == .archived) archive_membership.restore(r, receiver.session);
+                if (t.reach == .restore_and_admit) archive_membership.restore(r, receiver.session);
                 const text_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.text, r.faults());
                 const digest = sentDigest("rui/core/message_agent/v1", &content_string.digest(t.input.text));
                 const admission_id = try admitFromSession(r, &t.facts.?.session, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true });
@@ -775,20 +775,23 @@ pub const DeliverAgentMessage = struct {
     fn decide(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage)) !transition.Next(DeliverAgentMessage) {
         if (t.facts.?.stopped) return .{ .done = .stopped };
         const target = t.input.target;
-        const unreadable = failedSkill(t.input.captured);
-        t.delivered = t.receiver != null and t.receiver.?.archive_state != .archiving and !t.receiver.?.importing and t.saved == null and unreadable == null;
-        t.result = if (t.receiver == null)
-            std.fmt.bufPrint(&t.result_buffer, "No Session {s} in this Store; nothing was sent.", .{target}) catch unreachable
-        else if (t.receiver.?.archive_state == .archiving)
-            "Rui could not send this Message: the Session is archiving. Nothing was sent."
-        else if (t.receiver.?.importing)
-            "Rui could not send this Message: the Session is importing an earlier conversation. Nothing was sent."
-        else if (t.saved != null)
-            "Rui could not send this Message: its command key is already taken. Nothing was sent."
-        else if (unreadable) |failure|
-            std.fmt.bufPrint(&t.result_buffer, "{s} Nothing was sent.", .{@import("../../excerpt.zig").bytePrefix(failure.bytes, 120)}) catch unreachable
-        else
-            std.fmt.bufPrint(&t.result_buffer, "Delivered to {s}.", .{target}) catch unreachable;
+        const found: ?message_admission.Target = if (t.receiver) |*receiver| .{ .archive = receiver.archive_state, .served = receiver.served } else null;
+        t.reach = message_admission.reach(target, history_import_domain.Step.hold(null, t.key, if (t.receiver) |*receiver| receiver.importing else false, false), found);
+        t.result = switch (t.reach) {
+            .refuse => |code| switch (code) {
+                .invalid_session_reference, .unknown_session => std.fmt.bufPrint(&t.result_buffer, "No Session {s} in this Store; nothing was sent.", .{target}) catch unreachable,
+                .session_archiving => "Rui could not send this Message: the Session is archiving. Nothing was sent.",
+                .session_importing => "Rui could not send this Message: the Session is importing an earlier conversation. Nothing was sent.",
+            },
+            .admit, .restore_and_admit => if (t.saved != null)
+                "Rui could not send this Message: its command key is already taken. Nothing was sent."
+            else if (failedSkill(t.input.captured)) |failure|
+                std.fmt.bufPrint(&t.result_buffer, "{s} Nothing was sent.", .{@import("../../excerpt.zig").bytePrefix(failure.bytes, 120)}) catch unreachable
+            else delivered: {
+                t.delivered = true;
+                break :delivered std.fmt.bufPrint(&t.result_buffer, "Delivered to {s}.", .{target}) catch unreachable;
+            },
+        };
         t.outcome = .ofBytes(t.result, false);
         content_domain.lookup(r, &t.outcome);
         return .{ .round = .outcome };
@@ -1299,8 +1302,7 @@ pub const Configure = struct {
         }
         const importing = if (t.target) |target| target.importing else false;
         switch (configure_gate.of(.{
-            .import_step = t.input.import_step != null,
-            .import_admitted = history_import_domain.Step.admits(t.input.import_step, command.key.slice(), importing, t.import_next.fits),
+            .import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), importing, t.import_next.fits),
             .preset = if (t.input.preset) |decision| decision.rejection else null,
             .require_model = command.require_model,
             .serves_provider = reads.servesProvider(t.input.served, &command.configuration),
