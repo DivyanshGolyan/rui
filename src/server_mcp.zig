@@ -147,10 +147,10 @@ pub const Calls = struct {
                     fn send(context: anytype) !void {
                         context.outcome.* = context.running.step(context.now, .write);
                     }
-                }.send) catch |err| switch (err) {
-                    error.SupersededByControl => outcome = running.step(now, .stop),
-                    else => {
-                        if (err != error.HostDispatchSuppressed) _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } });
+                }.send) catch |err| switch (result_fault.storeFailure(active.store.isFenced(), err)) {
+                    .stopped => outcome = running.step(now, .stop),
+                    .fence, .unproven, .unsettled => |failure| {
+                        if (failure != .unsettled) _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } });
                         active.destroy(results);
                         entry.* = null;
                         progress = true;
@@ -240,12 +240,11 @@ fn settle(active: *Active, code: store.ActionResolutionCode, text: []const u8) v
 }
 
 fn preparationFailed(active: *Active, err: anyerror) void {
-    if (active.store.isFenced()) {
-        _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP input", .fault = .{ .store = err } } });
-    } else if (err == error.SupersededByControl) {
-        settleStop(active, false);
-    } else {
-        settle(active, .spawn_failed, "Failed, not run: the Host could not prepare this MCP call.");
+    switch (result_fault.storeFailure(active.store.isFenced(), err)) {
+        .fence => _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP input", .fault = .{ .store = err } } }),
+        .unsettled => {},
+        .stopped => settleStop(active, false),
+        .unproven => settle(active, .spawn_failed, "Failed, not run: the Host could not prepare this MCP call."),
     }
 }
 

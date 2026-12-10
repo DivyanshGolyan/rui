@@ -149,13 +149,13 @@ pub fn settle(ended: Ended) Settle {
     return .{
         .lose_host = ended.hostFailure(),
         .abandon_recall = ended.phase == .recall and !complete,
-        .panel = if (ended.phase != .inspection) .none else switch (ended.save) {
-            .configure => if (ended.configure_job) .configure else .none,
-            .copy => .{ .copied = complete and ended.copied },
+        .panel = switch (ended.save) {
+            .configure => if (ended.phase.readsConfigure(ended.configure_job)) .configure else .none,
+            .copy => if (ended.phase == .inspection) .{ .copied = complete and ended.copied } else .none,
             else => .none,
         },
         .settle_open = ended.phase == .tool,
-        .capture_failed = ended.end == .failed and (ended.phase == .activity or ended.phase == .permission) and ended.status_read,
+        .capture_failed = ended.end == .failed and ended.phase.readsFeed() and ended.status_read,
         .failure = if (ended.hostFailure()) null else ended.end.failure(settleMode(ended.quiescing, ended.inspection_queued)),
         .then = if (ended.hostFailure())
             .lost
@@ -325,6 +325,7 @@ test "a settled read loses the Host, routes the panel, opens, reveals or shows b
         .{ .name = "a configure wait for another job's inspection does nothing", .ended = with(base, .{ .phase = .inspection, .save = .configure, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .command_settled = true, .reload_skills = false } } }) },
         .{ .name = "a save in another state does nothing", .ended = with(base, .{ .phase = .inspection, .save = .saved, .configure_job = true, .copied = true, .inspection = .copy }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .copy, .command_settled = true, .reload_skills = false } } }) },
         .{ .name = "a copy to the clipboard is saved", .ended = with(base, .{ .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = true }, .then = Settle.Then{ .show = .{ .shows = .copy, .command_settled = true, .reload_skills = false } } }) },
+        .{ .name = "a copy outside an inspection does nothing", .ended = with(base, .{ .save = .copy, .copied = true, .inspection = .copy }), .want = shown },
         .{ .name = "a copy that failed is not saved", .ended = with(base, .{ .end = failed, .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = false }, .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .reload_skills = false } } }) },
         .{ .name = "a command's page shows", .ended = with(base, .{ .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .command_settled = true, .reload_skills = false } } }) },
         .{ .name = "a /reload-skills page drops the chat's skills", .ended = with(base, .{ .phase = .inspection, .inspection = .command, .reloads_skills = true }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .command_settled = true, .reload_skills = true } } }) },

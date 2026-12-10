@@ -99,9 +99,6 @@ shell-root Overview.run 73 terminal app startup and teardown; owns the screen, s
 shell-decision Overview.sweepImages 11
 shell-decision SessionFrontend.afterInput 14
 shell-decision SessionFrontend.appKey 19
-shell-decision SessionFrontend.freeze 13
-shell-decision SessionFrontend.runLine 12
-shell-decision SessionFrontend.settle 13
 shell-decision SessionFrontend.settleReader 66
 shell-decision SessionFrontend.updateReaderPresentation 40
 shell-decision SessionFrontend.writeDeparture 15
@@ -118,7 +115,6 @@ shell-decision cli.LaunchFixture.read 30
 shell-decision cli.configure 13
 shell-decision cli.configureCaptured 18
 shell-decision cli.host 16
-shell-decision cli.login 12
 shell-root cli.main 72 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
 shell-decision cli.openExistingOverview 12
 shell-decision cli.prepareOverviewUsing 14
@@ -142,11 +138,9 @@ shell-decision failed_responses.exportRecord 16
 shell-decision failed_responses.retain 24
 shell-decision github_observation_fetch.Fixture.get 13
 shell-decision github_observation_fetch.fetchInternal 60
-shell-decision github_transport.send 12
-shell-decision host_coordinator.restart 12
 shell-decision host_endpoint.Held.dissolve 13
 shell-decision host_launch_transfer.Transfer.step 15
-shell-decision host_restart_all.restart 14
+shell-decision host_restart_all.restart 12
 shell-decision host_start.ConnectionTransaction.apply 21
 shell-decision host_start.ConnectionTransaction.guidedKey 15
 shell-decision host_start.publishConnectionChange 12
@@ -184,7 +178,6 @@ shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 23
 shell-root server.serve 78 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
-shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
 shell-decision server_execution.NativeTurn.reconcileControls 21
 shell-root server_execution.advanceBash 52 Bash tick over slots and the ready set; lifecycle rules live in BashLifecycle
 shell-decision server_execution.advanceModelPreparation 32
@@ -194,11 +187,11 @@ shell-decision server_execution.launchPreparedRequest 14
 shell-decision server_execution.runMessageAgent 11
 shell-decision server_execution.runStartAgent 15
 shell-decision server_execution.serviceOneCompletion 19
-shell-decision server_execution.startListings 15
+shell-decision server_execution.startListings 14
 shell-decision server_github_pr_watch.Worker.run 23
 shell-decision server_host.Probes.renderSqliteDiagnosticTrace 33
 shell-decision server_import.Importer.landAssistant 16
-shell-decision server_mcp.Calls.admit 19
+shell-decision server_mcp.Calls.admit 18
 shell-decision server_mcp.Calls.service 14
 shell-decision server_mcp_relist.Relist.service 19
 shell-decision server_mcp_relist.Relist.startup 14
@@ -207,10 +200,7 @@ shell-decision server_read_image.Calls.admit 18
 shell-decision server_replies.Replies.prepareConfigure 17
 shell-decision server_reply.Reply.advance 22
 shell-decision server_timer.Calls.admit 13
-shell-decision session_reads.collectImages 11
 shell-decision session_reads.copyAnswer 14
-shell-decision session_reads.inspectPage 12
-shell-decision session_reads.reveal 11
 shell-decision session_reads.scanAt 30
 shell-decision session_skills.eachReference 25
 shell-decision session_view.renderWith 39
@@ -236,7 +226,6 @@ shell-decision store/domain/model_admission.AdmitModel.step 29
 shell-decision store/domain/model_settlement.Batch.queueReads 12
 shell-decision store/domain/model_settlement.SettleSuccess.step 58
 shell-decision store/domain/reads.activityPage 14
-shell-decision store/domain/skills.read 13
 shell-decision store/engine/Mysql.control 19
 shell-decision store/engine/Mysql.startPass 29
 shell-decision store/engine/Sqlite.open 18
@@ -254,5 +243,4 @@ shell-decision tls_client.loadTrust 25
 shell-decision tool_result.Result.files 16
 shell-decision tool_result.Result.finish 21
 shell-decision upgrade.install 11
-shell-decision upgrade_process.capture 18
 shell-decision wire_request.Ingress.feed 13
