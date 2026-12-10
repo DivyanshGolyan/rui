@@ -5880,7 +5880,10 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
         if (case.tied_owners) try store.testing.sqlite_only.exec(&database, "UPDATE model_call SET admission_position=" ++
             "(SELECT min(admission_position) FROM model_call WHERE output_item_count IS NOT NULL) WHERE output_item_count IS NOT NULL", .{});
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-        if (case.fault) |fault| try sqlite.exec(database.sqliteDatabase(), fault);
+        if (case.fault) |fault| {
+            try sqlite.exec(database.sqliteDatabase(), fault);
+            if (std.mem.indexOf(u8, fault, "model_output_item") != null) try store.testing.syncItemEntries(&database);
+        }
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA foreign_keys=ON");
         var preparation: Preparation = undefined;
@@ -5941,6 +5944,7 @@ test "historical preparation rejects a served call that does not match its certi
         try settleCallsForTesting(&database, &tmp, source, "incompatible-output", &calls);
         const binding = (try database.admitNextModelAttempt(.{})).?.permit.binding;
         try sqlite.exec(database.sqliteDatabase(), case.fault);
+        if (std.mem.indexOf(u8, case.fault, "model_output_item") != null) try store.testing.syncItemEntries(&database);
         var root: [protocol.max_store_bytes]u8 = undefined;
         const length = try tmp.dir.realPath(std.testing.io, &root);
         var used: std.atomic.Value(u64) = .init(0);

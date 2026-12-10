@@ -589,7 +589,7 @@ fn editsItems(comptime sql: []const u8) bool {
 }
 
 const item_entry_sync = [_][:0]const u8{
-    "DELETE FROM conversation_entry WHERE entry_kind=6 AND NOT EXISTS(SELECT 1 FROM model_output_item i WHERE i.operation_id=conversation_entry.source_operation_id " ++
+    "DELETE FROM conversation_entry WHERE entry_kind IN (3,6) AND NOT EXISTS(SELECT 1 FROM model_output_item i WHERE i.operation_id=conversation_entry.source_operation_id " ++
         "AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.session_ref=conversation_entry.session_ref AND i.session_position=conversation_entry.session_position)",
     "UPDATE conversation_entry SET " ++ item_entry_set ++ " WHERE entry_kind IN (3,6) AND EXISTS(SELECT 1 FROM model_output_item i WHERE " ++ item_entry_match ++ ")",
     "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
@@ -615,7 +615,7 @@ const item_entry_set = blk: {
     break :blk text;
 };
 
-fn syncItemEntries(storage: *Store) !void {
+pub fn syncItemEntries(storage: *Store) !void {
     inline for (item_entry_sync) |sql| {
         if (storage.engine == .mysql) try mysql_testing.execWithoutForeignKeys(storage, sql, .{}) else try sqliteExec(storage.sqliteDatabase(), sql, .{});
     }

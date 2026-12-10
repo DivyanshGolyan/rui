@@ -2131,6 +2131,12 @@ pub const steps = [_]Step{
             "EXECUTE rui_fold",
             "CREATE UNIQUE INDEX conversation_entry_ordinal ON conversation_entry(session_ref,entry_ordinal)",
             "CREATE UNIQUE INDEX conversation_entry_item ON conversation_entry(source_operation_id,source_item_ordinal)",
+            "SET @rui_fold=COALESCE((SELECT CONCAT('ALTER TABLE conversation_entry DROP INDEX `',REPLACE(INDEX_NAME,'`','``'),'`') FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='conversation_entry' AND NON_UNIQUE=1 AND COLUMN_NAME='source_operation_id' AND SEQ_IN_INDEX=1 LIMIT 1),'DO 0')",
+            "PREPARE rui_fold FROM @rui_fold",
+            "EXECUTE rui_fold",
+            "SET @rui_fold=COALESCE((SELECT CONCAT('ALTER TABLE conversation_entry DROP INDEX `',REPLACE(INDEX_NAME,'`','``'),'`') FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='conversation_entry' AND NON_UNIQUE=1 AND COLUMN_NAME='source_operation_id' AND SEQ_IN_INDEX=1 LIMIT 1),'DO 0')",
+            "PREPARE rui_fold FROM @rui_fold",
+            "EXECUTE rui_fold",
         },
     },
 };

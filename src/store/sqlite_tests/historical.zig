@@ -273,6 +273,7 @@ test "historical preparation rejects missing extra and reordered sibling classif
             }
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
             try sqlite.exec(storage.sqliteDatabase(), fault.sql);
+            if (std.mem.indexOf(u8, fault.sql, "model_output_item") != null) try store_testing.syncItemEntries(&storage);
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
             var view: TestingPage = undefined;
             view.open(&storage, next);
@@ -488,6 +489,7 @@ test "historical accepted output damage reads as a damaged Session on both read 
                 defer _ = c.sqlite3_finalize(mutation);
                 try sqlite.bindU64(mutation, 1, corrupt_id);
                 try sqlite.expectDone(mutation);
+                if (std.mem.indexOf(u8, sql, "model_output_item") != null) try store_testing.syncItemEntries(&storage);
                 try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
                 var view: TestingPage = undefined;
                 view.open(&storage, next);

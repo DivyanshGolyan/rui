@@ -104,12 +104,16 @@ test "closed value columns accept exactly their values" {
         },
         .{
             .update = "UPDATE conversation_entry SET entry_kind=v.k,source_admission_id=CASE WHEN v.k=1 THEN source_admission_id END,source_kind=CASE WHEN v.k=1 THEN source_kind END," ++
-                "source_revision=CASE WHEN v.k=2 THEN 1 END,source_operation_id=CASE WHEN v.k=3 THEN (SELECT min(operation_id) FROM model_output_item) END," ++
-                "source_item_ordinal=CASE WHEN v.k=3 THEN 0 END,item_kind=CASE WHEN v.k=3 THEN 2 END,item_phase=CASE WHEN v.k=3 THEN 0 END," ++
-                "item_omits_reasoning_text=CASE WHEN v.k=3 THEN 0 END,item_attempt_ordinal=CASE WHEN v.k=3 THEN 1 END," ++
-                "item_extras_content_id=CASE WHEN v.k=3 THEN content_id END,item_part_count=CASE WHEN v.k=3 THEN 0 END FROM (SELECT {s} AS k) v WHERE entry_kind=1",
-            .accepted = &.{ "1", "2", "3" },
-            .rejected = &.{ "0", "4", "6", "7" },
+                "source_revision=CASE WHEN v.k=2 THEN 1 END FROM (SELECT {s} AS k) v WHERE entry_kind=1",
+            .accepted = &.{ "1", "2" },
+            .rejected = &.{ "0", "3", "4", "6", "7" },
+        },
+        .{
+            .update = "UPDATE conversation_entry SET entry_kind=v.k,entry_ordinal=CASE WHEN v.k=6 THEN NULL ELSE coalesce(entry_ordinal,1000) END," ++
+                "content_id=CASE WHEN v.k=6 AND item_kind<>2 THEN NULL ELSE coalesce(content_id,item_extras_content_id) END FROM (SELECT {s} AS k) v " ++
+                "WHERE (session_ref,session_position)=(SELECT session_ref,session_position FROM conversation_entry WHERE entry_kind IN (3,6) ORDER BY session_ref,session_position LIMIT 1)",
+            .accepted = &.{ "3", "6" },
+            .rejected = &.{ "0", "1", "2", "4", "5", "7" },
         },
         .{ .update = "UPDATE session SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{ .update = "UPDATE session_revision SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
