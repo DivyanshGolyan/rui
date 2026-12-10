@@ -34,10 +34,10 @@ pub const Pending = struct {
 
 const TestKind = enum { text, image };
 
-fn testPending(kind: TestKind, bytes: []const u8, length: u64, unknown_length: bool, assertion: ?media.Format) !Pending {
+fn testPending(kind: TestKind, bytes: []const u8, length: u64, unknown_length: bool, assertion: ?media.Format, name: ?parts.Name) !Pending {
     var pending: Pending = .{ .offset = 0, .length = length, .unknown_length = unknown_length, .kind = switch (kind) {
         .text => .{ .text = .{} },
-        .image => .{ .image = .{ .scanner = try .init(length, assertion, .{}), .name = null } },
+        .image => .{ .image = .{ .scanner = try .init(length, assertion, .{}), .name = name } },
     } };
     switch (pending.kind) {
         .text => |*text| try text.feed(bytes),
@@ -55,7 +55,7 @@ test "a part closes at the length it wrote, as complete text or as an image of t
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     const jpeg = @embedFile("testing/fixtures/input-baseline.jpg");
     const Want = union(enum) { text, image: media.Format, refused: Pending.Refusal };
-    const Row = struct { kind: TestKind, bytes: []const u8, length: ?u64 = null, unknown: bool = false, assertion: ?media.Format = null, want: Want };
+    const Row = struct { kind: TestKind, bytes: []const u8, length: ?u64 = null, unknown: bool = false, assertion: ?media.Format = null, name: ?[]const u8 = null, want: Want };
     const rows = [_]Row{
         .{ .kind = .text, .bytes = "", .want = .text },
         .{ .kind = .text, .bytes = "caf\xc3\xa9", .want = .text },
@@ -69,6 +69,8 @@ test "a part closes at the length it wrote, as complete text or as an image of t
         .{ .kind = .image, .bytes = jpeg, .assertion = .jpeg, .want = .{ .image = .jpeg } },
         .{ .kind = .image, .bytes = png, .unknown = true, .assertion = .png, .want = .{ .image = .png } },
         .{ .kind = .image, .bytes = jpeg, .unknown = true, .assertion = .jpeg, .want = .{ .image = .jpeg } },
+        .{ .kind = .image, .bytes = png, .name = "pixel.png", .want = .{ .image = .png } },
+        .{ .kind = .image, .bytes = png, .unknown = true, .assertion = .jpeg, .want = .{ .refused = error.ImageMimeMismatch } },
         .{ .kind = .image, .bytes = jpeg, .unknown = true, .want = .{ .refused = error.InvalidInputPart } },
         .{ .kind = .image, .bytes = jpeg[0 .. jpeg.len - 1], .unknown = true, .assertion = .jpeg, .want = .{ .refused = error.TruncatedImage } },
         .{ .kind = .image, .bytes = jpeg[0 .. jpeg.len - 1], .length = jpeg.len, .assertion = .jpeg, .want = .{ .refused = error.ContentChanged } },
@@ -81,7 +83,8 @@ test "a part closes at the length it wrote, as complete text or as an image of t
             .image => @min((media.Limits{}).max_bytes, content_string.max_bytes),
         };
         const length = if (row.unknown) unknown else row.length orelse row.bytes.len;
-        const pending = try testPending(row.kind, row.bytes, length, row.unknown, if (row.unknown) null else row.assertion);
+        const name: ?parts.Name = if (row.name) |text| try parts.Name.from(text) else null;
+        const pending = try testPending(row.kind, row.bytes, length, row.unknown, if (row.unknown) null else row.assertion, name);
         const got = pending.identity(row.assertion);
         switch (row.want) {
             .refused => |err| try std.testing.expectError(err, got),
@@ -94,6 +97,7 @@ test "a part closes at the length it wrote, as complete text or as an image of t
             .image => |format| {
                 const value = try got;
                 try std.testing.expectEqual(format, value.kind.image.media.format);
+                if (row.name) |text| try std.testing.expectEqualStrings(text, value.kind.image.name.?.slice()) else try std.testing.expectEqual(null, value.kind.image.name);
                 try std.testing.expectEqual(@as(u64, row.bytes.len), value.length);
                 try std.testing.expectEqualSlices(u8, &content_string.digest(row.bytes), &value.digest);
             },
