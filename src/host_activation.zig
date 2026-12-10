@@ -399,9 +399,16 @@ pub const Process = struct { pid: c_int, started: u64 };
 
 pub const Retirement = struct {
     stopped: Process,
-    gone: ?bool = null,
-    lease_released: ?bool = null,
-    peer: ?union(enum) { unreadable, serving: Process } = null,
+    known: Known = .start,
+
+    pub const Peer = union(enum) { unreadable, serving: Process };
+
+    pub const Known = union(enum) {
+        start,
+        process_gone: bool,
+        lease_released: bool,
+        peer: Peer,
+    };
 
     pub const Step = union(enum) {
         read: enum { process, lease, peer },
@@ -410,30 +417,32 @@ pub const Retirement = struct {
     };
 
     pub fn step(self: Retirement) Step {
-        if (!(self.gone orelse return .{ .read = .process })) return .again;
-        if (self.lease_released orelse return .{ .read = .lease }) return .retired;
-        return switch (self.peer orelse return .{ .read = .peer }) {
-            .unreadable => .again,
-            .serving => |peer| if (std.meta.eql(peer, self.stopped)) .again else .retired,
+        return switch (self.known) {
+            .start => .{ .read = .process },
+            .process_gone => |gone| if (gone) .{ .read = .lease } else .again,
+            .lease_released => |released| if (released) .retired else .{ .read = .peer },
+            .peer => |peer| switch (peer) {
+                .unreadable => .again,
+                .serving => |serving| if (std.meta.eql(serving, self.stopped)) .again else .retired,
+            },
         };
     }
 };
 
 test "a stopped Host retires once its process is gone and its lease is released or another process serves the Store" {
     const stopped: Process = .{ .pid = 41, .started = 7 };
-    const Row = struct { seen: Retirement, want: Retirement.Step };
+    const Row = struct { known: Retirement.Known, want: Retirement.Step };
     for ([_]Row{
-        .{ .seen = .{ .stopped = stopped }, .want = .{ .read = .process } },
-        .{ .seen = .{ .stopped = stopped, .gone = false }, .want = .again },
-        .{ .seen = .{ .stopped = stopped, .gone = false, .lease_released = true }, .want = .again },
-        .{ .seen = .{ .stopped = stopped, .gone = true }, .want = .{ .read = .lease } },
-        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = true }, .want = .retired },
-        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false }, .want = .{ .read = .peer } },
-        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false, .peer = .unreadable }, .want = .again },
-        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false, .peer = .{ .serving = stopped } }, .want = .again },
-        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false, .peer = .{ .serving = .{ .pid = 42, .started = 7 } } }, .want = .retired },
-        .{ .seen = .{ .stopped = stopped, .gone = true, .lease_released = false, .peer = .{ .serving = .{ .pid = 41, .started = 8 } } }, .want = .retired },
-    }) |row| try std.testing.expectEqual(row.want, row.seen.step());
+        .{ .known = .start, .want = .{ .read = .process } },
+        .{ .known = .{ .process_gone = false }, .want = .again },
+        .{ .known = .{ .process_gone = true }, .want = .{ .read = .lease } },
+        .{ .known = .{ .lease_released = true }, .want = .retired },
+        .{ .known = .{ .lease_released = false }, .want = .{ .read = .peer } },
+        .{ .known = .{ .peer = .unreadable }, .want = .again },
+        .{ .known = .{ .peer = .{ .serving = stopped } }, .want = .again },
+        .{ .known = .{ .peer = .{ .serving = .{ .pid = 42, .started = 7 } } }, .want = .retired },
+        .{ .known = .{ .peer = .{ .serving = .{ .pid = 41, .started = 8 } } }, .want = .retired },
+    }) |row| try std.testing.expectEqual(row.want, (Retirement{ .stopped = stopped, .known = row.known }).step());
 }
 
 pub const Category = enum { restarted, current, skipped, failed };

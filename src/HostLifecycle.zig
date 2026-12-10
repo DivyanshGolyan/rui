@@ -385,13 +385,13 @@ fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
     var seen: activation.Retirement = .{ .stopped = stopped };
     while (true) switch (seen.step()) {
         .read => |read| switch (read) {
-            .process => seen.gone = identity.retired(stopped.pid, stopped.started) catch false,
-            .lease => seen.lease_released = platform.StoreLease.observe(io, plan.sources.request.dir) == .unowned,
-            .peer => seen.peer = if (client.observeUpgradePeer(allocator, io, plan.sources.request.dir, until)) |value| peer: {
+            .process => seen.known = .{ .process_gone = identity.retired(stopped.pid, stopped.started) catch false },
+            .lease => seen.known = .{ .lease_released = platform.StoreLease.observe(io, plan.sources.request.dir) == .unowned },
+            .peer => seen.known = .{ .peer = if (client.observeUpgradePeer(allocator, io, plan.sources.request.dir, until)) |value| peer: {
                 var peer = value;
                 defer peer.deinit(allocator);
                 break :peer .{ .serving = .{ .pid = peer.pid, .started = peer.started } };
-            } else |_| .unreadable,
+            } else |_| .unreadable },
         },
         .retired => return true,
         .again => {

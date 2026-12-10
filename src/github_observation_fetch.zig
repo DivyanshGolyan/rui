@@ -454,9 +454,9 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
 
 test "a refused reply returns its error and records a retry time only for a rate limit" {
     var retry: ?i64 = null;
-    var response: struct { status: u16 = 429, retry_after: ?[]const u8 = "90", rate_reset: ?[]const u8 = null, rate_remaining: ?[]const u8 = null } = .{};
+    var response: struct { status: u16 = 429, retry_after: ?[]const u8 = "90", rate_reset: ?[]const u8 = "1300", rate_remaining: ?[]const u8 = null } = .{};
     try std.testing.expectError(error.RateLimited, responseStatus(&response, 1000, &retry));
-    try std.testing.expectEqual(@as(?i64, 1090), retry);
+    try std.testing.expectEqual(@as(?i64, 1300), retry);
     response.status = 401;
     retry = null;
     try std.testing.expectError(error.AuthenticationFailed, responseStatus(&response, 1000, &retry));
