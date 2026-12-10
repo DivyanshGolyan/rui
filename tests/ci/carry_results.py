@@ -26,8 +26,8 @@ IDENTITY = {"GIT_AUTHOR_NAME": "rui-ci", "GIT_AUTHOR_EMAIL": "rui-ci@invalid",
             "GIT_COMMITTER_NAME": "rui-ci", "GIT_COMMITTER_EMAIL": "rui-ci@invalid"}
 
 
-def record(path, head, main, targets):
-    Path(path).write_text(json.dumps({"head": head, "main": main, "targets": sorted(targets)}) + "\n")
+def record(path, pr, head, main, targets):
+    Path(path).write_text(json.dumps({"pr": pr, "head": head, "main": main, "targets": sorted(targets)}) + "\n")
 
 
 def git(*args):
@@ -39,13 +39,18 @@ def previous(api, repo, branch, run_id, number):
     runs = api(f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&branch={branch}"
                f"&status=completed&per_page={LOOKBACK}")["workflow_runs"]
     for run in runs:
-        if (run["id"] == run_id or (run.get("head_repository") or {}).get("full_name") != repo
-                or number not in [pr["number"] for pr in run.get("pull_requests", [])]):
+        if run["id"] == run_id or (run.get("head_repository") or {}).get("full_name") != repo:
             continue
         found = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={ARTIFACT}")["artifacts"]
         if found and not found[0]["expired"]:
             return found[0]["archive_download_url"], run["id"]
     return None, None
+
+
+def owned(entry, number):
+    if entry.get("pr") != number:
+        raise ValueError("The record belongs to another PR")
+    return entry
 
 
 def candidate(entry):
@@ -91,6 +96,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     write = commands.add_parser("record")
     write.add_argument("--out", required=True)
+    write.add_argument("--pr", type=int, required=True)
     write.add_argument("--head", required=True)
     write.add_argument("--main", required=True)
     write.add_argument("targets", help="JSON array of the targets this green job ran")
@@ -100,7 +106,7 @@ def main():
     find.add_argument("--reach", required=True)
     args = parser.parse_args()
     if args.command == "record":
-        record(args.out, args.head, args.main, set(json.loads(args.targets)) | set(json.loads(args.carried)))
+        record(args.out, args.pr, args.head, args.main, set(json.loads(args.targets)) | set(json.loads(args.carried)))
         return
     selection = json.loads(Path(args.selection).read_text())
     api, download = github(os.environ["GH_TOKEN"])
@@ -109,7 +115,7 @@ def main():
     result = {"carried": [], "from_run": None}
     if url:
         try:
-            result = {"carried": carried(download(url), selection["fast_targets"], select_from(args.reach)),
+            result = {"carried": carried(owned(download(url), int(os.environ["PR_NUMBER"])), selection["fast_targets"], select_from(args.reach)),
                       "from_run": run}
         except (subprocess.CalledProcessError, OSError, KeyError, ValueError) as error:
             print(f"No carry-over: {error}", file=sys.stderr)
