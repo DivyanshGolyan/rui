@@ -2048,11 +2048,16 @@ pub const Store = struct {
         return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null);
     }
 
+    pub fn stopsQuiet(self: *Store) bool {
+        return self.links().stopsQuiet();
+    }
+
     pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
         return self.queue().run(nextOwedStopHeld, .{self});
     }
 
     fn nextOwedStopHeld(self: *Store) !?action_domain.OwedStop {
+        if (self.links().stopsQuiet()) return null;
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);

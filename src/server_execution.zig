@@ -1344,6 +1344,7 @@ const NativeTurn = struct {
     }
 
     pub noinline fn applyOwedStops(self: *NativeTurn) error{Fence}!bool {
+        if (self.run.shared.store.stopsQuiet()) return false;
         var drain: execution_turn.StopDrain = .{};
         while (true) {
             const owed = self.run.shared.store.nextOwedStop() catch |err| {

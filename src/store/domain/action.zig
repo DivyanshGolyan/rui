@@ -500,7 +500,7 @@ pub const CoreSelection = struct {
 pub fn nextOwedStop(a: anytype) !?OwedStop {
     const links = a.store.links();
     if (links.stopsQuiet()) return null;
-    const seen = links.writes;
+    const seen = links.mark();
     var found: owed_stop.Result = null;
     a.read(owed_stop, .{}, &found);
     try a.run();
@@ -520,7 +520,7 @@ pub const WorkProbe = struct {
     pub fn queue(probe: *WorkProbe, a: anytype) void {
         probe.* = .{};
         if (a.store.links().quiet()) return;
-        probe.seen = a.store.links().writes;
+        probe.seen = a.store.links().mark();
         a.read(owed_ending, .{}, &probe.ending);
         a.read(forward_domain.next, .{}, &probe.forward);
     }
