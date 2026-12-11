@@ -206,7 +206,7 @@ const owe_level_stops = rsql.Write(.{
 
 const owe_stop = rsql.Write(.{
     .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) VALUES(?1,?2,?3,'stop',NULL,NULL,NULL,0,?4)",
-    .Args = struct { inbox_id: u64, target: []const u8, stopper: []const u8, position: u64 },
+    .Args = struct { inbox_id: u64, target: Bounded(session_id.bytes), stopper: []const u8, position: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -217,7 +217,7 @@ pub fn queueOwedLevel(a: anytype, stopper: *const [session_id.bytes]u8, position
     a.writeCount(owe_level_stops, .{ .stopper = stopper, .position = position, .first_id = first_id }, unowed);
 }
 
-pub fn queueOwedStop(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, target: []const u8) !void {
+pub fn queueOwedStop(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, target: Bounded(session_id.bytes)) !void {
     a.write(owe_stop, .{ .inbox_id = try a.identity(.inbox_id), .target = target, .stopper = stopper, .position = position });
 }
 

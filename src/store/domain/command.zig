@@ -1887,7 +1887,7 @@ pub const StopSession = struct {
         const found = &t.target.?;
         const next = t.unowed orelse return t.afterTree(r);
         const stop_position = (try r.positions(found.session)).firstTaken();
-        try turn_domain.queueOwedStop(r, &found.session.ref, stop_position, next.session.slice());
+        try turn_domain.queueOwedStop(r, &found.session.ref, stop_position, next.session);
         r.read(turn_domain.next_unowed_descendant, .{ .stopper = t.input.session }, &t.unowed);
         return .{ .round = .tree };
     }
