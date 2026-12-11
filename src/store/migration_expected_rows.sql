@@ -24,10 +24,10 @@ INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) VALUES
 (2,0,1),
 (4,0,1),
 (4,1,2);
-INSERT INTO session(session_ref,workspace,provider,prefix_seal,model,instructions_content_id,tool_set_id,permission_mode,output_schema_content_id,revision,compaction_trigger,output_reservation,reasoning_effort,label,created_at,next_position,created_seq,workspace_digest,workspace_key,app_tool_set_id,app_lane) VALUES
-('d8mv7p','/home/user/rui-pr6d','codex',NULL,'model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,6,1,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'d8mv7p'),
-('brhkcj','/home/user/rui-pr6d','codex',NULL,'model-a',1,2,0,NULL,1,NULL,NULL,NULL,NULL,1793781720,6,2,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'brhkcj'),
-('rhvzwc','/home/user/rui-pr6d','codex',NULL,'model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,2,3,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'rhvzwc');
+INSERT INTO session(session_ref,workspace,provider,prefix_seal,model,instructions_content_id,tool_set_id,permission_mode,output_schema_content_id,revision,compaction_trigger,output_reservation,reasoning_effort,label,created_at,created_seq,workspace_digest,workspace_key,app_tool_set_id,app_lane) VALUES
+('d8mv7p','/home/user/rui-pr6d','codex',NULL,'model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,1,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'d8mv7p'),
+('brhkcj','/home/user/rui-pr6d','codex',NULL,'model-a',1,2,0,NULL,1,NULL,NULL,NULL,NULL,1793781720,2,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'brhkcj'),
+('rhvzwc','/home/user/rui-pr6d','codex',NULL,'model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,3,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'rhvzwc');
 INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,context) VALUES
 ('d8mv7p',1,6,0,0,0,json_object('usage',json_object('position',4,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a'))),
 ('brhkcj',1,6,2,0,2,json_object('usage',json_object('position',5,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a'))),

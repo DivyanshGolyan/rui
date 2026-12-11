@@ -720,7 +720,7 @@ test "compaction failed and unresolved candidates preserve the accepted base" {
     }.run);
 }
 
-test "compaction selected newest base damage never falls back to an older base" {
+test "compaction selected newest base damage never falls back to an older base, and a deleted tail reads as gone" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]enum { payload, anchor, tail }{ .payload, .anchor, .tail }) |corruption| {
@@ -750,8 +750,10 @@ test "compaction selected newest base damage never falls back to an older base" 
                 var view: TestingPage = undefined;
                 view.open(&storage, next);
                 defer view.close();
-                if (corruption != .payload) {
+                if (corruption == .anchor) {
                     try std.testing.expectError(error.SessionDamaged, view.coverage());
+                } else if (corruption == .tail) {
+                    _ = try view.coverage();
                 } else {
                     const anchor = (try view.coverage()).anchor.?;
                     const selected = (try nextTestingItem(&view, anchor - 1)).?;

@@ -97,7 +97,7 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
             if (archive_column) {
                 try store_testing.sqliteExec(raw, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
                     "VALUES(?1,6,'rhvzwc',?2,1,'',0,0,1000,1,'rhvzwc',NULL,2,0,0,1793781800,0)", .{ archive.key.slice(), store_testing.Blob{ .bytes = &archive_digest } });
-                try sqlite.exec(raw, "UPDATE session SET archive_seq=1000,next_position=3 WHERE session_ref='rhvzwc'");
+                try sqlite.exec(raw, "UPDATE session SET archive_seq=1000 WHERE session_ref='rhvzwc';UPDATE session_state SET next_position=3 WHERE session_ref='rhvzwc'");
                 try store_testing.sqliteExec(raw, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,'absent',?2,0,'unknown_session',0,0,1001)", .{ refused.key.slice(), store_testing.Blob{ .bytes = &refusal_digest } });
             } else {
                 try store_testing.sqliteExec(raw, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,6,'rhvzwc',?2,1,'',0,0,1000)", .{ archive.key.slice(), store_testing.Blob{ .bytes = &archive_digest } });
@@ -108,8 +108,7 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
                 try store_testing.sqliteExec(raw, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,'absent',?2,0,'unknown_session',0,0,1001)", .{ refused.key.slice(), store_testing.Blob{ .bytes = &refusal_digest } });
             }
             if (!archive_column) try store_testing.sqliteExec(raw, "INSERT INTO sent_rejection(command_key,sender_session_ref,sender_position,rejected_at) VALUES(?1,'brhkcj',6,1793781801)", .{refused.key.slice()});
-            try sqlite.exec(raw, "UPDATE session SET next_position=7 WHERE session_ref='brhkcj'");
-            if (archive_column) try sqlite.exec(raw, "UPDATE session_state SET next_position=(SELECT s.next_position FROM session s WHERE s.session_ref=session_state.session_ref)");
+            try sqlite.exec(raw, if (archive_column) "UPDATE session_state SET next_position=7 WHERE session_ref='brhkcj'" else "UPDATE session SET next_position=7 WHERE session_ref='brhkcj'");
         }
 
         const archive_saved_before_85 = "SELECT count(*) FROM session_archive a JOIN session_stop s ON s.command_key=a.command_key JOIN session_archive_command requested ON requested.command_key=a.command_key JOIN core_command c ON c.command_key=a.command_key WHERE a.session_ref='rhvzwc' AND c.command_key=?1 AND c.kind=6 AND c.target='rhvzwc' AND c.input_digest=?2 AND c.accepted=1 AND c.command_seq=1000 AND requested.archived=1 AND s.session_ref='rhvzwc' AND s.position=2 AND s.admission_cutoff=0 AND s.stopped_at=1793781800 AND s.parent_caused=0";
@@ -123,8 +122,9 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
             const refusal = (if (legacy) "SELECT count(*) FROM core_command c WHERE" else "SELECT count(*) FROM command c WHERE") ++ refusal_condition;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, refusal, .{ refused.key.slice(), store_testing.Blob{ .bytes = &refusal_digest } }));
             if (legacy) try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM sent_rejection r WHERE r.command_key=?1 AND r.sender_session_ref='brhkcj' AND r.sender_position=6 AND r.rejected_at=1793781801", .{refused.key.slice()}));
-            try std.testing.expectEqual(@as(u64, 3), try store_testing.sqliteQueryU64(raw, "SELECT next_position FROM session WHERE session_ref='rhvzwc'", .{}));
-            try std.testing.expectEqual(@as(u64, 7), try store_testing.sqliteQueryU64(raw, "SELECT next_position FROM session WHERE session_ref='brhkcj'", .{}));
+            const positions = if (legacy) "SELECT next_position FROM session" else "SELECT next_position FROM session_state";
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.sqliteQueryU64(raw, positions ++ " WHERE session_ref='rhvzwc'", .{}));
+            try std.testing.expectEqual(@as(u64, 7), try store_testing.sqliteQueryU64(raw, positions ++ " WHERE session_ref='brhkcj'", .{}));
         }
     };
     var tmp = std.testing.tmpDir(.{});

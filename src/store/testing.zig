@@ -655,7 +655,7 @@ fn rederiveHeads(storage: *Store) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try rawExec(storage, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) " ++
-        "SELECT s.session_ref,1,s.next_position,0,0,0,?1 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)", .{session_state.detail.idle_text});
+        "SELECT s.session_ref,1,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,0,?1 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)", .{session_state.detail.idle_text});
     const states = try tableRows(storage, arena, "session_state");
     const turns = try tableRows(storage, arena, "turn");
     const admissions = try tableRows(storage, arena, "admission");
@@ -695,29 +695,22 @@ fn rederiveHeads(storage: *Store) !void {
 }
 
 fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
-    const sessions = try tableRows(storage, arena, "session");
     const states = try tableRows(storage, arena, "session_state");
-    const ref_at = columnIndex(sessions.names, "session_ref");
-    const next_at = columnIndex(sessions.names, "next_position");
     const state_ref_at = columnIndex(states.names, "session_ref");
     const detail_at = columnIndex(states.names, "detail");
-    const kept_names = [_][]const u8{ "next_position", "open_turn_id", "open_call_id", "open_action_count" };
+    const kept_names = [_][]const u8{ "open_turn_id", "open_call_id", "open_action_count" };
     var kept_at: [kept_names.len]usize = undefined;
     for (kept_names, &kept_at) |name, *at| at.* = columnIndex(states.names, name);
     for (states.rows) |state| {
         const ref = state[state_ref_at].?;
         const head = session_state.detail.decode(state[detail_at] orelse continue) orelse continue;
         const open = session_state.openOf(head);
-        const session = for (sessions.rows) |row| {
-            if (std.mem.eql(u8, row[ref_at].?, ref)) break row;
-        } else continue;
-        const next = try std.fmt.parseInt(u64, session[next_at].?, 10);
-        const want = [kept_names.len]u64{ next, open.turn_id, open.call_id, open.action_count };
+        const want = [kept_names.len]u64{ open.turn_id, open.call_id, open.action_count };
         const same = for (kept_at, want) |at, value| {
             if (try std.fmt.parseInt(u64, state[at].?, 10) != value) break false;
         } else true;
         if (same) continue;
-        try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,next_position=?1,open_turn_id=?2,open_call_id=?3,open_action_count=?4 WHERE session_ref=?5", .{ want[0], want[1], want[2], want[3], ref });
+        try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,open_turn_id=?1,open_call_id=?2,open_action_count=?3 WHERE session_ref=?4", .{ want[0], want[1], want[2], ref });
     }
 }
 
@@ -756,7 +749,7 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1',s.model,s.instructions_content_id," ++
         "0,s.tool_set_id,s.permission_mode,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
     try sqlite.exec(database, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) " ++
-        "SELECT s.session_ref,1,s.next_position,0,0,0,'{\"v\":1}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
+        "SELECT s.session_ref,1,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,0,'{\"v\":1}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
 }
 
 pub fn sqliteExec(database: *sqlite.c.sqlite3, sql: [:0]const u8, args: anytype) !void {

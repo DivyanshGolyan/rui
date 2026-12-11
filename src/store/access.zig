@@ -41,9 +41,7 @@ pub const Positions = struct {
         self.claim = self.claim.after(.{ .derived = state });
     }
 
-    const Writes = struct { advance: advance.Args, state: record_state.Args };
-
-    fn sessionWrite(self: *Positions) error{CorruptStore}!?Writes {
+    fn sessionWrite(self: *Positions) error{CorruptStore}!?record_state.Args {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
@@ -52,7 +50,7 @@ pub const Positions = struct {
         const next = expected + self.taken;
         const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
         self.encoded = session_state.detail.encode(if (write == .set) write.set else .idle);
-        return .{ .advance = .{ .session = self.head, .expected = expected, .next = next }, .state = .{
+        return .{
             .session = self.head,
             .next = next,
             .turn_id = open.turn_id,
@@ -60,10 +58,11 @@ pub const Positions = struct {
             .action_count = open.action_count,
             .writes_open = write == .set,
             .detail = self.encoded.slice(),
+            .expected = expected,
             .writes_context = self.context != null,
             .context = if (self.context) |context| context.text else "",
             .context_base_position = if (self.context) |context| context.base_position else 0,
-        } };
+        };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -83,18 +82,12 @@ pub const Positions = struct {
     }
 };
 
-const advance = rsql.Write(.{
-    .sql = "UPDATE session SET next_position=?3 WHERE session_ref=@session(?1) AND next_position=?2",
-    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
 const record_state = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
-        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,context=CASE WHEN ?8 THEN ?9 ELSE context END," ++
-        "context_base_position=CASE WHEN ?8 THEN ?10 ELSE context_base_position END WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool, detail: []const u8, writes_context: bool, context: []const u8, context_base_position: u64 },
+        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,context=CASE WHEN ?9 THEN ?10 ELSE context END," ++
+        "context_base_position=CASE WHEN ?9 THEN ?11 ELSE context_base_position END WHERE session_ref=@session(?1) AND next_position=?8",
+    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool, detail: []const u8, expected: u64, writes_context: bool, context: []const u8, context_base_position: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -585,9 +578,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             if (a.failure) |err| return err;
-            for (a.claims[0..a.claimed]) |*claim| if (try claim.sessionWrite()) |writes| {
-                _ = a.queueStatement(advance, &writes.advance, runWrite(advance), .{ .none = {} });
-                _ = a.queueStatement(record_state, &writes.state, runWrite(record_state), .{ .none = {} });
+            for (a.claims[0..a.claimed]) |*claim| if (try claim.sessionWrite()) |state| {
+                _ = a.queueStatement(record_state, &state, runWrite(record_state), .{ .none = {} });
             };
             rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
             for (a.claims[0..a.claimed]) |*claim| {

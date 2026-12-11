@@ -71,7 +71,7 @@ test "only writes to what an obligation reads move it" {
         .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
         .{ .sql = "UPDATE turn SET input_cutoff=?2,operation_id=?3 WHERE turn_id=?1 AND outcome_code IS NULL", .moves = false },
         .{ .sql = "UPDATE session SET obligation_since=?2 WHERE session_ref=@session(?1)", .moves = true },
-        .{ .sql = "UPDATE session SET next_position=?2 WHERE session_ref=@session(?1)", .moves = false },
+        .{ .sql = "UPDATE session SET label=?2 WHERE session_ref=@session(?1)", .moves = false },
         .{ .sql = "INSERT INTO model_call(operation_id,session_ref) VALUES(?1,@session(?2))", .moves = false },
         .{ .sql = "DELETE FROM model_call WHERE operation_id=?1", .moves = true },
         .{ .sql = "WITH x AS (SELECT 1) INSERT INTO turn(turn_id) SELECT 1 FROM x", .moves = true },
