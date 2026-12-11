@@ -2276,6 +2276,15 @@ test "Chat info contains only chat settings and never an app Memory row" {
     };
 }
 
+fn moveToTool(page: *Self, ctx: *vxfw.EventContext, tool: tools.BuiltInTool) !void {
+    for (tool_labels) |_| {
+        const row = page.panel.listCursor(tools_row) orelse return error.ToolPickerClosed;
+        if (std.mem.eql(u8, tool_labels[row], tools.shown(tool))) return;
+        try press(page, ctx, vaxis.Key.down);
+    }
+    return error.ToolNotInPicker;
+}
+
 test "Chat info allowed picker retains MCP names on no-op cancellation and built-in edits" {
     for ([_]u16{ 140, 46 }) |width| for ([_]enum { noop, cancel, remove_bash, add_message_agent }{ .noop, .cancel, .remove_bash, .add_message_agent }) |mode| {
         var fixture: Fixture = .{};
@@ -2292,10 +2301,7 @@ test "Chat info allowed picker retains MCP names on no-op cancellation and built
         try std.testing.expectEqualStrings(if (width == 140) "bash, find_tools, lookup, none" else "bash, find_tools, lookup…", page.fields[2].value);
         page.panel.cursor.selected = 2;
         try press(&page, &ctx, vaxis.Key.enter);
-        if (mode == .add_message_agent) {
-            try press(&page, &ctx, vaxis.Key.down);
-            try press(&page, &ctx, vaxis.Key.down);
-        }
+        if (mode == .add_message_agent) try moveToTool(&page, &ctx, .message_agent);
         if (mode != .noop) try press(&page, &ctx, ' ');
         try press(&page, &ctx, if (mode == .cancel) vaxis.Key.escape else vaxis.Key.enter);
         try std.testing.expectEqualStrings("bash find_tools lookup none", page.read.session.tools.names.slice());
@@ -2350,15 +2356,15 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
     const cases = [_]struct {
         allowed: []const []const u8,
         loaded: []const []const u8,
-        down: usize,
+        tool: tools.BuiltInTool,
         rejected_allowed: []const u8,
         rejected_loaded: []const u8,
         saved_allowed: []const u8,
         saved_loaded: []const u8,
     }{
-        .{ .allowed = &.{ "bash", "find_tools", "lookup" }, .loaded = &.{ "bash", "find_tools" }, .down = 1, .rejected_allowed = "bash lookup", .rejected_loaded = "bash", .saved_allowed = "bash find_tools lookup", .saved_loaded = "bash find_tools" },
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"}, .down = 2, .rejected_allowed = "bash message_agent", .rejected_loaded = "bash", .saved_allowed = "bash", .saved_loaded = "bash" },
-        .{ .allowed = &.{}, .loaded = &.{}, .down = 0, .rejected_allowed = "bash", .rejected_loaded = "", .saved_allowed = "", .saved_loaded = "" },
+        .{ .allowed = &.{ "bash", "find_tools", "lookup" }, .loaded = &.{ "bash", "find_tools" }, .tool = .find_tools, .rejected_allowed = "bash lookup", .rejected_loaded = "bash", .saved_allowed = "bash find_tools lookup", .saved_loaded = "bash find_tools" },
+        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"}, .tool = .message_agent, .rejected_allowed = "bash message_agent", .rejected_loaded = "bash", .saved_allowed = "bash", .saved_loaded = "bash" },
+        .{ .allowed = &.{}, .loaded = &.{}, .tool = .bash, .rejected_allowed = "bash", .rejected_loaded = "", .saved_allowed = "", .saved_loaded = "" },
     };
     for ([_]u16{ 140, 46 }) |width| for (cases) |case| {
         var fixture: Fixture = .{};
@@ -2373,7 +2379,7 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
         _ = try dump(&page, arena.allocator(), width, 30);
         page.panel.cursor.selected = 2;
         try press(&page, &ctx, vaxis.Key.enter);
-        for (0..case.down) |_| try press(&page, &ctx, vaxis.Key.down);
+        try moveToTool(&page, &ctx, case.tool);
         try press(&page, &ctx, ' ');
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(@as(usize, 1), fixture.save_calls);
