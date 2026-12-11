@@ -111,6 +111,15 @@ pub fn present(self: *Self, props: Props) void {
     self.cursor.fit(self.cursorRows());
 }
 
+pub fn retireFrame(self: *Self) void {
+    if (self.props.custom_choice) |choice| if (choice.reset_draw) |reset| reset(choice.widget.userdata);
+    self.targets = &.{};
+    self.body = .{};
+    self.custom_origin = 0;
+    self.custom_height = 0;
+    self.hover.targets = &.{};
+}
+
 pub fn select(self: *Self, index: usize) void {
     self.cursor.select(self.cursorRows(), index);
 }
@@ -306,14 +315,9 @@ fn activeRow(self: *const Self) usize {
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.retireFrame();
     const room = ctx.max.size();
     const available: vxfw.Size = .{ .width = @intCast(@min(room.width, @max(ctx.min.width, try self.naturalWidth(ctx)))), .height = room.height };
-    if (self.props.custom_choice) |choice| if (choice.reset_draw) |reset| reset(choice.widget.userdata);
-    self.targets = &.{};
-    self.body = .{};
-    self.custom_origin = 0;
-    self.custom_height = 0;
-    self.hover.targets = &.{};
     const title_row: u16 = @intFromBool(self.props.top_rule);
     const base_header: u16 = title_row + @as(u16, @intFromBool(self.props.show_title));
     const bottom_padding: u16 = @intFromBool(self.props.bottom_gap and available.height > 3);
@@ -535,12 +539,7 @@ fn bindTargets(self: *Self, arena: std.mem.Allocator, targets: []const Target) s
 }
 
 pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allocator.Error!vxfw.Surface {
-    if (self.props.custom_choice) |choice| if (choice.reset_draw) |reset| reset(choice.widget.userdata);
-    self.targets = &.{};
-    self.body = .{};
-    self.hover.targets = &.{};
-    self.custom_origin = 0;
-    self.custom_height = 0;
+    self.retireFrame();
     const available = ctx.max.size();
     if (index >= self.props.fields.len or available.width == 0 or available.height == 0) return .empty(self.widget());
     const field = self.props.fields[index];
@@ -1144,8 +1143,9 @@ pub const KeyList = struct {
         self.picked = picked;
     }
 
-    pub fn rewind(self: *KeyList) void {
-        self.row_offset = 0;
+    pub fn retireFrame(self: *KeyList) void {
+        self.hover = .{};
+        self.button_rects = &.{};
     }
 
     fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -1243,6 +1243,10 @@ pub const KeyList = struct {
         };
         const size: vxfw.Size = .{ .width = @intCast(@min(available.width, @max(natural, ctx.min.width))), .height = @intCast(@min(available.height, @max(self.total_rows, ctx.min.height))) };
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
+        if (size.width == 0 or size.height == 0) {
+            self.retireFrame();
+            return surface;
+        }
         @memset(surface.buffer, .{ .style = self.style.ground });
         const pinned = self.pin_last and columns == 1 and size.height >= 2 and self.total_rows > size.height;
         const scroll_height: u16 = if (pinned) size.height - 1 else size.height;

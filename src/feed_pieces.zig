@@ -10,6 +10,9 @@ const tool_fold = @import("tool_fold.zig");
 pub const piece_bytes = 16 * 1024;
 const head_line = 1024;
 const hard_bytes = feed_window.row_capacity - 1024 - 2 * head_line - head_reset.len;
+comptime {
+    std.debug.assert(piece_bytes + Text.grid_bytes + viewport.Resume.escapes_capacity <= hard_bytes);
+}
 const head_reset = "\x1b[0m" ++ Text.body_off;
 pub const max_pieces = 1024;
 pub const max_marks = 2 * max_pieces;

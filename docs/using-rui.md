@@ -15,6 +15,7 @@ The [Host guide](host.md#run-in-the-foreground) covers signing in from scripts.
 ## Connections and usage
 
 Open **Settings › Connections** to check usage and reset times.
+To sign out of a built-in ChatGPT sign-in, open its row and choose **Sign out**. `codex` is the device-code sign-in and `chatgpt` is the browser sign-in. Each local sign-in is shared by the Hosts that use its credential file.
 Device-code usage appears after the connection answers a turn. Browser sign-ins report usage when a limit is hit.
 Use the chat’s **Account** row to switch connections.
 
