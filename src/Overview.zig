@@ -13,6 +13,7 @@ const Root = @import("Root.zig");
 const app_input = @import("app_input.zig");
 const AppSettings = @import("app_settings.zig");
 const connection_editor = @import("connection_edit_job.zig");
+const chatgpt_plan_login = @import("chatgpt_plan_login.zig");
 const Receipts = @import("connection_receipts.zig");
 const SavedConnections = @import("host_start.zig").SavedConnections;
 const ConnectionChange = @import("host_start.zig").ConnectionChange;
@@ -224,6 +225,7 @@ const Job = union(enum) {
     connection_detail: AppSettings.DetailRequest,
     connection_check: struct { ticket: u64, request: *connection_editor.Request },
     connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange), receipt: Receipts.Reservation },
+    sign_out: AppSettings.SignOutTarget,
     restart,
 
     pub fn coalesce(queued: *Job, later: Job) void {
@@ -261,6 +263,7 @@ const Answer = union(enum) {
     connection_detail: AppSettings.DetailRead,
     connection_check: AppSettings.DraftCheckOutcome,
     connection_edit: struct { result: connection_editor.Result, saved: ?SavedConnections },
+    signed_out: chatgpt_plan_login.Ended,
     restarted: Restarted,
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
@@ -294,6 +297,7 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
     .connection_detail = .{ .class = .read },
     .connection_check = .{ .class = .read },
     .connection_edit = .{ .class = .mutation, .saves = true },
+    .sign_out = .{ .class = .mutation, .saves = true },
 });
 
 const background_wait_ms = 200;
@@ -1662,7 +1666,7 @@ fn closeMainPresentation(raw: *anyopaque) void {
 
 fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.sign_in.task.thread != null) return;
-    if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending) return error.DefaultsUnavailable;
+    if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending or self.queuedOrRunning(.sign_out) != null) return error.DefaultsUnavailable;
     var intent = self.options.selectors;
     intent.store = self.options.store;
     try self.sign_in.open(intent, self.options.store);
@@ -1792,6 +1796,11 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             const receipt = try overview.connection_failures.reserve(overview.init.gpa);
             overview.queue(.{ .connection_edit = .{ .request = request, .kind = std.meta.activeTag(request.change.?), .receipt = receipt } });
         }
+        fn signOut(raw: *anyopaque, target: AppSettings.SignOutTarget) !void {
+            const overview = owner(raw);
+            if (overview.state.hasLeft() or overview.sign_in.task.thread != null or overview.queuedOrRunning(.sign_out) != null) return error.ConnectionSettingsBusy;
+            try overview.commands.add(.{ .sign_out = target });
+        }
         fn checkDraftConnection(raw: *anyopaque, ticket: u64, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
@@ -1824,7 +1833,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -1955,7 +1964,7 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     self.job.deinit(self.init.gpa);
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
-        if (next == .connection_edit or next == .connection_detail or next == .saved_connections or next == .connection_check) {
+        if (next == .connection_edit or next == .connection_detail or next == .saved_connections or next == .connection_check or next == .sign_out) {
             _ = try self.deliver(err);
             return;
         }
@@ -2034,6 +2043,11 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             self.answer = .{ .connection_detail = if (detail) |found| .{ .found = found } else |err| .{ .failed = .of(err, failure) } };
         },
         .connection_check => |check| self.answer = .{ .connection_check = try check.request.check(self.init, self.options.store, context.cancellation.?) },
+        .sign_out => |method| {
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = @import("credential_location.zig").recordFile(self.init.environ_map, .{ .provider = method.provider() }, &buffer) catch null;
+            self.answer = .{ .signed_out = chatgpt_plan_login.logoutMethod(self.init.io, method, path, .openai) };
+        },
         .connection_edit => |edit| {
             const result = edit.request.execute(self.init, self.options.store);
             self.answer = .{ .connection_edit = .{ .result = result, .saved = self.readSavedConnections() } };
@@ -2164,6 +2178,19 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             } else self.connection_failures.release(edit.receipt);
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
             if (self.state.hasLeft()) if (result.departureError()) |err| return err;
+        },
+        .sign_out => |target| {
+            const result = if (outcome) |_| answer.signed_out else |err| err;
+            self.root.updateConnections(.{ .signed_out = .{ .target = target, .result = result } });
+            if (self.state.hasLeft()) {
+                const ended = try result;
+                const sign_out_failed = switch (ended) {
+                    .browser => |browser| browser == .failed or browser == .unlocated,
+                    .device_code => |device| device == .failed or device == .unlocated,
+                };
+                if (sign_out_failed) return error.SignOutFailed;
+                if (ended == .browser and ended.browser == .unconfirmed) return error.SignOutRevocationUnconfirmed;
+            }
         },
         .restart => {
             if (outcome) |_| {
@@ -6468,6 +6495,39 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try std.testing.expect(!ctx.quit and overview.root.input.layer.settingsOpen());
     _ = try overview.event(.leave);
     try std.testing.expectError(error.UpgradeUnavailable, overview.startUpgrade());
+}
+
+test "Connections settles a confirmed built-in sign-out even when the window closes" {
+    const io = std.testing.io;
+    const policy = @import("codex_credential_policy.zig");
+    const auth = @import("codex_auth.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(io, "private", .{ .permissions = .fromMode(0o700) });
+    private.close(io);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "private/codex.json",
+        .data = "version=3\ngeneration=1\naccount_id=" ++ policy.fixture_account_id ++
+            "\nfedramp=0\nid_token=" ++ policy.fixture_id_token ++ "\naccess_token=" ++ policy.fixture_access_token ++
+            "\nrefresh_token=synthetic-refresh\nexpires_at=4102444800\nrefreshed_at=100\nstate=ready\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    var credential_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&credential_buffer, "{s}/private/codex.json", .{home});
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    try rig.environ.put("RUI_CODEX_CREDENTIAL_FILE", path);
+    const overview = rig.overview;
+    const backend = overview.settingsBackend();
+    try backend.sign_out.?(backend.context, .device_code);
+    try std.testing.expectError(error.ConnectionSettingsBusy, backend.sign_out.?(backend.context, .browser));
+    try std.testing.expect(try auth.localStatus(path, 100) != .missing);
+    _ = try overview.event(.leave);
+    try overview.flushSaves();
+    try std.testing.expectEqual(.missing, try auth.localStatus(path, 100));
 }
 
 test "Connections keeps staged key cleanup instructions after a failed save on screen or departure" {

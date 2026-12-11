@@ -6317,6 +6317,57 @@
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-connections-sign-out",
+      "note": "The built-in device-code row asks before signing out of the local credential.",
+      "open": "overview",
+      "steps": [
+        {"host": "restart", "signed_in": true},
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"keys": ["End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "7d 47%"},
+        {"keys": ["Enter"]},
+        {"wait": "47% used"},
+        {"wait": "Sign out"},
+        {"mouse": {"at": "Sign out", "do": "click"}},
+        {"wait": "Sign out?"}
+      ],
+      "expect": ["Sign out?", "Local sign-in via device code.", "Cancel"]
+    },
+    {
+      "name": "settings-connections-signed-out",
+      "note": "Keyboard confirmation signs out of the fixture credential. Escape first returns to the connection.",
+      "open": "overview",
+      "steps": [
+        {"host": "restart", "signed_in": true},
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"keys": ["End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "7d 47%"},
+        {"keys": ["Enter"]},
+        {"wait": "47% used"},
+        {"wait": "Sign out"},
+        {"mouse": {"at": "Sign out", "do": "click"}},
+        {"wait": "Sign out?"},
+        {"keys": ["Esc"]},
+        {"wait": "47% used"},
+        {"mouse": {"at": "Sign out", "do": "click"}},
+        {"wait": "Sign out?"},
+        {"keys": ["Tab", "Enter"]},
+        {"wait": "Codex local sign-in cleared."}
+      ],
+      "expect": ["Codex local sign-in cleared."],
+      "absent": ["Sign out?"]
+    },
+    {
       "name": "slash",
       "note": "Listed commands omit redundant descriptions; plain panel between the input rules",
       "open": "Fix retry deadline",

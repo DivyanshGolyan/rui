@@ -7,6 +7,8 @@ const codex_auth = @import("codex_auth.zig");
 const os = @import("os");
 const pages = @import("os/pages.zig");
 const Provider = @import("provider_name.zig").Provider;
+const ConnectionName = @import("connection.zig").Name;
+const provider_route = @import("provider_route.zig");
 
 pub const preferred_port: u16 = 1455;
 pub const wait_minutes = 30;
@@ -212,6 +214,15 @@ pub const BuiltinMethod = enum {
             .browser => .chatgpt,
             .device_code => .codex,
         };
+    }
+
+    pub fn fromConnection(name: ConnectionName, route: provider_route.Route) ?BuiltinMethod {
+        const method: BuiltinMethod = switch (route) {
+            .chatgpt_plan => .browser,
+            .chatgpt_device => .device_code,
+            else => return null,
+        };
+        return if (name.eql(provider_route.nameOf(method.provider()))) method else null;
     }
 };
 
