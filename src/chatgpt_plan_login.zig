@@ -227,7 +227,39 @@ pub const BuiltinMethod = enum {
 };
 
 pub const Logout = struct { browser: Browser, device_code: DeviceCode };
-pub const Ended = union(enum) { browser: Browser, device_code: DeviceCode };
+pub const Ended = union(enum) {
+    browser: Browser,
+    device_code: DeviceCode,
+
+    pub const Status = enum { cleared, absent, unconfirmed, unlocated, failed };
+
+    pub fn status(self: Ended) Status {
+        return switch (self) {
+            .browser => |ended| switch (ended) {
+                .revoked => .cleared,
+                .absent => .absent,
+                .unconfirmed => .unconfirmed,
+                .unlocated => .unlocated,
+                .failed => .failed,
+            },
+            .device_code => |ended| switch (ended) {
+                .removed => .cleared,
+                .absent => .absent,
+                .unlocated => .unlocated,
+                .failed => .failed,
+            },
+        };
+    }
+
+    pub fn departureError(result: anyerror!Ended) ?anyerror {
+        const ended = result catch |err| return err;
+        return switch (ended.status()) {
+            .cleared, .absent => null,
+            .unconfirmed => error.SignOutRevocationUnconfirmed,
+            .unlocated, .failed => error.SignOutFailed,
+        };
+    }
+};
 
 const Revoke = struct {
     credentials: credentials.Scratch = undefined,

@@ -2043,11 +2043,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             self.answer = .{ .connection_detail = if (detail) |found| .{ .found = found } else |err| .{ .failed = .of(err, failure) } };
         },
         .connection_check => |check| self.answer = .{ .connection_check = try check.request.check(self.init, self.options.store, context.cancellation.?) },
-        .sign_out => |method| {
-            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const path = @import("credential_location.zig").recordFile(self.init.environ_map, .{ .provider = method.provider() }, &buffer) catch null;
-            self.answer = .{ .signed_out = chatgpt_plan_login.logoutMethod(self.init.io, method, path, .openai) };
-        },
+        .sign_out => |method| self.answer = .{ .signed_out = @import("provider_login.zig").logoutBuiltin(self.init, method) },
         .connection_edit => |edit| {
             const result = edit.request.execute(self.init, self.options.store);
             self.answer = .{ .connection_edit = .{ .result = result, .saved = self.readSavedConnections() } };
@@ -2182,15 +2178,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .sign_out => |target| {
             const result = if (outcome) |_| answer.signed_out else |err| err;
             self.root.updateConnections(.{ .signed_out = .{ .target = target, .result = result } });
-            if (self.state.hasLeft()) {
-                const ended = try result;
-                const sign_out_failed = switch (ended) {
-                    .browser => |browser| browser == .failed or browser == .unlocated,
-                    .device_code => |device| device == .failed or device == .unlocated,
-                };
-                if (sign_out_failed) return error.SignOutFailed;
-                if (ended == .browser and ended.browser == .unconfirmed) return error.SignOutRevocationUnconfirmed;
-            }
+            if (self.state.hasLeft()) if (chatgpt_plan_login.Ended.departureError(result)) |err| return err;
         },
         .restart => {
             if (outcome) |_| {

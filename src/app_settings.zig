@@ -801,51 +801,38 @@ fn editorAction(self: *Self, action: EditorAction) void {
     self.connection_notice = null;
 }
 
-const SignOutStatus = enum {
-    cleared,
-    absent,
-    unconfirmed,
-    unlocated,
-    failed,
+const SignOutStatus = chatgpt_plan_login.Ended.Status;
 
-    fn of(result: anyerror!chatgpt_plan_login.Ended) SignOutStatus {
-        return switch (result catch return .failed) {
-            .browser => |ended| switch (ended) {
-                .revoked => .cleared,
-                .absent => .absent,
-                .unconfirmed => .unconfirmed,
-                .unlocated => .unlocated,
-                .failed => .failed,
-            },
-            .device_code => |ended| switch (ended) {
-                .removed => .cleared,
-                .absent => .absent,
-                .unlocated => .unlocated,
-                .failed => .failed,
-            },
-        };
-    }
-
-    fn words(self: SignOutStatus, comptime name: []const u8) []const u8 {
-        return switch (self) {
-            .cleared => name ++ " local sign-in cleared.",
-            .absent => name ++ " was already signed out locally.",
-            .unconfirmed => name ++ " revocation unconfirmed. Local sign-in cleared. Disconnect Rui in ChatGPT settings to end it there.",
-            .unlocated => name ++ " local sign-in path unavailable.",
-            .failed => name ++ " local sign-out failed. Try again.",
-        };
-    }
-};
+fn signOutWords(status: SignOutStatus, comptime name: []const u8) []const u8 {
+    return switch (status) {
+        .cleared => name ++ " local sign-in cleared.",
+        .absent => name ++ " was already signed out locally.",
+        .unconfirmed => name ++ " revocation unconfirmed. Local sign-in cleared. Disconnect Rui in ChatGPT settings to end it there.",
+        .unlocated => name ++ " local sign-in path unavailable.",
+        .failed => name ++ " local sign-out failed. Try again.",
+    };
+}
 
 const LocalSignOut = union(enum) {
     idle,
     pending: SignOutTarget,
-    settled: struct { target: SignOutTarget, status: SignOutStatus },
+    settled: Settlement,
+
+    const Settlement = struct { target: SignOutTarget, status: SignOutStatus };
+    const Event = union(enum) { requested: SignOutTarget, completed: Settlement };
+
+    fn apply(self: *LocalSignOut, change: Event) bool {
+        self.* = switch (change) {
+            .requested => |target| if (self.* == .pending) return false else .{ .pending = target },
+            .completed => |finished| if (self.* != .pending or self.pending != finished.target) return false else .{ .settled = finished },
+        };
+        return true;
+    }
 
     fn note(target: SignOutTarget, status: SignOutStatus) []const u8 {
         return switch (target) {
-            .device_code => status.words("Codex"),
-            .browser => status.words("ChatGPT"),
+            .device_code => signOutWords(status, "Codex"),
+            .browser => signOutWords(status, "ChatGPT"),
         };
     }
 
@@ -859,9 +846,8 @@ const LocalSignOut = union(enum) {
 };
 
 fn connectionSignedOut(self: *Self, target: SignOutTarget, result: anyerror!chatgpt_plan_login.Ended) bool {
-    if (self.local_sign_out != .pending or self.local_sign_out.pending != target) return false;
-    const status = SignOutStatus.of(result);
-    self.local_sign_out = .{ .settled = .{ .target = target, .status = status } };
+    const status: SignOutStatus = if (result) |ended| ended.status() else |_| .failed;
+    if (!self.local_sign_out.apply(.{ .completed = .{ .target = target, .status = status } })) return false;
     self.connection_notice = LocalSignOut.note(target, status);
     switch (status) {
         .cleared, .absent, .unconfirmed => self.refreshStep(.{ .opened = self.clock() }),
@@ -902,10 +888,10 @@ fn confirmSignOut(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
     const info = if (self.connection_info) |*opened| opened else return;
     const target = if (info.confirm_sign_out) |*confirm| confirm.target else return;
     info.confirm_sign_out = null;
-    if (index != 1 or self.local_sign_out == .pending) return;
+    if (index != 1) return;
     const backend = self.backend orelse return;
     const submit = backend.sign_out orelse return;
-    self.local_sign_out = .{ .pending = target };
+    if (!self.local_sign_out.apply(.{ .requested = target })) return;
     submit(backend.context, target) catch |err| {
         _ = self.connectionSignedOut(target, err);
     };
