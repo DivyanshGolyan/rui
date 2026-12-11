@@ -260,8 +260,7 @@ pub const Pacing = struct {
 };
 
 pub const Watch = struct {
-    pacing: Pacing,
-    seed: u64,
+    schedule: Schedule,
     allocator: std.mem.Allocator,
     pull: ?struct { head: Digest, lifecycle: Lifecycle } = null,
     reviews: ?Reviews = null,
@@ -269,6 +268,7 @@ pub const Watch = struct {
     metadata_sets: ?*MetadataSets = null,
     attempt_tracker: ?*AttemptTracker = null,
     workflow_coverage: ?Coverage = null,
+    history: ?History = null,
     runs_seeded: bool = false,
     runs: std.StringHashMap(RunState),
     run_keys: std.heap.ArenaAllocator,
@@ -280,20 +280,66 @@ pub const Watch = struct {
     discussion_ids: discussion.IdBytes = .{ .buffer = null },
     staged: []Change = &.{},
     staged_len: usize = 0,
-    next: usize = 0,
-    ending: ?End = null,
-    failures: u8 = 0,
-    poll_hold_ms: u64 = 0,
+    stream: ?*Stream = null,
+
+    const Stream = struct { writer: *std.Io.Writer, count: *usize };
 
     const max_discussion_events = 512;
     const max_discussion_pending_bytes = 96 * 1024;
-    const max_discussion_scopes = 192;
-    const max_discussion_records = 512;
-    const max_discussion_baseline_bytes = 192 * 1024;
+    pub const max_discussion_scopes = 192;
+    pub const max_discussion_records = 512;
+    pub const max_discussion_baseline_bytes = 192 * 1024;
 
-    const max_source_history = 61 * observation_page_size * observation_page_limit;
+    pub const max_source_history = 61 * observation_page_size * observation_page_limit;
 
-    const Status = struct { id: u64, created_at: i64, state: CommitState };
+    pub const Status = struct { id: u64, created_at: i64, state: CommitState };
+
+    pub const History = struct {
+        context: *anyopaque,
+        runFn: *const fn (*anyopaque, u64) anyerror!?RunState,
+        putRunFn: *const fn (*anyopaque, u64, RunState) anyerror!void,
+        statusFn: *const fn (*anyopaque, *const Identity) anyerror!?Status,
+        putStatusFn: *const fn (*anyopaque, *const Identity, Status) anyerror!void,
+        clearStatusesFn: *const fn (*anyopaque) anyerror!void,
+
+        pub fn of(pointer: anytype) History {
+            const Pointer = @TypeOf(pointer);
+            const Adapter = struct {
+                fn run(context: *anyopaque, id: u64) anyerror!?RunState {
+                    const impl: Pointer = @ptrCast(@alignCast(context));
+                    return impl.run(id);
+                }
+
+                fn putRun(context: *anyopaque, id: u64, state: RunState) anyerror!void {
+                    const impl: Pointer = @ptrCast(@alignCast(context));
+                    return impl.putRun(id, state);
+                }
+
+                fn status(context: *anyopaque, key: *const Identity) anyerror!?Status {
+                    const impl: Pointer = @ptrCast(@alignCast(context));
+                    return impl.status(key);
+                }
+
+                fn putStatus(context: *anyopaque, key: *const Identity, state: Status) anyerror!void {
+                    const impl: Pointer = @ptrCast(@alignCast(context));
+                    return impl.putStatus(key, state);
+                }
+
+                fn clearStatuses(context: *anyopaque) anyerror!void {
+                    const impl: Pointer = @ptrCast(@alignCast(context));
+                    return impl.clearStatuses();
+                }
+            };
+            return .{
+                .context = pointer,
+                .runFn = Adapter.run,
+                .putRunFn = Adapter.putRun,
+                .statusFn = Adapter.status,
+                .putStatusFn = Adapter.putStatus,
+                .clearStatusesFn = Adapter.clearStatuses,
+            };
+        }
+    };
 
     pub const Fault = enum {
         revoked,
@@ -334,8 +380,7 @@ pub const Watch = struct {
     pub fn init(allocator: std.mem.Allocator, pacing: Pacing, seed: u64) Watch {
         return .{
             .allocator = allocator,
-            .pacing = pacing,
-            .seed = seed,
+            .schedule = .init(pacing, seed),
             .runs = .init(allocator),
             .run_keys = .init(allocator),
             .statuses = .init(allocator),
@@ -365,59 +410,58 @@ pub const Watch = struct {
     }
 
     pub fn step(self: *Watch, event: Event) Decision {
-        switch (event) {
-            .expired => return .{ .end = self.expire() },
-            .retry_report => return self.ready(),
-            .reported => |report| {
-                switch (report) {
-                    .held => if (self.ending == null) return .{ .end = .{ .outcome = .changed, .change = self.pending().? } },
-                    .delivered => {},
-                    .deferred => return .{ .retry_ms = self.pacing.second_ms },
-                    .unavailable => return .{ .end = self.expire() },
-                }
-                self.next += 1;
-                if (self.next == self.staged_len) self.discussion_ids.used = 0;
-                return self.ready();
-            },
-            .observed => |observed| {
+        const decision = switch (event) {
+            .expired => self.schedule.step(.expired),
+            .retry_report => self.schedule.step(.retry_report),
+            .reported => |report| self.schedule.step(.{ .reported = report }),
+            .observed => |observed| blk: {
                 const observation = observed.observation;
                 if (!std.mem.eql(u8, &observation.head_before, &observation.head_after)) return self.step(.{ .failed = .{
                     .fault = .transient,
                     .seen_at = observed.seen_at,
                     .remaining_ms = observed.remaining_ms,
                 } });
-                self.observe(observation) catch return self.finish(.{ .outcome = .resource_exhausted });
-                self.failures = 0;
-                self.poll_hold_ms = if (observed.retry_at != null) self.backoffMs(observed.retry_at, observed.seen_at) else 0;
-                switch (observation.lifecycle) {
-                    .closed => return self.finish(.{ .outcome = .closed }),
-                    .merged => return self.finish(.{ .outcome = .merged }),
-                    .open, .draft => return self.ready(),
-                }
+                std.debug.assert(self.schedule.remaining == 0);
+                self.staged_len = 0;
+                self.observe(observation) catch {
+                    break :blk self.schedule.exhausted(self.staged_len);
+                };
+                break :blk self.schedule.observed(observation.lifecycle, observed.retry_at, observed.seen_at, self.staged_len);
             },
-            .failed => |failed| {
-                if (self.discussion_state) |*state| state.omit(&.{});
-                switch (failed.fault) {
-                    .revoked => return self.finish(.{ .outcome = .revoked }),
-                    .inaccessible => return self.finish(.{ .outcome = .pr_inaccessible }),
-                    .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
-                    .rate_limited, .transient => {
-                        self.failures +|= 1;
-                        const limited = failed.fault == .rate_limited;
-                        const hold_ms = self.backoffMs(failed.retry_at, failed.seen_at);
-                        if (limited and failed.retry_at != null and hold_ms >= failed.remaining_ms) return self.finish(.{ .outcome = .rate_limited, .retry_at = failed.retry_at });
-                        if (self.failures >= max_failures) return self.finish(.{ .outcome = if (limited) .rate_limited else .network_failure, .retry_at = failed.retry_at });
-                        return .{ .wait_ms = hold_ms };
-                    },
-                }
+            .failed => |failed| blk: {
+                self.omitDiscussion();
+                break :blk self.schedule.failed(failed.fault, failed.retry_at, failed.seen_at, failed.remaining_ms);
             },
-        }
+        };
+        if (self.schedule.remaining == 0) self.discussion_ids.used = 0;
+        return switch (decision) {
+            .wait_ms => |wait| .{ .wait_ms = wait },
+            .retry_ms => |wait| .{ .retry_ms = wait },
+            .report => .{ .report = self.pending() },
+            .end => |ending| .{ .end = if (ending.outcome == .changed) .{
+                .outcome = .changed,
+                .change = self.pending(),
+                .undelivered_events = ending.undelivered_events,
+            } else ending },
+        };
+    }
+
+    pub fn omitDiscussion(self: *Watch) void {
+        if (self.discussion_state) |*state| state.omit(&.{});
+    }
+
+    pub fn stageObservation(self: *Watch, observation: Observation, writer: *std.Io.Writer, count: *usize) !void {
+        std.debug.assert(self.schedule.remaining == 0);
+        std.debug.assert(self.stream == null);
+        count.* = 0;
+        var stream: Stream = .{ .writer = writer, .count = count };
+        self.stream = &stream;
+        defer self.stream = null;
+        defer self.discussion_ids.used = 0;
+        try self.observe(observation);
     }
 
     fn observe(self: *Watch, observation: Observation) !void {
-        std.debug.assert(self.next == self.staged_len);
-        self.staged_len = 0;
-        self.next = 0;
         const change: Change = .{ .observed_at = observation.observed_at, .head = observation.head_after, .detail = undefined };
         const terminal = observation.lifecycle == .closed or observation.lifecycle == .merged;
         if (terminal and self.pull == null) return;
@@ -425,15 +469,19 @@ pub const Watch = struct {
             self.metadata_sets = try self.allocator.create(MetadataSets);
         }
         const capacity = observation.checks.len + 5 + self.metadata.eventCapacity(&observation.metadata);
-        if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
+        if (self.stream == null and capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
         const same_head = if (self.pull) |old| std.mem.eql(u8, &old.head, &change.head) else false;
         if (self.pull) |old| {
             if (!same_head) {
-                self.stage(change, .{ .head_changed = {} });
-                self.statuses.clearRetainingCapacity();
-                _ = self.status_keys.reset(.retain_capacity);
+                try self.stage(change, .{ .head_changed = {} });
+                if (self.history) |history| {
+                    try history.clearStatusesFn(history.context);
+                } else {
+                    self.statuses.clearRetainingCapacity();
+                    _ = self.status_keys.reset(.retain_capacity);
+                }
             }
-            if (!terminal and old.lifecycle != observation.lifecycle) self.stage(change, .{ .lifecycle_changed = observation.lifecycle });
+            if (!terminal and old.lifecycle != observation.lifecycle) try self.stage(change, .{ .lifecycle_changed = observation.lifecycle });
         }
         self.pull = .{ .head = change.head, .lifecycle = observation.lifecycle };
 
@@ -442,16 +490,16 @@ pub const Watch = struct {
         if (observation.reviews_coverage == .complete) {
             const reviews = reduceReviews(observation.reviews, observation.review_requested);
             if (self.reviews) |old| {
-                if (old != reviews) self.stage(change, .{ .reviews_changed = reviews });
+                if (old != reviews) try self.stage(change, .{ .reviews_changed = reviews });
             }
             self.reviews = reviews;
         }
-        self.observeMetadata(change, &observation.metadata);
-        self.observeDiscussion(change, observation.discussion_samples);
-        self.observeAttempts(change, observation.attempts, same_head, terminal);
+        try self.observeMetadata(change, &observation.metadata);
+        try self.observeDiscussion(change, observation.discussion_samples);
+        try self.observeAttempts(change, observation.attempts, same_head, terminal);
     }
 
-    fn observeAttempts(self: *Watch, change: Change, sample_: AttemptSample, same_head: bool, terminal: bool) void {
+    fn observeAttempts(self: *Watch, change: Change, sample_: AttemptSample, same_head: bool, terminal: bool) !void {
         if (!same_head) if (self.attempt_tracker) |tracker| tracker.init();
         const bound = sample_.current.len + sample_.exact.len;
         var coverage: Coverage = .partial;
@@ -460,7 +508,7 @@ pub const Watch = struct {
         defer self.allocator.free(buffer);
         if (sample_.coverage == .complete) accepted: {
             const needed = self.staged_len + bound + 1;
-            if (needed > self.staged.len) self.staged = self.allocator.realloc(self.staged, needed) catch break :accepted;
+            if (self.stream == null and needed > self.staged.len) self.staged = self.allocator.realloc(self.staged, needed) catch break :accepted;
             buffer = self.allocator.alloc(workflow_attempt.Attempt, bound) catch break :accepted;
             const tracker = self.attempt_tracker orelse blk: {
                 const allocated = self.allocator.create(AttemptTracker) catch break :accepted;
@@ -474,14 +522,14 @@ pub const Watch = struct {
         }
         if (!terminal) {
             if (same_head) if (self.workflow_coverage) |previous| {
-                if (previous != coverage) self.stage(change, .{ .workflow_coverage_changed = coverage });
+                if (previous != coverage) try self.stage(change, .{ .workflow_coverage_changed = coverage });
             };
             self.workflow_coverage = coverage;
         }
-        for (changes) |attempt| self.stage(change, .{ .workflow_attempt_changed = attempt });
+        for (changes) |attempt| try self.stage(change, .{ .workflow_attempt_changed = attempt });
     }
 
-    fn observeDiscussion(self: *Watch, change: Change, samples: []const discussion_compare.Sample) void {
+    fn observeDiscussion(self: *Watch, change: Change, samples: []const discussion_compare.Sample) !void {
         if (samples.len == 0) {
             if (self.discussion_state) |*state| state.omit(samples);
             return;
@@ -501,7 +549,7 @@ pub const Watch = struct {
                 state.disarm(discussion_sample.scope);
                 continue;
             };
-            for (staged) |*event| self.stage(change, .{ .discussion = event });
+            for (staged) |*event| try self.stage(change, .{ .discussion = event });
             used += staged.len;
         }
         state.omit(samples);
@@ -509,7 +557,7 @@ pub const Watch = struct {
 
     fn reserveDiscussion(self: *Watch) !void {
         const capacity = self.staged_len + max_discussion_events + 1;
-        if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
+        if (self.stream == null and capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
         if (self.discussion_events.len == 0) self.discussion_events = try self.allocator.alloc(discussion_compare.Event, max_discussion_events);
         if (self.discussion_ids.buffer == null) self.discussion_ids.buffer = try self.allocator.alloc(u8, max_discussion_pending_bytes);
         if (self.discussion_state == null) self.discussion_state = try discussion_compare.State.init(
@@ -520,71 +568,71 @@ pub const Watch = struct {
         );
     }
 
-    fn observeMetadata(self: *Watch, change: Change, seen: *const Metadata) void {
+    fn observeMetadata(self: *Watch, change: Change, seen: *const Metadata) !void {
         if (seen.base) |base| {
             if (self.metadata.base) |old| if (!old.sameTarget(base))
-                self.stage(change, .{ .base_retargeted = .{ .repository_id = base.repository_id, .ref = base.ref } });
+                try self.stage(change, .{ .base_retargeted = .{ .repository_id = base.repository_id, .ref = base.ref } });
             self.metadata.base = base;
         }
         if (seen.mergeable) |mergeable| {
             if (self.metadata.mergeable) |old| if (old != mergeable)
-                self.stage(change, .{ .conflict_changed = if (mergeable) .cleared else .appeared });
+                try self.stage(change, .{ .conflict_changed = if (mergeable) .cleared else .appeared });
             self.metadata.mergeable = mergeable;
         }
         if (seen.merge_state) |state| {
-            if (self.metadata.merge_state) |old| if (old != state) self.stage(change, .{ .merge_state_changed = state });
+            if (self.metadata.merge_state) |old| if (old != state) try self.stage(change, .{ .merge_state_changed = state });
             self.metadata.merge_state = state;
         }
         if (seen.auto_merge) |mode| {
-            if (self.metadata.auto_merge) |old| if (old != mode) self.stage(change, .{ .auto_merge_changed = mode });
+            if (self.metadata.auto_merge) |old| if (old != mode) try self.stage(change, .{ .auto_merge_changed = mode });
             self.metadata.auto_merge = mode;
         }
         if (seen.title) |digest| {
-            if (self.metadata.title) |old| if (!std.mem.eql(u8, &old, &digest)) self.stage(change, .{ .title_edited = {} });
+            if (self.metadata.title) |old| if (!std.mem.eql(u8, &old, &digest)) try self.stage(change, .{ .title_edited = {} });
             self.metadata.title = digest;
         }
         if (seen.body) |digest| {
-            if (self.metadata.body) |old| if (!std.mem.eql(u8, &old, &digest)) self.stage(change, .{ .description_edited = {} });
+            if (self.metadata.body) |old| if (!std.mem.eql(u8, &old, &digest)) try self.stage(change, .{ .description_edited = {} });
             self.metadata.body = digest;
         }
         if (seen.labels) |ids| {
-            if (self.metadata.labels) |old| self.stageSetChanges(change, .label_changed, old, ids);
+            if (self.metadata.labels) |old| try self.stageSetChanges(change, .label_changed, old, ids);
             const retained = self.metadata_sets.?.labels[0..ids.len];
             @memcpy(retained, ids);
             self.metadata.labels = retained;
         }
         if (seen.assignees) |ids| {
-            if (self.metadata.assignees) |old| self.stageSetChanges(change, .assignee_changed, old, ids);
+            if (self.metadata.assignees) |old| try self.stageSetChanges(change, .assignee_changed, old, ids);
             const retained = self.metadata_sets.?.assignees[0..ids.len];
             @memcpy(retained, ids);
             self.metadata.assignees = retained;
         }
         if (seen.milestone) |milestone| {
-            if (self.metadata.milestone) |old| if (!std.meta.eql(old, milestone)) self.stage(change, .{ .milestone_changed = milestone });
+            if (self.metadata.milestone) |old| if (!std.meta.eql(old, milestone)) try self.stage(change, .{ .milestone_changed = milestone });
             self.metadata.milestone = milestone;
         }
-        if (seen.queue) |membership| self.observeQueue(change, membership);
+        if (seen.queue) |membership| try self.observeQueue(change, membership);
         if (seen.locked) |locked| {
-            if (self.metadata.locked) |old| if (old != locked) self.stage(change, .{ .conversation_lock_changed = locked });
+            if (self.metadata.locked) |old| if (old != locked) try self.stage(change, .{ .conversation_lock_changed = locked });
             self.metadata.locked = locked;
         }
     }
 
-    fn observeQueue(self: *Watch, change: Change, seen: QueueMembership) void {
+    fn observeQueue(self: *Watch, change: Change, seen: QueueMembership) !void {
         if (self.metadata.queue) |previous| {
             const old = if (previous == .entry) previous.entry else null;
             const next = if (seen == .entry) seen.entry else null;
             if (old != null and next != null and std.mem.eql(u8, &old.?.id, &next.?.id)) {
-                if (old.?.state != next.?.state) self.stage(change, .{ .queue_entry_state_changed = next.? });
+                if (old.?.state != next.?.state) try self.stage(change, .{ .queue_entry_state_changed = next.? });
             } else {
-                if (old) |entry| self.stage(change, .{ .queue_entry_removed = entry.id });
-                if (next) |entry| self.stage(change, .{ .queue_entry_added = entry });
+                if (old) |entry| try self.stage(change, .{ .queue_entry_removed = entry.id });
+                if (next) |entry| try self.stage(change, .{ .queue_entry_added = entry });
             }
         }
         self.metadata.queue = seen;
     }
 
-    fn stageSetChanges(self: *Watch, change: Change, kind: enum { label_changed, assignee_changed }, before: []const u64, after: []const u64) void {
+    fn stageSetChanges(self: *Watch, change: Change, kind: enum { label_changed, assignee_changed }, before: []const u64, after: []const u64) !void {
         var i: usize = 0;
         var j: usize = 0;
         while (i < before.len or j < after.len) {
@@ -601,7 +649,7 @@ pub const Watch = struct {
                 j += 1;
                 continue;
             };
-            self.stage(change, switch (kind) {
+            try self.stage(change, switch (kind) {
                 .label_changed => .{ .label_changed = item },
                 .assignee_changed => .{ .assignee_changed = item },
             });
@@ -613,11 +661,14 @@ pub const Watch = struct {
             if (check.data != .check_run) continue;
             const state = check.data.check_run;
             const key = std.mem.asBytes(&check.id);
-            const previous = self.runs.get(key);
+            const previous = if (self.history) |history| try history.runFn(history.context, check.id) else self.runs.get(key);
             if (previous) |old| if (std.meta.eql(old, state)) continue;
-            try remember(&self.runs, &self.run_keys, key, state);
+            if (self.history) |history|
+                try history.putRunFn(history.context, check.id, state)
+            else
+                try remember(&self.runs, &self.run_keys, key, state);
             if (state == .completed and state.completed == .skipped) continue;
-            if (self.runs_seeded) self.stage(change, .{ .check_changed = .{
+            if (self.runs_seeded) try self.stage(change, .{ .check_changed = .{
                 .check = .{ .id = check.id, .state = .{ .check_run = state } },
                 .previous = if (previous) |old| .{ .check_run = old } else null,
             } });
@@ -642,12 +693,16 @@ pub const Watch = struct {
             if (check.data != .commit_status) continue;
             const data = check.data.commit_status;
             if (newest.get(&data.context).? != index) continue;
-            const previous = self.statuses.get(&data.context);
+            const previous = if (self.history) |history| try history.statusFn(history.context, &data.context) else self.statuses.get(&data.context);
             if (previous) |old| {
                 if (!newer(data.created_at, check.id, old.created_at, old.id)) continue;
             }
-            try remember(&self.statuses, &self.status_keys, &data.context, Status{ .id = check.id, .created_at = data.created_at, .state = data.state });
-            if (self.statuses_seeded and (previous == null or previous.?.state != data.state)) self.stage(change, .{ .check_changed = .{
+            const status: Status = .{ .id = check.id, .created_at = data.created_at, .state = data.state };
+            if (self.history) |history|
+                try history.putStatusFn(history.context, &data.context, status)
+            else
+                try remember(&self.statuses, &self.status_keys, &data.context, status);
+            if (self.statuses_seeded and (previous == null or previous.?.state != data.state)) try self.stage(change, .{ .check_changed = .{
                 .check = .{ .id = check.id, .state = .{ .commit_status = data.state } },
                 .previous = if (previous) |old| .{ .commit_status = old.state } else null,
             } });
@@ -665,52 +720,126 @@ pub const Watch = struct {
         map.putAssumeCapacityNoClobber(try keys.allocator().dupe(u8, key), value);
     }
 
-    fn stage(self: *Watch, change: Change, detail: @FieldType(Change, "detail")) void {
+    fn stage(self: *Watch, change: Change, detail: @FieldType(Change, "detail")) !void {
         var value = change;
         value.detail = detail;
+        if (self.stream) |stream| {
+            var buffer: [max_event_bytes]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            try writeEvent(&out, value);
+            var prefix: [2]u8 = undefined;
+            std.mem.writeInt(u16, &prefix, @intCast(out.buffered().len), .little);
+            try stream.writer.writeAll(&prefix);
+            try stream.writer.writeAll(out.buffered());
+            try stream.writer.flush();
+            stream.count.* += 1;
+            return;
+        }
         self.staged[self.staged_len] = value;
         self.staged_len += 1;
     }
 
-    fn pending(self: *const Watch) ?Change {
-        return if (self.next < self.staged_len) self.staged[self.next] else null;
+    fn pending(self: *const Watch) Change {
+        return self.staged[self.staged_len - self.schedule.remaining];
+    }
+};
+
+pub const Schedule = struct {
+    pacing: Pacing,
+    seed: u64,
+    remaining: usize = 0,
+    ending: ?Watch.End = null,
+    failures: u8 = 0,
+    poll_hold_ms: u64 = 0,
+
+    pub const Event = union(enum) { expired, retry_report, reported: Watch.Report };
+    pub const Decision = union(enum) { wait_ms: u64, retry_ms: u64, report, end: Watch.End };
+
+    pub fn init(pacing: Pacing, seed: u64) Schedule {
+        return .{ .pacing = pacing, .seed = seed };
     }
 
-    fn expire(self: *const Watch) End {
-        const waiting = self.staged_len - self.next;
-        if (self.ending) |end| {
-            var result = end;
-            result.undelivered_events = waiting;
+    pub fn step(self: *Schedule, event: Event) Decision {
+        switch (event) {
+            .expired => return .{ .end = self.expire() },
+            .retry_report => return self.ready(),
+            .reported => |report| {
+                std.debug.assert(self.remaining != 0);
+                switch (report) {
+                    .held => if (self.ending == null) return .{ .end = .{ .outcome = .changed } },
+                    .delivered => {},
+                    .deferred => return .{ .retry_ms = self.pacing.second_ms },
+                    .unavailable => return .{ .end = self.expire() },
+                }
+                self.remaining -= 1;
+                return self.ready();
+            },
+        }
+    }
+
+    pub fn observed(self: *Schedule, lifecycle: Lifecycle, retry_at: ?i64, seen_at: i64, count: usize) Decision {
+        std.debug.assert(self.remaining == 0);
+        self.remaining = count;
+        self.failures = 0;
+        self.poll_hold_ms = if (retry_at != null) self.backoffMs(retry_at, seen_at) else 0;
+        return switch (lifecycle) {
+            .closed => self.finish(.{ .outcome = .closed }),
+            .merged => self.finish(.{ .outcome = .merged }),
+            .open, .draft => self.ready(),
+        };
+    }
+
+    pub fn exhausted(self: *Schedule, committed: usize) Decision {
+        self.remaining = committed;
+        return self.finish(.{ .outcome = .resource_exhausted });
+    }
+
+    pub fn failed(self: *Schedule, fault: Watch.Fault, retry_at: ?i64, seen_at: i64, remaining_ms: u64) Decision {
+        switch (fault) {
+            .revoked => return self.finish(.{ .outcome = .revoked }),
+            .inaccessible => return self.finish(.{ .outcome = .pr_inaccessible }),
+            .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
+            .rate_limited, .transient => {
+                self.failures +|= 1;
+                const limited = fault == .rate_limited;
+                const hold_ms = self.backoffMs(retry_at, seen_at);
+                if (limited and retry_at != null and hold_ms >= remaining_ms) return self.finish(.{ .outcome = .rate_limited, .retry_at = retry_at });
+                if (self.failures >= max_failures) return self.finish(.{ .outcome = if (limited) .rate_limited else .network_failure, .retry_at = retry_at });
+                return .{ .wait_ms = hold_ms };
+            },
+        }
+    }
+
+    fn expire(self: *const Schedule) Watch.End {
+        if (self.ending) |ending| {
+            var result = ending;
+            result.undelivered_events = self.remaining;
             return result;
         }
-        if (self.pending()) |change| return .{
-            .outcome = .changed,
-            .change = change,
-            .undelivered_events = waiting - 1,
-        };
+        if (self.remaining != 0) return .{ .outcome = .changed, .undelivered_events = self.remaining - 1 };
         return .{ .outcome = .no_change };
     }
 
-    fn finish(self: *Watch, ending: End) Decision {
+    fn finish(self: *Schedule, ending: Watch.End) Decision {
         self.ending = ending;
         return self.ready();
     }
 
-    fn ready(self: *const Watch) Decision {
-        if (self.pending()) |change| return .{ .report = change };
+    fn ready(self: *const Schedule) Decision {
+        if (self.remaining != 0) return .report;
         if (self.ending) |ending| return .{ .end = ending };
         return self.polled();
     }
 
-    fn polled(self: *const Watch) Decision {
+    fn polled(self: *const Schedule) Decision {
         return .{ .wait_ms = @max(self.poll_hold_ms, self.pacing.poll_ms + self.jitter(self.pacing.poll_jitter_ms)) };
     }
 
-    fn jitter(self: *const Watch, modulus: u64) u64 {
+    fn jitter(self: *const Schedule, modulus: u64) u64 {
         return if (modulus == 0) 0 else self.seed % modulus;
     }
 
-    fn backoffMs(self: *const Watch, retry_at: ?i64, seen_at: i64) u64 {
+    fn backoffMs(self: *const Schedule, retry_at: ?i64, seen_at: i64) u64 {
         const seconds: u64 = if (retry_at) |when|
             @intCast(@max(1, @min(max_retry_seconds, when - seen_at)))
         else
@@ -721,49 +850,67 @@ pub const Watch = struct {
 
 pub const max_resolution_bytes = 8192;
 
+pub const max_event_bytes = max_resolution_bytes - 128;
+
 pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const u8 {
+    return encode(buffer, ending, null) catch error.NoSpaceLeft;
+}
+
+pub fn encodeDelivery(buffer: []u8, ending: Watch.End, event_json: ?[]const u8) error{NoSpaceLeft}![]const u8 {
+    return encode(buffer, ending, event_json) catch error.NoSpaceLeft;
+}
+
+fn encode(buffer: []u8, ending: Watch.End, event_json: ?[]const u8) std.Io.Writer.Error![]const u8 {
     var out: std.Io.Writer = .fixed(buffer);
-    out.print("{{\"outcome\":\"{s}\"", .{@tagName(ending.outcome)}) catch return error.NoSpaceLeft;
-    if (ending.change) |value| {
-        out.print(",\"event\":{{\"kind\":\"{s}\",\"observed_at\":{d},\"head_sha\":\"{x}\"", .{
-            @tagName(value.detail), value.observed_at, &value.head,
-        }) catch return error.NoSpaceLeft;
-        switch (value.detail) {
-            .head_changed, .title_edited, .description_edited => {},
-            .discussion => |event| writeDiscussion(&out, event) catch return error.NoSpaceLeft,
-            .base_retargeted => |base| out.print(",\"repository_id\":{d},\"ref_id\":\"{x}\"", .{ base.repository_id, &base.ref }) catch return error.NoSpaceLeft,
-            .conflict_changed => |state| out.print(",\"conflict\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
-            .merge_state_changed => |state| out.print(",\"merge_state\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
-            .queue_entry_added, .queue_entry_state_changed => |entry| out.print(",\"entry_id\":\"{x}\",\"state\":\"{s}\"", .{ &entry.id, @tagName(entry.state) }) catch return error.NoSpaceLeft,
-            .queue_entry_removed => |id| out.print(",\"entry_id\":\"{x}\"", .{&id}) catch return error.NoSpaceLeft,
-            .auto_merge_changed => |mode| out.print(",\"auto_merge\":\"{s}\"", .{@tagName(mode)}) catch return error.NoSpaceLeft,
-            .label_changed, .assignee_changed => |item| out.print(",\"id\":{d},\"membership\":\"{s}\"", .{ item.id, @tagName(item.membership) }) catch return error.NoSpaceLeft,
-            .milestone_changed => |milestone| switch (milestone) {
-                .none => out.writeAll(",\"milestone_id\":null") catch return error.NoSpaceLeft,
-                .id => |id| out.print(",\"milestone_id\":{d}", .{id}) catch return error.NoSpaceLeft,
-            },
-            .conversation_lock_changed => |locked| out.writeAll(if (locked) ",\"locked\":true" else ",\"locked\":false") catch return error.NoSpaceLeft,
-            .lifecycle_changed => |lifecycle| out.print(",\"lifecycle\":\"{s}\"", .{@tagName(lifecycle)}) catch return error.NoSpaceLeft,
-            .reviews_changed => |reviews| out.print(",\"reviews\":\"{s}\"", .{@tagName(reviews)}) catch return error.NoSpaceLeft,
-            .workflow_coverage_changed => |coverage| out.print(",\"coverage\":\"{s}\"", .{@tagName(coverage)}) catch return error.NoSpaceLeft,
-            .workflow_attempt_changed => |attempt| {
-                out.print(",\"run_id\":{d},\"attempt\":{d},\"status\":\"{s}\"", .{ @backingInt(attempt.key.run), @backingInt(attempt.key.number), @tagName(attempt.status) }) catch return error.NoSpaceLeft;
-                if (attempt.conclusion) |conclusion| out.print(",\"conclusion\":\"{s}\"", .{@tagName(conclusion)}) catch return error.NoSpaceLeft;
-            },
-            .check_changed => |transition| {
-                out.print(",\"source\":\"{s}\",\"id\":{d}", .{ @tagName(transition.check.state), transition.check.id }) catch return error.NoSpaceLeft;
-                try writeCheckState(&out, "", transition.check.state);
-                if (transition.previous) |prior| try writeCheckState(&out, "previous_", prior);
-            },
-        }
-        out.writeByte('}') catch return error.NoSpaceLeft;
+    try out.print("{{\"outcome\":\"{s}\"", .{@tagName(ending.outcome)});
+    if (event_json) |json| {
+        try out.writeAll(",\"event\":");
+        try out.writeAll(json);
+    } else if (ending.change) |change| {
+        try out.writeAll(",\"event\":");
+        try writeEvent(&out, change);
     }
-    if (ending.undelivered_events != 0) out.print(",\"undelivered_events\":{d}", .{ending.undelivered_events}) catch return error.NoSpaceLeft;
+    if (ending.undelivered_events != 0) try out.print(",\"undelivered_events\":{d}", .{ending.undelivered_events});
     if (ending.outcome == .rate_limited) {
-        if (ending.retry_at) |when| out.print(",\"retry_at\":{d}", .{when}) catch return error.NoSpaceLeft else out.writeAll(",\"retry_at\":null") catch return error.NoSpaceLeft;
+        if (ending.retry_at) |when| try out.print(",\"retry_at\":{d}", .{when}) else try out.writeAll(",\"retry_at\":null");
     }
-    out.writeByte('}') catch return error.NoSpaceLeft;
+    try out.writeByte('}');
     return out.buffered();
+}
+
+fn writeEvent(out: *std.Io.Writer, value: Change) std.Io.Writer.Error!void {
+    try out.print("{{\"kind\":\"{s}\",\"observed_at\":{d},\"head_sha\":\"{x}\"", .{
+        @tagName(value.detail), value.observed_at, &value.head,
+    });
+    switch (value.detail) {
+        .head_changed, .title_edited, .description_edited => {},
+        .discussion => |event| try writeDiscussion(out, event),
+        .base_retargeted => |base| try out.print(",\"repository_id\":{d},\"ref_id\":\"{x}\"", .{ base.repository_id, &base.ref }),
+        .conflict_changed => |state| try out.print(",\"conflict\":\"{s}\"", .{@tagName(state)}),
+        .merge_state_changed => |state| try out.print(",\"merge_state\":\"{s}\"", .{@tagName(state)}),
+        .queue_entry_added, .queue_entry_state_changed => |entry| try out.print(",\"entry_id\":\"{x}\",\"state\":\"{s}\"", .{ &entry.id, @tagName(entry.state) }),
+        .queue_entry_removed => |id| try out.print(",\"entry_id\":\"{x}\"", .{&id}),
+        .auto_merge_changed => |mode| try out.print(",\"auto_merge\":\"{s}\"", .{@tagName(mode)}),
+        .label_changed, .assignee_changed => |item| try out.print(",\"id\":{d},\"membership\":\"{s}\"", .{ item.id, @tagName(item.membership) }),
+        .milestone_changed => |milestone| switch (milestone) {
+            .none => try out.writeAll(",\"milestone_id\":null"),
+            .id => |id| try out.print(",\"milestone_id\":{d}", .{id}),
+        },
+        .conversation_lock_changed => |locked| try out.writeAll(if (locked) ",\"locked\":true" else ",\"locked\":false"),
+        .lifecycle_changed => |lifecycle| try out.print(",\"lifecycle\":\"{s}\"", .{@tagName(lifecycle)}),
+        .reviews_changed => |reviews| try out.print(",\"reviews\":\"{s}\"", .{@tagName(reviews)}),
+        .workflow_coverage_changed => |coverage| try out.print(",\"coverage\":\"{s}\"", .{@tagName(coverage)}),
+        .workflow_attempt_changed => |attempt| {
+            try out.print(",\"run_id\":{d},\"attempt\":{d},\"status\":\"{s}\"", .{ @backingInt(attempt.key.run), @backingInt(attempt.key.number), @tagName(attempt.status) });
+            if (attempt.conclusion) |conclusion| try out.print(",\"conclusion\":\"{s}\"", .{@tagName(conclusion)});
+        },
+        .check_changed => |transition| {
+            try out.print(",\"source\":\"{s}\",\"id\":{d}", .{ @tagName(transition.check.state), transition.check.id });
+            try writeCheckState(out, "", transition.check.state);
+            if (transition.previous) |prior| try writeCheckState(out, "previous_", prior);
+        },
+    }
+    try out.writeByte('}');
 }
 
 fn writeDiscussion(out: *std.Io.Writer, event: *const discussion_compare.Event) std.Io.Writer.Error!void {
@@ -809,13 +956,13 @@ comptime {
     std.debug.assert(4 * 2 * discussion.max_node_id_bytes + 512 <= max_resolution_bytes);
 }
 
-fn writeCheckState(out: *std.Io.Writer, prefix: []const u8, state: CheckState) error{NoSpaceLeft}!void {
+fn writeCheckState(out: *std.Io.Writer, prefix: []const u8, state: CheckState) std.Io.Writer.Error!void {
     switch (state) {
         .check_run => |run_state| {
-            out.print(",\"{s}status\":\"{s}\"", .{ prefix, @tagName(run_state) }) catch return error.NoSpaceLeft;
-            if (run_state == .completed) out.print(",\"{s}conclusion\":\"{s}\"", .{ prefix, @tagName(run_state.completed) }) catch return error.NoSpaceLeft;
+            try out.print(",\"{s}status\":\"{s}\"", .{ prefix, @tagName(run_state) });
+            if (run_state == .completed) try out.print(",\"{s}conclusion\":\"{s}\"", .{ prefix, @tagName(run_state.completed) });
         },
-        .commit_status => |status| out.print(",\"{s}state\":\"{s}\"", .{ prefix, @tagName(status) }) catch return error.NoSpaceLeft,
+        .commit_status => |status| try out.print(",\"{s}state\":\"{s}\"", .{ prefix, @tagName(status) }),
     }
 }
 
@@ -1481,7 +1628,7 @@ test "PRW-ACTIONS workflow coverage is complete only for a complete, attributed 
         defer watcher.deinit();
         watcher.allocator = failing.allocator();
         const change: Change = .{ .observed_at = 7, .head = head, .detail = .{ .head_changed = {} } };
-        watcher.observeAttempts(change, .{ .coverage = coverage, .attribution_incomplete = incomplete, .current = &.{finished} }, false, false);
+        try watcher.observeAttempts(change, .{ .coverage = coverage, .attribution_incomplete = incomplete, .current = &.{finished} }, false, false);
         const complete = coverage == .complete and !incomplete and fail_index == std.math.maxInt(usize);
         try std.testing.expectEqual(if (complete) Coverage.complete else Coverage.partial, watcher.workflow_coverage.?);
     };
@@ -1506,14 +1653,14 @@ test "PRW-ACTIONS a failed attempt allocation stages no attempt events" {
     for ([_]bool{ true, false }) |incomplete| for ([_]usize{ std.math.maxInt(usize), 0, 1 }) |fail_index| {
         var watcher = Watch.init(std.testing.allocator, .loopback, 0);
         defer watcher.deinit();
-        watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = incomplete, .current = &.{first} }, false, false);
-        watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = incomplete, .current = &.{second} }, true, false);
+        try watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = incomplete, .current = &.{first} }, false, false);
+        try watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = incomplete, .current = &.{second} }, true, false);
         try std.testing.expectEqual(@as(usize, 1), watcher.staged_len);
         const before = try std.testing.allocator.dupe(Change, watcher.staged[0..watcher.staged_len]);
         defer std.testing.allocator.free(before);
         var failing: FailAt = .{ .fail_index = fail_index };
         watcher.allocator = failing.allocator();
-        watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = incomplete, .current = &.{third} }, true, false);
+        try watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = incomplete, .current = &.{third} }, true, false);
         watcher.allocator = std.testing.allocator;
         if (fail_index == std.math.maxInt(usize)) {
             try std.testing.expectEqual(@as(usize, 2), failing.calls);
