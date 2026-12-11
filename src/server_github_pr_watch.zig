@@ -104,7 +104,7 @@ const Worker = struct {
         defer secret.deinit(self.allocator);
         self.poll(login, &secret) catch |err| switch (err) {
             error.Cancelled => return error.Cancelled,
-            else => self.end(.{ .outcome = .resource_exhausted }),
+            else => self.exhausted(),
         };
     }
 
@@ -170,7 +170,7 @@ const Worker = struct {
                     var source: WatchFile.Reader = undefined;
                     const reader = source.open(poll_job.events, event_offset, &.{});
                     var buffer: [watch.max_event_bytes]u8 = undefined;
-                    const event = try watch_events.readEvent(reader, &buffer);
+                    const event = self.readPending(reader, &buffer) orelse return;
                     const receipt = try self.report(event);
                     const pending = self.schedule.remaining;
                     decision = self.schedule.step(.{ .reported = receipt });
@@ -182,12 +182,23 @@ const Worker = struct {
                     var source: WatchFile.Reader = undefined;
                     const reader = source.open(poll_job.events, event_offset, &.{});
                     var buffer: [watch.max_event_bytes]u8 = undefined;
-                    const event = try watch_events.readEvent(reader, &buffer);
+                    const event = self.readPending(reader, &buffer) orelse return;
                     const text = try watch.encodeDelivery(&self.text, ending, event);
                     return self.finish(.succeeded, text.len);
                 },
             }
         }
+    }
+
+    fn readPending(self: *Worker, reader: *std.Io.Reader, buffer: []u8) ?[]const u8 {
+        return watch_events.readEvent(reader, buffer) catch {
+            self.exhausted();
+            return null;
+        };
+    }
+
+    fn exhausted(self: *Worker) void {
+        self.end(.{ .outcome = .resource_exhausted, .undelivered_events = self.schedule.remaining });
     }
 
     fn report(self: *Worker, event: []const u8) error{Cancelled}!watch.Watch.Report {
@@ -237,7 +248,7 @@ const Worker = struct {
             const allocator = worker.allocator;
             var comparison_arena = std.heap.ArenaAllocator.init(allocator);
             defer comparison_arena.deinit();
-            var comparison = watch.Watch.initWithHistory(comparison_arena.allocator(), worker.schedule.pacing, worker.schedule.seed, .of(self.history));
+            var comparison = watch.Watch.init(comparison_arena.allocator(), worker.schedule.pacing, worker.schedule.seed, .of(self.history));
             defer comparison.deinit();
             var optional: fetch.OptionalState = undefined;
             optional.init();
@@ -867,6 +878,23 @@ fn expectEvent(value: std.json.Value, kind: []const u8) !std.json.Value {
 
 fn newGithub() Github {
     return .{ .arena = .init(std.testing.allocator) };
+}
+
+test "PRW-scratch unreadable events settle with every outstanding committed record counted" {
+    var buffer: [32]u8 = undefined;
+    for ([_]watch.Lifecycle{ .open, .merged }) |lifecycle| {
+        for ([_][]const u8{ "", "\x09\x00short", "\x00\x00" }) |damaged| {
+            var worker: Worker = undefined;
+            worker.schedule = .init(.loopback, 0);
+            try std.testing.expect(worker.schedule.observed(lifecycle, null, 0, 3) == .report);
+            try std.testing.expect(worker.schedule.step(.{ .reported = .delivered }) == .report);
+            if (lifecycle == .open) try std.testing.expect(worker.schedule.step(.expired).end.outcome == .changed);
+            var reader = std.Io.Reader.fixed(damaged);
+            try std.testing.expect(worker.readPending(&reader, &buffer) == null);
+            try std.testing.expectEqual(store.ActionResolutionCode.failed, worker.code);
+            try std.testing.expectEqualStrings("{\"outcome\":\"resource_exhausted\",\"undelivered_events\":2}", worker.text[0..worker.text_len]);
+        }
+    }
 }
 
 test "PRW-scratch a refused baseline ends the Action with no partial values" {

@@ -137,6 +137,31 @@ fn Index(comptime key_bytes: usize, comptime value_bytes: usize) type {
     };
 }
 
+pub const TestFiles = struct {
+    usage: std.atomic.Value(u64),
+    pool: scratch.Pool,
+    disk: History,
+
+    pub fn init(self: *TestFiles) !void {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        self.usage = .init(0);
+        self.pool = try scratch.Pool.open(std.testing.io, tmp.dir, 1, .{
+            .used = &self.usage,
+            .limit = History.max_run_bytes + History.max_status_bytes + 4096,
+        });
+        self.disk = .init(self.pool.file(.runs), self.pool.file(.statuses));
+    }
+
+    pub fn history(self: *TestFiles) Watch.History {
+        return .of(&self.disk);
+    }
+
+    pub fn deinit(self: *TestFiles) void {
+        self.pool.deinit();
+    }
+};
+
 fn statusKey(id: u64) [32]u8 {
     var key: [32]u8 = @splat(0);
     std.mem.writeInt(u64, key[0..8], id, .little);
